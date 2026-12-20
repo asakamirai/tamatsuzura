@@ -124,7 +124,6 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.OfflineSync
     ( DeviceLayoutPrefs(..)
     , DisplaySettings(..)
-    , SyncedDisplaySettings(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -136,6 +135,7 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , OfflineStore(..)
     , PreviewWritingDirection(..)
+    , SyncedDisplaySettings(..)
     , ThemeMode(..)
     , UiLocale(..)
     , applySyncedDisplaySettings
@@ -163,32 +163,30 @@ import           TamaTsuzura.Client.Shortcuts
     , resetShortcutTarget
     , sanitizeCustomShortcuts
     )
+import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
 import           TamaTsuzura.Common.Document
     ( DocumentFormat(..)
     , DocumentId
     , isTrashed
     )
+import           TamaTsuzura.Common.Preferences
+    ( UserPreferencesPayload(..)
+    )
 import           TamaTsuzura.Common.Revision
     ( RevisionNote
     , mkRevisionNote
     )
-import           TamaTsuzura.Common.Preferences
-    ( UserPreferencesPayload(..)
-    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
-    , ExtensionCommandInfo(..)
     , ExtensionId
-    , ExtensionMetadata(..)
     )
 
-import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , DisplayAction(..)
     , ShortcutEditorOp(..)
     , VersionInfoAction(..)
-    , DisplayAction(..)
     )
 import           TamaTsuzura.Client.Ids
     ( IdleAutoSaveTag
@@ -200,75 +198,92 @@ import           TamaTsuzura.Client.Ids
     , nextReqSeq
     )
 import           TamaTsuzura.Client.State
-    ( SystemDiagnosticsClient(..)
-    , ClientEnv(..)
-    , ServerVersionLoadState(..)
-    , SettingsTab(..)
-    , InspectorTab(..)
-    , VersionInfoModalState(..)
-    , AuthState(..)
-    , currentUserProfile
-    , currentUserId
-    , EditorViewMode(..)
-    , EditorDraft(..)
-    , MobilePane(..)
+    ( ActiveEditor(..)
+    , ActiveMenu(..)
+    , ActiveModal(..)
     , BulkOrganizeState(..)
-    , resetRevisionHistory
-    , ExtensionCatalogEntry(..)
-    , PendingShortcutConflict(..)
-    , ShortcutEditorState(..)
-    , ClientState(..)
-    , PreviewCacheState(..)
-    , DraftCenterState(..)
     , BulkTrashState(..)
+    , ClientEnv(..)
+    , ClientState(..)
+    , DeviceState(..)
+    , DraftCenterState(..)
+    , EditorDraft(..)
+    , EditorViewMode(..)
+    , InspectorTab(..)
+    , MobilePane(..)
+    , PendingShortcutConflict(..)
     , PrefsSyncState(..)
-    , RoutingState(..)
-    , WorkspaceLoadState(..)
+    , PreviewCacheState(..)
     , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
+    , RoutingState(..)
+    , ServerVersionLoadState(..)
+    , SessionState(..)
+    , SettingsTab(..)
+    , ShortcutEditorState(..)
+    , SystemDiagnosticsClient(..)
+    , VersionInfoModalState(..)
+    , WorkspaceState(..)
+    , activeDraftOrEmpty
+    , authModeSession
+    , closeAllMenus
+    , closeModalIf
+    , closeOverflowMenusOnly
+    , isCommandPaletteOpen
+    , isPublicShareSession
+    , isWorkspaceSession
+    , mapActiveEditor
+    , modifyDevice
+    , modifyWorkspace
+    , resetRevisionHistory
+    , selectedDocumentMaybe
+    , toggleHeaderMenuState
+    , withWorkspaceOr
+    , workspaceMaybe
+    , workspaceWithMode
     )
 import           TamaTsuzura.Client.State.Helpers
     ( canCustomizeShortcuts
-    , isExtQuickBarExpanded
-    , isListFiltersExpanded
-    , shouldRenderListPane
-    , resetQuickSwitcherSearchState
-    , dismissError
-    , dismissNotice
-    , setAutoDismissNotice
-    , expireNoticeIfMatches
-    , setNoticePaused
     , canToggleOutlinePanel
     , canToggleZenMode
-    , toggleZenModeState
-    , hasBlockingModalOpen
+    , dismissError
+    , dismissNotice
+    , expireNoticeIfMatches
     , isCurrentDocumentDirty
-    , isSwrPending
-    , closeSettingsModalStateIfIdle
+    , isExtQuickBarExpanded
+    , isListFiltersExpanded
     , isSettingsTabOpen
-    , validateEditorDraft
+    , isSwrPending
+    , resetQuickSwitcherSearchState
+    , setAutoDismissNotice
+    , setNoticePaused
+    , shouldRenderListPane
     , syncWritingStatsCache
+    , toggleZenModeState
+    , validateEditorDraft
     )
 import           TamaTsuzura.Client.Update.Core
-    ( syncDisplaySettingsToDomAndEditor
-    , knownExtensionCommandKeys
-    , syncEditorShortcuts
-    , withAuthedApi
-    , guardAuthResponse
-    , determineServerVersionState
-    , openOrSwitchSettingsTab
-    , toggleSettingsTab
+    ( closeInspectorState
     , closeSettingsModalIfIdle
-    , openOrToggleInspectorTab
-    , closeInspectorState
-    , triggerSaveCurrentDocumentWithRevisionMeta
+    , determineServerVersionState
     , ensureSidebarWorkspaceLoaded
     , formatPrefsPickError
+    , guardAuthResponse
+    , knownExtensionCommandKeys
+    , modifyDeviceM
+    , modifyWorkspaceM
+    , modifyWorkspaceWithDeviceM
+    , openOrSwitchSettingsTab
+    , openOrToggleInspectorTab
+    , syncDisplaySettingsToDomAndEditor
+    , syncEditorShortcuts
+    , toggleSettingsTab
+    , triggerSaveCurrentDocumentWithRevisionMeta
+    , withAuthedApi
     )
 import           TamaTsuzura.Client.Update.PrefsSync
-    ( persistCurrentUserPrefs
+    ( applyDeviceLocalDisplayUpdate
     , applySyncedDisplayUpdate
-    , applyDeviceLocalDisplayUpdate
+    , persistCurrentUserPrefs
     , triggerPreferencesPullOnly
     )
 
@@ -276,61 +291,78 @@ import           TamaTsuzura.Client.Update.PrefsSync
 handleClientPreferencesLoaded :: ClientEnv -> Int -> DisplaySettings -> Effect () () ClientState ClientAction
 handleClientPreferencesLoaded env tzOff ds = do
     modify $ \ st ->
-        let effectiveDs :: DisplaySettings
+        let hasUserPrefs :: Bool
+            hasUserPrefs = withWorkspaceOr False
+                (\ ws -> ws.prefsSync.prefsLocalLoaded || ws.prefsSync.prefsServerLoaded || ws.prefsSync.userPrefsMutationSeq > initialReqSeq)
+                st
+
+            effectiveDs :: DisplaySettings
             effectiveDs =
-                if st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsServerLoaded || st.prefsSync.userPrefsMutationSeq > initialReqSeq
-                    then applySyncedDisplaySettings (extractSyncedDisplaySettings st.displaySettings) ds
+                if hasUserPrefs
+                    then applySyncedDisplaySettings (extractSyncedDisplaySettings st.device.displaySettings) ds
                     else ds
-        in  syncWritingStatsCache st
-                { tzOffsetMinutes = tzOff
-                , displaySettings = effectiveDs
-                , exportOptions   = effectiveDs.device.lastExportOptions
-                , workspaceLoad   = st.workspaceLoad { displaySettingsResolved = True }
-                }
+        in  syncWritingStatsCache $ modifyDevice
+                (\ d -> d
+                    { tzOffsetMinutes         = tzOff
+                    , displaySettings         = effectiveDs
+                    , exportOptions           = effectiveDs.device.lastExportOptions
+                    , displaySettingsResolved = True
+                    }
+                )
+                st
     stAfter <- get
     let effDs :: DisplaySettings
-        effDs = stAfter.displaySettings
+        effDs = stAfter.device.displaySettings
     io_ $ do
         env.sendEditorCmd (CmdSetShowInvisibles effDs.synced.showInvisibles)
         env.sendEditorCmd (CmdSetEditorOptions effDs.synced.showLineNumbers effDs.synced.lineWrapping effDs.synced.typewriterScroll)
-    when (isJust stAfter.selectedDocument && shouldRenderListPane stAfter) $
+    when (isJust (selectedDocumentMaybe stAfter) && shouldRenderListPane stAfter) $
         ensureSidebarWorkspaceLoaded env
 
 -- | 'GuestDisplaySettingsLoaded' アクションを処理する: 起動時の未ログイン用ゲスト基準表示設定の読み込み完了
 handleGuestDisplaySettingsLoaded :: DisplaySettings -> Effect () () ClientState ClientAction
 handleGuestDisplaySettingsLoaded guestDs =
-    modify (\ st -> st { guestDisplaySettings = guestDs })
+    modifyDeviceM (\ d -> d { guestDisplaySettings = guestDs })
 
 -- | 'SetSyncDisplaySettings' アクションを処理する: 端末共通表示設定 (12 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
 handleSetSyncDisplaySettings :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleSetSyncDisplaySettings env enabled = do
     st <- get
-    when (not st.isLoggingOut && isNothing st.publicShareView) $ do
-        let nextDs :: DisplaySettings
-            nextDs = st.displaySettings { device = st.displaySettings.device { syncDisplaySettings = enabled } }
-        modify $ \ s -> s
-            { displaySettings                = nextDs
-            , prefsSync = s.prefsSync
-                { prefsUserDisplayLoadedOrEdited = not enabled && s.prefsSync.prefsUserDisplayLoadedOrEdited
-                , prefsPreEditDisplay            = if enabled then Nothing else s.prefsSync.prefsPreEditDisplay
+    when (not (withWorkspaceOr False (.isLoggingOut) st) && not (isPublicShareSession st)) $ do
+        let curDs :: DisplaySettings
+            curDs = st.device.displaySettings
+
+            nextDs :: DisplaySettings
+            nextDs = DisplaySettings
+                { synced = curDs.synced
+                , device = curDs.device { syncDisplaySettings = enabled }
                 }
-            }
+        modify $ \ s -> modifyWorkspace
+            (\ w -> w
+                { prefsSync = w.prefsSync
+                    { prefsUserDisplayLoadedOrEdited = not enabled && w.prefsSync.prefsUserDisplayLoadedOrEdited
+                    , prefsPreEditDisplay            = if enabled then Nothing else w.prefsSync.prefsPreEditDisplay
+                    }
+                }
+            )
+            (modifyDevice (\ d -> d { displaySettings = nextDs }) s)
         io_ (env.offlineStore.saveDisplaySettings nextDs)
-        when (enabled && isJust (currentUserId st)) $ do
+        when enabled $ do
             stAfter <- get
-            case stAfter.authState of
-                AuthAuthenticated{}
-                    | stAfter.networkStatus == NetworkOnline && not stAfter.isLoggingOut ->
-                        if stAfter.prefsSync.prefsPushInFlight
-                            then modify (\ s -> s { prefsSync = s.prefsSync { prefsNeedPullAfterPush = True } })
-                            else triggerPreferencesPullOnly env
-                _ ->
-                    for_ (stAfter.prefsSync.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
-                        modify $ \ s -> s
-                            { displaySettings                = applySyncedDisplaySettings cachedSd s.displaySettings
-                            , prefsSync = s.prefsSync { prefsUserDisplayLoadedOrEdited = True }
-                            }
-                        syncDisplaySettingsToDomAndEditor env
+            for_ (workspaceWithMode stAfter) $ \ (mode, ws) ->
+                case authModeSession mode of
+                    Just _
+                        | stAfter.device.networkStatus == NetworkOnline && not ws.isLoggingOut ->
+                            if ws.prefsSync.prefsPushInFlight
+                                then modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsNeedPullAfterPush = True } })
+                                else triggerPreferencesPullOnly env
+                    _ ->
+                        for_ (ws.prefsSync.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
+                            modifyWorkspaceWithDeviceM $ \ d w ->
+                                ( d { displaySettings = applySyncedDisplaySettings cachedSd d.displaySettings }
+                                , w { prefsSync = w.prefsSync { prefsUserDisplayLoadedOrEdited = True } }
+                                )
+                            syncDisplaySettingsToDomAndEditor env
 
 -- | 'ToggleDisplaySettings' アクションを処理する: 統合設定モーダル（表示・執筆タブ）を開閉する
 handleToggleDisplaySettings :: ClientEnv -> Effect () () ClientState ClientAction
@@ -353,7 +385,7 @@ handleCycleThemeMode :: ClientEnv -> Effect () () ClientState ClientAction
 handleCycleThemeMode env = do
     st <- get
     let nextTheme :: ThemeMode
-        nextTheme = case st.displaySettings.synced.theme of
+        nextTheme = case st.device.displaySettings.synced.theme of
             ThemeSystem       -> ThemeLight
             ThemeLight        -> ThemeDark
             ThemeDark         -> ThemeSepia
@@ -365,20 +397,15 @@ handleCycleThemeMode env = do
 handleToggleInspector :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleInspector env = do
     st <- get
-    case st.inspectorTab of
+    for_ (workspaceMaybe st) $ \ ws -> case ws.inspectorTab of
         Just _ ->
-            modify $ \ s -> (closeInspectorState s)
-                { headerMenuOpen     = False
-                , listBottomMenuOpen = False
-                , toolbarMenuOpen    = False
-                , openDocRowMenuId   = Nothing
-                }
+            modify (closeOverflowMenusOnly . closeInspectorState)
         Nothing ->
             let targetTab :: InspectorTab
                 targetTab
-                    | st.lastInspectorTab == InspectorOutline && st.draft.format /= FormatMarkdown =
+                    | ws.lastInspectorTab == InspectorOutline && (activeDraftOrEmpty st).format /= FormatMarkdown =
                         InspectorOrganize
-                    | otherwise = st.lastInspectorTab
+                    | otherwise = ws.lastInspectorTab
             in  openOrToggleInspectorTab env targetTab False
 
 -- | 'OpenInspectorTab' アクションを処理する: 共通文書インスペクタを指定タブで開く／切り替える (M78 RF-UI-03)
@@ -391,67 +418,52 @@ handleCloseInspector = modify closeInspectorState
 
 -- | 'ToggleHeaderMenu' アクションを処理する: モバイルヘッダのオーバーフローメニュー開閉
 handleToggleHeaderMenu :: Effect () () ClientState ClientAction
-handleToggleHeaderMenu =
-    modify $ \ st -> st
-        { headerMenuOpen     = not st.headerMenuOpen
-        , listBottomMenuOpen = False
-        , toolbarMenuOpen    = False
-        , openDocRowMenuId   = Nothing
-        }
+handleToggleHeaderMenu = modify toggleHeaderMenuState
 
 -- | 'ToggleListBottomMenu' アクションを処理する: モバイル文書一覧下部操作バーの上向きメニュー開閉
 handleToggleListBottomMenu :: Effect () () ClientState ClientAction
 handleToggleListBottomMenu =
-    modify $ \ st -> st
-        { listBottomMenuOpen = not st.listBottomMenuOpen
-        , headerMenuOpen     = False
-        , toolbarMenuOpen    = False
-        , openDocRowMenuId   = Nothing
-        }
+    modify $ \ st -> case workspaceMaybe st of
+        Nothing -> st
+        Just ws ->
+            let nextMenu :: Maybe ActiveMenu
+                nextMenu = if ws.activeMenu == Just MenuListBottom then Nothing else Just MenuListBottom
+            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
 
 -- | 'ToggleToolbarMenu' アクションを処理する: モバイルエディタツールバーの「その他」メニュー開閉
 handleToggleToolbarMenu :: Effect () () ClientState ClientAction
 handleToggleToolbarMenu =
-    modify $ \ st -> st
-        { toolbarMenuOpen    = not st.toolbarMenuOpen
-        , headerMenuOpen     = False
-        , listBottomMenuOpen = False
-        , openDocRowMenuId   = Nothing
-        }
+    modify $ \ st -> case workspaceMaybe st of
+        Nothing -> st
+        Just ws ->
+            let nextMenu :: Maybe ActiveMenu
+                nextMenu = if ws.activeMenu == Just MenuEditorToolbar then Nothing else Just MenuEditorToolbar
+            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
 
 -- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・一覧下部・ツールバー・サイドバー行メニューを閉じる
 handleCloseOverflowMenus :: Effect () () ClientState ClientAction
-handleCloseOverflowMenus =
-    modify $ \ st -> st
-        { headerMenuOpen     = False
-        , listBottomMenuOpen = False
-        , toolbarMenuOpen    = False
-        , openDocRowMenuId   = Nothing
-        }
+handleCloseOverflowMenus = modify closeOverflowMenusOnly
 
 -- | 'ToggleDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニュー開閉を切り替える。
 -- 同時に開ける行メニューは 1 件のみとし、ヘッダ／一覧下部／ツールバーメニューとの重なりを防ぐ。
 handleToggleDocRowMenu :: DocumentId -> Effect () () ClientState ClientAction
 handleToggleDocRowMenu docId =
-    modify $ \ st ->
-        let nextOpen :: Maybe DocumentId
-            nextOpen =
-                if st.openDocRowMenuId == Just docId
-                    then Nothing
-                    else Just docId
-        in  st
-                { openDocRowMenuId   = nextOpen
-                , headerMenuOpen     = False
-                , listBottomMenuOpen = False
-                , toolbarMenuOpen    = False
-                }
+    modify $ \ st -> case workspaceMaybe st of
+        Nothing -> st
+        Just ws ->
+            let nextMenu :: Maybe ActiveMenu
+                nextMenu =
+                    if ws.activeMenu == Just (MenuDocRow docId)
+                        then Nothing
+                        else Just (MenuDocRow docId)
+            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
 
 -- | 'CloseDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニューを閉じる
 handleCloseDocRowMenu :: Effect () () ClientState ClientAction
 handleCloseDocRowMenu =
-    modify $ \ st -> st
-        { openDocRowMenuId = Nothing
-        }
+    modifyWorkspaceM $ \ ws -> case ws.activeMenu of
+        Just MenuDocRow{} -> ws { activeMenu = Nothing }
+        _                 -> ws
 
 -- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
 -- 狭幅縮小時の 'ModeSplit' → 'ModeEdit' フォールバックでは記憶済み 'docViewModes' を上書きせず、
@@ -459,79 +471,98 @@ handleCloseDocRowMenu =
 handleViewportNarrowChanged :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleViewportNarrowChanged env isNarrow = do
     modify $ \ st ->
-        let (nextMode, nextSplitSuppressed)
-                | isNarrow && st.editorViewMode == ModeSplit =
-                    (ModeEdit, True)
-                | not isNarrow
-                    && st.splitFallbackSuppressed
-                    && st.editorViewMode == ModeEdit
-                    && isJust st.selectedDocument =
-                    (ModeSplit, False)
-                | not isNarrow =
-                    (st.editorViewMode, False)
-                | otherwise =
-                    (st.editorViewMode, st.splitFallbackSuppressed)
-        in  st
-                { isNarrowViewport        = isNarrow
-                , isCompactViewport       = isNarrow && st.isCompactViewport
-                , editorViewMode          = nextMode
-                , splitFallbackSuppressed = nextSplitSuppressed
-                , headerMenuOpen          = isNarrow && st.headerMenuOpen
-                , listBottomMenuOpen      = isNarrow && st.listBottomMenuOpen
-                , toolbarMenuOpen         = isNarrow && st.toolbarMenuOpen
-                , openDocRowMenuId        = Nothing
-                , workspaceLoad           = st.workspaceLoad { viewportNarrowResolved = True }
+        let nextDev :: DeviceState
+            nextDev = st.device
+                { isNarrowViewport       = isNarrow
+                , isCompactViewport      = isNarrow && st.device.isCompactViewport
+                , viewportNarrowResolved = True
                 }
+
+            nextSession :: SessionState
+            nextSession = case st.session of
+                SessionWorkspace mode ws ->
+                    let (nextMode, nextSplitSuppressed)
+                            | isNarrow && ws.editorViewMode == ModeSplit =
+                                (ModeEdit, True)
+                            | not isNarrow
+                                && ws.splitFallbackSuppressed
+                                && ws.editorViewMode == ModeEdit
+                                && isJust ws.activeEditor =
+                                (ModeSplit, False)
+                            | not isNarrow =
+                                (ws.editorViewMode, False)
+                            | otherwise =
+                                (ws.editorViewMode, ws.splitFallbackSuppressed)
+                    in  SessionWorkspace mode ws
+                            { editorViewMode          = nextMode
+                            , splitFallbackSuppressed = nextSplitSuppressed
+                            , activeMenu              = case ws.activeMenu of
+                                Just MenuHeader        | isNarrow -> Just MenuHeader
+                                Just MenuListBottom    | isNarrow -> Just MenuListBottom
+                                Just MenuEditorToolbar | isNarrow -> Just MenuEditorToolbar
+                                Just MenuWritingStats             -> Just MenuWritingStats
+                                _                                 -> Nothing
+                            }
+                SessionUnauthenticated form mTab menuOpen ->
+                    SessionUnauthenticated form mTab (isNarrow && menuOpen)
+                other -> other
+        in  ClientState { device = nextDev, session = nextSession }
     stAfter <- get
-    when (not isNarrow
-            && not stAfter.routing.initialRoutePending
-            && isNothing stAfter.routing.pendingDeepLinkDocId
-            && (isJust stAfter.selectedDocument || isNothing stAfter.openingDocumentId)
-            && shouldRenderListPane stAfter) $
-        ensureSidebarWorkspaceLoaded env
+    for_ (workspaceMaybe stAfter) $ \ wsAfter ->
+        when (not isNarrow
+                && not stAfter.device.routing.initialRoutePending
+                && isNothing stAfter.device.routing.pendingDeepLinkDocId
+                && (isJust wsAfter.activeEditor || isNothing wsAfter.openingDocumentId)
+                && shouldRenderListPane stAfter) $
+            ensureSidebarWorkspaceLoaded env
 
 -- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
 handleViewportCompactChanged :: Bool -> Effect () () ClientState ClientAction
 handleViewportCompactChanged isCompact =
     modify $ \ st ->
-        let (nextMode, nextSplitSuppressed)
-                | isCompact && st.editorViewMode == ModeSplit =
-                    (ModeEdit, True)
-                | otherwise =
-                    (st.editorViewMode, st.splitFallbackSuppressed)
-        in  st
-                { isCompactViewport       = isCompact
-                , isNarrowViewport        = st.isNarrowViewport || isCompact
-                , editorViewMode          = nextMode
-                , splitFallbackSuppressed = nextSplitSuppressed
+        let nextDev :: DeviceState
+            nextDev = st.device
+                { isCompactViewport = isCompact
+                , isNarrowViewport  = st.device.isNarrowViewport || isCompact
                 }
+        in  modifyWorkspace
+                (\ ws ->
+                    let (nextMode, nextSplitSuppressed)
+                            | isCompact && ws.editorViewMode == ModeSplit =
+                                (ModeEdit, True)
+                            | otherwise =
+                                (ws.editorViewMode, ws.splitFallbackSuppressed)
+                    in  ws
+                            { editorViewMode          = nextMode
+                            , splitFallbackSuppressed = nextSplitSuppressed
+                            }
+                )
+                (modifyDevice (const nextDev) st)
 
 -- | 'CoarsePointerChanged' アクションを処理する: 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
 handleCoarsePointerChanged :: Bool -> Effect () () ClientState ClientAction
 handleCoarsePointerChanged isCoarse =
-    modify (\ st -> st { hasCoarsePointer = isCoarse })
+    modifyDeviceM (\ d -> d { hasCoarsePointer = isCoarse })
 
 -- | 'PlatformDetected' アクションを処理する: 起動時のショートカット表記プラットフォーム判定結果通知
 handlePlatformDetected :: ClientEnv -> ShortcutPlatform -> Effect () () ClientState ClientAction
 handlePlatformDetected env platform = do
     modify $ \ st ->
         let knownCmdKeys :: Set (ExtensionId, CommandId)
-            knownCmdKeys = Set.fromList
-                [ (entry.metadata.extensionId, cmd.commandId)
-                | entry <- st.extRuntime.extensionCatalog
-                , cmd <- entry.commands
-                ]
-        in  st
-                { shortcutPlatform = platform
-                , customShortcuts  = sanitizeCustomShortcuts platform knownCmdKeys st.customShortcuts
-                , shortcutEditor   = st.shortcutEditor { pendingConflict = Nothing }
-                }
+            knownCmdKeys = knownExtensionCommandKeys st
+        in  modifyWorkspace
+                (\ ws -> ws
+                    { customShortcuts = sanitizeCustomShortcuts platform knownCmdKeys ws.customShortcuts
+                    , shortcutEditor  = ws.shortcutEditor { pendingConflict = Nothing }
+                    }
+                )
+                (modifyDevice (\ d -> d { shortcutPlatform = platform }) st)
     syncEditorShortcuts env
 
 -- | 'BrowserLocaleDetected' アクションを処理する: 起動時のブラウザ言語設定検出結果通知 (M70 Phase 3)
 handleBrowserLocaleDetected :: ResolvedLocale -> Effect () () ClientState ClientAction
 handleBrowserLocaleDetected detectedLocale =
-    modify (\ st -> st { browserLocale = detectedLocale })
+    modifyDeviceM (\ d -> d { browserLocale = detectedLocale })
 
 -- | 'SetThemeMode' アクションを処理する: 配色テーマの変更
 handleSetThemeMode :: ClientEnv -> ThemeMode -> Effect () () ClientState ClientAction
@@ -551,14 +582,14 @@ handleSetEditorFontSize env nextSize =
 -- | 'SetLayoutDensity' アクションを処理する: UI レイアウト密度 (自動・標準・コンパクト) の変更
 handleSetLayoutDensity :: ClientEnv -> LayoutDensity -> Effect () () ClientState ClientAction
 handleSetLayoutDensity env nextDensity = do
-    modify (\ s -> s { listFiltersExpandedOverride = Nothing })
+    modifyWorkspaceM (\ w -> w { listFiltersExpandedOverride = Nothing })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { layoutDensity = nextDensity })
 
 -- | 'SetMobileToolbarPosition' アクションを処理する: スマートフォン狭幅向け操作バー配置 (上部・下部右手・下部左手) の変更
 handleSetMobileToolbarPosition :: ClientEnv -> MobileToolbarPosition -> Effect () () ClientState ClientAction
 handleSetMobileToolbarPosition env nextPos = do
     when (nextPos == ToolbarTop) $
-        modify (\ s -> s { listBottomMenuOpen = False })
+        modifyWorkspaceM (\ w -> if w.activeMenu == Just MenuListBottom then w { activeMenu = Nothing } else w)
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { mobileToolbarPosition = nextPos })
 
 -- | 'SetShowInvisibles' アクションを処理する: エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
@@ -607,7 +638,7 @@ handleSetTypewriterScroll env enabled =
 -- | 'ToggleDesktopSidebar' アクションを処理する: デスクトップ広幅 (@>= 900px@) での文書一覧サイドバー折りたたみ／展開の切替
 handleToggleDesktopSidebar :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleDesktopSidebar env = do
-    modify (\ st -> st { openDocRowMenuId = Nothing })
+    modifyWorkspaceM (\ w -> case w.activeMenu of Just MenuDocRow{} -> w { activeMenu = Nothing }; _ -> w)
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { sidebarCollapsed = not ds.sidebarCollapsed })
     stAfter <- get
     when (shouldRenderListPane stAfter) $
@@ -665,19 +696,19 @@ handleSetIdleAutoSaveInterval :: ClientEnv -> IdleAutoSaveInterval -> Effect () 
 handleSetIdleAutoSaveInterval env interval = do
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { idleAutoSaveInterval = interval })
     stAfter <- get
-    let nextSeq :: ReqSeq IdleAutoSaveTag
-        nextSeq = nextReqSeq stAfter.draftCenter.idleAutoSaveSeq
-    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextSeq } })
-    case (idleAutoSaveIntervalMs interval, stAfter.selectedDocument) of
-        (Just delayVal, Just doc)
-            | isJust (currentUserProfile stAfter)
-                && not stAfter.isLoggingOut
-                && not (isTrashed doc)
-                && isCurrentDocumentDirty stAfter ->
-                io $ do
-                    env.delayMs delayVal
-                    pure (DisplayAct (IdleAutoSaveTimerFired stAfter.authSessionSeq nextSeq doc.id))
-        _ -> pure ()
+    for_ (workspaceMaybe stAfter) $ \ ws -> do
+        let nextSeq :: ReqSeq IdleAutoSaveTag
+            nextSeq = nextReqSeq ws.draftCenter.idleAutoSaveSeq
+        modifyWorkspaceM (\ w -> w { draftCenter = w.draftCenter { idleAutoSaveSeq = nextSeq } })
+        case (idleAutoSaveIntervalMs interval, ws.activeEditor) of
+            (Just delayVal, Just ed)
+                | not ws.isLoggingOut
+                    && not (isTrashed ed.selectedDoc)
+                    && isCurrentDocumentDirty stAfter ->
+                    io $ do
+                        env.delayMs delayVal
+                        pure (DisplayAct (IdleAutoSaveTimerFired stAfter.device.authSessionSeq nextSeq ed.selectedDoc.id))
+            _ -> pure ()
 
 -- | 'IdleAutoSaveTimerFired' アクションを処理する: オプトインのアイドル自動保存タイマー満了時に、
 -- 認証世代・タイマー世代・未保存変更・バリデーション・非ビジー状態をすべて確認したうえで自動保存を実行する (M68 Phase 2)。
@@ -685,39 +716,38 @@ handleSetIdleAutoSaveInterval env interval = do
 handleIdleAutoSaveTimerFired :: ClientEnv -> SessionSeq -> ReqSeq IdleAutoSaveTag -> DocumentId -> Effect () () ClientState ClientAction
 handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
     st <- get
-    let isBusy :: Bool
-        isBusy =
-            isJust st.savingDocument
-                || isJust st.mutatingDocumentId
-                || isJust st.restoringRevisionDoc
-                || isJust st.duplicatingDocId
-                || isJust st.syncingDocId
-                || st.isImportingDocument
-                || st.isCreatingDocument
-                || st.bulkTrash.isBulkTrashMutating
-                || st.bulkOrganize.isMutating
-                || hasBlockingModalOpen st
-                || st.exportModalOpen
-                || st.quickPalette.commandPaletteOpen
-    when (st.authSessionSeq == authSeq
-            && st.draftCenter.idleAutoSaveSeq == idleSeq
-            && st.displaySettings.device.idleAutoSaveInterval /= IdleAutoSaveOff
-            && isJust (currentUserProfile st)
-            && not st.isLoggingOut
-            && not (isSwrPending st)
-            && not isBusy) $
-        case st.selectedDocument of
-            Just doc
-                | doc.id == docId
-                    && not (isTrashed doc)
-                    && isCurrentDocumentDirty st ->
-                    case validateEditorDraft st.draft of
-                        Right _ ->
-                            let autoNote :: Maybe RevisionNote
-                                autoNote = either (const Nothing) Just (mkRevisionNote env.messages.diffUi.idleAutoSaveRevisionNote)
-                            in  triggerSaveCurrentDocumentWithRevisionMeta env autoNote Nothing
-                        Left _ -> pure ()
-            _ -> pure ()
+    for_ (workspaceMaybe st) $ \ ws -> do
+        let isBusy :: Bool
+            isBusy =
+                isJust ws.activeSave
+                    || isJust ws.mutatingDocumentId
+                    || isJust ws.restoringRevisionDoc
+                    || isJust ws.duplicatingDocId
+                    || isJust ws.syncingDocId
+                    || ws.isImportingDocument
+                    || ws.isCreatingDocument
+                    || ws.bulkTrash.isBulkTrashMutating
+                    || ws.bulkOrganize.isMutating
+                    || isJust ws.activeModal
+                    || isJust ws.activeConfirm
+        when (st.device.authSessionSeq == authSeq
+                && ws.draftCenter.idleAutoSaveSeq == idleSeq
+                && st.device.displaySettings.device.idleAutoSaveInterval /= IdleAutoSaveOff
+                && not ws.isLoggingOut
+                && not (isSwrPending st)
+                && not isBusy) $
+            case ws.activeEditor of
+                Just ed
+                    | ed.selectedDoc.id == docId
+                        && not (isTrashed ed.selectedDoc)
+                        && isCurrentDocumentDirty st ->
+                        case validateEditorDraft ed.draft of
+                            Right _ ->
+                                let autoNote :: Maybe RevisionNote
+                                    autoNote = either (const Nothing) Just (mkRevisionNote env.messages.diffUi.idleAutoSaveRevisionNote)
+                                in  triggerSaveCurrentDocumentWithRevisionMeta env autoNote Nothing
+                            Left _ -> pure ()
+                _ -> pure ()
 
 -- | 'ToggleZenMode' アクションを処理する: 集中（Zen）モードの切替
 handleToggleZenMode :: ClientEnv -> Effect () () ClientState ClientAction
@@ -732,7 +762,7 @@ handleToggleZenMode env = do
 -- | 'ExitZenMode' アクションを処理する: 集中（Zen）モードの解除
 handleExitZenMode :: ClientEnv -> Effect () () ClientState ClientAction
 handleExitZenMode env = do
-    modify (\ s -> s { zenModeActive = False })
+    modifyWorkspaceM (\ w -> w { zenModeActive = False })
     stAfter <- get
     when (shouldRenderListPane stAfter) $
         ensureSidebarWorkspaceLoaded env
@@ -749,60 +779,67 @@ handleCloseOutlinePanel = modify closeInspectorState
 handleJumpToOutlineHeading :: ClientEnv -> Int -> Text -> Effect () () ClientState ClientAction
 handleJumpToOutlineHeading env sourceLine anchorId = do
     st <- get
-    let canJump :: Bool
-        canJump =
-            if st.quickPalette.commandPaletteOpen
-                then isJust st.selectedDocument && st.draft.format == FormatMarkdown
-                else canToggleOutlinePanel st
-    when canJump $ do
-        let targetLine :: Int
-            targetLine = max 1 sourceLine
+    for_ (workspaceMaybe st) $ \ ws -> do
+        let canJump :: Bool
+            canJump =
+                if isCommandPaletteOpen st
+                    then maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+                    else canToggleOutlinePanel st
+        when canJump $ do
+            let targetLine :: Int
+                targetLine = max 1 sourceLine
 
-            shouldFocusEditor :: Bool
-            shouldFocusEditor =
-                st.editorViewMode /= ModePreview
-                    && not st.isNarrowViewport
-                    && not st.hasCoarsePointer
-                    && maybe False (not . isTrashed) st.selectedDocument
+                shouldFocusEditor :: Bool
+                shouldFocusEditor =
+                    ws.editorViewMode /= ModePreview
+                        && not st.device.isNarrowViewport
+                        && not st.device.hasCoarsePointer
+                        && maybe False (not . isTrashed . (.selectedDoc)) ws.activeEditor
 
-            previewBlocks :: [MarkdownBlock]
-            previewBlocks =
-                if st.previewCache.hasCachedPreview
-                    then map (.block) st.previewCache.cachedPreviewBlocks
-                    else map (.block) (parseMarkdownLocated (toText st.draft.body))
+                previewBlocks :: [MarkdownBlock]
+                previewBlocks =
+                    if ws.previewCache.hasCachedPreview
+                        then map (.block) ws.previewCache.cachedPreviewBlocks
+                        else map (.block) (parseMarkdownLocated (toText (activeDraftOrEmpty st).body))
 
-            shouldExpandPreview :: Bool
-            shouldExpandPreview =
-                st.editorViewMode /= ModeEdit
-                    && st.previewCache.previewRenderLimit < maxBound
-                    && not (Txt.null anchorId)
-                    && not (null (drop st.previewCache.previewRenderLimit previewBlocks))
-                    && not (hasHeadingAnchorInBlocks anchorId (take st.previewCache.previewRenderLimit previewBlocks))
-        modify $ \ s ->
-            let base :: ClientState
-                base =
-                    if s.quickPalette.commandPaletteOpen
-                        then
-                            let cleaned :: ClientState
-                                cleaned = closeSettingsModalStateIfIdle (resetQuickSwitcherSearchState s)
-                            in  cleaned
-                                    { quickPalette = cleaned.quickPalette
-                                        { commandPaletteOpen  = False
-                                        , commandPaletteQuery = ""
-                                        , paletteActiveIndex  = 0
-                                        }
-                                    , mobilePane          = PaneEditor
-                                    , revisionHistory     = resetRevisionHistory cleaned.revisionHistory
-                                    }
-                        else s
-            in  base
-                    { editorStats        = base.editorStats { cursorLine = targetLine, cursorCol = 1 }
-                    , previewCache = base.previewCache { previewRenderLimit = if shouldExpandPreview then maxBound else base.previewCache.previewRenderLimit }
-                    }
-        io_ $ do
-            env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
-            when (st.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
-                env.sendEditorCmd (CmdScrollPreviewToAnchor anchorId)
+                shouldExpandPreview :: Bool
+                shouldExpandPreview =
+                    ws.editorViewMode /= ModeEdit
+                        && ws.previewCache.previewRenderLimit < maxBound
+                        && not (Txt.null anchorId)
+                        && not (null (drop ws.previewCache.previewRenderLimit previewBlocks))
+                        && not (hasHeadingAnchorInBlocks anchorId (take ws.previewCache.previewRenderLimit previewBlocks))
+            modify $ \ s ->
+                let base :: ClientState
+                    base =
+                        if isCommandPaletteOpen s
+                            then
+                                let cleaned :: ClientState
+                                    cleaned = closeModalIf (== ModalCommandPalette) (resetQuickSwitcherSearchState s)
+                                in  modifyWorkspace
+                                        (\ w -> w
+                                            { quickPalette    = w.quickPalette
+                                                { commandPaletteQuery = ""
+                                                , paletteActiveIndex  = 0
+                                                }
+                                            , mobilePane      = PaneEditor
+                                            , revisionHistory = resetRevisionHistory w.revisionHistory
+                                            }
+                                        )
+                                        cleaned
+                            else s
+                in  modifyWorkspace
+                        (\ w -> w
+                            { previewCache = w.previewCache
+                                { previewRenderLimit = if shouldExpandPreview then maxBound else w.previewCache.previewRenderLimit
+                                }
+                            }
+                        )
+                        (mapActiveEditor (\ ed -> ed { editorStats = ed.editorStats { cursorLine = targetLine, cursorCol = 1 } }) base)
+            io_ $ do
+                env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
+                when (ws.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
+                    env.sendEditorCmd (CmdScrollPreviewToAnchor anchorId)
 
 -- | 'ToggleMdHelperBar' アクションを処理する: Markdown 入力補助バーの展開・折りたたみ切替
 handleToggleMdHelperBar :: ClientEnv -> Effect () () ClientState ClientAction
@@ -823,7 +860,7 @@ handleToggleExtQuickBar env = do
 -- | 'ToggleListFilters' アクションを処理する: 文書一覧サイドバーの詳細フィルタ・フォルダ階層ツリー領域の展開・折りたたみ切替
 handleToggleListFilters :: Effect () () ClientState ClientAction
 handleToggleListFilters =
-    modify (\ s -> s { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) })
+    modify (\ s -> modifyWorkspace (\ w -> w { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) }) s)
 
 -- | 'ToggleShortcutsModal' アクションを処理する: 統合設定モーダル（ショートカットタブ）を開閉する
 handleToggleShortcutsModal :: ClientEnv -> Effect () () ClientState ClientAction
@@ -874,17 +911,17 @@ handleCloseVersionInfoModal = closeSettingsModalIfIdle
 handleRefreshVersionInfo :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshVersionInfo env = do
     st <- get
-    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isRebuildingCache) $ do
+    when (isSettingsTabOpen SettingsTabAbout st && not st.device.versionInfo.isRebuildingCache) $ do
         let nextFetchSeq :: ReqSeq VersionFetchTag
-            nextFetchSeq = nextReqSeq st.versionInfo.fetchSeq
+            nextFetchSeq = nextReqSeq st.device.versionInfo.fetchSeq
 
             nextServerState :: ServerVersionLoadState
             nextServerState = determineServerVersionState st
 
             shouldFetchServer :: Bool
             shouldFetchServer = nextServerState == ServerVersionLoading
-        modify $ \ s -> s
-            { versionInfo = s.versionInfo
+        modifyDeviceM $ \ d -> d
+            { versionInfo = d.versionInfo
                 { serverState            = nextServerState
                 , isCheckingSw           = False
                 , swCheckOutcome         = Nothing
@@ -896,7 +933,7 @@ handleRefreshVersionInfo env = do
             }
         io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
         when shouldFetchServer $
-            withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+            withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.device.authSessionSeq nextFetchSeq) . fetchSystemVersion)
 
 -- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
 handleVersionDiagnosticsLoaded ::
@@ -906,19 +943,22 @@ handleVersionDiagnosticsLoaded ::
     -> Effect () () ClientState ClientAction
 handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
+        if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
             then
                 let nextSwStatus :: Ffi.ServiceWorkerStatus
                     nextSwStatus =
-                        if s.versionInfo.isCheckingSw || isJust s.versionInfo.swCheckOutcome
-                            then s.versionInfo.swStatus
+                        if s.device.versionInfo.isCheckingSw || isJust s.device.versionInfo.swCheckOutcome
+                            then s.device.versionInfo.swStatus
                             else swSt
-                in  s
-                        { versionInfo = s.versionInfo
-                            { clientBuildInfo = buildInfo
-                            , swStatus        = nextSwStatus
+                in  modifyDevice
+                        (\ d -> d
+                            { versionInfo = d.versionInfo
+                                { clientBuildInfo = buildInfo
+                                , swStatus        = nextSwStatus
+                                }
                             }
-                        }
+                        )
+                        s
             else s
 
 -- | 'ServerVersionLoadedResult' アクションを処理する: @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
@@ -931,25 +971,28 @@ handleServerVersionLoadedResult ::
 handleServerVersionLoadedResult env authSeq fSeq eRes =
     guardAuthResponse env authSeq eRes $
         modify $ \ s ->
-            if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
-                then s
-                    { versionInfo = s.versionInfo
-                        { serverState = case eRes of
-                            Right info -> ServerVersionLoaded info
-                            Left err   -> ServerVersionError (formatApiClientError env.messages err)
+            if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
+                then modifyDevice
+                    (\ d -> d
+                        { versionInfo = d.versionInfo
+                            { serverState = case eRes of
+                                Right info -> ServerVersionLoaded info
+                                Left err   -> ServerVersionError (formatApiClientError env.messages err)
+                            }
                         }
-                    }
+                    )
+                    s
                 else s
 
 -- | 'TriggerSwUpdateCheck' アクションを処理する: アプリ情報タブ内から手動で @registration.update()@ を実行する
 handleTriggerSwUpdateCheck :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSwUpdateCheck env = do
     st <- get
-    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
+    when (isSettingsTabOpen SettingsTabAbout st && not st.device.versionInfo.isCheckingSw && not st.device.versionInfo.isRebuildingCache) $ do
         let curFetchSeq :: ReqSeq VersionFetchTag
-            curFetchSeq = st.versionInfo.fetchSeq
-        modify $ \ s -> s
-            { versionInfo = s.versionInfo
+            curFetchSeq = st.device.versionInfo.fetchSeq
+        modifyDeviceM $ \ d -> d
+            { versionInfo = d.versionInfo
                 { isCheckingSw   = True
                 , swCheckOutcome = Nothing
                 }
@@ -960,23 +1003,26 @@ handleTriggerSwUpdateCheck env = do
 handleSwUpdateCheckCompleted :: ReqSeq VersionFetchTag -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
 handleSwUpdateCheckCompleted fSeq res =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
-            then s
-                { versionInfo = s.versionInfo
-                    { isCheckingSw   = False
-                    , swStatus       = res.status
-                    , swCheckOutcome = Just res.outcome
+        if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
+            then modifyDevice
+                (\ d -> d
+                    { versionInfo = d.versionInfo
+                        { isCheckingSw   = False
+                        , swStatus       = res.status
+                        , swCheckOutcome = Just res.outcome
+                        }
                     }
-                }
+                )
+                s
             else s
 
 -- | 'RequestRebuildAppCache' アクションを処理する: アプリ情報タブ内でキャッシュ再構築の確認ステップを開く
 handleRequestRebuildAppCache :: Effect () () ClientState ClientAction
 handleRequestRebuildAppCache = do
     st <- get
-    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $
-        modify $ \ s -> s
-            { versionInfo = s.versionInfo
+    when (isSettingsTabOpen SettingsTabAbout st && not st.device.versionInfo.isCheckingSw && not st.device.versionInfo.isRebuildingCache) $
+        modifyDeviceM $ \ d -> d
+            { versionInfo = d.versionInfo
                 { confirmingCacheRebuild = True
                 , cacheRebuildOutcome    = Nothing
                 }
@@ -985,8 +1031,8 @@ handleRequestRebuildAppCache = do
 -- | 'CancelRebuildAppCache' アクションを処理する: キャッシュ再構築の確認ステップをキャンセルする
 handleCancelRebuildAppCache :: Effect () () ClientState ClientAction
 handleCancelRebuildAppCache =
-    modify $ \ s -> s
-        { versionInfo = s.versionInfo { confirmingCacheRebuild = False }
+    modifyDeviceM $ \ d -> d
+        { versionInfo = d.versionInfo { confirmingCacheRebuild = False }
         }
 
 -- | 'ConfirmRebuildAppCache' アクションを処理する: キャッシュ再構築を確定し、SW 解除・キャッシュ消去・ページ再読み込みを実行する
@@ -995,23 +1041,23 @@ handleConfirmRebuildAppCache env = do
     st <- get
     when
         ( isSettingsTabOpen SettingsTabAbout st
-            && st.versionInfo.confirmingCacheRebuild
-            && not st.versionInfo.isCheckingSw
-            && not st.versionInfo.isRebuildingCache
+            && st.device.versionInfo.confirmingCacheRebuild
+            && not st.device.versionInfo.isCheckingSw
+            && not st.device.versionInfo.isRebuildingCache
         )
-        $ if st.networkStatus == NetworkOffline
+        $ if st.device.networkStatus == NetworkOffline
             then
-                modify $ \ s -> s
-                    { versionInfo = s.versionInfo
+                modifyDeviceM $ \ d -> d
+                    { versionInfo = d.versionInfo
                         { confirmingCacheRebuild = False
                         , cacheRebuildOutcome    = Just Ffi.CacheRebuildOffline
                         }
                     }
             else do
                 let curFetchSeq :: ReqSeq VersionFetchTag
-                    curFetchSeq = st.versionInfo.fetchSeq
-                modify $ \ s -> s
-                    { versionInfo = s.versionInfo
+                    curFetchSeq = st.device.versionInfo.fetchSeq
+                modifyDeviceM $ \ d -> d
+                    { versionInfo = d.versionInfo
                         { confirmingCacheRebuild = False
                         , isRebuildingCache      = True
                         , cacheRebuildOutcome    = Nothing
@@ -1023,377 +1069,383 @@ handleConfirmRebuildAppCache env = do
 handleAppCacheRebuildCompleted :: ReqSeq VersionFetchTag -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
 handleAppCacheRebuildCompleted fSeq res =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
-            then s
-                { versionInfo = s.versionInfo
-                    { isRebuildingCache      = False
-                    , confirmingCacheRebuild = False
-                    , cacheRebuildOutcome    = Just res.outcome
+        if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
+            then modifyDevice
+                (\ d -> d
+                    { versionInfo = d.versionInfo
+                        { isRebuildingCache      = False
+                        , confirmingCacheRebuild = False
+                        , cacheRebuildOutcome    = Just res.outcome
+                        }
                     }
-                }
+                )
+                s
             else s
 
 handleShortcutEditorOp :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
 handleShortcutEditorOp env op = do
     st <- get
-    let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
-        stopRecordingIfNeeded =
-            when (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+    for_ (workspaceMaybe st) $ \ ws -> do
+        let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
+            stopRecordingIfNeeded =
+                when (isJust ws.shortcutEditor.recordingTarget || ws.shortcutEditor.reverseLookupActive) $
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
 
-        commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
-        commitCustomMap nextCustom =
-            unless (isSwrPending st) $ do
-                modify $ \ s -> s
-                    { customShortcuts        = nextCustom
-                    , prefsSync = s.prefsSync { userPrefsMutationSeq   = nextReqSeq s.prefsSync.userPrefsMutationSeq }
-                    , shortcutsTransferError = Nothing
-                    , shortcutEditor         = s.shortcutEditor
-                        { recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , pendingConflict     = Nothing
-                        , validationError     = Nothing
-                        , confirmingResetAll  = False
+            commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
+            commitCustomMap nextCustom =
+                unless (isSwrPending st) $ do
+                    modifyWorkspaceM $ \ w -> w
+                        { customShortcuts        = nextCustom
+                        , prefsSync              = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
+                        , shortcutsTransferError = Nothing
+                        , shortcutEditor         = w.shortcutEditor
+                            { recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , pendingConflict     = Nothing
+                            , validationError     = Nothing
+                            , confirmingResetAll  = False
+                            }
                         }
-                    }
-                stopRecordingIfNeeded
-                persistCurrentUserPrefs env
-                syncEditorShortcuts env
-    case op of
-        OpToggleEditMode ->
-            when (isSettingsTabOpen SettingsTabShortcuts st && not (isSwrPending st)) $ do
-                let canEnter :: Bool
-                    canEnter = canCustomizeShortcuts st
+                    stopRecordingIfNeeded
+                    persistCurrentUserPrefs env
+                    syncEditorShortcuts env
+        case op of
+            OpToggleEditMode ->
+                when (isSettingsTabOpen SettingsTabShortcuts st && not (isSwrPending st)) $ do
+                    let canEnter :: Bool
+                        canEnter = canCustomizeShortcuts st
 
-                    nextEdit :: Bool
-                    nextEdit = not st.shortcutEditor.isEditMode && canEnter
-                modify $ \ s -> s
-                    { shortcutEditor         = s.shortcutEditor
-                        { isEditMode          = nextEdit
-                        , recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , pendingConflict     = Nothing
-                        , validationError     = Nothing
-                        , confirmingResetAll  = False
+                        nextEdit :: Bool
+                        nextEdit = not ws.shortcutEditor.isEditMode && canEnter
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor         = w.shortcutEditor
+                            { isEditMode          = nextEdit
+                            , recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , pendingConflict     = Nothing
+                            , validationError     = Nothing
+                            , confirmingResetAll  = False
+                            }
+                        , shortcutsTransferError = Nothing
                         }
-                    , shortcutsTransferError = Nothing
-                    }
-                stopRecordingIfNeeded
-        OpStartRecording target -> do
-            let canEdit :: Bool
-                canEdit = isSettingsTabOpen SettingsTabShortcuts st && canCustomizeShortcuts st
+                    stopRecordingIfNeeded
+            OpStartRecording target -> do
+                let canEdit :: Bool
+                    canEdit = isSettingsTabOpen SettingsTabShortcuts st && canCustomizeShortcuts st
 
-                knownTarget :: Bool
-                knownTarget = case target of
-                    TargetBuiltin{}             -> True
-                    TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
-                    TargetMacroSlot sid         -> isJust (findMacroSlot sid st.macroStore)
-            when (canEdit && knownTarget) $ do
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { isEditMode          = True
-                        , recordingTarget     = Just target
-                        , reverseLookupActive = False
-                        , pendingConflict     = Nothing
-                        , validationError     = Nothing
-                        , confirmingResetAll  = False
+                    knownTarget :: Bool
+                    knownTarget = case target of
+                        TargetBuiltin{}             -> True
+                        TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
+                        TargetMacroSlot sid         -> isJust (findMacroSlot sid ws.macroStore)
+                when (canEdit && knownTarget) $ do
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { isEditMode          = True
+                            , recordingTarget     = Just target
+                            , reverseLookupActive = False
+                            , pendingConflict     = Nothing
+                            , validationError     = Nothing
+                            , confirmingResetAll  = False
+                            }
+                        }
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+            OpCancelRecording ->
+                when (isJust ws.shortcutEditor.recordingTarget || ws.shortcutEditor.reverseLookupActive) $ do
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , validationError     = Nothing
+                            }
+                        }
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            OpConfirmConflict -> case ws.shortcutEditor.pendingConflict of
+                Nothing -> pure ()
+                Just pending ->
+                    if pending.conflictIsReset
+                        then commitCustomMap $ resetShortcutTarget
+                            st.device.shortcutPlatform
+                            ws.customShortcuts
+                            (knownExtensionCommandKeys st)
+                            pending.conflictTarget
+                        else commitCustomMap $ applyShortcutOverride
+                            st.device.shortcutPlatform
+                            ws.customShortcuts
+                            (knownExtensionCommandKeys st)
+                            pending.conflictTarget
+                            (OverrideChord pending.conflictChord)
+            OpCancelConflict ->
+                modifyWorkspaceM $ \ w -> w
+                    { shortcutEditor = w.shortcutEditor
+                        { pendingConflict = Nothing
+                        , validationError = Nothing
                         }
                     }
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
-        OpCancelRecording ->
-            when (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive) $ do
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , validationError     = Nothing
-                        }
-                    }
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-        OpConfirmConflict -> case st.shortcutEditor.pendingConflict of
-            Nothing -> pure ()
-            Just pending ->
-                if pending.conflictIsReset
-                    then commitCustomMap $ resetShortcutTarget
-                        st.shortcutPlatform
-                        st.customShortcuts
+            OpDisableTarget target ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $
+                    commitCustomMap $ applyShortcutOverride
+                        st.device.shortcutPlatform
+                        ws.customShortcuts
                         (knownExtensionCommandKeys st)
-                        pending.conflictTarget
-                    else commitCustomMap $ applyShortcutOverride
-                        st.shortcutPlatform
-                        st.customShortcuts
-                        (knownExtensionCommandKeys st)
-                        pending.conflictTarget
-                        (OverrideChord pending.conflictChord)
-        OpCancelConflict ->
-            modify $ \ s -> s
-                { shortcutEditor = s.shortcutEditor
-                    { pendingConflict = Nothing
-                    , validationError = Nothing
-                    }
-                }
-        OpDisableTarget target ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $
-                commitCustomMap $ applyShortcutOverride
-                    st.shortcutPlatform
-                    st.customShortcuts
-                    (knownExtensionCommandKeys st)
-                    target
-                    OverrideDisabled
-        OpResetTarget target ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $ do
-                let knownCmds :: Set (ExtensionId, CommandId)
-                    knownCmds = knownExtensionCommandKeys st
-
-                    conflicts :: [ShortcutTarget]
-                    conflicts = findResetConflicts st.shortcutPlatform st.customShortcuts knownCmds target
-                if null conflicts
-                    then commitCustomMap $ resetShortcutTarget
-                        st.shortcutPlatform
-                        st.customShortcuts
-                        knownCmds
                         target
-                    else do
-                        let mConflictChord :: Maybe KeyChord
-                            mConflictChord = case target of
-                                TargetExtension{} -> Nothing
-                                TargetMacroSlot{} -> Nothing
-                                TargetBuiltin scId ->
-                                    let defChords :: [KeyChord]
-                                        defChords = defaultKeyChords st.shortcutPlatform scId
+                        OverrideDisabled
+            OpResetTarget target ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $ do
+                    let knownCmds :: Set (ExtensionId, CommandId)
+                        knownCmds = knownExtensionCommandKeys st
 
-                                        colliding :: [KeyChord]
-                                        colliding =
-                                            [ ch
-                                            | ch <- defChords
-                                            , not (null (findConflictingTargets st.shortcutPlatform st.customShortcuts knownCmds target ch))
-                                            ]
-                                    in  case colliding <> defChords of
-                                            (ch : _) -> Just ch
-                                            []       -> Nothing
-                        case mConflictChord of
-                            Nothing ->
-                                commitCustomMap $ resetShortcutTarget
-                                    st.shortcutPlatform
-                                    st.customShortcuts
-                                    knownCmds
-                                    target
-                            Just chord -> do
-                                stopRecordingIfNeeded
-                                modify $ \ s -> s
-                                    { shortcutEditor = s.shortcutEditor
-                                        { recordingTarget     = Nothing
-                                        , reverseLookupActive = False
-                                        , pendingConflict     = Just PendingShortcutConflict
-                                            { conflictTarget     = target
-                                            , conflictChord      = chord
-                                            , conflictingTargets = conflicts
-                                            , conflictIsReset    = True
+                        conflicts :: [ShortcutTarget]
+                        conflicts = findResetConflicts st.device.shortcutPlatform ws.customShortcuts knownCmds target
+                    if null conflicts
+                        then commitCustomMap $ resetShortcutTarget
+                            st.device.shortcutPlatform
+                            ws.customShortcuts
+                            knownCmds
+                            target
+                        else do
+                            let mConflictChord :: Maybe KeyChord
+                                mConflictChord = case target of
+                                    TargetExtension{} -> Nothing
+                                    TargetMacroSlot{} -> Nothing
+                                    TargetBuiltin scId ->
+                                        let defChords :: [KeyChord]
+                                            defChords = defaultKeyChords st.device.shortcutPlatform scId
+
+                                            colliding :: [KeyChord]
+                                            colliding =
+                                                [ ch
+                                                | ch <- defChords
+                                                , not (null (findConflictingTargets st.device.shortcutPlatform ws.customShortcuts knownCmds target ch))
+                                                ]
+                                        in  case colliding <> defChords of
+                                                (ch : _) -> Just ch
+                                                []       -> Nothing
+                            case mConflictChord of
+                                Nothing ->
+                                    commitCustomMap $ resetShortcutTarget
+                                        st.device.shortcutPlatform
+                                        ws.customShortcuts
+                                        knownCmds
+                                        target
+                                Just chord -> do
+                                    stopRecordingIfNeeded
+                                    modifyWorkspaceM $ \ w -> w
+                                        { shortcutEditor = w.shortcutEditor
+                                            { recordingTarget     = Nothing
+                                            , reverseLookupActive = False
+                                            , pendingConflict     = Just PendingShortcutConflict
+                                                { conflictTarget     = target
+                                                , conflictChord      = chord
+                                                , conflictingTargets = conflicts
+                                                , conflictIsReset    = True
+                                                }
+                                            , validationError     = Nothing
+                                            , confirmingResetAll  = False
                                             }
-                                        , validationError     = Nothing
-                                        , confirmingResetAll  = False
                                         }
-                                    }
-        OpRequestResetAll ->
-            when (isSettingsTabOpen SettingsTabShortcuts st && not (Map.null st.customShortcuts)) $ do
-                stopRecordingIfNeeded
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , pendingConflict     = Nothing
-                        , validationError     = Nothing
-                        , confirmingResetAll  = True
+            OpRequestResetAll ->
+                when (isSettingsTabOpen SettingsTabShortcuts st && not (Map.null ws.customShortcuts)) $ do
+                    stopRecordingIfNeeded
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , pendingConflict     = Nothing
+                            , validationError     = Nothing
+                            , confirmingResetAll  = True
+                            }
+                        }
+            OpCancelResetAll ->
+                modifyWorkspaceM $ \ w -> w
+                    { shortcutEditor = w.shortcutEditor
+                        { confirmingResetAll = False
                         }
                     }
-        OpCancelResetAll ->
-            modify $ \ s -> s
-                { shortcutEditor = s.shortcutEditor
-                    { confirmingResetAll = False
-                    }
-                }
-        OpResetAll ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) (commitCustomMap Map.empty)
-        OpExportShortcutsJson ->
-            when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
-                let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
+            OpResetAll ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) (commitCustomMap Map.empty)
+            OpExportShortcutsJson ->
+                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut) $ do
+                    let seqNo :: SessionSeq
+                        seqNo = st.device.authSessionSeq
 
-                    customSnapshot :: CustomShortcutMap
-                    customSnapshot = st.customShortcuts
-                modify $ \ s -> s
-                    { shortcutsTransferError = Nothing
-                    , shortcutEditor         = s.shortcutEditor
-                        { recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , confirmingResetAll  = False
-                        }
-                    }
-                stopRecordingIfNeeded
-                io $ do
-                    now <- env.getCurrentUtcTime
-                    ShortcutEditorAct . ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
-        OpImportShortcutsJson ->
-            when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
-                let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { recordingTarget     = Nothing
-                        , reverseLookupActive = False
-                        , confirmingResetAll  = False
-                        }
-                    }
-                stopRecordingIfNeeded
-                io (ShortcutEditorAct . ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
-        OpUpdateSearchQuery rawQ ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { searchQuery = Txt.take 128 rawQ
-                        }
-                    }
-        OpToggleModifiedOnly ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { modifiedOnly = not s.shortcutEditor.modifiedOnly
-                        }
-                    }
-        OpToggleReverseLookup ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $
-                if st.shortcutEditor.reverseLookupActive
-                    then do
-                        modify $ \ s -> s
-                            { shortcutEditor = s.shortcutEditor
-                                { reverseLookupActive = False
-                                , validationError     = Nothing
-                                }
+                        customSnapshot :: CustomShortcutMap
+                        customSnapshot = ws.customShortcuts
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutsTransferError = Nothing
+                        , shortcutEditor         = w.shortcutEditor
+                            { recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , confirmingResetAll  = False
                             }
-                        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-                    else when (canCustomizeShortcuts st) $ do
-                        modify $ \ s -> s
-                            { shortcutEditor = s.shortcutEditor
-                                { recordingTarget     = Nothing
-                                , reverseLookupActive = True
-                                , pendingConflict     = Nothing
-                                , validationError     = Nothing
-                                , confirmingResetAll  = False
-                                }
+                        }
+                    stopRecordingIfNeeded
+                    io $ do
+                        now <- env.getCurrentUtcTime
+                        ShortcutEditorAct . ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
+            OpImportShortcutsJson ->
+                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut) $ do
+                    let seqNo :: SessionSeq
+                        seqNo = st.device.authSessionSeq
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { recordingTarget     = Nothing
+                            , reverseLookupActive = False
+                            , confirmingResetAll  = False
                             }
-                        io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
-        OpClearReverseLookup ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $ do
-                let wasWaiting :: Bool
-                    wasWaiting = st.shortcutEditor.reverseLookupActive
-                modify $ \ s -> s
-                    { shortcutEditor = s.shortcutEditor
-                        { reverseLookupActive = False
-                        , reverseLookupChord  = Nothing
-                        , validationError     = Nothing
                         }
-                    }
-                when wasWaiting (io_ (env.sendEditorCmd (CmdSetShortcutRecording False)))
-        OpEnableTouchKeyboardCustomize ->
-            when (isSettingsTabOpen SettingsTabShortcuts st) $
-                modify $ \ s -> s
-                    { hasExternalKeyboard = True
-                    , shortcutEditor      = s.shortcutEditor
-                        { isEditMode = True
+                    stopRecordingIfNeeded
+                    io (ShortcutEditorAct . ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+            OpUpdateSearchQuery rawQ ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { searchQuery = Txt.take 128 rawQ
+                            }
                         }
-                    }
-        ShortcutsJsonExported seqNo res ->
-            handleShortcutsJsonExported env seqNo res
-        ShortcutsJsonFilePicked seqNo pickRes ->
-            handleShortcutsJsonFilePicked env seqNo pickRes
+            OpToggleModifiedOnly ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { modifiedOnly = not w.shortcutEditor.modifiedOnly
+                            }
+                        }
+            OpToggleReverseLookup ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $
+                    if ws.shortcutEditor.reverseLookupActive
+                        then do
+                            modifyWorkspaceM $ \ w -> w
+                                { shortcutEditor = w.shortcutEditor
+                                    { reverseLookupActive = False
+                                    , validationError     = Nothing
+                                    }
+                                }
+                            io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                        else when (canCustomizeShortcuts st) $ do
+                            modifyWorkspaceM $ \ w -> w
+                                { shortcutEditor = w.shortcutEditor
+                                    { recordingTarget     = Nothing
+                                    , reverseLookupActive = True
+                                    , pendingConflict     = Nothing
+                                    , validationError     = Nothing
+                                    , confirmingResetAll  = False
+                                    }
+                                }
+                            io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
+            OpClearReverseLookup ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $ do
+                    let wasWaiting :: Bool
+                        wasWaiting = ws.shortcutEditor.reverseLookupActive
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutEditor = w.shortcutEditor
+                            { reverseLookupActive = False
+                            , reverseLookupChord  = Nothing
+                            , validationError     = Nothing
+                            }
+                        }
+                    when wasWaiting (io_ (env.sendEditorCmd (CmdSetShortcutRecording False)))
+            OpEnableTouchKeyboardCustomize ->
+                when (isSettingsTabOpen SettingsTabShortcuts st) $
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { hasExternalKeyboard = True }
+                        , w { shortcutEditor = w.shortcutEditor { isEditMode = True } }
+                        )
+            ShortcutsJsonExported seqNo res ->
+                handleShortcutsJsonExported env seqNo res
+            ShortcutsJsonFilePicked seqNo pickRes ->
+                handleShortcutsJsonFilePicked env seqNo pickRes
 
 handleShortcutsJsonExported :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
 handleShortcutsJsonExported env seqNo res = do
     st <- get
-    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $ case res of
+    when (st.device.authSessionSeq == seqNo && isWorkspaceSession st) $ case res of
         Right () ->
-            modify $ \ s -> setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported s
-                { shortcutsTransferError = Nothing }
+            modify $ setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported
+                . modifyWorkspace (\ w -> w { shortcutsTransferError = Nothing })
         Left errTxt ->
             when (isSettingsTabOpen SettingsTabShortcuts st) $
-                modify $ \ s -> s
+                modifyWorkspaceM $ \ w -> w
                     { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") }
 
 handleShortcutsJsonFilePicked :: ClientEnv -> SessionSeq -> FilePickResult -> Effect () () ClientState ClientAction
 handleShortcutsJsonFilePicked env seqNo pickRes = do
     st <- get
-    when (st.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st)) $
-        case pickRes of
-            FilePickCancelled -> pure ()
-            FilePickError importErr ->
-                modify $ \ s -> s
-                    { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
-                    , shortcutEditor         = s.shortcutEditor
-                        { pendingConflict    = Nothing
-                        , confirmingResetAll = False
+    for_ (workspaceMaybe st) $ \ ws ->
+        when (st.device.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut && not (isSwrPending st)) $
+            case pickRes of
+                FilePickCancelled -> pure ()
+                FilePickError importErr ->
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
+                        , shortcutEditor         = w.shortcutEditor
+                            { pendingConflict    = Nothing
+                            , confirmingResetAll = False
+                            }
                         }
-                    }
-            FilePickSelectedMany [] (firstErr : _) ->
-                modify $ \ s -> s
-                    { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
-                    , shortcutEditor         = s.shortcutEditor
-                        { pendingConflict    = Nothing
-                        , confirmingResetAll = False
+                FilePickSelectedMany [] (firstErr : _) ->
+                    modifyWorkspaceM $ \ w -> w
+                        { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
+                        , shortcutEditor         = w.shortcutEditor
+                            { pendingConflict    = Nothing
+                            , confirmingResetAll = False
+                            }
                         }
-                    }
-            FilePickSelectedMany [] [] -> pure ()
-            FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
-            FilePickSelected imported ->
-                applyImportedShortcutsFile env imported.content
-            FilePickSelectedMany (imported : _) _ ->
-                applyImportedShortcutsFile env imported.content
+                FilePickSelectedMany [] [] -> pure ()
+                FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
+                FilePickSelected imported ->
+                    applyImportedShortcutsFile env imported.content
+                FilePickSelectedMany (imported : _) _ ->
+                    applyImportedShortcutsFile env imported.content
 
 applyImportedShortcutsFile :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 applyImportedShortcutsFile env rawContent = do
     st <- get
-    let pUi :: PrefsSyncUiMessages
-        pUi = env.messages.prefsSyncUi
-    case parseShortcutsImportJson st.shortcutPlatform (knownExtensionCommandKeys st) rawContent of
-        Left err ->
-            modify $ \ s -> s
-                { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
-                , shortcutEditor         = s.shortcutEditor
-                    { pendingConflict    = Nothing
-                    , confirmingResetAll = False
+    for_ (workspaceMaybe st) $ \ ws -> do
+        let pUi :: PrefsSyncUiMessages
+            pUi = env.messages.prefsSyncUi
+        case parseShortcutsImportJson st.device.shortcutPlatform (knownExtensionCommandKeys st) rawContent of
+            Left err ->
+                modifyWorkspaceM $ \ w -> w
+                    { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
+                    , shortcutEditor         = w.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
+                        }
                     }
-                }
-        Right res -> do
-            when (isJust st.shortcutEditor.recordingTarget) $
-                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-            let skippedNote :: Text
-                skippedNote
-                    | res.skippedCount <= 0 = ""
-                    | otherwise =
-                        pUi.noticeShortcutsSkippedPrefix
-                            <> Txt.pack (show res.skippedCount)
-                            <> pUi.noticeShortcutsSkippedSuffix
+            Right res -> do
+                when (isJust ws.shortcutEditor.recordingTarget) $
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                let skippedNote :: Text
+                    skippedNote
+                        | res.skippedCount <= 0 = ""
+                        | otherwise =
+                            pUi.noticeShortcutsSkippedPrefix
+                                <> Txt.pack (show res.skippedCount)
+                                <> pUi.noticeShortcutsSkippedSuffix
 
-                noticeMsg :: Text
-                noticeMsg
-                    | res.rawEntryCount == 0 = pUi.noticeShortcutsImportedDefault
-                    | otherwise =
-                        pUi.noticeShortcutsImportedPrefix
-                            <> Txt.pack (show res.appliedCount)
-                            <> pUi.noticeShortcutsImportedSuffix
-                            <> skippedNote
-            modify $ \ s -> setAutoDismissNotice noticeMsg s
-                { customShortcuts        = res.importedShortcuts
-                , prefsSync              = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq }
-                , shortcutsTransferError = Nothing
-                , shortcutEditor         = s.shortcutEditor
-                    { recordingTarget    = Nothing
-                    , pendingConflict    = Nothing
-                    , validationError    = Nothing
-                    , confirmingResetAll = False
-                    }
-                }
-            persistCurrentUserPrefs env
-            syncEditorShortcuts env
+                    noticeMsg :: Text
+                    noticeMsg
+                        | res.rawEntryCount == 0 = pUi.noticeShortcutsImportedDefault
+                        | otherwise =
+                            pUi.noticeShortcutsImportedPrefix
+                                <> Txt.pack (show res.appliedCount)
+                                <> pUi.noticeShortcutsImportedSuffix
+                                <> skippedNote
+                modify $ setAutoDismissNotice noticeMsg . modifyWorkspace
+                    (\ w -> w
+                        { customShortcuts        = res.importedShortcuts
+                        , prefsSync              = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
+                        , shortcutsTransferError = Nothing
+                        , shortcutEditor         = w.shortcutEditor
+                            { recordingTarget    = Nothing
+                            , pendingConflict    = Nothing
+                            , validationError    = Nothing
+                            , confirmingResetAll = False
+                            }
+                        }
+                    )
+                persistCurrentUserPrefs env
+                syncEditorShortcuts env
 
 -- | 表示設定・設定モーダル・インスペクタ・メニュー・集中モード・アウトライン・トースト通知のサブアクションを処理する。
 handleDisplayAction :: ClientEnv -> DisplayAction -> Effect () () ClientState ClientAction

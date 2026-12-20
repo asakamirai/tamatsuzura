@@ -48,24 +48,46 @@ import           TamaTsuzura.Client.Routing
     , buildShareAbsoluteUrl
     )
 import           TamaTsuzura.Client.State
-    ( AuthState(..)
+    ( ActiveEditor(..)
+    , ActiveModal(..)
     , ClientEnv(..)
     , ClientState(..)
+    , DeviceState(..)
     , DocumentShareModalState(..)
+    , PriorSessionAuth(..)
+    , PublicPasscodeGate(..)
+    , PublicSharePhase(..)
     , PublicShareViewState(..)
+    , SecretText(..)
+    , SessionState(..)
     , ShareExpiryPreset(..)
-    , currentAuthSession
-    , resetDocumentShareModalState
+    , WorkspaceState(..)
+    , advanceResetCountersFrom
+    , authModeSession
+    , closeDocumentShareModal
+    , closeOverflowMenusOnly
+    , emptyPublicPasscodeGate
+    , isSecretEmpty
+    , isShareModalOpen
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
+    , publicShareViewMaybe
+    , workspaceMaybe
+    , workspaceWithMode
     , RoutingState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( hasBlockingModalOpen
     , isSwrPending
+    , resetWorkspaceForAuthenticated
+    , resetWorkspaceForOfflineCached
     , setAutoDismissNotice
     )
 import           TamaTsuzura.Client.Update.Core
     ( enterPublicShareRoute
     , guardAuthResponse
+    , modifyWorkspaceM
     , syncBrowserUrl
     , withAuthedApi
     )
@@ -97,88 +119,93 @@ handleShareAction :: ClientEnv -> ShareAction -> Effect () () ClientState Client
 handleShareAction env act = case act of
     ShareActOpenModal -> handleOpenShareModal env
     ShareActCloseModal -> handleCloseShareModal
-    ShareActOriginLoaded seqNo originTxt ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && s.shareModal.shareFetchSeq == seqNo
-                then s { shareModal = s.shareModal { shareOriginUrl = originTxt } }
-                else s
+    ShareActOriginLoaded authSeq seqNo originTxt -> do
+        st <- get
+        when (st.device.authSessionSeq == authSeq) $
+            modifyWorkspaceM $ \ ws ->
+                if ws.activeModal == Just ModalShare && ws.shareModal.shareFetchSeq == seqNo
+                    then ws { shareModal = ws.shareModal { shareOriginUrl = originTxt } }
+                    else ws
     ShareActStatusLoaded authSeq seqNo docId eRes ->
         handleShareStatusLoaded env authSeq seqNo docId eRes
     ShareActSelectExpiry preset ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && not s.shareModal.shareSubmitting
-                then s { shareModal = s.shareModal { shareExpiryPreset = preset, shareModalError = Nothing, shareCopiedNotice = False } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting
+                then ws { shareModal = ws.shareModal { shareExpiryPreset = preset, shareModalError = Nothing, shareCopiedNotice = False } }
+                else ws
     ShareActInputPasscode raw ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && not s.shareModal.shareSubmitting
-                then s
-                    { shareModal = s.shareModal
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting
+                then ws
+                    { shareModal = ws.shareModal
                         { sharePasscodeInput = raw
-                        , shareClearPasscode = Txt.null raw && s.shareModal.shareClearPasscode
+                        , shareClearPasscode = isSecretEmpty raw && ws.shareModal.shareClearPasscode
                         , shareModalError    = Nothing
                         }
                     }
-                else s
+                else ws
     ShareActTogglePasscodeVisibility ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen
-                then s { shareModal = s.shareModal { shareShowPasscode = not s.shareModal.shareShowPasscode } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare
+                then ws { shareModal = ws.shareModal { shareShowPasscode = not ws.shareModal.shareShowPasscode } }
+                else ws
     ShareActToggleClearPasscode flag ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && not s.shareModal.shareSubmitting
-                then s
-                    { shareModal = s.shareModal
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting
+                then ws
+                    { shareModal = ws.shareModal
                         { shareClearPasscode = flag
-                        , sharePasscodeInput = if flag then "" else s.shareModal.sharePasscodeInput
+                        , sharePasscodeInput = if flag then "" else ws.shareModal.sharePasscodeInput
                         , shareModalError    = Nothing
                         }
                     }
-                else s
+                else ws
     ShareActSubmit ->
         submitShareMutation env False
     ShareActRequestRotate ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && not s.shareModal.shareSubmitting && not s.shareModal.shareLoading
-                then s { shareModal = s.shareModal { shareConfirmRotate = True, shareConfirmStop = False, shareModalError = Nothing } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting && not ws.shareModal.shareLoading
+                then ws { shareModal = ws.shareModal { shareConfirmRotate = True, shareConfirmStop = False, shareModalError = Nothing } }
+                else ws
     ShareActCancelRotate ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen
-                then s { shareModal = s.shareModal { shareConfirmRotate = False } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare
+                then ws { shareModal = ws.shareModal { shareConfirmRotate = False } }
+                else ws
     ShareActConfirmRotate ->
         submitShareMutation env True
     ShareActSaved authSeq seqNo docId wasRotate eRes ->
         handleShareSaved env authSeq seqNo docId wasRotate eRes
     ShareActRequestStop ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen && not s.shareModal.shareSubmitting && not s.shareModal.shareLoading
-                then s { shareModal = s.shareModal { shareConfirmStop = True, shareConfirmRotate = False, shareModalError = Nothing } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting && not ws.shareModal.shareLoading
+                then ws { shareModal = ws.shareModal { shareConfirmStop = True, shareConfirmRotate = False, shareModalError = Nothing } }
+                else ws
     ShareActCancelStop ->
-        modify $ \ s ->
-            if s.shareModal.shareModalOpen
-                then s { shareModal = s.shareModal { shareConfirmStop = False } }
-                else s
+        modifyWorkspaceM $ \ ws ->
+            if ws.activeModal == Just ModalShare
+                then ws { shareModal = ws.shareModal { shareConfirmStop = False } }
+                else ws
     ShareActConfirmStop ->
         handleConfirmStopShare env
     ShareActDeleted authSeq seqNo docId eRes ->
         handleShareDeleted env authSeq seqNo docId eRes
     ShareActCopyUrl ->
         handleCopyShareUrl env
-    ShareActUrlCopied seqNo eRes ->
-        handleShareUrlCopied env seqNo eRes
+    ShareActUrlCopied authSeq seqNo eRes ->
+        handleShareUrlCopied env authSeq seqNo eRes
     ShareActPublicLoaded seqNo tok eRes ->
         handlePublicLoaded env seqNo tok eRes
     ShareActPublicInputPasscode raw ->
-        modifyPublicShare $ \ pv ->
-            if pv.pubShareUnlocking
-                then pv
-                else pv { pubSharePasscodeInput = raw, pubShareUnlockError = Nothing }
+        modifyPublicShare $ \ pv -> case pv.pubSharePhase of
+            PublicSharePasscodeLocked gate | not gate.isUnlocking ->
+                pv { pubSharePhase = PublicSharePasscodeLocked gate { passcodeInput = raw, unlockError = Nothing } }
+            _ -> pv
     ShareActPublicTogglePasscodeVisibility ->
-        modifyPublicShare $ \ pv -> pv { pubShareShowPasscode = not pv.pubShareShowPasscode }
+        modifyPublicShare $ \ pv -> case pv.pubSharePhase of
+            PublicSharePasscodeLocked gate ->
+                pv { pubSharePhase = PublicSharePasscodeLocked gate { showPasscode = not gate.showPasscode } }
+            _ -> pv
     ShareActPublicSubmitUnlock ->
         handlePublicSubmitUnlock env
     ShareActPublicUnlocked seqNo tok eRes ->
@@ -192,8 +219,8 @@ handleShareAction env act = case act of
             in  pv { pubShareWritingDirection = nextDir }
     ShareActPublicRetry -> do
         st <- get
-        case st.publicShareView of
-            Just pv | Just tok <- pv.pubShareToken, not pv.pubShareLoading ->
+        case publicShareViewMaybe st of
+            Just pv | Just tok <- pv.pubShareToken, pv.pubSharePhase /= PublicShareLoading ->
                 enterPublicShareRoute env tok
             _ -> pure ()
     ShareActPublicExit ->
@@ -202,55 +229,65 @@ handleShareAction env act = case act of
 handleOpenShareModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenShareModal env = do
     st <- get
-    when (not st.isLoggingOut && not (isSwrPending st) && (not (hasBlockingModalOpen st) || st.shareModal.shareModalOpen)) $
-        case st.selectedDocument of
-            Nothing -> pure ()
-            Just doc
-                | isTrashed doc ->
-                    modify (\ s -> s { toolbarMenuOpen = False, lastError = Just env.messages.shareUi.errShareTrashedDocument })
-                | isLocalDocumentId doc.id || st.networkStatus /= NetworkOnline ->
-                    modify (\ s -> s { toolbarMenuOpen = False, lastError = Just env.messages.shareUi.errShareRequiresOnline })
-                | otherwise ->
-                    case currentAuthSession st of
-                        Nothing ->
-                            modify (\ s -> s { toolbarMenuOpen = False, lastError = Just env.messages.shareUi.errShareRequiresOnline })
-                        Just _ -> do
-                            let nextSeq :: ReqSeq ShareFetchTag
-                                nextSeq = nextReqSeq st.shareModal.shareFetchSeq
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | not ws.isLoggingOut && not (isSwrPending st) && (not (hasBlockingModalOpen st) || isShareModalOpen st) ->
+                case ws.activeEditor of
+                    Nothing -> pure ()
+                    Just ed
+                        | isTrashed ed.selectedDoc ->
+                            modify (modifyDevice (\ d -> d { lastError = Just env.messages.shareUi.errShareTrashedDocument }) . closeOverflowMenusOnly)
+                        | isLocalDocumentId ed.selectedDoc.id || st.device.networkStatus /= NetworkOnline ->
+                            modify (modifyDevice (\ d -> d { lastError = Just env.messages.shareUi.errShareRequiresOnline }) . closeOverflowMenusOnly)
+                        | otherwise ->
+                            case authModeSession mode of
+                                Nothing ->
+                                    modify (modifyDevice (\ d -> d { lastError = Just env.messages.shareUi.errShareRequiresOnline }) . closeOverflowMenusOnly)
+                                Just _ -> do
+                                    let doc = ed.selectedDoc
+                                        nextSeq :: ReqSeq ShareFetchTag
+                                        nextSeq = nextReqSeq ws.shareModal.shareFetchSeq
 
-                                authSeq :: SessionSeq
-                                authSeq = st.authSessionSeq
-                            modify $ \ s -> s
-                                { toolbarMenuOpen = False
-                                , headerMenuOpen  = False
-                                , lastError       = Nothing
-                                , shareModal      = DocumentShareModalState
-                                    { shareModalOpen      = True
-                                    , shareDocId          = Just doc.id
-                                    , shareDocTitle       = toText doc.title
-                                    , shareFetchSeq       = nextSeq
-                                    , shareLoading        = True
-                                    , shareSubmitting     = False
-                                    , shareStatus         = Nothing
-                                    , shareOriginUrl      = s.shareModal.shareOriginUrl
-                                    , shareExpiryPreset   = ShareExpiryNever
-                                    , sharePasscodeInput  = ""
-                                    , shareShowPasscode   = False
-                                    , shareClearPasscode  = False
-                                    , shareConfirmRotate  = False
-                                    , shareConfirmStop    = False
-                                    , shareModalError     = Nothing
-                                    , shareCopiedNotice   = False
-                                    }
-                                }
-                            io (ShareAct . ShareActOriginLoaded nextSeq <$> env.readLocationOrigin)
-                            withAuthedApi env (\ api -> ShareAct . ShareActStatusLoaded authSeq nextSeq doc.id <$> getDocumentShare api doc.id)
+                                        authSeq :: SessionSeq
+                                        authSeq = st.device.authSessionSeq
+                                    modify $ \ s ->
+                                        modifyWorkspaceWithDevice
+                                            (\ d w ->
+                                                ( d { lastError = Nothing }
+                                                , w
+                                                    { activeModal = Just ModalShare
+                                                    , shareModal  = DocumentShareModalState
+                                                        { shareDocId          = Just doc.id
+                                                        , shareDocTitle       = toText doc.title
+                                                        , shareFetchSeq       = nextSeq
+                                                        , shareLoading        = True
+                                                        , shareSubmitting     = False
+                                                        , shareStatus         = Nothing
+                                                        , shareOriginUrl      = w.shareModal.shareOriginUrl
+                                                        , shareExpiryPreset   = ShareExpiryNever
+                                                        , sharePasscodeInput  = ""
+                                                        , shareShowPasscode   = False
+                                                        , shareClearPasscode  = False
+                                                        , shareConfirmRotate  = False
+                                                        , shareConfirmStop    = False
+                                                        , shareModalError     = Nothing
+                                                        , shareCopiedNotice   = False
+                                                        }
+                                                    }
+                                                )
+                                            )
+                                            (closeOverflowMenusOnly s)
+                                    io (ShareAct . ShareActOriginLoaded authSeq nextSeq <$> env.readLocationOrigin)
+                                    withAuthedApi env (\ api -> ShareAct . ShareActStatusLoaded authSeq nextSeq doc.id <$> getDocumentShare api doc.id)
+        _ -> pure ()
 
 handleCloseShareModal :: Effect () () ClientState ClientAction
 handleCloseShareModal = do
     st <- get
-    when (st.shareModal.shareModalOpen && not st.shareModal.shareSubmitting) $
-        modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
+    case workspaceMaybe st of
+        Just ws | ws.activeModal == Just ModalShare && not ws.shareModal.shareSubmitting ->
+            modify closeDocumentShareModal
+        _ -> pure ()
 
 handleShareStatusLoaded ::
        ClientEnv
@@ -262,79 +299,84 @@ handleShareStatusLoaded ::
 handleShareStatusLoaded env authSeq seqNo docId eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
-        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-            case eRes of
-                Right statusRes ->
-                    modify $ \ s -> s
-                        { shareModal = s.shareModal
-                            { shareLoading      = False
-                            , shareStatus       = Just statusRes
-                            , shareExpiryPreset = defaultPresetForStatus statusRes
-                            , shareModalError   = Nothing
+        case workspaceMaybe st of
+            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.shareFetchSeq == seqNo && ws.shareModal.shareDocId == Just docId ->
+                case eRes of
+                    Right statusRes ->
+                        modifyWorkspaceM $ \ w -> w
+                            { shareModal = w.shareModal
+                                { shareLoading      = False
+                                , shareStatus       = Just statusRes
+                                , shareExpiryPreset = defaultPresetForStatus statusRes
+                                , shareModalError   = Nothing
+                                }
                             }
-                        }
-                Left err ->
-                    modify $ \ s -> s
-                        { shareModal = s.shareModal
-                            { shareLoading    = False
-                            , shareModalError = Just (formatApiClientError env.messages err)
+                    Left err ->
+                        modifyWorkspaceM $ \ w -> w
+                            { shareModal = w.shareModal
+                                { shareLoading    = False
+                                , shareModalError = Just (formatApiClientError env.messages err)
+                                }
                             }
-                        }
+            _ -> pure ()
 
 submitShareMutation :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 submitShareMutation env doRotate = do
     st <- get
-    let sm :: DocumentShareModalState
-        sm = st.shareModal
-    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
-        case (currentAuthSession st, sm.shareDocId) of
-            (Just session, Just docId)
-                | st.networkStatus /= NetworkOnline ->
-                    modify (\ s -> s { shareModal = s.shareModal { shareModalError = Just env.messages.shareUi.errShareRequiresOnline, shareConfirmRotate = False } })
-                | otherwise ->
-                    case parseOptionalNewPasscode sm.sharePasscodeInput of
-                        Left errMsg ->
-                            modify (\ s -> s { shareModal = s.shareModal { shareModalError = Just errMsg, shareConfirmRotate = False } })
-                        Right mPasscode -> do
-                            let authSeq :: SessionSeq
-                                authSeq = st.authSessionSeq
+    case workspaceWithMode st of
+        Just (mode, ws) ->
+            let sm :: DocumentShareModalState
+                sm = ws.shareModal
+            in  when (ws.activeModal == Just ModalShare && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
+                    case (authModeSession mode, sm.shareDocId) of
+                        (Just session, Just docId)
+                            | st.device.networkStatus /= NetworkOnline ->
+                                modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { shareModalError = Just env.messages.shareUi.errShareRequiresOnline, shareConfirmRotate = False } })
+                            | otherwise ->
+                                case parseOptionalNewPasscode sm.sharePasscodeInput.unWrap of
+                                    Left errMsg ->
+                                        modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { shareModalError = Just errMsg, shareConfirmRotate = False } })
+                                    Right mPasscode -> do
+                                        let authSeq :: SessionSeq
+                                            authSeq = st.device.authSessionSeq
 
-                                reqSeq :: ReqSeq ShareFetchTag
-                                reqSeq = sm.shareFetchSeq
+                                            reqSeq :: ReqSeq ShareFetchTag
+                                            reqSeq = sm.shareFetchSeq
 
-                                existingExpires :: Maybe UTCTime
-                                existingExpires = sm.shareStatus >>= (.share) >>= (.expiresAt)
+                                            existingExpires :: Maybe UTCTime
+                                            existingExpires = sm.shareStatus >>= (.share) >>= (.expiresAt)
 
-                                chosenPreset :: ShareExpiryPreset
-                                chosenPreset = sm.shareExpiryPreset
+                                            chosenPreset :: ShareExpiryPreset
+                                            chosenPreset = sm.shareExpiryPreset
 
-                                passcodeUpd :: SharePasscodeUpdate SharePasscode
-                                passcodeUpd = case mPasscode of
-                                    Just pc -> SetPasscode pc
-                                    Nothing -> if sm.shareClearPasscode then ClearPasscode else KeepPasscode
-                            modify $ \ s -> s
-                                { shareModal = s.shareModal
-                                    { shareSubmitting    = True
-                                    , shareShowPasscode  = False
-                                    , shareConfirmRotate = False
-                                    , shareConfirmStop   = False
-                                    , shareModalError    = Nothing
-                                    , shareCopiedNotice  = False
-                                    }
-                                }
-                            withAuthedApi env $ \ api -> do
-                                now <- env.getCurrentUtcTime
-                                let resolvedExp :: Maybe UTCTime
-                                    resolvedExp = resolveExpiryPreset now existingExpires chosenPreset
+                                            passcodeUpd :: SharePasscodeUpdate SharePasscode
+                                            passcodeUpd = case mPasscode of
+                                                Just pc -> SetPasscode pc
+                                                Nothing -> if sm.shareClearPasscode then ClearPasscode else KeepPasscode
+                                        modifyWorkspaceM $ \ w -> w
+                                            { shareModal = w.shareModal
+                                                { shareSubmitting    = True
+                                                , shareShowPasscode  = False
+                                                , shareConfirmRotate = False
+                                                , shareConfirmStop   = False
+                                                , shareModalError    = Nothing
+                                                , shareCopiedNotice  = False
+                                                }
+                                            }
+                                        withAuthedApi env $ \ api -> do
+                                            now <- env.getCurrentUtcTime
+                                            let resolvedExp :: Maybe UTCTime
+                                                resolvedExp = resolveExpiryPreset now existingExpires chosenPreset
 
-                                    req :: UpsertDocumentShareRequest
-                                    req = UpsertDocumentShareRequest
-                                        { expiresAt      = resolvedExp
-                                        , passcodeUpdate = passcodeUpd
-                                        , rotateToken    = doRotate
-                                        }
-                                ShareAct . ShareActSaved authSeq reqSeq docId doRotate <$> upsertDocumentShare api session.csrfToken docId req
-            _ -> pure ()
+                                                req :: UpsertDocumentShareRequest
+                                                req = UpsertDocumentShareRequest
+                                                    { expiresAt      = resolvedExp
+                                                    , passcodeUpdate = passcodeUpd
+                                                    , rotateToken    = doRotate
+                                                    }
+                                            ShareAct . ShareActSaved authSeq reqSeq docId doRotate <$> upsertDocumentShare api session.csrfToken docId req
+                        _ -> pure ()
+        Nothing -> pure ()
   where
     parseOptionalNewPasscode :: Text -> Either Text (Maybe SharePasscode)
     parseOptionalNewPasscode raw
@@ -354,68 +396,77 @@ handleShareSaved ::
 handleShareSaved env authSeq seqNo docId wasRotate eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
-        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-            case eRes of
-                Right statusRes -> do
-                    let hadPrevious :: Bool
-                        hadPrevious = isJust (st.shareModal.shareStatus >>= (.share))
+        case workspaceMaybe st of
+            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.shareFetchSeq == seqNo && ws.shareModal.shareDocId == Just docId ->
+                case eRes of
+                    Right statusRes -> do
+                        let hadPrevious :: Bool
+                            hadPrevious = isJust (ws.shareModal.shareStatus >>= (.share))
 
-                        noticeMsg :: Text
-                        noticeMsg
-                            | wasRotate   = env.messages.shareUi.noticeShareRotated
-                            | hadPrevious = env.messages.shareUi.noticeShareUpdated
-                            | otherwise   = env.messages.shareUi.noticeShareCreated
-                    modify $ \ s ->
-                        setAutoDismissNotice noticeMsg s
-                            { shareModal = s.shareModal
+                            noticeMsg :: Text
+                            noticeMsg
+                                | wasRotate   = env.messages.shareUi.noticeShareRotated
+                                | hadPrevious = env.messages.shareUi.noticeShareUpdated
+                                | otherwise   = env.messages.shareUi.noticeShareCreated
+                        modify $ \ s ->
+                            setAutoDismissNotice noticeMsg
+                                $ modifyWorkspace
+                                    (\ w -> w
+                                        { shareModal = w.shareModal
+                                            { shareSubmitting    = False
+                                            , shareStatus        = Just statusRes
+                                            , shareExpiryPreset  = defaultPresetForStatus statusRes
+                                            , sharePasscodeInput = ""
+                                            , shareShowPasscode  = False
+                                            , shareClearPasscode = False
+                                            , shareConfirmRotate = False
+                                            , shareConfirmStop   = False
+                                            , shareModalError    = Nothing
+                                            , shareCopiedNotice  = False
+                                            }
+                                        }
+                                    )
+                                    s
+                    Left err ->
+                        modifyWorkspaceM $ \ w -> w
+                            { shareModal = w.shareModal
                                 { shareSubmitting    = False
-                                , shareStatus        = Just statusRes
-                                , shareExpiryPreset  = defaultPresetForStatus statusRes
-                                , sharePasscodeInput = ""
-                                , shareShowPasscode  = False
-                                , shareClearPasscode = False
                                 , shareConfirmRotate = False
-                                , shareConfirmStop   = False
-                                , shareModalError    = Nothing
-                                , shareCopiedNotice  = False
+                                , shareModalError    = Just (formatShareMutationError env.messages err)
                                 }
                             }
-                Left err ->
-                    modify $ \ s -> s
-                        { shareModal = s.shareModal
-                            { shareSubmitting    = False
-                            , shareConfirmRotate = False
-                            , shareModalError    = Just (formatShareMutationError env.messages err)
-                            }
-                        }
+            _ -> pure ()
 
 handleConfirmStopShare :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmStopShare env = do
     st <- get
-    let sm :: DocumentShareModalState
-        sm = st.shareModal
-    when (sm.shareModalOpen && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
-        case (currentAuthSession st, sm.shareDocId) of
-            (Just session, Just docId)
-                | st.networkStatus /= NetworkOnline ->
-                    modify (\ s -> s { shareModal = s.shareModal { shareModalError = Just env.messages.shareUi.errShareRequiresOnline, shareConfirmStop = False } })
-                | otherwise -> do
-                    let authSeq :: SessionSeq
-                        authSeq = st.authSessionSeq
+    case workspaceWithMode st of
+        Just (mode, ws) ->
+            let sm :: DocumentShareModalState
+                sm = ws.shareModal
+            in  when (ws.activeModal == Just ModalShare && not sm.shareLoading && not sm.shareSubmitting && not (isSwrPending st)) $
+                    case (authModeSession mode, sm.shareDocId) of
+                        (Just session, Just docId)
+                            | st.device.networkStatus /= NetworkOnline ->
+                                modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { shareModalError = Just env.messages.shareUi.errShareRequiresOnline, shareConfirmStop = False } })
+                            | otherwise -> do
+                                let authSeq :: SessionSeq
+                                    authSeq = st.device.authSessionSeq
 
-                        reqSeq :: ReqSeq ShareFetchTag
-                        reqSeq = sm.shareFetchSeq
-                    modify $ \ s -> s
-                        { shareModal = s.shareModal
-                            { shareSubmitting    = True
-                            , shareConfirmRotate = False
-                            , shareConfirmStop   = False
-                            , shareModalError    = Nothing
-                            , shareCopiedNotice  = False
-                            }
-                        }
-                    withAuthedApi env (\ api -> ShareAct . ShareActDeleted authSeq reqSeq docId <$> deleteDocumentShare api session.csrfToken docId)
-            _ -> pure ()
+                                    reqSeq :: ReqSeq ShareFetchTag
+                                    reqSeq = sm.shareFetchSeq
+                                modifyWorkspaceM $ \ w -> w
+                                    { shareModal = w.shareModal
+                                        { shareSubmitting    = True
+                                        , shareConfirmRotate = False
+                                        , shareConfirmStop   = False
+                                        , shareModalError    = Nothing
+                                        , shareCopiedNotice  = False
+                                        }
+                                    }
+                                withAuthedApi env (\ api -> ShareAct . ShareActDeleted authSeq reqSeq docId <$> deleteDocumentShare api session.csrfToken docId)
+                        _ -> pure ()
+        Nothing -> pure ()
 
 handleShareDeleted ::
        ClientEnv
@@ -427,61 +478,66 @@ handleShareDeleted ::
 handleShareDeleted env authSeq seqNo docId eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
-        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-            case eRes of
-                Right () ->
-                    modify $ \ s ->
-                        setAutoDismissNotice env.messages.shareUi.noticeShareStopped s
-                            { shareModal = s.shareModal
-                                { shareSubmitting    = False
-                                , shareStatus        = Just ShareNotShared
-                                , shareExpiryPreset  = ShareExpiryNever
-                                , sharePasscodeInput = ""
-                                , shareShowPasscode  = False
-                                , shareClearPasscode = False
-                                , shareConfirmRotate = False
-                                , shareConfirmStop   = False
-                                , shareModalError    = Nothing
-                                , shareCopiedNotice  = False
+        case workspaceMaybe st of
+            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.shareFetchSeq == seqNo && ws.shareModal.shareDocId == Just docId ->
+                case eRes of
+                    Right () ->
+                        modify $ \ s ->
+                            setAutoDismissNotice env.messages.shareUi.noticeShareStopped
+                                $ modifyWorkspace
+                                    (\ w -> w
+                                        { shareModal = w.shareModal
+                                            { shareSubmitting    = False
+                                            , shareStatus        = Just ShareNotShared
+                                            , shareExpiryPreset  = ShareExpiryNever
+                                            , sharePasscodeInput = ""
+                                            , shareShowPasscode  = False
+                                            , shareClearPasscode = False
+                                            , shareConfirmRotate = False
+                                            , shareConfirmStop   = False
+                                            , shareModalError    = Nothing
+                                            , shareCopiedNotice  = False
+                                            }
+                                        }
+                                    )
+                                    s
+                    Left err ->
+                        modifyWorkspaceM $ \ w -> w
+                            { shareModal = w.shareModal
+                                { shareSubmitting  = False
+                                , shareConfirmStop = False
+                                , shareModalError  = Just (formatApiClientError env.messages err)
                                 }
                             }
-                Left err ->
-                    modify $ \ s -> s
-                        { shareModal = s.shareModal
-                            { shareSubmitting  = False
-                            , shareConfirmStop = False
-                            , shareModalError  = Just (formatApiClientError env.messages err)
-                            }
-                        }
+            _ -> pure ()
 
 handleCopyShareUrl :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyShareUrl env = do
     st <- get
-    let sm :: DocumentShareModalState
-        sm = st.shareModal
-    case sm.shareStatus >>= (.share) of
-        Just info | sm.shareModalOpen -> do
+    case workspaceMaybe st of
+        Just ws | ws.activeModal == Just ModalShare, Just info <- ws.shareModal.shareStatus >>= (.share) -> do
             let fullUrl :: Text
-                fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl st.routing.appBasePath info.token
-            io (ShareAct . ShareActUrlCopied sm.shareFetchSeq <$> env.fileTransfer.copyText fullUrl)
+                fullUrl = buildShareAbsoluteUrl ws.shareModal.shareOriginUrl st.device.routing.appBasePath info.token
+            io (ShareAct . ShareActUrlCopied st.device.authSessionSeq ws.shareModal.shareFetchSeq <$> env.fileTransfer.copyText fullUrl)
         _ -> pure ()
 
-handleShareUrlCopied :: ClientEnv -> ReqSeq ShareFetchTag -> Either Text () -> Effect () () ClientState ClientAction
-handleShareUrlCopied env seqNo eRes = do
+handleShareUrlCopied :: ClientEnv -> SessionSeq -> ReqSeq ShareFetchTag -> Either Text () -> Effect () () ClientState ClientAction
+handleShareUrlCopied env authSeq seqNo eRes = do
     st <- get
-    when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo) $ case eRes of
-        Right () ->
-            modify $ \ s ->
-                setAutoDismissNotice env.messages.shareUi.noticeShareUrlCopied s
-                    { shareModal = s.shareModal { shareCopiedNotice = True, shareModalError = Nothing }
+    when (st.device.authSessionSeq == authSeq) $ case workspaceMaybe st of
+        Just ws | ws.activeModal == Just ModalShare && ws.shareModal.shareFetchSeq == seqNo -> case eRes of
+            Right () ->
+                modify $ \ s ->
+                    setAutoDismissNotice env.messages.shareUi.noticeShareUrlCopied
+                        $ modifyWorkspace (\ w -> w { shareModal = w.shareModal { shareCopiedNotice = True, shareModalError = Nothing } }) s
+            Left _ ->
+                modifyWorkspaceM $ \ w -> w
+                    { shareModal = w.shareModal
+                        { shareCopiedNotice = False
+                        , shareModalError   = Just env.messages.shareUi.errShareCopyFailed
+                        }
                     }
-        Left _ ->
-            modify $ \ s -> s
-                { shareModal = s.shareModal
-                    { shareCopiedNotice = False
-                    , shareModalError   = Just env.messages.shareUi.errShareCopyFailed
-                    }
-                }
+        _ -> pure ()
 
 handlePublicLoaded ::
        ClientEnv
@@ -494,46 +550,41 @@ handlePublicLoaded env seqNo tok eRes =
         if pv.pubShareFetchSeq /= seqNo || pv.pubShareToken /= Just tok
             then pv
             else case eRes of
-                Right res -> pv
-                    { pubShareLoading          = False
-                    , pubShareUnlocking        = False
-                    , pubSharePasscodeRequired = res.passcodeRequired
-                    , pubShareExpiresAt        = res.expiresAt
-                    , pubShareDocument         = res.document
-                    , pubShareErrorMessage     = Nothing
-                    , pubShareNotFound         = False
-                    , pubShareUnlockError      = Nothing
-                    }
+                Right res
+                    | res.passcodeRequired ->
+                        pv { pubSharePhase = PublicSharePasscodeLocked (emptyPublicPasscodeGate res.expiresAt) }
+                    | Just doc <- res.document ->
+                        pv { pubSharePhase = PublicShareReady doc }
+                    | otherwise ->
+                        pv { pubSharePhase = PublicShareNotFound }
                 Left err
-                    | isNotFoundApiError err -> pv
-                        { pubShareLoading          = False
-                        , pubShareUnlocking        = False
-                        , pubSharePasscodeRequired = False
-                        , pubShareDocument         = Nothing
-                        , pubShareErrorMessage     = Nothing
-                        , pubShareNotFound         = True
-                        , pubShareUnlockError      = Nothing
-                        }
-                    | otherwise -> pv
-                        { pubShareLoading      = False
-                        , pubShareUnlocking    = False
-                        , pubShareErrorMessage = Just (formatApiClientError env.messages err)
-                        , pubShareNotFound     = False
-                        }
+                    | isNotFoundApiError err ->
+                        pv { pubSharePhase = PublicShareNotFound }
+                    | otherwise ->
+                        pv { pubSharePhase = PublicShareError (formatApiClientError env.messages err) }
 
 handlePublicSubmitUnlock :: ClientEnv -> Effect () () ClientState ClientAction
 handlePublicSubmitUnlock env = do
     st <- get
-    case st.publicShareView of
-        Just pv | Just tok <- pv.pubShareToken, pv.pubSharePasscodeRequired, not pv.pubShareUnlocking ->
-            case mkSharePasscode pv.pubSharePasscodeInput of
-                Left vErr ->
-                    modifyPublicShare (\ cur -> cur { pubShareUnlockError = Just (formatValidationError env.messages vErr) })
-                Right pc -> do
-                    let reqSeq :: ReqSeq PublicShareFetchTag
-                        reqSeq = pv.pubShareFetchSeq
-                    modifyPublicShare (\ cur -> cur { pubShareUnlocking = True, pubShareShowPasscode = False, pubShareUnlockError = Nothing })
-                    io (ShareAct . ShareActPublicUnlocked reqSeq tok <$> unlockPublicSharedDocument env.apiClient tok UnlockSharedDocumentRequest { passcode = pc })
+    case publicShareViewMaybe st of
+        Just pv
+            | Just tok <- pv.pubShareToken
+            , PublicSharePasscodeLocked gate <- pv.pubSharePhase
+            , not gate.isUnlocking ->
+                case mkSharePasscode gate.passcodeInput.unWrap of
+                    Left vErr ->
+                        modifyPublicShare $ \ cur -> case cur.pubSharePhase of
+                            PublicSharePasscodeLocked g ->
+                                cur { pubSharePhase = PublicSharePasscodeLocked g { unlockError = Just (formatValidationError env.messages vErr) } }
+                            _ -> cur
+                    Right pc -> do
+                        let reqSeq :: ReqSeq PublicShareFetchTag
+                            reqSeq = pv.pubShareFetchSeq
+                        modifyPublicShare $ \ cur -> case cur.pubSharePhase of
+                            PublicSharePasscodeLocked g ->
+                                cur { pubSharePhase = PublicSharePasscodeLocked g { isUnlocking = True, showPasscode = False, unlockError = Nothing } }
+                            _ -> cur
+                        io (ShareAct . ShareActPublicUnlocked reqSeq tok <$> unlockPublicSharedDocument env.apiClient tok UnlockSharedDocumentRequest { passcode = pc })
         _ -> pure ()
 
 handlePublicUnlocked ::
@@ -547,67 +598,89 @@ handlePublicUnlocked env seqNo tok eRes =
         if pv.pubShareFetchSeq /= seqNo || pv.pubShareToken /= Just tok
             then pv
             else case eRes of
-                Right res -> pv
-                    { pubShareLoading          = False
-                    , pubShareUnlocking        = False
-                    , pubSharePasscodeRequired = res.passcodeRequired
-                    , pubSharePasscodeInput    = ""
-                    , pubShareShowPasscode     = False
-                    , pubShareExpiresAt        = res.expiresAt
-                    , pubShareDocument         = res.document
-                    , pubShareErrorMessage     = Nothing
-                    , pubShareNotFound         = False
-                    , pubShareUnlockError      = Nothing
-                    }
+                Right res
+                    | res.passcodeRequired ->
+                        pv { pubSharePhase = PublicSharePasscodeLocked (emptyPublicPasscodeGate res.expiresAt) }
+                    | Just doc <- res.document ->
+                        pv { pubSharePhase = PublicShareReady doc }
+                    | otherwise ->
+                        pv { pubSharePhase = PublicShareNotFound }
                 Left err
-                    | isNotFoundApiError err -> pv
-                        { pubShareUnlocking        = False
-                        , pubSharePasscodeRequired = False
-                        , pubSharePasscodeInput    = ""
-                        , pubShareShowPasscode     = False
-                        , pubShareDocument         = Nothing
-                        , pubShareNotFound         = True
-                        , pubShareUnlockError      = Nothing
-                        }
-                    | isRateLimitedApiError err -> pv
-                        { pubShareUnlocking   = False
-                        , pubShareUnlockError = Just env.messages.errRateLimitedMessage
-                        }
-                    | isUnauthorizedError err -> pv
-                        { pubShareUnlocking     = False
-                        , pubSharePasscodeInput = ""
-                        , pubShareShowPasscode  = False
-                        , pubShareUnlockError   = Just env.messages.shareUi.publicInvalidPasscode
-                        }
+                    | isNotFoundApiError err ->
+                        pv { pubSharePhase = PublicShareNotFound }
+                    | PublicSharePasscodeLocked gate <- pv.pubSharePhase ->
+                        if isRateLimitedApiError err
+                            then pv { pubSharePhase = PublicSharePasscodeLocked gate { isUnlocking = False, unlockError = Just env.messages.errRateLimitedMessage } }
+                            else if isUnauthorizedError err
+                                then pv { pubSharePhase = PublicSharePasscodeLocked gate { isUnlocking = False, passcodeInput = "", showPasscode = False, unlockError = Just env.messages.shareUi.publicInvalidPasscode } }
+                                else pv { pubSharePhase = PublicSharePasscodeLocked gate { isUnlocking = False, unlockError = Just (formatApiClientError env.messages err) } }
                     | otherwise -> pv
-                        { pubShareUnlocking   = False
-                        , pubShareUnlockError = Just (formatApiClientError env.messages err)
-                        }
 
 handlePublicExit :: ClientEnv -> Effect () () ClientState ClientAction
 handlePublicExit env = do
     st <- get
-    modify $ \ s -> s
-        { publicShareView              = Nothing
-        , settingsModalTab             = Nothing
-        , routing = s.routing
-            { pendingDeepLinkDocId         = Nothing
-            , suppressInitialDraftAutoOpen = False
-            }
-        , lastError                    = Nothing
-        }
-    syncBrowserUrl env HistoryPush RouteHome
-    case st.authState of
-        AuthAuthenticated{}   -> loadAuthenticatedWorkspace env
-        AuthOfflineCached{}   -> loadOfflineWorkspace env
-        AuthChecking          -> triggerSessionBootstrap env
-        AuthUnauthenticated{} -> pure ()
+    case st.session of
+        SessionPublicShare _ prior _ -> do
+            syncBrowserUrl env HistoryPush RouteHome
+            case prior of
+                PriorOnline session -> do
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId         = Nothing
+                                    , suppressInitialDraftAutoOpen = False
+                                    }
+                                , lastError = Nothing
+                                }
+                            )
+                            (resetWorkspaceForAuthenticated session Nothing s)
+                    loadAuthenticatedWorkspace env
+                PriorOffline profile -> do
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId         = Nothing
+                                    , suppressInitialDraftAutoOpen = False
+                                    }
+                                , lastError = Nothing
+                                }
+                            )
+                            (resetWorkspaceForOfflineCached profile Nothing s)
+                    loadOfflineWorkspace env
+                PriorBooting -> do
+                    modify $ \ s -> ClientState
+                        { device = s.device
+                            { routing = s.device.routing
+                                { pendingDeepLinkDocId         = Nothing
+                                , suppressInitialDraftAutoOpen = False
+                                }
+                            , lastError     = Nothing
+                            , resetCounters = advanceResetCountersFrom s
+                            }
+                        , session = SessionBooting
+                        }
+                    triggerSessionBootstrap env
+                PriorUnauthenticated form ->
+                    modify $ \ s -> ClientState
+                        { device = s.device
+                            { routing = s.device.routing
+                                { pendingDeepLinkDocId         = Nothing
+                                , suppressInitialDraftAutoOpen = False
+                                }
+                            , lastError     = Nothing
+                            , resetCounters = advanceResetCountersFrom s
+                            }
+                        , session = SessionUnauthenticated form Nothing False
+                        }
+        _ -> pure ()
 
 modifyPublicShare :: (PublicShareViewState -> PublicShareViewState) -> Effect () () ClientState ClientAction
 modifyPublicShare fn =
-    modify $ \ s -> case s.publicShareView of
-        Nothing -> s
-        Just pv -> s { publicShareView = Just (fn pv) }
+    modify $ \ s -> case s.session of
+        SessionPublicShare pv prior mTab -> s { session = SessionPublicShare (fn pv) prior mTab }
+        _                                -> s
 
 defaultPresetForStatus :: DocumentShareStatusResponse -> ShareExpiryPreset
 defaultPresetForStatus res = case res.share of

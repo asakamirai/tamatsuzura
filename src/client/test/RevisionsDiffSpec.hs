@@ -46,9 +46,7 @@ import           TamaTsuzura.Client.Api
     , restoreDocumentRevision
     )
 import           TamaTsuzura.Client.App
-    ( AuthState(..)
-    , BackupZipModalState(..)
-    , ClientAction(..)
+    ( ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
     , ConflictMergeState(..)
@@ -82,7 +80,6 @@ import           TamaTsuzura.Client.App
     , draftFromDocument
     , emptyAuthFormState
     , emptyRevisionHistoryState
-    , initialClientState
     , defaultDiffLineLimit
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
@@ -102,14 +99,12 @@ import           TamaTsuzura.Client.App
     )
 import           TamaTsuzura.Client.DraftStorage      (StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge      (EditorCommand(..), EditorSyncPayload(..), PendingEditorBody(..), computeTextStats)
-import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.FileTransfer      (ExportSpec(..), FilePickResult(..))
 import           TamaTsuzura.Client.I18n              (DiffUiMessages(..), UiMessages(..), formatDocumentFormat, jaMessages)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , ConflictKind(..)
     , DeviceLayoutPrefs(..)
-    , DisplaySettings(..)
     , defaultDeviceLayoutPrefs
     , LayoutDensity(..)
     , NetworkStatus(..)
@@ -210,6 +205,22 @@ import           Test.Hspec
     )
 import           TestHelpers
     ( encodeStrict
+    , setDisplayDevice
+    , ActiveEditor(..)
+    , ActiveModal(..)
+    , activeDraftOrEmpty
+    , mapActiveEditor
+    , mkCleanActiveEditor
+    , selectedDocId
+    , selectedDocumentMaybe
+    , withEditorDoc
+    , withEditorDocAndDraft
+    , conflictMergeMaybe
+    , confirmRestoreRevMaybe
+    , isBackupModalOpen
+    , isDiffModalOpen
+    , lruCacheFromList
+    , pendingNavigationMaybe
     , sampleUtcTime
     , sampleLaterUtcTime
     , mkSampleDocument
@@ -229,6 +240,14 @@ import           TestHelpers
     , mkSampleUserId
     , mkSampleCsrfToken
     , mkAuthenticatedState
+    , DeviceState(..)
+    , SessionState(..)
+    , WorkspaceState(..)
+    , expectWorkspace
+    , isUnauthenticatedSession
+    , withDev
+    , withWs
+    , wsField
     )
 
 -- | リビジョン履歴・2 版比較・保存前差分確認・3-way 競合マージテスト。
@@ -315,6 +334,7 @@ spec = do
             eRestored `shouldBe` Right doc
 
         it "handles pure revision state transitions with stale-sequence guards and resetRevisionHistory" $ do
+            authBase <- mkAuthenticatedState
             doc1 <- mkSampleDocument "doc-pure-rev" "版2タイトル"
             rev2 <- expectRight (mkRevisionNumber 2)
             rev3 <- expectRight (mkRevisionNumber 3)
@@ -372,16 +392,15 @@ spec = do
                     }
 
                 sOpen :: ClientState
-                sOpen = (initialClientState bundledExtensions)
-                    { selectedDocument = Just docAtRev2
-                    , draft            = draftFromDocument docAtRev2
-                    , revisionHistory  = emptyRevisionHistoryState
+                sOpen = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor docAtRev2)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen  = True
                         , documentId     = Just doc1.id
                         , listRequestSeq = mkReqSeq 1
                         , isLoadingList  = True
                         }
-                    }
+                    }) authBase
 
                 -- Stale list sequence must be ignored
                 sStaleList :: ClientState
@@ -395,18 +414,19 @@ spec = do
                     doc1.id
                     False
                     (Left (ClientNetworkError "closed"))
-                    (sOpen { revisionHistory = sOpen.revisionHistory { isHistoryOpen = False }, lastError = Just "keep-me" })
+                    (withDev (\ d -> d { lastError = Just "keep-me" })
+                        (withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = False } }) sOpen))
 
                 sListLoaded :: ClientState
                 sListLoaded = applyRevisionListLoaded jaMessages (mkReqSeq 1) doc1.id False (Right listRes) sOpen
 
                 sDetailWait :: ClientState
-                sDetailWait = sListLoaded
-                    { revisionHistory = sListLoaded.revisionHistory
+                sDetailWait = withWs (\ ws -> ws
+                    { revisionHistory = ws.revisionHistory
                         { detailRequestSeq = mkReqSeq 2
                         , isLoadingDetail  = True
                         }
-                    }
+                    }) sListLoaded
 
                 -- Stale detail sequence must be ignored
                 sStaleDetail :: ClientState
@@ -427,24 +447,29 @@ spec = do
                     jaMessages
                     doc1.id
                     (Right restoredDoc)
-                    (sDetailLoaded { restoringRevisionDoc = Just doc1.id })
+                    (withWs (\ ws -> ws { restoringRevisionDoc = Just doc1.id }) sDetailLoaded)
 
-                rhReset :: RevisionHistoryState
-                rhReset = resetRevisionHistory sDetailLoaded.revisionHistory
-            sStaleList.revisionHistory.revisions `shouldBe` []
-            sClosedPanel.lastError `shouldBe` Just "keep-me"
-            sListLoaded.revisionHistory.totalRevisions `shouldBe` 2
-            sListLoaded.revisionHistory.selectedRevision `shouldBe` Just rev2
-            sStaleDetail.revisionHistory.revisionDetail `shouldBe` Nothing
-            sDetailLoaded.revisionHistory.revisionDetail `shouldBe` Just detail2
-            fmap (.revision) sStaleRestore.selectedDocument `shouldBe` Just rev2
-            fmap (.revision) sRestored.selectedDocument `shouldBe` Just rev3
-            sRestored.restoringRevisionDoc `shouldBe` Nothing
-            sRestored.draft.body `shouldBe` DocumentBody "初版本文"
+            wsStaleList <- expectWorkspace sStaleList
+            wsListLoaded <- expectWorkspace sListLoaded
+            wsStaleDetail <- expectWorkspace sStaleDetail
+            wsDetailLoaded <- expectWorkspace sDetailLoaded
+            wsRestored <- expectWorkspace sRestored
+            let rhReset :: RevisionHistoryState
+                rhReset = resetRevisionHistory wsDetailLoaded.revisionHistory
+            wsStaleList.revisionHistory.revisions `shouldBe` []
+            sClosedPanel.device.lastError `shouldBe` Just "keep-me"
+            wsListLoaded.revisionHistory.totalRevisions `shouldBe` 2
+            wsListLoaded.revisionHistory.selectedRevision `shouldBe` Just rev2
+            wsStaleDetail.revisionHistory.revisionDetail `shouldBe` Nothing
+            wsDetailLoaded.revisionHistory.revisionDetail `shouldBe` Just detail2
+            fmap (.revision) (selectedDocumentMaybe sStaleRestore) `shouldBe` Just rev2
+            fmap (.revision) (selectedDocumentMaybe sRestored) `shouldBe` Just rev3
+            wsRestored.restoringRevisionDoc `shouldBe` Nothing
+            (activeDraftOrEmpty sRestored).body `shouldBe` DocumentBody "初版本文"
             statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeRevisionRestored
             rhReset.isHistoryOpen `shouldBe` False
-            rhReset.listRequestSeq `shouldBe` nextReqSeq sDetailLoaded.revisionHistory.listRequestSeq
-            rhReset.detailRequestSeq `shouldBe` nextReqSeq sDetailLoaded.revisionHistory.detailRequestSeq
+            rhReset.listRequestSeq `shouldBe` nextReqSeq wsDetailLoaded.revisionHistory.listRequestSeq
+            rhReset.detailRequestSeq `shouldBe` nextReqSeq wsDetailLoaded.revisionHistory.detailRequestSeq
 
         it "runs full MVU revision browse, detail inspect, restore, and save auto-refresh flow" $ do
             baseState <- mkAuthenticatedState
@@ -574,24 +599,24 @@ spec = do
                 mkFullMockClientEnv handler (pure (Right [])) (pure FilePickCancelled)
 
             let s0 :: ClientState
-                s0 = baseState
+                s0 = withWs (\ ws -> ws
                     { documentSummaries = [toDocumentSummary docV2]
                     , totalDocuments    = 1
-                    , selectedDocument  = Just docV2
-                    , draft             = draftFromDocument docV2
+                    , activeEditor      = Just (mkCleanActiveEditor docV2)
                     , mobilePane        = PaneEditor
-                    }
+                    }) baseState
 
             -- 1. Open history panel -> loads list and auto-fetches latest revision detail (r2)
             (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] s0
-            s1.revisionHistory.isHistoryOpen `shouldBe` True
-            s1.revisionHistory.totalRevisions `shouldBe` 2
-            s1.revisionHistory.selectedRevision `shouldBe` Just rev2
-            s1.revisionHistory.revisionDetail `shouldBe` Just detail2
+            ws1 <- expectWorkspace s1
+            ws1.revisionHistory.isHistoryOpen `shouldBe` True
+            ws1.revisionHistory.totalRevisions `shouldBe` 2
+            ws1.revisionHistory.selectedRevision `shouldBe` Just rev2
+            ws1.revisionHistory.revisionDetail `shouldBe` Just detail2
 
             -- 2. Requesting restore on current revision (r2) is a no-op
             (s1Noop, _) <- runActionQueue env [RevisionDiffAct (RequestRestoreRevision rev2)] s1
-            s1Noop.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+            confirmRestoreRevMaybe s1Noop `shouldBe` Nothing
 
             -- 3. Select older revision (r1) -> fetches detail1 and opens restore confirmation modal
             (s2, _) <- runActionQueue env
@@ -600,10 +625,11 @@ spec = do
                 , RevisionDiffAct (RequestRestoreRevision initialRevisionNumber)
                 ]
                 s1
-            s2.revisionHistory.selectedRevision `shouldBe` Just initialRevisionNumber
-            s2.revisionHistory.revisionDetail `shouldBe` Just detail1
-            s2.revisionHistory.activeTab `shouldBe` RevTabDiff
-            s2.revisionHistory.confirmRestoreRev `shouldBe` Just initialRevisionNumber
+            ws2 <- expectWorkspace s2
+            ws2.revisionHistory.selectedRevision `shouldBe` Just initialRevisionNumber
+            ws2.revisionHistory.revisionDetail `shouldBe` Just detail1
+            ws2.revisionHistory.activeTab `shouldBe` RevTabDiff
+            confirmRestoreRevMaybe s2 `shouldBe` Just initialRevisionNumber
 
             -- Verify view renders history panel, diff lines, and confirmation modal
             let htmlWithModal :: Text
@@ -617,12 +643,13 @@ spec = do
 
             -- 4. Confirm restore -> calls POST restore, updates doc to r3, resets editor, reloads list (3 items)
             (s3, _) <- runActionQueue env [RevisionDiffAct (ConfirmRestoreRevision initialRevisionNumber)] s2
-            fmap (.revision) s3.selectedDocument `shouldBe` Just rev3
-            s3.draft.body `shouldBe` DocumentBody "line1\nline2-v1\n"
-            s3.draft.titleInput `shouldBe` "v1 タイトル"
-            s3.revisionHistory.totalRevisions `shouldBe` 3
-            s3.revisionHistory.selectedRevision `shouldBe` Just rev3
-            s3.revisionHistory.revisionDetail `shouldBe` Just detail3
+            ws3 <- expectWorkspace s3
+            fmap (.revision) (selectedDocumentMaybe s3) `shouldBe` Just rev3
+            (activeDraftOrEmpty s3).body `shouldBe` DocumentBody "line1\nline2-v1\n"
+            (activeDraftOrEmpty s3).titleInput `shouldBe` "v1 タイトル"
+            ws3.revisionHistory.totalRevisions `shouldBe` 3
+            ws3.revisionHistory.selectedRevision `shouldBe` Just rev3
+            ws3.revisionHistory.revisionDetail `shouldBe` Just detail3
             statusNoticeMessage s3 `shouldBe` Just jaMessages.noticeRevisionRestored
 
             deletedIds <- readIORef deletedDraftsRef
@@ -648,7 +675,7 @@ spec = do
                 , RevisionDiffAct RefreshRevisionHistory
                 ]
                 s3
-            s3Cancel.revisionHistory.confirmRestoreRev `shouldBe` Nothing
+            confirmRestoreRevMaybe s3Cancel `shouldBe` Nothing
 
             writeIORef reqRef []
             (sSaved, _) <- runActionQueue env
@@ -662,7 +689,8 @@ spec = do
 
             -- 6. Close history panel
             (s4, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] sSaved
-            s4.revisionHistory.isHistoryOpen `shouldBe` False
+            ws4 <- expectWorkspace s4
+            ws4.revisionHistory.isHistoryOpen `shouldBe` False
 
         it "handles pagination (LoadMoreRevisions), 409 conflict, 401 expiry, and in-flight restore doc-switch race safely" $ do
             baseState <- mkAuthenticatedState
@@ -745,14 +773,12 @@ spec = do
             (env, _, cmdRef, _, _, _) <- mkFullMockClientEnv pageHandler (pure (Right [])) (pure FilePickCancelled)
 
             let s0 :: ClientState
-                s0 = baseState
-                    { selectedDocument = Just doc1V2
-                    , draft            = draftFromDocument doc1V2
-                    }
+                s0 = withEditorDoc doc1V2 baseState
 
             -- Page 1 loads 1/2 revisions and renders load-more button + diff lines (ctx/del/add)
             (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory, RevisionDiffAct (SetRevisionDetailTab RevTabDiff)] s0
-            length s1.revisionHistory.revisions `shouldBe` 1
+            ws1 <- expectWorkspace s1
+            length ws1.revisionHistory.revisions `shouldBe` 1
             let htmlPage1 :: Text
                 htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "1 / 2件"
@@ -764,27 +790,29 @@ spec = do
 
             -- LoadMoreRevisions appends page 2
             (s2, _) <- runActionQueue env [RevisionDiffAct LoadMoreRevisions] s1
-            length s2.revisionHistory.revisions `shouldBe` 2
-            s2.revisionHistory.totalRevisions `shouldBe` 2
+            ws2 <- expectWorkspace s2
+            length ws2.revisionHistory.revisions `shouldBe` 2
+            ws2.revisionHistory.totalRevisions `shouldBe` 2
 
             -- 409 Conflict clears restoringRevisionDoc and reports conflict error
             (sConflict, _) <- runActionQueue env [RevisionDiffAct (ConfirmRestoreRevision initialRevisionNumber)] s2
-            sConflict.restoringRevisionDoc `shouldBe` Nothing
-            sConflict.lastError `shouldBe` Just jaMessages.errConflictMessage
+            wsConflict <- expectWorkspace sConflict
+            wsConflict.restoringRevisionDoc `shouldBe` Nothing
+            sConflict.device.lastError `shouldBe` Just jaMessages.errConflictMessage
 
             -- In-flight restore arriving after switching to doc2 must NOT reset doc2's editor history
             writeIORef cmdRef []
             let sSwitched :: ClientState
-                sSwitched = baseState
-                    { selectedDocument     = Just doc2
-                    , draft                = draftFromDocument doc2
+                sSwitched = withWs (\ ws -> ws
+                    { activeEditor         = Just (mkCleanActiveEditor doc2)
                     , restoringRevisionDoc = Just doc1.id
-                    }
+                    }) baseState
                 doc1V3 :: Document
                 doc1V3 = withDocRevision rev3 doc1
-            (sAfterLateRestore, _) <- runUpdateStep env (RevisionDiffAct (RevisionRestored baseState.authSessionSeq doc1.id (Right doc1V3))) sSwitched
-            sAfterLateRestore.restoringRevisionDoc `shouldBe` Nothing
-            fmap (.id) sAfterLateRestore.selectedDocument `shouldBe` Just doc2.id
+            (sAfterLateRestore, _) <- runUpdateStep env (RevisionDiffAct (RevisionRestored baseState.device.authSessionSeq doc1.id (Right doc1V3))) sSwitched
+            wsAfterLateRestore <- expectWorkspace sAfterLateRestore
+            wsAfterLateRestore.restoringRevisionDoc `shouldBe` Nothing
+            selectedDocId sAfterLateRestore `shouldBe` Just doc2.id
             cmdsAfterLate <- readIORef cmdRef
             let isNonDocLinkSync :: EditorCommand -> Bool
                 isNonDocLinkSync CmdSyncDocLinkCandidates{} = False
@@ -794,7 +822,7 @@ spec = do
             -- 401 Unauthorized on revision detail expires session
             (s401, _) <- runActionQueue env [RevisionDiffAct (SelectRevision initialRevisionNumber)] s2
             currentUserId s401 `shouldBe` Nothing
-            s401.lastError `shouldBe` Just jaMessages.errSessionExpired
+            s401.device.lastError `shouldBe` Just jaMessages.errSessionExpired
 
             -- Empty diff and malformed diff fallback rendering
             let detailEmptyDiff :: RevisionDetail
@@ -804,10 +832,10 @@ spec = do
                 detailBadDiff = detail2 { diff = UnifiedDiff "not-a-valid-unified-diff" }
 
                 stEmptyDiff :: ClientState
-                stEmptyDiff = s1 { revisionHistory = s1.revisionHistory { revisionDetail = Just detailEmptyDiff, activeTab = RevTabDiff } }
+                stEmptyDiff = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { revisionDetail = Just detailEmptyDiff, activeTab = RevTabDiff } }) s1
 
                 stBadDiff :: ClientState
-                stBadDiff = s1 { revisionHistory = s1.revisionHistory { revisionDetail = Just detailBadDiff, activeTab = RevTabDiff } }
+                stBadDiff = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { revisionDetail = Just detailBadDiff, activeTab = RevTabDiff } }) s1
 
                 htmlEmptyDiff :: Text
                 htmlEmptyDiff = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stEmptyDiff (viewClient jaMessages stEmptyDiff)))
@@ -847,10 +875,9 @@ spec = do
                     }
 
                 st :: ClientState
-                st = baseState
-                    { selectedDocument = Just trashedDoc
-                    , draft            = draftFromDocument trashedDoc
-                    , revisionHistory  = emptyRevisionHistoryState
+                st = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor trashedDoc)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen    = True
                         , documentId       = Just doc.id
                         , revisions        = [toRevisionSummary detail1]
@@ -858,7 +885,7 @@ spec = do
                         , selectedRevision = Just initialRevisionNumber
                         , revisionDetail   = Just detail1
                         }
-                    }
+                    }) baseState
 
                 htmlText :: Text
                 htmlText =
@@ -914,23 +941,24 @@ spec = do
             eCmp `shouldBe` Right cmpResp
 
             let histState :: ClientState
-                histState = authBase
-                    { selectedDocument = Just doc
-                    , revisionHistory  = emptyRevisionHistoryState
+                histState = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor doc)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen    = True
                         , documentId       = Just doc.id
                         , revisions        = [sum2, sum1]
                         , totalRevisions   = 2
                         , selectedRevision = Just rev2
                         }
-                    }
+                    }) authBase
 
             -- Switching to RevTabCompare picks default pair (r1 -> r2) and loads comparison automatically
             (sCompared, _) <- runActionQueue env [RevisionDiffAct (SetRevisionDetailTab RevTabCompare)] histState
-            sCompared.revisionHistory.activeTab `shouldBe` RevTabCompare
-            sCompared.revisionHistory.compareFromRev `shouldBe` Just rev1
-            sCompared.revisionHistory.compareToRev `shouldBe` Just rev2
-            sCompared.revisionHistory.compareResult `shouldBe` Just cmpResp
+            wsCompared <- expectWorkspace sCompared
+            wsCompared.revisionHistory.activeTab `shouldBe` RevTabCompare
+            wsCompared.revisionHistory.compareFromRev `shouldBe` Just rev1
+            wsCompared.revisionHistory.compareToRev `shouldBe` Just rev2
+            wsCompared.revisionHistory.compareResult `shouldBe` Just cmpResp
 
         it "runs full 3-way conflict merge flow: loads base+server, blocks unresolved save, resolves conflict, and saves with server base_revision" $ do
             docBase <- mkSampleDocument "doc-m7-merge" "マージ対象"
@@ -1021,13 +1049,11 @@ spec = do
                     }
 
                 conflictState :: ClientState
-                conflictState = authBase
-                    { syncConflicts = Map.singleton docBase.id conflict
-                    }
+                conflictState = withWs (\ ws -> ws { syncConflicts = Map.singleton docBase.id conflict }) authBase
 
             -- 1. OpenConflictMerge loads serverDoc + baseDetail and detects 1 conflict block
             (sReady, _) <- runActionQueue env [DraftCenterMergeAct (OpenConflictMerge docBase.id)] conflictState
-            case sReady.conflictMerge of
+            case conflictMergeMaybe sReady of
                 Just (MergeReady ms) -> do
                     ms.mergeOutcome.hasConflicts `shouldBe` True
                     ms.mergeOutcome.conflictCount `shouldBe` 1
@@ -1036,15 +1062,16 @@ spec = do
             -- 2. Saving before resolving conflicts returns validation error without PUT
             writeIORef reqRef []
             (sUnresolved, _) <- runUpdateStep env (DraftCenterMergeAct SaveResolvedMerge) sReady
-            sUnresolved.lastError `shouldBe` Just jaMessages.errMergeUnresolved
+            sUnresolved.device.lastError `shouldBe` Just jaMessages.errMergeUnresolved
             readIORef reqRef >>= (`shouldBe` [])
 
             -- 3. Selecting ChooseBothOursFirst and saving sends PUT with base_revision = r2 and clears conflict
             (sChosen, _) <- runUpdateStep env (DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex ChooseBothOursFirst)) sReady
             (sMerged, _) <- runActionQueue env [DraftCenterMergeAct SaveResolvedMerge] sChosen
-            sMerged.conflictMerge `shouldBe` Nothing
-            sMerged.syncConflicts `shouldBe` Map.empty
-            fmap (.revision) sMerged.selectedDocument `shouldBe` Just rev3
+            wsMerged <- expectWorkspace sMerged
+            conflictMergeMaybe sMerged `shouldBe` Nothing
+            wsMerged.syncConflicts `shouldBe` Map.empty
+            fmap (.revision) (selectedDocumentMaybe sMerged) `shouldBe` Just rev3
             statusNoticeMessage sMerged `shouldBe` Just jaMessages.noticeMergeSaved
             readIORef delConflictRef >>= (`shouldBe` [docBase.id])
 
@@ -1095,9 +1122,9 @@ spec = do
 
             authBase <- mkAuthenticatedState
             let histOpen :: ClientState
-                histOpen = authBase
-                    { selectedDocument = Just doc
-                    , revisionHistory  = emptyRevisionHistoryState
+                histOpen = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor doc)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen     = True
                         , documentId        = Just doc.id
                         , revisions         = [sum2, sum1]
@@ -1106,19 +1133,20 @@ spec = do
                         , revisionDetail    = Just detail2
                         , compareRequestSeq = mkReqSeq 5
                         }
-                    }
+                    }) authBase
 
             -- 1. Pure stale seq / closed panel / docId mismatch / error guards
-            (applyRevisionCompareLoaded jaMessages (mkReqSeq 4) doc.id (Right cmpResp) histOpen).revisionHistory.compareResult
-                `shouldBe` Nothing
-            (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) docOther.id (Right cmpResp) histOpen).revisionHistory.compareResult
-                `shouldBe` Nothing
-            (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) doc.id (Right cmpResp) (histOpen { revisionHistory = resetRevisionHistory histOpen.revisionHistory })).revisionHistory.compareResult
-                `shouldBe` Nothing
+            wsField (\ ws -> ws.revisionHistory.compareResult) (applyRevisionCompareLoaded jaMessages (mkReqSeq 4) doc.id (Right cmpResp) histOpen)
+                `shouldBe` Just Nothing
+            wsField (\ ws -> ws.revisionHistory.compareResult) (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) docOther.id (Right cmpResp) histOpen)
+                `shouldBe` Just Nothing
+            wsField (\ ws -> ws.revisionHistory.compareResult) (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) doc.id (Right cmpResp) (withWs (\ ws -> ws { revisionHistory = resetRevisionHistory ws.revisionHistory }) histOpen))
+                `shouldBe` Just Nothing
             let errCmp :: ClientState
                 errCmp = applyRevisionCompareLoaded jaMessages (mkReqSeq 5) doc.id (Left (ClientNetworkError "timeout")) histOpen
-            errCmp.revisionHistory.compareResult `shouldBe` Nothing
-            errCmp.lastError `shouldSatisfy` isJust
+            wsErrCmp <- expectWorkspace errCmp
+            wsErrCmp.revisionHistory.compareResult `shouldBe` Nothing
+            errCmp.device.lastError `shouldSatisfy` isJust
 
             -- 2. Manual SetCompareFromRevision / SetCompareToRevision / CompareRevisions and 401 expiry
             (envCmp, _, _) <- mkMockClientEnv $ \ req ->
@@ -1126,10 +1154,11 @@ spec = do
                     then pure (Right (mkHttpResponse 200 (encodeStrict cmpResp)))
                     else pure (Left "unexpected")
             (sPicked, _) <- runActionQueue envCmp [RevisionDiffAct (SetCompareFromRevision rev2), RevisionDiffAct (SetCompareToRevision rev1), RevisionDiffAct CompareRevisions] histOpen
-            sPicked.revisionHistory.compareResult `shouldBe` Just cmpResp
+            wsPicked <- expectWorkspace sPicked
+            wsPicked.revisionHistory.compareResult `shouldBe` Just cmpResp
 
             let sCompareView :: ClientState
-                sCompareView = sPicked { revisionHistory = sPicked.revisionHistory { activeTab = RevTabCompare } }
+                sCompareView = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { activeTab = RevTabCompare } }) sPicked
 
                 htmlCompare :: Text
                 htmlCompare = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sCompareView (viewClient jaMessages sCompareView)))
@@ -1138,9 +1167,9 @@ spec = do
 
             -- 401 on RevisionsCompared expires session
             (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared (mkSessionSeq 1) (mkReqSeq 6) doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))) sPicked
-            case sExpiredCmp.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+            case sExpiredCmp.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected SessionUnauthenticated, got: " <> show other)
 
             -- 3. 3-way merge edge cases: SelectAllMergeChoices, 409 re-conflict, CloseConflictMerge guard, auto-clean merge, and other-doc preservation
             let baseDet :: RevisionDetail
@@ -1173,11 +1202,10 @@ spec = do
 
             -- Auto-clean merge (0 conflicts) allows immediate save; 409 re-conflict keeps modal open and shows error inside modal
             let initConflict :: ClientState
-                initConflict = authBase
-                    { selectedDocument = Just docOther
-                    , draft            = draftFromDocument docOther
-                    , syncConflicts    = Map.singleton doc.id conflictClean
-                    }
+                initConflict = withWs (\ ws -> ws
+                    { activeEditor  = Just (mkCleanActiveEditor docOther)
+                    , syncConflicts = Map.singleton doc.id conflictClean
+                    }) authBase
             (sLoading, _) <- runUpdateStep envClean (DraftCenterMergeAct (OpenConflictMerge doc.id)) initConflict
             let htmlLoading :: Text
                 htmlLoading = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoading (viewClient jaMessages sLoading)))
@@ -1185,17 +1213,17 @@ spec = do
 
             -- Closing while loading invalidates late ConflictMergeLoaded
             (sClosed, _) <- runUpdateStep envClean (DraftCenterMergeAct CloseConflictMerge) sLoading
-            sClosed.conflictMerge `shouldBe` Nothing
+            conflictMergeMaybe sClosed `shouldBe` Nothing
             (sIgnoredLate, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded (mkSessionSeq 1) (mkReqSeq 1) doc.id (Right serverCleanDoc) (Right baseDet))) sClosed
-            sIgnoredLate.conflictMerge `shouldBe` Nothing
+            conflictMergeMaybe sIgnoredLate `shouldBe` Nothing
 
             -- Load clean merge -> Save -> 409 re-conflict reloads latest server doc & keeps modal open with notice rendered inside modal (M18 Phase 3)
             (sAutoReady, _) <- runActionQueue envClean [DraftCenterMergeAct (OpenConflictMerge doc.id)] initConflict
             (sAfter409, _) <- runActionQueue envClean [DraftCenterMergeAct SaveResolvedMerge] sAutoReady
-            case sAfter409.conflictMerge of
+            case conflictMergeMaybe sAfter409 of
                 Just (MergeReady ms) -> ms.isSavingMerge `shouldBe` False
                 other                -> expectationFailure ("Expected MergeReady after 409, got: " <> show other)
-            sAfter409.lastError `shouldBe` Nothing
+            sAfter409.device.lastError `shouldBe` Nothing
             statusNoticeMessage sAfter409 `shouldBe` Just jaMessages.noticeMergeReloaded
             let htmlErrModal :: Text
                 htmlErrModal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfter409 (viewClient jaMessages sAfter409)))
@@ -1204,24 +1232,25 @@ spec = do
 
             -- CloseConflictMerge is blocked while isSavingMerge == True
             let savingModalState :: ClientState
-                savingModalState = case sAfter409.conflictMerge of
-                    Just (MergeReady ms) -> sAfter409 { conflictMerge = Just (MergeReady ms { isSavingMerge = True }) }
+                savingModalState = case conflictMergeMaybe sAfter409 of
+                    Just (MergeReady ms) -> withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady ms { isSavingMerge = True })) }) sAfter409
                     _                    -> sAfter409
             (sStillSaving, _) <- runUpdateStep envClean (DraftCenterMergeAct CloseConflictMerge) savingModalState
-            sStillSaving.conflictMerge `shouldSatisfy` isJust
+            conflictMergeMaybe sStillSaving `shouldSatisfy` isJust
 
             -- SelectAllMergeChoices populates all conflicts, and ConflictMergeSaved while another doc is open preserves selectedDocument
             let mergedOtherRes :: Document
                 mergedOtherRes = withDocBody (DocumentBody "A-LOCAL\nb\nC-SERVER\n") serverCleanDoc
             (sSavedOther, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeSaved (mkSessionSeq 1) doc.id (Right mergedOtherRes))) sAutoReady
-            fmap (.id) sSavedOther.selectedDocument `shouldBe` Just docOther.id
-            sSavedOther.syncConflicts `shouldBe` Map.empty
+            wsSavedOther <- expectWorkspace sSavedOther
+            selectedDocId sSavedOther `shouldBe` Just docOther.id
+            wsSavedOther.syncConflicts `shouldBe` Map.empty
 
             -- 401 on ConflictMergeLoaded expires session
             (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded (mkSessionSeq 1) (mkReqSeq 1) doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
-            case sExpiredMerge.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
+            case sExpiredMerge.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected SessionUnauthenticated, got: " <> show other)
 
         it "supports metadata conflict choices, ChooseCustom editing, 404 merge guard, post-save conflict clearing, and revision restore queue cleanup" $ do
             uid <- mkSampleUserId "user-alice"
@@ -1300,9 +1329,9 @@ spec = do
             authBase <- mkAuthenticatedState
             (envNoop, _, _) <- mkMockClientEnv (\ _ -> pure (Left "should not call"))
             let st404 :: ClientState
-                st404 = authBase { syncConflicts = Map.singleton docBase.id conflict404 }
+                st404 = withWs (\ ws -> ws { syncConflicts = Map.singleton docBase.id conflict404 }) authBase
             (sAfterOpen404, acts404) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) st404
-            sAfterOpen404.conflictMerge `shouldBe` Nothing
+            conflictMergeMaybe sAfterOpen404 `shouldBe` Nothing
             acts404 `shouldBe` []
 
             -- 3. Metadata selection (title=Theirs, format=Ours, folder=Theirs, tags=Ours) + ChooseCustom body
@@ -1336,7 +1365,7 @@ spec = do
                         | otherwise                             -> pure (Left "unexpected")
                     _ -> pure (Left "unexpected")
             let st409 :: ClientState
-                st409 = authBase { syncConflicts = Map.singleton docBase.id conflict409 }
+                st409 = withWs (\ ws -> ws { syncConflicts = Map.singleton docBase.id conflict409 }) authBase
             (sMergeOpen, _) <- runActionQueue envMerge [DraftCenterMergeAct (OpenConflictMerge docBase.id)] st409
             (sMergeDone, _) <- runActionQueue envMerge
                 [ DraftCenterMergeAct (SelectMergeMetadataChoice MetaFieldTitle  MetaChooseTheirs)
@@ -1345,8 +1374,9 @@ spec = do
                 , DraftCenterMergeAct SaveResolvedMerge
                 ]
                 sMergeOpen
-            sMergeDone.conflictMerge `shouldBe` Nothing
-            sMergeDone.syncConflicts `shouldBe` Map.empty
+            wsMergeDone <- expectWorkspace sMergeDone
+            conflictMergeMaybe sMergeDone `shouldBe` Nothing
+            wsMergeDone.syncConflicts `shouldBe` Map.empty
             mPutBytes <- readIORef putBodyRef
             case mPutBytes >>= Aeson.decodeStrict' :: Maybe UpdateDocumentRequest of
                 Nothing -> expectationFailure "Expected decoded UpdateDocumentRequest"
@@ -1367,13 +1397,11 @@ spec = do
                         }
                     }
                 stManualApply :: ClientState
-                stManualApply = authBase
-                    { selectedDocument = Just serverDoc
-                    , draft            = withDraftBody (DocumentBody "手動調整後") (draftFromDocument serverDoc)
-                    , syncConflicts    = Map.singleton docBase.id conflict409
-                    }
+                stManualApply = withEditorDocAndDraft serverDoc (withDraftBody (DocumentBody "手動調整後") (draftFromDocument serverDoc))
+                    (withWs (\ ws -> ws { syncConflicts = Map.singleton docBase.id conflict409 }) authBase)
             (sSavedManual, _) <- runActionQueue envSaveClear [DocumentsAct SaveCurrentDocument] stManualApply
-            sSavedManual.syncConflicts `shouldBe` Map.empty
+            wsSavedManual <- expectWorkspace sSavedManual
+            wsSavedManual.syncConflicts `shouldBe` Map.empty
             delConfs <- readIORef delConflictSaveRef
             (docBase.id `elem` delConfs) `shouldBe` True
 
@@ -1388,20 +1416,20 @@ spec = do
                         }
                     }
                 stBeforeRestore :: ClientState
-                stBeforeRestore = authBase
+                stBeforeRestore = withWs (\ ws -> ws
                     { restoringRevisionDoc = Just docBase.id
-                    , selectedDocument     = Just serverDoc
-                    , draft                = draftFromDocument serverDoc
+                    , activeEditor         = Just (mkCleanActiveEditor serverDoc)
                     , pendingSaves         = Map.singleton docBase.id localPending
                     , syncConflicts        = Map.singleton docBase.id conflict409
                     , syncSkippedDocIds    = Set.singleton docBase.id
-                    }
+                    }) authBase
             (sRestored, _) <- runUpdateStep envRev
-                (RevisionDiffAct (RevisionRestored authBase.authSessionSeq docBase.id (Right mergedSavedDoc)))
+                (RevisionDiffAct (RevisionRestored authBase.device.authSessionSeq docBase.id (Right mergedSavedDoc)))
                 stBeforeRestore
-            sRestored.pendingSaves `shouldBe` Map.empty
-            sRestored.syncConflicts `shouldBe` Map.empty
-            sRestored.syncSkippedDocIds `shouldBe` Set.empty
+            wsRestored <- expectWorkspace sRestored
+            wsRestored.pendingSaves `shouldBe` Map.empty
+            wsRestored.syncConflicts `shouldBe` Map.empty
+            wsRestored.syncSkippedDocIds `shouldBe` Set.empty
             readIORef delPendingRevRef `shouldReturn` [docBase.id]
             readIORef delConflictRevRef `shouldReturn` [docBase.id]
 
@@ -1413,26 +1441,28 @@ spec = do
                 `shouldBe` Right [conflict404, conflictPerm]
 
             let syncingForKind :: ClientState
-                syncingForKind = authBase
+                syncingForKind = withWs (\ ws -> ws
                     { syncingDocId = Just docBase.id
                     , syncingItem  = Just localPending
                     , pendingSaves = Map.singleton docBase.id localPending
-                    }
+                    }) authBase
             (sKind404, _) <- runUpdateStep envNoop
-                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing)))))
+                (OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing)))))
                 syncingForKind
-            fmap (.kind) (Map.lookup docBase.id sKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
+            wsKind404 <- expectWorkspace sKind404
+            fmap (.kind) (Map.lookup docBase.id wsKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
 
             (sKind413, _) <- runUpdateStep envNoop
-                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too big" Nothing)))))
+                (OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq docBase.id (Left (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too big" Nothing)))))
                 syncingForKind
-            fmap (.kind) (Map.lookup docBase.id sKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
+            wsKind413 <- expectWorkspace sKind413
+            fmap (.kind) (Map.lookup docBase.id wsKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
             (sPermOpen, _) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) sKind413
-            sPermOpen.conflictMerge `shouldBe` Nothing
+            conflictMergeMaybe sPermOpen `shouldBe` Nothing
 
             -- SelectAllMergeChoices updates all 4 metadata fields
             (sAllTheirs, _) <- runUpdateStep envMerge (DraftCenterMergeAct (SelectAllMergeChoices ChooseTheirs)) sMergeOpen
-            case sAllTheirs.conflictMerge of
+            case conflictMergeMaybe sAllTheirs of
                 Just (MergeReady ms) -> do
                     Map.lookup MetaFieldTitle  ms.metadataChoices `shouldBe` Just MetaChooseTheirs
                     Map.lookup MetaFieldFormat ms.metadataChoices `shouldBe` Just MetaChooseTheirs
@@ -1470,11 +1500,11 @@ spec = do
                     _ -> pure (Left ("unexpected: " <> req.url))
             authBase <- mkAuthenticatedState
             let page1State :: ClientState
-                page1State = authBase
+                page1State = withWs (\ ws -> ws
                     { documentSummaries = [sA, sB]
                     , totalDocuments    = 3
                     , serverListOffset  = 2
-                    }
+                    }) authBase
             -- View renders Load More button when loaded < total
             let htmlPage1 :: Text
                 htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () page1State (viewClient jaMessages page1State)))
@@ -1482,41 +1512,46 @@ spec = do
 
             -- LoadMoreDocuments requests offset=2 and appends deduplicated docC
             (sPage2, _) <- runActionQueue envPg [DocumentsAct LoadMoreDocuments] page1State
-            map (.id) sPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
-            sPage2.totalDocuments `shouldBe` 3
-            sPage2.isLoadingMoreDocuments `shouldBe` False
+            wsPage2 <- expectWorkspace sPage2
+            map (.id) wsPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
+            wsPage2.totalDocuments `shouldBe` 3
+            wsPage2.isLoadingMoreDocuments `shouldBe` False
 
             -- SelectSortOrder triggers sorted API fetch
             (sSorted, _) <- runActionQueue envPg [DocumentsAct (SelectSortOrder SortTitleAsc)] sPage2
-            sSorted.filterState.sortOrder `shouldBe` SortTitleAsc
-            map (.id) sSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
+            wsSorted <- expectWorkspace sSorted
+            wsSorted.filterState.sortOrder `shouldBe` SortTitleAsc
+            map (.id) wsSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
             urls <- readIORef reqUrlsRef
             urls `shouldBe` ["/api/documents?offset=2", "/api/documents?sort=title_asc"]
 
             -- Offline SelectSortOrder re-sorts cachedDocuments locally without HTTP
             uid <- mkSampleUserId "user-alice"
             let offlineSt :: ClientState
-                offlineSt = authBase
-                    { networkStatus   = NetworkOffline
-                    , cachedDocuments = Map.fromList
-                        [ (docA.id, CachedDocument uid docA sampleUtcTime)
-                        , (docB.id, CachedDocument uid docB sampleUtcTime)
-                        , (docC.id, CachedDocument uid docC sampleUtcTime)
-                        ]
-                    }
+                offlineSt = withDev (\ d -> d { networkStatus = NetworkOffline })
+                    $ withWs (\ ws -> ws
+                        { cachedDocLru = lruCacheFromList
+                            [ (docA.id, CachedDocument uid docA sampleUtcTime)
+                            , (docB.id, CachedDocument uid docB sampleUtcTime)
+                            , (docC.id, CachedDocument uid docC sampleUtcTime)
+                            ]
+                        }) authBase
             (sOffSorted, _) <- runActionQueue envPg [DocumentsAct (SelectSortOrder SortTitleDesc)] offlineSt
-            map (.id) sOffSorted.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+            wsOffSorted <- expectWorkspace sOffSorted
+            map (.id) wsOffSorted.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
 
             -- ClearFilters preserves selected sortOrder, and offline applyLocalCachedList invalidates stale in-flight MoreDocumentsLoaded
             let staleSeq :: ReqSeq DocsListTag
-                staleSeq = mkReqSeq (sOffSorted.listRequestSeq.unWrap - 1)
+                staleSeq = mkReqSeq (wsOffSorted.listRequestSeq.unWrap - 1)
             (sIgnoredStale, _) <- runUpdateStep envPg
-                (DocumentsAct (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1))))
+                (DocumentsAct (MoreDocumentsLoaded sOffSorted.device.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1))))
                 sOffSorted
-            map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
-            (sCleared, _) <- runActionQueue envPg [DocumentsAct ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
-            sCleared.filterState.sortOrder `shouldBe` SortTitleDesc
-            sCleared.filterState.searchInput `shouldBe` ""
+            wsIgnoredStale <- expectWorkspace sIgnoredStale
+            map (.id) wsIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
+            (sCleared, _) <- runActionQueue envPg [DocumentsAct ClearFilters] (withWs (\ ws -> ws { filterState = ws.filterState { searchInput = "x" } }) sOffSorted)
+            wsCleared <- expectWorkspace sCleared
+            wsCleared.filterState.sortOrder `shouldBe` SortTitleDesc
+            wsCleared.filterState.searchInput `shouldBe` ""
 
 
     describe "M53 Phase 2: Diff before Save Modal, Inline Diff UI, Side-by-Side Fallback & Context Switching" $ do
@@ -1538,21 +1573,20 @@ spec = do
 
             -- 1. Effective diff display mode respects wide screen and auto-falls back on narrow (<900px) and compact density
             let stWide :: ClientState
-                stWide = baseAuth
-                    { selectedDocument = Just docLong
-                    , draft            = withDraftBody (DocumentBody "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n") (withDraftTitle "改訂題名" (draftFromDocument docLong))
-                    , draftBodyDirty   = True
-                    , draftMetaDirty   = True
-                    , diffViewMode     = DiffModeSideBySide
-                    , isNarrowViewport = False
-                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityAuto } }
-                    }
+                stWide = mapActiveEditor (\ ed -> ed { bodyDirty = True, metaDirty = True }) $
+                    withEditorDocAndDraft docLong
+                        (withDraftBody (DocumentBody "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n") (withDraftTitle "改訂題名" (draftFromDocument docLong)))
+                        (withDev (\ d -> d
+                            { isNarrowViewport = False
+                            , displaySettings  = setDisplayDevice (defaultDeviceLayoutPrefs { layoutDensity = DensityAuto }) defaultDisplaySettings
+                            })
+                            (withWs (\ ws -> ws { diffViewMode = DiffModeSideBySide }) baseAuth))
             canUseSideBySideDiff stWide `shouldBe` True
             effectiveDiffDisplayMode stWide `shouldBe` DiffModeSideBySide
-            canUseSideBySideDiff (stWide { isNarrowViewport = True }) `shouldBe` False
-            effectiveDiffDisplayMode (stWide { isNarrowViewport = True }) `shouldBe` DiffModeUnified
-            canUseSideBySideDiff (stWide { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } } }) `shouldBe` False
-            effectiveDiffDisplayMode (stWide { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } } }) `shouldBe` DiffModeUnified
+            canUseSideBySideDiff (withDev (\ d -> d { isNarrowViewport = True }) stWide) `shouldBe` False
+            effectiveDiffDisplayMode (withDev (\ d -> d { isNarrowViewport = True }) stWide) `shouldBe` DiffModeUnified
+            canUseSideBySideDiff (withDev (\ d -> d { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { layoutDensity = DensityCompact }) defaultDisplaySettings }) stWide) `shouldBe` False
+            effectiveDiffDisplayMode (withDev (\ d -> d { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { layoutDensity = DensityCompact }) defaultDisplaySettings }) stWide) `shouldBe` DiffModeUnified
 
             -- 2. Pending CodeMirror body is flushed before computing Diff-before-Save modal
             let renderClientHtml :: ClientState -> Text
@@ -1563,19 +1597,22 @@ spec = do
                 pendingBody = "導入1\n導入2\n導入3\n導入4\n吾輩は黒猫である。名前はもうある。\n結び1\n結び2\n結び3\n結び4\n"
                 envWithPending :: ClientEnv
                 envWithPending = envBase
-                    { consumePendingBody = pure (Just (PendingEditorBody pendingBody (computeTextStats pendingBody) (Just (toText docLong.id)) (Just stWide.editorSyncVersion)))
+                    { consumePendingBody = pure (Just (PendingEditorBody pendingBody (computeTextStats pendingBody) (Just (toText docLong.id)) (Just stWide.device.editorSyncVersion)))
                     }
                 stWithPending :: ClientState
-                stWithPending = stWide
-                    { draft                = withDraftTitle "改訂題名" (draftFromDocument docLong)
-                    , hasPendingEditorBody = True
-                    }
+                stWithPending = mapActiveEditor
+                    (\ ed -> ed
+                        { draft                = withDraftTitle "改訂題名" (draftFromDocument docLong)
+                        , hasPendingEditorBody = True
+                        })
+                    stWide
             (stModal, _) <- runActionQueue envWithPending [PaletteAct (ExecutePaletteAppCommand AppCmdOpenDiffBeforeSave)] stWithPending
-            stModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            diffBeforeSaveHasChanges stModal.diffBeforeSave `shouldBe` True
-            stModal.diffBeforeSave.saveDiffAddedCount `shouldBe` 1
-            stModal.diffBeforeSave.saveDiffRemovedCount `shouldBe` 1
-            stModal.diffBeforeSave.saveDiffTitleChange `shouldBe` Just ("元の題名", "改訂題名")
+            wsModal <- expectWorkspace stModal
+            isDiffModalOpen stModal `shouldBe` True
+            diffBeforeSaveHasChanges wsModal.diffBeforeSave `shouldBe` True
+            wsModal.diffBeforeSave.saveDiffAddedCount `shouldBe` 1
+            wsModal.diffBeforeSave.saveDiffRemovedCount `shouldBe` 1
+            wsModal.diffBeforeSave.saveDiffTitleChange `shouldBe` Just ("元の題名", "改訂題名")
 
             -- 3. Side-by-Side HTML renders column headers, line-number gutters, metadata diff, and Japanese inline <mark> highlights
             let sbsHtml :: Text
@@ -1590,7 +1627,7 @@ spec = do
 
             -- Narrow viewport while Side-by-Side is chosen falls back to Unified HTML and renders fallback status note
             let narrowHtml :: Text
-                narrowHtml = renderClientHtml (stModal { isNarrowViewport = True })
+                narrowHtml = renderClientHtml (withDev (\ d -> d { isNarrowViewport = True }) stModal)
             narrowHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-view-unified"
             narrowHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-diff-view-sbs")
             narrowHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-fallback-note"
@@ -1598,7 +1635,9 @@ spec = do
             -- 4. Context-lines selector dynamically updates Diff-before-Save hunks (0 vs 3 vs Full)
             (stCtx0, _) <- runActionQueue envWithPending [RevisionDiffAct (SetDiffBeforeSaveContext (SaveDiffContextLines 0))] stModal
             (stCtxFull, _) <- runActionQueue envWithPending [RevisionDiffAct (SetDiffBeforeSaveContext SaveDiffContextFull)] stModal
-            case (stCtx0.diffBeforeSave.saveDiffParsed.hunks, stCtxFull.diffBeforeSave.saveDiffParsed.hunks) of
+            wsCtx0 <- expectWorkspace stCtx0
+            wsCtxFull <- expectWorkspace stCtxFull
+            case (wsCtx0.diffBeforeSave.saveDiffParsed.hunks, wsCtxFull.diffBeforeSave.saveDiffParsed.hunks) of
                 ([h0], [hFull]) -> do
                     length h0.lines `shouldBe` 2
                     length hFull.lines `shouldBe` 10
@@ -1606,8 +1645,8 @@ spec = do
 
             -- 5. Direct online SaveFromDiffBeforeSave closes modal and executes PUT /api/documents/{id}
             (stAfterOnlineSave, _) <- runActionQueue envWithPending [RevisionDiffAct SaveFromDiffBeforeSave] stCtx0
-            stAfterOnlineSave.diffBeforeSave.diffModalOpen `shouldBe` False
-            fmap (.revision) stAfterOnlineSave.selectedDocument `shouldBe` Just rev2
+            isDiffModalOpen stAfterOnlineSave `shouldBe` False
+            fmap (.revision) (selectedDocumentMaybe stAfterOnlineSave) `shouldBe` Just rev2
             calledUrls <- readIORef putUrlsRef
             calledUrls `shouldSatisfy` any (Txt.isSuffixOf "/api/documents/doc-m53-main")
 
@@ -1621,23 +1660,24 @@ spec = do
                         }
                     }
                 stOffModal :: ClientState
-                stOffModal = stModal { networkStatus = NetworkOffline }
+                stOffModal = withDev (\ d -> d { networkStatus = NetworkOffline }) stModal
             let offHtml :: Text
                 offHtml = renderClientHtml stOffModal
             offHtml `shouldSatisfy` Txt.isInfixOf "この内容でオフライン保存"
             (stAfterOffSave, _) <- runActionQueue envOffline [RevisionDiffAct SaveFromDiffBeforeSave] stOffModal
-            stAfterOffSave.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stAfterOffSave `shouldBe` False
             offSaves <- readIORef pendingSavedRef
             offSaves `shouldBe` 1
 
             -- 7. Invalid draft shows validation error inside modal and blocks direct save
             let stBadDraft :: ClientState
-                stBadDraft = stWide { draft = withDraftTitle "不正\nタイトル" stWide.draft }
+                stBadDraft = mapActiveEditor (\ ed -> ed { draft = withDraftTitle "不正\nタイトル" ed.draft }) stWide
             (stBadModal, _) <- runActionQueue envBase [RevisionDiffAct OpenDiffBeforeSaveModal] stBadDraft
-            stBadModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            stBadModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (DocumentValError TitleContainsControlChar)
+            wsBadModal <- expectWorkspace stBadModal
+            isDiffModalOpen stBadModal `shouldBe` True
+            wsBadModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (DocumentValError TitleContainsControlChar)
             (stStillOpen, _) <- runActionQueue envBase [RevisionDiffAct SaveFromDiffBeforeSave] stBadModal
-            stStillOpen.diffBeforeSave.diffModalOpen `shouldBe` True
+            isDiffModalOpen stStillOpen `shouldBe` True
 
         it "sends context query on 2-revision compare, renders Revision History gutters/inline diff, and highlights 3-way merge conflicts" $ do
             baseAuth <- mkAuthenticatedState
@@ -1667,9 +1707,9 @@ spec = do
                     else pure (Left ("unexpected request: " <> req.url))
 
             let stHistory :: ClientState
-                stHistory = baseAuth
-                    { selectedDocument = Just doc
-                    , revisionHistory  = emptyRevisionHistoryState
+                stHistory = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor doc)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen    = True
                         , documentId       = Just doc.id
                         , revisions        = [sum2, sum1]
@@ -1681,7 +1721,7 @@ spec = do
                         , compareToRev     = Just rev2
                         , compareResult    = Just cmpResp
                         }
-                    }
+                    }) baseAuth
 
             -- Single-revision RevTabDiff renders gutters and Japanese inline highlight
             ownerUid <- maybe (fail "missing authenticated user id") pure (currentUserId baseAuth)
@@ -1698,11 +1738,14 @@ spec = do
 
             -- Changing compare context lines clamps to [0, 50] and reloads compare API with &context=
             (stCtx0, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 0)] stHistory
-            stCtx0.revisionHistory.compareContextLines `shouldBe` 0
+            wsCtx0 <- expectWorkspace stCtx0
+            wsCtx0.revisionHistory.compareContextLines `shouldBe` 0
             (stCtxClamp, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 999)] stCtx0
-            stCtxClamp.revisionHistory.compareContextLines `shouldBe` 50
+            wsCtxClamp <- expectWorkspace stCtxClamp
+            wsCtxClamp.revisionHistory.compareContextLines `shouldBe` 50
             (stCtxDef, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 3)] stCtxClamp
-            stCtxDef.revisionHistory.compareContextLines `shouldBe` 3
+            wsCtxDef <- expectWorkspace stCtxDef
+            wsCtxDef.revisionHistory.compareContextLines `shouldBe` 3
             cmpUrls <- readIORef cmpUrlsRef
             cmpUrls `shouldBe`
                 [ "/api/documents/doc-m53-rev/revisions/compare?from=1&to=2&context=0"
@@ -1754,10 +1797,10 @@ spec = do
                     , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 stMerge :: ClientState
-                stMerge = baseAuth
-                    { selectedDocument = Just doc
-                    , conflictMerge    = Just (MergeReady mergeSess)
-                    }
+                stMerge = withWs (\ ws -> ws
+                    { activeEditor = Just (mkCleanActiveEditor doc)
+                    , activeModal  = Just (ModalConflictMerge (MergeReady mergeSess))
+                    }) baseAuth
                 mergeHtml :: Text
                 mergeHtml = renderClientHtml2 stMerge
             mergeHtml `shouldSatisfy` Txt.isInfixOf "tt-merge-inline-ours"
@@ -1793,14 +1836,12 @@ spec = do
                     , tagsInput   = "短編, 推敲"
                     }
                 stMetaDirty :: ClientState
-                stMetaDirty = baseAuth
-                    { selectedDocument = Just doc1
-                    , draft            = metaOnlyDraft
-                    , draftMetaDirty   = True
-                    }
+                stMetaDirty = mapActiveEditor (\ ed -> ed { metaDirty = True })
+                    (withEditorDocAndDraft doc1 metaOnlyDraft baseAuth)
             (stMetaModal, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stMetaDirty
-            stMetaModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            diffBeforeSaveHasChanges stMetaModal.diffBeforeSave `shouldBe` True
+            wsMetaModal <- expectWorkspace stMetaModal
+            isDiffModalOpen stMetaModal `shouldBe` True
+            diffBeforeSaveHasChanges wsMetaModal.diffBeforeSave `shouldBe` True
             let metaHtml :: Text
                 metaHtml = renderHtml stMetaModal
             metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.saveDiffBodyUnchanged
@@ -1811,13 +1852,11 @@ spec = do
 
             -- 2. Clean (no-change) modal shows saveDiffNoChanges and disables submit button
             let stClean :: ClientState
-                stClean = baseAuth
-                    { selectedDocument = Just doc1
-                    , draft            = draftFromDocument doc1
-                    }
+                stClean = withEditorDoc doc1 baseAuth
             (stCleanModal, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stClean
-            stCleanModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            diffBeforeSaveHasChanges stCleanModal.diffBeforeSave `shouldBe` False
+            wsCleanModal <- expectWorkspace stCleanModal
+            isDiffModalOpen stCleanModal `shouldBe` True
+            diffBeforeSaveHasChanges wsCleanModal.diffBeforeSave `shouldBe` False
             let cleanHtml :: Text
                 cleanHtml = renderHtml stCleanModal
             cleanHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.saveDiffNoChanges
@@ -1829,43 +1868,45 @@ spec = do
                 , RevisionDiffAct (ExpandDiffBeforeSave False)
                 ]
                 stMetaModal
-            stExpanded.diffBeforeSave.saveDiffLineLimit `shouldBe` defaultDiffLineLimit * 2
-            stExpanded.diffViewMode `shouldBe` DiffModeSideBySide
-            stExpanded.diffBeforeSave.saveDiffContext `shouldBe` SaveDiffContextLines 0
+            wsExpanded <- expectWorkspace stExpanded
+            wsExpanded.diffBeforeSave.saveDiffLineLimit `shouldBe` defaultDiffLineLimit * 2
+            wsExpanded.diffViewMode `shouldBe` DiffModeSideBySide
+            wsExpanded.diffBeforeSave.saveDiffContext `shouldBe` SaveDiffContextLines 0
             (stExpandAll, _) <- runActionQueue env [RevisionDiffAct (ExpandDiffBeforeSave True)] stExpanded
-            stExpandAll.diffBeforeSave.saveDiffLineLimit `shouldBe` maxBound
+            wsExpandAll <- expectWorkspace stExpandAll
+            wsExpandAll.diffBeforeSave.saveDiffLineLimit `shouldBe` maxBound
 
             -- 4. Modal mutual exclusion via hasBlockingModalOpen
             let stOtherModal :: ClientState
-                stOtherModal = stMetaDirty { settingsModalTab = Just SettingsTabAbout }
+                stOtherModal = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabAbout) }) stMetaDirty
             (stBlockedOpen, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stOtherModal
-            stBlockedOpen.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stBlockedOpen `shouldBe` False
             (stBlockedBackup, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stMetaModal
-            stBlockedBackup.backupZip.backupModalOpen `shouldBe` False
+            isBackupModalOpen stBlockedBackup `shouldBe` False
 
             -- 5. Auto-close invariants across doc switch, trash, background sync rev bump, offline rollback, draft restore/discard, logout
             let stAfterDocSwitch :: ClientState
-                stAfterDocSwitch = applyDocumentLoaded jaMessages doc2.id (Right doc2) (stMetaModal { openingDocumentId = Just doc2.id })
-            stAfterDocSwitch.diffBeforeSave.diffModalOpen `shouldBe` False
+                stAfterDocSwitch = applyDocumentLoaded jaMessages doc2.id (Right doc2) (withWs (\ ws -> ws { openingDocumentId = Just doc2.id }) stMetaModal)
+            isDiffModalOpen stAfterDocSwitch `shouldBe` False
 
             let stAfterTrash :: ClientState
                 stAfterTrash = applyDocumentSoftDeleted jaMessages doc1.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc1)) stMetaModal
-            stAfterTrash.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stAfterTrash `shouldBe` False
 
             (stAfterSyncRev, _) <- runActionQueue env
-                [DocumentsAct (SelectedDocumentRefreshed stCleanModal.authSessionSeq stCleanModal.selectedRefreshSeq doc1.id (Right (withDocRevision rev2 doc1)))]
+                [DocumentsAct (SelectedDocumentRefreshed stCleanModal.device.authSessionSeq wsCleanModal.selectedRefreshSeq doc1.id (Right (withDocRevision rev2 doc1)))]
                 stCleanModal
-            stAfterSyncRev.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stAfterSyncRev `shouldBe` False
 
             let stWithRollback :: ClientState
-                stWithRollback = stMetaModal
+                stWithRollback = withWs (\ ws -> ws
                     { pendingSaveRollbacks = Map.singleton doc1.id (doc1, Nothing)
                     , pendingOfflineWrites = 1
-                    }
+                    }) stMetaModal
             (stAfterRollback, _) <- runActionQueue env
-                [OfflineSyncAct (PendingSavePersisted stMetaModal.authSessionSeq doc1.id sampleLaterUtcTime (Left "quota") (Right ()))]
+                [OfflineSyncAct (PendingSavePersisted stMetaModal.device.authSessionSeq doc1.id sampleLaterUtcTime (Left "quota") (Right ()))]
                 stWithRollback
-            stAfterRollback.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stAfterRollback `shouldBe` False
 
             let staleSd :: StoredDraft
                 staleSd = StoredDraft
@@ -1879,16 +1920,17 @@ spec = do
                     , baseUpdatedAt = sampleUtcTime
                     , savedAt       = sampleLaterUtcTime
                     }
-            (stAfterStaleApply, _) <- runActionQueue env [OfflineSyncAct ApplyStaleDraft] (stMetaModal { staleDraftPrompt = Just staleSd })
-            stAfterStaleApply.diffBeforeSave.diffModalOpen `shouldBe` False
+            (stAfterStaleApply, _) <- runActionQueue env [OfflineSyncAct ApplyStaleDraft] (withWs (\ ws -> ws { staleDraftPrompt = Just staleSd }) stMetaModal)
+            isDiffModalOpen stAfterStaleApply `shouldBe` False
 
             (stAfterDiscard, _) <- runActionQueue env [OfflineSyncAct DiscardCurrentDraft] stMetaModal
-            stAfterDiscard.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stAfterDiscard `shouldBe` False
 
             let stAfterLogout :: ClientState
                 stAfterLogout = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stMetaModal
-            stAfterLogout.diffBeforeSave.diffModalOpen `shouldBe` False
-            stAfterLogout.diffViewMode `shouldBe` DiffModeUnified
+            isDiffModalOpen stAfterLogout `shouldBe` False
+            isUnauthenticatedSession stAfterLogout `shouldBe` True
+            wsField (.diffViewMode) stAfterLogout `shouldBe` Nothing
 
             -- 6. RevTabCompare HTML, same-value context no-op, offline context guard, and stale compareRequestSeq guard
             let sum1 :: RevisionSummary
@@ -1902,9 +1944,9 @@ spec = do
                 revDet2 :: RevisionDetail
                 revDet2 = RevisionDetail sum2 (DocumentBody "新しい文章\n") cmpDiff
                 stCmp :: ClientState
-                stCmp = baseAuth
-                    { selectedDocument = Just doc1
-                    , revisionHistory  = emptyRevisionHistoryState
+                stCmp = withWs (\ ws -> ws
+                    { activeEditor    = Just (mkCleanActiveEditor doc1)
+                    , revisionHistory = emptyRevisionHistoryState
                         { isHistoryOpen     = True
                         , documentId        = Just doc1.id
                         , revisions         = [sum2, sum1]
@@ -1917,7 +1959,7 @@ spec = do
                         , compareRequestSeq = mkReqSeq 5
                         , compareResult     = Just cmpResp
                         }
-                    }
+                    }) baseAuth
                 cmpHtml :: Text
                 cmpHtml = renderHtml stCmp
             cmpHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-context-select"
@@ -1926,16 +1968,18 @@ spec = do
 
             -- Same-value context (3 -> 3) triggers 0 API calls; offline context change (3 -> 10) triggers 0 API calls
             (_stSameCtx, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 3)] stCmp
-            (stOffCtx, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 10)] (stCmp { networkStatus = NetworkOffline })
-            stOffCtx.revisionHistory.compareContextLines `shouldBe` 10
+            (stOffCtx, _) <- runActionQueue env [RevisionDiffAct (SetCompareContextLines 10)] (withDev (\ d -> d { networkStatus = NetworkOffline }) stCmp)
+            wsOffCtx <- expectWorkspace stOffCtx
+            wsOffCtx.revisionHistory.compareContextLines `shouldBe` 10
             cmpCalls <- readIORef cmpCallsRef
             cmpCalls `shouldBe` 0
 
             -- Stale compareRequestSeq response is ignored
             let staleResp :: RevisionCompareResponse
                 staleResp = RevisionCompareResponse doc1.id sum1 sum2 emptyUnifiedDiff
-            (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.authSessionSeq (mkReqSeq 4) doc1.id (Right staleResp))] stCmp
-            stAfterStaleCmp.revisionHistory.compareResult `shouldBe` Just cmpResp
+            (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.device.authSessionSeq (mkReqSeq 4) doc1.id (Right staleResp))] stCmp
+            wsAfterStaleCmp <- expectWorkspace stAfterStaleCmp
+            wsAfterStaleCmp.revisionHistory.compareResult `shouldBe` Just cmpResp
 
             -- 7. 3-way merge conflict rendering: empty side shows mergeEmptyBlockHint and fallback renders no <mark>
             let emptyAndFallbackOutcome :: MergeOutcome
@@ -1986,7 +2030,7 @@ spec = do
                     , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 fallbackMergeHtml :: Text
-                fallbackMergeHtml = renderHtml (baseAuth { selectedDocument = Just doc1, conflictMerge = Just (MergeReady fallbackSess) })
+                fallbackMergeHtml = renderHtml (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor doc1), activeModal = Just (ModalConflictMerge (MergeReady fallbackSess)) }) baseAuth)
             fallbackMergeHtml `shouldSatisfy` Txt.isInfixOf jaMessages.mergeEmptyBlockHint
             fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-ours")
             fallbackMergeHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-merge-inline-theirs")
@@ -2025,11 +2069,8 @@ spec = do
             doc0 <- mkSampleDocument "doc-m68-save" "本文タイトル"
             authBase <- mkAuthenticatedState
             let stDirty :: ClientState
-                stDirty = authBase
-                    { selectedDocument = Just doc0
-                    , draft            = withDraftBody (DocumentBody "# 見出し\n本文\n加筆行") (draftFromDocument doc0)
-                    , draftBodyDirty   = True
-                    }
+                stDirty = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    (withEditorDocAndDraft doc0 (withDraftBody (DocumentBody "# 見出し\n本文\n加筆行") (draftFromDocument doc0)) authBase)
             (envOnline, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-save" req.url
                     then do
@@ -2044,9 +2085,10 @@ spec = do
                 , RevisionDiffAct (SetDiffBeforeSaveNote "bad\nnote")
                 ]
                 stDirty
-            stModal.diffBeforeSave.diffModalOpen `shouldBe` True
-            stModal.diffBeforeSave.saveDiffContentChanged `shouldBe` True
-            stModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (RevisionValError RevisionNoteContainsControlChar)
+            wsModal <- expectWorkspace stModal
+            isDiffModalOpen stModal `shouldBe` True
+            wsModal.diffBeforeSave.saveDiffContentChanged `shouldBe` True
+            wsModal.diffBeforeSave.saveDiffValidation `shouldBe` Just (RevisionValError RevisionNoteContainsControlChar)
 
             (stReady, _) <- runActionQueue envOnline
                 [ RevisionDiffAct (SetDiffBeforeSaveNote "章末を加筆")
@@ -2054,12 +2096,13 @@ spec = do
                 , RevisionDiffAct (SetDiffBeforeSaveContext (SaveDiffContextLines 5))
                 ]
                 stModal
-            stReady.diffBeforeSave.saveDiffNoteInput `shouldBe` "章末を加筆"
-            stReady.diffBeforeSave.saveDiffLabelInput `shouldBe` "第二稿"
-            stReady.diffBeforeSave.saveDiffValidation `shouldBe` Nothing
+            wsReady <- expectWorkspace stReady
+            wsReady.diffBeforeSave.saveDiffNoteInput `shouldBe` "章末を加筆"
+            wsReady.diffBeforeSave.saveDiffLabelInput `shouldBe` "第二稿"
+            wsReady.diffBeforeSave.saveDiffValidation `shouldBe` Nothing
 
             (stSaved, _) <- runActionQueue envOnline [RevisionDiffAct SaveFromDiffBeforeSave] stReady
-            stSaved.diffBeforeSave.diffModalOpen `shouldBe` False
+            isDiffModalOpen stSaved `shouldBe` False
             reqs <- readIORef reqRef
             let putBodies :: [UpdateDocumentRequest]
                 putBodies =
@@ -2077,7 +2120,7 @@ spec = do
 
             -- Offline save from Diff-before-Save stores revisionNote & snapshotLabel on PendingSyncSave
             let stOffline :: ClientState
-                stOffline = stDirty { networkStatus = NetworkOffline }
+                stOffline = withDev (\ d -> d { networkStatus = NetworkOffline }) stDirty
             (stOffSaved, _) <- runActionQueue envOnline
                 [ RevisionDiffAct OpenDiffBeforeSaveModal
                 , RevisionDiffAct (SetDiffBeforeSaveNote "オフラインメモ")
@@ -2085,7 +2128,8 @@ spec = do
                 , RevisionDiffAct SaveFromDiffBeforeSave
                 ]
                 stOffline
-            case Map.lookup doc0.id stOffSaved.pendingSaves of
+            wsOffSaved <- expectWorkspace stOffSaved
+            case Map.lookup doc0.id wsOffSaved.pendingSaves of
                 Nothing -> expectationFailure "Expected offline save to enqueue PendingSyncSave"
                 Just ps -> do
                     fmap toText ps.revisionNote `shouldBe` Just "オフラインメモ"
@@ -2115,7 +2159,7 @@ spec = do
                             , snapshotLabel = Nothing
                             }
                         coalescedKeep :: Map.Map DocumentId PendingSyncSave
-                        coalescedKeep = enqueuePendingSave followNoMeta stOffSaved.pendingSaves
+                        coalescedKeep = enqueuePendingSave followNoMeta wsOffSaved.pendingSaves
                     fmap (.revisionNote) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.revisionNote
                     fmap (.snapshotLabel) (Map.lookup doc0.id coalescedKeep) `shouldBe` Just ps.snapshotLabel
 
@@ -2153,7 +2197,8 @@ spec = do
                 , RevisionDiffAct SaveFromDiffBeforeSave
                 ]
                 stDirty
-            case Map.lookup doc0.id stNetQueued.pendingSaves of
+            wsNetQueued <- expectWorkspace stNetQueued
+            case Map.lookup doc0.id wsNetQueued.pendingSaves of
                 Nothing -> expectationFailure "Expected network failure during online Diff-before-Save to queue PendingSyncSave"
                 Just psNet -> do
                     fmap toText psNet.revisionNote `shouldBe` Just "通信失敗メモ"
@@ -2170,7 +2215,8 @@ spec = do
                 , RevisionDiffAct SaveFromDiffBeforeSave
                 ]
                 stDirty
-            case Map.lookup doc0.id stConflicted.syncConflicts of
+            wsConflicted <- expectWorkspace stConflicted
+            case Map.lookup doc0.id wsConflicted.syncConflicts of
                 Nothing -> expectationFailure "Expected 409 conflict during online Diff-before-Save to stash SyncConflict"
                 Just sc -> do
                     fmap toText sc.localSave.revisionNote `shouldBe` Just "競合メモ"
@@ -2178,13 +2224,11 @@ spec = do
 
             -- Metadata-only change sets saveDiffContentChanged = False and ignores note/label validation
             let stMetaOnly :: ClientState
-                stMetaOnly = authBase
-                    { selectedDocument = Just doc0
-                    , draft            = withDraftFolder "novel/ch1" (draftFromDocument doc0)
-                    , draftMetaDirty   = True
-                    }
+                stMetaOnly = mapActiveEditor (\ ed -> ed { metaDirty = True })
+                    (withEditorDocAndDraft doc0 (withDraftFolder "novel/ch1" (draftFromDocument doc0)) authBase)
             (stMetaModal, _) <- runActionQueue envOnline [RevisionDiffAct OpenDiffBeforeSaveModal] stMetaOnly
-            stMetaModal.diffBeforeSave.saveDiffContentChanged `shouldBe` False
+            wsMetaModal <- expectWorkspace stMetaModal
+            wsMetaModal.diffBeforeSave.saveDiffContentChanged `shouldBe` False
             validateRevisionMetaInputs " メモ " " ラベル " `shouldSatisfy` (not . isLeftEither)
 
         it "handles revision history filtering, search, custom detail context, draft diff, inline metadata edit, fork, and copy/export" $ do
@@ -2279,47 +2323,50 @@ spec = do
 
             authBase <- mkAuthenticatedState
             let stOpen :: ClientState
-                stOpen = authBase
-                    { selectedDocument = Just doc0
-                    , draft            = withDraftBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") (draftFromDocument doc0)
-                    , draftBodyDirty   = True
-                    }
+                stOpen = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    (withEditorDocAndDraft doc0 (withDraftBody (DocumentBody "line1\nline2-draft\nline3\nline4\n") (draftFromDocument doc0)) authBase)
 
             -- 1. Open history -> Toggle named_only -> Search -> Clear
             (stHist, _) <- runActionQueue envFull [RevisionDiffAct ToggleRevisionHistory] stOpen
-            length stHist.revisionHistory.revisions `shouldBe` 2
+            wsHist <- expectWorkspace stHist
+            length wsHist.revisionHistory.revisions `shouldBe` 2
 
             (stNamed, _) <- runActionQueue envFull [RevisionDiffAct ToggleRevisionNamedOnly] stHist
-            stNamed.revisionHistory.namedOnly `shouldBe` True
-            map (.revision) stNamed.revisionHistory.revisions `shouldBe` [initialRevisionNumber]
+            wsNamed <- expectWorkspace stNamed
+            wsNamed.revisionHistory.namedOnly `shouldBe` True
+            map (.revision) wsNamed.revisionHistory.revisions `shouldBe` [initialRevisionNumber]
 
             (stSearched, _) <- runActionQueue envFull
                 [ RevisionDiffAct (SetRevisionSearchInput "初稿")
                 , RevisionDiffAct SubmitRevisionSearch
                 ]
                 stNamed
-            stSearched.revisionHistory.appliedSearchQuery `shouldBe` "初稿"
+            wsSearched <- expectWorkspace stSearched
+            wsSearched.revisionHistory.appliedSearchQuery `shouldBe` "初稿"
 
             -- 2. Custom context on single revision detail omits ?context= at 3 and sends ?context=10 at 10
             writeIORef reqRef []
             (stCtx10, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDetailContextLines 10)] stSearched
-            stCtx10.revisionHistory.detailContextLines `shouldBe` 10
+            wsCtx10 <- expectWorkspace stCtx10
+            wsCtx10.revisionHistory.detailContextLines `shouldBe` 10
             ctxReqs <- readIORef reqRef
             any (\ r -> Txt.isInfixOf "/revisions/1?context=10" r.url) ctxReqs `shouldBe` True
 
             -- 3. Draft diff tab computes diff directly against unsaved editor draft without extra API call
-            let (directParsed, directAdd, directRem) = computeRevisionDraftDiff (SaveDiffContextLines 3) det1.body stCtx10.draft
+            let (directParsed, directAdd, directRem) = computeRevisionDraftDiff (SaveDiffContextLines 3) det1.body (activeDraftOrEmpty stCtx10)
             directAdd `shouldBe` 2
             directRem `shouldBe` 1
             null directParsed.hunks `shouldBe` False
 
             (stDraftTab, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDetailTab RevTabDraftDiff)] stCtx10
-            stDraftTab.revisionHistory.activeTab `shouldBe` RevTabDraftDiff
-            stDraftTab.revisionHistory.draftDiffAdded `shouldBe` 2
-            stDraftTab.revisionHistory.draftDiffRemoved `shouldBe` 1
+            wsDraftTab <- expectWorkspace stDraftTab
+            wsDraftTab.revisionHistory.activeTab `shouldBe` RevTabDraftDiff
+            wsDraftTab.revisionHistory.draftDiffAdded `shouldBe` 2
+            wsDraftTab.revisionHistory.draftDiffRemoved `shouldBe` 1
 
             (stDraftFull, _) <- runActionQueue envFull [RevisionDiffAct (SetRevisionDraftDiffContext SaveDiffContextFull), RevisionDiffAct RefreshRevisionDraftDiff] stDraftTab
-            stDraftFull.revisionHistory.draftDiffContext `shouldBe` SaveDiffContextFull
+            wsDraftFull <- expectWorkspace stDraftFull
+            wsDraftFull.revisionHistory.draftDiffContext `shouldBe` SaveDiffContextFull
 
             -- 4. Copy & Export revision body
             (stCopied, _) <- runActionQueue envFull [RevisionDiffAct CopyRevisionBody, RevisionDiffAct ExportRevisionBody] stDraftFull
@@ -2335,15 +2382,17 @@ spec = do
                 , RevisionDiffAct SaveRevisionMeta
                 ]
                 stCopied
-            stMetaCleared.revisionHistory.editingMetaRev `shouldBe` Nothing
-            stMetaCleared.revisionHistory.revisions `shouldBe` []
-            stMetaCleared.revisionHistory.totalRevisions `shouldBe` 0
-            fmap (.snapshotLabel) stMetaCleared.revisionHistory.revisionDetail `shouldBe` Just Nothing
+            wsMetaCleared <- expectWorkspace stMetaCleared
+            wsMetaCleared.revisionHistory.editingMetaRev `shouldBe` Nothing
+            wsMetaCleared.revisionHistory.revisions `shouldBe` []
+            wsMetaCleared.revisionHistory.totalRevisions `shouldBe` 0
+            fmap (.snapshotLabel) wsMetaCleared.revisionHistory.revisionDetail `shouldBe` Just Nothing
 
             -- 6. Clear filter restores full list; Fork guards unsaved edits via NavForkFromRevision (both Discard and Save flows)
             (stCleared, _) <- runActionQueue envFull [RevisionDiffAct ClearRevisionSearch, RevisionDiffAct (SelectRevision initialRevisionNumber)] stMetaCleared
-            stCleared.revisionHistory.namedOnly `shouldBe` False
-            stCleared.revisionHistory.appliedSearchQuery `shouldBe` ""
+            wsCleared <- expectWorkspace stCleared
+            wsCleared.revisionHistory.namedOnly `shouldBe` False
+            wsCleared.revisionHistory.appliedSearchQuery `shouldBe` ""
 
             forkReq <- expectRight (buildForkDocumentRequest "無題" " (r" " から複製)" " から複製" doc0 det1)
             toText forkReq.title `shouldBe` "物語本編 (r1 から複製)"
@@ -2352,20 +2401,21 @@ spec = do
             -- Dirty editor triggers NavForkFromRevision confirmation modal without issuing POST
             writeIORef reqRef []
             (stForkGuarded, _) <- runActionQueue envFull [RevisionDiffAct (ForkFromRevision initialRevisionNumber)] stCleared
-            stForkGuarded.pendingNavigation `shouldBe` Just (NavForkFromRevision doc0.id det1)
+            pendingNavigationMaybe stForkGuarded `shouldBe` Just (NavForkFromRevision doc0.id det1)
             guardedReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) guardedReqs `shouldBe` False
 
             -- ConfirmDiscardNavigation proceeds to fork and opens new document
             (stForkedDiscard, _) <- runActionQueue envFull [DocumentsAct ConfirmDiscardNavigation] stForkGuarded
-            fmap (.id) stForkedDiscard.selectedDocument `shouldBe` Just forkedDoc.id
-            stForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
+            wsForkedDiscard <- expectWorkspace stForkedDiscard
+            selectedDocId stForkedDiscard `shouldBe` Just forkedDoc.id
+            wsForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
             statusNoticeMessage stForkedDiscard `shouldBe` Just jaMessages.diffUi.noticeRevisionForked
 
             -- ConfirmSaveAndNavigate saves dirty doc first (PUT), then forks (POST)
             writeIORef reqRef []
             (stForkedSave, _) <- runActionQueue envFull [DocumentsAct ConfirmSaveAndNavigate] stForkGuarded
-            fmap (.id) stForkedSave.selectedDocument `shouldBe` Just forkedDoc.id
+            selectedDocId stForkedSave `shouldBe` Just forkedDoc.id
             saveForkReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) saveForkReqs `shouldBe` True

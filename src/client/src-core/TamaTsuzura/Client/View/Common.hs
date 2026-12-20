@@ -63,12 +63,17 @@ import           TamaTsuzura.Client.Action
     )
 import           TamaTsuzura.Client.State
     ( ClientState(..)
+    , DeviceState(..)
     , FolderSuggestionItem(..)
     , PrefsSyncState(..)
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
+    , SecretText(..)
+    , WorkspaceState(..)
     , currentAuthSession
     , formatLocalTimestamp
+    , mkSecretText
+    , withWorkspaceOr
     )
 import           TamaTsuzura.Client.I18n
     ( PrefsSyncUiMessages(..)
@@ -81,15 +86,15 @@ import           TamaTsuzura.Common.Text        (ToText(..))
 
 -- | ユーザー設定マルチ端末同期が現在実行中かを判定する。
 isPrefsSyncBusy :: ClientState -> Bool
-isPrefsSyncBusy state =
-    state.prefsSync.prefsSyncStatus == PrefsSyncSyncing || state.prefsSync.prefsPushInFlight
+isPrefsSyncBusy = withWorkspaceOr False $ \ ws ->
+    ws.prefsSync.prefsSyncStatus == PrefsSyncSyncing || ws.prefsSync.prefsPushInFlight
 
 -- | 認証済みかつオンライン状態で手動設定同期を実行可能か判定する。
 canSyncPrefsNow :: ClientState -> Bool
 canSyncPrefsNow state =
     isJust (currentAuthSession state)
-        && state.networkStatus == NetworkOnline
-        && not state.isLoggingOut
+        && state.device.networkStatus == NetworkOnline
+        && withWorkspaceOr False (\ ws -> not ws.isLoggingOut) state
         && not (isPrefsSyncBusy state)
 
 -- | 設定マルチ端末同期の現在状態バッジおよび手動同期ボタンを描画する。
@@ -102,10 +107,13 @@ viewPrefsSyncBadge msgs state showTimestamp =
     let pUi :: PrefsSyncUiMessages
         pUi = msgs.prefsSyncUi
 
+        syncStatus :: PrefsSyncStatus
+        syncStatus = withWorkspaceOr PrefsSyncIdle (\ ws -> ws.prefsSync.prefsSyncStatus) state
+
         stateCls :: Text
         labelTxt :: Text
         mTitle :: Maybe Text
-        (stateCls, labelTxt, mTitle) = case state.prefsSync.prefsSyncStatus of
+        (stateCls, labelTxt, mTitle) = case syncStatus of
             PrefsSyncIdle ->
                 ("is-idle", pUi.syncStatusIdle, Nothing)
             PrefsSyncSyncing ->
@@ -116,13 +124,13 @@ viewPrefsSyncBadge msgs state showTimestamp =
 
                     detailPart :: Text
                     detailPart = case (showTimestamp, mTime) of
-                        (True, Just utc) -> verPart <> " · " <> formatLocalTimestamp state.tzOffsetMinutes utc
+                        (True, Just utc) -> verPart <> " · " <> formatLocalTimestamp state.device.tzOffsetMinutes utc
                         _                -> verPart
                 in  ("is-synced", pUi.syncStatusSynced <> " (" <> detailPart <> ")", Nothing)
             PrefsSyncPending ->
                 let txt :: Text
                     txt
-                        | state.networkStatus == NetworkOffline || isNothing (currentAuthSession state) =
+                        | state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state) =
                             pUi.syncStatusPending <> " (" <> pUi.syncOfflineTag <> ")"
                         | otherwise =
                             pUi.syncStatusPending
@@ -353,12 +361,12 @@ data PasswordFieldConfig = PasswordFieldConfig
     { fieldId      :: !MisoString
     , fieldName    :: !MisoString
     , labelText    :: !Text
-    , fieldValue   :: !Text
+    , fieldValue   :: !SecretText
     , placeholder  :: !(Maybe Text)
     , autoComplete :: !MisoString
     , isVisible    :: !Bool
     , isDisabled   :: !Bool
-    , onInputAct   :: !(Text -> ClientAction)
+    , onInputAct   :: !(SecretText -> ClientAction)
     , onToggleAct  :: !ClientAction
     }
 
@@ -379,14 +387,14 @@ viewPasswordField msgs cfg =
                   , HP.type_ inputType
                   , HP.name_ cfg.fieldName
                   , HP.class_ "tt-input tt-password-input"
-                  , HP.value_ (ms cfg.fieldValue)
+                  , HP.value_ (ms cfg.fieldValue.unWrap)
                   , HP.autocomplete_ cfg.autoComplete
                   , textProp "autocapitalize" "none"
                   -- Miso の diffProps は "spellcheck" / "autocorrect" が DOM プロパティとして存在する場合
                   -- プロパティ代入を行うため、JS truthy 変換による意図しない有効化を防ぐべく boolProp False を渡す。
                   , boolProp "autocorrect" False
                   , boolProp "spellcheck" False
-                  , HE.onInput (cfg.onInputAct . toTextFromMiso)
+                  , HE.onInput (cfg.onInputAct . mkSecretText . toTextFromMiso)
                   ]
                     <> placeholderAttr
                     <> disabledAttr cfg.isDisabled

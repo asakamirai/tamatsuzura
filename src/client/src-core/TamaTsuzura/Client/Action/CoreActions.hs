@@ -1,7 +1,6 @@
 {-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
-{-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE StandaloneDeriving    #-}
 
 -- | コアドメイン別のサブアクション型と SWR 起動ペイロードを集約するモジュール (M79 RF-CLH-05)。
@@ -94,6 +93,7 @@ import           TamaTsuzura.Client.State
     ( AuthFormMode(..)
     , EditorViewMode(..)
     , InspectorTab(..)
+    , SecretText(..)
     , SettingsTab(..)
     )
 import           TamaTsuzura.Common.Api
@@ -207,10 +207,10 @@ data AuthAction
       -- ^ 認証フォームのユーザー名入力変更
     | UpdateAuthDisplayName !Text
       -- ^ 認証フォームの表示名入力変更
-    | UpdateAuthPassword !Text
-      -- ^ 認証フォームのパスワード入力変更
-    | UpdateAuthPasswordConfirm !Text
-      -- ^ 認証フォームの確認用パスワード入力変更
+    | UpdateAuthPassword !SecretText
+      -- ^ 認証フォームのパスワード入力変更 ('SecretText' により 'Show' 時は自動伏せ字)
+    | UpdateAuthPasswordConfirm !SecretText
+      -- ^ 認証フォームの確認用パスワード入力変更 ('SecretText' により 'Show' 時は自動伏せ字)
     | ToggleAuthPasswordVisibility
       -- ^ 認証フォームのパスワード表示/非表示切替
     | ToggleAuthPasswordConfirmVisibility
@@ -767,6 +767,7 @@ data PrefsSyncAction
 #ifndef WASM
 deriving instance Show SwrBootPayload
 deriving instance Show LifecycleAction
+deriving instance Show AuthAction
 deriving instance Show DisplayAction
 deriving instance Show DocumentsAction
 deriving instance Show EditorAction
@@ -774,23 +775,4 @@ deriving instance Show ExtensionAction
 deriving instance Show PaletteAction
 deriving instance Show OfflineSyncAction
 deriving instance Show PrefsSyncAction
-
-instance Show AuthAction where
-    show RefreshAll                          = "RefreshAll"
-    show (HealthChecked a1)                  = "HealthChecked " <> show a1
-    show (AuthSessionChecked a1 a2)          = "AuthSessionChecked " <> show a1 <> " " <> show a2
-    show (OfflineAuthProfileLoaded a1 a2 a3) = "OfflineAuthProfileLoaded " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (AuthSessionRevalidated a1 a2 a3)   = "AuthSessionRevalidated " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (SwitchAuthMode a1)                 = "SwitchAuthMode " <> show a1
-    show (UpdateAuthUsername a1)             = "UpdateAuthUsername " <> show a1
-    show (UpdateAuthDisplayName a1)          = "UpdateAuthDisplayName " <> show a1
-    show (UpdateAuthPassword _)              = "UpdateAuthPassword \"<redacted>\""
-    show (UpdateAuthPasswordConfirm _)       = "UpdateAuthPasswordConfirm \"<redacted>\""
-    show ToggleAuthPasswordVisibility        = "ToggleAuthPasswordVisibility"
-    show ToggleAuthPasswordConfirmVisibility = "ToggleAuthPasswordConfirmVisibility"
-    show SubmitAuthForm                      = "SubmitAuthForm"
-    show (AuthSubmitted a1 a2 a3)            = "AuthSubmitted " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show RequestLogout                       = "RequestLogout"
-    show (LoggedOut a1 a2)                   = "LoggedOut " <> show a1 <> " " <> show a2
-    show (VisibilityAuthChecked a1 a2)       = "VisibilityAuthChecked " <> show a1 <> " " <> show a2
 #endif

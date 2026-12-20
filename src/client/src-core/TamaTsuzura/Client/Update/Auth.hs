@@ -77,7 +77,6 @@ module TamaTsuzura.Client.Update.Auth
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Foldable                   (for_)
-import           Data.Function                   ((&))
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
 import qualified Data.Set                        as Set
@@ -196,11 +195,38 @@ import           TamaTsuzura.Client.State
     , AuthFormState(..)
     , emptyAuthFormState
     , AccountSettingsState(..)
+    , AsyncData(..)
+    , ConfirmDialog(..)
+    , LruCache(..)
+    , SecretText(..)
+    , asyncReadyMaybe
+    , selectedDocId
+    , clearAsyncError
+    , emptyLruCache
+    , failAsyncLoad
+    , finishAsyncMutation
+    , isAsyncLoading
+    , startAsyncLoad
     , isAccountSettingsBusy
     , SettingsTab(..)
-    , AuthState(..)
+    , PriorSessionAuth(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserId
+    , workspaceMaybe
+    , workspaceWithMode
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceMode
+    , modifyWorkspaceWithDevice
+    , isBootingSession
+    , isPublicShareSession
+    , isWorkspaceSession
+    , advanceResetCountersFrom
     , currentAuthSession
-    , currentUserProfile
     , currentUserId
     , FilterState(..)
     , MobilePane(..)
@@ -210,9 +236,7 @@ import           TamaTsuzura.Client.State
     , ClientState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
-    , SwrStatus(..)
     , WorkspaceLoadState(..)
-    , resetWorkspaceLoadForSession
     )
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
@@ -249,7 +273,7 @@ import           TamaTsuzura.Client.Update.Core
     , abortAllTransferHandles
     , withAuthedApi
     , guardAuthResponse
-    , closeBackupZipIfIdle
+    , closeBackupZipModalIfIdle
     , toggleSettingsTab
     , finalizeLocalLogout
     , loadUserTemplatesFromServer
@@ -260,6 +284,9 @@ import           TamaTsuzura.Client.Update.Core
     , ensureFullOfflineStoreLoaded
     , ensureHealthFetchedForUnauth
     , checkProtectedLocalDataWithFallback
+    , modifyDeviceM
+    , modifyWorkspaceM
+    , modifyWorkspaceWithDeviceM
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( triggerPreferencesAndCursorsSync
@@ -286,12 +313,10 @@ import           TamaTsuzura.Client.Update.Swr
 -- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
-    modify $ \ s -> s
-        { routing       = s.routing { initialRoutePending = True, appBasePath = env.router.appBasePath }
-        , workspaceLoad = s.workspaceLoad
-            { viewportNarrowResolved  = False
-            , displaySettingsResolved = False
-            }
+    modifyDeviceM $ \ d -> d
+        { routing                 = d.routing { initialRoutePending = True, appBasePath = env.router.appBasePath }
+        , viewportNarrowResolved  = False
+        , displaySettingsResolved = False
         }
     io $
         LifecycleAct
@@ -312,110 +337,123 @@ handleInitialize env = do
 -- | 'PwaStandaloneDetected' アクションを処理する: PWA スタンドアロンモード判定結果を反映する (M73 Phase 2)。
 handlePwaStandaloneDetected :: Bool -> Effect () () ClientState ClientAction
 handlePwaStandaloneDetected isStandalone =
-    modify (\ s -> s { workspaceLoad = s.workspaceLoad { pwaStandaloneMode = isStandalone } })
+    modifyDeviceM (\ d -> d { pwaStandaloneMode = isStandalone })
 
 -- | 'PwaRestoreTargetLoaded' アクションを処理する: オフライン起動時の PWA 最終閲覧文書 ID 読込結果 (M73 Phase 2)。
 handlePwaRestoreTargetLoaded :: ClientEnv -> SessionSeq -> Maybe DocumentId -> Effect () () ClientState ClientAction
 handlePwaRestoreTargetLoaded env seqNo mPwaDoc = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ do
-        when (st.workspaceLoad.pwaStandaloneMode
-                && isNothing st.routing.pendingDeepLinkDocId
-                && not st.routing.suppressInitialDraftAutoOpen) $
-            modify (\ s -> s { workspaceLoad = s.workspaceLoad { pwaRestoreDocId = mPwaDoc } })
+    when (seqNo == st.device.authSessionSeq) $ do
+        when (st.device.pwaStandaloneMode
+                && isNothing st.device.routing.pendingDeepLinkDocId
+                && not st.device.routing.suppressInitialDraftAutoOpen) $
+            modifyDeviceM (\ d -> d { pwaRestoreDocId = mPwaDoc })
         stAfter <- get
-        case stAfter.authState of
-            AuthOfflineCached{} | isNothing stAfter.publicShareView ->
+        case stAfter.session of
+            SessionWorkspace ModeOffline{} _ ->
                 bootstrapOfflineWorkspace env
             _ -> pure ()
 
 -- | 'InitialRouteLoaded' アクションを処理する: 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
 handleInitialRouteLoaded :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleInitialRouteLoaded env rawPath = do
-    modify (\ s -> s { routing = s.routing { initialRoutePending = False } })
+    modifyDeviceM (\ d -> d { routing = d.routing { initialRoutePending = False } })
     stAfterPending <- get
-    when (stAfterPending.workspaceLoad.swrStatus == SwrInactive) $
+    unless (isSwrPending stAfterPending) $
         case parseAppRoute env.router.appBasePath rawPath of
             InvalidDocumentRoute{} -> do
-                modify $ \ s -> s
-                    { routing = s.routing
-                        { pendingDeepLinkDocId         = Nothing
-                        , suppressInitialDraftAutoOpen = True
-                        , pendingRouteError            =
-                        if s.authState == AuthChecking
-                            then Just env.messages.errInvalidDocumentUrl
-                            else Nothing
-                        }
-                    , workspaceLoad = s.workspaceLoad { pwaRestoreDocId = Nothing }
-                    , lastError     = Just env.messages.errInvalidDocumentUrl
-                    }
+                modify $ \ s ->
+                    modifyDevice
+                        (\ d -> d
+                            { routing = d.routing
+                                { pendingDeepLinkDocId         = Nothing
+                                , suppressInitialDraftAutoOpen = True
+                                , pendingRouteError            =
+                                    if isBootingSession s
+                                        then Just env.messages.errInvalidDocumentUrl
+                                        else Nothing
+                                }
+                            , pwaRestoreDocId = Nothing
+                            , lastError       = Just env.messages.errInvalidDocumentUrl
+                            }
+                        )
+                        s
                 syncBrowserUrl env HistoryReplace RouteHome
                 stNow <- get
-                when (not stNow.workspaceLoad.bootAuthScrubPending
-                        && not stNow.workspaceLoad.workspaceBootstrapped
-                        && not stNow.offlineStoreLoading
-                        && not stNow.draftsLoading
-                        && not stNow.cursorPositionsLoading
-                        && not stNow.docViewModesLoading
-                        && isNothing stNow.openingDocumentId
-                        && isNothing stNow.selectedDocument) $
-                    case stNow.authState of
-                        AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
-                        AuthOfflineCached{} -> bootstrapOfflineWorkspace env
-                        _                   -> pure ()
+                case stNow.session of
+                    SessionWorkspace mode ws
+                        | not ws.workspaceLoad.bootAuthScrubPending
+                            && not ws.workspaceLoad.workspaceBootstrapped
+                            && not ws.offlineStoreLoading
+                            && not ws.draftsLoading
+                            && not ws.cursorPositionsLoading
+                            && not ws.docViewModesLoading
+                            && isNothing ws.openingDocumentId
+                            && isNothing ws.activeEditor ->
+                            if isJust (authModeSession mode)
+                                then bootstrapAuthenticatedWorkspace env
+                                else bootstrapOfflineWorkspace env
+                    _ -> pure ()
             InvalidSharedRoute{} ->
-                enterInvalidPublicShareRoute
+                enterInvalidPublicShareRoute env
             ParsedRoute (RouteShared tok) ->
                 enterPublicShareRoute env tok
             ParsedRoute (RouteDocument docId) -> do
-                modify $ \ s -> s
-                    { routing    = s.routing { pendingDeepLinkDocId = Just docId, suppressInitialDraftAutoOpen = False }
-                    , mobilePane = PaneEditor
-                    }
+                modify $ \ s ->
+                    modifyWorkspace (\ w -> w { mobilePane = PaneEditor })
+                        $ modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId         = Just docId
+                                    , suppressInitialDraftAutoOpen = False
+                                    }
+                                }
+                            )
+                            s
                 stNow <- get
-                if isJust (currentUserProfile stNow)
-                    && not stNow.workspaceLoad.bootAuthScrubPending
-                    && not stNow.workspaceLoad.workspaceBootstrapped
-                    && not stNow.offlineStoreLoading
-                    && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading
-                    && not stNow.docViewModesLoading
-                    && isNothing stNow.openingDocumentId
-                    && isNothing stNow.selectedDocument
-                    then case stNow.authState of
-                        AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
-                        AuthOfflineCached{} -> bootstrapOfflineWorkspace env
-                        _                   -> pure ()
-                    else when (isJust (currentUserProfile stNow)
-                            && not stNow.workspaceLoad.bootAuthScrubPending
-                            && not stNow.offlineStoreLoading
-                            && not stNow.draftsLoading
-                            && not stNow.cursorPositionsLoading
-                            && not stNow.docViewModesLoading) $
-                        maybeOpenInitialDocument env stNow.authSessionSeq
+                case stNow.session of
+                    SessionWorkspace mode ws
+                        | not ws.workspaceLoad.bootAuthScrubPending
+                            && not ws.workspaceLoad.workspaceBootstrapped
+                            && not ws.offlineStoreLoading
+                            && not ws.draftsLoading
+                            && not ws.cursorPositionsLoading
+                            && not ws.docViewModesLoading
+                            && isNothing ws.openingDocumentId
+                            && isNothing ws.activeEditor ->
+                            if isJust (authModeSession mode)
+                                then bootstrapAuthenticatedWorkspace env
+                                else bootstrapOfflineWorkspace env
+                        | not ws.workspaceLoad.bootAuthScrubPending
+                            && not ws.offlineStoreLoading
+                            && not ws.draftsLoading
+                            && not ws.cursorPositionsLoading
+                            && not ws.docViewModesLoading ->
+                            maybeOpenInitialDocument env stNow.device.authSessionSeq
+                    _ -> pure ()
             ParsedRoute RouteHome -> do
-                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False } })
+                modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False } })
                 stNow <- get
-                if isJust (currentUserProfile stNow)
-                    && not stNow.workspaceLoad.bootAuthScrubPending
-                    && not stNow.workspaceLoad.workspaceBootstrapped
-                    && not stNow.offlineStoreLoading
-                    && not stNow.draftsLoading
-                    && not stNow.cursorPositionsLoading
-                    && not stNow.docViewModesLoading
-                    && isNothing stNow.openingDocumentId
-                    && isNothing stNow.selectedDocument
-                    then case stNow.authState of
-                        AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
-                        AuthOfflineCached{} -> bootstrapOfflineWorkspace env
-                        _                   -> pure ()
-                    else when (isJust (currentUserProfile stNow)
-                            && not stNow.workspaceLoad.bootAuthScrubPending
-                            && not stNow.offlineStoreLoading
-                            && not stNow.draftsLoading
-                            && not stNow.cursorPositionsLoading
-                            && not stNow.docViewModesLoading) $
-                        maybeOpenInitialDocument env stNow.authSessionSeq
+                case stNow.session of
+                    SessionWorkspace mode ws
+                        | not ws.workspaceLoad.bootAuthScrubPending
+                            && not ws.workspaceLoad.workspaceBootstrapped
+                            && not ws.offlineStoreLoading
+                            && not ws.draftsLoading
+                            && not ws.cursorPositionsLoading
+                            && not ws.docViewModesLoading
+                            && isNothing ws.openingDocumentId
+                            && isNothing ws.activeEditor ->
+                            if isJust (authModeSession mode)
+                                then bootstrapAuthenticatedWorkspace env
+                                else bootstrapOfflineWorkspace env
+                        | not ws.workspaceLoad.bootAuthScrubPending
+                            && not ws.offlineStoreLoading
+                            && not ws.draftsLoading
+                            && not ws.cursorPositionsLoading
+                            && not ws.docViewModesLoading ->
+                            maybeOpenInitialDocument env stNow.device.authSessionSeq
+                    _ -> pure ()
 
 -- | 'BrowserPopState' アクションを処理する: ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス
 handleBrowserPopState :: ClientEnv -> Text -> Effect () () ClientState ClientAction
@@ -424,151 +462,216 @@ handleBrowserPopState env rawPath = do
     if isSettingsModalBusy st
         then syncBrowserUrl env HistoryReplace (currentAppRoute st)
         else case parseAppRoute env.router.appBasePath rawPath of
-        InvalidDocumentRoute{} -> do
-            modify $ \ s -> s
-                { publicShareView      = Nothing
-                , routing = s.routing
-                    { pendingDeepLinkDocId = Nothing
-                    , pendingRouteError    =
-                    if s.authState == AuthChecking
-                        then Just env.messages.errInvalidDocumentUrl
-                        else Nothing
-                    }
-                , lastError            = Just env.messages.errInvalidDocumentUrl
-                }
-            reconcileFailedDeepLinkRoute env
-        InvalidSharedRoute{} ->
-            if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
-                then do
-                    syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                    modify $ \ s -> (closeSettingsModalStateIfIdle s)
-                        { pendingNavigation = Just (NavPopStateInvalidShared rawPath)
-                        , backupZip         = closeBackupZipIfIdle s.backupZip
-                        }
-                else do
-                    when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
-                        flushSelectedCursorPosition env
-                        resetEditorForDocumentLeave env
-                    enterInvalidPublicShareRoute
-        ParsedRoute (RouteShared tok) ->
-            if (st.publicShareView >>= (.pubShareToken)) == Just tok
-                then pure ()
-                else if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
-                    then do
-                        syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                        modify $ \ s -> (closeSettingsModalStateIfIdle s)
-                            { pendingNavigation = Just (NavPopStateRoute (RouteShared tok))
-                            , backupZip         = closeBackupZipIfIdle s.backupZip
-                            }
-                    else do
-                        when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
-                            flushSelectedCursorPosition env
-                            resetEditorForDocumentLeave env
-                        enterPublicShareRoute env tok
-        ParsedRoute targetRoute | isJust st.publicShareView -> do
-            let mTargetDoc :: Maybe DocumentId
-                mTargetDoc = case targetRoute of
-                    RouteDocument docId -> Just docId
-                    _                   -> Nothing
-            modify $ \ s -> (closeSettingsModalStateIfIdle s)
-                { publicShareView              = Nothing
-                , routing = s.routing
-                    { pendingDeepLinkDocId         = mTargetDoc
-                    , suppressInitialDraftAutoOpen = False
-                    }
-                , workspaceLoad                = resetWorkspaceLoadForSession s.workspaceLoad
-                , lastError                    = Nothing
-                }
-            case st.authState of
-                AuthAuthenticated{} -> bootstrapAuthenticatedWorkspace env
-                AuthOfflineCached{} -> bootstrapOfflineWorkspace env
-                AuthChecking        -> triggerSessionBootstrap env
-                AuthUnauthenticated{} -> pure ()
-        ParsedRoute targetRoute -> case currentUserProfile st of
-            Nothing ->
-                case targetRoute of
-                    RouteDocument docId ->
-                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Just docId } })
-                    _ ->
-                        modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
-            Just _ -> do
-                let sameRoute :: Bool
-                    sameRoute = case targetRoute of
-                        RouteDocument docId -> fmap (.id) st.selectedDocument == Just docId
-                        RouteHome           -> isNothing st.selectedDocument && st.mobilePane == PaneList
-                if sameRoute
-                    then do
-                        let staleInFlightOpen :: Bool
-                            staleInFlightOpen = case (targetRoute, st.openingDocumentId) of
-                                (RouteDocument docId, Just openId) -> openId /= docId
-                                (RouteHome,           Just _)      -> True
-                                _                                  -> False
-                        when staleInFlightOpen $
-                            modify $ \ s -> s
-                                { openingDocumentId   = Nothing
-                                , autoOpeningDraftId  = Nothing
-                                , routing = s.routing
-                                    { openingHistoryMode  = Nothing
-                                    , openingFromDeepLink = False
+            InvalidDocumentRoute{} -> case st.session of
+                SessionPublicShare _ prior _ -> do
+                    exitPublicShareToPrior env prior Nothing (Just env.messages.errInvalidDocumentUrl)
+                    reconcileFailedDeepLinkRoute env
+                _ -> do
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId = Nothing
+                                    , pendingRouteError    =
+                                        if isBootingSession s
+                                            then Just env.messages.errInvalidDocumentUrl
+                                            else Nothing
                                     }
+                                , lastError = Just env.messages.errInvalidDocumentUrl
                                 }
-                        case targetRoute of
-                            RouteDocument _ | st.mobilePane == PaneList -> do
-                                modify (\ s -> s { mobilePane = PaneEditor, routing = s.routing { pendingDeepLinkDocId = Nothing } })
-                                refreshSelectedDocumentIfClean env
-                            _ ->
-                                -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
-                                -- 未保存確認や URL 上書きを行わず、ハッシュ付き URL を保護する。
-                                pure ()
-                    else if isCurrentDocumentDirty st
+                            )
+                            s
+                    reconcileFailedDeepLinkRoute env
+            InvalidSharedRoute{} -> case st.session of
+                SessionWorkspace{} | isCurrentDocumentDirty st -> do
+                    syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                    modify $ \ s ->
+                        modifyWorkspace
+                            (\ w -> w { activeConfirm = Just (DlgPendingNav (NavPopStateInvalidShared rawPath)) })
+                            (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                SessionWorkspace{} -> do
+                    flushSelectedCursorPosition env
+                    resetEditorForDocumentLeave env
+                    enterInvalidPublicShareRoute env
+                _ ->
+                    enterInvalidPublicShareRoute env
+            ParsedRoute (RouteShared tok) -> case st.session of
+                SessionPublicShare pv _ _ | pv.pubShareToken == Just tok ->
+                    pure ()
+                SessionWorkspace{} | isCurrentDocumentDirty st -> do
+                    syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                    modify $ \ s ->
+                        modifyWorkspace
+                            (\ w -> w { activeConfirm = Just (DlgPendingNav (NavPopStateRoute (RouteShared tok))) })
+                            (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                SessionWorkspace{} -> do
+                    flushSelectedCursorPosition env
+                    resetEditorForDocumentLeave env
+                    enterPublicShareRoute env tok
+                _ ->
+                    enterPublicShareRoute env tok
+            ParsedRoute targetRoute -> case st.session of
+                SessionPublicShare _ prior _ ->
+                    let mTargetDoc :: Maybe DocumentId
+                        mTargetDoc = case targetRoute of
+                            RouteDocument docId -> Just docId
+                            _                   -> Nothing
+                    in  exitPublicShareToPrior env prior mTargetDoc Nothing
+                SessionWorkspace mode ws -> do
+                    let sameRoute :: Bool
+                        sameRoute = case targetRoute of
+                            RouteDocument docId -> selectedDocId st == Just docId
+                            RouteHome           -> isNothing ws.activeEditor && ws.mobilePane == PaneList
+                    if sameRoute
                         then do
-                            -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
-                            -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
-                            syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                            modify $ \ s -> (closeSettingsModalStateIfIdle s)
-                                { pendingNavigation = Just (NavPopStateRoute targetRoute)
-                                , backupZip         = closeBackupZipIfIdle s.backupZip
-                                }
-                        else do
-                            modify $ \ s -> (closeSettingsModalStateIfIdle s)
-                                { routing          = s.routing { pendingDeepLinkDocId = Nothing }
-                                , backupZip        = closeBackupZipIfIdle s.backupZip
-                                }
-                            case targetRoute of
-                                RouteHome -> do
-                                    flushSelectedCursorPosition env
-                                    for_ (currentUserId st) $ \ uid ->
-                                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) Nothing)
-                                    modify $ \ s -> (clearSelectedDocumentState s)
-                                        { openingDocumentId   = Nothing
-                                        , autoOpeningDraftId  = Nothing
-                                        , routing = (clearSelectedDocumentState s).routing
+                            let staleInFlightOpen :: Bool
+                                staleInFlightOpen = case (targetRoute, ws.openingDocumentId) of
+                                    (RouteDocument docId, Just openId) -> openId /= docId
+                                    (RouteHome,           Just _)      -> True
+                                    _                                  -> False
+                            when staleInFlightOpen $
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d
+                                        { routing = d.routing
                                             { openingHistoryMode  = Nothing
                                             , openingFromDeepLink = False
                                             }
-                                        , mobilePane          = PaneList
                                         }
-                                    resetEditorForDocumentLeave env
-                                    ensureSidebarWorkspaceLoaded env
-                                RouteDocument docId ->
-                                    openDocumentWithMode env Nothing True docId
+                                    , w
+                                        { openingDocumentId  = Nothing
+                                        , autoOpeningDraftId = Nothing
+                                        }
+                                    )
+                            case targetRoute of
+                                RouteDocument _ | ws.mobilePane == PaneList -> do
+                                    modifyWorkspaceWithDeviceM $ \ d w ->
+                                        ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
+                                        , w { mobilePane = PaneEditor }
+                                        )
+                                    refreshSelectedDocumentIfClean env
+                                _ ->
+                                    -- 同一文書上でのページ内 #heading TOC アンカー遷移による popstate では
+                                    -- 未保存確認や URL 上書きを行わず、ハッシュ付き URL を保護する。
+                                    pure ()
+                        else if isCurrentDocumentDirty st
+                            then do
+                                -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
+                                -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
+                                syncBrowserUrl env HistoryReplace (currentAppRoute st)
+                                modify $ \ s ->
+                                    modifyWorkspace
+                                        (\ w -> w { activeConfirm = Just (DlgPendingNav (NavPopStateRoute targetRoute)) })
+                                        (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                            else do
+                                modify $ \ s ->
+                                    modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
+                                        (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                                case targetRoute of
+                                    RouteHome -> do
+                                        flushSelectedCursorPosition env
+                                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                                        modify $ \ s ->
+                                            modifyWorkspaceWithDevice
+                                                (\ d w ->
+                                                    ( d
+                                                        { routing = d.routing
+                                                            { openingHistoryMode  = Nothing
+                                                            , openingFromDeepLink = False
+                                                            }
+                                                        }
+                                                    , w
+                                                        { openingDocumentId  = Nothing
+                                                        , autoOpeningDraftId = Nothing
+                                                        , mobilePane         = PaneList
+                                                        }
+                                                    )
+                                                )
+                                                (clearSelectedDocumentState s)
+                                        resetEditorForDocumentLeave env
+                                        ensureSidebarWorkspaceLoaded env
+                                    RouteDocument docId ->
+                                        openDocumentWithMode env Nothing True docId
+                _ ->
+                    case targetRoute of
+                        RouteDocument docId ->
+                            modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Just docId } })
+                        _ ->
+                            modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
+  where
+    exitPublicShareToPrior ::
+           ClientEnv
+        -> PriorSessionAuth
+        -> Maybe DocumentId
+        -> Maybe Text
+        -> Effect () () ClientState ClientAction
+    exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
+        PriorOnline session -> do
+            modify $ \ s ->
+                modifyDevice
+                    (\ d -> d
+                        { routing = d.routing
+                            { pendingDeepLinkDocId         = mTargetDoc
+                            , suppressInitialDraftAutoOpen = False
+                            }
+                        , lastError = mErr
+                        }
+                    )
+                    (resetWorkspaceForAuthenticated session Nothing s)
+            bootstrapAuthenticatedWorkspace clientEnv
+        PriorOffline profile -> do
+            modify $ \ s ->
+                modifyDevice
+                    (\ d -> d
+                        { routing = d.routing
+                            { pendingDeepLinkDocId         = mTargetDoc
+                            , suppressInitialDraftAutoOpen = False
+                            }
+                        , lastError = mErr
+                        }
+                    )
+                    (resetWorkspaceForOfflineCached profile Nothing s)
+            bootstrapOfflineWorkspace clientEnv
+        PriorBooting -> do
+            modify $ \ s -> ClientState
+                { device = s.device
+                    { routing = s.device.routing
+                        { pendingDeepLinkDocId         = mTargetDoc
+                        , suppressInitialDraftAutoOpen = False
+                        , pendingRouteError            = mErr
+                        }
+                    , lastError     = mErr
+                    , resetCounters = advanceResetCountersFrom s
+                    }
+                , session = SessionBooting
+                }
+            triggerSessionBootstrap clientEnv
+        PriorUnauthenticated form ->
+            modify $ \ s -> ClientState
+                { device = s.device
+                    { routing = s.device.routing
+                        { pendingDeepLinkDocId         = mTargetDoc
+                        , suppressInitialDraftAutoOpen = False
+                        }
+                    , lastError     = mErr
+                    , resetCounters = advanceResetCountersFrom s
+                    }
+                , session = SessionUnauthenticated form Nothing False
+                }
 
 -- | 'RefreshAll' アクションを処理する: 認証済み時は一覧・タグ・フォルダ再取得、未認証時は接続・セッション再確認
 handleRefreshAll :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshAll env = do
     st <- get
-    case st.authState of
-        AuthAuthenticated{}
-            | not st.isLoggingOut -> triggerRefreshWorkspace env
-            | otherwise           -> pure ()
-        AuthOfflineCached{}
-            | not st.isLoggingOut && not (isSwrPending st) -> triggerRevalidateOfflineAuth env True
-            | otherwise                                    -> pure ()
-        AuthChecking ->
-            pure ()
-        AuthUnauthenticated form
-            | form.isSubmitting -> pure ()
-            | otherwise         -> triggerSessionBootstrap env
+    case st.session of
+        SessionWorkspace mode ws
+            | isJust (authModeSession mode) && not ws.isLoggingOut ->
+                triggerRefreshWorkspace env
+            | ModeOffline{} <- mode, not ws.isLoggingOut ->
+                triggerRevalidateOfflineAuth env True
+            | otherwise -> pure ()
+        SessionUnauthenticated form _ _
+            | not form.isSubmitting -> triggerSessionBootstrap env
+        _ -> pure ()
 
 -- | 'HealthChecked' アクションを処理する: @GET /api/health@ の結果受信
 handleHealthChecked ::
@@ -580,24 +683,28 @@ handleHealthChecked env eHealth = do
         let base :: ClientState
             base = applyHealthResult env.messages eHealth s
         in  case eHealth of
-                Right _ -> base
-                    { syncSkippedDocIds = Set.empty
-                    , syncRetryAttempt  = 0
-                    , syncRetrySeq      = nextReqSeq base.syncRetrySeq
-                    , workspaceLoad     = base.workspaceLoad { healthFetched = True }
-                    }
+                Right _ ->
+                    modifyDevice (\ d -> d { healthFetched = True })
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { syncSkippedDocIds = Set.empty
+                                , syncRetryAttempt  = 0
+                                , syncRetrySeq      = nextReqSeq w.syncRetrySeq
+                                }
+                            )
+                            base
                 Left _ -> base
     case eHealth of
         Right _ -> do
             st <- get
-            case st.authState of
-                AuthAuthenticated{} -> do
-                    unless (Map.null st.pendingSaves) (triggerSyncNext env)
-                    when (st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
-                        triggerPreferencesAndCursorsSync env
-                AuthOfflineCached{}
-                    | not (isSwrPending st) -> triggerRevalidateOfflineAuth env False
-                    | otherwise             -> pure ()
+            case st.session of
+                SessionWorkspace mode ws
+                    | isJust (authModeSession mode) -> do
+                        unless (Map.null ws.pendingSaves) (triggerSyncNext env)
+                        when (ws.prefsSync.prefsDirty || not (Set.null ws.dirtyCursorDocIds)) $
+                            triggerPreferencesAndCursorsSync env
+                    | ModeOffline{} <- mode ->
+                        triggerRevalidateOfflineAuth env False
                 _ -> pure ()
         Left _ -> pure ()
 
@@ -609,8 +716,8 @@ handleAuthSessionChecked ::
     -> Effect () () ClientState ClientAction
 handleAuthSessionChecked env seqNo eSession = do
     stBefore <- get
-    when (seqNo == stBefore.authSessionSeq) $ case stBefore.workspaceLoad.swrStatus of
-        SwrActive swrUser swrDocId -> case eSession of
+    when (seqNo == stBefore.device.authSessionSeq) $ case stBefore.session of
+        SessionWorkspace (ModeSwrPending swrUser swrDocId) _ -> case eSession of
             Right session
                 | session.user.id == swrUser.id ->
                     promoteSwrToAuthenticated env seqNo session swrDocId
@@ -627,7 +734,9 @@ handleAuthSessionChecked env seqNo eSession = do
                         AuthAct . OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
                 | otherwise ->
                     teardownSwrOnAuthFailure env swrUser True (Just (formatApiClientError env.messages err))
-        SwrInactive -> case eSession of
+        SessionPublicShare{} ->
+            pure ()
+        _ -> case eSession of
             Right session ->
                 runStandardAuthenticatedSession env seqNo session
             Left err
@@ -635,10 +744,10 @@ handleAuthSessionChecked env seqNo eSession = do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
                     stAfterUnauth <- get
                     let nextAuthSeq :: SessionSeq
-                        nextAuthSeq = stAfterUnauth.authSessionSeq
+                        nextAuthSeq = stAfterUnauth.device.authSessionSeq
 
                         appBase :: Text
-                        appBase = toText stAfterUnauth.routing.appBasePath
+                        appBase = toText stAfterUnauth.device.routing.appBasePath
                     io $ do
                         env.discardBootPrefetch
                         clearApiClientEtagCache env.apiClient
@@ -674,13 +783,13 @@ handleAuthSessionChecked env seqNo eSession = do
         modify $ \ s ->
             let authed :: ClientState
                 authed = applyAuthSessionChecked clientEnv.messages authSeq (Right session) s
-            in  authed { workspaceLoad = authed.workspaceLoad { bootAuthScrubPending = True } }
+            in  modifyWorkspace (\ w -> w { workspaceLoad = w.workspaceLoad { bootAuthScrubPending = True } }) authed
         stAfterAuth <- get
         let nextAuthSeq :: SessionSeq
-            nextAuthSeq = stAfterAuth.authSessionSeq
+            nextAuthSeq = stAfterAuth.device.authSessionSeq
 
             appBase :: Text
-            appBase = toText stAfterAuth.routing.appBasePath
+            appBase = toText stAfterAuth.device.routing.appBasePath
         io $ do
             ePrevCached <- clientEnv.offlineStore.loadCachedAuthProfile
             now <- clientEnv.getCurrentUtcTime
@@ -713,58 +822,54 @@ handleOfflineAuthProfileLoaded ::
     -> Effect () () ClientState ClientAction
 handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
     stBefore <- get
-    let isBootOrSwr :: Bool
-        isBootOrSwr = stBefore.authState == AuthChecking || stBefore.workspaceLoad.swrStatus /= SwrInactive
-    when (seqNo == stBefore.authSessionSeq && isBootOrSwr && isNothing stBefore.publicShareView) $
-        case stBefore.workspaceLoad.swrStatus of
-            SwrActive swrUser _ -> case eCachedProfile of
-                Right (Just cached)
-                    | not (isCachedAuthProfileExpired now cached) && cached.user.id == swrUser.id ->
-                        demoteSwrToOfflineCached env cached.user
-                    | isCachedAuthProfileExpired now cached ->
-                        teardownSwrOnAuthFailure env swrUser True (Just env.messages.errOfflineAuthExpired)
-                _ ->
-                    teardownSwrOnAuthFailure env swrUser True (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
-            SwrInactive -> case eCachedProfile of
-                Right (Just cached)
-                    | isCachedAuthProfileExpired now cached -> do
-                        modify $ \ s ->
-                            (resetWorkspaceForUnauthenticated
-                                emptyAuthFormState
-                                (Just env.messages.errOfflineAuthExpired)
-                                Nothing
-                                s)
-                                { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings
-                                }
-                        io_ $ do
-                            env.discardBootPrefetch
-                            clearApiClientEtagCache env.apiClient
-                            env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) Nothing Nothing
-                            env.offlineStore.deleteCachedAuthProfile
-                            env.offlineStore.clearUserCachedDocs cached.user.id
-                            env.sendEditorCmd CmdResetEditor
-                            env.sendEditorCmd (CmdSetShortcutRecording False)
-                        syncDisplaySettingsToDomAndEditor env
-                        syncEditorShortcuts env
-                    | otherwise -> do
-                        modify (resetWorkspaceForOfflineCached cached.user (Just (NoticeSticky, env.messages.noticeOfflineAuthRestored)))
-                        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-                        syncEditorShortcuts env
-                        stNow <- get
-                        if stNow.workspaceLoad.pwaStandaloneMode
-                            && isNothing stNow.routing.pendingDeepLinkDocId
-                            && isNothing stNow.workspaceLoad.pwaRestoreDocId
-                            && not stNow.routing.suppressInitialDraftAutoOpen
-                            then io (LifecycleAct . PwaRestoreTargetLoaded stNow.authSessionSeq <$> env.offlineStore.loadPwaLastOpenedDoc (toText stNow.routing.appBasePath) cached.user.id)
-                            else bootstrapOfflineWorkspace env
-                _ -> do
-                    modify $ resetWorkspaceForUnauthenticated
-                        emptyAuthFormState
-                        (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
-                        Nothing
-                    io_ (env.discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
+    when (seqNo == stBefore.device.authSessionSeq) $ case stBefore.session of
+        SessionWorkspace (ModeSwrPending swrUser _) _ -> case eCachedProfile of
+            Right (Just cached)
+                | not (isCachedAuthProfileExpired now cached) && cached.user.id == swrUser.id ->
+                    demoteSwrToOfflineCached env cached.user
+                | isCachedAuthProfileExpired now cached ->
+                    teardownSwrOnAuthFailure env swrUser True (Just env.messages.errOfflineAuthExpired)
+            _ ->
+                teardownSwrOnAuthFailure env swrUser True (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
+        SessionPublicShare{} ->
+            pure ()
+        SessionBooting -> case eCachedProfile of
+            Right (Just cached)
+                | isCachedAuthProfileExpired now cached -> do
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d { displaySettings = resetSyncedDisplayToBaseline s.device.guestDisplaySettings d.displaySettings })
+                            (resetWorkspaceForUnauthenticated emptyAuthFormState (Just env.messages.errOfflineAuthExpired) Nothing s)
+                    io_ $ do
+                        env.discardBootPrefetch
+                        clearApiClientEtagCache env.apiClient
+                        env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) Nothing Nothing
+                        env.offlineStore.deleteCachedAuthProfile
+                        env.offlineStore.clearUserCachedDocs cached.user.id
+                        env.sendEditorCmd CmdResetEditor
+                        env.sendEditorCmd (CmdSetShortcutRecording False)
+                    syncDisplaySettingsToDomAndEditor env
+                    syncEditorShortcuts env
+                | otherwise -> do
+                    modify (resetWorkspaceForOfflineCached cached.user (Just (NoticeSticky, env.messages.noticeOfflineAuthRestored)))
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
+                    stNow <- get
+                    if stNow.device.pwaStandaloneMode
+                        && isNothing stNow.device.routing.pendingDeepLinkDocId
+                        && isNothing stNow.device.pwaRestoreDocId
+                        && not stNow.device.routing.suppressInitialDraftAutoOpen
+                        then io (LifecycleAct . PwaRestoreTargetLoaded stNow.device.authSessionSeq <$> env.offlineStore.loadPwaLastOpenedDoc (toText stNow.device.routing.appBasePath) cached.user.id)
+                        else bootstrapOfflineWorkspace env
+            _ -> do
+                modify $ resetWorkspaceForUnauthenticated
+                    emptyAuthFormState
+                    (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
+                    Nothing
+                io_ (env.discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                syncEditorShortcuts env
+        _ -> pure ()
 
 -- | 'AuthSessionRevalidated' アクションを処理する: オフラインキャッシュ認証状態からのオンライン復帰時 @GET /api/auth/me@ 再認証結果 (世代番号, 手動再読込由来か, 結果)
 handleAuthSessionRevalidated ::
@@ -775,116 +880,126 @@ handleAuthSessionRevalidated ::
     -> Effect () () ClientState ClientAction
 handleAuthSessionRevalidated env seqNo isManual eSession = do
     stBefore <- get
-    case stBefore.authState of
-        AuthOfflineCached cachedUser | seqNo == stBefore.authSessionSeq -> case stBefore.workspaceLoad.swrStatus of
-            SwrActive swrUser swrDocId -> case eSession of
-                Right session
-                    | session.user.id == swrUser.id -> do
-                        modify (\ s -> s { isRevalidatingAuth = False })
-                        promoteSwrToAuthenticated env seqNo session swrDocId
-                    | otherwise -> do
-                        teardownSwrOnAuthFailure env swrUser False Nothing
-                        modify $ \ s ->
-                            let resetSt :: ClientState
-                                resetSt = resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s
-                            in  resetSt
-                                    { connectionStatus = ConnOnline
-                                    , networkStatus    = NetworkOnline
-                                    , routing          = resetSt.routing { pendingDeepLinkDocId = Nothing }
-                                    }
-                        cacheAuthProfileLocally env session.user session.sessionExpiresAt
-                        io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
-                        syncDisplaySettingsToDomAndEditor env
-                        syncEditorShortcuts env
-                        syncBrowserUrl env HistoryReplace RouteHome
-                        loadAuthenticatedWorkspace env
-                Left err
-                    | isUnauthorizedError err ->
-                        teardownSwrOnAuthFailure env swrUser True Nothing
-                    | otherwise ->
-                        modify $ \ s -> s
-                            { isRevalidatingAuth = False
-                            , lastError          =
-                                if isManual
-                                    then Just (formatApiClientError env.messages err)
-                                    else s.lastError
-                            }
-            SwrInactive -> case eSession of
-                Right session
-                    | session.user.id == cachedUser.id -> do
-                        modify $ \ s -> setAutoDismissNotice env.messages.noticeOfflineAuthRevalidated s
-                            { authState          = AuthAuthenticated session
-                            , isRevalidatingAuth = False
-                            , connectionStatus   = ConnOnline
-                            , networkStatus      = NetworkOnline
-                            , syncRetryAttempt   = if Map.null s.pendingSaves then 0 else s.syncRetryAttempt
-                            , syncRetrySeq       = if Map.null s.pendingSaves then nextReqSeq s.syncRetrySeq else s.syncRetrySeq
-                            , lastError          = Nothing
-                            }
-                        cacheAuthProfileLocally env session.user session.sessionExpiresAt
-                        stAfter <- get
-                        if not (Map.null stAfter.pendingSaves)
-                            then triggerSyncNext env
-                            else do
-                                reloadDocumentsForCurrentFilter env
-                                reloadTagsAndFolders env
-                                refreshSelectedDocumentIfClean env
-                        triggerPreferencesAndCursorsSync env
-                        loadUserTemplatesFromServer env
-                    | otherwise -> do
-                        flushSelectedCursorPosition env
-                        io_ (env.draftStorage.setActiveDraftContext Nothing)
-                        io_ (env.offlineStore.setActiveCursorContext Nothing)
-                        stCur <- get
-                        abortAllTransferHandles env stCur
-                        releaseSyncLockIfHeld env
-                        io_ $ do
-                            env.discardBootPrefetch
-                            clearApiClientEtagCache env.apiClient
-                            env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
-                            env.offlineStore.clearUserCachedDocs cachedUser.id
-                        modify $ \ s ->
-                            (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
-                                { connectionStatus     = ConnOnline
-                                , networkStatus        = NetworkOnline
-                                , routing = (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s).routing { pendingDeepLinkDocId = Nothing }
+    when (seqNo == stBefore.device.authSessionSeq) $ case stBefore.session of
+        SessionWorkspace (ModeSwrPending swrUser swrDocId) _ -> case eSession of
+            Right session
+                | session.user.id == swrUser.id -> do
+                    modifyWorkspaceM (\ w -> w { isRevalidatingAuth = False })
+                    promoteSwrToAuthenticated env seqNo session swrDocId
+                | otherwise -> do
+                    teardownSwrOnAuthFailure env swrUser False Nothing
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { connectionStatus = ConnOnline
+                                , networkStatus    = NetworkOnline
+                                , routing          = d.routing { pendingDeepLinkDocId = Nothing }
                                 }
-                        cacheAuthProfileLocally env session.user session.sessionExpiresAt
-                        io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
-                        io_ (env.sendEditorCmd CmdResetEditor)
-                        io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-                        syncDisplaySettingsToDomAndEditor env
-                        syncEditorShortcuts env
-                        syncBrowserUrl env HistoryReplace RouteHome
-                        loadAuthenticatedWorkspace env
-                Left err
-                    | isUnauthorizedError err ->
-                        handleSessionExpired env
-                    | otherwise ->
-                        modify $ \ s -> s
-                            { isRevalidatingAuth = False
-                            , lastError          =
-                                if isManual
-                                    then Just (formatApiClientError env.messages err)
-                                    else s.lastError
-                            }
+                            )
+                            (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
+                    cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                    io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
+                    syncDisplaySettingsToDomAndEditor env
+                    syncEditorShortcuts env
+                    syncBrowserUrl env HistoryReplace RouteHome
+                    loadAuthenticatedWorkspace env
+            Left err
+                | isUnauthorizedError err ->
+                    teardownSwrOnAuthFailure env swrUser True Nothing
+                | otherwise ->
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { lastError = if isManual then Just (formatApiClientError env.messages err) else d.lastError }
+                        , w { isRevalidatingAuth = False }
+                        )
+        SessionWorkspace (ModeOffline cachedUser) _ -> case eSession of
+            Right session
+                | session.user.id == cachedUser.id -> do
+                    modify $ \ s ->
+                        setAutoDismissNotice env.messages.noticeOfflineAuthRevalidated
+                            $ modifyWorkspaceMode (const (ModeOnline session))
+                            $ modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    ( d
+                                        { connectionStatus = ConnOnline
+                                        , networkStatus    = NetworkOnline
+                                        , lastError        = Nothing
+                                        }
+                                    , w
+                                        { isRevalidatingAuth = False
+                                        , syncRetryAttempt   = if Map.null w.pendingSaves then 0 else w.syncRetryAttempt
+                                        , syncRetrySeq       = if Map.null w.pendingSaves then nextReqSeq w.syncRetrySeq else w.syncRetrySeq
+                                        }
+                                    )
+                                )
+                                s
+                    cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                    stAfter <- get
+                    case workspaceMaybe stAfter of
+                        Just wsAfter | not (Map.null wsAfter.pendingSaves) ->
+                            triggerSyncNext env
+                        _ -> do
+                            reloadDocumentsForCurrentFilter env
+                            reloadTagsAndFolders env
+                            refreshSelectedDocumentIfClean env
+                    triggerPreferencesAndCursorsSync env
+                    loadUserTemplatesFromServer env
+                | otherwise -> do
+                    flushSelectedCursorPosition env
+                    io_ (env.draftStorage.setActiveDraftContext Nothing)
+                    io_ (env.offlineStore.setActiveCursorContext Nothing)
+                    stCur <- get
+                    abortAllTransferHandles env stCur
+                    releaseSyncLockIfHeld env
+                    io_ $ do
+                        env.discardBootPrefetch
+                        clearApiClientEtagCache env.apiClient
+                        env.offlineStore.clearPwaLastOpenedDoc (toText stCur.device.routing.appBasePath) Nothing Nothing
+                        env.offlineStore.clearUserCachedDocs cachedUser.id
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { connectionStatus = ConnOnline
+                                , networkStatus    = NetworkOnline
+                                , routing          = d.routing { pendingDeepLinkDocId = Nothing }
+                                }
+                            )
+                            (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
+                    cacheAuthProfileLocally env session.user session.sessionExpiresAt
+                    io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
+                    io_ (env.sendEditorCmd CmdResetEditor)
+                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+                    syncDisplaySettingsToDomAndEditor env
+                    syncEditorShortcuts env
+                    syncBrowserUrl env HistoryReplace RouteHome
+                    loadAuthenticatedWorkspace env
+            Left err
+                | isUnauthorizedError err ->
+                    handleSessionExpired env
+                | otherwise ->
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { lastError = if isManual then Just (formatApiClientError env.messages err) else d.lastError }
+                        , w { isRevalidatingAuth = False }
+                        )
         _ -> pure ()
 
 -- | 'SwitchAuthMode' アクションを処理する: ログイン / 新規登録タブの切替
 handleSwitchAuthMode :: AuthFormMode -> Effect () () ClientState ClientAction
 handleSwitchAuthMode nextMode =
-    modify $ \ st -> case st.authState of
-        AuthUnauthenticated form
+    modify $ \ st -> case st.session of
+        SessionUnauthenticated form mTab menuOpen
             | not form.isSubmitting
-                && (nextMode /= AuthModeRegister || st.registrationEnabled) ->
+                && (nextMode /= AuthModeRegister || st.device.registrationEnabled) ->
                 st
-                    { authState = AuthUnauthenticated form
-                        { mode                 = nextMode
-                        , passwordConfirmInput = ""
-                        , showPassword         = False
-                        , showPasswordConfirm  = False
-                        , formError            = Nothing
-                        }
+                    { session = SessionUnauthenticated
+                        form
+                            { mode                 = nextMode
+                            , passwordConfirmInput = ""
+                            , showPassword         = False
+                            , showPasswordConfirm  = False
+                            , formError            = Nothing
+                            }
+                        mTab
+                        menuOpen
                     }
         _ -> st
 
@@ -899,12 +1014,12 @@ handleUpdateAuthDisplayName txt =
     updateAuthFormField (\ form -> form { displayNameInput = txt, formError = Nothing })
 
 -- | 'UpdateAuthPassword' アクションを処理する: 認証フォームのパスワード入力変更
-handleUpdateAuthPassword :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthPassword :: SecretText -> Effect () () ClientState ClientAction
 handleUpdateAuthPassword txt =
     updateAuthFormField (\ form -> form { passwordInput = txt, formError = Nothing })
 
 -- | 'UpdateAuthPasswordConfirm' アクションを処理する: 認証フォームの確認用パスワード入力変更
-handleUpdateAuthPasswordConfirm :: Text -> Effect () () ClientState ClientAction
+handleUpdateAuthPasswordConfirm :: SecretText -> Effect () () ClientState ClientAction
 handleUpdateAuthPasswordConfirm txt =
     updateAuthFormField (\ form -> form { passwordConfirmInput = txt, formError = Nothing })
 
@@ -928,8 +1043,8 @@ handleToggleAuthPasswordConfirmVisibility =
 handleSubmitAuthForm :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitAuthForm env = do
     st <- get
-    case st.authState of
-        AuthUnauthenticated form
+    case st.session of
+        SessionUnauthenticated form mTab menuOpen
             | not form.isSubmitting -> case form.mode of
                 AuthModeLogin ->
                     case validateLoginForm env.messages form of
@@ -937,20 +1052,25 @@ handleSubmitAuthForm env = do
                             updateAuthFormField (\ f -> f { formError = Just errMsg })
                         Right loginReq -> do
                             let seqNo :: SessionSeq
-                                seqNo = st.authSessionSeq
-                            modify $ \ s -> s
-                                { authState    = AuthUnauthenticated form
-                                    { showPassword        = False
-                                    , showPasswordConfirm = False
-                                    , isSubmitting        = True
-                                    , formError           = Nothing
+                                seqNo = st.device.authSessionSeq
+                            modify $ \ s -> ClientState
+                                { device = s.device
+                                    { lastError    = Nothing
+                                    , statusNotice = Nothing
                                     }
-                                , lastError    = Nothing
-                                , statusNotice = Nothing
+                                , session = SessionUnauthenticated
+                                    form
+                                        { showPassword        = False
+                                        , showPasswordConfirm = False
+                                        , isSubmitting        = True
+                                        , formError           = Nothing
+                                        }
+                                    mTab
+                                    menuOpen
                                 }
                             io (AuthAct . AuthSubmitted seqNo AuthModeLogin <$> loginUser env.apiClient loginReq)
                 AuthModeRegister
-                    | not st.registrationEnabled ->
+                    | not st.device.registrationEnabled ->
                         updateAuthFormField $ \ f -> f
                             { mode                 = AuthModeLogin
                             , passwordConfirmInput = ""
@@ -960,22 +1080,27 @@ handleSubmitAuthForm env = do
                             }
                     | otherwise ->
                         case validateRegisterForm env.messages form of
-                        Left errMsg ->
-                            updateAuthFormField (\ f -> f { formError = Just errMsg })
-                        Right regReq -> do
-                            let seqNo :: SessionSeq
-                                seqNo = st.authSessionSeq
-                            modify $ \ s -> s
-                                { authState    = AuthUnauthenticated form
-                                    { showPassword        = False
-                                    , showPasswordConfirm = False
-                                    , isSubmitting        = True
-                                    , formError           = Nothing
+                            Left errMsg ->
+                                updateAuthFormField (\ f -> f { formError = Just errMsg })
+                            Right regReq -> do
+                                let seqNo :: SessionSeq
+                                    seqNo = st.device.authSessionSeq
+                                modify $ \ s -> ClientState
+                                    { device = s.device
+                                        { lastError    = Nothing
+                                        , statusNotice = Nothing
+                                        }
+                                    , session = SessionUnauthenticated
+                                        form
+                                            { showPassword        = False
+                                            , showPasswordConfirm = False
+                                            , isSubmitting        = True
+                                            , formError           = Nothing
+                                            }
+                                        mTab
+                                        menuOpen
                                     }
-                                , lastError    = Nothing
-                                , statusNotice = Nothing
-                                }
-                            io (AuthAct . AuthSubmitted seqNo AuthModeRegister <$> registerUser env.apiClient regReq)
+                                io (AuthAct . AuthSubmitted seqNo AuthModeRegister <$> registerUser env.apiClient regReq)
         _ -> pure ()
 
 -- | 'AuthSubmitted' アクションを処理する: @POST /api/auth/login@ または @POST /api/auth/register@ の結果受信
@@ -987,7 +1112,7 @@ handleAuthSubmitted ::
     -> Effect () () ClientState ClientAction
 handleAuthSubmitted env seqNo submittedMode eSession = do
     stBefore <- get
-    when (seqNo == stBefore.authSessionSeq) $ do
+    when (seqNo == stBefore.device.authSessionSeq && not (isPublicShareSession stBefore)) $ do
         modify (applyAuthSubmitted env.messages seqNo submittedMode eSession)
         case eSession of
             Right session -> do
@@ -995,7 +1120,7 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
                 when (submittedMode == AuthModeRegister) $ do
                     -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
                     -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。
-                    modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
+                    modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                     syncBrowserUrl env HistoryReplace RouteHome
                 cacheAuthProfileLocally env session.user session.sessionExpiresAt
                 io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
@@ -1008,31 +1133,36 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
 handleRequestLogout :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestLogout env = do
     st <- get
-    unless (isSwrAuthUnconfirmed st) $ case st.authState of
-        AuthAuthenticated{}
-            | not st.isLoggingOut && not st.workspaceLoad.pendingLogoutAfterCheck ->
-                if st.networkStatus == NetworkOffline
-                    then modify (\ s -> s { pendingNavigation = Just NavLogout })
-                    else
-                        let hasLogoutBlockers :: Bool
-                            hasLogoutBlockers =
-                                isCurrentDocumentDirty st
-                                    || not (Map.null st.pendingSaves)
-                                    || not (Map.null st.syncConflicts)
-                                    || not (Map.null st.storedDrafts)
-                                    || not (Map.null st.orphanedDrafts)
-                        in  if hasLogoutBlockers
-                                then modify (\ s -> s { pendingNavigation = Just NavLogout })
-                                else if not st.workspaceLoad.isDocumentFirstBoot || st.workspaceLoad.fullOfflineStoreLoaded
-                                    then executeLogout env
-                                    else for_ (currentUserId st) $ \ uid -> do
-                                        let seqNo :: SessionSeq
-                                            seqNo = st.authSessionSeq
-                                        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingLogoutAfterCheck = True } })
-                                        io (LifecycleAct . LogoutProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
-        AuthOfflineCached{}
-            | not st.isLoggingOut ->
-                modify (\ s -> s { pendingNavigation = Just NavLogout })
+    unless (isSwrAuthUnconfirmed st) $ case st.session of
+        SessionWorkspace mode ws -> case authModeSession mode of
+            Just _
+                | not ws.isLoggingOut && not ws.workspaceLoad.pendingLogoutAfterCheck ->
+                    if st.device.networkStatus == NetworkOffline
+                        then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavLogout) })
+                        else
+                            let hasLogoutBlockers :: Bool
+                                hasLogoutBlockers =
+                                    isCurrentDocumentDirty st
+                                        || not (Map.null ws.pendingSaves)
+                                        || not (Map.null ws.syncConflicts)
+                                        || not (Map.null ws.storedDrafts)
+                                        || not (Map.null ws.orphanedDrafts)
+                            in  if hasLogoutBlockers
+                                    then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavLogout) })
+                                    else if not ws.workspaceLoad.isDocumentFirstBoot || ws.workspaceLoad.fullOfflineStoreLoaded
+                                        then executeLogout env
+                                        else do
+                                            let seqNo :: SessionSeq
+                                                seqNo = st.device.authSessionSeq
+
+                                                uid :: UserId
+                                                uid = authModeUserId mode
+                                            modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { pendingLogoutAfterCheck = True } })
+                                            io (LifecycleAct . LogoutProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
+            Nothing
+                | not ws.isLoggingOut ->
+                    modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavLogout) })
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'LogoutProtectedDataChecked' アクションを処理する: 未読込ログアウト前の軽量保護データ件数確認結果 (M73 Phase 1)。
@@ -1045,19 +1175,19 @@ handleLogoutProtectedDataChecked ::
     -> Effect () () ClientState ClientAction
 handleLogoutProtectedDataChecked env seqNo eSummary = do
     st <- get
-    when (seqNo == st.authSessionSeq && st.workspaceLoad.pendingLogoutAfterCheck) $ do
-        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingLogoutAfterCheck = False } })
-        case st.authState of
-            AuthAuthenticated{}
-                | not st.isLoggingOut ->
+    case st.session of
+        SessionWorkspace mode ws
+            | seqNo == st.device.authSessionSeq && ws.workspaceLoad.pendingLogoutAfterCheck -> do
+                modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { pendingLogoutAfterCheck = False } })
+                when (isJust (authModeSession mode) && not ws.isLoggingOut) $
                     let hasMemBlockers :: Bool
                         hasMemBlockers =
-                            st.networkStatus == NetworkOffline
+                            st.device.networkStatus == NetworkOffline
                                 || isCurrentDocumentDirty st
-                                || not (Map.null st.pendingSaves)
-                                || not (Map.null st.syncConflicts)
-                                || not (Map.null st.storedDrafts)
-                                || not (Map.null st.orphanedDrafts)
+                                || not (Map.null ws.pendingSaves)
+                                || not (Map.null ws.syncConflicts)
+                                || not (Map.null ws.storedDrafts)
+                                || not (Map.null ws.orphanedDrafts)
                     in  case eSummary of
                             Right summary
                                 | not hasMemBlockers && not (hasAnyProtectedLocalCount summary) ->
@@ -1067,28 +1197,28 @@ handleLogoutProtectedDataChecked env seqNo eSummary = do
                                     needsProtectedWarn = case eSummary of
                                         Left _        -> True
                                         Right summary -> hasAnyProtectedLocalCount summary
-                                modify $ \ s -> s
-                                    { pendingNavigation = Just NavLogout
-                                    , workspaceLoad     = s.workspaceLoad { logoutProtectedWarning = needsProtectedWarn }
+                                modifyWorkspaceM $ \ w -> w
+                                    { activeConfirm = Just (DlgPendingNav NavLogout)
+                                    , workspaceLoad = w.workspaceLoad { logoutProtectedWarning = needsProtectedWarn }
                                     }
                                 ensureFullOfflineStoreLoaded env
-            _ -> pure ()
+        _ -> pure ()
 
 -- | 'LoggedOut' アクションを処理する: @POST /api/auth/logout@ の結果受信 (認証セッション世代番号, 結果)
 handleLoggedOut :: ClientEnv -> SessionSeq -> Either ApiClientError () -> Effect () () ClientState ClientAction
 handleLoggedOut env seqNo eUnit = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eUnit of
+    when (seqNo == st.device.authSessionSeq && isWorkspaceSession st) $ case eUnit of
         Right () ->
             finalizeLocalLogout env (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
         Left err
             | isUnauthorizedError err || isAuthMismatchError err ->
                 finalizeLocalLogout env (currentUserId st) NoticeAutoDismiss env.messages.noticeLoggedOut
             | otherwise ->
-                modify $ \ s -> s
-                    { isLoggingOut = False
-                    , lastError    = Just (formatApiClientError env.messages err)
-                    }
+                modifyWorkspaceWithDeviceM $ \ d w ->
+                    ( d { lastError = Just (formatApiClientError env.messages err) }
+                    , w { isLoggingOut = False }
+                    )
 
 -- | 'ToggleAccountSettings' アクションを処理する: 統合設定モーダル（アカウント・同期タブ）を開閉する
 -- オフライン時 (キャッシュ認証含む) もプロフィール・ローカル表示同期・ローカルキャッシュ閲覧のため開けるようにする。
@@ -1098,26 +1228,27 @@ handleToggleAccountSettings env = toggleSettingsTab env SettingsTabAccount
 -- | 'InputAccountDisplayName' アクションを処理する: アカウント設定の表示名入力変更
 handleInputAccountDisplayName :: Text -> Effect () () ClientState ClientAction
 handleInputAccountDisplayName raw =
-    modify (\ s -> s { accountSettings = s.accountSettings { accountDisplayNameInput = raw, panelError = Nothing } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { accountDisplayNameInput = raw, panelError = Nothing } })
 
 -- | 'SubmitAccountProfile' アクションを処理する: @PUT /api/auth/profile@ の送信
 handleSubmitAccountProfile :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitAccountProfile env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) ->
-                case parseDisplayNameInput st.accountSettings.accountDisplayNameInput of
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , st.device.networkStatus == NetworkOnline && not (isAccountSettingsBusy ws.accountSettings) && not (isSwrPending st) ->
+                case parseDisplayNameInput ws.accountSettings.accountDisplayNameInput of
                     Left vErr ->
-                        modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
+                        modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
                     Right mDisp -> do
                         let seqNo :: SessionSeq
-                            seqNo = st.authSessionSeq
+                            seqNo = st.device.authSessionSeq
 
                             req :: UpdateProfileRequest
                             req = UpdateProfileRequest { displayName = mDisp }
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { isSavingProfile = True
                                 , panelError      = Nothing
                                 }
@@ -1135,101 +1266,130 @@ handleAccountProfileUpdated env seqNo eRes =
     guardAuthResponse env seqNo eRes $
         case eRes of
             Left err ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isSavingProfile = False
                         , panelError      = Just (formatApiClientError env.messages err)
                         }
                     }
             Right updatedProfile -> do
                 modify $ \ s ->
-                    let nextAuth :: AuthState
-                        nextAuth = case s.authState of
-                            AuthAuthenticated sess ->
-                                AuthAuthenticated AuthSessionResponse
-                                    { user             = updatedProfile
-                                    , csrfToken        = sess.csrfToken
-                                    , sessionExpiresAt = sess.sessionExpiresAt
+                    setAutoDismissNotice env.messages.noticeProfileUpdated
+                        $ modifyWorkspaceMode (updateProfileInMode updatedProfile)
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { accountSettings = w.accountSettings
+                                    { isSavingProfile         = False
+                                    , accountDisplayNameInput = maybe "" toText updatedProfile.displayName
+                                    , panelError              = Nothing
                                     }
-                            other -> other
-                    in  s
-                            { authState       = nextAuth
-                            , accountSettings = s.accountSettings
-                                { isSavingProfile         = False
-                                , accountDisplayNameInput = maybe "" toText updatedProfile.displayName
-                                , panelError              = Nothing
                                 }
-                            }
-                            & setAutoDismissNotice env.messages.noticeProfileUpdated
+                            )
+                            s
                 stAfterProfile <- get
                 cacheAuthProfileLocally env updatedProfile (currentAuthSession stAfterProfile >>= (.sessionExpiresAt))
+  where
+    updateProfileInMode :: UserProfile -> WorkspaceAuthMode -> WorkspaceAuthMode
+    updateProfileInMode prof mode = case mode of
+        ModeOnline sess -> ModeOnline AuthSessionResponse
+            { user             = prof
+            , csrfToken        = sess.csrfToken
+            , sessionExpiresAt = sess.sessionExpiresAt
+            }
+        ModeOnlineRevalidating sess docId -> ModeOnlineRevalidating
+            AuthSessionResponse
+                { user             = prof
+                , csrfToken        = sess.csrfToken
+                , sessionExpiresAt = sess.sessionExpiresAt
+                }
+            docId
+        other -> other
 
 -- | 'InputCurrentPassword' アクションを処理する: 現在のパスワード入力変更
-handleInputCurrentPassword :: Text -> Effect () () ClientState ClientAction
+handleInputCurrentPassword :: SecretText -> Effect () () ClientState ClientAction
 handleInputCurrentPassword raw =
-    modify (\ s -> s { accountSettings = s.accountSettings { currentPasswordInput = raw, panelError = Nothing } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { currentPasswordInput = raw, panelError = Nothing } })
 
 -- | 'InputNewPassword' アクションを処理する: 新しいパスワード入力変更
-handleInputNewPassword :: Text -> Effect () () ClientState ClientAction
+handleInputNewPassword :: SecretText -> Effect () () ClientState ClientAction
 handleInputNewPassword raw =
-    modify (\ s -> s { accountSettings = s.accountSettings { newPasswordInput = raw, panelError = Nothing } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { newPasswordInput = raw, panelError = Nothing } })
 
 -- | 'InputNewPasswordConfirm' アクションを処理する: 新しいパスワード確認入力変更
-handleInputNewPasswordConfirm :: Text -> Effect () () ClientState ClientAction
+handleInputNewPasswordConfirm :: SecretText -> Effect () () ClientState ClientAction
 handleInputNewPasswordConfirm raw =
-    modify (\ s -> s { accountSettings = s.accountSettings { newPasswordConfirmInput = raw, panelError = Nothing } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { newPasswordConfirmInput = raw, panelError = Nothing } })
 
 -- | 'ToggleCurrentPasswordVisibility' アクションを処理する: 現在のパスワード表示/非表示切替
 handleToggleCurrentPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleCurrentPasswordVisibility =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
-            then s { accountSettings = s.accountSettings { showCurrentPassword = not s.accountSettings.showCurrentPassword } }
+        if isSettingsTabOpen SettingsTabAccount s
+            then modifyWorkspace
+                (\ w ->
+                    if isAccountSettingsBusy w.accountSettings
+                        then w
+                        else w { accountSettings = w.accountSettings { showCurrentPassword = not w.accountSettings.showCurrentPassword } }
+                )
+                s
             else s
 
 -- | 'ToggleNewPasswordVisibility' アクションを処理する: 新しいパスワード表示/非表示切替
 handleToggleNewPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleNewPasswordVisibility =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
-            then s { accountSettings = s.accountSettings { showNewPassword = not s.accountSettings.showNewPassword } }
+        if isSettingsTabOpen SettingsTabAccount s
+            then modifyWorkspace
+                (\ w ->
+                    if isAccountSettingsBusy w.accountSettings
+                        then w
+                        else w { accountSettings = w.accountSettings { showNewPassword = not w.accountSettings.showNewPassword } }
+                )
+                s
             else s
 
 -- | 'ToggleNewPasswordConfirmVisibility' アクションを処理する: 新しいパスワード確認表示/非表示切替
 handleToggleNewPasswordConfirmVisibility :: Effect () () ClientState ClientAction
 handleToggleNewPasswordConfirmVisibility =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
-            then s { accountSettings = s.accountSettings { showNewPasswordConfirm = not s.accountSettings.showNewPasswordConfirm } }
+        if isSettingsTabOpen SettingsTabAccount s
+            then modifyWorkspace
+                (\ w ->
+                    if isAccountSettingsBusy w.accountSettings
+                        then w
+                        else w { accountSettings = w.accountSettings { showNewPasswordConfirm = not w.accountSettings.showNewPasswordConfirm } }
+                )
+                s
             else s
 
 -- | 'SubmitChangePassword' アクションを処理する: @PUT /api/auth/password@ の送信
 handleSubmitChangePassword :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitChangePassword env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) ->
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , st.device.networkStatus == NetworkOnline && not (isAccountSettingsBusy ws.accountSettings) && not (isSwrPending st) ->
                 let acc :: AccountSettingsState
-                    acc = st.accountSettings
+                    acc = ws.accountSettings
                 in  if acc.newPasswordInput /= acc.newPasswordConfirmInput
-                        then modify (\ s -> s { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
-                        else case mkPassword acc.currentPasswordInput of
+                        then modifyWorkspaceM (\ w -> w { accountSettings = acc { panelError = Just env.messages.valPasswordMismatch } })
+                        else case mkPassword acc.currentPasswordInput.unWrap of
                             Left vErr ->
-                                modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
-                            Right curPw -> case mkPassword acc.newPasswordInput >>= validateNewPassword of
+                                modifyWorkspaceM (\ w -> w { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                            Right curPw -> case mkPassword acc.newPasswordInput.unWrap >>= validateNewPassword of
                                 Left vErr ->
-                                    modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
+                                    modifyWorkspaceM (\ w -> w { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
                                 Right newPw -> do
                                     let seqNo :: SessionSeq
-                                        seqNo = st.authSessionSeq
+                                        seqNo = st.device.authSessionSeq
 
                                         req :: ChangePasswordRequest
                                         req = ChangePasswordRequest
                                             { currentPassword = curPw
                                             , newPassword     = validatedNewPassword newPw
                                             }
-                                    modify $ \ s -> s
+                                    modifyWorkspaceM $ \ w -> w
                                         { accountSettings = acc
                                             { showCurrentPassword    = False
                                             , showNewPassword        = False
@@ -1252,9 +1412,9 @@ handlePasswordChanged env seqNo eRes =
         Left (ClientApiError 401 apiErr)
             | apiErr.field == Just "current_password" -> do
                 st <- get
-                when (seqNo == st.authSessionSeq) $
-                    modify $ \ s -> s
-                        { accountSettings = s.accountSettings
+                when (seqNo == st.device.authSessionSeq) $
+                    modifyWorkspaceM $ \ w -> w
+                        { accountSettings = w.accountSettings
                             { isChangingPassword     = False
                             , currentPasswordInput   = ""
                             , showCurrentPassword    = False
@@ -1267,8 +1427,8 @@ handlePasswordChanged env seqNo eRes =
             guardAuthResponse env seqNo eRes $
                 case eRes of
                     Left err ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { isChangingPassword     = False
                                 , showCurrentPassword    = False
                                 , showNewPassword        = False
@@ -1277,62 +1437,83 @@ handlePasswordChanged env seqNo eRes =
                                 }
                             }
                     Right newSession -> do
-                        modify $ \ s -> s
-                            { authState       = AuthAuthenticated newSession
-                            , accountSettings = s.accountSettings
-                                { isChangingPassword      = False
-                                , currentPasswordInput    = ""
-                                , newPasswordInput        = ""
-                                , newPasswordConfirmInput = ""
-                                , showCurrentPassword     = False
-                                , showNewPassword         = False
-                                , showNewPasswordConfirm  = False
-                                , panelError              = Nothing
-                                , isLoadingSessions       = isSettingsTabOpen SettingsTabAccount s && s.networkStatus == NetworkOnline
-                                , sessionsFetchSeq        = nextReqSeq s.accountSettings.sessionsFetchSeq
-                                , sessionsError           = Nothing
-                                }
-                            }
-                            & setAutoDismissNotice env.messages.noticePasswordChanged
+                        modify $ \ s ->
+                            let reloadSessions :: Bool
+                                reloadSessions = isSettingsTabOpen SettingsTabAccount s && s.device.networkStatus == NetworkOnline
+                            in  setAutoDismissNotice env.messages.noticePasswordChanged
+                                    $ modifyWorkspaceMode (replaceOnlineSession newSession)
+                                    $ modifyWorkspace
+                                        (\ w -> w
+                                            { accountSettings = w.accountSettings
+                                                { isChangingPassword      = False
+                                                , currentPasswordInput    = ""
+                                                , newPasswordInput        = ""
+                                                , newPasswordConfirmInput = ""
+                                                , showCurrentPassword     = False
+                                                , showNewPassword         = False
+                                                , showNewPasswordConfirm  = False
+                                                , panelError              = Nothing
+                                                , activeSessions          =
+                                                    if reloadSessions
+                                                        then startAsyncLoad w.accountSettings.activeSessions
+                                                        else clearAsyncError w.accountSettings.activeSessions
+                                                , sessionsFetchSeq        = nextReqSeq w.accountSettings.sessionsFetchSeq
+                                                }
+                                            }
+                                        )
+                                        s
                         cacheAuthProfileLocally env newSession.user newSession.sessionExpiresAt
                         stAfterPw <- get
-                        when (isSettingsTabOpen SettingsTabAccount stAfterPw && stAfterPw.networkStatus == NetworkOnline) $
-                            withAuthedApi
-                                env
-                                (fmap (AccountSettingsAct . ActiveSessionsLoaded stAfterPw.authSessionSeq stAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
+                        for_ (workspaceMaybe stAfterPw) $ \ wsAfterPw ->
+                            when (isSettingsTabOpen SettingsTabAccount stAfterPw && stAfterPw.device.networkStatus == NetworkOnline) $
+                                withAuthedApi
+                                    env
+                                    (fmap (AccountSettingsAct . ActiveSessionsLoaded stAfterPw.device.authSessionSeq wsAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
+  where
+    replaceOnlineSession :: AuthSessionResponse -> WorkspaceAuthMode -> WorkspaceAuthMode
+    replaceOnlineSession newSess (ModeOnlineRevalidating _ docId) = ModeOnlineRevalidating newSess docId
+    replaceOnlineSession newSess _                                = ModeOnline newSess
 
 -- | 'RequestRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを開く
 handleRequestRevokeAllSessions :: Effect () () ClientState ClientAction
 handleRequestRevokeAllSessions =
-    modify $ \ s ->
-        if isAccountSettingsBusy s.accountSettings || isSwrPending s || isNothing (currentAuthSession s) || s.networkStatus == NetworkOffline
-            then s
-            else s
-                { accountSettings = s.accountSettings
-                    { confirmRevokeAll       = True
-                    , confirmRevokeOthers    = False
-                    , confirmDeleteAccount   = False
-                    , confirmClearLocalCache = False
-                    , panelError             = Nothing
-                    }
-                }
+    modify $ \ s -> case workspaceWithMode s of
+        Just (mode, ws)
+            | not (isAccountSettingsBusy ws.accountSettings)
+                && not (isSwrPending s)
+                && isJust (authModeSession mode)
+                && s.device.networkStatus /= NetworkOffline ->
+                modifyWorkspace
+                    (\ w -> w
+                        { accountSettings = w.accountSettings
+                            { confirmRevokeAll       = True
+                            , confirmRevokeOthers    = False
+                            , confirmDeleteAccount   = False
+                            , confirmClearLocalCache = False
+                            , panelError             = Nothing
+                            }
+                        }
+                    )
+                    s
+        _ -> s
 
 -- | 'CancelRevokeAllSessions' アクションを処理する: 全端末セッション失効の確認ステップを閉じる
 handleCancelRevokeAllSessions :: Effect () () ClientState ClientAction
 handleCancelRevokeAllSessions =
-    modify (\ s -> s { accountSettings = s.accountSettings { confirmRevokeAll = False } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { confirmRevokeAll = False } })
 
 -- | 'ConfirmRevokeAllSessions' アクションを処理する: @POST /api/auth/sessions/revoke-all@ を実行する
 handleConfirmRevokeAllSessions :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmRevokeAllSessions env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) -> do
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , st.device.networkStatus == NetworkOnline && not (isAccountSettingsBusy ws.accountSettings) && not (isSwrPending st) -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                    seqNo = st.device.authSessionSeq
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isRevokingSessions = True
                         , confirmRevokeAll   = False
                         , panelError         = Nothing
@@ -1351,8 +1532,8 @@ handleAllSessionsRevoked env seqNo eRes =
     guardAuthResponse env seqNo eRes $
         case eRes of
             Left err ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isRevokingSessions = False
                         , panelError         = Just (formatApiClientError env.messages err)
                         }
@@ -1365,22 +1546,23 @@ handleAllSessionsRevoked env seqNo eRes =
 handleRefreshStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshStorageUsage env = do
     st <- get
-    case currentUserProfile st of
-        Just userProf | isSettingsTabOpen SettingsTabAccount st -> do
+    case workspaceWithMode st of
+        Just (mode, _) | isSettingsTabOpen SettingsTabAccount st -> do
             let seqNo :: SessionSeq
-                seqNo = st.authSessionSeq
+                seqNo = st.device.authSessionSeq
 
                 uid :: UserId
-                uid = userProf.id
+                uid = authModeUserId mode
 
                 canFetchOnline :: Bool
-                canFetchOnline = isJust (currentAuthSession st) && st.networkStatus == NetworkOnline
-            modify $ \ s -> s
-                { accountSettings = s.accountSettings
-                    { isLoadingStorageUsage = canFetchOnline
-                    , storageUsageError     = Nothing
-                    , isLoadingLocalCache   = True
-                    , localCacheError       = Nothing
+                canFetchOnline = isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline
+            modifyWorkspaceM $ \ w -> w
+                { accountSettings = w.accountSettings
+                    { storageUsage    =
+                        if canFetchOnline
+                            then startAsyncLoad w.accountSettings.storageUsage
+                            else clearAsyncError w.accountSettings.storageUsage
+                    , localCacheUsage = startAsyncLoad w.accountSettings.localCacheUsage
                     }
                 }
             when canFetchOnline $
@@ -1403,43 +1585,49 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
             Left err ->
                 modify $ \ s ->
                     if isSettingsTabOpen SettingsTabAccount s
-                        then s
-                            { accountSettings = s.accountSettings
-                                { isLoadingStorageUsage = False
-                                , storageUsageError     = Just (formatApiClientError env.messages err)
+                        then modifyWorkspace
+                            (\ w -> w
+                                { accountSettings = w.accountSettings
+                                    { storageUsage = failAsyncLoad (formatApiClientError env.messages err) w.accountSettings.storageUsage
+                                    }
                                 }
-                            }
+                            )
+                            s
                         else s
             Right usage ->
                 modify $ \ s ->
-                    let acc :: AccountSettingsState
-                        acc = s.accountSettings
+                    let accountOpen :: Bool
+                        accountOpen = isSettingsTabOpen SettingsTabAccount s
+                    in  modifyWorkspace
+                            (\ w ->
+                                let acc :: AccountSettingsState
+                                    acc = w.accountSettings
 
-                        shouldSyncDraft :: Bool
-                        shouldSyncDraft =
-                            not acc.isSavingTrashRetention
-                                && (acc.trashRetentionDraft == s.trashRetentionDays || isNothing acc.storageUsage)
+                                    shouldSyncDraft :: Bool
+                                    shouldSyncDraft =
+                                        not acc.isSavingTrashRetention
+                                            && (acc.trashRetentionDraft == w.trashRetentionDays || isNothing (asyncReadyMaybe acc.storageUsage))
 
-                        retentionDaysInt :: Maybe Int
-                        retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
+                                    retentionDaysInt :: Maybe Int
+                                    retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
 
-                        nextAcc :: AccountSettingsState
-                        nextAcc
-                            | isSettingsTabOpen SettingsTabAccount s = acc
-                                { isLoadingStorageUsage = False
-                                , storageUsage          = Just usage
-                                , storageUsageError     = Nothing
-                                , trashRetentionDraft   =
-                                    if shouldSyncDraft
-                                        then retentionDaysInt
-                                        else acc.trashRetentionDraft
-                                }
-                            | otherwise = acc
-                    in  s
-                            { trashRetentionDays = retentionDaysInt
-                            , trashNowUtc        = Just nowUtc
-                            , accountSettings    = nextAcc
-                            }
+                                    nextAcc :: AccountSettingsState
+                                    nextAcc
+                                        | accountOpen = acc
+                                            { storageUsage        = AsyncReady usage
+                                            , trashRetentionDraft =
+                                                if shouldSyncDraft
+                                                    then retentionDaysInt
+                                                    else acc.trashRetentionDraft
+                                            }
+                                        | otherwise = acc
+                                in  w
+                                        { trashRetentionDays = retentionDaysInt
+                                        , trashNowUtc        = Just nowUtc
+                                        , accountSettings    = nextAcc
+                                        }
+                            )
+                            s
 
 -- | 'LocalCacheUsageLoaded' アクションを処理する: IndexedDB ローカルキャッシュ使用量集計の応答受信
 handleLocalCacheUsageLoaded ::
@@ -1448,64 +1636,68 @@ handleLocalCacheUsageLoaded ::
     -> Effect () () ClientState ClientAction
 handleLocalCacheUsageLoaded seqNo eLocal = do
     st <- get
-    when (seqNo == st.authSessionSeq && isSettingsTabOpen SettingsTabAccount st) $
-        modify $ \ s -> case eLocal of
-            Left err -> s
-                { accountSettings = s.accountSettings
-                    { isLoadingLocalCache = False
-                    , localCacheError     = Just err
+    when (seqNo == st.device.authSessionSeq && isSettingsTabOpen SettingsTabAccount st) $
+        modifyWorkspaceM $ \ w -> case eLocal of
+            Left err -> w
+                { accountSettings = w.accountSettings
+                    { localCacheUsage = failAsyncLoad err w.accountSettings.localCacheUsage
                     }
                 }
-            Right localUsage -> s
-                { accountSettings = s.accountSettings
-                    { isLoadingLocalCache = False
-                    , localCacheUsage     = Just localUsage
-                    , localCacheError     = Nothing
+            Right localUsage -> w
+                { accountSettings = w.accountSettings
+                    { localCacheUsage = AsyncReady localUsage
                     }
                 }
 
 -- | 'RequestClearLocalCache' アクションを処理する: ローカルキャッシュ手動クリアの二段階確認を開く
 handleRequestClearLocalCache :: Effect () () ClientState ClientAction
 handleRequestClearLocalCache =
-    modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s
-            && not (isAccountSettingsBusy s.accountSettings)
-            && not (isSwrPending s)
-            && isJust (currentAuthSession s)
-            && s.networkStatus == NetworkOnline
-            then s
-                { accountSettings = s.accountSettings
-                    { confirmClearLocalCache = True
-                    , confirmRevokeAll       = False
-                    , confirmRevokeOthers    = False
-                    , confirmDeleteAccount   = False
-                    , localCacheError        = Nothing
-                    }
-                }
-            else s
+    modify $ \ s -> case workspaceWithMode s of
+        Just (mode, ws)
+            | isSettingsTabOpen SettingsTabAccount s
+                && not (isAccountSettingsBusy ws.accountSettings)
+                && not (isSwrPending s)
+                && isJust (authModeSession mode)
+                && s.device.networkStatus == NetworkOnline ->
+                modifyWorkspace
+                    (\ w -> w
+                        { accountSettings = w.accountSettings
+                            { confirmClearLocalCache = True
+                            , confirmRevokeAll       = False
+                            , confirmRevokeOthers    = False
+                            , confirmDeleteAccount   = False
+                            , localCacheUsage        = clearAsyncError w.accountSettings.localCacheUsage
+                            }
+                        }
+                    )
+                    s
+        _ -> s
 
 -- | 'CancelClearLocalCache' アクションを処理する: ローカルキャッシュ手動クリアの二段階確認を閉じる
 handleCancelClearLocalCache :: Effect () () ClientState ClientAction
 handleCancelClearLocalCache =
-    modify (\ s -> s { accountSettings = s.accountSettings { confirmClearLocalCache = False } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { confirmClearLocalCache = False } })
 
 -- | 'ConfirmClearLocalCache' アクションを処理する: IndexedDB のオフライン文書キャッシュ (@cached_docs@) のみを安全にクリアする
 handleConfirmClearLocalCache :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmClearLocalCache env = do
     st <- get
-    case currentUserId st of
-        Just uid
+    case workspaceWithMode st of
+        Just (mode, ws)
             | isSettingsTabOpen SettingsTabAccount st
-                && not (isAccountSettingsBusy st.accountSettings)
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st)
-                && st.networkStatus == NetworkOnline -> do
+                && st.device.networkStatus == NetworkOnline -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                    seqNo = st.device.authSessionSeq
+
+                    uid :: UserId
+                    uid = authModeUserId mode
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isClearingLocalCache   = True
                         , confirmClearLocalCache = False
-                        , localCacheError        = Nothing
+                        , localCacheUsage        = clearAsyncError w.accountSettings.localCacheUsage
                         }
                     }
                 io (AccountSettingsAct . LocalCacheCleared seqNo <$> env.offlineStore.clearUserCachedDocsChecked uid)
@@ -1519,26 +1711,33 @@ handleLocalCacheCleared ::
     -> Effect () () ClientState ClientAction
 handleLocalCacheCleared env seqNo eRes = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eRes of
+    when (seqNo == st.device.authSessionSeq) $ case eRes of
         Left err ->
-            modify $ \ s -> s
-                { accountSettings = s.accountSettings
+            modifyWorkspaceM $ \ w -> w
+                { accountSettings = w.accountSettings
                     { isClearingLocalCache = False
-                    , localCacheError      = Just err
+                    , localCacheUsage      = failAsyncLoad err w.accountSettings.localCacheUsage
                     }
                 }
         Right () -> do
-            modify $ \ s -> s
-                { cachedDocuments      = Map.empty
-                , cachedDocSummaries   = Map.empty
-                , cacheAccessOrder     = Map.empty
-                , accountSettings      = s.accountSettings
-                    { isClearingLocalCache = False
-                    , localCacheError      = Nothing
-                    , isLoadingLocalCache  = isSettingsTabOpen SettingsTabAccount s
-                    }
-                }
-                & setAutoDismissNotice env.messages.accountStorageUi.noticeLocalCacheCleared
+            modify $ \ s ->
+                let accountOpen :: Bool
+                    accountOpen = isSettingsTabOpen SettingsTabAccount s
+                in  setAutoDismissNotice env.messages.accountStorageUi.noticeLocalCacheCleared
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { cachedDocLru       = emptyLruCache w.cachedDocLru.capacity
+                                , cachedDocSummaries = Map.empty
+                                , accountSettings    = w.accountSettings
+                                    { isClearingLocalCache = False
+                                    , localCacheUsage      =
+                                        if accountOpen
+                                            then startAsyncLoad w.accountSettings.localCacheUsage
+                                            else clearAsyncError w.accountSettings.localCacheUsage
+                                    }
+                                }
+                            )
+                            s
             case currentUserId st of
                 Just uid | isSettingsTabOpen SettingsTabAccount st ->
                     io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
@@ -1548,42 +1747,49 @@ handleLocalCacheCleared env seqNo eRes = do
 handleSelectTrashRetentionDays :: Maybe Int -> Effect () () ClientState ClientAction
 handleSelectTrashRetentionDays mDays =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
-            then s
-                { accountSettings = s.accountSettings
-                    { trashRetentionDraft = mDays
-                    , panelError          = Nothing
-                    }
-                }
+        if isSettingsTabOpen SettingsTabAccount s
+            then modifyWorkspace
+                (\ w ->
+                    if isAccountSettingsBusy w.accountSettings
+                        then w
+                        else w
+                            { accountSettings = w.accountSettings
+                                { trashRetentionDraft = mDays
+                                , panelError          = Nothing
+                                }
+                            }
+                )
+                s
             else s
 
 -- | 'SubmitTrashRetention' アクションを処理する: @PUT /api/auth/trash-retention@ を送信する
 handleSubmitTrashRetention :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitTrashRetention env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | isSettingsTabOpen SettingsTabAccount st
-                && not (isAccountSettingsBusy st.accountSettings)
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , isSettingsTabOpen SettingsTabAccount st
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st)
-                && st.networkStatus == NetworkOnline ->
-                case validateTrashRetentionDays st.accountSettings.trashRetentionDraft of
+                && st.device.networkStatus == NetworkOnline ->
+                case validateTrashRetentionDays ws.accountSettings.trashRetentionDraft of
                     Left vErr ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { panelError = Just (formatValidationError env.messages vErr)
                                 }
                             }
                     Right validDays -> do
                         let seqNo :: SessionSeq
-                            seqNo = st.authSessionSeq
+                            seqNo = st.device.authSessionSeq
 
                             req :: UpdateTrashRetentionRequest
                             req = UpdateTrashRetentionRequest
                                 { trashRetentionDays = fmap trashRetentionDaysValue validDays
                                 }
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { isSavingTrashRetention = True
                                 , panelError             = Nothing
                                 }
@@ -1604,8 +1810,8 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
     guardAuthResponse env seqNo eRes $
         case eRes of
             Left err ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isSavingTrashRetention = False
                         , panelError             = Just (formatApiClientError env.messages err)
                         }
@@ -1613,43 +1819,47 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
             Right usage -> do
                 let retentionDaysInt :: Maybe Int
                     retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
-                modify $ \ s -> s
-                    { trashRetentionDays = retentionDaysInt
-                    , trashNowUtc        = Just nowUtc
-                    , accountSettings    = s.accountSettings
-                        { isSavingTrashRetention = False
-                        , storageUsage           = Just usage
-                        , storageUsageError      = Nothing
-                        , trashRetentionDraft    = retentionDaysInt
-                        , panelError             = Nothing
-                        }
-                    }
-                    & setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages retentionDaysInt)
+                modify $ \ s ->
+                    setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages retentionDaysInt)
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { trashRetentionDays = retentionDaysInt
+                                , trashNowUtc        = Just nowUtc
+                                , accountSettings    = w.accountSettings
+                                    { isSavingTrashRetention = False
+                                    , storageUsage           = AsyncReady usage
+                                    , trashRetentionDraft    = retentionDaysInt
+                                    , panelError             = Nothing
+                                    }
+                                }
+                            )
+                            s
                 stAfter <- get
-                when (stAfter.filterState.status == StatusTrashed || stAfter.filterState.status == StatusAll) $ do
-                    reloadDocumentsForCurrentFilter env
-                    when (stAfter.networkStatus == NetworkOnline && isJust (currentAuthSession stAfter)) $
-                        reloadTagsAndFolders env
+                for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) ->
+                    when (wsAfter.filterState.status == StatusTrashed || wsAfter.filterState.status == StatusAll) $ do
+                        reloadDocumentsForCurrentFilter env
+                        when (stAfter.device.networkStatus == NetworkOnline && isJust (authModeSession modeAfter)) $
+                            reloadTagsAndFolders env
 
 -- | 'RefreshActiveSessions' アクションを処理する: アクティブセッション一覧 (@GET /api/auth/sessions@) の再取得
 handleRefreshActiveSessions :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshActiveSessions env = do
     st <- get
-    case currentAuthSession st of
-        Just _
-            | isSettingsTabOpen SettingsTabAccount st
-                && st.networkStatus == NetworkOnline
-                && not st.accountSettings.isLoadingSessions -> do
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | isJust (authModeSession mode)
+            , isSettingsTabOpen SettingsTabAccount st
+                && st.device.networkStatus == NetworkOnline
+                && not (isAsyncLoading ws.accountSettings.activeSessions) -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
+                    seqNo = st.device.authSessionSeq
 
                     nextFetchSeq :: ReqSeq SessionsFetchTag
-                    nextFetchSeq = nextReqSeq st.accountSettings.sessionsFetchSeq
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
-                        { isLoadingSessions = True
-                        , sessionsFetchSeq  = nextFetchSeq
-                        , sessionsError     = Nothing
+                    nextFetchSeq = nextReqSeq ws.accountSettings.sessionsFetchSeq
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
+                        { activeSessions   = startAsyncLoad w.accountSettings.activeSessions
+                        , sessionsFetchSeq = nextFetchSeq
                         }
                     }
                 withAuthedApi env (fmap (AccountSettingsAct . ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
@@ -1667,43 +1877,52 @@ handleActiveSessionsLoaded env seqNo fetchSeq eRes =
         case eRes of
             Left err ->
                 modify $ \ s ->
-                    if isSettingsTabOpen SettingsTabAccount s && s.accountSettings.sessionsFetchSeq == fetchSeq
-                        then s
-                            { accountSettings = s.accountSettings
-                                { isLoadingSessions = False
-                                , sessionsError     = Just (formatApiClientError env.messages err)
-                                }
-                            }
+                    if isSettingsTabOpen SettingsTabAccount s
+                        then modifyWorkspace
+                            (\ w ->
+                                if w.accountSettings.sessionsFetchSeq == fetchSeq
+                                    then w
+                                        { accountSettings = w.accountSettings
+                                            { activeSessions = failAsyncLoad (formatApiClientError env.messages err) w.accountSettings.activeSessions
+                                            }
+                                        }
+                                    else w
+                            )
+                            s
                         else s
             Right res ->
                 modify $ \ s ->
-                    if isSettingsTabOpen SettingsTabAccount s && s.accountSettings.sessionsFetchSeq == fetchSeq
-                        then s
-                            { accountSettings = s.accountSettings
-                                { isLoadingSessions = False
-                                , activeSessions    = res.sessions
-                                , sessionsLoaded    = True
-                                , sessionsError     = Nothing
-                                }
-                            }
+                    if isSettingsTabOpen SettingsTabAccount s
+                        then modifyWorkspace
+                            (\ w ->
+                                if w.accountSettings.sessionsFetchSeq == fetchSeq
+                                    then w
+                                        { accountSettings = w.accountSettings
+                                            { activeSessions = AsyncReady res.sessions
+                                            }
+                                        }
+                                    else w
+                            )
+                            s
                         else s
 
 -- | 'RevokeActiveSession' アクションを処理する: 指定セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する
 handleRevokeActiveSession :: ClientEnv -> SessionId -> Effect () () ClientState ClientAction
 handleRevokeActiveSession env sid = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | isSettingsTabOpen SettingsTabAccount st
-                && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings)
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , isSettingsTabOpen SettingsTabAccount st
+                && st.device.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st) -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                    seqNo = st.device.authSessionSeq
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { revokingSessionId = Just sid
-                        , sessionsError     = Nothing
+                        , activeSessions    = clearAsyncError w.accountSettings.activeSessions
                         }
                     }
                 withAuthedApi env (\ api -> AccountSettingsAct . ActiveSessionRevoked seqNo sid <$> revokeSessionById api session.csrfToken sid)
@@ -1720,66 +1939,73 @@ handleActiveSessionRevoked env seqNo sid eRes =
     guardAuthResponse env seqNo eRes $
         case eRes of
             Left err ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { revokingSessionId = Nothing
-                        , sessionsError     = Just (formatApiClientError env.messages err)
+                        , activeSessions    = failAsyncLoad (formatApiClientError env.messages err) w.accountSettings.activeSessions
                         }
                     }
             Right () ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
-                        { revokingSessionId = Nothing
-                        , isLoadingSessions = False
-                        , sessionsFetchSeq  = nextReqSeq s.accountSettings.sessionsFetchSeq
-                        , sessionsError     = Nothing
-                        , activeSessions    = filter (\ info -> info.sessionId /= sid) s.accountSettings.activeSessions
-                        }
-                    }
-                    & setAutoDismissNotice env.messages.accountStorageUi.noticeSessionRevoked
+                modify $ \ s ->
+                    setAutoDismissNotice env.messages.accountStorageUi.noticeSessionRevoked
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { accountSettings = w.accountSettings
+                                    { revokingSessionId = Nothing
+                                    , sessionsFetchSeq  = nextReqSeq w.accountSettings.sessionsFetchSeq
+                                    , activeSessions    = finishAsyncMutation [] (filter (\ info -> info.sessionId /= sid)) w.accountSettings.activeSessions
+                                    }
+                                }
+                            )
+                            s
 
 -- | 'RequestRevokeOtherSessions' アクションを処理する: 「現在の端末以外をすべてサインアウト」の確認ステップを開く
 handleRequestRevokeOtherSessions :: Effect () () ClientState ClientAction
 handleRequestRevokeOtherSessions =
-    modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s
-            && not (isAccountSettingsBusy s.accountSettings)
-            && not (isSwrPending s)
-            && isJust (currentAuthSession s)
-            && s.networkStatus == NetworkOnline
-            then s
-                { accountSettings = s.accountSettings
-                    { confirmRevokeOthers    = True
-                    , confirmRevokeAll       = False
-                    , confirmDeleteAccount   = False
-                    , confirmClearLocalCache = False
-                    , sessionsError          = Nothing
-                    }
-                }
-            else s
+    modify $ \ s -> case workspaceWithMode s of
+        Just (mode, ws)
+            | isSettingsTabOpen SettingsTabAccount s
+                && not (isAccountSettingsBusy ws.accountSettings)
+                && not (isSwrPending s)
+                && isJust (authModeSession mode)
+                && s.device.networkStatus == NetworkOnline ->
+                modifyWorkspace
+                    (\ w -> w
+                        { accountSettings = w.accountSettings
+                            { confirmRevokeOthers    = True
+                            , confirmRevokeAll       = False
+                            , confirmDeleteAccount   = False
+                            , confirmClearLocalCache = False
+                            , activeSessions         = clearAsyncError w.accountSettings.activeSessions
+                            }
+                        }
+                    )
+                    s
+        _ -> s
 
 -- | 'CancelRevokeOtherSessions' アクションを処理する: 「現在の端末以外をすべてサインアウト」の確認ステップを閉じる
 handleCancelRevokeOtherSessions :: Effect () () ClientState ClientAction
 handleCancelRevokeOtherSessions =
-    modify (\ s -> s { accountSettings = s.accountSettings { confirmRevokeOthers = False } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { confirmRevokeOthers = False } })
 
 -- | 'ConfirmRevokeOtherSessions' アクションを処理する: @POST /api/auth/sessions/revoke-others@ を実行する
 handleConfirmRevokeOtherSessions :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmRevokeOtherSessions env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | isSettingsTabOpen SettingsTabAccount st
-                && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings)
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , isSettingsTabOpen SettingsTabAccount st
+                && st.device.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st) -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                    seqNo = st.device.authSessionSeq
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isRevokingOtherSessions = True
                         , confirmRevokeOthers     = False
-                        , sessionsError           = Nothing
+                        , activeSessions          = clearAsyncError w.accountSettings.activeSessions
                         }
                     }
                 withAuthedApi env (\ api -> AccountSettingsAct . OtherSessionsRevoked seqNo <$> revokeOtherSessions api session.csrfToken)
@@ -1795,29 +2021,31 @@ handleOtherSessionsRevoked env seqNo eRes =
     guardAuthResponse env seqNo eRes $
         case eRes of
             Left err ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
+                modifyWorkspaceM $ \ w -> w
+                    { accountSettings = w.accountSettings
                         { isRevokingOtherSessions = False
-                        , sessionsError           = Just (formatApiClientError env.messages err)
+                        , activeSessions          = failAsyncLoad (formatApiClientError env.messages err) w.accountSettings.activeSessions
                         }
                     }
             Right res ->
-                modify $ \ s -> s
-                    { accountSettings = s.accountSettings
-                        { isRevokingOtherSessions = False
-                        , isLoadingSessions       = False
-                        , sessionsFetchSeq        = nextReqSeq s.accountSettings.sessionsFetchSeq
-                        , sessionsError           = Nothing
-                        , activeSessions          = filter (.isCurrent) s.accountSettings.activeSessions
-                        }
-                    }
-                    & setAutoDismissNotice (formatOtherSessionsRevokedNotice env.messages (nonNegativeIntValue res.revokedCount))
+                modify $ \ s ->
+                    setAutoDismissNotice (formatOtherSessionsRevokedNotice env.messages (nonNegativeIntValue res.revokedCount))
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { accountSettings = w.accountSettings
+                                    { isRevokingOtherSessions = False
+                                    , sessionsFetchSeq        = nextReqSeq w.accountSettings.sessionsFetchSeq
+                                    , activeSessions          = finishAsyncMutation [] (filter (.isCurrent)) w.accountSettings.activeSessions
+                                    }
+                                }
+                            )
+                            s
 
 -- | 'InputDeleteAccountPassword' アクションを処理する: アカウント削除確認用の現在パスワード入力変更
-handleInputDeleteAccountPassword :: Text -> Effect () () ClientState ClientAction
+handleInputDeleteAccountPassword :: SecretText -> Effect () () ClientState ClientAction
 handleInputDeleteAccountPassword raw =
-    modify $ \ s -> s
-        { accountSettings = s.accountSettings
+    modifyWorkspaceM $ \ w -> w
+        { accountSettings = w.accountSettings
             { deleteAccountPasswordInput = raw
             , confirmDeleteAccount       = False
             , deleteAccountError         = Nothing
@@ -1828,31 +2056,38 @@ handleInputDeleteAccountPassword raw =
 handleToggleDeleteAccountPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleDeleteAccountPasswordVisibility =
     modify $ \ s ->
-        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
-            then s { accountSettings = s.accountSettings { showDeleteAccountPassword = not s.accountSettings.showDeleteAccountPassword } }
+        if isSettingsTabOpen SettingsTabAccount s
+            then modifyWorkspace
+                (\ w ->
+                    if isAccountSettingsBusy w.accountSettings
+                        then w
+                        else w { accountSettings = w.accountSettings { showDeleteAccountPassword = not w.accountSettings.showDeleteAccountPassword } }
+                )
+                s
             else s
 
 -- | 'RequestDeleteAccount' アクションを処理する: パスワード入力検証後にアカウント削除最終確認ステップを開く
 handleRequestDeleteAccount :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestDeleteAccount env = do
     st <- get
-    case currentAuthSession st of
-        Just _
-            | isSettingsTabOpen SettingsTabAccount st
-                && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings)
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | isJust (authModeSession mode)
+            , isSettingsTabOpen SettingsTabAccount st
+                && st.device.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st) ->
-                case mkPassword st.accountSettings.deleteAccountPasswordInput of
+                case mkPassword ws.accountSettings.deleteAccountPasswordInput.unWrap of
                     Left vErr ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { confirmDeleteAccount = False
                                 , deleteAccountError   = Just (formatValidationError env.messages vErr)
                                 }
                             }
                     Right _ ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { confirmDeleteAccount      = True
                                 , confirmRevokeAll          = False
                                 , confirmRevokeOthers       = False
@@ -1866,36 +2101,37 @@ handleRequestDeleteAccount env = do
 -- | 'CancelDeleteAccount' アクションを処理する: アカウント削除最終確認ステップを閉じる
 handleCancelDeleteAccount :: Effect () () ClientState ClientAction
 handleCancelDeleteAccount =
-    modify (\ s -> s { accountSettings = s.accountSettings { confirmDeleteAccount = False, deleteAccountError = Nothing } })
+    modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { confirmDeleteAccount = False, deleteAccountError = Nothing } })
 
 -- | 'ConfirmDeleteAccount' アクションを処理する: @DELETE /api/auth/account@ を確定送信する
 handleConfirmDeleteAccount :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmDeleteAccount env = do
     st <- get
-    case currentAuthSession st of
-        Just session
-            | isSettingsTabOpen SettingsTabAccount st
-                && st.networkStatus == NetworkOnline
-                && not (isAccountSettingsBusy st.accountSettings)
+    case workspaceWithMode st of
+        Just (mode, ws)
+            | Just session <- authModeSession mode
+            , isSettingsTabOpen SettingsTabAccount st
+                && st.device.networkStatus == NetworkOnline
+                && not (isAccountSettingsBusy ws.accountSettings)
                 && not (isSwrPending st) ->
-                case mkPassword st.accountSettings.deleteAccountPasswordInput of
+                case mkPassword ws.accountSettings.deleteAccountPasswordInput.unWrap of
                     Left vErr ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { confirmDeleteAccount = False
                                 , deleteAccountError   = Just (formatValidationError env.messages vErr)
                                 }
                             }
                     Right curPw -> do
                         let seqNo :: SessionSeq
-                            seqNo = st.authSessionSeq
+                            seqNo = st.device.authSessionSeq
 
                             req :: DeleteAccountRequest
                             req = DeleteAccountRequest
                                 { currentPassword = curPw
                                 }
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { isDeletingAccount         = True
                                 , confirmDeleteAccount      = False
                                 , showDeleteAccountPassword = False
@@ -1916,9 +2152,9 @@ handleAccountDeleted env seqNo eRes =
         Left (ClientApiError 401 apiErr)
             | apiErr.field == Just "current_password" -> do
                 st <- get
-                when (seqNo == st.authSessionSeq) $
-                    modify $ \ s -> s
-                        { accountSettings = s.accountSettings
+                when (seqNo == st.device.authSessionSeq) $
+                    modifyWorkspaceM $ \ w -> w
+                        { accountSettings = w.accountSettings
                             { isDeletingAccount          = False
                             , deleteAccountPasswordInput = ""
                             , showDeleteAccountPassword  = False
@@ -1930,8 +2166,8 @@ handleAccountDeleted env seqNo eRes =
             guardAuthResponse env seqNo eRes $
                 case eRes of
                     Left err ->
-                        modify $ \ s -> s
-                            { accountSettings = s.accountSettings
+                        modifyWorkspaceM $ \ w -> w
+                            { accountSettings = w.accountSettings
                                 { isDeletingAccount         = False
                                 , showDeleteAccountPassword = False
                                 , deleteAccountError        = Just (formatApiClientError env.messages err)
@@ -1945,14 +2181,15 @@ handleAccountDeleted env seqNo eRes =
 handleTabBecameVisible :: ClientEnv -> Effect () () ClientState ClientAction
 handleTabBecameVisible env = do
     st <- get
-    case st.authState of
-        AuthAuthenticated{}
-            | st.networkStatus == NetworkOnline
-                && not st.isLoggingOut
-                && not st.isCheckingVisibilityAuth -> do
+    case st.session of
+        SessionWorkspace mode ws
+            | isJust (authModeSession mode)
+            , st.device.networkStatus == NetworkOnline
+                && not ws.isLoggingOut
+                && not ws.isCheckingVisibilityAuth -> do
                 let seqNo :: SessionSeq
-                    seqNo = st.authSessionSeq
-                modify (\ s -> s { isCheckingVisibilityAuth = True })
+                    seqNo = st.device.authSessionSeq
+                modifyWorkspaceM (\ w -> w { isCheckingVisibilityAuth = True })
                 withAuthedApi env (fmap (AuthAct . VisibilityAuthChecked seqNo) . getCurrentUser)
         _ -> pure ()
 
@@ -1964,17 +2201,20 @@ handleVisibilityAuthChecked ::
     -> Effect () () ClientState ClientAction
 handleVisibilityAuthChecked env seqNo eSession = do
     stBefore <- get
-    when (seqNo == stBefore.authSessionSeq) $ do
-        modify (\ s -> s { isCheckingVisibilityAuth = False })
-        case stBefore.authState of
-            AuthAuthenticated curSession -> case eSession of
+    when (seqNo == stBefore.device.authSessionSeq) $ do
+        modifyWorkspaceM (\ w -> w { isCheckingVisibilityAuth = False })
+        case stBefore.session of
+            SessionWorkspace mode _ | Just curSession <- authModeSession mode -> case eSession of
                 Right serverSession
                     | serverSession.user.id /= curSession.user.id ->
                         handleAuthUserMismatch env
                     | otherwise -> do
-                        modify (\ s -> s { authState = AuthAuthenticated serverSession })
+                        let refreshOnlineMode :: WorkspaceAuthMode -> WorkspaceAuthMode
+                            refreshOnlineMode (ModeOnlineRevalidating _ docId) = ModeOnlineRevalidating serverSession docId
+                            refreshOnlineMode _                                = ModeOnline serverSession
+                        modify (modifyWorkspaceMode refreshOnlineMode)
                         cacheAuthProfileLocally env serverSession.user serverSession.sessionExpiresAt
-                        when (stBefore.networkStatus == NetworkOnline) $
+                        when (stBefore.device.networkStatus == NetworkOnline) $
                             triggerPreferencesAndCursorsSync env
                 Left err
                     | isUnauthorizedError err -> handleSessionExpired env
@@ -1987,18 +2227,19 @@ handleTabBecameHidden :: ClientEnv -> Effect () () ClientState ClientAction
 handleTabBecameHidden env = do
     flushDirtyCursorsToServer env
     stNow <- get
-    let isErrorStatus :: Bool
-        isErrorStatus = case stNow.prefsSync.prefsSyncStatus of
-            PrefsSyncError{} -> True
-            _                -> False
-    when (stNow.prefsSync.prefsDirty
-            && not isErrorStatus
-            && not stNow.prefsSync.prefsPushInFlight
-            && stNow.prefsSync.prefsLocalLoaded
-            && stNow.prefsSync.prefsServerLoaded
-            && stNow.networkStatus == NetworkOnline
-            && isJust (currentAuthSession stNow)) $
-        pushUserPreferencesToServer env
+    for_ (workspaceWithMode stNow) $ \ (modeNow, wsNow) -> do
+        let isErrorStatus :: Bool
+            isErrorStatus = case wsNow.prefsSync.prefsSyncStatus of
+                PrefsSyncError{} -> True
+                _                -> False
+        when (wsNow.prefsSync.prefsDirty
+                && not isErrorStatus
+                && not wsNow.prefsSync.prefsPushInFlight
+                && wsNow.prefsSync.prefsLocalLoaded
+                && wsNow.prefsSync.prefsServerLoaded
+                && stNow.device.networkStatus == NetworkOnline
+                && isJust (authModeSession modeNow)) $
+            pushUserPreferencesToServer env
 
 -- | 'BootCachedAuthScrubChecked' アクションを処理する: 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、
 -- 残留表示設定をゲスト基準へ戻すとともに PWA スタンドアロン復元対象文書 ID を引き継ぐ (認証世代, 前回キャッシュ所有者, PWA 復元対象文書 ID)
@@ -2010,32 +2251,33 @@ handleBootCachedAuthScrubChecked ::
     -> Effect () () ClientState ClientAction
 handleBootCachedAuthScrubChecked env seqNo mPrevUid mPwaDoc = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ do
-        modify (\ s -> s { workspaceLoad = s.workspaceLoad { bootAuthScrubPending = False } })
+    when (seqNo == st.device.authSessionSeq) $ do
+        modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { bootAuthScrubPending = False } })
         stCleared <- get
-        case (stCleared.authState, mPrevUid) of
-            (AuthUnauthenticated{}, Just _) -> do
-                modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
+        case (stCleared.session, mPrevUid) of
+            (SessionUnauthenticated{}, Just _) -> do
+                modifyDeviceM (\ d -> d { displaySettings = resetSyncedDisplayToBaseline d.guestDisplaySettings d.displaySettings })
                 syncDisplaySettingsToDomAndEditor env
-            (AuthAuthenticated session, Just prevUid) -> do
-                when (prevUid /= session.user.id && not stCleared.prefsSync.prefsUserDisplayLoadedOrEdited) $ do
-                    modify (\ s -> s { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings })
+            (SessionWorkspace mode ws, Just prevUid) | Just session <- authModeSession mode -> do
+                when (prevUid /= session.user.id && not ws.prefsSync.prefsUserDisplayLoadedOrEdited) $ do
+                    modifyDeviceM (\ d -> d { displaySettings = resetSyncedDisplayToBaseline d.guestDisplaySettings d.displaySettings })
                     syncDisplaySettingsToDomAndEditor env
-                when (isNothing stCleared.publicShareView) (bootstrapAuthenticatedWorkspace env)
-            (AuthAuthenticated{}, Nothing) -> do
+                bootstrapAuthenticatedWorkspace env
+            (SessionWorkspace mode _, Nothing) | isJust (authModeSession mode) -> do
                 for_ mPwaDoc $ \ pwaDocId ->
-                    when (stCleared.workspaceLoad.pwaStandaloneMode
-                            && isNothing stCleared.routing.pendingDeepLinkDocId
-                            && not stCleared.routing.suppressInitialDraftAutoOpen) $
-                        modify (\ s -> s { workspaceLoad = s.workspaceLoad { pwaRestoreDocId = Just pwaDocId } })
-                when (isNothing stCleared.publicShareView) (bootstrapAuthenticatedWorkspace env)
+                    when (stCleared.device.pwaStandaloneMode
+                            && isNothing stCleared.device.routing.pendingDeepLinkDocId
+                            && not stCleared.device.routing.suppressInitialDraftAutoOpen) $
+                        modifyDeviceM (\ d -> d { pwaRestoreDocId = Just pwaDocId })
+                bootstrapAuthenticatedWorkspace env
             _ -> pure ()
 
 updateAuthFormField :: (AuthFormState -> AuthFormState) -> Effect () () ClientState ClientAction
 updateAuthFormField fn =
-    modify $ \ st -> case st.authState of
-        AuthUnauthenticated form -> st { authState = AuthUnauthenticated (fn form) }
-        _                        -> st
+    modify $ \ st -> case st.session of
+        SessionUnauthenticated form mTab menuOpen ->
+            st { session = SessionUnauthenticated (fn form) mTab menuOpen }
+        _ -> st
 
 -- | アカウント設定モーダル（プロフィール・パスワード・ストレージ・ゴミ箱保持・セッション・退会）のサブアクションを処理する。
 handleAccountSettingsAction :: ClientEnv -> AccountSettingsAction -> Effect () () ClientState ClientAction

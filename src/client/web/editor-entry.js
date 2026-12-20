@@ -28,6 +28,7 @@ import {
 } from "@codemirror/search";
 import { shouldTriggerTypewriterScroll } from "./editor-extensions.js";
 import {
+  DEFAULT_UI_KEY_CONTEXT,
   buildDefaultGuardKeys,
   buildDefaultShortcutBindings,
   buildDispatchMap,
@@ -153,6 +154,7 @@ class TamaTsuzuraEditorManager {
     this.docLinkCandidates = [];
     this.activeLintDiagnostics = [];
     this.isRecordingShortcut = false;
+    this.keyContext = { ...DEFAULT_UI_KEY_CONTEXT };
     this.macroRecording = false;
     this.macroRecordingId = 0;
     this.macroRecordingSlotId = QUICK_SLOT_ID;
@@ -521,35 +523,22 @@ class TamaTsuzuraEditorManager {
   }
 
   isEditorVisibleForSearch() {
+    const keyCtx = this.getKeyContext();
+    if (keyCtx.hasActiveModal || keyCtx.hasSidePanelOpen || keyCtx.isPreviewOnlyMode) {
+      return false;
+    }
     if (!this.view || !this.view.dom) {
       return false;
     }
-    if (this.view.dom.offsetParent === null) {
-      return false;
-    }
-    if (typeof document !== "undefined") {
-      if (document.querySelector(".tt-modal-backdrop")) {
-        return false;
-      }
-      if (document.querySelector(".tt-history-open")) {
-        return false;
-      }
-    }
-    return true;
+    return this.view.dom.offsetParent !== null;
   }
 
   isPreviewVisibleForSearch() {
-    if (typeof document === "undefined") {
+    const keyCtx = this.getKeyContext();
+    if (keyCtx.hasActiveModal || keyCtx.hasSidePanelOpen) {
       return false;
     }
-    if (document.querySelector(".tt-modal-backdrop")) {
-      return false;
-    }
-    if (document.querySelector(".tt-history-open")) {
-      return false;
-    }
-    const previewPane = document.querySelector(".tt-workspace-preview .tt-preview-pane");
-    return Boolean(previewPane && previewPane.offsetParent !== null);
+    return Boolean(keyCtx.isPreviewOnlyMode);
   }
 
 

@@ -51,6 +51,7 @@ library client-core
     TamaTsuzura.Client.Logic
     TamaTsuzura.Client.State
     TamaTsuzura.Client.State.Helpers
+    TamaTsuzura.Client.State.Primitives
     TamaTsuzura.Client.State.SubStates
     TamaTsuzura.Client.State.ViewCache
     TamaTsuzura.Client.Update.Auth

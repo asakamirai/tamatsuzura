@@ -23,6 +23,65 @@ module TestHelpers
     , withDraftFolder
     , withDraftTags
     , withFilterStatus
+    , lruCacheEmpty
+    , lruCacheSingleton
+    , lruCacheFromList
+    , mkTagsFilter
+    , ActiveSaveOp(..)
+    , mkActiveSaveOp
+    , ActiveMenu(..)
+    , isMenuOpen
+    , openDocRowMenuMaybe
+    , isStatsPopoverOpen
+    , ConfirmDialog(..)
+    , pendingNavigationMaybe
+    , confirmSoftDeleteMaybe
+    , confirmPermanentDeleteMaybe
+    , confirmRestoreRevMaybe
+    , isConfirmEmptyTrashOpen
+    , isConfirmBulkPermanentDeleteOpen
+    , ActiveModal(..)
+    , settingsModalTabMaybe
+    , conflictMergeMaybe
+    , extParamPromptMaybe
+    , isBackupModalOpen
+    , isDiffModalOpen
+    , isMacroManagerModalOpen
+    , isCommandPaletteOpen
+    , isExportModalOpen
+    , isTemplateModalOpen
+    , isShareModalOpen
+    , isDraftCenterOpen
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , mkCleanActiveEditor
+    , selectedDocumentMaybe
+    , selectedDocId
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , isActiveBodyDirty
+    , isActiveMetaDirty
+    , hasPendingBody
+    , canEditorUndo
+    , canEditorRedo
+    , mapActiveEditor
+    , setActiveDraft
+    , withEditorDoc
+    , withEditorDocAndDraft
+    , LruCache(..)
+    , emptyLruCache
+    , lruLookup
+    , lruMember
+    , lruSize
+    , lruNull
+    , lruKeys
+    , lruInsert
+    , lruInsertWithTieBreaker
+    , lruTouch
+    , filterSelectedTags
+    , filterTagFilterMode
+    , filterUntaggedOnly
+    , mkTagFilterFromList
     , mkTestSearchPanel
     , withEnvDiagnostics
     , mkMockClientEnv
@@ -34,6 +93,42 @@ module TestHelpers
     , mkSampleAuthSession
     , mkAuthenticatedState
     , mkAuthenticatedStateFor
+    , mkUnauthenticatedState
+    , mkOfflineStateFor
+    , PriorSessionAuth(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , SessionResetCounters(..)
+    , initialSessionResetCounters
+    , freshWorkspaceState
+    , authModeIsSwrPending
+    , authModeIsSwrUnconfirmed
+    , authModeSwrDocId
+    , authModeSession
+    , authModeUserProfile
+    , authModeUserId
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
+    , modifyWorkspaceMode
+    , publicShareViewMaybe
+    , authFormMaybe
+    , isBootingSession
+    , isUnauthenticatedSession
+    , isPublicShareSession
+    , isWorkspaceSession
+    , expectWorkspace
+    , withWs
+    , withDev
+    , wsField
+    , setDisplayDevice
+    , setRegistrationEnabled
     ) where
 
 import qualified Data.Aeson                           as Aeson
@@ -62,23 +157,105 @@ import           TamaTsuzura.Client.Api
     , defaultAppBasePath
     )
 import           TamaTsuzura.Client.App
-    ( AuthState(..)
+    ( ActiveEditor(..)
+    , ActiveMenu(..)
+    , ActiveModal(..)
+    , ActiveSaveOp(..)
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , canEditorRedo
+    , canEditorUndo
+    , hasPendingBody
+    , isActiveBodyDirty
+    , isActiveMetaDirty
+    , mapActiveEditor
+    , mkActiveEditor
+    , mkCleanActiveEditor
+    , selectedDocId
+    , selectedDocumentMaybe
+    , setActiveDraft
     , BulkStreamTag
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
+    , ConfirmDialog(..)
     , ConnectionStatus(..)
+    , DeviceState(..)
     , EditorDraft(..)
     , FilterState(..)
     , JsHandle(..)
+    , LruCache(..)
+    , PriorSessionAuth(..)
     , SearchPanelState(..)
+    , SessionResetCounters(..)
+    , SessionState(..)
+    , WorkspaceAuthMode(..)
+    , WorkspaceState(..)
+    , authFormMaybe
+    , authModeIsSwrPending
+    , authModeIsSwrUnconfirmed
+    , authModeSession
+    , authModeSwrDocId
+    , authModeUserId
+    , authModeUserProfile
+    , confirmPermanentDeleteMaybe
+    , confirmRestoreRevMaybe
+    , confirmSoftDeleteMaybe
+    , emptyAuthFormState
+    , emptyLruCache
+    , filterSelectedTags
+    , filterTagFilterMode
+    , filterUntaggedOnly
+    , freshWorkspaceState
+    , initialSessionResetCounters
+    , isBootingSession
+    , isConfirmBulkPermanentDeleteOpen
+    , isConfirmEmptyTrashOpen
+    , isMenuOpen
+    , isPublicShareSession
+    , isStatsPopoverOpen
+    , isUnauthenticatedSession
+    , isWorkspaceSession
+    , conflictMergeMaybe
+    , extParamPromptMaybe
+    , isBackupModalOpen
+    , isCommandPaletteOpen
+    , isDiffModalOpen
+    , isDraftCenterOpen
+    , isExportModalOpen
+    , isMacroManagerModalOpen
+    , isShareModalOpen
+    , isTemplateModalOpen
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceMode
+    , modifyWorkspaceWithDevice
+    , publicShareViewMaybe
+    , settingsModalTabMaybe
+    , lruFromMap
+    , lruInsert
+    , lruInsertWithTieBreaker
+    , lruKeys
+    , lruLookup
+    , lruMember
+    , lruNull
+    , lruSize
+    , lruTouch
+    , mkActiveSaveOp
     , mkJsHandle
     , mkSessionSeq
+    , mkTagFilterFromList
+    , openDocRowMenuMaybe
+    , pendingNavigationMaybe
     , noopNoticeTimerClient
     , noopSystemDiagnosticsClient
     , SystemDiagnosticsClient(..)
     , initialClientState
     , updateClient
+    , withWorkspaceOr
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , workspaceWithMode
     )
 import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge      (EditorCommand(..))
@@ -98,9 +275,15 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeBulkExportHeaderWithOptions
     )
 import           TamaTsuzura.Client.I18n              (jaMessages)
-import           TamaTsuzura.Client.OfflineSync       (noopOfflineStore)
+import           TamaTsuzura.Client.OfflineSync
+    ( CachedDocument
+    , DeviceLayoutPrefs
+    , DisplaySettings(..)
+    , maxInMemoryCachedDocs
+    , noopOfflineStore
+    )
 import           TamaTsuzura.Client.Routing           (noopBrowserRouter)
-import           TamaTsuzura.Common.Api               (DocumentStatusFilter(..))
+import           TamaTsuzura.Common.Api               (DocumentStatusFilter(..), TagFilter, defaultTagFilterMode)
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , CsrfToken
@@ -268,15 +451,29 @@ withFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
 withFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
-    , selectedTags      = flt.selectedTags
-    , tagFilterMode     = flt.tagFilterMode
-    , untaggedOnly      = flt.untaggedOnly
+    , tagSelection      = flt.tagSelection
     , selectedFormat    = flt.selectedFormat
     , onlyPinned        = flt.onlyPinned
     , folderSelection   = flt.folderSelection
     , includeSubfolders = flt.includeSubfolders
     , sortOrder         = flt.sortOrder
     }
+
+-- | 既定上限の空キャッシュを構築する。
+lruCacheEmpty :: LruCache DocumentId CachedDocument
+lruCacheEmpty = emptyLruCache maxInMemoryCachedDocs
+
+-- | 1 件のみ格納した既定上限キャッシュを構築する。
+lruCacheSingleton :: DocumentId -> CachedDocument -> LruCache DocumentId CachedDocument
+lruCacheSingleton docId cd = lruFromMap maxInMemoryCachedDocs (Map.singleton docId cd)
+
+-- | 複数エントリから既定上限キャッシュを構築する。
+lruCacheFromList :: [(DocumentId, CachedDocument)] -> LruCache DocumentId CachedDocument
+lruCacheFromList pairs = lruFromMap maxInMemoryCachedDocs (Map.fromList pairs)
+
+-- | タグ一覧から既定モード (AND) の 'TagFilter' を構築する。
+mkTagsFilter :: [Tag] -> TagFilter
+mkTagsFilter ts = mkTagFilterFromList ts defaultTagFilterMode
 
 -- | テスト用の展開済み 'SearchPanelState' を構築する。
 mkTestSearchPanel :: Text -> Int -> Int -> Maybe Text -> SearchPanelState
@@ -443,6 +640,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , readLocationOrigin        = pure ""
             , scrollElementIntoViewById = \ _ -> pure ()
             , discardBootPrefetch       = pure ()
+            , syncKeyContext            = \ _ -> pure ()
             }
     pure (env, reqRef, cmdRef, savedDraftsRef, deletedIdsRef, exportsRef)
 
@@ -512,8 +710,80 @@ mkAuthenticatedState = do
 -- | 指定セッションで認証済みの 'ClientState' を構築する。
 mkAuthenticatedStateFor :: AuthSessionResponse -> ClientState
 mkAuthenticatedStateFor session =
-    (initialClientState bundledExtensions)
-        { connectionStatus = ConnOnline
-        , authState        = AuthAuthenticated session
-        , authSessionSeq   = mkSessionSeq 1
-        }
+    let base :: ClientState
+        base = initialClientState bundledExtensions
+        ws :: WorkspaceState
+        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False False
+    in  ClientState
+            { device  = base.device
+                { connectionStatus = ConnOnline
+                , authSessionSeq   = mkSessionSeq 1
+                }
+            , session = SessionWorkspace (ModeOnline session) ws
+            }
+
+-- | 未認証ログイン画面の 'ClientState' を構築する。
+mkUnauthenticatedState :: ClientState
+mkUnauthenticatedState =
+    let base :: ClientState
+        base = initialClientState bundledExtensions
+    in  ClientState
+            { device  = base.device
+            , session = SessionUnauthenticated emptyAuthFormState Nothing False
+            }
+
+-- | 指定ユーザーでオフラインキャッシュ起動済みの 'ClientState' を構築する。
+mkOfflineStateFor :: UserProfile -> ClientState
+mkOfflineStateFor user =
+    let base :: ClientState
+        base = initialClientState bundledExtensions
+        ws :: WorkspaceState
+        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False True
+    in  ClientState
+            { device  = base.device
+                { authSessionSeq = mkSessionSeq 1
+                }
+            , session = SessionWorkspace (ModeOffline user) ws
+            }
+
+-- | 'SessionWorkspace' から 'WorkspaceState' を取り出し、ワークスペース外ならテストを失敗させる。
+expectWorkspace :: ClientState -> IO WorkspaceState
+expectWorkspace st = case workspaceMaybe st of
+    Just ws -> pure ws
+    Nothing -> do
+        expectationFailure ("Expected SessionWorkspace, got: " <> show st.session)
+        fail ("Expected SessionWorkspace, got: " <> show st.session)
+
+-- | テスト用の 'modifyWorkspace' 短縮別名。
+withWs :: (WorkspaceState -> WorkspaceState) -> ClientState -> ClientState
+withWs = modifyWorkspace
+
+-- | テスト用の 'modifyDevice' 短縮別名。
+withDev :: (DeviceState -> DeviceState) -> ClientState -> ClientState
+withDev = modifyDevice
+
+-- | ワークスペース内であれば指定フィールドを取り出すテストヘルパ。
+wsField :: (WorkspaceState -> a) -> ClientState -> Maybe a
+wsField f = fmap f . workspaceMaybe
+
+-- | 'DisplaySettings' の端末ローカル設定部分のみを安全に差し替える（'ClientState.device' との曖昧性回避）。
+setDisplayDevice :: DeviceLayoutPrefs -> DisplaySettings -> DisplaySettings
+setDisplayDevice nextDev ds = DisplaySettings
+    { synced = ds.synced
+    , device = nextDev
+    }
+
+-- | 'DeviceState' の新規登録可否フラグを安全に差し替える（'HealthResponse.registrationEnabled' との曖昧性回避）。
+setRegistrationEnabled :: Bool -> DeviceState -> DeviceState
+setRegistrationEnabled enabled d = d { registrationEnabled = enabled }
+
+-- | 指定文書をクリーン状態で選択した 'ClientState' を構築するテストヘルパ。
+withEditorDoc :: Document -> ClientState -> ClientState
+withEditorDoc doc = modifyWorkspace (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor doc) })
+
+-- | 指定文書とドラフトを設定した 'ClientState' を構築するテストヘルパ。
+withEditorDocAndDraft :: Document -> EditorDraft -> ClientState -> ClientState
+withEditorDocAndDraft doc dr =
+    let base :: ActiveEditor
+        base = mkCleanActiveEditor doc
+    in  modifyWorkspace (\ ws -> ws { activeEditor = Just base { draft = dr } })

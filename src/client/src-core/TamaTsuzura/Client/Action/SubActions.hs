@@ -84,6 +84,7 @@ import           TamaTsuzura.Client.State
     , MetadataChoice(..)
     , MetadataField(..)
     , RevisionDetailTab(..)
+    , SecretText(..)
     , ShareExpiryPreset(..)
     )
 import           TamaTsuzura.Common.Api
@@ -297,14 +298,14 @@ data ShareAction
       -- ^ 現在選択中の文書の公開共有リンク管理モーダルを開く
     | ShareActCloseModal
       -- ^ 公開共有リンク管理モーダルを閉じる
-    | ShareActOriginLoaded !(ReqSeq ShareFetchTag) !Text
-      -- ^ ブラウザの @window.location.origin@ 読み取り完了 (モーダル世代番号, オリジン文字列)
+    | ShareActOriginLoaded !SessionSeq !(ReqSeq ShareFetchTag) !Text
+      -- ^ ブラウザの @window.location.origin@ 読み取り完了 (認証世代, モーダル世代番号, オリジン文字列)
     | ShareActStatusLoaded !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
       -- ^ @GET /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 対象文書 ID, 結果)
     | ShareActSelectExpiry !ShareExpiryPreset
       -- ^ 有効期限プリセットを選択する
-    | ShareActInputPasscode !Text
-      -- ^ 任意パスコード入力欄の値を更新する
+    | ShareActInputPasscode !SecretText
+      -- ^ 任意パスコード入力欄の値を更新する ('SecretText' により 'Show' 時は自動伏せ字)
     | ShareActTogglePasscodeVisibility
       -- ^ パスコード入力欄の表示／非表示を切り替える
     | ShareActToggleClearPasscode !Bool
@@ -329,12 +330,12 @@ data ShareAction
       -- ^ @DELETE /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 結果)
     | ShareActCopyUrl
       -- ^ 公開共有 URL をクリップボードへコピーする
-    | ShareActUrlCopied !(ReqSeq ShareFetchTag) !(Either Text ())
-      -- ^ 公開共有 URL コピー結果 (モーダル世代, 結果)
+    | ShareActUrlCopied !SessionSeq !(ReqSeq ShareFetchTag) !(Either Text ())
+      -- ^ 公開共有 URL コピー結果 (認証世代, モーダル世代, 結果)
     | ShareActPublicLoaded !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
       -- ^ @GET /api/public/shared/{token}@ の応答受信 (ビュー世代, トークン, 結果)
-    | ShareActPublicInputPasscode !Text
-      -- ^ 公開閲覧ページのパスコード入力欄を更新する
+    | ShareActPublicInputPasscode !SecretText
+      -- ^ 公開閲覧ページのパスコード入力欄を更新する ('SecretText' により 'Show' 時は自動伏せ字)
     | ShareActPublicTogglePasscodeVisibility
       -- ^ 公開閲覧ページのパスコード入力欄表示／非表示を切り替える
     | ShareActPublicSubmitUnlock
@@ -417,11 +418,11 @@ data AccountSettingsAction
       -- ^ @PUT /api/auth/profile@ の送信
     | AccountProfileUpdated !SessionSeq !(Either ApiClientError UserProfile)
       -- ^ @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
-    | InputCurrentPassword !Text
-      -- ^ 現在のパスワード入力変更
-    | InputNewPassword !Text
+    | InputCurrentPassword !SecretText
+      -- ^ 現在のパスワード入力変更 ('SecretText' により 'Show' 時は自動伏せ字)
+    | InputNewPassword !SecretText
       -- ^ 新しいパスワード入力変更
-    | InputNewPasswordConfirm !Text
+    | InputNewPasswordConfirm !SecretText
       -- ^ 新しいパスワード確認入力変更
     | ToggleCurrentPasswordVisibility
       -- ^ 現在のパスワード表示/非表示切替
@@ -477,8 +478,8 @@ data AccountSettingsAction
       -- ^ @POST /api/auth/sessions/revoke-others@ を実行する
     | OtherSessionsRevoked !SessionSeq !(Either ApiClientError RevokeSessionsResponse)
       -- ^ @POST /api/auth/sessions/revoke-others@ の応答受信 (認証世代, 結果)
-    | InputDeleteAccountPassword !Text
-      -- ^ セルフサービスアカウント削除用の現在パスワード入力変更
+    | InputDeleteAccountPassword !SecretText
+      -- ^ セルフサービスアカウント削除用の現在パスワード入力変更 ('SecretText' により 'Show' 時は自動伏せ字)
     | ToggleDeleteAccountPasswordVisibility
       -- ^ セルフサービスアカウント削除用パスワードの表示/非表示切替
     | RequestDeleteAccount
@@ -838,81 +839,12 @@ data DraftCenterMergeAction
 deriving instance Show ShortcutEditorOp
 deriving instance Show BulkOrganizeAction
 deriving instance Show TemplateAction
+deriving instance Show ShareAction
 deriving instance Show VersionInfoAction
 deriving instance Show ExportModalAction
+deriving instance Show AccountSettingsAction
 deriving instance Show MacroAction
 deriving instance Show BackupZipAction
 deriving instance Show RevisionDiffAction
 deriving instance Show DraftCenterMergeAction
-
-instance Show ShareAction where
-    show ShareActOpenModal                      = "ShareActOpenModal"
-    show ShareActCloseModal                     = "ShareActCloseModal"
-    show (ShareActOriginLoaded sq orig)         = "ShareActOriginLoaded " <> show sq <> " " <> show orig
-    show (ShareActStatusLoaded a b c d)         = "ShareActStatusLoaded " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
-    show (ShareActSelectExpiry p)               = "ShareActSelectExpiry " <> show p
-    show (ShareActInputPasscode _)              = "ShareActInputPasscode \"<redacted>\""
-    show ShareActTogglePasscodeVisibility       = "ShareActTogglePasscodeVisibility"
-    show (ShareActToggleClearPasscode b)        = "ShareActToggleClearPasscode " <> show b
-    show ShareActSubmit                         = "ShareActSubmit"
-    show ShareActRequestRotate                  = "ShareActRequestRotate"
-    show ShareActCancelRotate                   = "ShareActCancelRotate"
-    show ShareActConfirmRotate                  = "ShareActConfirmRotate"
-    show (ShareActSaved a b c d e)              = "ShareActSaved " <> show a <> " " <> show b <> " " <> show c <> " " <> show d <> " " <> show e
-    show ShareActRequestStop                    = "ShareActRequestStop"
-    show ShareActCancelStop                     = "ShareActCancelStop"
-    show ShareActConfirmStop                    = "ShareActConfirmStop"
-    show (ShareActDeleted a b c d)              = "ShareActDeleted " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
-    show ShareActCopyUrl                        = "ShareActCopyUrl"
-    show (ShareActUrlCopied sq r)               = "ShareActUrlCopied " <> show sq <> " " <> show r
-    show (ShareActPublicLoaded sq tok r)        = "ShareActPublicLoaded " <> show sq <> " " <> show tok <> " " <> show r
-    show (ShareActPublicInputPasscode _)        = "ShareActPublicInputPasscode \"<redacted>\""
-    show ShareActPublicTogglePasscodeVisibility = "ShareActPublicTogglePasscodeVisibility"
-    show ShareActPublicSubmitUnlock             = "ShareActPublicSubmitUnlock"
-    show (ShareActPublicUnlocked sq tok r)      = "ShareActPublicUnlocked " <> show sq <> " " <> show tok <> " " <> show r
-    show ShareActPublicToggleWritingDirection   = "ShareActPublicToggleWritingDirection"
-    show ShareActPublicRetry                    = "ShareActPublicRetry"
-    show ShareActPublicExit                     = "ShareActPublicExit"
-
-instance Show AccountSettingsAction where
-    show ToggleAccountSettings                 = "ToggleAccountSettings"
-    show (InputAccountDisplayName a1)          = "InputAccountDisplayName " <> show a1
-    show SubmitAccountProfile                  = "SubmitAccountProfile"
-    show (AccountProfileUpdated a1 a2)         = "AccountProfileUpdated " <> show a1 <> " " <> show a2
-    show (InputCurrentPassword _)              = "InputCurrentPassword \"<redacted>\""
-    show (InputNewPassword _)                  = "InputNewPassword \"<redacted>\""
-    show (InputNewPasswordConfirm _)           = "InputNewPasswordConfirm \"<redacted>\""
-    show ToggleCurrentPasswordVisibility       = "ToggleCurrentPasswordVisibility"
-    show ToggleNewPasswordVisibility           = "ToggleNewPasswordVisibility"
-    show ToggleNewPasswordConfirmVisibility    = "ToggleNewPasswordConfirmVisibility"
-    show SubmitChangePassword                  = "SubmitChangePassword"
-    show (PasswordChanged a1 a2)               = "PasswordChanged " <> show a1 <> " " <> show a2
-    show RequestRevokeAllSessions              = "RequestRevokeAllSessions"
-    show CancelRevokeAllSessions               = "CancelRevokeAllSessions"
-    show ConfirmRevokeAllSessions              = "ConfirmRevokeAllSessions"
-    show (AllSessionsRevoked a1 a2)            = "AllSessionsRevoked " <> show a1 <> " " <> show a2
-    show RefreshStorageUsage                   = "RefreshStorageUsage"
-    show (StorageUsageLoaded a1 a2 a3)         = "StorageUsageLoaded " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (LocalCacheUsageLoaded a1 a2)         = "LocalCacheUsageLoaded " <> show a1 <> " " <> show a2
-    show RequestClearLocalCache                = "RequestClearLocalCache"
-    show CancelClearLocalCache                 = "CancelClearLocalCache"
-    show ConfirmClearLocalCache                = "ConfirmClearLocalCache"
-    show (LocalCacheCleared a1 a2)             = "LocalCacheCleared " <> show a1 <> " " <> show a2
-    show (SelectTrashRetentionDays a1)         = "SelectTrashRetentionDays " <> show a1
-    show SubmitTrashRetention                  = "SubmitTrashRetention"
-    show (TrashRetentionSaved a1 a2 a3)        = "TrashRetentionSaved " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show RefreshActiveSessions                 = "RefreshActiveSessions"
-    show (ActiveSessionsLoaded a1 a2 a3)       = "ActiveSessionsLoaded " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (RevokeActiveSession a1)              = "RevokeActiveSession " <> show a1
-    show (ActiveSessionRevoked a1 a2 a3)       = "ActiveSessionRevoked " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show RequestRevokeOtherSessions            = "RequestRevokeOtherSessions"
-    show CancelRevokeOtherSessions             = "CancelRevokeOtherSessions"
-    show ConfirmRevokeOtherSessions            = "ConfirmRevokeOtherSessions"
-    show (OtherSessionsRevoked a1 a2)          = "OtherSessionsRevoked " <> show a1 <> " " <> show a2
-    show (InputDeleteAccountPassword _)        = "InputDeleteAccountPassword \"<redacted>\""
-    show ToggleDeleteAccountPasswordVisibility = "ToggleDeleteAccountPasswordVisibility"
-    show RequestDeleteAccount                  = "RequestDeleteAccount"
-    show CancelDeleteAccount                   = "CancelDeleteAccount"
-    show ConfirmDeleteAccount                  = "ConfirmDeleteAccount"
-    show (AccountDeleted a1 a2)                = "AccountDeleted " <> show a1 <> " " <> show a2
 #endif

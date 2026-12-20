@@ -35,8 +35,7 @@ import           TamaTsuzura.Client.Api
     , mkHttpResponse
     )
 import           TamaTsuzura.Client.App
-    ( AuthState(..)
-    , BackupZipModalState(..)
+    ( BackupZipModalState(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
@@ -76,8 +75,6 @@ import           TamaTsuzura.Client.App
     , draftFromDocument
     , editorDraftFromStored
     , emptyAuthFormState
-    , emptyEditorDraft
-    , emptyMacroUiState
     , initialClientState
     , isCurrentDocumentDirty
     , shouldGuardUnload
@@ -86,7 +83,6 @@ import           TamaTsuzura.Client.App
     , reconcileDocumentWithDraft
     , toStoredDraft
     , BulkExportState(..)
-    , BulkTrashState(..)
     , ActiveBatchJob(..)
     , BulkExportOnlineJob(..)
     , BulkExportOnlineStage(..)
@@ -339,6 +335,45 @@ import           Test.QuickCheck
     )
 import           TestHelpers
     ( encodeStrict
+    , setDisplayDevice
+    , ActiveEditor(..)
+    , ActiveMenu(..)
+    , ConfirmDialog(..)
+    , ActiveModal(..)
+    , DeviceState(..)
+    , SessionState(..)
+    , WorkspaceAuthMode(..)
+    , WorkspaceState(..)
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , canEditorRedo
+    , canEditorUndo
+    , conflictMergeMaybe
+    , expectWorkspace
+    , hasPendingBody
+    , isBackupModalOpen
+    , isDraftCenterOpen
+    , mapActiveEditor
+    , modifyWorkspaceMode
+    , selectedDocId
+    , selectedDocumentMaybe
+    , setActiveDraft
+    , withDev
+    , withEditorDoc
+    , withEditorDocAndDraft
+    , withWs
+    , workspaceModeMaybe
+    , confirmPermanentDeleteMaybe
+    , confirmSoftDeleteMaybe
+    , isMenuOpen
+    , lruCacheSingleton
+    , lruKeys
+    , lruLookup
+    , lruMember
+    , lruNull
+    , mkActiveSaveOp
+    , mkTagsFilter
+    , pendingNavigationMaybe
     , sampleUtcTime
     , sampleLaterUtcTime
     , mkSampleDocument
@@ -361,6 +396,8 @@ import           TestHelpers
     , mkSampleAuthSession
     , mkAuthenticatedState
     , mkAuthenticatedStateFor
+    , mkOfflineStateFor
+    , mkUnauthenticatedState
     )
 
 -- | ドラフト自動退避・オフライン同期・複数端末設定同期・ドラフトセンター・アイドル自動保存テスト。
@@ -465,27 +502,27 @@ spec = do
                     (pure FilePickCancelled)
 
             let base :: ClientState
-                base = authBase
-                    { selectedDocument = Just doc
-                    , draft            = draftFromDocument doc
-                    }
+                base = withEditorDoc doc authBase
 
             -- Editing body queues local draft and marks pending
             (sEdited, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBodyChanged "編集中1" (EditorStats 1 4 1 5 0 0 4 0 1) Nothing Nothing))) base
-            sEdited.draftSyncState `shouldBe` DraftSyncPending
-            Map.member doc.id sEdited.storedDrafts `shouldBe` True
+            wsEdited <- expectWorkspace sEdited
+            wsEdited.draftSyncState `shouldBe` DraftSyncPending
+            Map.member doc.id wsEdited.storedDrafts `shouldBe` True
             saved1 <- readIORef savedDraftsRef
             length saved1 `shouldBe` 1
 
             -- Receiving storage confirmation transitions to DraftSyncSaved
             let sConfirmed :: ClientState
                 sConfirmed = applyDraftStorageEvent (DraftEvtSaved doc.id sampleLaterUtcTime) sEdited
-            sConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
+            wsConfirmed <- expectWorkspace sConfirmed
+            wsConfirmed.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
 
             -- Reverting body back to server version deletes local draft
             (sReverted, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBodyChanged (toText doc.body) (EditorStats 2 8 1 1 0 0 8 0 1) Nothing Nothing))) sConfirmed
-            sReverted.draftSyncState `shouldBe` DraftSyncIdle
-            Map.member doc.id sReverted.storedDrafts `shouldBe` False
+            wsReverted <- expectWorkspace sReverted
+            wsReverted.draftSyncState `shouldBe` DraftSyncIdle
+            Map.member doc.id wsReverted.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             -- Explicit save clears draft when clean; concurrent edit during save re-schedules with new baseUpdatedAt
@@ -495,24 +532,26 @@ spec = do
                 sentDraft = withDraftBody (DocumentBody "編集中1") (draftFromDocument doc)
 
                 cleanInFlight :: ClientState
-                cleanInFlight = base
-                    { draft          = sentDraft
-                    , storedDrafts   = Map.singleton doc.id (toStoredDraft uid doc sentDraft sampleUtcTime)
-                    , savingDocument = Just (doc.id, sentDraft)
-                    }
-            (sSavedClean, _) <- runUpdateStep env (DocumentsAct (DocumentSaved authBase.authSessionSeq doc.id (Right savedDoc))) cleanInFlight
-            sSavedClean.draftSyncState `shouldBe` DraftSyncIdle
-            Map.member doc.id sSavedClean.storedDrafts `shouldBe` False
+                cleanInFlight = setActiveDraft sentDraft $ withWs
+                    (\ ws -> ws
+                        { storedDrafts = Map.singleton doc.id (toStoredDraft uid doc sentDraft sampleUtcTime)
+                        , activeSave   = Just (mkActiveSaveOp doc sentDraft)
+                        }
+                    )
+                    base
+            (sSavedClean, _) <- runUpdateStep env (DocumentsAct (DocumentSaved authBase.device.authSessionSeq doc.id (Right savedDoc))) cleanInFlight
+            wsSavedClean <- expectWorkspace sSavedClean
+            wsSavedClean.draftSyncState `shouldBe` DraftSyncIdle
+            Map.member doc.id wsSavedClean.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             writeIORef savedDraftsRef []
             writeIORef deletedIdsRef []
             let concurrentInFlight :: ClientState
-                concurrentInFlight = cleanInFlight
-                    { draft = withDraftBody (DocumentBody "保存中にさらに追記") sentDraft
-                    }
-            (sSavedConcurrent, _) <- runUpdateStep env (DocumentsAct (DocumentSaved authBase.authSessionSeq doc.id (Right savedDoc))) concurrentInFlight
-            sSavedConcurrent.draftSyncState `shouldBe` DraftSyncPending
+                concurrentInFlight = setActiveDraft (withDraftBody (DocumentBody "保存中にさらに追記") sentDraft) cleanInFlight
+            (sSavedConcurrent, _) <- runUpdateStep env (DocumentsAct (DocumentSaved authBase.device.authSessionSeq doc.id (Right savedDoc))) concurrentInFlight
+            wsSavedConcurrent <- expectWorkspace sSavedConcurrent
+            wsSavedConcurrent.draftSyncState `shouldBe` DraftSyncPending
             resaved <- readIORef savedDraftsRef
             case resaved of
                 [sd] -> do
@@ -524,21 +563,24 @@ spec = do
             -- ConfirmDiscardNavigation, SoftDelete, and PermanentDelete all purge local draft
             writeIORef deletedIdsRef []
             let pendingDiscard :: ClientState
-                pendingDiscard = sEdited { pendingNavigation = Just NavReturnToList }
+                pendingDiscard = withWs (\ ws -> ws { activeConfirm = Just (DlgPendingNav NavReturnToList) }) sEdited
             (sAfterDiscard, _) <- runUpdateStep env (DocumentsAct ConfirmDiscardNavigation) pendingDiscard
-            Map.member doc.id sAfterDiscard.storedDrafts `shouldBe` False
+            wsAfterDiscard <- expectWorkspace sAfterDiscard
+            Map.member doc.id wsAfterDiscard.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             writeIORef deletedIdsRef []
             let trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
-            (sAfterSoftDel, _) <- runUpdateStep env (DocumentsAct (DocumentSoftDeleted authBase.authSessionSeq doc.id (Right trashedDoc))) sEdited
-            Map.member doc.id sAfterSoftDel.storedDrafts `shouldBe` False
+            (sAfterSoftDel, _) <- runUpdateStep env (DocumentsAct (DocumentSoftDeleted authBase.device.authSessionSeq doc.id (Right trashedDoc))) sEdited
+            wsAfterSoftDel <- expectWorkspace sAfterSoftDel
+            Map.member doc.id wsAfterSoftDel.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             writeIORef deletedIdsRef []
-            (sAfterPermDel, _) <- runUpdateStep env (DocumentsAct (DocumentPermanentlyDeleted authBase.authSessionSeq doc.id (Right ()))) sEdited
-            Map.member doc.id sAfterPermDel.storedDrafts `shouldBe` False
+            (sAfterPermDel, _) <- runUpdateStep env (DocumentsAct (DocumentPermanentlyDeleted authBase.device.authSessionSeq doc.id (Right ()))) sEdited
+            wsAfterPermDel <- expectWorkspace sAfterPermDel
+            Map.member doc.id wsAfterPermDel.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             -- Saving docA after switching to docB preserves docB's draft status and recovery banners
@@ -547,22 +589,24 @@ spec = do
                 sdB = toStoredDraft uid docB (withDraftBody (DocumentBody "docB未保存") (draftFromDocument docB)) sampleLaterUtcTime
 
                 switchedDuringSave :: ClientState
-                switchedDuringSave = authBase
-                    { selectedDocument   = Just docB
-                    , draft              = editorDraftFromStored sdB
-                    , storedDrafts       = Map.fromList [(doc.id, toStoredDraft uid doc sentDraft sampleUtcTime), (docB.id, sdB)]
-                    , draftSyncState     = DraftSyncSaved sampleLaterUtcTime
-                    , restoredDraftDocId = Just docB.id
-                    , staleDraftPrompt   = Just sdB
-                    , savingDocument     = Just (doc.id, sentDraft)
-                    }
+                switchedDuringSave = withEditorDocAndDraft docB (editorDraftFromStored sdB) $ withWs
+                    (\ ws -> ws
+                        { storedDrafts       = Map.fromList [(doc.id, toStoredDraft uid doc sentDraft sampleUtcTime), (docB.id, sdB)]
+                        , draftSyncState     = DraftSyncSaved sampleLaterUtcTime
+                        , restoredDraftDocId = Just docB.id
+                        , staleDraftPrompt   = Just sdB
+                        , activeSave         = Just (mkActiveSaveOp doc sentDraft)
+                        }
+                    )
+                    authBase
                 afterBgSave :: ClientState
                 afterBgSave = applyDocumentSaved jaMessages doc.id (Right savedDoc) switchedDuringSave
-            afterBgSave.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
-            afterBgSave.restoredDraftDocId `shouldBe` Just docB.id
-            afterBgSave.staleDraftPrompt `shouldBe` Just sdB
-            Map.member doc.id afterBgSave.storedDrafts `shouldBe` False
-            Map.member docB.id afterBgSave.storedDrafts `shouldBe` True
+            wsAfterBgSave <- expectWorkspace afterBgSave
+            wsAfterBgSave.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
+            wsAfterBgSave.restoredDraftDocId `shouldBe` Just docB.id
+            wsAfterBgSave.staleDraftPrompt `shouldBe` Just sdB
+            Map.member doc.id wsAfterBgSave.storedDrafts `shouldBe` False
+            Map.member docB.id wsAfterBgSave.storedDrafts `shouldBe` True
 
             -- DraftsLoaded failure and DraftEvtSaveFailed (matching / non-matching / Nothing)
             let sLoadFail :: ClientState
@@ -576,10 +620,14 @@ spec = do
 
                 sGlobalFail :: ClientState
                 sGlobalFail = applyDraftStorageEvent (DraftEvtSaveFailed Nothing "parse") sConfirmed
-            sLoadFail.draftSyncState `shouldBe` DraftSyncFailed "idb-blocked"
-            sOtherFail.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
-            sMatchFail.draftSyncState `shouldBe` DraftSyncFailed "quota"
-            sGlobalFail.draftSyncState `shouldBe` DraftSyncFailed "parse"
+            wsLoadFail <- expectWorkspace sLoadFail
+            wsOtherFail <- expectWorkspace sOtherFail
+            wsMatchFail <- expectWorkspace sMatchFail
+            wsGlobalFail <- expectWorkspace sGlobalFail
+            wsLoadFail.draftSyncState `shouldBe` DraftSyncFailed "idb-blocked"
+            wsOtherFail.draftSyncState `shouldBe` DraftSyncSaved sampleLaterUtcTime
+            wsMatchFail.draftSyncState `shouldBe` DraftSyncFailed "quota"
+            wsGlobalFail.draftSyncState `shouldBe` DraftSyncFailed "parse"
 
         it "auto-opens and restores latest draft on reload, handles late DraftsLoaded, stale conflicts, and 404 orphan recovery" $ do
             doc <- mkSampleDocument "doc-recover" "復元対象"
@@ -618,29 +666,32 @@ spec = do
                     (pure FilePickCancelled)
 
             -- DraftsLoaded triggers auto-open GET and DocumentLoaded restores draft automatically
-            (sAutoOpen, autoActs) <- runUpdateStep env (OfflineSyncAct (DraftsLoaded authBase.authSessionSeq (Right [storedForDoc]))) authBase
-            sAutoOpen.autoOpeningDraftId `shouldBe` Just doc.id
+            (sAutoOpen, autoActs) <- runUpdateStep env (OfflineSyncAct (DraftsLoaded authBase.device.authSessionSeq (Right [storedForDoc]))) authBase
+            wsAutoOpen <- expectWorkspace sAutoOpen
+            wsAutoOpen.autoOpeningDraftId `shouldBe` Just doc.id
             (sRestored, _) <- case autoActs of
                 (act : _) -> runUpdateStep env act sAutoOpen
                 []        -> expectationFailure "Expected DocumentLoaded action" >> pure (sAutoOpen, [])
-            sRestored.draft.body `shouldBe` DocumentBody "リロード前ドラフト"
-            sRestored.restoredDraftDocId `shouldBe` Just doc.id
+            wsRestored <- expectWorkspace sRestored
+            (activeDraftOrEmpty sRestored).body `shouldBe` DocumentBody "リロード前ドラフト"
+            wsRestored.restoredDraftDocId `shouldBe` Just doc.id
             statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeDraftRestored
 
             -- DiscardCurrentDraft is blocked while save is in flight to prevent stale merge resurrection
             writeIORef deletedIdsRef []
             let savingRestored :: ClientState
-                savingRestored = sRestored { savingDocument = Just (doc.id, sRestored.draft) }
+                savingRestored = withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp doc (activeDraftOrEmpty sRestored)) }) sRestored
             (sBlockedDiscard, _) <- runUpdateStep env (OfflineSyncAct DiscardCurrentDraft) savingRestored
-            sBlockedDiscard.draft `shouldBe` sRestored.draft
+            activeDraftOrEmpty sBlockedDiscard `shouldBe` activeDraftOrEmpty sRestored
             readIORef deletedIdsRef >>= (`shouldBe` [])
 
             -- DiscardCurrentDraft reverts to server version, resets history, and deletes from IndexedDB
             writeIORef cmdRef []
             writeIORef deletedIdsRef []
             (sDiscarded, _) <- runUpdateStep env (OfflineSyncAct DiscardCurrentDraft) sRestored
-            sDiscarded.draft `shouldBe` draftFromDocument doc
-            sDiscarded.restoredDraftDocId `shouldBe` Nothing
+            wsDiscarded <- expectWorkspace sDiscarded
+            activeDraftOrEmpty sDiscarded `shouldBe` draftFromDocument doc
+            wsDiscarded.restoredDraftDocId `shouldBe` Nothing
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
             cmdsDiscard <- readIORef cmdRef
             case reverse cmdsDiscard of
@@ -653,27 +704,27 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
 
                 trashedWithStale :: ClientState
-                trashedWithStale = authBase
-                    { selectedDocument = Just trashedDoc
-                    , draft            = draftFromDocument trashedDoc
-                    , storedDrafts     = Map.singleton doc.id storedForDoc
-                    , staleDraftPrompt = Just storedForDoc
-                    }
+                trashedWithStale = withEditorDoc trashedDoc $ withWs
+                    (\ ws -> ws
+                        { storedDrafts     = Map.singleton doc.id storedForDoc
+                        , staleDraftPrompt = Just storedForDoc
+                        }
+                    )
+                    authBase
             (sTrashedCleared, _) <- runUpdateStep env (OfflineSyncAct DiscardCurrentDraft) trashedWithStale
-            sTrashedCleared.staleDraftPrompt `shouldBe` Nothing
-            Map.member doc.id sTrashedCleared.storedDrafts `shouldBe` False
+            wsTrashedCleared <- expectWorkspace sTrashedCleared
+            wsTrashedCleared.staleDraftPrompt `shouldBe` Nothing
+            Map.member doc.id wsTrashedCleared.storedDrafts `shouldBe` False
             readIORef deletedIdsRef >>= (`shouldBe` [doc.id])
 
             -- Late DraftsLoaded arriving after user already opened clean doc still restores
             let alreadyOpenClean :: ClientState
-                alreadyOpenClean = authBase
-                    { selectedDocument = Just doc
-                    , draft            = draftFromDocument doc
-                    }
+                alreadyOpenClean = withEditorDoc doc authBase
                 sLateRestored :: ClientState
                 sLateRestored = applyDraftsLoaded jaMessages (Right [storedForDoc]) alreadyOpenClean
-            sLateRestored.draft.body `shouldBe` DocumentBody "リロード前ドラフト"
-            sLateRestored.restoredDraftDocId `shouldBe` Just doc.id
+            wsLateRestored <- expectWorkspace sLateRestored
+            (activeDraftOrEmpty sLateRestored).body `shouldBe` DocumentBody "リロード前ドラフト"
+            wsLateRestored.restoredDraftDocId `shouldBe` Just doc.id
 
             -- Stale conflict (server updated newer than draft baseUpdatedAt) prompts without overwriting, then ApplyStaleDraft applies
             let newerServerDoc :: Document
@@ -683,41 +734,45 @@ spec = do
                 staleStored = StoredDraft storedForDoc.docId storedForDoc.ownerId storedForDoc.titleInput storedForDoc.body storedForDoc.format storedForDoc.folderInput storedForDoc.tagsInput sampleUtcTime storedForDoc.savedAt
 
                 waitingLoad :: ClientState
-                waitingLoad = authBase
-                    { openingDocumentId = Just doc.id
-                    , storedDrafts      = Map.singleton doc.id staleStored
-                    }
+                waitingLoad = withWs
+                    (\ ws -> ws
+                        { openingDocumentId = Just doc.id
+                        , storedDrafts      = Map.singleton doc.id staleStored
+                        }
+                    )
+                    authBase
                 sStale :: ClientState
                 sStale = applyDocumentLoaded jaMessages doc.id (Right newerServerDoc) waitingLoad
-            sStale.draft.body `shouldBe` newerServerDoc.body
-            sStale.staleDraftPrompt `shouldBe` Just staleStored
+            wsStale <- expectWorkspace sStale
+            (activeDraftOrEmpty sStale).body `shouldBe` newerServerDoc.body
+            wsStale.staleDraftPrompt `shouldBe` Just staleStored
             (sAppliedStale, _) <- runUpdateStep env (OfflineSyncAct ApplyStaleDraft) sStale
-            sAppliedStale.draft.body `shouldBe` DocumentBody "リロード前ドラフト"
-            sAppliedStale.staleDraftPrompt `shouldBe` Nothing
+            wsAppliedStale <- expectWorkspace sAppliedStale
+            (activeDraftOrEmpty sAppliedStale).body `shouldBe` DocumentBody "リロード前ドラフト"
+            wsAppliedStale.staleDraftPrompt `shouldBe` Nothing
 
             -- Auto-open 404 surfaces orphanedDrafts; RecoverOrphanedDraft guards dirty doc, recovers, and DiscardOrphanedDraft purges
             writeIORef deletedIdsRef []
-            (sOrphanOpen, orphanActs) <- runUpdateStep env (OfflineSyncAct (DraftsLoaded authBase.authSessionSeq (Right [orphanSd]))) authBase
+            (sOrphanOpen, orphanActs) <- runUpdateStep env (OfflineSyncAct (DraftsLoaded authBase.device.authSessionSeq (Right [orphanSd]))) authBase
             (sOrphaned, _) <- case orphanActs of
                 (act : _) -> runUpdateStep env act sOrphanOpen
                 []        -> expectationFailure "Expected DocumentLoaded 404 action" >> pure (sOrphanOpen, [])
-            sOrphaned.orphanedDrafts `shouldBe` Map.singleton orphanId orphanSd
-            sOrphaned.mobilePane `shouldBe` PaneList
+            wsOrphaned <- expectWorkspace sOrphaned
+            wsOrphaned.orphanedDrafts `shouldBe` Map.singleton orphanId orphanSd
+            wsOrphaned.mobilePane `shouldBe` PaneList
 
             -- Dirty current doc triggers NavRecoverOrphanedDraft guard first
             let dirtyWithOrphan :: ClientState
-                dirtyWithOrphan = sOrphaned
-                    { selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "他文書編集") (draftFromDocument doc)
-                    , draftBodyDirty   = True
-                    }
+                dirtyWithOrphan = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft doc (withDraftBody (DocumentBody "他文書編集") (draftFromDocument doc)) sOrphaned
             (sOrphanGuard, _) <- runUpdateStep env (OfflineSyncAct (RecoverOrphanedDraft orphanId)) dirtyWithOrphan
-            sOrphanGuard.pendingNavigation `shouldBe` Just (NavRecoverOrphanedDraft orphanId)
+            pendingNavigationMaybe sOrphanGuard `shouldBe` Just (NavRecoverOrphanedDraft orphanId)
 
             -- DiscardOrphanedDraft removes orphan banner and IndexedDB key
             writeIORef deletedIdsRef []
             (sOrphanDiscarded, _) <- runUpdateStep env (OfflineSyncAct (DiscardOrphanedDraft orphanId)) sOrphaned
-            sOrphanDiscarded.orphanedDrafts `shouldBe` Map.empty
+            wsOrphanDiscarded <- expectWorkspace sOrphanDiscarded
+            wsOrphanDiscarded.orphanedDrafts `shouldBe` Map.empty
             statusNoticeMessage sOrphanDiscarded `shouldBe` Just jaMessages.noticeDraftDiscarded
             readIORef deletedIdsRef >>= (`shouldBe` [orphanId])
 
@@ -726,8 +781,9 @@ spec = do
             (sRecovered, _) <- case recActs of
                 (act : _) -> runUpdateStep env act sRecovering
                 []        -> expectationFailure "Expected OrphanDraftRecovered action" >> pure (sRecovering, [])
-            sRecovered.orphanedDrafts `shouldBe` Map.empty
-            sRecovered.selectedDocument `shouldBe` Just recoveredDoc
+            wsRecovered <- expectWorkspace sRecovered
+            wsRecovered.orphanedDrafts `shouldBe` Map.empty
+            selectedDocumentMaybe sRecovered `shouldBe` Just recoveredDoc
             readIORef deletedIdsRef >>= (`shouldBe` [orphanId])
 
         it "exports active drafts and imports Markdown/text files with unsaved guard and filter inheritance" $ do
@@ -756,15 +812,17 @@ spec = do
                     (pure picked)
 
             let activeState :: ClientState
-                activeState = authBase
-                    { selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "エクスポート本文") (draftFromDocument doc)
-                    , draftBodyDirty   = True
-                    , filterState      = defaultFilterState
-                        { folderSelection = FolderSelectPath folderVal
-                        , selectedTags    = [tagVal]
-                        }
-                    }
+                activeState = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft doc (withDraftBody (DocumentBody "エクスポート本文") (draftFromDocument doc))
+                    $ withWs
+                        (\ ws -> ws
+                            { filterState = defaultFilterState
+                                { folderSelection = FolderSelectPath folderVal
+                                , tagSelection    = mkTagsFilter [tagVal]
+                                }
+                            }
+                        )
+                        authBase
 
             -- Export dispatches ExportSpec with current draft content and shows notice
             (sExp1, expActs) <- runUpdateStep env (ExportModalAct ExportCurrentDocument) activeState
@@ -777,55 +835,61 @@ spec = do
 
             -- RequestImportDocument guards dirty state before launching file picker
             (sImportGuard, _) <- runUpdateStep env (BackupZipAct RequestImportDocument) activeState
-            sImportGuard.pendingNavigation `shouldBe` Just NavImportDocument
+            pendingNavigationMaybe sImportGuard `shouldBe` Just NavImportDocument
 
             -- ConfirmDiscardNavigation defers draft discard until import actually succeeds (M18 Phase 1)
             writeIORef reqRef []
             writeIORef cmdRef []
             (sAfterConfirm, pickActs) <- runUpdateStep env (DocumentsAct ConfirmDiscardNavigation) sImportGuard
+            wsAfterConfirm <- expectWorkspace sAfterConfirm
             isCurrentDocumentDirty sAfterConfirm `shouldBe` True
-            sAfterConfirm.pendingImportDiscardDocId `shouldBe` Just doc.id
+            wsAfterConfirm.pendingImportDiscardDocId `shouldBe` Just doc.id
             (sImporting, createActs) <- case pickActs of
                 (act : _) -> runUpdateStep env act sAfterConfirm
                 []        -> expectationFailure "Expected ImportFilePicked action" >> pure (sAfterConfirm, [])
-            sImporting.isImportingDocument `shouldBe` True
+            wsImporting <- expectWorkspace sImporting
+            wsImporting.isImportingDocument `shouldBe` True
             reqs <- readIORef reqRef
             map (.method) reqs `shouldBe` [MethodPost]
             (sImported, _) <- case createActs of
                 (act : _) -> runUpdateStep env act sImporting
                 []        -> expectationFailure "Expected DocumentImported action" >> pure (sImporting, [])
-            sImported.isImportingDocument `shouldBe` False
-            sImported.pendingImportDiscardDocId `shouldBe` Nothing
-            sImported.selectedDocument `shouldBe` Just importedDoc
+            wsImported <- expectWorkspace sImported
+            wsImported.isImportingDocument `shouldBe` False
+            wsImported.pendingImportDiscardDocId `shouldBe` Nothing
+            selectedDocumentMaybe sImported `shouldBe` Just importedDoc
             statusNoticeMessage sImported `shouldBe` Just (jaMessages.noticeImportedPrefix <> "取り込みメモ.md")
             cmdsAfterImport <- readIORef cmdRef
             cmdsAfterImport `shouldSatisfy` elem CmdFocus
 
             -- Cancelled picker produces no error; export/import failures set localized errors
             (sCancelPick, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked FilePickCancelled)) sImported
-            sCancelPick.lastError `shouldBe` Nothing
+            sCancelPick.device.lastError `shouldBe` Nothing
             (sErrPick, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked (FilePickError (ImportInvalidUtf8 "bad")))) sImported
-            sErrPick.lastError `shouldBe` Just jaMessages.errImportInvalidUtf8
+            sErrPick.device.lastError `shouldBe` Just jaMessages.errImportInvalidUtf8
             (sExpFail, _) <- runUpdateStep env (ExportModalAct (ExportFinished "a.md" (Left "blocked"))) sImported
-            sExpFail.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.errExportFailedPrefix)
-            (sImpFail, _) <- runUpdateStep env (BackupZipAct (DocumentImported authBase.authSessionSeq "a.md" (Left (ClientNetworkError "offline")))) sImporting
-            sImpFail.isImportingDocument `shouldBe` False
-            sImpFail.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.errNetworkPrefix)
+            sExpFail.device.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.errExportFailedPrefix)
+            (sImpFail, _) <- runUpdateStep env (BackupZipAct (DocumentImported authBase.device.authSessionSeq "a.md" (Left (ClientNetworkError "offline")))) sImporting
+            wsImpFail <- expectWorkspace sImpFail
+            wsImpFail.isImportingDocument `shouldBe` False
+            sImpFail.device.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.errNetworkPrefix)
 
             -- Importing from Trash tab switches back to StatusActive and reloads list only on success
             writeIORef reqRef []
             let trashImportState :: ClientState
-                trashImportState = authBase
-                    { filterState = withFilterStatus StatusTrashed defaultFilterState
-                    }
+                trashImportState = withWs
+                    (\ ws -> ws { filterState = withFilterStatus StatusTrashed defaultFilterState })
+                    authBase
             (sTrashImp1, trashImpActs) <- runUpdateStep env (BackupZipAct (ImportFilePicked picked)) trashImportState
-            sTrashImp1.pendingListReloadAfterImport `shouldBe` True
-            sTrashImp1.filterState.status `shouldBe` StatusTrashed
+            wsTrashImp1 <- expectWorkspace sTrashImp1
+            wsTrashImp1.pendingListReloadAfterImport `shouldBe` True
+            wsTrashImp1.filterState.status `shouldBe` StatusTrashed
             writeIORef reqRef []
             (sTrashImp2, _) <- case trashImpActs of
                 (act : _) -> runUpdateStep env act sTrashImp1
                 []        -> expectationFailure "Expected DocumentImported from trash" >> pure (sTrashImp1, [])
-            sTrashImp2.filterState.status `shouldBe` StatusActive
+            wsTrashImp2 <- expectWorkspace sTrashImp2
+            wsTrashImp2.filterState.status `shouldBe` StatusActive
             trashReqs <- readIORef reqRef
             any (\ r -> r.method == MethodGet && r.url == "/api/documents") trashReqs `shouldBe` True
 
@@ -989,37 +1053,36 @@ spec = do
                     }
 
                 offlineState :: ClientState
-                offlineState = authBase
-                    { networkStatus    = NetworkOffline
-                    , selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "オフライン追記内容") (draftFromDocument doc)
-                    }
+                offlineState = withEditorDocAndDraft doc (withDraftBody (DocumentBody "オフライン追記内容") (draftFromDocument doc))
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline }) authBase
 
             -- 1. Save while offline enqueues without making HTTP requests
             (sQueued, actsOffline) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) offlineState
-            actsOffline `shouldBe` [OfflineSyncAct (PendingSavePersisted authBase.authSessionSeq doc.id sampleLaterUtcTime (Right ()) (Right ()))]
+            actsOffline `shouldBe` [OfflineSyncAct (PendingSavePersisted authBase.device.authSessionSeq doc.id sampleLaterUtcTime (Right ()) (Right ()))]
             readIORef reqRef >>= (`shouldBe` [])
-            Map.member doc.id sQueued.pendingSaves `shouldBe` True
-            fmap (.revision) sQueued.selectedDocument `shouldBe` Just doc.revision
-            fmap (.body) sQueued.selectedDocument `shouldBe` Just (DocumentBody "オフライン追記内容")
+            wsQueued <- expectWorkspace sQueued
+            Map.member doc.id wsQueued.pendingSaves `shouldBe` True
+            fmap (.revision) (selectedDocumentMaybe sQueued) `shouldBe` Just doc.revision
+            fmap (.body) (selectedDocumentMaybe sQueued) `shouldBe` Just (DocumentBody "オフライン追記内容")
             statusNoticeMessage sQueued `shouldBe` Just jaMessages.noticeSavedOffline
             readIORef putPendingRef >>= (\ xs -> length xs `shouldBe` 1)
             readIORef putCachedRef >>= (\ xs -> length xs `shouldBe` 1)
 
             -- 2. Opening a cached document while offline succeeds from local cache without HTTP
             let closedOffline :: ClientState
-                closedOffline = sQueued { selectedDocument = Nothing, draft = emptyEditorDraft }
+                closedOffline = withWs (\ ws -> ws { activeEditor = Nothing }) sQueued
             (sReopened, actsReopen) <- runUpdateStep env (DocumentsAct (RequestOpenDocument doc.id)) closedOffline
             actsReopen `shouldBe` []
-            fmap (.body) sReopened.selectedDocument `shouldBe` Just (DocumentBody "オフライン追記内容")
+            fmap (.body) (selectedDocumentMaybe sReopened) `shouldBe` Just (DocumentBody "オフライン追記内容")
             statusNoticeMessage sReopened `shouldBe` Just jaMessages.noticeOpenedFromCache
 
             -- 3. Reconnecting triggers automatic sync with base_revision and clears queue
             (sSynced, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] sQueued
-            sSynced.networkStatus `shouldBe` NetworkOnline
-            sSynced.pendingSaves `shouldBe` Map.empty
-            sSynced.syncConflicts `shouldBe` Map.empty
-            fmap (.revision) sSynced.selectedDocument `shouldBe` Just (nextRevisionNumber doc.revision)
+            wsSynced <- expectWorkspace sSynced
+            sSynced.device.networkStatus `shouldBe` NetworkOnline
+            wsSynced.pendingSaves `shouldBe` Map.empty
+            wsSynced.syncConflicts `shouldBe` Map.empty
+            fmap (.revision) (selectedDocumentMaybe sSynced) `shouldBe` Just (nextRevisionNumber doc.revision)
             readIORef delPendingRef >>= (`shouldBe` [doc.id])
             reqs <- readIORef reqRef
             let putReqs :: [HttpRequest]
@@ -1060,23 +1123,22 @@ spec = do
                     }
 
                 offlineState :: ClientState
-                offlineState = authBase
-                    { networkStatus    = NetworkOffline
-                    , selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "ローカル競合本文") (draftFromDocument doc)
-                    }
+                offlineState = withEditorDocAndDraft doc (withDraftBody (DocumentBody "ローカル競合本文") (draftFromDocument doc))
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline }) authBase
 
             -- Queue offline save, then reconnect into a 409 conflict
             (sQueued, _) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) offlineState
             (sConflicted, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] sQueued
-            sConflicted.pendingSaves `shouldBe` Map.empty
-            Map.member doc.id sConflicted.syncConflicts `shouldBe` True
+            wsConflicted <- expectWorkspace sConflicted
+            wsConflicted.pendingSaves `shouldBe` Map.empty
+            Map.member doc.id wsConflicted.syncConflicts `shouldBe` True
             readIORef putConflictRef >>= (\ xs -> length xs `shouldBe` 1)
 
             -- Recover conflict as a new document clears the conflict record
             (sRecovered, _) <- runActionQueue env [OfflineSyncAct (RecoverConflictAsNewDocument doc.id)] sConflicted
-            sRecovered.syncConflicts `shouldBe` Map.empty
-            fmap (.id) sRecovered.selectedDocument `shouldBe` Just recoveredDoc.id
+            wsRecovered <- expectWorkspace sRecovered
+            wsRecovered.syncConflicts `shouldBe` Map.empty
+            selectedDocId sRecovered `shouldBe` Just recoveredDoc.id
             statusNoticeMessage sRecovered `shouldBe` Just jaMessages.noticeConflictRecovered
             readIORef delConflictRef >>= (`shouldBe` [doc.id])
 
@@ -1100,11 +1162,12 @@ spec = do
 
                 loaded :: ClientState
                 loaded = applyOfflineStoreLoaded (Right cachedAll) (Right pendingAll) (Right []) authAlice
-            Map.keys loaded.cachedDocuments `shouldBe` [docA.id]
-            Map.keys loaded.pendingSaves `shouldBe` [docA.id]
+            wsLoaded <- expectWorkspace loaded
+            lruKeys wsLoaded.cachedDocLru `shouldBe` [docA.id]
+            Map.keys wsLoaded.pendingSaves `shouldBe` [docA.id]
 
             -- NetworkStatusChanged updates state cleanly
-            (applyNetworkStatusChanged NetworkOffline loaded).networkStatus `shouldBe` NetworkOffline
+            (applyNetworkStatusChanged NetworkOffline loaded).device.networkStatus `shouldBe` NetworkOffline
 
         it "round-trips CachedAuthProfile JSON, generates local IDs, and preserves isLocalCreate on enqueue" $ do
             session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -1211,17 +1274,18 @@ spec = do
                         }
                     }
 
-            -- 1. Offline boot restores AuthOfflineCached and displays cached documents
+            -- 1. Offline boot restores ModeOffline and displays cached documents
             (sBoot, _) <- runActionQueue env [LifecycleAct Initialize] (initialClientState [])
-            sBoot.authState `shouldBe` AuthOfflineCached session.user
-            sBoot.isServingOfflineCache `shouldBe` True
-            map (.id) sBoot.documentSummaries `shouldBe` [doc.id]
+            workspaceModeMaybe sBoot `shouldBe` Just (ModeOffline session.user)
+            wsBoot <- expectWorkspace sBoot
+            wsBoot.isServingOfflineCache `shouldBe` True
+            map (.id) wsBoot.documentSummaries `shouldBe` [doc.id]
 
-            -- 2. Reconnecting online revalidates via GET /api/auth/me and upgrades to AuthAuthenticated
+            -- 2. Reconnecting online revalidates via GET /api/auth/me and upgrades to ModeOnline
             writeIORef onlineRef True
             (sOnline, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] sBoot
-            sOnline.authState `shouldBe` AuthAuthenticated session
-            sOnline.networkStatus `shouldBe` NetworkOnline
+            workspaceModeMaybe sOnline `shouldBe` Just (ModeOnline session)
+            sOnline.device.networkStatus `shouldBe` NetworkOnline
             readIORef authClearedRef `shouldReturn` False
 
             -- 3. HTTP 401 on boot clears cached auth profile and stays unauthenticated
@@ -1238,9 +1302,9 @@ spec = do
                         }
                     }
             (s401, _) <- runActionQueue env401 [LifecycleAct Initialize] (initialClientState [])
-            case s401.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected AuthUnauthenticated on 401, got: " <> show other)
+            case s401.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected SessionUnauthenticated on 401, got: " <> show other)
             readIORef authClearedRef `shouldReturn` True
 
         it "creates local documents offline, edits them, and reconciles IDs on online sync" $ do
@@ -1276,19 +1340,20 @@ spec = do
                         }
                     }
 
-            authOffline <- (\ s -> s { networkStatus = NetworkOffline }) <$> mkAuthenticatedState
+            authOffline <- withDev (\ dev -> dev { networkStatus = NetworkOffline }) <$> mkAuthenticatedState
 
             -- Create offline -> generates local- ID and queues create
             (sCreated, _) <- runActionQueue env [DocumentsAct RequestCreateDocument] authOffline
-            localId <- case sCreated.selectedDocument of
+            localId <- case selectedDocumentMaybe sCreated of
                 Just d -> do
                     isLocalDocumentId d.id `shouldBe` True
                     pure d.id
                 Nothing -> do
                     expectationFailure "Expected locally created document to be selected"
                     expectRight (mkDocumentId "fallback")
-            Map.member localId sCreated.cachedDocuments `shouldBe` True
-            fmap (.isLocalCreate) (Map.lookup localId sCreated.pendingSaves) `shouldBe` Just True
+            wsCreated <- expectWorkspace sCreated
+            lruMember localId wsCreated.cachedDocLru `shouldBe` True
+            fmap (.isLocalCreate) (Map.lookup localId wsCreated.pendingSaves) `shouldBe` Just True
 
             -- Edit and save offline -> updates pending item while preserving isLocalCreate = True
             (sEdited, _) <- runActionQueue env
@@ -1297,16 +1362,18 @@ spec = do
                 , DocumentsAct SaveCurrentDocument
                 ]
                 sCreated
-            fmap (.isLocalCreate) (Map.lookup localId sEdited.pendingSaves) `shouldBe` Just True
-            fmap (.body) (Map.lookup localId sEdited.pendingSaves) `shouldBe` Just (DocumentBody "オフライン本文")
+            wsEdited <- expectWorkspace sEdited
+            fmap (.isLocalCreate) (Map.lookup localId wsEdited.pendingSaves) `shouldBe` Just True
+            fmap (.body) (Map.lookup localId wsEdited.pendingSaves) `shouldBe` Just (DocumentBody "オフライン本文")
 
             -- Go online -> POST /api/documents once, reconciles localId -> serverDocWithBody.id
             (sSynced, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] sEdited
             readIORef createCountRef `shouldReturn` 1
-            fmap (.id) sSynced.selectedDocument `shouldBe` Just serverDocWithBody.id
-            Map.null sSynced.pendingSaves `shouldBe` True
-            Map.member localId sSynced.cachedDocuments `shouldBe` False
-            Map.member serverDocWithBody.id sSynced.cachedDocuments `shouldBe` True
+            selectedDocId sSynced `shouldBe` Just serverDocWithBody.id
+            wsSynced <- expectWorkspace sSynced
+            Map.null wsSynced.pendingSaves `shouldBe` True
+            lruMember localId wsSynced.cachedDocLru `shouldBe` False
+            lruMember serverDocWithBody.id wsSynced.cachedDocLru `shouldBe` True
             delPending <- readIORef deletedPendingRef
             delCached <- readIORef deletedCachedRef
             (localId `elem` delPending) `shouldBe` True
@@ -1314,15 +1381,16 @@ spec = do
 
             -- Soft-deleting an unsynced local document prompts confirmation and then discards it locally without server calls
             (sLocal2, _) <- runActionQueue env [DocumentsAct RequestCreateDocument] authOffline
-            localId2 <- case sLocal2.selectedDocument of
+            localId2 <- case selectedDocumentMaybe sLocal2 of
                 Just d  -> pure d.id
                 Nothing -> expectationFailure "Expected second local doc" >> expectRight (mkDocumentId "fallback2")
             (sConfirmLocal, _) <- runActionQueue env [DocumentsAct (SoftDeleteDocument localId2)] sLocal2
-            sConfirmLocal.bulkTrash.confirmSoftDelete `shouldBe` Just localId2
+            confirmSoftDeleteMaybe sConfirmLocal `shouldBe` Just localId2
             (sDiscarded, _) <- runActionQueue env [DocumentsAct (ConfirmSoftDeleteDocument localId2)] sConfirmLocal
-            sDiscarded.selectedDocument `shouldBe` Nothing
-            Map.member localId2 sDiscarded.pendingSaves `shouldBe` False
-            Map.member localId2 sDiscarded.cachedDocuments `shouldBe` False
+            wsDiscarded <- expectWorkspace sDiscarded
+            selectedDocumentMaybe sDiscarded `shouldBe` Nothing
+            Map.member localId2 wsDiscarded.pendingSaves `shouldBe` False
+            lruMember localId2 wsDiscarded.cachedDocLru `shouldBe` False
 
         it "decodes legacy PendingSyncSave JSON without isLocalCreate, preserves non-selected local drafts on sync, and handles offline auth edge cases" $ do
             -- 1. Legacy JSON without isLocalCreate defaults to False
@@ -1373,18 +1441,19 @@ spec = do
                         }
                     }
             (sOffBoot, _) <- runActionQueue envOff [LifecycleAct Initialize] (initialClientState [])
-            fmap (.id) sOffBoot.selectedDocument `shouldBe` Just doc.id
-            sOffBoot.draft.body `shouldBe` DocumentBody "未保存ドラフト本文"
-            sOffBoot.lastError `shouldBe` Nothing
+            selectedDocId sOffBoot `shouldBe` Just doc.id
+            (activeDraftOrEmpty sOffBoot).body `shouldBe` DocumentBody "未保存ドラフト本文"
+            sOffBoot.device.lastError `shouldBe` Nothing
 
-            -- Manual RefreshAll failure in AuthOfflineCached reports error to user
+            -- Manual RefreshAll failure in ModeOffline reports error to user
             (sManualFail, _) <- runActionQueue envOff [AuthAct RefreshAll] sOffBoot
-            sManualFail.lastError `shouldSatisfy` isJust
+            sManualFail.device.lastError `shouldSatisfy` isJust
 
             -- AuthSessionRevalidated with different user resets workspace and emits CmdResetEditor
-            (sSwitched, _) <- runUpdateStep envOff (AuthAct (AuthSessionRevalidated sOffBoot.authSessionSeq False (Right bobSession))) sOffBoot
-            sSwitched.authState `shouldBe` AuthAuthenticated bobSession
-            Map.null sSwitched.cachedDocuments `shouldBe` True
+            (sSwitched, _) <- runUpdateStep envOff (AuthAct (AuthSessionRevalidated sOffBoot.device.authSessionSeq False (Right bobSession))) sOffBoot
+            workspaceModeMaybe sSwitched `shouldBe` Just (ModeOnline bobSession)
+            wsSwitched <- expectWorkspace sSwitched
+            lruNull wsSwitched.cachedDocLru `shouldBe` True
             cmdsOff <- readIORef cmdRefOff
             (CmdResetEditor `elem` cmdsOff) `shouldBe` True
 
@@ -1397,15 +1466,15 @@ spec = do
                         }
                     }
             (sLogoutPrompt, _) <- runActionQueue envOffLogout [AuthAct RequestLogout] sOffBoot
-            sLogoutPrompt.pendingNavigation `shouldBe` Just NavLogout
-            case sLogoutPrompt.authState of
-                AuthOfflineCached{} -> pure ()
-                other               -> expectationFailure ("Expected AuthOfflineCached while awaiting confirmation, got: " <> show other)
+            pendingNavigationMaybe sLogoutPrompt `shouldBe` Just NavLogout
+            case workspaceModeMaybe sLogoutPrompt of
+                Just ModeOffline{} -> pure ()
+                other              -> expectationFailure ("Expected ModeOffline while awaiting confirmation, got: " <> show other)
             readIORef clearedUsersRef `shouldReturn` []
             (sLoggedOut, _) <- runActionQueue envOffLogout [DocumentsAct ConfirmDiscardNavigation] sLogoutPrompt
-            case sLoggedOut.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected AuthUnauthenticated after offline local logout confirm, got: " <> show other)
+            case sLoggedOut.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected SessionUnauthenticated after offline local logout confirm, got: " <> show other)
             statusNoticeMessage sLoggedOut `shouldBe` Just jaMessages.noticeOfflineLocalLoggedOut
             readIORef clearedUsersRef `shouldReturn` [aliceSession.user.id]
 
@@ -1450,16 +1519,18 @@ spec = do
                 (pure FilePickCancelled)
             authSt <- mkAuthenticatedState
             let preSyncState :: ClientState
-                preSyncState = authSt
-                    { selectedDocument = Just otherDoc
-                    , draft            = draftFromDocument otherDoc
-                    , syncingDocId     = Just localId
-                    , pendingSaves     = Map.singleton localId localPending
-                    , storedDrafts     = Map.singleton localId localDraft
-                    }
-            (sPostSync, _) <- runUpdateStep envSyncBase (OfflineSyncAct (SyncItemCompleted preSyncState.authSessionSeq localId (Right serverDoc))) preSyncState
-            Map.member localId sPostSync.storedDrafts `shouldBe` False
-            fmap (.body) (Map.lookup serverDoc.id sPostSync.storedDrafts) `shouldBe` Just (DocumentBody "絶対に消えてはいけない下書き")
+                preSyncState = withEditorDoc otherDoc $ withWs
+                    (\ ws -> ws
+                        { syncingDocId = Just localId
+                        , pendingSaves = Map.singleton localId localPending
+                        , storedDrafts = Map.singleton localId localDraft
+                        }
+                    )
+                    authSt
+            (sPostSync, _) <- runUpdateStep envSyncBase (OfflineSyncAct (SyncItemCompleted preSyncState.device.authSessionSeq localId (Right serverDoc))) preSyncState
+            wsPostSync <- expectWorkspace sPostSync
+            Map.member localId wsPostSync.storedDrafts `shouldBe` False
+            fmap (.body) (Map.lookup serverDoc.id wsPostSync.storedDrafts) `shouldBe` Just (DocumentBody "絶対に消えてはいけない下書き")
             migratedDrafts <- readIORef savedDraftsRef
             any (\ sd -> sd.docId == serverDoc.id && sd.body == DocumentBody "絶対に消えてはいけない下書き") migratedDrafts `shouldBe` True
 
@@ -1467,8 +1538,8 @@ spec = do
             (envPostFail, _, _) <- mkMockClientEnv (\ _ -> pure (Left "network down"))
             authOnline <- mkAuthenticatedState
             (sFallbackCreate, _) <- runActionQueue envPostFail [DocumentsAct RequestCreateDocument] authOnline
-            sFallbackCreate.networkStatus `shouldBe` NetworkOffline
-            case sFallbackCreate.selectedDocument of
+            sFallbackCreate.device.networkStatus `shouldBe` NetworkOffline
+            case selectedDocumentMaybe sFallbackCreate of
                 Just createdDoc -> isLocalDocumentId createdDoc.id `shouldBe` True
                 Nothing         -> expectationFailure "Expected local fallback document on POST network error"
 
@@ -1480,9 +1551,9 @@ spec = do
                     (MethodGet, "/api/folders")    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     _                              -> pure (Left "unexpected")
             let onlineWithLocal :: ClientState
-                onlineWithLocal = sFallbackCreate { networkStatus = NetworkOnline }
+                onlineWithLocal = withDev (\ dev -> dev { networkStatus = NetworkOnline }) sFallbackCreate
             (sDirectSaved, _) <- runActionQueue envOnlineSave [DocumentsAct SaveCurrentDocument] onlineWithLocal
-            fmap (.id) sDirectSaved.selectedDocument `shouldBe` Just serverDoc.id
+            selectedDocId sDirectSaved `shouldBe` Just serverDoc.id
             reqsSave <- readIORef reqRefSave
             any (\ r -> r.method == MethodPost && r.url == "/api/documents") reqsSave `shouldBe` True
 
@@ -1509,18 +1580,14 @@ spec = do
                     }
             authBase <- mkAuthenticatedState
             let cleanSt :: ClientState
-                cleanSt = authBase
-                    { networkStatus    = NetworkOffline
-                    , selectedDocument = Just doc1
-                    , draft            = draftFromDocument doc1
-                    }
+                cleanSt = withEditorDoc doc1 $ withDev (\ dev -> dev { networkStatus = NetworkOffline }) authBase
             shouldGuardUnload cleanSt `shouldBe` False
             (sDirty, _) <- runActionQueue envGuard [DocumentsAct (UpdateDraftTitle "未保存タイトル")] cleanSt
             shouldGuardUnload sDirty `shouldBe` True
             (sSavedFail, _) <- runActionQueue envGuard [DocumentsAct SaveCurrentDocument] sDirty
             -- M15 Phase 2: QuotaExceededError keeps beforeunload guard active instead of dropping protection
             shouldGuardUnload sSavedFail `shouldBe` True
-            sSavedFail.lastError `shouldSatisfy` isJust
+            sSavedFail.device.lastError `shouldSatisfy` isJust
             readIORef guardEventsRef `shouldReturn` [True]
             let envGuardOk :: ClientEnv
                 envGuardOk = envGuard
@@ -1535,15 +1602,18 @@ spec = do
             -- 3. Startup cache race: DocumentsLoaded network error arrives BEFORE OfflineStoreLoaded
             let cachedDoc1 :: CachedDocument
                 cachedDoc1 = CachedDocument uid doc1 sampleUtcTime
+            wsAuthBase <- expectWorkspace authBase
             (sDocsFailed, _) <- runUpdateStep envGuardBase
-                (DocumentsAct (DocumentsLoaded authBase.authSessionSeq authBase.listRequestSeq (Left (ClientNetworkError "offline"))))
+                (DocumentsAct (DocumentsLoaded authBase.device.authSessionSeq wsAuthBase.listRequestSeq (Left (ClientNetworkError "offline"))))
                 authBase
-            sDocsFailed.isServingOfflineCache `shouldBe` True
+            wsDocsFailed <- expectWorkspace sDocsFailed
+            wsDocsFailed.isServingOfflineCache `shouldBe` True
             (sAfterCache, _) <- runUpdateStep envGuardBase
-                (OfflineSyncAct (OfflineStoreLoaded authBase.authSessionSeq (Right [cachedDoc1]) (Right []) (Right [])))
+                (OfflineSyncAct (OfflineStoreLoaded authBase.device.authSessionSeq (Right [cachedDoc1]) (Right []) (Right [])))
                 sDocsFailed
-            map (.id) sAfterCache.documentSummaries `shouldBe` [doc1.id]
-            sAfterCache.lastError `shouldBe` Nothing
+            wsAfterCache <- expectWorkspace sAfterCache
+            map (.id) wsAfterCache.documentSummaries `shouldBe` [doc1.id]
+            sAfterCache.device.lastError `shouldBe` Nothing
 
             -- 4. mergeLoadedPendingSaves preserves baseRevision and isLocalCreate from IndexedDB
             localId <- expectRight (mkLocalDocumentId sampleUtcTime 42)
@@ -1592,30 +1662,29 @@ spec = do
                 queuedTwoMap = Map.fromList [(doc1.id, p1), (doc2.id, p2)]
             fmap (.docId) (nextPendingSyncSaveExcluding (Set.singleton doc1.id) queuedTwoMap) `shouldBe` Just doc2.id
             let queuedTwo :: ClientState
-                queuedTwo = authBase
-                    { networkStatus = NetworkOnline
-                    , pendingSaves  = queuedTwoMap
-                    }
+                queuedTwo = withDev (\ dev -> dev { networkStatus = NetworkOnline })
+                    $ withWs (\ ws -> ws { pendingSaves = queuedTwoMap }) authBase
             (sAfter500, _) <- runActionQueue envHol [OfflineSyncAct TriggerSyncQueue] queuedTwo
-            Map.member doc2.id sAfter500.pendingSaves `shouldBe` False
-            Map.member doc1.id sAfter500.pendingSaves `shouldBe` True
-            Set.member doc1.id sAfter500.syncSkippedDocIds `shouldBe` True
+            wsAfter500 <- expectWorkspace sAfter500
+            Map.member doc2.id wsAfter500.pendingSaves `shouldBe` False
+            Map.member doc1.id wsAfter500.pendingSaves `shouldBe` True
+            Set.member doc1.id wsAfter500.syncSkippedDocIds `shouldBe` True
 
             -- 5b. 413 permanent error stashes doc1 to syncConflicts instead of blocking queue
             writeIORef failModeRef 413
             (sAfter413, _) <- runActionQueue envHol [OfflineSyncAct TriggerSyncQueue] sAfter500
-            Map.null sAfter413.pendingSaves `shouldBe` True
-            Map.member doc1.id sAfter413.syncConflicts `shouldBe` True
+            wsAfter413 <- expectWorkspace sAfter413
+            Map.null wsAfter413.pendingSaves `shouldBe` True
+            Map.member doc1.id wsAfter413.syncConflicts `shouldBe` True
 
             -- 6. Recovery from stuck NetworkOffline via manual TriggerSyncQueue (HealthChecked -> NetworkOnline -> sync)
             let stuckOffline :: ClientState
-                stuckOffline = authBase
-                    { networkStatus = NetworkOffline
-                    , pendingSaves  = Map.singleton doc2.id p2
-                    }
+                stuckOffline = withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs (\ ws -> ws { pendingSaves = Map.singleton doc2.id p2 }) authBase
             (sRecovered, _) <- runActionQueue envHol [OfflineSyncAct TriggerSyncQueue] stuckOffline
-            sRecovered.networkStatus `shouldBe` NetworkOnline
-            Map.null sRecovered.pendingSaves `shouldBe` True
+            wsRecovered <- expectWorkspace sRecovered
+            sRecovered.device.networkStatus `shouldBe` NetworkOnline
+            Map.null wsRecovered.pendingSaves `shouldBe` True
 
             -- 7. Boundary checks for isPermanentSyncError and safe IndexedDB delete ordering on putSyncConflict failure
             isPermanentSyncError (ClientApiError 400 (mkApiError ErrValidation "bad" Nothing)) `shouldBe` True
@@ -1633,17 +1702,20 @@ spec = do
                         }
                     }
                 syncingForConflict :: ClientState
-                syncingForConflict = setAutoDismissNotice jaMessages.noticeSavedOffline authBase
-                    { syncingDocId = Just doc1.id
-                    , syncingItem  = Just p1
-                    , pendingSaves = Map.singleton doc1.id p1
-                    }
+                syncingForConflict = setAutoDismissNotice jaMessages.noticeSavedOffline $ withWs
+                    (\ ws -> ws
+                        { syncingDocId = Just doc1.id
+                        , syncingItem  = Just p1
+                        , pendingSaves = Map.singleton doc1.id p1
+                        }
+                    )
+                    authBase
             (sConflictFail, _) <- runActionQueue envFailConflict
-                [OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq doc1.id (Left (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing))))]
+                [OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq doc1.id (Left (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing))))]
                 syncingForConflict
             readIORef delPendingOnFailRef `shouldReturn` []
-            sConflictFail.lastError `shouldSatisfy` isJust
-            sConflictFail.statusNotice `shouldBe` Nothing
+            sConflictFail.device.lastError `shouldSatisfy` isJust
+            sConflictFail.device.statusNotice `shouldBe` Nothing
 
             -- 8. SyncItemCompleted preserves newer pendingSaves (mSupersededPending) for both same-ID and local-to-server ID reconciliation
             let p1Newer :: PendingSyncSave
@@ -1651,11 +1723,14 @@ spec = do
                 doc1Rev2 :: Document
                 doc1Rev2 = withDocRevision rev2 (withDocBody (DocumentBody "edit1") doc1)
                 syncingSuperseded :: ClientState
-                syncingSuperseded = authBase
-                    { syncingDocId = Just doc1.id
-                    , syncingItem  = Just p1
-                    , pendingSaves = Map.singleton doc1.id p1Newer
-                    }
+                syncingSuperseded = withWs
+                    (\ ws -> ws
+                        { syncingDocId = Just doc1.id
+                        , syncingItem  = Just p1
+                        , pendingSaves = Map.singleton doc1.id p1Newer
+                        }
+                    )
+                    authBase
             putPendingSupersededRef <- newIORef []
             delPendingSupersededRef <- newIORef []
             let envSuperseded :: ClientEnv
@@ -1666,10 +1741,11 @@ spec = do
                         }
                     }
             (sSupSameId, _) <- runUpdateStep envSuperseded
-                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq doc1.id (Right doc1Rev2)))
+                (OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq doc1.id (Right doc1Rev2)))
                 syncingSuperseded
-            fmap (.body) (Map.lookup doc1.id sSupSameId.pendingSaves) `shouldBe` Just (DocumentBody "同期中に追加保存された本文")
-            fmap (.baseRevision) (Map.lookup doc1.id sSupSameId.pendingSaves) `shouldBe` Just rev2
+            wsSupSameId <- expectWorkspace sSupSameId
+            fmap (.body) (Map.lookup doc1.id wsSupSameId.pendingSaves) `shouldBe` Just (DocumentBody "同期中に追加保存された本文")
+            fmap (.baseRevision) (Map.lookup doc1.id wsSupSameId.pendingSaves) `shouldBe` Just rev2
             readIORef delPendingSupersededRef `shouldReturn` []
 
             let pLocalSent :: PendingSyncSave
@@ -1677,18 +1753,22 @@ spec = do
                 pLocalNewer :: PendingSyncSave
                 pLocalNewer = PendingSyncSave localId uid doc1.title (DocumentBody "作成同期中の追記") FormatMarkdown Nothing emptyTagSet Nothing rev1 Nothing Nothing True sampleLaterUtcTime Nothing Nothing
                 syncingLocalSup :: ClientState
-                syncingLocalSup = authBase
-                    { syncingDocId = Just localId
-                    , syncingItem  = Just pLocalSent
-                    , pendingSaves = Map.singleton localId pLocalNewer
-                    }
+                syncingLocalSup = withWs
+                    (\ ws -> ws
+                        { syncingDocId = Just localId
+                        , syncingItem  = Just pLocalSent
+                        , pendingSaves = Map.singleton localId pLocalNewer
+                        }
+                    )
+                    authBase
             (sSupLocalId, _) <- runUpdateStep envSuperseded
-                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq localId (Right doc1Rev2)))
+                (OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq localId (Right doc1Rev2)))
                 syncingLocalSup
-            Map.member localId sSupLocalId.pendingSaves `shouldBe` False
-            fmap (.body) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just (DocumentBody "作成同期中の追記")
-            fmap (.isLocalCreate) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just False
-            fmap (.baseRevision) (Map.lookup doc1Rev2.id sSupLocalId.pendingSaves) `shouldBe` Just rev2
+            wsSupLocalId <- expectWorkspace sSupLocalId
+            Map.member localId wsSupLocalId.pendingSaves `shouldBe` False
+            fmap (.body) (Map.lookup doc1Rev2.id wsSupLocalId.pendingSaves) `shouldBe` Just (DocumentBody "作成同期中の追記")
+            fmap (.isLocalCreate) (Map.lookup doc1Rev2.id wsSupLocalId.pendingSaves) `shouldBe` Just False
+            fmap (.baseRevision) (Map.lookup doc1Rev2.id wsSupLocalId.pendingSaves) `shouldBe` Just rev2
             readIORef delPendingSupersededRef `shouldReturn` [localId]
 
         it "prevents self-409 on dirty SyncItemCompleted, blocks concurrent save during sync, and recovers NetworkOnline on HealthChecked" $ do
@@ -1716,34 +1796,32 @@ spec = do
 
             -- Queue offline save, then keep typing additional edits while syncing
             let offlineState :: ClientState
-                offlineState = authBase
-                    { networkStatus    = NetworkOffline
-                    , selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "オフライン保存分") (draftFromDocument doc)
-                    }
+                offlineState = withEditorDocAndDraft doc (withDraftBody (DocumentBody "オフライン保存分") (draftFromDocument doc))
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline }) authBase
             (sQueued, _) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) offlineState
             let dirtyDuringSync :: ClientState
-                dirtyDuringSync = sQueued
-                    { networkStatus = NetworkOnline
-                    , syncingDocId  = Just doc.id
-                    , draft         = withDraftBody (DocumentBody "オフライン保存分 + 同期中の追記") sQueued.draft
-                    }
+                dirtyDuringSync = setActiveDraft
+                    (withDraftBody (DocumentBody "オフライン保存分 + 同期中の追記") (activeDraftOrEmpty sQueued))
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOnline })
+                    $ withWs (\ ws -> ws { syncingDocId = Just doc.id }) sQueued
 
             -- Concurrent SaveCurrentDocument is blocked while syncingDocId == Just doc.id
             (sBlocked, actsBlocked) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) dirtyDuringSync
+            wsBlocked <- expectWorkspace sBlocked
             actsBlocked `shouldBe` []
-            sBlocked.savingDocument `shouldBe` Nothing
+            wsBlocked.activeSave `shouldBe` Nothing
 
             -- SyncItemCompleted updates selectedDocument.revision to r2 while keeping the extra draft edit
             (sAfterSync, _) <- runUpdateStep env (OfflineSyncAct (SyncItemCompleted (mkSessionSeq 1) doc.id (Right rev2Doc))) dirtyDuringSync
-            fmap (.revision) sAfterSync.selectedDocument `shouldBe` Just (nextRevisionNumber doc.revision)
-            sAfterSync.draft.body `shouldBe` DocumentBody "オフライン保存分 + 同期中の追記"
+            fmap (.revision) (selectedDocumentMaybe sAfterSync) `shouldBe` Just (nextRevisionNumber doc.revision)
+            (activeDraftOrEmpty sAfterSync).body `shouldBe` DocumentBody "オフライン保存分 + 同期中の追記"
 
             -- HealthChecked (Right _) recovers NetworkOnline and auto-syncs pending queue
             writeIORef reqRef []
             (sRecoveredNet, _) <- runActionQueue env [AuthAct (HealthChecked (Right healthOk))] sQueued
-            sRecoveredNet.networkStatus `shouldBe` NetworkOnline
-            sRecoveredNet.pendingSaves `shouldBe` Map.empty
+            wsRecoveredNet <- expectWorkspace sRecoveredNet
+            sRecoveredNet.device.networkStatus `shouldBe` NetworkOnline
+            wsRecoveredNet.pendingSaves `shouldBe` Map.empty
 
         it "fetches latest server revision on ApplyConflictLocalCopy, guards unsaved edits, and preserves error on ConnError cache fallback" $ do
             doc <- mkSampleDocument "doc-conf-apply" "競合反映"
@@ -1772,40 +1850,41 @@ spec = do
                     }
 
                 dirtyState :: ClientState
-                dirtyState = authBase
-                    { selectedDocument = Just doc
-                    , draft            = withDraftBody (DocumentBody "別の未保存編集") (draftFromDocument doc)
-                    , draftBodyDirty   = True
-                    , syncConflicts    = Map.singleton doc.id conflict
-                    }
+                dirtyState = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft doc (withDraftBody (DocumentBody "別の未保存編集") (draftFromDocument doc))
+                    $ withWs (\ ws -> ws { syncConflicts = Map.singleton doc.id conflict }) authBase
 
             -- Unsaved edits trigger pendingNavigation guard before applying conflict copy
             (sGuarded, actsGuarded) <- runUpdateStep env (OfflineSyncAct (ApplyConflictLocalCopy doc.id)) dirtyState
             actsGuarded `shouldBe` []
-            sGuarded.pendingNavigation `shouldBe` Just (NavApplyConflictLocal doc.id)
+            pendingNavigationMaybe sGuarded `shouldBe` Just (NavApplyConflictLocal doc.id)
 
             -- Confirming discard fetches latest server revision r2 and loads local conflict body as dirty draft
             (sApplied, _) <- runActionQueue env [DocumentsAct ConfirmDiscardNavigation] sGuarded
-            fmap (.revision) sApplied.selectedDocument `shouldBe` Just (nextRevisionNumber doc.revision)
-            sApplied.draft.body `shouldBe` DocumentBody "退避ローカル本文"
+            fmap (.revision) (selectedDocumentMaybe sApplied) `shouldBe` Just (nextRevisionNumber doc.revision)
+            (activeDraftOrEmpty sApplied).body `shouldBe` DocumentBody "退避ローカル本文"
             isCurrentDocumentDirty sApplied `shouldBe` True
 
             -- DismissSyncConflict clears the conflict record
             (sDismissed, _) <- runUpdateStep env (OfflineSyncAct (DismissSyncConflict doc.id)) sApplied
-            sDismissed.syncConflicts `shouldBe` Map.empty
+            wsDismissed <- expectWorkspace sDismissed
+            wsDismissed.syncConflicts `shouldBe` Map.empty
 
             -- Cache fallback preserves lastError when connectionStatus is ConnError
             let errState :: ClientState
-                errState = authBase
-                    { connectionStatus = ConnError "サーバへ接続できませんでした (down)"
-                    , lastError        = Just "サーバへ接続できませんでした (down)"
-                    , cachedDocuments  = Map.singleton doc.id (CachedDocument uid doc sampleUtcTime)
-                    }
+                errState = withDev
+                    (\ dev -> dev
+                        { connectionStatus = ConnError "サーバへ接続できませんでした (down)"
+                        , lastError        = Just "サーバへ接続できませんでした (down)"
+                        }
+                    )
+                    $ withWs (\ ws -> ws { cachedDocLru = lruCacheSingleton doc.id (CachedDocument uid doc sampleUtcTime) }) authBase
 
                 fallbackState :: ClientState
                 fallbackState = applyDocumentsResult jaMessages (mkReqSeq 0) (Left (ClientNetworkError "down")) errState
-            fallbackState.isServingOfflineCache `shouldBe` True
-            fallbackState.lastError `shouldBe` Just "サーバへ接続できませんでした (down)"
+            wsFallback <- expectWorkspace fallbackState
+            wsFallback.isServingOfflineCache `shouldBe` True
+            fallbackState.device.lastError `shouldBe` Just "サーバへ接続できませんでした (down)"
 
 
     describe "M21 Phase 1: Local delete clarity, idempotency replay ghost removal, and TabDocDeleted kind distinction" $ do
@@ -1814,8 +1893,8 @@ spec = do
             (env0, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             localDoc <- mkSampleDocument "local-m21-del-1" "ローカル文書"
             let sLocal :: ClientState
-                sLocal = (applyDocumentCreated jaMessages (Right localDoc) authBase)
-                    { bulkTrash = (applyDocumentCreated jaMessages (Right localDoc) authBase).bulkTrash { confirmSoftDelete = Just localDoc.id } }
+                sLocal = withWs (\ ws -> ws { activeConfirm = Just (DlgSoftDelete localDoc.id) })
+                    (applyDocumentCreated jaMessages (Right localDoc) authBase)
                 htmlSoft :: Text
                 htmlSoft = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLocal (viewClient jaMessages sLocal)))
             htmlSoft `shouldSatisfy` Txt.isInfixOf jaMessages.actionDeleteLocalDoc
@@ -1825,7 +1904,7 @@ spec = do
             htmlSoft `shouldNotSatisfy` Txt.isInfixOf jaMessages.confirmSoftDeleteTitle
 
             let sLocalPerm :: ClientState
-                sLocalPerm = sLocal { bulkTrash = sLocal.bulkTrash { confirmSoftDelete = Nothing }, confirmPermanentDelete = Just localDoc.id }
+                sLocalPerm = withWs (\ ws -> ws { activeConfirm = Just (DlgPermanentDelete localDoc.id) }) sLocal
                 htmlPerm :: Text
                 htmlPerm = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLocalPerm (viewClient jaMessages sLocalPerm)))
             htmlPerm `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLocalDeleteTitle
@@ -1834,12 +1913,13 @@ spec = do
 
             -- RequestPermanentDelete closes toolbarMenuOpen and ConfirmPermanentDelete discards with noticeLocalDocDiscarded
             let sMenuOpen :: ClientState
-                sMenuOpen = (applyDocumentCreated jaMessages (Right localDoc) authBase) { toolbarMenuOpen = True }
+                sMenuOpen = withWs (\ ws -> ws { activeMenu = Just MenuEditorToolbar })
+                    (applyDocumentCreated jaMessages (Right localDoc) authBase)
             (sReqPerm, _) <- runActionQueue env0 [DocumentsAct (RequestPermanentDelete localDoc.id)] sMenuOpen
-            sReqPerm.toolbarMenuOpen `shouldBe` False
-            sReqPerm.confirmPermanentDelete `shouldBe` Just localDoc.id
+            isMenuOpen MenuEditorToolbar sReqPerm `shouldBe` False
+            confirmPermanentDeleteMaybe sReqPerm `shouldBe` Just localDoc.id
             (sDiscarded, _) <- runActionQueue env0 [DocumentsAct (ConfirmPermanentDelete localDoc.id)] sReqPerm
-            sDiscarded.selectedDocument `shouldBe` Nothing
+            selectedDocumentMaybe sDiscarded `shouldBe` Nothing
             statusNoticeMessage sDiscarded `shouldBe` Just jaMessages.noticeLocalDocDiscarded
 
         it "removes local-* ghost row, deduplicates totalDocuments, preserves pending body flag, and cleans IndexedDB on idempotencyReplayMismatch" $ do
@@ -1862,23 +1942,30 @@ spec = do
                 localDraft = EditorDraft baseDraft.titleInput (DocumentBody "最新ローカル本文") baseDraft.format baseDraft.folderInput baseDraft.tagsInput
                 -- Both local-* and serverDoc exist in documentSummaries (duplicate ghost state)
                 sSaving :: ClientState
-                sSaving = (applyDocumentCreated jaMessages (Right localDoc) authBase)
-                    { draft                = localDraft
-                    , savingDocument       = Just (localDoc.id, localDraft)
-                    , hasPendingEditorBody = True
-                    , openingDocumentId    = Just localDoc.id
-                    , restoredDraftDocId   = Just localDoc.id
-                    , documentSummaries    = [toDocumentSummary localDoc, toDocumentSummary serverDoc]
-                    , totalDocuments       = 2
-                    }
-            (sAfter, _) <- runActionQueue envRec [DocumentsAct (DocumentSaved sSaving.authSessionSeq localDoc.id (Right serverDoc))] sSaving
-            map (.id) sAfter.documentSummaries `shouldBe` [serverDoc.id]
-            sAfter.totalDocuments `shouldBe` 1
-            fmap (.id) sAfter.selectedDocument `shouldBe` Just serverDoc.id
-            sAfter.openingDocumentId `shouldBe` Just serverDoc.id
-            sAfter.restoredDraftDocId `shouldBe` Just serverDoc.id
-            sAfter.hasPendingEditorBody `shouldBe` True
-            sAfter.draft.body `shouldBe` DocumentBody "最新ローカル本文"
+                sSaving = mapActiveEditor
+                    (\ ed -> ed
+                        { draft                = localDraft
+                        , hasPendingEditorBody = True
+                        })
+                    $ withWs
+                        (\ ws -> ws
+                            { activeSave         = Just (mkActiveSaveOp localDoc localDraft)
+                            , openingDocumentId  = Just localDoc.id
+                            , restoredDraftDocId = Just localDoc.id
+                            , documentSummaries  = [toDocumentSummary localDoc, toDocumentSummary serverDoc]
+                            , totalDocuments     = 2
+                            }
+                        )
+                        (applyDocumentCreated jaMessages (Right localDoc) authBase)
+            (sAfter, _) <- runActionQueue envRec [DocumentsAct (DocumentSaved sSaving.device.authSessionSeq localDoc.id (Right serverDoc))] sSaving
+            wsAfter <- expectWorkspace sAfter
+            map (.id) wsAfter.documentSummaries `shouldBe` [serverDoc.id]
+            wsAfter.totalDocuments `shouldBe` 1
+            selectedDocId sAfter `shouldBe` Just serverDoc.id
+            wsAfter.openingDocumentId `shouldBe` Just serverDoc.id
+            wsAfter.restoredDraftDocId `shouldBe` Just serverDoc.id
+            hasPendingBody sAfter `shouldBe` True
+            (activeDraftOrEmpty sAfter).body `shouldBe` DocumentBody "最新ローカル本文"
             delConflicts <- readIORef deletedConflictsRef
             delPending <- readIORef deletedPendingRef
             (localDoc.id `elem` delConflicts && serverDoc.id `elem` delConflicts) `shouldBe` True
@@ -1914,7 +2001,7 @@ spec = do
             -- DocumentSoftDeleted broadcasts TabSoftDelete with deletedAt
             let trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
-            (_, _) <- runActionQueue envRec [DocumentsAct (DocumentSoftDeleted authBase.authSessionSeq doc.id (Right trashedDoc))] authBase
+            (_, _) <- runActionQueue envRec [DocumentsAct (DocumentSoftDeleted authBase.device.authSessionSeq doc.id (Right trashedDoc))] authBase
             broadcasts <- readIORef broadcastRef
             broadcasts `shouldSatisfy` elem softEv
 
@@ -1949,47 +2036,52 @@ spec = do
                 cachedDoc :: CachedDocument
                 cachedDoc = CachedDocument uid doc sampleUtcTime
                 sWithConflict :: ClientState
-                sWithConflict = authBase
-                    { networkStatus         = NetworkOffline
-                    , isServingOfflineCache = True
-                    , selectedDocument      = Just doc
-                    , draft                 = draftFromDocument doc
-                    , cachedDocuments       = Map.singleton doc.id cachedDoc
-                    , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cachedDoc)
-                    , syncConflicts         = Map.singleton doc.id conflict
-                    , documentSummaries     = [toDocumentSummary doc]
-                    , totalDocuments        = 1
-                    }
+                sWithConflict = withEditorDoc doc
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs
+                        (\ ws -> ws
+                            { isServingOfflineCache = True
+                            , cachedDocLru          = lruCacheSingleton doc.id cachedDoc
+                            , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cachedDoc)
+                            , syncConflicts         = Map.singleton doc.id conflict
+                            , documentSummaries     = [toDocumentSummary doc]
+                            , totalDocuments        = 1
+                            }
+                        )
+                        authBase
             writeIORef cmdRef []
             (sSoft, _) <- runActionQueue envRec [OfflineSyncAct (TabEventReceived softEv)] sWithConflict
-            Map.member doc.id sSoft.syncConflicts `shouldBe` True
-            Map.member doc.id sSoft.cachedDocuments `shouldBe` True
-            Map.member doc.id sSoft.cachedDocSummaries `shouldBe` True
-            fmap (\ cd -> cd.document.deletedAt) (Map.lookup doc.id sSoft.cachedDocuments) `shouldBe` Just (Just sampleLaterUtcTime)
-            fmap (\ cs -> cs.summary.deletedAt) (Map.lookup doc.id sSoft.cachedDocSummaries) `shouldBe` Just (Just sampleLaterUtcTime)
-            fmap (.deletedAt) sSoft.selectedDocument `shouldBe` Just (Just sampleLaterUtcTime)
-            sSoft.editorSyncVersion `shouldBe` (sWithConflict.editorSyncVersion + 1)
+            wsSoft <- expectWorkspace sSoft
+            Map.member doc.id wsSoft.syncConflicts `shouldBe` True
+            lruMember doc.id wsSoft.cachedDocLru `shouldBe` True
+            Map.member doc.id wsSoft.cachedDocSummaries `shouldBe` True
+            fmap (\ cd -> cd.document.deletedAt) (lruLookup doc.id wsSoft.cachedDocLru) `shouldBe` Just (Just sampleLaterUtcTime)
+            fmap (\ cs -> cs.summary.deletedAt) (Map.lookup doc.id wsSoft.cachedDocSummaries) `shouldBe` Just (Just sampleLaterUtcTime)
+            fmap (.deletedAt) (selectedDocumentMaybe sSoft) `shouldBe` Just (Just sampleLaterUtcTime)
+            sSoft.device.editorSyncVersion `shouldBe` (sWithConflict.device.editorSyncVersion + 1)
             cmdsAfterSoft <- readIORef cmdRef
             let hasReadOnlySet :: EditorCommand -> Bool
                 hasReadOnlySet (CmdSyncDocument payload) = payload.readOnly
                 hasReadOnlySet _                         = False
             cmdsAfterSoft `shouldSatisfy` any hasReadOnlySet
             -- Active filter hides trashed summary, while trashed filter displays it from offline cache
-            sSoft.documentSummaries `shouldBe` []
+            wsSoft.documentSummaries `shouldBe` []
             (sTrashView, _) <- runActionQueue envRec [DocumentsAct (RequestStatusFilter StatusTrashed)] sSoft
-            map (.id) sTrashView.documentSummaries `shouldBe` [doc.id]
+            wsTrashView <- expectWorkspace sTrashView
+            map (.id) wsTrashView.documentSummaries `shouldBe` [doc.id]
 
             -- Dirty selected document is protected from overwriting deletedAt on TabSoftDelete
             let sDirtyOffline :: ClientState
-                sDirtyOffline = sWithConflict { draftMetaDirty = True }
+                sDirtyOffline = mapActiveEditor (\ ed -> ed { metaDirty = True }) sWithConflict
             (sSoftDirty, _) <- runActionQueue envRec [OfflineSyncAct (TabEventReceived softEv)] sDirtyOffline
-            fmap (.deletedAt) sSoftDirty.selectedDocument `shouldBe` Just Nothing
+            fmap (.deletedAt) (selectedDocumentMaybe sSoftDirty) `shouldBe` Just Nothing
 
             -- TabPermanentDelete removes syncConflicts and cached entries
             (sPerm, _) <- runActionQueue envRec [OfflineSyncAct (TabEventReceived permEv)] sSoft
-            Map.member doc.id sPerm.syncConflicts `shouldBe` False
-            Map.member doc.id sPerm.cachedDocuments `shouldBe` False
-            Map.member doc.id sPerm.cachedDocSummaries `shouldBe` False
+            wsPerm <- expectWorkspace sPerm
+            Map.member doc.id wsPerm.syncConflicts `shouldBe` False
+            lruMember doc.id wsPerm.cachedDocLru `shouldBe` False
+            Map.member doc.id wsPerm.cachedDocSummaries `shouldBe` False
 
 
     describe "Cross-device same-document reopen and refresh sync" $ do
@@ -2024,14 +2116,18 @@ spec = do
 
             -- 1. Open v1 on smartphone, return to list, then update to v2 on PC
             let s0 :: ClientState
-                s0 = (mkAuthenticatedStateFor session)
-                    { documentSummaries = [toDocumentSummary docV1]
-                    , totalDocuments    = 1
-                    }
+                s0 = withWs
+                    (\ ws -> ws
+                        { documentSummaries = [toDocumentSummary docV1]
+                        , totalDocuments    = 1
+                        }
+                    )
+                    (mkAuthenticatedStateFor session)
             (sOpenedV1, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docV1.id)] s0
             (sList, _) <- runActionQueue env [DocumentsAct ReturnToList] sOpenedV1
-            sList.mobilePane `shouldBe` PaneList
-            fmap (.id) sList.selectedDocument `shouldBe` Just docV1.id
+            wsList <- expectWorkspace sList
+            wsList.mobilePane `shouldBe` PaneList
+            selectedDocId sList `shouldBe` Just docV1.id
 
             writeIORef serverDocRef docV2
             writeIORef reqRef []
@@ -2039,13 +2135,15 @@ spec = do
 
             -- 2. Reopening the same document opens editor immediately and refreshes to v2
             (sStep1, stepActs) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docV1.id)) sList
-            sStep1.mobilePane `shouldBe` PaneEditor
+            wsStep1 <- expectWorkspace sStep1
+            wsStep1.mobilePane `shouldBe` PaneEditor
             (sReopened, _) <- runActionQueue env stepActs sStep1
-            fmap (.body) sReopened.selectedDocument `shouldBe` Just docV2.body
-            fmap (.title) sReopened.selectedDocument `shouldBe` Just v2Title
-            sReopened.draft.body `shouldBe` docV2.body
-            sReopened.draft.titleInput `shouldBe` toText v2Title
-            map (.title) sReopened.documentSummaries `shouldBe` [v2Title]
+            wsReopened <- expectWorkspace sReopened
+            fmap (.body) (selectedDocumentMaybe sReopened) `shouldBe` Just docV2.body
+            fmap (.title) (selectedDocumentMaybe sReopened) `shouldBe` Just v2Title
+            (activeDraftOrEmpty sReopened).body `shouldBe` docV2.body
+            (activeDraftOrEmpty sReopened).titleInput `shouldBe` toText v2Title
+            map (.title) wsReopened.documentSummaries `shouldBe` [v2Title]
             reqs <- readIORef reqRef
             any (\ r -> r.method == MethodGet && r.url == "/api/documents/doc-reopen-1") reqs `shouldBe` True
             cmds <- readIORef cmdRef
@@ -2060,16 +2158,17 @@ spec = do
             writeIORef serverDocRef docV3
             writeIORef reqRef []
             (sAfterRefresh, _) <- runActionQueue env [AuthAct RefreshAll] sReopened
-            fmap (.body) sAfterRefresh.selectedDocument `shouldBe` Just docV3.body
-            sAfterRefresh.draft.body `shouldBe` docV3.body
+            fmap (.body) (selectedDocumentMaybe sAfterRefresh) `shouldBe` Just docV3.body
+            (activeDraftOrEmpty sAfterRefresh).body `shouldBe` docV3.body
 
             let docV4 :: Document
                 docV4 = withDocRevision (nextRevisionNumber docV3.revision) (withDocBody (DocumentBody "PopState最新本文") docV3)
             (sBackToList, _) <- runActionQueue env [DocumentsAct ReturnToList] sAfterRefresh
             writeIORef serverDocRef docV4
             (sAfterPop, _) <- runActionQueue env [LifecycleAct (BrowserPopState "/documents/doc-reopen-1")] sBackToList
-            sAfterPop.mobilePane `shouldBe` PaneEditor
-            fmap (.body) sAfterPop.selectedDocument `shouldBe` Just docV4.body
+            wsAfterPop <- expectWorkspace sAfterPop
+            wsAfterPop.mobilePane `shouldBe` PaneEditor
+            fmap (.body) (selectedDocumentMaybe sAfterPop) `shouldBe` Just docV4.body
 
         it "opens locally held document immediately without network calls when offline, offline-cached, or pending sync, and never overwrites dirty edits" $ do
             session <- mkSampleAuthSession "user-reopen-off" "reopenoff" (Just "オフライン再オープン")
@@ -2084,29 +2183,26 @@ spec = do
 
             -- 1. Offline reopen opens immediately with zero HTTP requests
             let sOfflineList :: ClientState
-                sOfflineList = (mkAuthenticatedStateFor session)
-                    { networkStatus    = NetworkOffline
-                    , mobilePane       = PaneList
-                    , selectedDocument = Just docV1
-                    , draft            = draftFromDocument docV1
-                    }
+                sOfflineList = withEditorDoc docV1
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs (\ ws -> ws { mobilePane = PaneList }) (mkAuthenticatedStateFor session)
             writeIORef reqRef []
             (sOfflineOpened, actsOff) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docV1.id)) sOfflineList
-            sOfflineOpened.mobilePane `shouldBe` PaneEditor
-            fmap (.body) sOfflineOpened.selectedDocument `shouldBe` Just docV1.body
+            wsOfflineOpened <- expectWorkspace sOfflineOpened
+            wsOfflineOpened.mobilePane `shouldBe` PaneEditor
+            fmap (.body) (selectedDocumentMaybe sOfflineOpened) `shouldBe` Just docV1.body
             actsOff `shouldBe` []
             readIORef reqRef `shouldReturn` []
 
-            -- 2. AuthOfflineCached reopen also opens immediately with zero HTTP requests
+            -- 2. ModeOffline reopen also opens immediately with zero HTTP requests
             let sAuthCachedList :: ClientState
-                sAuthCachedList = sOfflineList
-                    { authState     = AuthOfflineCached session.user
-                    , networkStatus = NetworkOnline
-                    }
+                sAuthCachedList = withDev (\ dev -> dev { networkStatus = NetworkOnline })
+                    $ modifyWorkspaceMode (const (ModeOffline session.user)) sOfflineList
             writeIORef reqRef []
             (sCachedOpened, actsCached) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docV1.id)) sAuthCachedList
-            sCachedOpened.mobilePane `shouldBe` PaneEditor
-            fmap (.body) sCachedOpened.selectedDocument `shouldBe` Just docV1.body
+            wsCachedOpened <- expectWorkspace sCachedOpened
+            wsCachedOpened.mobilePane `shouldBe` PaneEditor
+            fmap (.body) (selectedDocumentMaybe sCachedOpened) `shouldBe` Just docV1.body
             actsCached `shouldBe` []
             readIORef reqRef `shouldReturn` []
 
@@ -2130,38 +2226,39 @@ spec = do
                     , snapshotLabel = Nothing
                     }
                 sWithPending :: ClientState
-                sWithPending = (mkAuthenticatedStateFor session)
-                    { mobilePane       = PaneList
-                    , selectedDocument = Just (withDocBody (DocumentBody "未同期ローカル本文") docV1)
-                    , draft            = draftFromDocument (withDocBody (DocumentBody "未同期ローカル本文") docV1)
-                    , pendingSaves     = Map.singleton docV1.id pendingItem
-                    }
+                sWithPending = withEditorDoc (withDocBody (DocumentBody "未同期ローカル本文") docV1)
+                    $ withWs
+                        (\ ws -> ws
+                            { mobilePane   = PaneList
+                            , pendingSaves = Map.singleton docV1.id pendingItem
+                            }
+                        )
+                        (mkAuthenticatedStateFor session)
             writeIORef reqRef []
             (sPendingOpened, actsPending) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docV1.id)) sWithPending
-            sPendingOpened.mobilePane `shouldBe` PaneEditor
-            sPendingOpened.draft.body `shouldBe` DocumentBody "未同期ローカル本文"
+            wsPendingOpened <- expectWorkspace sPendingOpened
+            wsPendingOpened.mobilePane `shouldBe` PaneEditor
+            (activeDraftOrEmpty sPendingOpened).body `shouldBe` DocumentBody "未同期ローカル本文"
             actsPending `shouldBe` []
             readIORef reqRef `shouldReturn` []
 
             -- 4. If user starts editing while refresh GET is in flight, arriving response must not overwrite dirty draft
             let sOnlineList :: ClientState
-                sOnlineList = (mkAuthenticatedStateFor session)
-                    { mobilePane       = PaneList
-                    , selectedDocument = Just docV1
-                    , draft            = draftFromDocument docV1
-                    }
+                sOnlineList = withEditorDoc docV1
+                    $ withWs (\ ws -> ws { mobilePane = PaneList }) (mkAuthenticatedStateFor session)
             (sInFlight, refreshActs) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docV1.id)) sOnlineList
             (sEditedMidFlight, _) <- runActionQueue env [DocumentsAct (UpdateDraftTitle "入力中タイトル")] sInFlight
             (sAfterLateRefresh, _) <- runActionQueue env refreshActs sEditedMidFlight
-            sAfterLateRefresh.draft.titleInput `shouldBe` "入力中タイトル"
-            sAfterLateRefresh.draft.body `shouldBe` docV1.body
+            (activeDraftOrEmpty sAfterLateRefresh).titleInput `shouldBe` "入力中タイトル"
+            (activeDraftOrEmpty sAfterLateRefresh).body `shouldBe` docV1.body
 
             -- 5. Transient network error on refresh preserves locally held document without error interruption
             (envNetErr, _, _) <- mkMockClientEnv (\ _ -> pure (Left "transient network failure"))
             (sAfterNetErr, _) <- runActionQueue envNetErr [DocumentsAct (RequestOpenDocument docV1.id)] sOnlineList
-            sAfterNetErr.mobilePane `shouldBe` PaneEditor
-            fmap (.body) sAfterNetErr.selectedDocument `shouldBe` Just docV1.body
-            sAfterNetErr.lastError `shouldBe` Nothing
+            wsAfterNetErr <- expectWorkspace sAfterNetErr
+            wsAfterNetErr.mobilePane `shouldBe` PaneEditor
+            fmap (.body) (selectedDocumentMaybe sAfterNetErr) `shouldBe` Just docV1.body
+            sAfterNetErr.device.lastError `shouldBe` Nothing
 
             -- 6. Server 404 on clean refresh clears deleted document and returns to list
             (envNotFound, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
@@ -2172,9 +2269,10 @@ spec = do
                 _ ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
             (sAfter404, _) <- runActionQueue envNotFound [DocumentsAct (RequestOpenDocument docV1.id)] sOnlineList
-            sAfter404.selectedDocument `shouldBe` Nothing
-            sAfter404.mobilePane `shouldBe` PaneList
-            sAfter404.lastError `shouldSatisfy` isJust
+            wsAfter404 <- expectWorkspace sAfter404
+            selectedDocumentMaybe sAfter404 `shouldBe` Nothing
+            wsAfter404.mobilePane `shouldBe` PaneList
+            sAfter404.device.lastError `shouldSatisfy` isJust
 
         it "handles AuthSessionRevalidated refresh, stale refreshSeq races (save/doc-switch), metadata-only preservation, trash removal, and draft reconciliation" $ do
             session <- mkSampleAuthSession "user-reopen-edge" "reopenedge" (Just "境界検証")
@@ -2220,44 +2318,39 @@ spec = do
                 _ ->
                     pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
 
-            -- 1. AuthOfflineCached -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
+            -- 1. ModeOffline -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
             let sOfflineCached :: ClientState
-                sOfflineCached = setAutoDismissNotice jaMessages.noticeOpenedFromCache (mkAuthenticatedStateFor session)
-                    { authState        = AuthOfflineCached session.user
-                    , networkStatus    = NetworkOffline
-                    , selectedDocument = Just docA
-                    , draft            = draftFromDocument docA
-                    , mobilePane       = PaneEditor
-                    }
+                sOfflineCached = setAutoDismissNotice jaMessages.noticeOpenedFromCache
+                    $ withEditorDoc docA
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ modifyWorkspaceMode (const (ModeOffline session.user))
+                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) (mkAuthenticatedStateFor session)
             writeIORef serverDocARef docAV2
             (sRevalidated, _) <- runActionQueue env [AuthAct (AuthSessionRevalidated (mkSessionSeq 1) False (Right session))] sOfflineCached
-            fmap (.body) sRevalidated.selectedDocument `shouldBe` Just docAV2.body
-            sRevalidated.draft.body `shouldBe` docAV2.body
+            fmap (.body) (selectedDocumentMaybe sRevalidated) `shouldBe` Just docAV2.body
+            (activeDraftOrEmpty sRevalidated).body `shouldBe` docAV2.body
 
             -- 2. Stale SelectedDocumentRefreshed arriving after a newer save does NOT roll back to v1
             let sCleanA :: ClientState
-                sCleanA = (mkAuthenticatedStateFor session)
-                    { selectedDocument = Just docA
-                    , draft            = draftFromDocument docA
-                    , mobilePane       = PaneEditor
-                    }
+                sCleanA = withEditorDoc docA
+                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) (mkAuthenticatedStateFor session)
             writeIORef serverDocARef docA
             (sAfterFirstReq, staleRefreshActs) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docA.id)) sCleanA
             writeIORef serverDocARef docAV2
             (sSavedV2, _) <- runActionQueue env [DocumentsAct (UpdateDraftTitle "保存テスト"), DocumentsAct SaveCurrentDocument] sAfterFirstReq
-            fmap (.body) sSavedV2.selectedDocument `shouldBe` Just docAV2.body
+            fmap (.body) (selectedDocumentMaybe sSavedV2) `shouldBe` Just docAV2.body
             (sAfterStaleSave, _) <- runActionQueue env staleRefreshActs sSavedV2
-            fmap (.body) sAfterStaleSave.selectedDocument `shouldBe` Just docAV2.body
-            sAfterStaleSave.draft.body `shouldBe` docAV2.body
+            fmap (.body) (selectedDocumentMaybe sAfterStaleSave) `shouldBe` Just docAV2.body
+            (activeDraftOrEmpty sAfterStaleSave).body `shouldBe` docAV2.body
 
             -- 3. Stale SelectedDocumentRefreshed arriving after switching A -> B -> A(v2) does NOT roll back
             writeIORef serverDocARef docA
             (sBeforeSwitch, staleSwitchActs) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docA.id)) sCleanA
             writeIORef serverDocARef docAV2
             (sSwitchedBack, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id), DocumentsAct (RequestOpenDocument docA.id)] sBeforeSwitch
-            fmap (.body) sSwitchedBack.selectedDocument `shouldBe` Just docAV2.body
+            fmap (.body) (selectedDocumentMaybe sSwitchedBack) `shouldBe` Just docAV2.body
             (sAfterStaleSwitch, _) <- runActionQueue env staleSwitchActs sSwitchedBack
-            fmap (.body) sAfterStaleSwitch.selectedDocument `shouldBe` Just docAV2.body
+            fmap (.body) (selectedDocumentMaybe sAfterStaleSwitch) `shouldBe` Just docAV2.body
 
             -- 4. Duplicate refresh ignores earlier refreshSeq
             writeIORef serverDocARef docA
@@ -2266,7 +2359,7 @@ spec = do
             (sDup2, dupActs2) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docA.id)) sDup1
             (sAfterDup2, _) <- runActionQueue env dupActs2 sDup2
             (sAfterDup1, _) <- runActionQueue env dupActs1 sAfterDup2
-            fmap (.body) sAfterDup1.selectedDocument `shouldBe` Just docAV2.body
+            fmap (.body) (selectedDocumentMaybe sAfterDup1) `shouldBe` Just docAV2.body
 
             -- 5. Metadata-only refresh preserves canUndo, canRedo, cursor/editorStats, and skips CmdSyncDocument
             let customStats :: EditorStats
@@ -2282,19 +2375,21 @@ spec = do
                     , selectionCount     = 1
                     }
                 sWithCursor :: ClientState
-                sWithCursor = sCleanA
-                    { canUndo     = True
-                    , canRedo     = True
-                    , editorStats = customStats
-                    }
+                sWithCursor = mapActiveEditor
+                    (\ ed -> ed
+                        { canUndo     = True
+                        , canRedo     = True
+                        , editorStats = customStats
+                        })
+                    sCleanA
             writeIORef serverDocARef docAMetaOnly
             writeIORef cmdRef []
             (sMetaRefreshed, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] sWithCursor
-            fmap (.title) sMetaRefreshed.selectedDocument `shouldBe` Just metaTitle
-            sMetaRefreshed.draft.titleInput `shouldBe` toText metaTitle
-            sMetaRefreshed.canUndo `shouldBe` True
-            sMetaRefreshed.canRedo `shouldBe` True
-            sMetaRefreshed.editorStats `shouldBe` customStats
+            fmap (.title) (selectedDocumentMaybe sMetaRefreshed) `shouldBe` Just metaTitle
+            (activeDraftOrEmpty sMetaRefreshed).titleInput `shouldBe` toText metaTitle
+            canEditorUndo sMetaRefreshed `shouldBe` True
+            canEditorRedo sMetaRefreshed `shouldBe` True
+            activeEditorStatsOrEmpty sMetaRefreshed `shouldBe` customStats
             metaCmds <- readIORef cmdRef
             let isNonDocLinkSyncCmd :: EditorCommand -> Bool
                 isNonDocLinkSyncCmd CmdSyncDocLinkCandidates{} = False
@@ -2303,18 +2398,22 @@ spec = do
 
             -- 6. Remote soft-delete removes doc from active list, decrements totalDocuments and serverListOffset, and syncs readOnly editor
             let sActiveList :: ClientState
-                sActiveList = sCleanA
-                    { documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
-                    , totalDocuments    = 2
-                    , serverListOffset  = 2
-                    }
+                sActiveList = withWs
+                    (\ ws -> ws
+                        { documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
+                        , totalDocuments    = 2
+                        , serverListOffset  = 2
+                        }
+                    )
+                    sCleanA
             writeIORef serverDocARef docATrashed
             writeIORef cmdRef []
             (sTrashedRefreshed, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] sActiveList
-            map (.id) sTrashedRefreshed.documentSummaries `shouldBe` [docB.id]
-            sTrashedRefreshed.totalDocuments `shouldBe` 1
-            sTrashedRefreshed.serverListOffset `shouldBe` 1
-            fmap (.deletedAt) sTrashedRefreshed.selectedDocument `shouldBe` Just (Just sampleLaterUtcTime)
+            wsTrashedRefreshed <- expectWorkspace sTrashedRefreshed
+            map (.id) wsTrashedRefreshed.documentSummaries `shouldBe` [docB.id]
+            wsTrashedRefreshed.totalDocuments `shouldBe` 1
+            wsTrashedRefreshed.serverListOffset `shouldBe` 1
+            fmap (.deletedAt) (selectedDocumentMaybe sTrashedRefreshed) `shouldBe` Just (Just sampleLaterUtcTime)
             cmdsTrash <- readIORef cmdRef
             let isReadOnlySync :: EditorCommand -> Bool
                 isReadOnlySync (CmdSyncDocument p) = p.readOnly && not p.resetHistory
@@ -2335,21 +2434,26 @@ spec = do
                     , savedAt       = sampleLaterUtcTime
                     }
                 sTrashedWithDraft :: ClientState
-                sTrashedWithDraft = sTrashedRefreshed
-                    { storedDrafts     = Map.singleton docA.id storedDraftA
-                    , staleDraftPrompt = Just storedDraftA
-                    }
+                sTrashedWithDraft = withWs
+                    (\ ws -> ws
+                        { storedDrafts     = Map.singleton docA.id storedDraftA
+                        , staleDraftPrompt = Just storedDraftA
+                        }
+                    )
+                    sTrashedRefreshed
             writeIORef serverDocARef docA
             (sRestoredDraft, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] sTrashedWithDraft
-            sRestoredDraft.draft.body `shouldBe` DocumentBody "退避ドラフト本文"
-            sRestoredDraft.restoredDraftDocId `shouldBe` Just docA.id
-            sRestoredDraft.staleDraftPrompt `shouldBe` Nothing
+            wsRestoredDraft <- expectWorkspace sRestoredDraft
+            (activeDraftOrEmpty sRestoredDraft).body `shouldBe` DocumentBody "退避ドラフト本文"
+            wsRestoredDraft.restoredDraftDocId `shouldBe` Just docA.id
+            wsRestoredDraft.staleDraftPrompt `shouldBe` Nothing
 
             (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "Document not found" Nothing)))))
             (sOrphaned404, _) <- runActionQueue env404WithDraft [DocumentsAct (RequestOpenDocument docA.id)] sTrashedWithDraft
-            sOrphaned404.selectedDocument `shouldBe` Nothing
-            Map.member docA.id sOrphaned404.orphanedDrafts `shouldBe` True
-            Map.member docA.id sOrphaned404.storedDrafts `shouldBe` True
+            wsOrphaned404 <- expectWorkspace sOrphaned404
+            selectedDocumentMaybe sOrphaned404 `shouldBe` Nothing
+            Map.member docA.id wsOrphaned404.orphanedDrafts `shouldBe` True
+            Map.member docA.id wsOrphaned404.storedDrafts `shouldBe` True
 
 
     describe "M54 Phase 2: Multi-device user preferences & cursor sync, device-local separation, and 409 merge" $ do
@@ -2528,35 +2632,39 @@ spec = do
             (stBuffered, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right remoteRespV2)) ]
                 authBase
-            stBuffered.prefsSync.prefsPendingServerResp `shouldBe` Just remoteRespV2
-            stBuffered.displaySettings.synced.theme `shouldBe` ThemeSystem
+            wsBuffered <- expectWorkspace stBuffered
+            wsBuffered.prefsSync.prefsPendingServerResp `shouldBe` Just remoteRespV2
+            stBuffered.device.displaySettings.synced.theme `shouldBe` ThemeSystem
 
             (stReconciled, _) <- runActionQueue env
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) stBuffered.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing)) ]
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsBuffered.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing)) ]
                 stBuffered
-            stReconciled.prefsSync.prefsPendingServerResp `shouldBe` Nothing
-            stReconciled.prefsSync.prefsLocalLoaded `shouldBe` True
-            stReconciled.prefsSync.prefsServerLoaded `shouldBe` True
-            stReconciled.prefsSync.prefsVersion `shouldBe` 2
-            stReconciled.prefsSync.prefsDirty `shouldBe` False
-            stReconciled.displaySettings.synced.theme `shouldBe` ThemeDark
-            stReconciled.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            Map.lookup doc1.id stReconciled.writingStats.writingGoals `shouldBe` Just 4000
-            Map.member (TargetBuiltin ScBold) stReconciled.customShortcuts `shouldBe` True
-            stReconciled.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 2 (Just sampleLaterUtcTime)
+            wsReconciled <- expectWorkspace stReconciled
+            wsReconciled.prefsSync.prefsPendingServerResp `shouldBe` Nothing
+            wsReconciled.prefsSync.prefsLocalLoaded `shouldBe` True
+            wsReconciled.prefsSync.prefsServerLoaded `shouldBe` True
+            wsReconciled.prefsSync.prefsVersion `shouldBe` 2
+            wsReconciled.prefsSync.prefsDirty `shouldBe` False
+            stReconciled.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            stReconciled.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            Map.lookup doc1.id wsReconciled.writingStats.writingGoals `shouldBe` Just 4000
+            Map.member (TargetBuiltin ScBold) wsReconciled.customShortcuts `shouldBe` True
+            wsReconciled.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 2 (Just sampleLaterUtcTime)
 
             -- B. Brand-new v0 user with default settings does NOT trigger unnecessary PUT; pre-M54 v0 user with customizations DOES migrate to v1
             writeIORef reqRef []
+            wsAuthBase <- expectWorkspace authBase
             let v0Resp :: Prefs.UserPreferencesResponse
                 v0Resp = Prefs.UserPreferencesResponse zeroNonNegativeInt Nothing Prefs.emptyUserPreferencesPayload
             (stFreshV0, _) <- runActionQueue env
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) authBase.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing))
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsAuthBase.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing))
                 , PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right v0Resp))
                 ]
                 authBase
-            stFreshV0.prefsSync.prefsVersion `shouldBe` 0
-            stFreshV0.prefsSync.prefsDirty `shouldBe` False
-            stFreshV0.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 0 Nothing
+            wsFreshV0 <- expectWorkspace stFreshV0
+            wsFreshV0.prefsSync.prefsVersion `shouldBe` 0
+            wsFreshV0.prefsSync.prefsDirty `shouldBe` False
+            wsFreshV0.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 0 Nothing
             reqsFresh <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsFresh `shouldBe` False
 
@@ -2566,12 +2674,13 @@ spec = do
                     , writingGoals = Map.singleton doc1.id 2500
                     }
             (stUpgraded, _) <- runActionQueue env
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) authBase.prefsSync.userPrefsMutationSeq uidAlice (Right (Just preM54Prefs)))
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsAuthBase.prefsSync.userPrefsMutationSeq uidAlice (Right (Just preM54Prefs)))
                 , PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right v0Resp))
                 ]
                 authBase
-            stUpgraded.prefsSync.prefsVersion `shouldBe` 1
-            stUpgraded.prefsSync.prefsDirty `shouldBe` False
+            wsUpgraded <- expectWorkspace stUpgraded
+            wsUpgraded.prefsSync.prefsVersion `shouldBe` 1
+            wsUpgraded.prefsSync.prefsDirty `shouldBe` False
             reqsUpgrade <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsUpgrade `shouldBe` True
 
@@ -2590,21 +2699,25 @@ spec = do
                     , Prefs.saveHookCommands  = []
                     }
                 stOfflineBase :: ClientState
-                stOfflineBase = authBase
-                    { networkStatus          = NetworkOffline
-                    , prefsSync = authBase.prefsSync
-                        { prefsLocalLoaded       = True
-                        , prefsServerLoaded      = True
-                        , prefsVersion           = 1
-                        , prefsLastSyncedPayload = Just basePayloadV1
-                        }
-                    , extRuntime = authBase.extRuntime { enabledExtensions      = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"] }
-                    }
+                stOfflineBase = withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoaded       = True
+                                , prefsServerLoaded      = True
+                                , prefsVersion           = 1
+                                , prefsLastSyncedPayload = Just basePayloadV1
+                                }
+                            , extRuntime = ws.extRuntime { enabledExtensions = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"] }
+                            }
+                        )
+                        authBase
             (stOfflineDirty, _) <- runActionQueue env
                 [ DisplayAct (SetEditorFontFamily FontFamilySans) ]
                 stOfflineBase
-            stOfflineDirty.prefsSync.prefsDirty `shouldBe` True
-            stOfflineDirty.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncPending
+            wsOfflineDirty <- expectWorkspace stOfflineDirty
+            wsOfflineDirty.prefsSync.prefsDirty `shouldBe` True
+            wsOfflineDirty.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncPending
 
             let remoteEditedV2 :: Prefs.UserPreferencesResponse
                 remoteEditedV2 = Prefs.UserPreferencesResponse
@@ -2624,13 +2737,14 @@ spec = do
                     }
             (stMerged, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right remoteEditedV2)) ]
-                (stOfflineDirty { networkStatus = NetworkOnline })
-            stMerged.prefsSync.prefsVersion `shouldBe` 3
-            stMerged.prefsSync.prefsDirty `shouldBe` False
+                (withDev (\ dev -> dev { networkStatus = NetworkOnline }) stOfflineDirty)
+            wsMerged <- expectWorkspace stMerged
+            wsMerged.prefsSync.prefsVersion `shouldBe` 3
+            wsMerged.prefsSync.prefsDirty `shouldBe` False
             -- Both local fontFamily=Sans AND remote theme=Dark + shortcut preserved!
-            stMerged.displaySettings.synced.fontFamily `shouldBe` FontFamilySans
-            stMerged.displaySettings.synced.theme `shouldBe` ThemeDark
-            Map.member (TargetBuiltin ScItalic) stMerged.customShortcuts `shouldBe` True
+            stMerged.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySans
+            stMerged.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            Map.member (TargetBuiltin ScItalic) wsMerged.customShortcuts `shouldBe` True
 
             -- D. 409 Conflict auto-pull -> 3-way merge -> retry succeeds, and retry cap stops infinite loop
             conflictCountRef <- newIORef (0 :: Int)
@@ -2657,15 +2771,16 @@ spec = do
                 (pure (Right []))
                 (pure FilePickCancelled)
             let stReadyV1 :: ClientState
-                stReadyV1 = stOfflineBase { networkStatus = NetworkOnline }
+                stReadyV1 = withDev (\ dev -> dev { networkStatus = NetworkOnline }) stOfflineBase
             (stAfter409Retry, _) <- runActionQueue conflictEnv
                 [ DisplayAct (SetEditorFontFamily FontFamilySerif) ]
                 stReadyV1
-            stAfter409Retry.prefsSync.prefsVersion `shouldBe` 3
-            stAfter409Retry.prefsSync.prefsDirty `shouldBe` False
-            stAfter409Retry.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            stAfter409Retry.displaySettings.synced.theme `shouldBe` ThemeDark
-            Map.member (TargetBuiltin ScItalic) stAfter409Retry.customShortcuts `shouldBe` True
+            wsAfter409Retry <- expectWorkspace stAfter409Retry
+            wsAfter409Retry.prefsSync.prefsVersion `shouldBe` 3
+            wsAfter409Retry.prefsSync.prefsDirty `shouldBe` False
+            stAfter409Retry.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stAfter409Retry.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            Map.member (TargetBuiltin ScItalic) wsAfter409Retry.customShortcuts `shouldBe` True
             cReqs <- readIORef conflictReqRef
             length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") cReqs) `shouldBe` 2
             length (filter (\ r -> r.method == MethodGet && r.url == "/api/auth/preferences") cReqs) `shouldBe` 1
@@ -2685,9 +2800,10 @@ spec = do
             (stCapped409, _) <- runActionQueue always409Env
                 [ DisplayAct (SetEditorFontFamily FontFamilySerif) ]
                 stReadyV1
-            stCapped409.prefsSync.prefsDirty `shouldBe` True
-            stCapped409.prefsSync.prefsPushInFlight `shouldBe` False
-            case stCapped409.prefsSync.prefsSyncStatus of
+            wsCapped409 <- expectWorkspace stCapped409
+            wsCapped409.prefsSync.prefsDirty `shouldBe` True
+            wsCapped409.prefsSync.prefsPushInFlight `shouldBe` False
+            case wsCapped409.prefsSync.prefsSyncStatus of
                 PrefsSyncError _ -> pure ()
                 other -> expectationFailure ("Expected PrefsSyncError after retry cap, got: " <> show other)
             capReqs <- readIORef always409ReqRef
@@ -2731,17 +2847,21 @@ spec = do
 
             -- 1. Device-local settings NEVER mark prefsDirty or fire PUT /api/auth/preferences
             let stReady :: ClientState
-                stReady = authBase
-                    { prefsSync = authBase.prefsSync
-                        { prefsLocalLoaded       = True
-                        , prefsServerLoaded      = True
-                        , prefsVersion           = 1
-                        , prefsLastSyncedPayload = Just Prefs.emptyUserPreferencesPayload
-                        { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
-                        }
-                        }
-                    , displaySettings        = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } }
-                    }
+                stReady = withDev
+                    (\ dev -> dev { displaySettings = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } } })
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoaded       = True
+                                , prefsServerLoaded      = True
+                                , prefsVersion           = 1
+                                , prefsLastSyncedPayload = Just Prefs.emptyUserPreferencesPayload
+                                    { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
+                                    }
+                                }
+                            }
+                        )
+                        authBase
             (stLocalOnly, _) <- runActionQueue env
                 [ DisplayAct (SetMobileToolbarPosition ToolbarBottomRight)
                 , DisplayAct (SetLayoutDensity DensityCompact)
@@ -2751,47 +2871,55 @@ spec = do
                 , DisplayAct ToggleExtQuickBar
                 ]
                 stReady
-            stLocalOnly.prefsSync.prefsDirty `shouldBe` False
-            stLocalOnly.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stLocalOnly.displaySettings.device.splitRatioPercent `shouldBe` 65
+            wsLocalOnly <- expectWorkspace stLocalOnly
+            wsLocalOnly.prefsSync.prefsDirty `shouldBe` False
+            stLocalOnly.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLocalOnly.device.displaySettings.device.splitRatioPercent `shouldBe` 65
             reqsLocal <- readIORef reqRef
             any (\ r -> r.url == "/api/auth/preferences") reqsLocal `shouldBe` False
 
             -- 2. In-flight push coalescing: mutation while prefsPushInFlight==True defers until first PUT completes, then flushes
             (stStep1, emitted1) <- runUpdateStep env (DisplayAct (SetShowInvisibles True)) stLocalOnly
-            stStep1.prefsSync.prefsPushInFlight `shouldBe` True
+            wsStep1 <- expectWorkspace stStep1
+            wsStep1.prefsSync.prefsPushInFlight `shouldBe` True
             length emitted1 `shouldBe` 1
             (stStep2, emitted2) <- runUpdateStep env (DisplayAct (SetEditorFontSize FontLarge)) stStep1
             -- Second mutation must NOT launch a concurrent PUT while first is in flight
+            wsStep2 <- expectWorkspace stStep2
             emitted2 `shouldBe` []
-            stStep2.prefsSync.prefsPushInFlight `shouldBe` True
+            wsStep2.prefsSync.prefsPushInFlight `shouldBe` True
             -- Deliver first PUT response -> immediately triggers coalesced second PUT and settles clean at v3
             (stSettled, _) <- runActionQueue env emitted1 stStep2
-            stSettled.prefsSync.prefsPushInFlight `shouldBe` False
-            stSettled.prefsSync.prefsDirty `shouldBe` False
-            stSettled.prefsSync.prefsVersion `shouldBe` 3
-            stSettled.displaySettings.synced.showInvisibles `shouldBe` True
-            stSettled.displaySettings.synced.fontSize `shouldBe` FontLarge
+            wsSettled <- expectWorkspace stSettled
+            wsSettled.prefsSync.prefsPushInFlight `shouldBe` False
+            wsSettled.prefsSync.prefsDirty `shouldBe` False
+            wsSettled.prefsSync.prefsVersion `shouldBe` 3
+            stSettled.device.displaySettings.synced.showInvisibles `shouldBe` True
+            stSettled.device.displaySettings.synced.fontSize `shouldBe` FontLarge
 
             -- 3. syncDisplaySettings == False opt-out keeps local display isolated AND preserves server's display on push
             writeIORef reqRef []
             let stOptOut :: ClientState
-                stOptOut = stSettled
-                    { displaySettings = stSettled.displaySettings
-                        { synced = stSettled.displaySettings.synced { theme = ThemeLight }
-                        , device = stSettled.displaySettings.device { syncDisplaySettings = False }
+                stOptOut = withDev
+                    (\ dev -> dev
+                        { displaySettings = dev.displaySettings
+                            { synced = dev.displaySettings.synced { theme = ThemeLight }
+                            , device = dev.displaySettings.device { syncDisplaySettings = False }
+                            }
                         }
-                    }
+                    )
+                    stSettled
             (stOptOutPulled, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right (Prefs.UserPreferencesResponse (clampNonNegativeInt 4) (Just sampleLaterUtcTime)
                     Prefs.emptyUserPreferencesPayload { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark }) })))
                 ]
                 stOptOut
             -- Local theme remains Light despite remote Dark
-            stOptOutPulled.displaySettings.synced.theme `shouldBe` ThemeLight
+            stOptOutPulled.device.displaySettings.synced.theme `shouldBe` ThemeLight
             -- Editing an extension while opted out preserves server's Dark display in the PUT payload!
             (stOptOutPushed, _) <- runActionQueue env [ExtensionAct (ToggleExtensionEnabled (ExtensionId "text-transform"))] stOptOutPulled
-            stOptOutPushed.prefsSync.prefsVersion `shouldBe` 5
+            wsOptOutPushed <- expectWorkspace stOptOutPushed
+            wsOptOutPushed.prefsSync.prefsVersion `shouldBe` 5
             optOutReqs <- readIORef reqRef
             case [ r | r <- optOutReqs, r.method == MethodPut, r.url == "/api/auth/preferences" ] of
                 [putReq] ->
@@ -2803,25 +2931,28 @@ spec = do
 
             -- 4. Guest display baseline & logout scrubbing (preserves device-local 13 fields, restores 12 synced fields)
             let stGuest :: ClientState
-                stGuest = (initialClientState bundledExtensions) { authState = AuthUnauthenticated emptyAuthFormState }
+                stGuest = mkUnauthenticatedState
             (stGuestDark, _) <- runActionQueue env [DisplayAct (SetThemeMode ThemeDark)] stGuest
-            stGuestDark.guestDisplaySettings.synced.theme `shouldBe` ThemeDark
+            stGuestDark.device.guestDisplaySettings.synced.theme `shouldBe` ThemeDark
             guestSaves <- readIORef savedGuestRef
             map (\ ds -> ds.synced.theme) guestSaves `shouldBe` [ThemeDark]
 
             let stUserA :: ClientState
-                stUserA = stLocalOnly
-                    { guestDisplaySettings = stGuestDark.guestDisplaySettings
-                    , displaySettings      = stLocalOnly.displaySettings
-                        { synced = stLocalOnly.displaySettings.synced { theme = ThemeLight, fontFamily = FontFamilySerif }
+                stUserA = withDev
+                    (\ dev -> dev
+                        { guestDisplaySettings = stGuestDark.device.guestDisplaySettings
+                        , displaySettings      = dev.displaySettings
+                            { synced = dev.displaySettings.synced { theme = ThemeLight, fontFamily = FontFamilySerif }
+                            }
                         }
-                    }
+                    )
+                    stLocalOnly
             (stLoggedOut, _) <- runActionQueue env [AuthAct (LoggedOut (mkSessionSeq 1) (Right ()))] stUserA
             -- Synced fields scrubbed back to guest baseline (Dark / Mono), device-local preserved (BottomRight / 65%)
-            stLoggedOut.displaySettings.synced.theme `shouldBe` ThemeDark
-            stLoggedOut.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
-            stLoggedOut.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stLoggedOut.displaySettings.device.splitRatioPercent `shouldBe` 65
+            stLoggedOut.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            stLoggedOut.device.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stLoggedOut.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLoggedOut.device.displaySettings.device.splitRatioPercent `shouldBe` 65
 
             -- 5. Cursor sync batching, local-* exclusion, TabBecameHidden flush, and LWW restore guard
             writeIORef reqRef []
@@ -2834,12 +2965,14 @@ spec = do
             (stMoved, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText doc1Long.id) 25 120 False (Just sampleUtcTime))) ]
                 stDoc1
-            Set.member doc1Long.id stMoved.dirtyCursorDocIds `shouldBe` True
-            Set.member doc1Long.id stMoved.cursorTouchedInSession `shouldBe` True
+            wsMoved <- expectWorkspace stMoved
+            Set.member doc1Long.id wsMoved.dirtyCursorDocIds `shouldBe` True
+            Set.member doc1Long.id wsMoved.cursorTouchedInSession `shouldBe` True
 
             -- TabBecameHidden flushes dirty cursor batch to server and clears dirtyCursorDocIds
             (stHiddenFlushed, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stMoved
-            Set.null stHiddenFlushed.dirtyCursorDocIds `shouldBe` True
+            wsHiddenFlushed <- expectWorkspace stHiddenFlushed
+            Set.null wsHiddenFlushed.dirtyCursorDocIds `shouldBe` True
             curReqs <- readIORef reqRef
             length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") curReqs) `shouldBe` 1
 
@@ -2849,7 +2982,8 @@ spec = do
             (stLocalMoved, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText localDoc.id) 4 0 False (Just sampleUtcTime))) ]
                 stLocalDoc
-            Set.member localDoc.id stLocalMoved.dirtyCursorDocIds `shouldBe` False
+            wsLocalMoved <- expectWorkspace stLocalMoved
+            Set.member localDoc.id wsLocalMoved.dirtyCursorDocIds `shouldBe` False
 
             -- ServerCursorPositionsLoaded restores untouched open doc via CmdSyncDocument, but NEVER jumps a touched doc
             writeIORef cmdRef []
@@ -2862,7 +2996,8 @@ spec = do
             (stDoc2Restored, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerCursorPositionsLoaded (mkSessionSeq 1) uidAlice (Right (Prefs.CursorPositionsResponse [srvCursorDoc2]))) ]
                 stDoc2Untouched
-            fmap (.cursorOffset) (Map.lookup doc2Long.id stDoc2Restored.cursorPositions) `shouldBe` Just 30
+            wsDoc2Restored <- expectWorkspace stDoc2Restored
+            fmap (.cursorOffset) (Map.lookup doc2Long.id wsDoc2Restored.cursorPositions) `shouldBe` Just 30
             cmdsRestored <- readIORef cmdRef
             let hasRestoredCursorCmd :: EditorCommand -> Bool
                 hasRestoredCursorCmd (CmdSyncDocument p) = p.initialCursorOffset == Just 30 && p.initialScrollTop == Just 240
@@ -2872,11 +3007,12 @@ spec = do
             -- Touched doc does NOT receive CmdSyncDocument jump when server returns newer cursor
             writeIORef cmdRef []
             let stDoc2Touched :: ClientState
-                stDoc2Touched = stDoc2Untouched { cursorTouchedInSession = Set.singleton doc2Long.id }
+                stDoc2Touched = withWs (\ ws -> ws { cursorTouchedInSession = Set.singleton doc2Long.id }) stDoc2Untouched
             (stDoc2NoJump, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerCursorPositionsLoaded (mkSessionSeq 1) uidAlice (Right (Prefs.CursorPositionsResponse [srvCursorDoc2]))) ]
                 stDoc2Touched
-            fmap (.cursorOffset) (Map.lookup doc2Long.id stDoc2NoJump.cursorPositions) `shouldBe` Just 30
+            wsDoc2NoJump <- expectWorkspace stDoc2NoJump
+            fmap (.cursorOffset) (Map.lookup doc2Long.id wsDoc2NoJump.cursorPositions) `shouldBe` Just 30
             cmdsNoJump <- readIORef cmdRef
             any hasRestoredCursorCmd cmdsNoJump `shouldBe` False
 
@@ -2985,19 +3121,21 @@ spec = do
                 guestBaselineDs :: DisplaySettings
                 guestBaselineDs = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeLight, fontFamily = FontFamilyMono } }
                 bootCheckingWithUserA :: ClientState
-                bootCheckingWithUserA = (initialClientState bundledExtensions)
-                    { authState            = AuthChecking
-                    , authSessionSeq       = mkSessionSeq 1
-                    , displaySettings      = userADisplay
-                    , guestDisplaySettings = guestBaselineDs
-                    }
+                bootCheckingWithUserA = withDev
+                    (\ dev -> dev
+                        { authSessionSeq       = mkSessionSeq 1
+                        , displaySettings      = userADisplay
+                        , guestDisplaySettings = guestBaselineDs
+                        }
+                    )
+                    (initialClientState bundledExtensions)
             (stBoot401, _) <- runActionQueue env
                 [ AuthAct (AuthSessionChecked (mkSessionSeq 1) (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing)))) ]
                 bootCheckingWithUserA
-            stBoot401.displaySettings.synced.theme `shouldBe` ThemeLight
-            stBoot401.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
-            stBoot401.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stBoot401.displaySettings.device.splitRatioPercent `shouldBe` 70
+            stBoot401.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stBoot401.device.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stBoot401.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stBoot401.device.displaySettings.device.splitRatioPercent `shouldBe` 70
 
             -- 3. Guest with no cached profile retains guest display on 401 AND does NOT auto-upload guest theme to brand-new v0 User B
             writeIORef cachedProfileRef Nothing
@@ -3005,27 +3143,33 @@ spec = do
             let guestDarkDs :: DisplaySettings
                 guestDarkDs = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } }
                 bootGuest :: ClientState
-                bootGuest = (initialClientState bundledExtensions)
-                    { authState            = AuthChecking
-                    , authSessionSeq       = mkSessionSeq 1
-                    , displaySettings      = guestDarkDs
-                    , guestDisplaySettings = guestDarkDs
-                    }
+                bootGuest = withDev
+                    (\ dev -> dev
+                        { authSessionSeq       = mkSessionSeq 1
+                        , displaySettings      = guestDarkDs
+                        , guestDisplaySettings = guestDarkDs
+                        }
+                    )
+                    (initialClientState bundledExtensions)
             (stGuest401, _) <- runActionQueue env
                 [ AuthAct (AuthSessionChecked (mkSessionSeq 1) (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Unauth" Nothing)))) ]
                 bootGuest
-            stGuest401.displaySettings.synced.theme `shouldBe` ThemeDark
+            stGuest401.device.displaySettings.synced.theme `shouldBe` ThemeDark
             let stUserBFromGuest :: ClientState
-                stUserBFromGuest = (mkAuthenticatedStateFor sessionBob)
-                    { displaySettings      = guestDarkDs
-                    , guestDisplaySettings = guestDarkDs
-                    , prefsSync = (mkAuthenticatedStateFor sessionBob).prefsSync { prefsLocalLoaded     = True }
-                    }
+                stUserBFromGuest = withDev
+                    (\ dev -> dev
+                        { displaySettings      = guestDarkDs
+                        , guestDisplaySettings = guestDarkDs
+                        }
+                    )
+                    $ withWs (\ ws -> ws { prefsSync = ws.prefsSync { prefsLocalLoaded = True } })
+                        (mkAuthenticatedStateFor sessionBob)
             (stUserBV0, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidBob (Right (Prefs.UserPreferencesResponse zeroNonNegativeInt Nothing Prefs.emptyUserPreferencesPayload))) ]
                 stUserBFromGuest
-            stUserBV0.prefsSync.prefsVersion `shouldBe` 0
-            stUserBV0.prefsSync.prefsDirty `shouldBe` False
+            wsUserBV0 <- expectWorkspace stUserBV0
+            wsUserBV0.prefsSync.prefsVersion `shouldBe` 0
+            wsUserBV0.prefsSync.prefsDirty `shouldBe` False
             reqsGuestV0 <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsGuestV0 `shouldBe` False
 
@@ -3036,53 +3180,61 @@ spec = do
             (stBootSwap, _) <- runActionQueue env
                 [ AuthAct (AuthSessionChecked (mkSessionSeq 1) (Right sessionBob)) ]
                 bootCheckingWithUserA
-            stBootSwap.displaySettings.synced.theme `shouldBe` ThemeLight
-            stBootSwap.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
-            stBootSwap.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stBootSwap.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stBootSwap.device.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stBootSwap.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             swapReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") swapReqs `shouldBe` False
             writeIORef serverPrefsRespRef defaultServerPrefsV5
 
             -- 5. Mid-session 401, other-tab mismatch, and expired offline auth all scrub synced display to guest baseline
             let stAuthUserA :: ClientState
-                stAuthUserA = (mkAuthenticatedStateFor sessionAlice)
-                    { displaySettings      = userADisplay
-                    , guestDisplaySettings = guestBaselineDs
-                    }
+                stAuthUserA = withDev
+                    (\ dev -> dev
+                        { displaySettings      = userADisplay
+                        , guestDisplaySettings = guestBaselineDs
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
             (stMid401, _) <- runActionQueue env
                 [ DocumentsAct (DocumentsLoaded (mkSessionSeq 1) (mkReqSeq 0) (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing)))) ]
                 stAuthUserA
-            stMid401.displaySettings.synced.theme `shouldBe` ThemeLight
-            stMid401.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stMid401.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stMid401.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             (stMismatch, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabAuthStateChanged (Just uidBob))) ]
                 stAuthUserA
-            stMismatch.displaySettings.synced.theme `shouldBe` ThemeLight
-            stMismatch.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stMismatch.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stMismatch.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             let expiredCap :: CachedAuthProfile
                 expiredCap = CachedAuthProfile sessionAlice.user sampleUtcTime (Just sampleUtcTime)
             (stExpiredOff, _) <- runActionQueue env
                 [ AuthAct (OfflineAuthProfileLoaded (mkSessionSeq 1) sampleLaterUtcTime (Right (Just expiredCap))) ]
                 bootCheckingWithUserA
-            stExpiredOff.displaySettings.synced.theme `shouldBe` ThemeLight
-            stExpiredOff.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stExpiredOff.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stExpiredOff.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             -- 6. Pre-local-load mutation (prefsLocalLoading == True) does NOT wipe IndexedDB; merges on UserExtensionPrefsLoaded
             writeIORef savedPrefsRef []
             let stBootLoading :: ClientState
-                stBootLoading = (mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoading = True
-                        , prefsLocalLoaded  = False
-                        }
-                    , networkStatus     = NetworkOffline
-                    }
-                preBootMutSeq :: ReqSeq UserPrefsMutationTag
-                preBootMutSeq = stBootLoading.prefsSync.userPrefsMutationSeq
+                stBootLoading = withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoading = True
+                                , prefsLocalLoaded  = False
+                                }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
+            wsBootLoading <- expectWorkspace stBootLoading
+            let preBootMutSeq :: ReqSeq UserPrefsMutationTag
+                preBootMutSeq = wsBootLoading.prefsSync.userPrefsMutationSeq
             (stMutDuringBoot, _) <- runActionQueue env [DisplayAct (SetThemeMode ThemeDark)] stBootLoading
-            stMutDuringBoot.prefsSync.prefsDirty `shouldBe` True
+            wsMutDuringBoot <- expectWorkspace stMutDuringBoot
+            wsMutDuringBoot.prefsSync.prefsDirty `shouldBe` True
             -- Must NOT have written uninitialized defaults to IndexedDB while prefsLocalLoading == True
             readIORef savedPrefsRef `shouldReturn` []
             let existingIdbPrefs :: UserExtensionPrefs
@@ -3103,31 +3255,37 @@ spec = do
             (stAfterBootMerge, _) <- runActionQueue env
                 [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) preBootMutSeq uidAlice (Right (Just existingIdbPrefs))) ]
                 stMutDuringBoot
-            stAfterBootMerge.prefsSync.prefsLocalLoaded `shouldBe` True
-            stAfterBootMerge.prefsSync.prefsLocalLoading `shouldBe` False
-            stAfterBootMerge.prefsSync.prefsVersion `shouldBe` 3
+            wsAfterBootMerge <- expectWorkspace stAfterBootMerge
+            wsAfterBootMerge.prefsSync.prefsLocalLoaded `shouldBe` True
+            wsAfterBootMerge.prefsSync.prefsLocalLoading `shouldBe` False
+            wsAfterBootMerge.prefsSync.prefsVersion `shouldBe` 3
             -- User's Dark toggle AND all existing IndexedDB shortcuts/macros/goals/local-goals/fontFamily preserved!
-            stAfterBootMerge.displaySettings.synced.theme `shouldBe` ThemeDark
-            stAfterBootMerge.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            Map.member (TargetBuiltin ScBold) stAfterBootMerge.customShortcuts `shouldBe` True
-            Map.lookup docA.id stAfterBootMerge.writingStats.writingGoals `shouldBe` Just 3500
-            Map.lookup localDoc.id stAfterBootMerge.writingStats.writingGoals `shouldBe` Just 999
-            fmap (.steps) (findMacroSlot quickSlotId stAfterBootMerge.macroStore) `shouldBe` Just [MacroInsertText "keep-me"]
+            stAfterBootMerge.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            stAfterBootMerge.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            Map.member (TargetBuiltin ScBold) wsAfterBootMerge.customShortcuts `shouldBe` True
+            Map.lookup docA.id wsAfterBootMerge.writingStats.writingGoals `shouldBe` Just 3500
+            Map.lookup localDoc.id wsAfterBootMerge.writingStats.writingGoals `shouldBe` Just 999
+            fmap (.steps) (findMacroSlot quickSlotId wsAfterBootMerge.macroStore) `shouldBe` Just [MacroInsertText "keep-me"]
             savedBoot <- readIORef savedPrefsRef
             length savedBoot `shouldBe` 1
 
             -- 7. Pre-server-load partial mutation (writing goal OR 1 display field) preserves untouched server v5 fields!
             writeIORef reqRef []
             let stPreSrv :: ClientState
-                stPreSrv = applyDocumentCreated jaMessages (Right docA) ((mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded  = False
-                        , prefsServerLoaded = False
-                        }
-                    , networkStatus     = NetworkOffline
-                    })
+                stPreSrv = applyDocumentCreated jaMessages (Right docA)
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoaded  = False
+                                , prefsServerLoaded = False
+                                }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
+            wsPreSrv <- expectWorkspace stPreSrv
             (stPreSrvLoaded, _) <- runActionQueue env
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) stPreSrv.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing))
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsPreSrv.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing))
                 , EditorAct (SetWritingGoalPreset 2000)
                 , DisplayAct (SetThemeMode ThemeLight)
                 ]
@@ -3153,14 +3311,15 @@ spec = do
                     }
             (stPreSrvMerged, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesLoaded (mkSessionSeq 1) uidAlice (Right srvV5Resp)) ]
-                (stPreSrvLoaded { networkStatus = NetworkOnline })
-            stPreSrvMerged.prefsSync.prefsVersion `shouldBe` 6
+                (withDev (\ dev -> dev { networkStatus = NetworkOnline }) stPreSrvLoaded)
+            wsPreSrvMerged <- expectWorkspace stPreSrvMerged
+            wsPreSrvMerged.prefsSync.prefsVersion `shouldBe` 6
             -- Local edits win (theme=Light, goal=2000) while untouched server fields survive (fontFamily=Serif, enabledExtensions=[], lastRepeatCount=7)
-            stPreSrvMerged.displaySettings.synced.theme `shouldBe` ThemeLight
-            stPreSrvMerged.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            stPreSrvMerged.extRuntime.enabledExtensions `shouldBe` Set.empty
-            stPreSrvMerged.macroStore.lastRepeatCount `shouldBe` 7
-            Map.lookup docA.id stPreSrvMerged.writingStats.writingGoals `shouldBe` Just 2000
+            stPreSrvMerged.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stPreSrvMerged.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            wsPreSrvMerged.extRuntime.enabledExtensions `shouldBe` Set.empty
+            wsPreSrvMerged.macroStore.lastRepeatCount `shouldBe` 7
+            Map.lookup docA.id wsPreSrvMerged.writingStats.writingGoals `shouldBe` Just 2000
 
             -- 8. Late ClientPreferencesLoaded preserves already-loaded synced display while adopting device-local fields
             let lateLocalDs :: DisplaySettings
@@ -3169,9 +3328,9 @@ spec = do
                     , device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomLeft }
                     }
             (stAfterLateCli, _) <- runActionQueue env [LifecycleAct (ClientPreferencesLoaded 540 lateLocalDs)] stPreSrvMerged
-            stAfterLateCli.displaySettings.synced.theme `shouldBe` ThemeLight
-            stAfterLateCli.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            stAfterLateCli.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            stAfterLateCli.device.displaySettings.synced.theme `shouldBe` ThemeLight
+            stAfterLateCli.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stAfterLateCli.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
 
             -- 9. Multi-tab TabUserPrefsUpdated converges PrefsSyncPending -> PrefsSyncSynced and ignores reload during in-flight push
             let tab2Synced :: UserExtensionPrefs
@@ -3182,77 +3341,99 @@ spec = do
                     }
             writeIORef reloadedPrefsRef (Just tab2Synced)
             let stTab2Pending :: ClientState
-                stTab2Pending = (mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded = True
-                        , prefsSyncStatus  = PrefsSyncPending
+                stTab2Pending = withWs
+                    (\ ws -> ws
+                        { prefsSync = ws.prefsSync
+                            { prefsLocalLoaded = True
+                            , prefsSyncStatus  = PrefsSyncPending
+                            }
                         }
-                    }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
             (stTab2Converged, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidAlice))] stTab2Pending
-            stTab2Converged.prefsSync.prefsVersion `shouldBe` 4
-            stTab2Converged.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 4 Nothing
+            wsTab2Converged <- expectWorkspace stTab2Converged
+            wsTab2Converged.prefsSync.prefsVersion `shouldBe` 4
+            wsTab2Converged.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 4 Nothing
 
             -- While prefsPushInFlight == True, TabUserPrefsUpdated must NOT overwrite in-flight state
             let stTab2InFlight :: ClientState
-                stTab2InFlight = stTab2Pending { prefsSync = stTab2Pending.prefsSync { prefsPushInFlight = True } }
+                stTab2InFlight = withWs (\ ws -> ws { prefsSync = ws.prefsSync { prefsPushInFlight = True } }) stTab2Pending
             (stTab2Protected, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidAlice))] stTab2InFlight
-            stTab2Protected.prefsSync.prefsVersion `shouldBe` 0
-            stTab2Protected.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncPending
+            wsTab2Protected <- expectWorkspace stTab2Protected
+            wsTab2Protected.prefsSync.prefsVersion `shouldBe` 0
+            wsTab2Protected.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncPending
 
             -- 10. Re-enabling SetSyncDisplaySettings True reconciles server display even when prefsDirty or prefsPushInFlight (including coalesced PUT #2)
             writeIORef reqRef []
             let stOptOutDirtyIdle :: ClientState
-                stOptOutDirtyIdle = (mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded       = True
-                        , prefsServerLoaded      = True
-                        , prefsVersion           = 4
-                        , prefsDirty             = True
-                        , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                stOptOutDirtyIdle = withDev
+                    (\ dev -> dev
+                        { displaySettings = defaultDisplaySettings
+                            { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
+                            , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
+                            }
                         }
-                    , displaySettings        = defaultDisplaySettings
-                        { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
-                        , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
-                        }
-                    }
+                    )
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoaded       = True
+                                , prefsServerLoaded      = True
+                                , prefsVersion           = 4
+                                , prefsDirty             = True
+                                , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                                }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
             (stOptInDirtyDone, _) <- runActionQueue env [DisplayAct (SetSyncDisplaySettings True)] stOptOutDirtyIdle
-            stOptInDirtyDone.displaySettings.synced.theme `shouldBe` ThemeDark
-            stOptInDirtyDone.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stOptInDirtyDone.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            stOptInDirtyDone.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
 
             writeIORef reqRef []
             let stOptOutInFlight :: ClientState
-                stOptOutInFlight = (mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded       = True
-                        , prefsServerLoaded      = True
-                        , prefsVersion           = 4
-                        , prefsDirty             = True
-                        , prefsPushInFlight      = True
-                        , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                stOptOutInFlight = withDev
+                    (\ dev -> dev
+                        { displaySettings = defaultDisplaySettings
+                            { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
+                            , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
+                            }
                         }
-                    , displaySettings        = defaultDisplaySettings
-                        { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
-                        , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
-                        }
-                    }
-                sentMutSeq1 :: ReqSeq UserPrefsMutationTag
-                sentMutSeq1 = stOptOutInFlight.prefsSync.userPrefsMutationSeq
+                    )
+                    $ withWs
+                        (\ ws -> ws
+                            { prefsSync = ws.prefsSync
+                                { prefsLocalLoaded       = True
+                                , prefsServerLoaded      = True
+                                , prefsVersion           = 4
+                                , prefsDirty             = True
+                                , prefsPushInFlight      = True
+                                , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
+                                }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
+            wsOptOutInFlight <- expectWorkspace stOptOutInFlight
+            let sentMutSeq1 :: ReqSeq UserPrefsMutationTag
+                sentMutSeq1 = wsOptOutInFlight.prefsSync.userPrefsMutationSeq
             -- Simulate concurrent non-display edit + re-enabling display sync while PUT #1 is in flight
             (stOptInCoalesced, _) <- runActionQueue env
                 [ ExtensionAct (ToggleExtensionEnabled (ExtensionId "text-transform"))
                 , DisplayAct (SetSyncDisplaySettings True)
                 ]
                 stOptOutInFlight
-            stOptInCoalesced.prefsSync.prefsNeedPullAfterPush `shouldBe` True
+            wsOptInCoalesced <- expectWorkspace stOptInCoalesced
+            wsOptInCoalesced.prefsSync.prefsNeedPullAfterPush `shouldBe` True
             -- Deliver PUT #1 completion -> launches coalesced PUT #2 (preserving server Dark display!), then deferred GET pull adopts Dark/Serif!
             (stOptInDone, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerUserPreferencesSaved (mkSessionSeq 1) sentMutSeq1 uidAlice
                     (Right (Prefs.UserPreferencesResponse (clampNonNegativeInt 5) (Just sampleLaterUtcTime) defaultServerPrefsV5.preferences)))
                 ]
                 stOptInCoalesced
-            stOptInDone.prefsSync.prefsNeedPullAfterPush `shouldBe` False
-            stOptInDone.displaySettings.synced.theme `shouldBe` ThemeDark
-            stOptInDone.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            wsOptInDone <- expectWorkspace stOptInDone
+            wsOptInDone.prefsSync.prefsNeedPullAfterPush `shouldBe` False
+            stOptInDone.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            stOptInDone.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             optInPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
             length optInPutReqs `shouldBe` 1
             case optInPutReqs of
@@ -3268,14 +3449,15 @@ spec = do
             let docALong :: Document
                 docALong = withDocBody (DocumentBody "0123456789abcdefghijklmnopqrstuvwxyz") docA
                 stCurOffline :: ClientState
-                stCurOffline = applyDocumentCreated jaMessages (Right docALong) ((mkAuthenticatedStateFor sessionAlice)
-                    { networkStatus = NetworkOffline
-                    })
+                stCurOffline = applyDocumentCreated jaMessages (Right docALong)
+                    $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                        (mkAuthenticatedStateFor sessionAlice)
             (stMoved1000, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 15 90 False (Just sampleUtcTime))) ]
                 stCurOffline
-            (stReconnFlush, _) <- runActionQueue env [LifecycleAct TabBecameHidden] (stMoved1000 { networkStatus = NetworkOnline })
-            Set.null stReconnFlush.dirtyCursorDocIds `shouldBe` True
+            (stReconnFlush, _) <- runActionQueue env [LifecycleAct TabBecameHidden] (withDev (\ dev -> dev { networkStatus = NetworkOnline }) stMoved1000)
+            wsReconnFlush <- expectWorkspace stReconnFlush
+            Set.null wsReconnFlush.dirtyCursorDocIds `shouldBe` True
             -- TabBecameHidden must NOT call flushSelectedCursorPosition (avoids overwriting live JS capture or bumping untouched docs)
             readIORef flushedCursorsRef `shouldReturn` []
             curPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
@@ -3289,14 +3471,17 @@ spec = do
             -- 12. TabBecameHidden skips preference auto-push when prefsSyncStatus is PrefsSyncError
             writeIORef reqRef []
             let stPrefsErr :: ClientState
-                stPrefsErr = (mkAuthenticatedStateFor sessionAlice)
-                    { prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded  = True
-                        , prefsServerLoaded = True
-                        , prefsDirty        = True
-                        , prefsSyncStatus   = PrefsSyncError "413 payload too large"
+                stPrefsErr = withWs
+                    (\ ws -> ws
+                        { prefsSync = ws.prefsSync
+                            { prefsLocalLoaded  = True
+                            , prefsServerLoaded = True
+                            , prefsDirty        = True
+                            , prefsSyncStatus   = PrefsSyncError "413 payload too large"
+                            }
                         }
-                    }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
             _ <- runActionQueue env [LifecycleAct TabBecameHidden] stPrefsErr
             errReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") errReqs `shouldBe` False
@@ -3309,21 +3494,26 @@ spec = do
                     | (i, did) <- zip [1 ..] manyIds
                     ]
                 stManyDirty :: ClientState
-                stManyDirty = (mkAuthenticatedStateFor sessionAlice)
-                    { cursorPositions   = manyPositions
-                    , dirtyCursorDocIds = Set.fromList manyIds
-                    }
+                stManyDirty = withWs
+                    (\ ws -> ws
+                        { cursorPositions   = manyPositions
+                        , dirtyCursorDocIds = Set.fromList manyIds
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
             -- Failed PUT preserves dirtyCursorDocIds for later retry
             writeIORef failCursorPutRef True
             (stFailedBatch, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stManyDirty
-            Set.size stFailedBatch.dirtyCursorDocIds `shouldBe` 55
-            stFailedBatch.cursorPushInFlight `shouldBe` False
+            wsFailedBatch <- expectWorkspace stFailedBatch
+            Set.size wsFailedBatch.dirtyCursorDocIds `shouldBe` 55
+            wsFailedBatch.cursorPushInFlight `shouldBe` False
 
             -- Successful PUT drains 55 dirty docs in 2 batches (50 + 5)
             writeIORef failCursorPutRef False
             writeIORef reqRef []
             (stDrainedBatch, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stFailedBatch
-            Set.null stDrainedBatch.dirtyCursorDocIds `shouldBe` True
+            wsDrainedBatch <- expectWorkspace stDrainedBatch
+            Set.null wsDrainedBatch.dirtyCursorDocIds `shouldBe` True
             batchPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
             length batchPutReqs `shouldBe` 2
 
@@ -3335,34 +3525,41 @@ spec = do
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 5 10 False (Just sampleUtcTime))) ]
                 stCurStart
             (stCurInFlight, emittedCur1) <- runUpdateStep env (LifecycleAct TabBecameHidden) stCurM1
-            stCurInFlight.cursorPushInFlight `shouldBe` True
+            wsCurInFlight <- expectWorkspace stCurInFlight
+            wsCurInFlight.cursorPushInFlight `shouldBe` True
             (stCurM2, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 20 80 False (Just sampleLaterUtcTime))) ]
                 stCurInFlight
             (stCurFinal, _) <- runActionQueue env emittedCur1 stCurM2
-            Set.null stCurFinal.dirtyCursorDocIds `shouldBe` True
+            wsCurFinal <- expectWorkspace stCurFinal
+            Set.null wsCurFinal.dirtyCursorDocIds `shouldBe` True
             reFlushReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
             length reFlushReqs `shouldBe` 2
 
             -- local-* promotion via DocumentSaved promotes cursor into dirtyCursorDocIds and flushes to server; permanent delete cleans sets
             writeIORef reqRef []
             let stLocSavedBase :: ClientState
-                stLocSavedBase = (applyDocumentCreated jaMessages (Right localDoc) (mkAuthenticatedStateFor sessionAlice))
-                    { cursorPositions        = Map.singleton localDoc.id (DocumentCursorPosition uidAlice localDoc.id 3 40 sampleUtcTime)
-                    , cursorTouchedInSession = Set.singleton localDoc.id
-                    , savingDocument         = Just (localDoc.id, draftFromDocument localDoc)
-                    }
+                stLocSavedBase = withWs
+                    (\ ws -> ws
+                        { cursorPositions        = Map.singleton localDoc.id (DocumentCursorPosition uidAlice localDoc.id 3 40 sampleUtcTime)
+                        , cursorTouchedInSession = Set.singleton localDoc.id
+                        , activeSave             = Just (mkActiveSaveOp localDoc (draftFromDocument localDoc))
+                        }
+                    )
+                    (applyDocumentCreated jaMessages (Right localDoc) (mkAuthenticatedStateFor sessionAlice))
             (stLocPromoted, _) <- runActionQueue env [DocumentsAct (DocumentSaved (mkSessionSeq 1) localDoc.id (Right promotedDoc))] stLocSavedBase
-            Set.member promotedDoc.id stLocPromoted.cursorTouchedInSession `shouldBe` True
-            Set.null stLocPromoted.dirtyCursorDocIds `shouldBe` True
+            wsLocPromoted <- expectWorkspace stLocPromoted
+            Set.member promotedDoc.id wsLocPromoted.cursorTouchedInSession `shouldBe` True
+            Set.null wsLocPromoted.dirtyCursorDocIds `shouldBe` True
             promoReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
             length promoReqs `shouldBe` 1
 
             let stBeforePermDel :: ClientState
-                stBeforePermDel = stLocPromoted { dirtyCursorDocIds = Set.singleton promotedDoc.id }
+                stBeforePermDel = withWs (\ ws -> ws { dirtyCursorDocIds = Set.singleton promotedDoc.id }) stLocPromoted
             (stAfterPermDel, _) <- runActionQueue env [DocumentsAct (DocumentPermanentlyDeleted (mkSessionSeq 1) promotedDoc.id (Right ()))] stBeforePermDel
-            Set.member promotedDoc.id stAfterPermDel.dirtyCursorDocIds `shouldBe` False
-            Set.member promotedDoc.id stAfterPermDel.cursorTouchedInSession `shouldBe` False
+            wsAfterPermDel <- expectWorkspace stAfterPermDel
+            Set.member promotedDoc.id wsAfterPermDel.dirtyCursorDocIds `shouldBe` False
+            Set.member promotedDoc.id wsAfterPermDel.cursorTouchedInSession `shouldBe` False
 
             -- ServerCursorPositionsLoaded persists updates via single batch putCursorPositions call
             writeIORef batchCursorsRef []
@@ -3383,24 +3580,29 @@ spec = do
                 newerIdbCur :: DocumentCursorPosition
                 newerIdbCur = DocumentCursorPosition uidAlice docA.id 2084 400 (addUTCTime 30 sampleUtcTime)
                 stBootCurLoading :: ClientState
-                stBootCurLoading = (mkAuthenticatedStateFor sessionAlice)
-                    { cursorPositionsLoading = True
-                    , offlineStoreLoading    = True
-                    , draftsLoading          = True
-                    }
+                stBootCurLoading = withWs
+                    (\ ws -> ws
+                        { cursorPositionsLoading = True
+                        , offlineStoreLoading    = True
+                        , draftsLoading          = True
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
             (stStashedCur, _) <- runActionQueue env
                 [ PrefsSyncAct (ServerCursorPositionsLoaded (mkSessionSeq 1) uidAlice (Right (Prefs.CursorPositionsResponse [staleSrvCur]))) ]
                 stBootCurLoading
-            stStashedCur.cursorPendingServerResp `shouldBe` Just (Prefs.CursorPositionsResponse [staleSrvCur])
+            wsStashedCur <- expectWorkspace stStashedCur
+            wsStashedCur.cursorPendingServerResp `shouldBe` Just (Prefs.CursorPositionsResponse [staleSrvCur])
             stashedWrites <- readIORef batchCursorsRef
             stashedWrites `shouldBe` []
 
             (stReconciledCur, _) <- runActionQueue env
                 [ OfflineSyncAct (CursorPositionsLoaded (mkSessionSeq 1) uidAlice (Right [newerIdbCur])) ]
                 stStashedCur
-            stReconciledCur.cursorPositionsLoading `shouldBe` False
-            stReconciledCur.cursorPendingServerResp `shouldBe` Nothing
-            fmap (.cursorOffset) (Map.lookup docA.id stReconciledCur.cursorPositions) `shouldBe` Just 2084
+            wsReconciledCur <- expectWorkspace stReconciledCur
+            wsReconciledCur.cursorPositionsLoading `shouldBe` False
+            wsReconciledCur.cursorPendingServerResp `shouldBe` Nothing
+            fmap (.cursorOffset) (Map.lookup docA.id wsReconciledCur.cursorPositions) `shouldBe` Just 2084
             afterIdbWrites <- readIORef batchCursorsRef
             afterIdbWrites `shouldBe` []
             pushedNewerCurReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
@@ -3694,20 +3896,24 @@ spec = do
                     , lastRepeatUntilEnd = False
                     }
                 stAuth :: ClientState
-                stAuth = (mkAuthenticatedStateFor sessionAlice)
-                    { macroStore          = initMacros
-                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync
-                        { prefsLocalLoaded    = True
-                        , prefsServerLoaded   = True
-                        , prefsVersion        = 1
+                stAuth = withWs
+                    (\ ws -> ws
+                        { macroStore  = initMacros
+                        , prefsSync   = ws.prefsSync
+                            { prefsLocalLoaded  = True
+                            , prefsServerLoaded = True
+                            , prefsVersion      = 1
+                            }
+                        , activeModal = Just ModalMacroManager
                         }
-                    , macroUiState        = emptyMacroUiState { macroManagerModalOpen = True }
-                    , settingsModalTab    = Just SettingsTabShortcuts
-                    }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
+            wsAuth <- expectWorkspace stAuth
 
             -- 1) Macro export writes JSON spec and displays notice
             (stAfterMacroExp, _) <- runActionQueue env [MacroAct ExportMacrosJson] stAuth
-            stAfterMacroExp.macroUiState.macroManagerError `shouldBe` Nothing
+            wsAfterMacroExp <- expectWorkspace stAfterMacroExp
+            wsAfterMacroExp.macroUiState.macroManagerError `shouldBe` Nothing
             statusNoticeMessage stAfterMacroExp `shouldBe` Just jaMessages.prefsSyncUi.noticeMacrosExported
             macroExports <- readIORef exportsRef
             length macroExports `shouldBe` 1
@@ -3727,14 +3933,16 @@ spec = do
             writeIORef cmdRef []
             writeIORef savedPrefsRef []
             let stRecording :: ClientState
-                stRecording = stAfterMacroExp
-                    { macroUiState = stAfterMacroExp.macroUiState { macroRecording = True, macroStepCount = 2 }
-                    }
+                stRecording = withWs
+                    (\ ws -> ws { macroUiState = ws.macroUiState { macroRecording = True, macroStepCount = 2 } })
+                    stAfterMacroExp
+            wsRecording <- expectWorkspace stRecording
             (stAfterMacroImp, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stRecording
-            stAfterMacroImp.macroUiState.macroRecording `shouldBe` False
-            stAfterMacroImp.macroUiState.macroManagerError `shouldBe` Nothing
-            map (.slotId) stAfterMacroImp.macroStore.slots `shouldBe` [MacroSlotId "slot-1", MacroSlotId "slot-2"]
-            stAfterMacroImp.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> stRecording.prefsSync.userPrefsMutationSeq)
+            wsAfterMacroImp <- expectWorkspace stAfterMacroImp
+            wsAfterMacroImp.macroUiState.macroRecording `shouldBe` False
+            wsAfterMacroImp.macroUiState.macroManagerError `shouldBe` Nothing
+            map (.slotId) wsAfterMacroImp.macroStore.slots `shouldBe` [MacroSlotId "slot-1", MacroSlotId "slot-2"]
+            wsAfterMacroImp.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> wsRecording.prefsSync.userPrefsMutationSeq)
             cmdsAfterMacroImp <- readIORef cmdRef
             (CmdMacroCancelRecording `elem` cmdsAfterMacroImp) `shouldBe` True
             savedAfterMacroImp <- readIORef savedPrefsRef
@@ -3746,64 +3954,86 @@ spec = do
             --    JS 256 KiB ImportFileTooLarge maps cleanly; 32-slot full store surfaces errSlotLimitReached
             writeIORef pickResultRef (FilePickSelected (ImportedFile "bad.json" "{invalid"))
             (stBadMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stAfterMacroImp
-            stBadMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferInvalidJson
-            stBadMacro.macroStore `shouldBe` stAfterMacroImp.macroStore
+            wsBadMacro <- expectWorkspace stBadMacro
+            wsBadMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferInvalidJson
+            wsBadMacro.macroStore `shouldBe` wsAfterMacroImp.macroStore
 
             writeIORef pickResultRef (FilePickError (ImportFileTooLarge 300000 maxPrefsTransferFileBytes))
             (stTooBigMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stAfterMacroImp
-            stTooBigMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferFileTooLarge
+            wsTooBigMacro <- expectWorkspace stTooBigMacro
+            wsTooBigMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferFileTooLarge
 
             let stFullMacros :: ClientState
-                stFullMacros = stAfterMacroImp
-                    { macroStore = MacroStore
-                        { activeSlotId = MacroSlotId "slot-1"
-                        , slots =
-                            [ MacroSlot (MacroSlotId ("full-" <> Txt.pack (show i))) ("F" <> Txt.pack (show i)) [MacroInsertText "x"]
-                            | i <- [1 :: Int .. maxMacroSlots]
-                            ]
-                        , lastRepeatCount    = 1
-                        , lastRepeatUntilEnd = False
+                stFullMacros = withWs
+                    (\ ws -> ws
+                        { macroStore = MacroStore
+                            { activeSlotId = MacroSlotId "slot-1"
+                            , slots =
+                                [ MacroSlot (MacroSlotId ("full-" <> Txt.pack (show i))) ("F" <> Txt.pack (show i)) [MacroInsertText "x"]
+                                | i <- [1 :: Int .. maxMacroSlots]
+                                ]
+                            , lastRepeatCount    = 1
+                            , lastRepeatUntilEnd = False
+                            }
                         }
-                    }
+                    )
+                    stAfterMacroImp
+            wsFullMacros <- expectWorkspace stFullMacros
             writeIORef pickResultRef (FilePickSelected (ImportedFile "macros.json" macroFileJson))
             (stLimitMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stFullMacros
-            stLimitMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.macroUi.errSlotLimitReached
-            stLimitMacro.macroStore `shouldBe` stFullMacros.macroStore
+            wsLimitMacro <- expectWorkspace stLimitMacro
+            wsLimitMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.macroUi.errSlotLimitReached
+            wsLimitMacro.macroStore `shouldBe` wsFullMacros.macroStore
 
             -- Stale authSessionSeq, closed modal, and active replay ignore MacrosJsonFilePicked
             (stStaleMacro, _) <- runActionQueue env
                 [MacroAct (MacrosJsonFilePicked (mkSessionSeq 999) (FilePickSelected (ImportedFile "macros.json" macroFileJson)))]
                 stAuth
-            stStaleMacro.macroStore `shouldBe` stAuth.macroStore
+            wsStaleMacro <- expectWorkspace stStaleMacro
+            wsStaleMacro.macroStore `shouldBe` wsAuth.macroStore
 
             let stClosedMacroModal :: ClientState
-                stClosedMacroModal = stAuth { macroUiState = emptyMacroUiState { macroManagerModalOpen = False } }
+                stClosedMacroModal = withWs (\ ws -> ws { activeModal = Nothing }) stAuth
+            wsClosedMacroModal <- expectWorkspace stClosedMacroModal
             (stClosedMacroRes, _) <- runActionQueue env
                 [ MacroAct (MacrosJsonFilePicked (mkSessionSeq 1) (FilePickSelected (ImportedFile "macros.json" macroFileJson)))
                 , MacroAct (MacrosJsonExported (mkSessionSeq 1) (Left "disk error"))
                 ]
                 stClosedMacroModal
-            stClosedMacroRes.macroStore `shouldBe` stClosedMacroModal.macroStore
-            stClosedMacroRes.macroUiState.macroManagerError `shouldBe` Nothing
+            wsClosedMacroRes <- expectWorkspace stClosedMacroRes
+            wsClosedMacroRes.macroStore `shouldBe` wsClosedMacroModal.macroStore
+            wsClosedMacroRes.macroUiState.macroManagerError `shouldBe` Nothing
 
             let stReplayingMacro :: ClientState
-                stReplayingMacro = stAuth { macroUiState = stAuth.macroUiState { macroActiveReplayId = Just 7 } }
+                stReplayingMacro = withWs (\ ws -> ws { macroUiState = ws.macroUiState { macroActiveReplayId = Just 7 } }) stAuth
+            wsReplayingMacro <- expectWorkspace stReplayingMacro
             (stReplayRes, _) <- runActionQueue env
                 [MacroAct (MacrosJsonFilePicked (mkSessionSeq 1) (FilePickSelected (ImportedFile "macros.json" macroFileJson)))]
                 stReplayingMacro
-            stReplayRes.macroStore `shouldBe` stReplayingMacro.macroStore
+            wsReplayRes <- expectWorkspace stReplayRes
+            wsReplayRes.macroStore `shouldBe` wsReplayingMacro.macroStore
 
             -- 4) Shortcut export & import work on mobile touch (isNarrowViewport && hasCoarsePointer),
             --    sync shortcuts to editor + server, and preserve shortcutsTransferError until modal close
             let stMobileShortcuts :: ClientState
-                stMobileShortcuts = stAuth
-                    { isNarrowViewport = True
-                    , hasCoarsePointer = True
-                    , customShortcuts  = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True True False (KeyLetter 'B')))
-                    }
+                stMobileShortcuts = withDev
+                    (\ dev -> dev
+                        { isNarrowViewport = True
+                        , hasCoarsePointer = True
+                        }
+                    )
+                    $ withWs
+                        (\ ws -> ws
+                            { activeModal     = Just (ModalSettings SettingsTabShortcuts)
+                            , customShortcuts = Map.singleton (TargetBuiltin ScBold) (OverrideChord (KeyChord True True False (KeyLetter 'B')))
+                            }
+                        )
+                        stAuth
+            wsMobileShortcuts <- expectWorkspace stMobileShortcuts
             writeIORef exportsRef []
             (stAfterScExp, _) <- runActionQueue env [ShortcutEditorAct OpExportShortcutsJson] stMobileShortcuts
-            stAfterScExp.shortcutsTransferError `shouldBe` Nothing
+            wsAfterScExp <- expectWorkspace stAfterScExp
+            wsAfterScExp.shortcutsTransferError `shouldBe` Nothing
             scExports <- readIORef exportsRef
             length scExports `shouldBe` 1
             let exportedScText :: Text
@@ -3814,16 +4044,18 @@ spec = do
             -- Import invalid JSON on mobile touch -> shortcutsTransferError is NOT wiped by mobile touch invariant!
             writeIORef pickResultRef (FilePickSelected (ImportedFile "wrong.json" macroFileJson))
             (stMobileScErr, _) <- runActionQueue env [ShortcutEditorAct OpImportShortcutsJson] stAfterScExp
-            stMobileScErr.shortcutsTransferError `shouldBe` Just jaMessages.prefsSyncUi.errTransferWrongKindShortcuts
+            wsMobileScErr <- expectWorkspace stMobileScErr
+            wsMobileScErr.shortcutsTransferError `shouldBe` Just jaMessages.prefsSyncUi.errTransferWrongKindShortcuts
 
             -- Import valid shortcuts JSON on mobile touch -> replaces customShortcuts, clears error, syncs editor & server
             writeIORef pickResultRef (FilePickSelected (ImportedFile "shortcuts.json" exportedScText))
             writeIORef cmdRef []
             writeIORef reqRef []
             (stMobileScOk, _) <- runActionQueue env [ShortcutEditorAct OpImportShortcutsJson]
-                (stMobileScErr { customShortcuts = Map.empty, settingsModalTab = Just SettingsTabShortcuts })
-            stMobileScOk.shortcutsTransferError `shouldBe` Nothing
-            stMobileScOk.customShortcuts `shouldBe` stMobileShortcuts.customShortcuts
+                (withWs (\ ws -> ws { customShortcuts = Map.empty, activeModal = Just (ModalSettings SettingsTabShortcuts) }) stMobileScErr)
+            wsMobileScOk <- expectWorkspace stMobileScOk
+            wsMobileScOk.shortcutsTransferError `shouldBe` Nothing
+            wsMobileScOk.customShortcuts `shouldBe` wsMobileShortcuts.customShortcuts
             scCmds <- readIORef cmdRef
             let isSyncShortcutsCmd :: EditorCommand -> Bool
                 isSyncShortcutsCmd CmdSyncShortcuts{} = True
@@ -3834,31 +4066,33 @@ spec = do
 
             -- Closing shortcuts modal clears shortcutsTransferError; late async error after close never leaks into next open
             (stClosedSc, _) <- runActionQueue env [DisplayAct CloseShortcutsModal] stMobileScErr
-            stClosedSc.shortcutsTransferError `shouldBe` Nothing
+            wsClosedSc <- expectWorkspace stClosedSc
+            wsClosedSc.shortcutsTransferError `shouldBe` Nothing
             (stLateScErr, _) <- runActionQueue env
                 [ ShortcutEditorAct (ShortcutsJsonExported (mkSessionSeq 1) (Left "export failed"))
                 , ShortcutEditorAct (ShortcutsJsonFilePicked (mkSessionSeq 1) (FilePickSelected (ImportedFile "shortcuts.json" exportedScText)))
                 ]
                 stClosedSc
-            stLateScErr.shortcutsTransferError `shouldBe` Nothing
-            stLateScErr.customShortcuts `shouldBe` stClosedSc.customShortcuts
+            wsLateScErr <- expectWorkspace stLateScErr
+            wsLateScErr.shortcutsTransferError `shouldBe` Nothing
+            wsLateScErr.customShortcuts `shouldBe` wsClosedSc.customShortcuts
 
             -- 5) TriggerSyncPreferencesNow ignores redundant triggers while syncing or push in flight;
             --    SetSyncDisplaySettings is ignored during logout
             writeIORef reqRef []
             let stBusySync :: ClientState
-                stBusySync = stAuth { prefsSync = stAuth.prefsSync { prefsSyncStatus = PrefsSyncSyncing } }
+                stBusySync = withWs (\ ws -> ws { prefsSync = ws.prefsSync { prefsSyncStatus = PrefsSyncSyncing } }) stAuth
             _ <- runActionQueue env [PrefsSyncAct TriggerSyncPreferencesNow] stBusySync
             let stPushBusy :: ClientState
-                stPushBusy = stAuth { prefsSync = stAuth.prefsSync { prefsPushInFlight = True } }
+                stPushBusy = withWs (\ ws -> ws { prefsSync = ws.prefsSync { prefsPushInFlight = True } }) stAuth
             _ <- runActionQueue env [PrefsSyncAct TriggerSyncPreferencesNow] stPushBusy
             busyReqs <- readIORef reqRef
             busyReqs `shouldBe` []
 
             let stLoggingOut :: ClientState
-                stLoggingOut = stAuth { isLoggingOut = True }
+                stLoggingOut = withWs (\ ws -> ws { isLoggingOut = True }) stAuth
             (stAfterLogoutToggle, _) <- runActionQueue env [DisplayAct (SetSyncDisplaySettings False)] stLoggingOut
-            stAfterLogoutToggle.displaySettings.device.syncDisplaySettings `shouldBe` True
+            stAfterLogoutToggle.device.displaySettings.device.syncDisplaySettings `shouldBe` True
 
         it "renders canonical sync controls in Account tab (without duplicating toggles in Display tab), and JSON transfer controls in Shortcuts/Macros" $ do
             sessionAlice <- mkSampleAuthSession "user-v3" "alicev3" (Just "アリス")
@@ -3869,8 +4103,7 @@ spec = do
                 -- 1) Unauthenticated Settings -> Display tab hides sync controls & shortcut
                 stUnauthDisp :: ClientState
                 stUnauthDisp = (initialClientState bundledExtensions)
-                    { authState        = AuthUnauthenticated emptyAuthFormState
-                    , settingsModalTab = Just SettingsTabDisplay
+                    { session = SessionUnauthenticated emptyAuthFormState (Just SettingsTabDisplay) False
                     }
                 htmlUnauthDisp :: Text
                 htmlUnauthDisp = renderHtml stUnauthDisp
@@ -3880,10 +4113,13 @@ spec = do
 
             -- 2) Authenticated Settings -> Display tab shows compact sync status badge + Account tab shortcut ONLY (zero duplicated sync toggles!)
             let stAuthDisp :: ClientState
-                stAuthDisp = (mkAuthenticatedStateFor sessionAlice)
-                    { settingsModalTab = Just SettingsTabDisplay
-                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
-                    }
+                stAuthDisp = withWs
+                    (\ ws -> ws
+                        { activeModal = Just (ModalSettings SettingsTabDisplay)
+                        , prefsSync   = ws.prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
                 htmlAuthDisp :: Text
                 htmlAuthDisp = renderHtml stAuthDisp
             Txt.isInfixOf "tt-settings-sync-shortcut" htmlAuthDisp `shouldBe` True
@@ -3894,10 +4130,13 @@ spec = do
 
             -- 2b) Settings -> Account tab is the canonical home for sync display toggle & manual sync button, and disables manual sync when offline-cached
             let stAuthAcc :: ClientState
-                stAuthAcc = (mkAuthenticatedStateFor sessionAlice)
-                    { settingsModalTab = Just SettingsTabAccount
-                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
-                    }
+                stAuthAcc = withWs
+                    (\ ws -> ws
+                        { activeModal = Just (ModalSettings SettingsTabAccount)
+                        , prefsSync   = ws.prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
                 htmlAuthAcc :: Text
                 htmlAuthAcc = renderHtml stAuthAcc
             Txt.isInfixOf "tt-sync-display-on" htmlAuthAcc `shouldBe` True
@@ -3906,12 +4145,14 @@ spec = do
             Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlAuthAcc `shouldBe` False
 
             let stOfflineCachedAcc :: ClientState
-                stOfflineCachedAcc = (initialClientState bundledExtensions)
-                    { authState        = AuthOfflineCached sessionAlice.user
-                    , networkStatus    = NetworkOnline
-                    , settingsModalTab = Just SettingsTabAccount
-                    , prefsSync = (initialClientState bundledExtensions).prefsSync { prefsSyncStatus = PrefsSyncPending }
-                    }
+                stOfflineCachedAcc = withDev (\ dev -> dev { networkStatus = NetworkOnline })
+                    $ withWs
+                        (\ ws -> ws
+                            { activeModal = Just (ModalSettings SettingsTabAccount)
+                            , prefsSync   = ws.prefsSync { prefsSyncStatus = PrefsSyncPending }
+                            }
+                        )
+                        (mkOfflineStateFor sessionAlice.user)
                 htmlOfflineCachedAcc :: Text
                 htmlOfflineCachedAcc = renderHtml stOfflineCachedAcc
             Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlOfflineCachedAcc `shouldBe` True
@@ -3919,11 +4160,15 @@ spec = do
 
             -- 3) Account settings tab renders sync section, error detail on PrefsSyncError, and local-only note when syncDisplaySettings = False
             let stAccount :: ClientState
-                stAccount = (mkAuthenticatedStateFor sessionAlice)
-                    { settingsModalTab = Just SettingsTabAccount
-                    , displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { syncDisplaySettings = False } }
-                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncError "同期競合エラー詳細" }
-                    }
+                stAccount = withDev
+                    (\ dev -> dev { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { syncDisplaySettings = False }) defaultDisplaySettings })
+                    $ withWs
+                        (\ ws -> ws
+                            { activeModal = Just (ModalSettings SettingsTabAccount)
+                            , prefsSync   = ws.prefsSync { prefsSyncStatus = PrefsSyncError "同期競合エラー詳細" }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
                 htmlAccount :: Text
                 htmlAccount = renderHtml stAccount
             Txt.isInfixOf "tt-account-sync-section" htmlAccount `shouldBe` True
@@ -3934,9 +4179,8 @@ spec = do
 
             -- 4) Macro manager modal renders JSON transfer bar (export disabled when empty, enabled when non-empty)
             let stMacroEmpty :: ClientState
-                stMacroEmpty = (mkAuthenticatedStateFor sessionAlice)
-                    { macroUiState = emptyMacroUiState { macroManagerModalOpen = True }
-                    }
+                stMacroEmpty = withWs (\ ws -> ws { activeModal = Just ModalMacroManager })
+                    (mkAuthenticatedStateFor sessionAlice)
                 htmlMacroEmpty :: Text
                 htmlMacroEmpty = renderHtml stMacroEmpty
             Txt.isInfixOf "tt-prefs-transfer-bar" htmlMacroEmpty `shouldBe` True
@@ -3944,14 +4188,17 @@ spec = do
             Txt.isInfixOf "tt-macro-import-btn" htmlMacroEmpty `shouldBe` True
 
             let stMacroPopulated :: ClientState
-                stMacroPopulated = stMacroEmpty
-                    { macroStore = MacroStore
-                        { activeSlotId       = quickSlotId
-                        , slots              = [MacroSlot quickSlotId "Q" [MacroInsertText "x"]]
-                        , lastRepeatCount    = 1
-                        , lastRepeatUntilEnd = False
+                stMacroPopulated = withWs
+                    (\ ws -> ws
+                        { macroStore = MacroStore
+                            { activeSlotId       = quickSlotId
+                            , slots              = [MacroSlot quickSlotId "Q" [MacroInsertText "x"]]
+                            , lastRepeatCount    = 1
+                            , lastRepeatUntilEnd = False
+                            }
                         }
-                    }
+                    )
+                    stMacroEmpty
                 htmlMacroPopulated :: Text
                 htmlMacroPopulated = renderHtml stMacroPopulated
             Txt.isInfixOf "tt-macro-export-btn" htmlMacroPopulated `shouldBe` True
@@ -3959,12 +4206,19 @@ spec = do
 
             -- 5) Shortcuts modal renders JSON transfer bar & transfer error on mobile touch while keeping key-edit boxes hidden
             let stMobileScView :: ClientState
-                stMobileScView = (mkAuthenticatedStateFor sessionAlice)
-                    { settingsModalTab       = Just SettingsTabShortcuts
-                    , isNarrowViewport       = True
-                    , hasCoarsePointer       = True
-                    , shortcutsTransferError = Just "種別不一致テスト"
-                    }
+                stMobileScView = withDev
+                    (\ dev -> dev
+                        { isNarrowViewport = True
+                        , hasCoarsePointer = True
+                        }
+                    )
+                    $ withWs
+                        (\ ws -> ws
+                            { activeModal            = Just (ModalSettings SettingsTabShortcuts)
+                            , shortcutsTransferError = Just "種別不一致テスト"
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
                 htmlMobileScView :: Text
                 htmlMobileScView = renderHtml stMobileScView
             Txt.isInfixOf "tt-shortcuts-export-btn" htmlMobileScView `shouldBe` True
@@ -4027,14 +4281,16 @@ spec = do
                     , snapshotLabel = Nothing
                     }
                 stSeed :: ClientState
-                stSeed = authBase
-                    { selectedDocument = Just docA
-                    , draft            = withDraftBody (DocumentBody "現在編集中の未保存本文") (draftFromDocument docA)
-                    , draftBodyDirty   = True
-                    , storedDrafts     = Map.fromList [(docB.id, sdB), (docOrphanId, sdOrphan)]
-                    , orphanedDrafts   = Map.singleton docOrphanId sdOrphan
-                    , pendingSaves     = Map.singleton docPendingId psPending
-                    }
+                stSeed = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft docA (withDraftBody (DocumentBody "現在編集中の未保存本文") (draftFromDocument docA))
+                    $ withWs
+                        (\ ws -> ws
+                            { storedDrafts   = Map.fromList [(docB.id, sdB), (docOrphanId, sdOrphan)]
+                            , orphanedDrafts = Map.singleton docOrphanId sdOrphan
+                            , pendingSaves   = Map.singleton docPendingId psPending
+                            }
+                        )
+                        authBase
             map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts stSeed) `shouldBe` [docB.id, docA.id]
             countDraftCenterItems stSeed `shouldBe` 4
 
@@ -4044,7 +4300,7 @@ spec = do
                 (pure FilePickCancelled)
 
             (stOpen, _) <- runActionQueue env [DraftCenterMergeAct OpenDraftCenter] stSeed
-            stOpen.draftCenter.draftCenterOpen `shouldBe` True
+            isDraftCenterOpen stOpen `shouldBe` True
             let dcHtml :: Text
                 dcHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
             dcHtml `shouldSatisfy` Txt.isInfixOf jaMessages.diffUi.draftCenterTitle
@@ -4053,30 +4309,34 @@ spec = do
             dcHtml `shouldSatisfy` Txt.isInfixOf "tt-draft-center-count-badge"
 
             (stBlocked, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stOpen
-            stBlocked.backupZip.backupModalOpen `shouldBe` False
+            isBackupModalOpen stBlocked `shouldBe` False
 
             (stNavGuarded, _) <- runActionQueue env [DraftCenterMergeAct (DraftCenterOpenDocument docB.id)] stOpen
-            stNavGuarded.draftCenter.draftCenterOpen `shouldBe` False
-            stNavGuarded.pendingNavigation `shouldBe` Just (NavOpenDocument docB.id)
+            isDraftCenterOpen stNavGuarded `shouldBe` False
+            pendingNavigationMaybe stNavGuarded `shouldBe` Just (NavOpenDocument docB.id)
 
             (stDiscardB, _) <- runActionQueue env [DraftCenterMergeAct (DraftCenterDiscardDraft docB.id)] stOpen
-            Map.member docB.id stDiscardB.storedDrafts `shouldBe` False
-            Map.member docOrphanId stDiscardB.orphanedDrafts `shouldBe` True
+            wsDiscardB <- expectWorkspace stDiscardB
+            Map.member docB.id wsDiscardB.storedDrafts `shouldBe` False
+            Map.member docOrphanId wsDiscardB.orphanedDrafts `shouldBe` True
             deletedAfterB <- readIORef deletedIdsRef
             deletedAfterB `shouldBe` [docB.id]
 
             writeIORef deletedIdsRef []
             (stConfirmStep, _) <- runActionQueue env [DraftCenterMergeAct DraftCenterRequestDiscardAllDrafts] stOpen
-            stConfirmStep.draftCenter.confirmDiscardAllDrafts `shouldBe` True
+            wsConfirmStep <- expectWorkspace stConfirmStep
+            wsConfirmStep.draftCenter.confirmDiscardAllDrafts `shouldBe` True
             (stCancelStep, _) <- runActionQueue env [DraftCenterMergeAct DraftCenterCancelDiscardAllDrafts] stConfirmStep
-            stCancelStep.draftCenter.confirmDiscardAllDrafts `shouldBe` False
+            wsCancelStep <- expectWorkspace stCancelStep
+            wsCancelStep.draftCenter.confirmDiscardAllDrafts `shouldBe` False
 
             (stDiscardedAll, _) <- runActionQueue env [DraftCenterMergeAct DraftCenterRequestDiscardAllDrafts, DraftCenterMergeAct DraftCenterConfirmDiscardAllDrafts] stOpen
-            stDiscardedAll.draftCenter.confirmDiscardAllDrafts `shouldBe` False
+            wsDiscardedAll <- expectWorkspace stDiscardedAll
+            wsDiscardedAll.draftCenter.confirmDiscardAllDrafts `shouldBe` False
             isCurrentDocumentDirty stDiscardedAll `shouldBe` False
-            stDiscardedAll.draft.body `shouldBe` docA.body
+            (activeDraftOrEmpty stDiscardedAll).body `shouldBe` docA.body
             collectDraftCenterStoredDrafts stDiscardedAll `shouldBe` []
-            Map.member docOrphanId stDiscardedAll.orphanedDrafts `shouldBe` True
+            Map.member docOrphanId wsDiscardedAll.orphanedDrafts `shouldBe` True
             deletedAll <- readIORef deletedIdsRef
             Set.fromList deletedAll `shouldBe` Set.fromList [docA.id, docB.id]
 
@@ -4146,17 +4406,20 @@ spec = do
                     else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
 
             let stMerge0 :: ClientState
-                stMerge0 = authBase
-                    { syncConflicts = Map.singleton docBase.id (SyncConflict docBase.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
-                    , conflictMerge = Just (MergeReady ms0)
-                    }
+                stMerge0 = withWs
+                    (\ ws -> ws
+                        { syncConflicts = Map.singleton docBase.id (SyncConflict docBase.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
+                        , activeModal   = Just (ModalConflictMerge (MergeReady ms0))
+                        }
+                    )
+                    authBase
 
             (stStep1, _) <- runActionQueue env [DraftCenterMergeAct (JumpToMergeConflictStep 1)] stMerge0
-            case stStep1.conflictMerge of
+            case conflictMergeMaybe stStep1 of
                 Just (MergeReady ms1) -> ms1.activeConflictIdx `shouldBe` Just (nextConflictIndex zeroConflictIndex)
                 _                     -> expectationFailure "expected MergeReady"
             (stStepWrap, _) <- runActionQueue env [DraftCenterMergeAct (JumpToMergeConflictStep 1)] stStep1
-            case stStepWrap.conflictMerge of
+            case conflictMergeMaybe stStepWrap of
                 Just (MergeReady msW) -> msW.activeConflictIdx `shouldBe` Just zeroConflictIndex
                 _                     -> expectationFailure "expected MergeReady"
 
@@ -4173,7 +4436,7 @@ spec = do
             baseCmpHtml `shouldSatisfy` Txt.isInfixOf "data-merge-shortcut=\"next\""
 
             (stPrevSrv, _) <- runActionQueue env [DraftCenterMergeAct (SetMergeViewTab MergeTabPreview), DraftCenterMergeAct (ExpandMergePreviewDiff True)] stBaseCmp
-            case stPrevSrv.conflictMerge of
+            case conflictMergeMaybe stPrevSrv of
                 Just (MergeReady msP) -> do
                     msP.mergeViewTab `shouldBe` MergeTabPreview
                     msP.previewDiffLineLimit `shouldBe` maxBound
@@ -4187,7 +4450,7 @@ spec = do
             prevHtml `shouldSatisfy` Txt.isInfixOf "tt-merge-preview-pane"
             prevHtml `shouldSatisfy` Txt.isInfixOf "tt-diff-view"
 
-            case stPrevBase.conflictMerge of
+            case conflictMergeMaybe stPrevBase of
                 Just (MergeReady msFinal) -> do
                     createReq <- expectRight (buildMergeSaveAsNewRequest "無題" jaMessages.diffUi.mergeSaveAsNewTitleSuffix jaMessages.diffUi.mergeSaveAsNewNoteSuffix msFinal)
                     toText createReq.title `shouldBe` "合流テスト (マージ保存)"
@@ -4196,9 +4459,10 @@ spec = do
 
             writeIORef reqRef []
             (stSavedNew, _) <- runActionQueue env [DraftCenterMergeAct SaveMergedAsNewDocument] stPrevBase
-            stSavedNew.conflictMerge `shouldBe` Nothing
-            Map.member docBase.id stSavedNew.syncConflicts `shouldBe` False
-            fmap (.id) stSavedNew.selectedDocument `shouldBe` Just savedAsNewDoc.id
+            wsSavedNew <- expectWorkspace stSavedNew
+            conflictMergeMaybe stSavedNew `shouldBe` Nothing
+            Map.member docBase.id wsSavedNew.syncConflicts `shouldBe` False
+            selectedDocId stSavedNew `shouldBe` Just savedAsNewDoc.id
             statusNoticeMessage stSavedNew `shouldBe` Just jaMessages.diffUi.noticeMergeSavedAsNew
             postReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) postReqs `shouldBe` True
@@ -4212,7 +4476,7 @@ spec = do
             decodeIdleAutoSaveInterval (encodeIdleAutoSaveInterval IdleAutoSave60s) `shouldBe` IdleAutoSave60s
             decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
             let ds30 :: DisplaySettings
-                ds30 = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
+                ds30 = setDisplayDevice (defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s }) defaultDisplaySettings
             decodeDisplaySettingsJson (encodeDisplaySettingsJson ds30) `shouldBe` ds30
             (applySyncedDisplaySettings (extractSyncedDisplaySettings defaultDisplaySettings) ds30).device.idleAutoSaveInterval `shouldBe` IdleAutoSave30s
 
@@ -4229,34 +4493,34 @@ spec = do
                     else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
 
             let stDirty :: ClientState
-                stDirty = authBase
-                    { selectedDocument = Just doc0
-                    , draft            = withDraftBody (DocumentBody "自動保存本文") (draftFromDocument doc0)
-                    , draftBodyDirty   = True
-                    }
+                stDirty = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft doc0 (withDraftBody (DocumentBody "自動保存本文") (draftFromDocument doc0)) authBase
+            wsDirty <- expectWorkspace stDirty
 
-            (stStillDirty, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stDirty.authSessionSeq stDirty.draftCenter.idleAutoSaveSeq doc0.id)] stDirty
+            (stStillDirty, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stDirty.device.authSessionSeq wsDirty.draftCenter.idleAutoSaveSeq doc0.id)] stDirty
             isCurrentDocumentDirty stStillDirty `shouldBe` True
             readIORef putBodiesRef `shouldReturn` []
 
             let stEnabledModal :: ClientState
-                stEnabledModal = stDirty
-                    { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
-                    , draftCenter = stDirty.draftCenter
-                        { idleAutoSaveSeq = mkReqSeq 5
-                        , draftCenterOpen = True
-                        }
-                    }
+                stEnabledModal = withDev
+                    (\ dev -> dev { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s }) defaultDisplaySettings })
+                    $ withWs
+                        (\ ws -> ws
+                            { activeModal = Just ModalDraftCenter
+                            , draftCenter = ws.draftCenter { idleAutoSaveSeq = mkReqSeq 5 }
+                            }
+                        )
+                        stDirty
             (_, _) <- runActionQueue baseEnv
-                [ DisplayAct (IdleAutoSaveTimerFired stEnabledModal.authSessionSeq (mkReqSeq 4) doc0.id)
-                , DisplayAct (IdleAutoSaveTimerFired stEnabledModal.authSessionSeq (mkReqSeq 5) doc0.id)
+                [ DisplayAct (IdleAutoSaveTimerFired stEnabledModal.device.authSessionSeq (mkReqSeq 4) doc0.id)
+                , DisplayAct (IdleAutoSaveTimerFired stEnabledModal.device.authSessionSeq (mkReqSeq 5) doc0.id)
                 ]
                 stEnabledModal
             readIORef putBodiesRef `shouldReturn` []
 
             let stEnabledReady :: ClientState
-                stEnabledReady = stEnabledModal { draftCenter = stEnabledModal.draftCenter { draftCenterOpen = False } }
-            (stAutoSaved, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stEnabledReady.authSessionSeq (mkReqSeq 5) doc0.id)] stEnabledReady
+                stEnabledReady = withWs (\ ws -> ws { activeModal = Nothing }) stEnabledModal
+            (stAutoSaved, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stEnabledReady.device.authSessionSeq (mkReqSeq 5) doc0.id)] stEnabledReady
             isCurrentDocumentDirty stAutoSaved `shouldBe` False
             bodies <- readIORef putBodiesRef
             length bodies `shouldBe` 1
@@ -4328,7 +4592,8 @@ spec = do
                 , BackupZipAct RequestBulkExport
                 ]
                 authBase
-            stDone.bulkExport.isBulkExporting `shouldBe` False
+            wsDone <- expectWorkspace stDone
+            wsDone.bulkExport.isBulkExporting `shouldBe` False
             reqs <- readIORef reqRef
             any (\ r -> Txt.isInfixOf "status=all" r.url) reqs `shouldBe` True
             any (\ r -> Txt.isInfixOf "/doc-bk-active/revisions/1" r.url) reqs `shouldBe` True
@@ -4437,23 +4702,25 @@ spec = do
                         }
                     }
                 stDirtyOther :: ClientState
-                stDirtyOther = authBase
-                    { selectedDocument     = Just docDirtyOther
-                    , draft                = draftFromDocument docDirtyOther
-                    , hasPendingEditorBody = True
-                    , syncConflicts        = Map.singleton docConflict.id (SyncConflict docConflict.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
-                    , conflictMerge        = Just (MergeReady msResolved)
-                    }
+                stDirtyOther = mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True })
+                    $ withEditorDoc docDirtyOther
+                    $ withWs
+                        (\ ws -> ws
+                            { syncConflicts = Map.singleton docConflict.id (SyncConflict docConflict.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch)
+                            , activeModal   = Just (ModalConflictMerge (MergeReady msResolved))
+                            }
+                        )
+                        authBase
             (stGuarded, _) <- runActionQueue pendingFlushEnv [DraftCenterMergeAct SaveMergedAsNewDocument] stDirtyOther
-            stGuarded.pendingNavigation `shouldBe` Just NavSaveMergedAsNew
-            stGuarded.hasPendingEditorBody `shouldBe` False
+            pendingNavigationMaybe stGuarded `shouldBe` Just NavSaveMergedAsNew
+            hasPendingBody stGuarded `shouldBe` False
             isCurrentDocumentDirty stGuarded `shouldBe` True
             guardedReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPost) guardedReqs `shouldBe` False
             -- ConfirmSaveAndNavigate saves docDirtyOther first then executes NavSaveMergedAsNew
             (stSavedBoth, _) <- runActionQueue baseEnv [DocumentsAct ConfirmSaveAndNavigate] stGuarded
-            fmap (.id) stSavedBoth.selectedDocument `shouldBe` Just savedNewDoc.id
-            stSavedBoth.conflictMerge `shouldBe` Nothing
+            selectedDocId stSavedBoth `shouldBe` Just savedNewDoc.id
+            conflictMergeMaybe stSavedBoth `shouldBe` Nothing
             reqsBoth <- readIORef reqRef
             any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-edge-other" r.url) reqsBoth `shouldBe` True
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) reqsBoth `shouldBe` True
@@ -4461,23 +4728,23 @@ spec = do
             -- ConfirmDiscardNavigation reverts dirty doc and executes NavSaveMergedAsNew
             writeIORef reqRef []
             (stDiscardedNav, _) <- runActionQueue baseEnv [DocumentsAct ConfirmDiscardNavigation] stGuarded
-            fmap (.id) stDiscardedNav.selectedDocument `shouldBe` Just savedNewDoc.id
-            stDiscardedNav.conflictMerge `shouldBe` Nothing
+            selectedDocId stDiscardedNav `shouldBe` Just savedNewDoc.id
+            conflictMergeMaybe stDiscardedNav `shouldBe` Nothing
 
             -- Unresolved conflict error, isSavingAsNew busy guard, and HTTP 500 error recovery
             let stUnresolved :: ClientState
-                stUnresolved = authBase { conflictMerge = Just (MergeReady (msResolved { choices = Map.empty })) }
+                stUnresolved = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady (msResolved { choices = Map.empty }))) }) authBase
             (stUnresErr, _) <- runActionQueue baseEnv [DraftCenterMergeAct SaveMergedAsNewDocument] stUnresolved
-            stUnresErr.lastError `shouldBe` Just jaMessages.errMergeUnresolved
+            stUnresErr.device.lastError `shouldBe` Just jaMessages.errMergeUnresolved
             let stBusyNew :: ClientState
-                stBusyNew = authBase { conflictMerge = Just (MergeReady (msResolved { isSavingAsNew = True })) }
+                stBusyNew = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady (msResolved { isSavingAsNew = True }))) }) authBase
             (stStillBusy, _) <- runActionQueue baseEnv [DraftCenterMergeAct CloseConflictMerge, DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex ChooseTheirs)] stBusyNew
-            stStillBusy.conflictMerge `shouldBe` stBusyNew.conflictMerge
-            (stHttpErr, _) <- runActionQueue baseEnv [DraftCenterMergeAct (MergedSavedAsNew authBase.authSessionSeq docConflict.id (Left (ClientHttpError 500 "server error")))] stBusyNew
-            case stHttpErr.conflictMerge of
+            conflictMergeMaybe stStillBusy `shouldBe` conflictMergeMaybe stBusyNew
+            (stHttpErr, _) <- runActionQueue baseEnv [DraftCenterMergeAct (MergedSavedAsNew authBase.device.authSessionSeq docConflict.id (Left (ClientHttpError 500 "server error")))] stBusyNew
+            case conflictMergeMaybe stHttpErr of
                 Just (MergeReady msAfterErr) -> msAfterErr.isSavingAsNew `shouldBe` False
                 _                            -> expectationFailure "expected MergeReady with isSavingAsNew=False"
-            stHttpErr.lastError `shouldSatisfy` isJust
+            stHttpErr.device.lastError `shouldSatisfy` isJust
 
             -- 2. Draft Center remaining actions (OpenMerge, RecoverConflictAsNew, DiscardConflict, DiscardOrphan, offline mode)
             docOrphanId <- expectRight (mkDocumentId "doc-dc-orphan-edge")
@@ -4486,49 +4753,55 @@ spec = do
                 scConflict :: SyncConflict
                 scConflict = SyncConflict docConflict.id ownerUid localPs sampleLaterUtcTime "競合" ConflictRevisionMismatch
                 stDc :: ClientState
-                stDc = authBase
-                    { draftCenter = authBase.draftCenter { draftCenterOpen = True }
-                    , orphanedDrafts  = Map.singleton docOrphanId sdOrphan
-                    , syncConflicts   = Map.singleton docConflict.id scConflict
-                    }
+                stDc = withWs
+                    (\ ws -> ws
+                        { activeModal    = Just ModalDraftCenter
+                        , orphanedDrafts = Map.singleton docOrphanId sdOrphan
+                        , syncConflicts  = Map.singleton docConflict.id scConflict
+                        }
+                    )
+                    authBase
             (stDcDiscOrph, _) <- runActionQueue baseEnv [DraftCenterMergeAct (DraftCenterDiscardOrphan docOrphanId)] stDc
-            Map.null stDcDiscOrph.orphanedDrafts `shouldBe` True
-            stDcDiscOrph.draftCenter.draftCenterOpen `shouldBe` True
+            wsDcDiscOrph <- expectWorkspace stDcDiscOrph
+            Map.null wsDcDiscOrph.orphanedDrafts `shouldBe` True
+            isDraftCenterOpen stDcDiscOrph `shouldBe` True
             (stDcDiscConf, _) <- runActionQueue baseEnv [DraftCenterMergeAct (DraftCenterDiscardConflict docConflict.id)] stDc
-            Map.null stDcDiscConf.syncConflicts `shouldBe` True
+            wsDcDiscConf <- expectWorkspace stDcDiscConf
+            Map.null wsDcDiscConf.syncConflicts `shouldBe` True
             (stDcMerge, _) <- runActionQueue baseEnv [DraftCenterMergeAct (DraftCenterOpenMerge docConflict.id)] stDc
-            stDcMerge.draftCenter.draftCenterOpen `shouldBe` False
-            stDcMerge.conflictMerge `shouldSatisfy` isJust
+            isDraftCenterOpen stDcMerge `shouldBe` False
+            conflictMergeMaybe stDcMerge `shouldSatisfy` isJust
             let stDcOffline :: ClientState
-                stDcOffline = stDc { networkStatus = NetworkOffline }
+                stDcOffline = withDev (\ dev -> dev { networkStatus = NetworkOffline }) stDc
                 dcOffHtml :: Text
                 dcOffHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDcOffline (viewClient jaMessages stDcOffline)))
             dcOffHtml `shouldSatisfy` Txt.isInfixOf "tt-draft-center-modal"
 
             -- 3. Idle Auto-Save: validation failure stays silent, offline queues pendingSave with revisionNote
             let stInvalidTitle :: ClientState
-                stInvalidTitle = authBase
-                    { selectedDocument = Just docDirtyOther
-                    , draft            = withDraftTitle (Txt.replicate 300 "長") (draftFromDocument docDirtyOther)
-                    , draftMetaDirty   = True
-                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
-                    , draftCenter = authBase.draftCenter { idleAutoSaveSeq  = mkReqSeq 7 }
-                    }
-            (stStillInvalid, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stInvalidTitle.authSessionSeq (mkReqSeq 7) docDirtyOther.id)] stInvalidTitle
-            stStillInvalid.lastError `shouldBe` Nothing
+                stInvalidTitle = mapActiveEditor (\ ed -> ed { metaDirty = True })
+                    $ withEditorDocAndDraft docDirtyOther (withDraftTitle (Txt.replicate 300 "長") (draftFromDocument docDirtyOther))
+                    $ withDev (\ dev -> dev { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s }) defaultDisplaySettings })
+                    $ withWs (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = mkReqSeq 7 } })
+                        authBase
+            (stStillInvalid, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stInvalidTitle.device.authSessionSeq (mkReqSeq 7) docDirtyOther.id)] stInvalidTitle
+            stStillInvalid.device.lastError `shouldBe` Nothing
             isCurrentDocumentDirty stStillInvalid `shouldBe` True
 
             let stOfflineDirty :: ClientState
-                stOfflineDirty = authBase
-                    { networkStatus    = NetworkOffline
-                    , selectedDocument = Just docDirtyOther
-                    , draft            = withDraftBody (DocumentBody "オフライン自動保存") (draftFromDocument docDirtyOther)
-                    , draftBodyDirty   = True
-                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
-                    , draftCenter = authBase.draftCenter { idleAutoSaveSeq  = mkReqSeq 8 }
-                    }
-            (stOffQueued, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stOfflineDirty.authSessionSeq (mkReqSeq 8) docDirtyOther.id)] stOfflineDirty
-            case Map.lookup docDirtyOther.id stOffQueued.pendingSaves of
+                stOfflineDirty = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withEditorDocAndDraft docDirtyOther (withDraftBody (DocumentBody "オフライン自動保存") (draftFromDocument docDirtyOther))
+                    $ withDev
+                        (\ dev -> dev
+                            { networkStatus   = NetworkOffline
+                            , displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s }) defaultDisplaySettings
+                            }
+                        )
+                    $ withWs (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = mkReqSeq 8 } })
+                        authBase
+            (stOffQueued, _) <- runActionQueue baseEnv [DisplayAct (IdleAutoSaveTimerFired stOfflineDirty.device.authSessionSeq (mkReqSeq 8) docDirtyOther.id)] stOfflineDirty
+            wsOffQueued <- expectWorkspace stOffQueued
+            case Map.lookup docDirtyOther.id wsOffQueued.pendingSaves of
                 Just ps -> fmap toText ps.revisionNote `shouldBe` Just jaMessages.diffUi.idleAutoSaveRevisionNote
                 Nothing -> expectationFailure "expected offline idle auto-save to enqueue PendingSyncSave"
 
@@ -4552,13 +4825,17 @@ spec = do
                         }
                     }
                 stOffBk :: ClientState
-                stOffBk = authBase
-                    { networkStatus   = NetworkOffline
-                    , cachedDocuments = Map.singleton docTrashed.id (CachedDocument ownerUid docTrashed sampleLaterUtcTime)
-                    , backupZip       = authBase.backupZip { backupIncludeTrashed = True, backupIncludeRevisions = True }
-                    }
+                stOffBk = withDev (\ dev -> dev { networkStatus = NetworkOffline })
+                    $ withWs
+                        (\ ws -> ws
+                            { cachedDocLru = lruCacheSingleton docTrashed.id (CachedDocument ownerUid docTrashed sampleLaterUtcTime)
+                            , backupZip    = ws.backupZip { backupIncludeTrashed = True, backupIncludeRevisions = True }
+                            }
+                        )
+                        authBase
             (stOffBkDone, _) <- runActionQueue envOffBk [BackupZipAct RequestBulkExport] stOffBk
-            stOffBkDone.bulkExport.isBulkExporting `shouldBe` False
+            wsOffBkDone <- expectWorkspace stOffBkDone
+            wsOffBkDone.bulkExport.isBulkExporting `shouldBe` False
             offSpecs <- readIORef exportsOffRef
             case offSpecs of
                 [offSpec] -> do
@@ -4570,24 +4847,28 @@ spec = do
 
             -- Revision list API error aborts active bulkExportHandle
             let stExpMid :: ClientState
-                stExpMid = authBase
-                    { bulkExport = authBase.bulkExport
-                        { isBulkExporting  = True
-                        , bulkExportSeq    = mkReqSeq 3
-                        , bulkExportHandle = Just (mkJsHandle 42)
+                stExpMid = withWs
+                    (\ ws -> ws
+                        { bulkExport = ws.bulkExport
+                            { isBulkExporting  = True
+                            , bulkExportSeq    = mkReqSeq 3
+                            , bulkExportHandle = Just (mkJsHandle 42)
+                            }
+                        , activeBatchJob = Just $ JobBulkExportOnline BulkExportOnlineJob
+                            { beoJobSeq     = mkReqSeq 3
+                            , beoDoneCount  = 0
+                            , beoTotalCount = 1
+                            , beoStage      = BulkOnlineLoadingRevs (mkJsHandle 42) docConflict [] [] []
+                            }
                         }
-                    , activeBatchJob = Just $ JobBulkExportOnline BulkExportOnlineJob
-                        { beoJobSeq     = mkReqSeq 3
-                        , beoDoneCount  = 0
-                        , beoTotalCount = 1
-                        , beoStage      = BulkOnlineLoadingRevs (mkJsHandle 42) docConflict [] [] []
-                        }
-                    }
+                    )
+                    authBase
             (stAfterRevErr, _) <- runActionQueue envOffBk
-                [BackupZipAct (BulkExportDocRevisionsLoaded authBase.authSessionSeq (mkReqSeq 3) (Left (ClientHttpError 500 "server error")))]
+                [BackupZipAct (BulkExportDocRevisionsLoaded authBase.device.authSessionSeq (mkReqSeq 3) (Left (ClientHttpError 500 "server error")))]
                 stExpMid
-            stAfterRevErr.bulkExport.isBulkExporting `shouldBe` False
-            stAfterRevErr.lastError `shouldSatisfy` isJust
+            wsAfterRevErr <- expectWorkspace stAfterRevErr
+            wsAfterRevErr.bulkExport.isBulkExporting `shouldBe` False
+            stAfterRevErr.device.lastError `shouldSatisfy` isJust
             readIORef abortedHandlesRef `shouldReturn` [mkJsHandle 42]
 
         it "does not resurrect deleted recentDocIds on duplicate RecentDocIdsLoaded and unlocks persistence on bootstrap IDB error" $ do
@@ -4608,34 +4889,43 @@ spec = do
 
             -- 1. Once localRecentLoaded is True, a late/duplicate RecentDocIdsLoaded must not resurrect deleted IDs
             let stLoaded :: ClientState
-                stLoaded = authBase
-                    { quickPalette = authBase.quickPalette
-                        { recentDocIds      = [docKeep.id]
-                        , localRecentLoaded = True
+                stLoaded = withWs
+                    (\ ws -> ws
+                        { quickPalette = ws.quickPalette
+                            { recentDocIds      = [docKeep.id]
+                            , localRecentLoaded = True
+                            }
                         }
-                    }
+                    )
+                    authBase
             (stAfterDup, _) <- runActionQueue env
-                [PrefsSyncAct (RecentDocIdsLoaded authBase.authSessionSeq uid (Right [docGone.id, docKeep.id]))]
+                [PrefsSyncAct (RecentDocIdsLoaded authBase.device.authSessionSeq uid (Right [docGone.id, docKeep.id]))]
                 stLoaded
-            stAfterDup.quickPalette.recentDocIds `shouldBe` [docKeep.id]
+            wsAfterDup <- expectWorkspace stAfterDup
+            wsAfterDup.quickPalette.recentDocIds `shouldBe` [docKeep.id]
             readIORef savedRecentRef `shouldReturn` []
 
             -- 2. Bootstrap IDB failure must finalize localRecentLoaded = True via RecentDocIdsLoaded (Left err)
+            wsAuthBase <- expectWorkspace authBase
             let stBootFail :: ClientState
-                stBootFail = authBase
-                    { openingDocumentId = Just docKeep.id
-                    , quickPalette      = authBase.quickPalette
-                        { recentDocIds      = [docKeep.id]
-                        , localRecentLoaded = False
+                stBootFail = withWs
+                    (\ ws -> ws
+                        { openingDocumentId = Just docKeep.id
+                        , quickPalette      = ws.quickPalette
+                            { recentDocIds      = [docKeep.id]
+                            , localRecentLoaded = False
+                            }
+                        , workspaceLoad     = ws.workspaceLoad
+                            { pendingDocBootstrapId = Just docKeep.id
+                            }
                         }
-                    , workspaceLoad     = authBase.workspaceLoad
-                        { pendingDocBootstrapId = Just docKeep.id
-                        }
-                    }
+                    )
+                    authBase
             (stAfterBootFail, _) <- runActionQueue env
-                [LifecycleAct (DocumentLocalBootstrapLoaded authBase.authSessionSeq authBase.prefsSync.userPrefsMutationSeq docKeep.id (Left "idb error"))]
+                [LifecycleAct (DocumentLocalBootstrapLoaded authBase.device.authSessionSeq wsAuthBase.prefsSync.userPrefsMutationSeq docKeep.id (Left "idb error"))]
                 stBootFail
-            stAfterBootFail.quickPalette.localRecentLoaded `shouldBe` True
+            wsAfterBootFail <- expectWorkspace stAfterBootFail
+            wsAfterBootFail.quickPalette.localRecentLoaded `shouldBe` True
             readIORef savedRecentRef `shouldReturn` [[docKeep.id]]
 
         it "separates large document bodies from IDB metadata JSON and injects browser side effects through ClientEnv (RF-CLH-09)" $ do
@@ -4706,11 +4996,12 @@ spec = do
                     , discardBootPrefetch       = modifyIORef' discardedRef (+ 1)
                     }
                 stWithDoc :: ClientState
-                stWithDoc = authBase { selectedDocument = Just doc }
+                stWithDoc = withEditorDoc doc authBase
 
             -- 1. Share modal reads origin via ClientEnv.readLocationOrigin
             (stShare, _) <- runActionQueue diEnv [ShareAct ShareActOpenModal] stWithDoc
-            stShare.shareModal.shareOriginUrl `shouldBe` "https://notes.example.test"
+            wsShare <- expectWorkspace stShare
+            wsShare.shareModal.shareOriginUrl `shouldBe` "https://notes.example.test"
 
             -- 2. Merge conflict jump scrolls via ClientEnv.scrollElementIntoViewById
             let mergeOut :: MergeOutcome
@@ -4738,7 +5029,7 @@ spec = do
                     , previewDiffLineLimit  = defaultDiffLineLimit
                     }
                 stMerge :: ClientState
-                stMerge = stWithDoc { conflictMerge = Just (MergeReady mergeSt) }
+                stMerge = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady mergeSt)) }) stWithDoc
             (_stAfterJump, _) <- runActionQueue diEnv
                 [DraftCenterMergeAct JumpToNextUnresolvedConflict]
                 stMerge

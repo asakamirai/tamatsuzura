@@ -7,7 +7,6 @@ class TamaTsuzuraUiBridge {
   constructor() {
     this.previewScrollRafOuter = 0;
     this.previewScrollRafInner = 0;
-    this.suppressNextPaletteInputFocus = false;
     this.paletteFocusRequestSeq = 0;
   }
 
@@ -93,26 +92,24 @@ class TamaTsuzuraUiBridge {
 
   focusCommandPaletteInput() {
     const seq = ++this.paletteFocusRequestSeq;
-    if (this.suppressNextPaletteInputFocus) {
-      this.suppressNextPaletteInputFocus = false;
-      return;
-    }
     if (this.isTouchTextFocusSuppressed()) {
       return;
     }
     if (typeof document === "undefined") {
       return;
     }
+    const isPaletteTabFocused = () => {
+      const activeEl = document.activeElement;
+      return Boolean(activeEl && typeof activeEl.closest === "function" && activeEl.closest(".tt-palette-tabs"));
+    };
+    if (isPaletteTabFocused()) {
+      return;
+    }
     const tryFocusPalette = (remainingAttempts) => {
       if (seq !== this.paletteFocusRequestSeq) {
         return;
       }
-      if (this.suppressNextPaletteInputFocus) {
-        this.suppressNextPaletteInputFocus = false;
-        return;
-      }
-      const activeEl = document.activeElement;
-      if (activeEl && typeof activeEl.closest === "function" && activeEl.closest(".tt-palette-tabs")) {
+      if (isPaletteTabFocused()) {
         return;
       }
       const el = document.getElementById("tt-command-palette-input");
@@ -267,6 +264,49 @@ class TamaTsuzuraUiBridge {
     const el = document.getElementById(elemId);
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  restoreMenuTriggerFocus(target, docId) {
+    if (typeof document === "undefined") {
+      return;
+    }
+    const resolveTargetEl = () => {
+      switch (target) {
+        case "stats":
+          return typeof document.querySelector === "function"
+            ? document.querySelector(".tt-stats-trigger-btn")
+            : null;
+        case "header":
+          return typeof document.getElementById === "function"
+            ? document.getElementById("tt-header-menu-trigger")
+            : null;
+        case "toolbar":
+          return typeof document.querySelector === "function"
+            ? document.querySelector(".tt-toolbar-more-btn")
+            : null;
+        case "listBottom":
+          return typeof document.querySelector === "function"
+            ? document.querySelector(".tt-list-bottom-menu-btn")
+            : null;
+        case "docRow":
+          return typeof docId === "string" && docId.length > 0 && typeof document.getElementById === "function"
+            ? document.getElementById(`tt-doc-row-menu-trigger-${docId}`)
+            : null;
+        default:
+          return null;
+      }
+    };
+    const focusTrigger = () => {
+      const el = resolveTargetEl();
+      if (el && el.isConnected !== false && typeof el.focus === "function") {
+        el.focus();
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(focusTrigger);
+    } else {
+      focusTrigger();
     }
   }
 }

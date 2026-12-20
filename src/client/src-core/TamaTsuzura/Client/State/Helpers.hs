@@ -5,6 +5,7 @@
 
 module TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
+    , sessionOrPriorUserId
     , draftFromDocument
     , editorDraftFromStored
     , toStoredDraft
@@ -44,6 +45,7 @@ module TamaTsuzura.Client.State.Helpers
     , filterOfflineSummariesForState
     , computeOfflineSearchMatchesForState
     , isCurrentDocumentDirty
+    , mkCleanActiveEditor
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
     , syncBodyDirtyFlag
@@ -201,9 +203,9 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSyncPayload(..)
     , ShortcutSyncPayload(..)
     , computeOutlineSectionCharCounts
+    , computeTextStats
     , computeWritingStatsWithOptions
     , defaultReadingSpeedCpm
-    , emptyEditorStats
     , emptyWritingStats
     , sanitizeReadingSpeedCpm
     )
@@ -233,9 +235,7 @@ import           TamaTsuzura.Client.Ids
     )
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
-    , MacroSlotId
     , MacroStore(..)
-    , defaultMacroStore
     )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
@@ -269,8 +269,6 @@ import           TamaTsuzura.Client.OfflineSync
     , computeOfflineSearchMatches
     , filterCachedDocumentsByFilter
     , filterCachedSummariesByFilter
-    , insertCachedDocumentLru
-    , maxInMemoryCachedDocs
     , normalizeScrollTop
     , resetSyncedDisplayToBaseline
     , resolveUiLocale
@@ -295,11 +293,11 @@ import           TamaTsuzura.Common.Api
     , DocumentListQuery(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , TagFilter(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , defaultDocumentSortOrder
-    , emptyFolderListResponse
     , mkSearchQuery
     )
 import           TamaTsuzura.Common.Auth
@@ -362,7 +360,6 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     , mkDocumentTitle
     , mkFolderPath
-    , mkTagSet
     , mkTagSetFromTexts
     , tagSetToList
     , toDocumentSummary
@@ -403,77 +400,90 @@ import           TamaTsuzura.Client.State
     , InspectorTab(..)
     , VersionInfoModalState(..)
     , emptyVersionInfoModalState
-    , AuthState(..)
-    , currentAuthSession
-    , currentUserId
+    , PriorSessionAuth(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserId
+    , authModeIsSwrPending
+    , authModeIsSwrUnconfirmed
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , advanceResetCountersFrom
+    , freshWorkspaceState
     , MobilePane(..)
     , EditorViewMode(..)
     , FilterState(..)
-    , defaultFilterState
     , filterStateToTagFilter
     , filterStateToOfflineFilter
     , selectedFolderPath
     , filterStateToFolderFilter
+    , ActiveSaveOp(..)
+    , ActiveMenu(..)
+    , closeAllMenus
+    , closeOverflowMenusOnly
+    , LruCache(..)
+    , lruElems
+    , lruInsertWithTieBreaker
+    , lruTouch
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , selectedDocumentMaybe
+    , selectedDocId
+    , mapActiveEditor
     , EditorDraft(..)
-    , emptyEditorDraft
     , DraftReconcileResult(..)
     , SearchPanelState(..)
     , emptySearchPanelState
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
+    , emptyRevisionHistoryState
     , defaultRevBodyDisplayLimit
     , MergePreviewBaseline(..)
     , MergeViewTab(..)
     , MergeSession(..)
     , resolveMergeMetadata
     , resetRevisionHistory
+    , ActiveModal(..)
+    , settingsModalTabMaybe
+    , isBlockingActiveModal
+    , isExtParamPromptModal
+    , closeModalIf
+    , closeDiffBeforeSaveModal
+    , closeDocumentShareModal
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
     , initialDiffBeforeSaveState
-    , closeDiffBeforeSaveState
     , defaultDiffLineLimit
     , ConflictMergeState(..)
     , ExtensionCatalogEntry(..)
-    , emptyShortcutEditorState
-    , MacroUiState(..)
-    , emptyMacroUiState
     , BackupZipModalState(..)
-    , resetBackupZipModalState
-    , resetMultiImportState
     , BulkOrganizeState(..)
-    , emptyBulkOrganizeState
     , TemplateModalState(..)
-    , resetTemplateModalState
     , resetBacklinksState
-    , DocumentShareModalState(..)
     , PublicShareViewState(..)
-    , resetDocumentShareModalState
+    , publicShareDocumentMaybe
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , ClientState(..)
     , PreviewCacheState(..)
-    , resetPreviewCacheState
+    , OutlineEntry(..)
     , OutlineState(..)
-    , emptyOutlineState
+    , SecretText(..)
     , BulkExportState(..)
-    , resetBulkExportState
     , BulkTrashState(..)
-    , resetBulkTrashState
-    , DraftCenterState(..)
-    , resetDraftCenterState
     , WritingStatsState(..)
-    , resetWritingStatsState
-    , resetPrefsSyncState
     , RoutingState(..)
     , resetRoutingTransientState
-    , SwrStatus(..)
-    , WorkspaceLoadState(..)
-    , resetWorkspaceLoadForSession
-    , emptySavedSearchState
+    , SessionResetCounters(..)
     , QuickPaletteState(..)
-    , resetQuickPaletteState
     , ExtensionRuntimeState(..)
-    , resetExtensionRuntimeState
     , formatLocalTimestamp
     , ExportModalCache(..)
     , BackupPlanSourceKey(..)
@@ -486,7 +496,7 @@ import           TamaTsuzura.Client.State
     , DiffRenderCache(..)
     , DocTimestampsCache(..)
     , ViewCacheState(..)
-    , resetViewCacheState
+    , emptyViewCacheState
     )
 
 -- | サーバから取得した 'Document' から編集ドラフトを初期化する。
@@ -602,8 +612,7 @@ buildDiffBeforeSaveState ctxOpt doc currentDraft =
         mValErr :: Maybe ValidationError
         mValErr = either Just (const Nothing) (validateEditorDraft currentDraft)
     in  DiffBeforeSaveState
-            { diffModalOpen          = True
-            , saveDiffContext        = ctxOpt
+            { saveDiffContext        = ctxOpt
             , saveDiffLineLimit      = defaultDiffLineLimit
             , saveDiffParsed         = parsed
             , saveDiffAddedCount     = addCnt
@@ -699,10 +708,17 @@ buildForkDocumentRequest untitledLabel suffixPrefix suffixSuffix noteSuffix doc 
         , snapshotLabel = Nothing
         }
 
+-- | 現在のセッションまたは公開共有遷移前の認証状態から所有ユーザー ID を取り出す。
+-- | 現在のワークスペースまたは公開共有遷移前の認証スナップショットから所有者 'UserId' を取り出す。
+sessionOrPriorUserId :: SessionState -> Maybe UserId
+sessionOrPriorUserId (SessionWorkspace mode _)                 = Just (authModeUserId mode)
+sessionOrPriorUserId (SessionPublicShare _ (PriorOnline s) _)  = Just s.user.id
+sessionOrPriorUserId (SessionPublicShare _ (PriorOffline u) _) = Just u.id
+sessionOrPriorUserId _                                         = Nothing
+
 -- | ワークスペース上の全ユーザーデータを破棄し、未認証状態へ戻すための純粋リセット関数。
--- 接続状態および拡張メタデータは保持しつつ、文書一覧・選択文書・編集ドラフト・フィルタ・
--- 進行中リクエストフラグをすべて初期化し、@listRequestSeq@ と @authSessionSeq@ を進めて
--- 旧セッションの遅延応答による状態汚染を構造的に遮断する。
+-- 'SessionUnauthenticated' へ切り替えることで 'WorkspaceState' 自体を型レベルで破棄し、
+-- @authSessionSeq@ および 'SessionResetCounters' を進めて旧セッションの遅延応答による状態汚染を構造的に遮断する。
 resetWorkspaceForUnauthenticated ::
        AuthFormState
     -> Maybe Text
@@ -710,148 +726,29 @@ resetWorkspaceForUnauthenticated ::
     -> ClientState
     -> ClientState
 resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
-    setMaybeNotice mNotice state
-    { authState                    = AuthUnauthenticated nextForm
-    , authSessionSeq               = nextSessionSeq state.authSessionSeq
-    , displaySettings              =
-        if isJust (currentUserId state)
-            then resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
-            else state.displaySettings
-    , isLoggingOut                 = False
-    , isRevalidatingAuth           = False
-    , isCheckingVisibilityAuth     = False
-    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
-    , editorViewMode               = ModeEdit
-    , filterState                  = defaultFilterState
-    , availableTags                = []
-    , availableTagCounts           = Map.empty
-    , availableFolders             = []
-    , folderCountsResponse         = emptyFolderListResponse
-    , bulkOrganize                 = emptyBulkOrganizeState
-    , collapsedFolders             = Set.empty
-    , pinningDocIds                = Set.empty
-    , duplicatingDocId             = Nothing
-    , documentSummaries            = []
-    , totalDocuments               = 0
-    , serverListOffset             = 0
-    , listRequestSeq               = nextReqSeq state.listRequestSeq
-    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
-    , savedSearch                  = emptySavedSearchState
-    , isLoadingDocuments           = False
-    , isLoadingMoreDocuments       = False
-    , isCreatingDocument           = False
-    , isImportingDocument          = False
-    , bulkExport                   = resetBulkExportState state.bulkExport
-    , bulkTrash                    = resetBulkTrashState state.bulkTrash
-    , activeBatchJob               = Nothing
-    , accountSettings              = emptyAccountSettingsState
-    , shareModal                   = resetDocumentShareModalState state.shareModal
-    , trashRetentionDays           = Nothing
-    , trashNowUtc                  = Nothing
-    , pendingListReloadAfterCreate = False
-    , pendingListReloadAfterImport = False
-    , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
-    , autoOpeningDraftId           = Nothing
-    , routing                      = resetRoutingTransientState state.routing
-    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
-    , savingDocument               = Nothing
-    , savingBaseDocument           = Nothing
-    , savingRevisionNote           = Nothing
-    , savingSnapshotLabel          = Nothing
-    , mutatingDocumentId           = Nothing
-    , restoringRevisionDoc         = Nothing
-    , selectedDocument             = Nothing
-    , draft                        = emptyEditorDraft
-    , draftBodyDirty               = False
-    , draftMetaDirty               = False
-    , hasPendingEditorBody         = False
-    , previewCache                 = resetPreviewCacheState state.previewCache
-    , outline                      = emptyOutlineState
-    , storedDrafts                 = Map.empty
-    , draftSyncState               = DraftSyncIdle
-    , restoredDraftDocId           = Nothing
-    , staleDraftPrompt             = Nothing
-    , orphanedDrafts               = Map.empty
-    , cachedDocuments              = Map.empty
-    , cachedDocSummaries           = Map.empty
-    , cacheAccessSeq               = 0
-    , cacheAccessOrder             = Map.empty
-    , pendingSaves                 = Map.empty
-    , syncConflicts                = Map.empty
-    , syncingDocId                 = Nothing
-    , syncingItem                  = Nothing
-    , syncSkippedDocIds            = Set.empty
-    , syncRetryAttempt             = 0
-    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
-    , syncLockHeld                 = False
-    , syncLockRequesting           = False
-    , retrySyncAfterLockFail       = False
-    , isServingOfflineCache        = False
-    , offlineStoreLoading          = False
-    , draftsLoading                = False
-    , cursorPositionsLoading       = False
-    , cursorPositions              = Map.empty
-    , dirtyCursorDocIds            = Set.empty
-    , cursorPushInFlight           = False
-    , cursorTouchedInSession       = Set.empty
-    , cursorNeedsStamp             = Set.empty
-    , cursorPendingServerResp      = Nothing
-    , docViewModesLoading          = False
-    , docViewModes                 = Map.empty
-    , viewModeTouchedDocIds        = Set.empty
-    , splitFallbackSuppressed      = False
-    , pendingOfflineWrites         = 0
-    , failedOfflineWriteDocIds     = Set.empty
-    , pendingSaveRollbacks         = Map.empty
-    , conflictWriteRollbacks       = Map.empty
-    , conflictMerge                = Nothing
-    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
-    , draftCenter                  = resetDraftCenterState state.draftCenter
-    , editorSyncVersion            = state.editorSyncVersion + 1
-    , editorStats                  = emptyEditorStats
-    , writingStats                 = resetWritingStatsState state.writingStats
-    , canUndo                      = False
-    , canRedo                      = False
-    , inspectorTab                 = Nothing
-    , lastInspectorTab             = InspectorOutline
-    , searchPanel                  = emptySearchPanelState
-    , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
-    , settingsModalTab             = Nothing
-    , headerMenuOpen               = False
-    , listBottomMenuOpen           = False
-    , toolbarMenuOpen              = False
-    , openDocRowMenuId             = Nothing
-    , zenModeActive                = False
-    , listFiltersExpandedOverride  = Nothing
-    , customShortcuts              = Map.empty
-    , macroStore                   = defaultMacroStore
-    , macroUiState                 = emptyMacroUiState
-        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
-        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
-        }
-    , prefsSync                    = resetPrefsSyncState state.prefsSync
-    , quickPalette                 = resetQuickPaletteState state.quickPalette
-    , exportModalOpen              = False
-    , shortcutEditor               = emptyShortcutEditorState
-    , shortcutsTransferError       = Nothing
-    , pendingNavigation            = Nothing
-    , pendingNavAfterSave          = Nothing
-    , pendingImportDiscardDocId    = Nothing
-    , confirmPermanentDelete       = Nothing
-    , lastError                    = mErr <|> state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
-    , backupZip                    = resetBackupZipModalState state.backupZip
-    , importParseFrontmatter       = False
-    , multiImport                  = resetMultiImportState state.multiImport
-    , diffViewMode                 = DiffModeUnified
-    , diffBeforeSave               = initialDiffBeforeSaveState
-    , templates                    = []
-    , templateModal                = resetTemplateModalState state.templateModal
-    , backlinksState               = resetBacklinksState state.backlinksState
-    , viewCache                    = resetViewCacheState state.viewCache
-    }
+    let dev :: DeviceState
+        dev = state.device
+
+        nextDisplay :: DisplaySettings
+        nextDisplay =
+            if isJust (sessionOrPriorUserId state.session)
+                then resetSyncedDisplayToBaseline dev.guestDisplaySettings dev.displaySettings
+                else dev.displaySettings
+
+        nextDev :: DeviceState
+        nextDev = dev
+            { authSessionSeq    = nextSessionSeq dev.authSessionSeq
+            , displaySettings   = nextDisplay
+            , routing           = resetRoutingTransientState dev.routing
+            , editorSyncVersion = dev.editorSyncVersion + 1
+            , lastError         = mErr <|> dev.routing.pendingRouteError
+            , versionInfo       = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
+            , resetCounters     = advanceResetCountersFrom state
+            }
+    in  setMaybeNotice mNotice ClientState
+            { device  = nextDev
+            , session = SessionUnauthenticated nextForm Nothing False
+            }
 
 -- | 任意の表示名入力欄の生文字列を検証する。空白のみの入力は未設定 ('Nothing') とみなす。
 parseDisplayNameInput :: Text -> Either ValidationError (Maybe DisplayName)
@@ -866,7 +763,7 @@ parseDisplayNameInput raw =
 validateLoginForm :: UiMessages -> AuthFormState -> Either Text LoginRequest
 validateLoginForm msgs form = do
     validUser <- mapValErr (mkUsername form.usernameInput)
-    validPass <- mapValErr (mkPassword form.passwordInput)
+    validPass <- mapValErr (mkPassword form.passwordInput.unWrap)
     Right LoginRequest
         { username = validUser
         , password = validPass
@@ -881,7 +778,7 @@ validateRegisterForm :: UiMessages -> AuthFormState -> Either Text RegisterReque
 validateRegisterForm msgs form = do
     validUser    <- mapValErr (mkUsername form.usernameInput)
     validDisplay <- mapValErr (parseDisplayNameInput form.displayNameInput)
-    rawPass      <- mapValErr (mkPassword form.passwordInput)
+    rawPass      <- mapValErr (mkPassword form.passwordInput.unWrap)
     validPass    <- mapValErr (validateNewPassword rawPass)
     when (form.passwordInput /= form.passwordConfirmInput) $
         Left (msgs.errValidationPrefix <> " (" <> msgs.valPasswordMismatch <> ")")
@@ -1159,56 +1056,52 @@ documentFromPendingSave ps = Document
 
 -- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
 insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
-insertCachedDocWithLru cd state =
+insertCachedDocWithLru cd = modifyWorkspace $ \ ws ->
     let baseProtected :: Set DocumentId
         baseProtected = maybe
-            (Map.keysSet state.pendingSaves)
-            (\ sel -> Set.insert sel.id (Map.keysSet state.pendingSaves))
-            state.selectedDocument
+            (Map.keysSet ws.pendingSaves)
+            (\ ed -> Set.insert ed.selectedDoc.id (Map.keysSet ws.pendingSaves))
+            ws.activeEditor
 
         protected :: Set DocumentId
         protected = maybe
             baseProtected
-            (\ (savingId, _) -> Set.insert savingId baseProtected)
-            state.savingDocument
+            (\ saveOp -> Set.insert saveOp.docId baseProtected)
+            ws.activeSave
 
-        nextTick :: Int
-        nextTick = state.cacheAccessSeq + 1
-
-        (nextCached, nextOrder) =
-            insertCachedDocumentLru maxInMemoryCachedDocs protected state.cacheAccessOrder nextTick cd state.cachedDocuments
-    in  state
-            { cachedDocuments    = nextCached
-            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) state.cachedDocSummaries
-            , cacheAccessSeq     = nextTick
-            , cacheAccessOrder   = nextOrder
+        nextLru :: LruCache DocumentId CachedDocument
+        nextLru = lruInsertWithTieBreaker
+            (`Set.member` protected)
+            (\ did item -> (item.cachedAt, did))
+            cd.document.id
+            cd
+            ws.cachedDocLru
+    in  ws
+            { cachedDocLru       = nextLru
+            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) ws.cachedDocSummaries
             }
 
 -- | メモリ上本文キャッシュにヒットした文書の LRU アクセス順位を最新へ更新する。
 touchCachedDoc :: DocumentId -> ClientState -> ClientState
-touchCachedDoc docId state =
-    let nextTick :: Int
-        nextTick = state.cacheAccessSeq + 1
-    in  state
-            { cacheAccessSeq   = nextTick
-            , cacheAccessOrder = Map.insert docId nextTick state.cacheAccessOrder
-            }
+touchCachedDoc docId = modifyWorkspace $ \ ws -> ws
+    { cachedDocLru = lruTouch docId ws.cachedDocLru
+    }
 
 -- | 軽量メタデータキャッシュとメモリ上本文キャッシュを統合し、現在のフィルタ・ソート順でオフライン一覧を構築する。
 -- 本文がメモリ上に存在する文書については本文検索も行い、それ以外はメタデータ (タイトル等) 検索で補完する。
 filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
-filterOfflineSummariesForState uid state =
+filterOfflineSummariesForState uid = withWorkspaceOr [] $ \ ws ->
     let offlineFlt :: OfflineDocumentFilter
-        offlineFlt = filterStateToOfflineFilter state.filterState
+        offlineFlt = filterStateToOfflineFilter ws.filterState
 
         bodyMatched :: [DocumentSummary]
         bodyMatched = filterCachedDocumentsByFilter
             uid
             offlineFlt
-            (Map.elems state.cachedDocuments)
+            (lruElems ws.cachedDocLru)
 
         summaryOnly :: [CachedDocumentSummary]
-        summaryOnly = Map.elems (Map.difference state.cachedDocSummaries state.cachedDocuments)
+        summaryOnly = Map.elems (Map.difference ws.cachedDocSummaries ws.cachedDocLru.entries)
 
         metaMatched :: [DocumentSummary]
         metaMatched = filterCachedSummariesByFilter
@@ -1218,97 +1111,98 @@ filterOfflineSummariesForState uid state =
 
         combined :: Map DocumentId DocumentSummary
         combined = Map.fromList [ (s.id, s) | s <- metaMatched <> bodyMatched ]
-    in  sortDocumentSummaries state.filterState.sortOrder (Map.elems combined)
+    in  sortDocumentSummaries ws.filterState.sortOrder (Map.elems combined)
 
 -- | メモリ上キャッシュ済み文書群から現在の検索クエリに対するスニペット・一致件数マップを算出する。
 computeOfflineSearchMatchesForState :: UserId -> ClientState -> Map DocumentId SearchMatchInfo
-computeOfflineSearchMatchesForState uid state =
-    computeOfflineSearchMatches uid (filterStateToOfflineFilter state.filterState) (Map.elems state.cachedDocuments)
+computeOfflineSearchMatchesForState uid = withWorkspaceOr Map.empty $ \ ws ->
+    computeOfflineSearchMatches uid (filterStateToOfflineFilter ws.filterState) (lruElems ws.cachedDocLru)
 
 -- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
 isCurrentDocumentDirty :: ClientState -> Bool
-isCurrentDocumentDirty state =
-    state.hasPendingEditorBody || state.draftBodyDirty || state.draftMetaDirty
+isCurrentDocumentDirty = withWorkspaceOr False $ \ ws -> case ws.activeEditor of
+    Nothing -> False
+    Just ed -> ed.hasPendingEditorBody || ed.bodyDirty || ed.metaDirty
+
+-- | 指定文書からクリーン状態の 'ActiveEditor'（ドラフトおよび本文統計を含む）を構築する。
+mkCleanActiveEditor :: Document -> ActiveEditor
+mkCleanActiveEditor doc =
+    mkActiveEditor doc (draftFromDocument doc) (computeTextStats (toText doc.body))
 
 -- | 本文・メタデータ双方のダーティキャッシュを再計算しつつ、CodeMirror 側の未同期本文フラグは維持する。
 -- エディタをリセットしない保存・バックグラウンド同期完了時に、通信中の追加入力による未保存状態を保護する。
 syncDirtyFlagsKeepPending :: ClientState -> ClientState
-syncDirtyFlagsKeepPending state = case state.selectedDocument of
-    Nothing  -> clearDirtyFlags state
-    Just doc -> state
-        { draftBodyDirty = isDraftBodyDirty doc state.draft
-        , draftMetaDirty = isDraftMetaDirty doc state.draft
-        }
+syncDirtyFlagsKeepPending = mapActiveEditor $ \ ed -> ed
+    { bodyDirty = isDraftBodyDirty ed.selectedDoc ed.draft
+    , metaDirty = isDraftMetaDirty ed.selectedDoc ed.draft
+    }
 
 -- | 本文・メタデータ双方のダーティキャッシュを選択中ドキュメントとドラフトから再計算する。
 syncAllDirtyFlags :: ClientState -> ClientState
-syncAllDirtyFlags state = case state.selectedDocument of
-    Nothing  -> clearDirtyFlags state
-    Just doc -> state
-        { draftBodyDirty       = isDraftBodyDirty doc state.draft
-        , draftMetaDirty       = isDraftMetaDirty doc state.draft
-        , hasPendingEditorBody = False
-        }
+syncAllDirtyFlags = mapActiveEditor $ \ ed -> ed
+    { bodyDirty            = isDraftBodyDirty ed.selectedDoc ed.draft
+    , metaDirty            = isDraftMetaDirty ed.selectedDoc ed.draft
+    , hasPendingEditorBody = False
+    }
 
 -- | 本文ダーティキャッシュのみを再計算し、メタデータ側の再検証を避ける。
 syncBodyDirtyFlag :: ClientState -> ClientState
-syncBodyDirtyFlag state = case state.selectedDocument of
-    Nothing  -> clearDirtyFlags state
-    Just doc -> state
-        { draftBodyDirty       = isDraftBodyDirty doc state.draft
-        , hasPendingEditorBody = False
-        }
+syncBodyDirtyFlag = mapActiveEditor $ \ ed -> ed
+    { bodyDirty            = isDraftBodyDirty ed.selectedDoc ed.draft
+    , hasPendingEditorBody = False
+    }
 
 -- | メタデータダーティキャッシュのみを再計算し、数 MB 本文の比較を回避する。
 syncMetaDirtyFlag :: ClientState -> ClientState
-syncMetaDirtyFlag state = case state.selectedDocument of
-    Nothing  -> clearDirtyFlags state
-    Just doc -> state
-        { draftMetaDirty = isDraftMetaDirty doc state.draft
-        }
+syncMetaDirtyFlag = mapActiveEditor $ \ ed -> ed
+    { metaDirty = isDraftMetaDirty ed.selectedDoc ed.draft
+    }
 
 -- | ダーティキャッシュおよび未同期本文フラグをすべてクリアする。
 clearDirtyFlags :: ClientState -> ClientState
-clearDirtyFlags state = state
-    { draftBodyDirty       = False
-    , draftMetaDirty       = False
+clearDirtyFlags = mapActiveEditor $ \ ed -> ed
+    { bodyDirty            = False
+    , metaDirty            = False
     , hasPendingEditorBody = False
     }
 
 -- | 未保存変更または保存・同期・削除・復元通信中のためブラウザ離脱確認 (@beforeunload@) を
 -- 有効にすべき状態か判定する。
 shouldGuardUnload :: ClientState -> Bool
-shouldGuardUnload state =
-    isCurrentDocumentDirty state
-        || state.pendingOfflineWrites > 0
-        || not (Set.null state.failedOfflineWriteDocIds)
-        || isJust state.savingDocument
-        || isJust state.syncingDocId
-        || isJust state.mutatingDocumentId
-        || not (Set.null state.pinningDocIds)
-        || isJust state.duplicatingDocId
-        || isJust state.restoringRevisionDoc
-        || state.bulkTrash.isBulkTrashMutating
-        || state.bulkOrganize.isMutating
-        || state.isImportingDocument
-        || state.backupZip.isRestoring
-        || state.templateModal.tplSaving
-        || isJust state.templateModal.tplDeletingId
-        || case state.conflictMerge of
-            Just (MergeReady ms) -> ms.isSavingMerge
-            _                    -> False
+shouldGuardUnload state = withWorkspaceOr False checkWs state
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws =
+        isCurrentDocumentDirty state
+            || ws.pendingOfflineWrites > 0
+            || not (Set.null ws.failedOfflineWriteDocIds)
+            || isJust ws.activeSave
+            || isJust ws.syncingDocId
+            || isJust ws.mutatingDocumentId
+            || not (Set.null ws.pinningDocIds)
+            || isJust ws.duplicatingDocId
+            || isJust ws.restoringRevisionDoc
+            || ws.bulkTrash.isBulkTrashMutating
+            || ws.bulkOrganize.isMutating
+            || ws.isImportingDocument
+            || ws.backupZip.isRestoring
+            || ws.templateModal.tplSaving
+            || isJust ws.templateModal.tplDeletingId
+            || case ws.activeModal of
+                Just (ModalConflictMerge (MergeReady ms)) -> ms.isSavingMerge
+                _                                         -> False
 
 -- | 現在のクライアント状態からブラウザタブタイトル (@document.title@) に設定すべき文字列を算出する。
 -- 未認証・文書未選択・狭幅モバイルの一覧ペイン表示時は既定アプリ名 (@msgs.appTitle@) を返し、
 -- 文書表示時は保存済み文書タイトル (空タイトルは @msgs.untitledDocument@) を先頭に配置した
 -- @\<title\> - \<appTitle\>@ 形式とする。ゴミ箱外の文書に未保存変更がある場合は先頭に @\"* \"@ を付与する。
 -- タイトル入力欄の編集中 (保存前) は入力途中文字列ではなく保存済みタイトル ('Document.title') を維持し、
--- 保存完了等で 'ClientState.selectedDocument' が更新された時点で新しいタイトルを反映する。
+-- 保存完了等で 'ActiveEditor.selectedDoc' が更新された時点で新しいタイトルを反映する。
 computeBrowserTitle :: UiMessages -> ClientState -> Text
 computeBrowserTitle msgs state =
-    case state.publicShareView of
-        Just pv ->
-            case pv.pubShareDocument of
+    case state.session of
+        SessionPublicShare pv _ _ ->
+            case publicShareDocumentMaybe pv of
                 Just pubDoc ->
                     let rawTitle :: Text
                         rawTitle = toText pubDoc.title
@@ -1318,49 +1212,53 @@ computeBrowserTitle msgs state =
                     in  docLabel <> " - " <> msgs.appTitle
                 Nothing ->
                     msgs.appTitle
-        Nothing ->
-            case (currentUserId state, state.selectedDocument) of
-                (Just _, Just doc)
-                    | isEditorPaneVisible state ->
-                        let rawTitle :: Text
-                            rawTitle = toText doc.title
+        SessionWorkspace _ ws ->
+            case ws.activeEditor of
+                Just ed | isEditorPaneVisible state ->
+                    let doc :: Document
+                        doc = ed.selectedDoc
 
-                            docLabel :: Text
-                            docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+                        rawTitle :: Text
+                        rawTitle = toText doc.title
 
-                            dirtyPrefix :: Text
-                            dirtyPrefix =
-                                if not (isTrashed doc) && isCurrentDocumentDirty state
-                                    then "* "
-                                    else ""
-                        in  dirtyPrefix <> docLabel <> " - " <> msgs.appTitle
+                        docLabel :: Text
+                        docLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+
+                        dirtyPrefix :: Text
+                        dirtyPrefix =
+                            if not (isTrashed doc) && (ed.hasPendingEditorBody || ed.bodyDirty || ed.metaDirty)
+                                then "* "
+                                else ""
+                    in  dirtyPrefix <> docLabel <> " - " <> msgs.appTitle
                 _ ->
                     msgs.appTitle
+        _ ->
+            msgs.appTitle
 
 -- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
 -- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。
 isNarrowCompactActive :: ClientState -> Bool
-isNarrowCompactActive state = case state.displaySettings.device.layoutDensity of
+isNarrowCompactActive state = case state.device.displaySettings.device.layoutDensity of
     DensityStandard -> False
-    DensityCompact  -> state.isNarrowViewport || state.isCompactViewport
-    DensityAuto     -> state.isCompactViewport
+    DensityCompact  -> state.device.isNarrowViewport || state.device.isCompactViewport
+    DensityAuto     -> state.device.isCompactViewport
 
 -- | 現在の画面幅およびレイアウト密度で Side-by-Side (並べて比較) 表示が利用可能かを判定する。
 -- 狭幅モバイル (@< 900px@) およびコンパクト表示では横溢れを防ぐため @False@ を返す。
 canUseSideBySideDiff :: ClientState -> Bool
 canUseSideBySideDiff state =
-    not state.isNarrowViewport
-        && state.displaySettings.device.layoutDensity /= DensityCompact
+    not state.device.isNarrowViewport
+        && state.device.displaySettings.device.layoutDensity /= DensityCompact
 
 -- | 現在の画面幅・密度設定と希望モードから実効的な差分表示モードを決定する。
 effectiveDiffDisplayMode :: ClientState -> DiffDisplayMode
 effectiveDiffDisplayMode state
-    | canUseSideBySideDiff state = state.diffViewMode
+    | canUseSideBySideDiff state = withWorkspaceOr DiffModeUnified (.diffViewMode) state
     | otherwise                  = DiffModeUnified
 
 -- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
 isExtQuickBarExpanded :: ClientState -> Bool
-isExtQuickBarExpanded state = case state.displaySettings.device.extQuickBarMode of
+isExtQuickBarExpanded state = case state.device.displaySettings.device.extQuickBarMode of
     ExtQuickBarExpanded  -> True
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
@@ -1368,23 +1266,29 @@ isExtQuickBarExpanded state = case state.displaySettings.device.extQuickBarMode 
 -- | 現在の有効化済み拡張とピン留め設定 ('pinnedQuickCommands') から、拡張クイックバーの表示対象コマンド列を順序通りに解決する。
 -- 'pinnedQuickCommands' が 'Nothing' の場合は各有効拡張の先頭 1 コマンド（既定挙動）を返す。
 effectiveQuickBarCommands :: ClientState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-effectiveQuickBarCommands state = case state.extRuntime.pinnedQuickCommands of
-    Nothing ->
-        [ (entry, cmd)
-        | entry <- state.extRuntime.extensionCatalog
-        , Set.member entry.metadata.extensionId state.extRuntime.enabledExtensions
-        , cmd <- take 1 entry.commands
-        ]
-    Just pins ->
-        [ (entry, cmd)
-        | (extId, cmdId) <- pins
-        , Set.member extId state.extRuntime.enabledExtensions
-        , Just (entry, cmd) <- [lookupCatalogCmd extId cmdId]
-        ]
+effectiveQuickBarCommands state = withWorkspaceOr [] resolveForWs state
   where
+    catalog :: [ExtensionCatalogEntry]
+    catalog = state.device.extensionCatalog
+
+    resolveForWs :: WorkspaceState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
+    resolveForWs ws = case ws.extRuntime.pinnedQuickCommands of
+        Nothing ->
+            [ (entry, cmd)
+            | entry <- catalog
+            , Set.member entry.metadata.extensionId ws.extRuntime.enabledExtensions
+            , cmd <- take 1 entry.commands
+            ]
+        Just pins ->
+            [ (entry, cmd)
+            | (extId, cmdId) <- pins
+            , Set.member extId ws.extRuntime.enabledExtensions
+            , Just (entry, cmd) <- [lookupCatalogCmd extId cmdId]
+            ]
+
     lookupCatalogCmd :: ExtensionId -> CommandId -> Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
     lookupCatalogCmd extId cmdId =
-        case filter (\ e -> e.metadata.extensionId == extId) state.extRuntime.extensionCatalog of
+        case filter (\ e -> e.metadata.extensionId == extId) catalog of
             (entry : _) ->
                 case filter (\ c -> c.commandId == cmdId) entry.commands of
                     (cmd : _) -> Just (entry, cmd)
@@ -1395,7 +1299,7 @@ effectiveQuickBarCommands state = case state.extRuntime.pinnedQuickCommands of
 knownSaveHookCommandKeys :: ClientState -> Set (ExtensionId, CommandId)
 knownSaveHookCommandKeys state = Set.fromList
     [ (entry.metadata.extensionId, cmd.commandId)
-    | entry <- state.extRuntime.extensionCatalog
+    | entry <- state.device.extensionCatalog
     , cmd <- entry.commands
     , profileSupportsSaveHook cmd.executionProfile
     ]
@@ -1404,7 +1308,7 @@ knownSaveHookCommandKeys state = Set.fromList
 -- PC ブラウザ広幅・モバイル狭幅・標準／コンパクトを問わず既定で折りたたみとし、
 -- セッション内のトグル操作 ('ToggleListFilters') によって展開／折りたたみを切り替える。
 isListFiltersExpanded :: ClientState -> Bool
-isListFiltersExpanded state = fromMaybe False state.listFiltersExpandedOverride
+isListFiltersExpanded = withWorkspaceOr False (\ ws -> fromMaybe False ws.listFiltersExpandedOverride)
 
 -- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ/タグなし・形式・ピン留め・並び順）の適用件数を数える。
 -- 折りたたみ時の可視インジケータ表示に用いる。
@@ -1416,7 +1320,7 @@ activeDetailFilterCount flt =
     folderCount = if flt.folderSelection /= FolderSelectAll then 1 else 0
 
     tagCount :: Int
-    tagCount = if flt.untaggedOnly || not (null flt.selectedTags) then 1 else 0
+    tagCount = if flt.tagSelection /= TagFilterAll then 1 else 0
 
     formatCount :: Int
     formatCount = if isJust flt.selectedFormat then 1 else 0
@@ -1431,49 +1335,46 @@ activeDetailFilterCount flt =
 -- PC 広幅 (@>= 900px@) では設定値にかかわらず常に @False@ を返し、従来レイアウトを維持する。
 isMobileBottomToolbarActive :: ClientState -> Bool
 isMobileBottomToolbarActive state =
-    (state.isNarrowViewport || state.isCompactViewport)
-        && state.displaySettings.device.mobileToolbarPosition /= ToolbarTop
+    (state.device.isNarrowViewport || state.device.isCompactViewport)
+        && state.device.displaySettings.device.mobileToolbarPosition /= ToolbarTop
 
 -- | 文書一覧サイドバーペイン ('viewListPane') の VDOM を構築すべきか判定する (M73 Phase 1)。
 -- モバイル狭幅のエディタ表示中・PC 広幅のサイドバー折りたたみ中・Zen モード中・公開共有表示中、
 -- およびディープリンク起動直後のビューポート／表示設定確定前は @False@ を返し、
 -- @.tt-shell@ 内では空プレースホルダ (@tt-slot-empty@) へ置換して子インデックス不変条件を保つ。
 shouldRenderListPane :: ClientState -> Bool
-shouldRenderListPane st = case st.authState of
-    AuthAuthenticated{} -> canShowListPane
-    AuthOfflineCached{} -> canShowListPane
-    _                   -> False
+shouldRenderListPane st = case st.session of
+    SessionWorkspace _ ws -> canShowListPane ws
+    _                     -> False
   where
-    isNarrow :: Bool
-    isNarrow = st.isNarrowViewport || st.isCompactViewport
+    dev :: DeviceState
+    dev = st.device
 
-    canShowListPane :: Bool
-    canShowListPane
-        | st.routing.initialRoutePending      = False
-        | isJust st.publicShareView           = False
-        | st.zenModeActive                    = False
-        | isNarrow                            = st.mobilePane == PaneList
-        | st.displaySettings.device.sidebarCollapsed = False
-        | (not st.workspaceLoad.viewportNarrowResolved || not st.workspaceLoad.displaySettingsResolved)
-            && (isJust st.routing.pendingDeepLinkDocId
-                || isJust st.openingDocumentId
-                || st.mobilePane == PaneEditor) = False
+    isNarrow :: Bool
+    isNarrow = dev.isNarrowViewport || dev.isCompactViewport
+
+    canShowListPane :: WorkspaceState -> Bool
+    canShowListPane ws
+        | dev.routing.initialRoutePending             = False
+        | ws.zenModeActive                            = False
+        | isNarrow                                    = ws.mobilePane == PaneList
+        | dev.displaySettings.device.sidebarCollapsed = False
+        | (not dev.viewportNarrowResolved || not dev.displaySettingsResolved)
+            && (isJust dev.routing.pendingDeepLinkDocId
+                || isJust ws.openingDocumentId
+                || ws.mobilePane == PaneEditor) = False
         | otherwise = True
 
--- | キャッシュ先行表示 (SWR) 中で、まだ @AuthAuthenticated@ (CSRF トークン) が確定していない状態か判定する (M73 Phase 2)。
+-- | キャッシュ先行表示 (SWR) 中で、まだオンライン認証 (CSRF トークン) が確定していない状態か判定する (M73 Phase 2)。
 -- @True@ の間はセッション・ログアウト等の認証確定前ガードとして機能する。
 isSwrAuthUnconfirmed :: ClientState -> Bool
-isSwrAuthUnconfirmed st = case st.workspaceLoad.swrStatus of
-    SwrActive{} -> isNothing (currentAuthSession st)
-    SwrInactive -> False
+isSwrAuthUnconfirmed = maybe False authModeIsSwrUnconfirmed . workspaceModeMaybe
 
 -- | キャッシュ先行表示 (SWR) の認証確認または昇格後の対象文書再検証が完了待ちか判定する (M73 Phase 2)。
 -- @True@ の間はローカル編集・ドラフト自動退避および保存予約 ('swrPendingSave') のみを許可し、
 -- CSRF 必須の状態変更操作・再認証・保護データ破棄・未確定文書への PWA 記憶書込を抑止／待機する。
 isSwrPending :: ClientState -> Bool
-isSwrPending st = case st.workspaceLoad.swrStatus of
-    SwrActive{} -> True
-    SwrInactive -> st.workspaceLoad.swrRevalidateDocPending
+isSwrPending = maybe False authModeIsSwrPending . workspaceModeMaybe
 
 -- | 現在のフィルタ状態から @GET /api/documents@ 用の検証済み 'DocumentListQuery' を構築する。
 buildListQueryFromFilter :: FilterState -> Either ValidationError DocumentListQuery
@@ -1493,8 +1394,7 @@ buildListQueryFromFilter flt = do
 hasActiveFilters :: FilterState -> Bool
 hasActiveFilters flt =
     not (Txt.null (Txt.strip flt.searchInput))
-        || flt.untaggedOnly
-        || not (null flt.selectedTags)
+        || flt.tagSelection /= TagFilterAll
         || isJust flt.selectedFormat
         || flt.onlyPinned
         || flt.folderSelection /= FolderSelectAll
@@ -1504,33 +1404,28 @@ hasActiveFilters flt =
 -- モバイル狭幅・タッチ環境（ソフトキーボードの誤展開防止）や、
 -- ゴミ箱の読み取り専用文書・プレビューモード・モーダル／補助パネル展開中は 'False' を返す。
 shouldAutoFocusEditorOnOpen :: ClientState -> Bool
-shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
-    Nothing  -> False
-    Just doc ->
-        not (isTrashed doc)
-            && not state.isNarrowViewport
-            && not state.hasCoarsePointer
-            && state.editorViewMode /= ModePreview
-            && not state.revisionHistory.isHistoryOpen
-            && not state.searchPanel.isOpen
-            && not state.quickPalette.commandPaletteOpen
-            && not state.exportModalOpen
-            && isNothing state.settingsModalTab
-            && not state.backupZip.backupModalOpen
-            && not state.diffBeforeSave.diffModalOpen
-            && not state.bulkTrash.confirmEmptyTrash
-            && isNothing state.bulkTrash.confirmSoftDelete
-            && isNothing state.confirmPermanentDelete
-            && isNothing state.pendingNavigation
-            && isNothing state.conflictMerge
+shouldAutoFocusEditorOnOpen state = withWorkspaceOr False checkWs state
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws = case ws.activeEditor of
+        Nothing -> False
+        Just ed ->
+            not (isTrashed ed.selectedDoc)
+                && not state.device.isNarrowViewport
+                && not state.device.hasCoarsePointer
+                && ws.editorViewMode /= ModePreview
+                && not ws.revisionHistory.isHistoryOpen
+                && not ws.searchPanel.isOpen
+                && isNothing ws.activeModal
+                && isNothing ws.activeConfirm
 
 -- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
 -- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
 lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
 lookupClampedCursorPosition docId bodyText state = do
-    uid <- currentUserId state
-    pos <- Map.lookup docId state.cursorPositions
-    if pos.ownerId == uid
+    (mode, ws) <- workspaceWithMode state
+    pos <- Map.lookup docId ws.cursorPositions
+    if pos.ownerId == authModeUserId mode
         then Just (clampCursorOffsetToBody bodyText pos.cursorOffset, normalizeScrollTop pos.scrollTop)
         else Nothing
 
@@ -1542,27 +1437,30 @@ buildEditorSyncPayload msgs shouldResetHistory =
 -- | 文書オープン／再オープン向けに、記憶済みカーソル・スクロール位置の復元および
 -- 環境別の自動フォーカス判定を組み込んだ CodeMirror 6 同期ペイロードを構築する。
 buildEditorSyncPayloadForOpen :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
-buildEditorSyncPayloadForOpen msgs shouldResetHistory state = case state.selectedDocument of
-    Nothing  -> Nothing
-    Just doc ->
-        let bodyText :: Text
-            bodyText = toText state.draft.body
+buildEditorSyncPayloadForOpen msgs shouldResetHistory state = do
+    ws <- workspaceMaybe state
+    ed <- ws.activeEditor
+    let doc :: Document
+        doc = ed.selectedDoc
 
-            mRestored :: Maybe (Int, Int)
-            mRestored = lookupClampedCursorPosition doc.id bodyText state
-        in  Just EditorSyncPayload
-                { docId               = toText doc.id
-                , version             = state.editorSyncVersion
-                , body                = bodyText
-                , format              = state.draft.format
-                , readOnly            = isTrashed doc
-                , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
-                , resetHistory        = shouldResetHistory
-                , selection           = Nothing
-                , initialCursorOffset = fmap fst mRestored
-                , initialScrollTop    = fmap snd mRestored
-                , autoFocus           = shouldAutoFocusEditorOnOpen state
-                }
+        bodyText :: Text
+        bodyText = toText ed.draft.body
+
+        mRestored :: Maybe (Int, Int)
+        mRestored = lookupClampedCursorPosition doc.id bodyText state
+    Just EditorSyncPayload
+        { docId               = toText doc.id
+        , version             = state.device.editorSyncVersion
+        , body                = bodyText
+        , format              = ed.draft.format
+        , readOnly            = isTrashed doc
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.customShortcuts
+        , resetHistory        = shouldResetHistory
+        , selection           = Nothing
+        , initialCursorOffset = fmap fst mRestored
+        , initialScrollTop    = fmap snd mRestored
+        , autoFocus           = shouldAutoFocusEditorOnOpen state
+        }
 
 -- | 任意の選択範囲指定付きで CodeMirror 6 同期ペイロードを構築する。
 buildEditorSyncPayloadWithSelection ::
@@ -1571,15 +1469,16 @@ buildEditorSyncPayloadWithSelection ::
     -> Maybe (Int, Int)
     -> ClientState
     -> Maybe EditorSyncPayload
-buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case state.selectedDocument of
-    Nothing  -> Nothing
-    Just doc -> Just EditorSyncPayload
-        { docId               = toText doc.id
-        , version             = state.editorSyncVersion
-        , body                = toText state.draft.body
-        , format              = state.draft.format
-        , readOnly            = isTrashed doc
-        , placeholder         = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = do
+    ws <- workspaceMaybe state
+    ed <- ws.activeEditor
+    Just EditorSyncPayload
+        { docId               = toText ed.selectedDoc.id
+        , version             = state.device.editorSyncVersion
+        , body                = toText ed.draft.body
+        , format              = ed.draft.format
+        , readOnly            = isTrashed ed.selectedDoc
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.customShortcuts
         , resetHistory        = shouldResetHistory
         , selection           = mSel
         , initialCursorOffset = Nothing
@@ -1590,26 +1489,25 @@ buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = case st
 -- | 現在のプラットフォーム・有効拡張・非空マクロスロット・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
 buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload
 buildShortcutSyncPayload msgs state =
-    let enabledExtCmds :: [(ExtensionId, CommandId, Bool)]
-        enabledExtCmds =
-            [ (entry.metadata.extensionId, cmd.commandId, isMarkdownOnlyScope cmd.formatScope)
-            | entry <- state.extRuntime.extensionCatalog
-            , Set.member entry.metadata.extensionId state.extRuntime.enabledExtensions
-            , cmd <- entry.commands
-            ]
-
-        activeMacroSlots :: [MacroSlotId]
-        activeMacroSlots =
-            [ slot.slotId
-            | slot <- state.macroStore.slots
-            , not (null slot.steps)
-            ]
-
-        (bs, gks) = buildShortcutSyncEntriesWithMacros state.shortcutPlatform state.customShortcuts enabledExtCmds activeMacroSlots
+    let (customMap, enabledExtCmds, activeMacroSlots) = case workspaceMaybe state of
+            Nothing -> (Map.empty, [], [])
+            Just ws ->
+                ( ws.customShortcuts
+                , [ (entry.metadata.extensionId, cmd.commandId, isMarkdownOnlyScope cmd.formatScope)
+                  | entry <- state.device.extensionCatalog
+                  , Set.member entry.metadata.extensionId ws.extRuntime.enabledExtensions
+                  , cmd <- entry.commands
+                  ]
+                , [ slot.slotId
+                  | slot <- ws.macroStore.slots
+                  , not (null slot.steps)
+                  ]
+                )
+        (bs, gks) = buildShortcutSyncEntriesWithMacros state.device.shortcutPlatform customMap enabledExtCmds activeMacroSlots
     in  ShortcutSyncPayload
             { bindings    = bs
             , guardKeys   = gks
-            , placeholder = formatEditorPlaceholderWithCustom msgs state.shortcutPlatform state.customShortcuts
+            , placeholder = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform customMap
             }
 
 -- | モーダル起動時にテキスト入力欄へ自動フォーカスしてよいかを純粋に判定する (M70 Phase 1)。
@@ -1617,13 +1515,13 @@ buildShortcutSyncPayload msgs state =
 -- 意図しないソフトキーボードの自動展開を防ぐため 'False' を返す。
 shouldAutoFocusModalInput :: ClientState -> Bool
 shouldAutoFocusModalInput state =
-    not state.hasCoarsePointer || state.hasExternalKeyboard
+    not state.device.hasCoarsePointer || state.device.hasExternalKeyboard
 
 -- | 現在の 'ClientState'（ユーザー設定 'DisplaySettings.locale' とブラウザ検出ロケール）から
 -- 解決済み UI ロケールを算出する (M70 Phase 3)。
 resolveStateLocale :: ClientState -> ResolvedLocale
 resolveStateLocale state =
-    resolveUiLocale state.displaySettings.synced.locale state.browserLocale
+    resolveUiLocale state.device.displaySettings.synced.locale state.device.browserLocale
 
 -- | 現在の 'ClientState' に対応する解決済み 'UiMessages' メッセージカタログを返す (M70 Phase 3)。
 resolveStateMessages :: ClientState -> UiMessages
@@ -1632,7 +1530,7 @@ resolveStateMessages = resolveUiMessages . resolveStateLocale
 -- | 現在のビューポート・ポインタ種別・外部キーボード検出状態からショートカットカスタマイズ可否を判定する (M69 Phase 3)。
 canCustomizeShortcuts :: ClientState -> Bool
 canCustomizeShortcuts state =
-    not (state.isNarrowViewport && state.hasCoarsePointer) || state.hasExternalKeyboard
+    not (state.device.isNarrowViewport && state.device.hasCoarsePointer) || state.device.hasExternalKeyboard
 
 -- | 範囲外でも例外を投げない安全なリスト添字参照。
 safeIndexList :: Int -> [a] -> Maybe a
@@ -1646,106 +1544,114 @@ safeIndexList idx xs
 -- 一覧読み込み済み文書・現在ユーザー所有のオフラインキャッシュ文書・現在選択中文書を統合し、
 -- ゴミ箱文書を除外した上で複数語／ファジー検索および MRU 優先順位を適用する。
 buildQuickDocCandidates :: UiMessages -> ClientState -> [QuickDocCandidate]
-buildQuickDocCandidates msgs state =
-    let mUid :: Maybe UserId
-        mUid = currentUserId state
+buildQuickDocCandidates msgs state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
 
-        ownerCachedSummaries :: [CachedDocumentSummary]
-        ownerCachedSummaries =
-            [ cd
-            | cd <- Map.elems state.cachedDocSummaries
-            , mUid == Just cd.ownerId
-            ]
+            ownerCachedSummaries :: [CachedDocumentSummary]
+            ownerCachedSummaries =
+                [ cd
+                | cd <- Map.elems ws.cachedDocSummaries
+                , cd.ownerId == uid
+                ]
 
-        cachedDocIdSet :: Set DocumentId
-        cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
+            cachedDocIdSet :: Set DocumentId
+            cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
 
-        effectiveQuery :: Text
-        effectiveQuery = case resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery of
-            PaletteInputDocs q -> q
-            _                  -> state.quickPalette.commandPaletteQuery
+            effectiveQuery :: Text
+            effectiveQuery = case resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery of
+                PaletteInputDocs q -> q
+                _                  -> ws.quickPalette.commandPaletteQuery
 
-        isOnlineAuthed :: Bool
-        isOnlineAuthed =
-            state.networkStatus /= NetworkOffline
-                && isJust (currentAuthSession state)
+            isOnlineAuthed :: Bool
+            isOnlineAuthed =
+                state.device.networkStatus /= NetworkOffline
+                    && isJust (authModeSession mode)
 
-        liveQuickSwitcherDocs :: [DocumentSummary]
-        liveQuickSwitcherDocs =
-            if isOnlineAuthed
-                then state.quickPalette.quickSwitcherDocs
-                else []
+            liveQuickSwitcherDocs :: [DocumentSummary]
+            liveQuickSwitcherDocs =
+                if isOnlineAuthed
+                    then ws.quickPalette.quickSwitcherDocs
+                    else []
 
-        mergedActiveDocs :: [DocumentSummary]
-        mergedActiveDocs =
-            mergeQuickDocSummaries
-                (liveQuickSwitcherDocs <> state.documentSummaries)
-                (map (.summary) ownerCachedSummaries)
-                (toDocumentSummary <$> state.selectedDocument)
+            mergedActiveDocs :: [DocumentSummary]
+            mergedActiveDocs =
+                mergeQuickDocSummaries
+                    (liveQuickSwitcherDocs <> ws.documentSummaries)
+                    (map (.summary) ownerCachedSummaries)
+                    (toDocumentSummary . (.selectedDoc) <$> ws.activeEditor)
 
-        serverMatchedIds :: Set DocumentId
-        serverMatchedIds
-            | isOnlineAuthed
-                && not (Txt.null (Txt.strip effectiveQuery))
-                && Txt.strip state.quickPalette.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
-                Set.fromList (map (.id) liveQuickSwitcherDocs)
-            | otherwise = Set.empty
-
-        mCurrentId :: Maybe DocumentId
-        mCurrentId = fmap (.id) state.selectedDocument
-    in  rankQuickDocCandidatesWithServerMatches
-            effectiveQuery
-            msgs.untitledDocument
-            state.quickPalette.recentDocIds
-            mCurrentId
-            cachedDocIdSet
+            serverMatchedIds :: Set DocumentId
             serverMatchedIds
-            mergedActiveDocs
+                | isOnlineAuthed
+                    && not (Txt.null (Txt.strip effectiveQuery))
+                    && Txt.strip ws.quickPalette.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
+                    Set.fromList (map (.id) liveQuickSwitcherDocs)
+                | otherwise = Set.empty
+
+            mCurrentId :: Maybe DocumentId
+            mCurrentId = fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
+        in  rankQuickDocCandidatesWithServerMatches
+                effectiveQuery
+                msgs.untitledDocument
+                ws.quickPalette.recentDocIds
+                mCurrentId
+                cachedDocIdSet
+                serverMatchedIds
+                mergedActiveDocs
+    _ -> []
 
 -- | パレット @\@@ 見出しジャンプモードの候補一覧を構築する。
 -- Markdown 文書が開かれていない場合は空リストを返す。
 buildQuickHeadingCandidates :: ClientState -> Text -> [QuickHeadingCandidate]
-buildQuickHeadingCandidates state rawHeadingQuery
-    | isNothing state.selectedDocument || state.draft.format /= FormatMarkdown = []
-    | otherwise =
-        let rawBody :: Text
-            rawBody = toText state.draft.body
+buildQuickHeadingCandidates state rawHeadingQuery = withWorkspaceOr [] buildForWs state
+  where
+    buildForWs :: WorkspaceState -> [QuickHeadingCandidate]
+    buildForWs ws = case ws.activeEditor of
+        Just ed | ed.draft.format == FormatMarkdown ->
+            let rawBody :: Text
+                rawBody = toText ed.draft.body
 
-            headings :: [OutlineHeading]
-            headings
-                | state.outline.hasCachedOutline && state.outline.cachedOutlineSource == rawBody = state.outline.cachedOutlineHeadings
-                | otherwise                                                      = extractOutlineHeadingsFast rawBody
+                headings :: [OutlineHeading]
+                headings
+                    | ws.outline.hasCachedOutline && ws.outline.cachedOutlineSource == rawBody = map (.heading) ws.outline.cachedOutlineEntries
+                    | otherwise                                                              = extractOutlineHeadingsFast rawBody
 
-            activeIdx :: Maybe Int
-            activeIdx = activeOutlineHeadingIndex state.editorStats.cursorLine headings
-        in  rankQuickHeadingCandidates rawHeadingQuery activeIdx headings
+                activeIdx :: Maybe Int
+                activeIdx = activeOutlineHeadingIndex ed.editorStats.cursorLine headings
+            in  rankQuickHeadingCandidates rawHeadingQuery activeIdx headings
+        _ -> []
 
 -- | クイックスイッチャーの一時検索結果キャッシュおよび進行中リクエスト・デバウンス世代を破棄する。
 resetQuickSwitcherSearchState :: ClientState -> ClientState
-resetQuickSwitcherSearchState s = s
-    { quickPalette = s.quickPalette
+resetQuickSwitcherSearchState = modifyWorkspace $ \ ws -> ws
+    { quickPalette = ws.quickPalette
         { quickSwitcherDocs        = []
         , quickSwitcherSearchQuery = ""
         , quickSwitcherLoading     = False
-        , quickSwitcherReqSeq      = nextReqSeq s.quickPalette.quickSwitcherReqSeq
-        , quickSwitcherDebSeq      = nextReqSeq s.quickPalette.quickSwitcherDebSeq
+        , quickSwitcherReqSeq      = nextReqSeq ws.quickPalette.quickSwitcherReqSeq
+        , quickSwitcherDebSeq      = nextReqSeq ws.quickPalette.quickSwitcherDebSeq
         }
     }
 
 -- | 表示中のエラーメッセージをクリアする。
 dismissError :: ClientState -> ClientState
-dismissError state = state { lastError = Nothing, routing = state.routing { pendingRouteError = Nothing } }
+dismissError = modifyDevice $ \ d -> d
+    { lastError = Nothing
+    , routing   = d.routing { pendingRouteError = Nothing }
+    }
 
 -- | 表示中の通知トーストをクリアする。
 dismissNotice :: ClientState -> ClientState
-dismissNotice state = state { statusNotice = Nothing }
+dismissNotice = modifyDevice (\ d -> d { statusNotice = Nothing })
 
 -- | 指定した持続方式で通知トーストを発行し、単調増加の世代トークンを進める。
 setStatusNotice :: NoticePersistence -> Text -> ClientState -> ClientState
-setStatusNotice persist msg state =
+setStatusNotice persist msg = modifyDevice $ \ d ->
     let nextSeq :: ReqSeq NoticeTag
-        nextSeq = nextReqSeq state.noticeSeqCounter
-    in  state
+        nextSeq = nextReqSeq d.noticeSeqCounter
+    in  d
             { statusNotice     = Just StatusNotice
                 { message     = msg
                 , persistence = persist
@@ -1765,43 +1671,43 @@ setStickyNotice = setStatusNotice NoticeSticky
 
 -- | すでに通知が表示されていない場合のみ自動消去通知を発行する。
 setAutoDismissNoticeIfEmpty :: Text -> ClientState -> ClientState
-setAutoDismissNoticeIfEmpty msg state = case state.statusNotice of
+setAutoDismissNoticeIfEmpty msg state = case state.device.statusNotice of
     Just _  -> state
     Nothing -> setAutoDismissNotice msg state
 
 -- | 任意の通知設定 ('Just (persist, msg)') があれば発行し、'Nothing' なら通知をクリアする。
 setMaybeNotice :: Maybe (NoticePersistence, Text) -> ClientState -> ClientState
-setMaybeNotice Nothing               state = state { statusNotice = Nothing }
+setMaybeNotice Nothing               state = dismissNotice state
 setMaybeNotice (Just (persist, msg)) state = setStatusNotice persist msg state
 
 -- | 自動消去対象の正常系通知のみをクリアし、スティッキー通知は維持する。
 clearAutoDismissNotice :: ClientState -> ClientState
-clearAutoDismissNotice state = case state.statusNotice of
-    Just n | n.persistence == NoticeAutoDismiss -> state { statusNotice = Nothing }
-    _                                           -> state
+clearAutoDismissNotice = modifyDevice $ \ d -> case d.statusNotice of
+    Just n | n.persistence == NoticeAutoDismiss -> d { statusNotice = Nothing }
+    _                                           -> d
 
 -- | 指定世代の自動消去通知が未停止のまま表示中であれば消去する。
 -- 世代不一致・スティッキー通知・ホバー／フォーカス一時停止中の場合は何もしない。
 expireNoticeIfMatches :: ReqSeq NoticeTag -> ClientState -> ClientState
-expireNoticeIfMatches seqNo state = case state.statusNotice of
+expireNoticeIfMatches seqNo = modifyDevice $ \ d -> case d.statusNotice of
     Just n
         | n.noticeSeq == seqNo
         , n.persistence == NoticeAutoDismiss
         , not n.isPaused ->
-            state { statusNotice = Nothing }
-    _ -> state
+            d { statusNotice = Nothing }
+    _ -> d
 
 -- | 自動消去トーストのホバー／フォーカス一時停止状態を切り替える。
 -- スティッキー通知や非表示時は状態を変更しない。
 setNoticePaused :: Bool -> ClientState -> ClientState
-setNoticePaused paused state = case state.statusNotice of
+setNoticePaused paused = modifyDevice $ \ d -> case d.statusNotice of
     Just n | n.persistence == NoticeAutoDismiss ->
-        state { statusNotice = Just n { isPaused = paused } }
-    _ -> state
+        d { statusNotice = Just n { isPaused = paused } }
+    _ -> d
 
 -- | 表示中の通知文言のみを取り出す。
 statusNoticeMessage :: ClientState -> Maybe Text
-statusNoticeMessage state = (.message) <$> state.statusNotice
+statusNoticeMessage state = (.message) <$> state.device.statusNotice
 
 -- | 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) 押下時の次モードを算出する。
 -- 広幅時は @ModeEdit -> ModeSplit -> ModePreview -> ModeEdit@、狭幅時は @ModeEdit <-> ModePreview@ を巡回する
@@ -1832,68 +1738,68 @@ writingStatsDebounceMs = 450
 
 -- | 現在選択中の文書に設定されている目標文字数を取得する。
 currentDocWritingGoal :: ClientState -> Maybe Int
-currentDocWritingGoal state =
-    state.selectedDocument >>= (\ doc -> Map.lookup doc.id state.writingStats.writingGoals)
+currentDocWritingGoal = withWorkspaceOr Nothing $ \ ws ->
+    ws.activeEditor >>= (\ ed -> Map.lookup ed.selectedDoc.id ws.writingStats.writingGoals)
 
 
 -- | 執筆統計詳細ポップオーバー展開中または現在文書に目標文字数が設定されている場合のみ、
 -- 本文・フォーマット・読了速度の変更差分に応じて 'cachedWritingStats' を遅延再計算・メモ化する。
 syncWritingStatsCache :: ClientState -> ClientState
-syncWritingStatsCache state = case state.selectedDocument of
-    Nothing ->
-        if Txt.null state.writingStats.cachedWritingStatsSource
-            && state.writingStats.cachedWritingStatsFormat == FormatMarkdown
-            && state.writingStats.cachedWritingStatsSpeed == defaultReadingSpeedCpm
-            && state.writingStats.cachedWritingStats == emptyWritingStats
-            then state
-            else state
-                { writingStats = state.writingStats
-                    { cachedWritingStatsSource = ""
-                    , cachedWritingStatsFormat = FormatMarkdown
-                    , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
-                    , cachedWritingStats       = emptyWritingStats
-                    }
-                }
-    Just _
-        | not state.writingStats.statsPopoverOpen && isNothing (currentDocWritingGoal state) ->
-            state
-        | otherwise ->
-            let rawBody :: Text
-                rawBody = toText state.draft.body
+syncWritingStatsCache state = modifyWorkspace syncWs state
+  where
+    speedCpm :: Int
+    speedCpm = sanitizeReadingSpeedCpm state.device.displaySettings.device.readingSpeedCpm
 
-                curFmt :: DocumentFormat
-                curFmt = state.draft.format
-
-                speedCpm :: Int
-                speedCpm = sanitizeReadingSpeedCpm state.displaySettings.device.readingSpeedCpm
-            in  if rawBody == state.writingStats.cachedWritingStatsSource
-                    && curFmt == state.writingStats.cachedWritingStatsFormat
-                    && speedCpm == state.writingStats.cachedWritingStatsSpeed
-                    then state
-                    else state
-                        { writingStats = state.writingStats
-                            { cachedWritingStatsSource = rawBody
-                            , cachedWritingStatsFormat = curFmt
-                            , cachedWritingStatsSpeed  = speedCpm
-                            , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
-                            }
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws = case ws.activeEditor of
+        Nothing ->
+            if Txt.null ws.writingStats.cachedWritingStatsSource
+                && ws.writingStats.cachedWritingStatsFormat == FormatMarkdown
+                && ws.writingStats.cachedWritingStatsSpeed == defaultReadingSpeedCpm
+                && ws.writingStats.cachedWritingStats == emptyWritingStats
+                then ws
+                else ws
+                    { writingStats = ws.writingStats
+                        { cachedWritingStatsSource = ""
+                        , cachedWritingStatsFormat = FormatMarkdown
+                        , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
+                        , cachedWritingStats       = emptyWritingStats
                         }
+                    }
+        Just ed
+            | ws.activeMenu /= Just MenuWritingStats && isNothing (Map.lookup ed.selectedDoc.id ws.writingStats.writingGoals) ->
+                ws
+            | otherwise ->
+                let rawBody :: Text
+                    rawBody = toText ed.draft.body
+
+                    curFmt :: DocumentFormat
+                    curFmt = ed.draft.format
+                in  if rawBody == ws.writingStats.cachedWritingStatsSource
+                        && curFmt == ws.writingStats.cachedWritingStatsFormat
+                        && speedCpm == ws.writingStats.cachedWritingStatsSpeed
+                        then ws
+                        else ws
+                            { writingStats = ws.writingStats
+                                { cachedWritingStatsSource = rawBody
+                                , cachedWritingStatsFormat = curFmt
+                                , cachedWritingStatsSpeed  = speedCpm
+                                , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
+                                }
+                            }
 
 -- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
 invalidateOutlineCache :: ClientState -> ClientState
-invalidateOutlineCache state
-    | not state.outline.hasCachedOutline
-        && Txt.null state.outline.cachedOutlineSource
-        && null state.outline.cachedOutlineHeadings
-        && null state.outline.cachedOutlineCharCounts =
-        state
-    | otherwise =
-        state
-            { outline = state.outline
-                { hasCachedOutline        = False
-                , cachedOutlineSource     = ""
-                , cachedOutlineHeadings   = []
-                , cachedOutlineCharCounts = []
+invalidateOutlineCache = modifyWorkspace $ \ ws ->
+    if not ws.outline.hasCachedOutline
+        && Txt.null ws.outline.cachedOutlineSource
+        && null ws.outline.cachedOutlineEntries
+        then ws
+        else ws
+            { outline = ws.outline
+                { hasCachedOutline     = False
+                , cachedOutlineSource  = ""
+                , cachedOutlineEntries = []
                 }
             }
 
@@ -1902,194 +1808,195 @@ invalidateOutlineCache state
 -- 1 回だけパースしてキャッシュ更新する。
 -- 文書未選択時は旧文書の AST・見出し一覧を解放してメモリ残留を防ぐ。
 syncPreviewCache :: ClientState -> ClientState
-syncPreviewCache state
-    | isNothing state.selectedDocument =
-        if not state.previewCache.hasCachedPreview
-            && Txt.null state.previewCache.cachedPreviewSource
-            && null state.previewCache.cachedPreviewBlocks
-            && null state.previewCache.cachedPreviewHeadings
-            && Map.null state.previewCache.cachedPreviewCodeTokens
-            && not state.outline.hasCachedOutline
-            && Txt.null state.outline.cachedOutlineSource
-            && null state.outline.cachedOutlineHeadings
-            && null state.outline.cachedOutlineCharCounts
-            then state
-            else state
-                { previewCache = state.previewCache
-                    { hasCachedPreview        = False
-                    , cachedPreviewFormat     = FormatMarkdown
-                    , cachedPreviewSource     = ""
-                    , cachedPreviewBlocks     = []
-                    , cachedPreviewHeadings   = []
-                    , cachedPreviewCodeTokens = Map.empty
-                    }
-                , outline = state.outline
-                    { hasCachedOutline        = False
-                    , cachedOutlineSource     = ""
-                    , cachedOutlineHeadings   = []
-                    , cachedOutlineCharCounts = []
-                    }
-                }
-    | state.draft.format /= FormatMarkdown =
-        let clearedOutline :: ClientState
-            clearedOutline =
-                if not state.outline.hasCachedOutline
-                    && Txt.null state.outline.cachedOutlineSource
-                    && null state.outline.cachedOutlineHeadings
-                    && null state.outline.cachedOutlineCharCounts
-                    then state
-                    else state
-                        { outline = state.outline
-                            { hasCachedOutline        = False
-                            , cachedOutlineSource     = ""
-                            , cachedOutlineHeadings   = []
-                            , cachedOutlineCharCounts = []
-                            }
-                        }
-        in  if previewStale
-                then clearedOutline
-                    { previewCache = clearedOutline.previewCache
-                        { hasCachedPreview        = True
-                        , cachedPreviewFormat     = state.draft.format
-                        , cachedPreviewSource     = rawBody
-                        , cachedPreviewBlocks     = parsePlainTextLocated rawBody
+syncPreviewCache = modifyWorkspace syncWs
+  where
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws = case ws.activeEditor of
+        Nothing ->
+            if not ws.previewCache.hasCachedPreview
+                && Txt.null ws.previewCache.cachedPreviewSource
+                && null ws.previewCache.cachedPreviewBlocks
+                && null ws.previewCache.cachedPreviewHeadings
+                && Map.null ws.previewCache.cachedPreviewCodeTokens
+                && not ws.outline.hasCachedOutline
+                && Txt.null ws.outline.cachedOutlineSource
+                && null ws.outline.cachedOutlineEntries
+                then ws
+                else ws
+                    { previewCache = ws.previewCache
+                        { hasCachedPreview        = False
+                        , cachedPreviewFormat     = FormatMarkdown
+                        , cachedPreviewSource     = ""
+                        , cachedPreviewBlocks     = []
                         , cachedPreviewHeadings   = []
                         , cachedPreviewCodeTokens = Map.empty
                         }
+                    , outline = ws.outline
+                        { hasCachedOutline     = False
+                        , cachedOutlineSource  = ""
+                        , cachedOutlineEntries = []
+                        }
                     }
-                else clearedOutline
-    | not previewStale && not outlineStale =
-        state
-    | not previewStale && outlineStale =
-        let headings :: [OutlineHeading]
-            headings
-                | state.previewCache.hasCachedPreview
-                    && state.previewCache.cachedPreviewFormat == FormatMarkdown
-                    && state.previewCache.cachedPreviewSource == rawBody =
-                    state.previewCache.cachedPreviewHeadings
-                | otherwise =
-                    extractOutlineHeadingsFast rawBody
+        Just ed -> syncForEditor ws ed
 
-            charCounts :: [Int]
-            charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
-        in  state
-                { outline = state.outline
-                    { hasCachedOutline        = True
-                    , cachedOutlineSource     = rawBody
-                    , cachedOutlineHeadings   = headings
-                    , cachedOutlineCharCounts = charCounts
-                    }
-                }
-    | otherwise =
-        let located :: [LocatedMarkdownBlock]
-            located = parseMarkdownLocated rawBody
-
-            headings :: [OutlineHeading]
-            headings = extractOutlineHeadings located
-
-            codeTokens :: Map (Maybe Text, Text) [(CodeTokenKind, Text)]
-            codeTokens = pretokenizeCodeBlocks located
-
-            withPreview :: ClientState
-            withPreview = state
-                { previewCache = state.previewCache
-                    { hasCachedPreview        = True
-                    , cachedPreviewFormat     = FormatMarkdown
-                    , cachedPreviewSource     = rawBody
-                    , cachedPreviewBlocks     = located
-                    , cachedPreviewHeadings   = headings
-                    , cachedPreviewCodeTokens = codeTokens
-                    }
-                }
-        in  if outlineStale
-                then
-                    let charCounts :: [Int]
-                        charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
-                    in  withPreview
-                            { outline = withPreview.outline
-                                { hasCachedOutline        = True
-                                , cachedOutlineSource     = rawBody
-                                , cachedOutlineHeadings   = headings
-                                , cachedOutlineCharCounts = charCounts
+    syncForEditor :: WorkspaceState -> ActiveEditor -> WorkspaceState
+    syncForEditor ws ed
+        | ed.draft.format /= FormatMarkdown =
+            let clearedOutline :: WorkspaceState
+                clearedOutline =
+                    if not ws.outline.hasCachedOutline
+                        && Txt.null ws.outline.cachedOutlineSource
+                        && null ws.outline.cachedOutlineEntries
+                        then ws
+                        else ws
+                            { outline = ws.outline
+                                { hasCachedOutline     = False
+                                , cachedOutlineSource  = ""
+                                , cachedOutlineEntries = []
                                 }
                             }
-                else withPreview
-  where
-    rawBody :: Text
-    rawBody = toText state.draft.body
+            in  if previewStale
+                    then clearedOutline
+                        { previewCache = clearedOutline.previewCache
+                            { hasCachedPreview        = True
+                            , cachedPreviewFormat     = ed.draft.format
+                            , cachedPreviewSource     = rawBody
+                            , cachedPreviewBlocks     = parsePlainTextLocated rawBody
+                            , cachedPreviewHeadings   = []
+                            , cachedPreviewCodeTokens = Map.empty
+                            }
+                        }
+                    else clearedOutline
+        | not previewStale && not outlineStale =
+            ws
+        | not previewStale && outlineStale =
+            let headings :: [OutlineHeading]
+                headings
+                    | ws.previewCache.hasCachedPreview
+                        && ws.previewCache.cachedPreviewFormat == FormatMarkdown
+                        && ws.previewCache.cachedPreviewSource == rawBody =
+                        ws.previewCache.cachedPreviewHeadings
+                    | otherwise =
+                        extractOutlineHeadingsFast rawBody
 
-    needsPreview :: Bool
-    needsPreview = state.editorViewMode /= ModeEdit
+                charCounts :: [Int]
+                charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
+            in  ws
+                    { outline = ws.outline
+                        { hasCachedOutline     = True
+                        , cachedOutlineSource  = rawBody
+                        , cachedOutlineEntries = zipWith OutlineEntry headings charCounts
+                        }
+                    }
+        | otherwise =
+            let located :: [LocatedMarkdownBlock]
+                located = parseMarkdownLocated rawBody
 
-    needsOutline :: Bool
-    needsOutline = isJust state.inspectorTab && state.draft.format == FormatMarkdown
+                headings :: [OutlineHeading]
+                headings = extractOutlineHeadings located
 
-    previewStale :: Bool
-    previewStale =
-        needsPreview
-            && not (state.previewCache.hasCachedPreview
-                        && state.previewCache.cachedPreviewFormat == state.draft.format
-                        && state.previewCache.cachedPreviewSource == rawBody)
+                codeTokens :: Map (Maybe Text, Text) [(CodeTokenKind, Text)]
+                codeTokens = pretokenizeCodeBlocks located
 
-    outlineStale :: Bool
-    outlineStale =
-        needsOutline && not (state.outline.hasCachedOutline && state.outline.cachedOutlineSource == rawBody)
+                withPreview :: WorkspaceState
+                withPreview = ws
+                    { previewCache = ws.previewCache
+                        { hasCachedPreview        = True
+                        , cachedPreviewFormat     = FormatMarkdown
+                        , cachedPreviewSource     = rawBody
+                        , cachedPreviewBlocks     = located
+                        , cachedPreviewHeadings   = headings
+                        , cachedPreviewCodeTokens = codeTokens
+                        }
+                    }
+            in  if outlineStale
+                    then
+                        let charCounts :: [Int]
+                            charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
+                        in  withPreview
+                                { outline = withPreview.outline
+                                    { hasCachedOutline     = True
+                                    , cachedOutlineSource  = rawBody
+                                    , cachedOutlineEntries = zipWith OutlineEntry headings charCounts
+                                    }
+                                }
+                    else withPreview
+      where
+        rawBody :: Text
+        rawBody = toText ed.draft.body
+
+        needsPreview :: Bool
+        needsPreview = ws.editorViewMode /= ModeEdit
+
+        needsOutline :: Bool
+        needsOutline = isJust ws.inspectorTab && ed.draft.format == FormatMarkdown
+
+        previewStale :: Bool
+        previewStale =
+            needsPreview
+                && not (ws.previewCache.hasCachedPreview
+                            && ws.previewCache.cachedPreviewFormat == ed.draft.format
+                            && ws.previewCache.cachedPreviewSource == rawBody)
+
+        outlineStale :: Bool
+        outlineStale =
+            needsOutline && not (ws.outline.hasCachedOutline && ws.outline.cachedOutlineSource == rawBody)
 
 -- | プレビュー専用モード (@ModePreview@) の検索一致件数・アクティブ一致番号・ブロック展開上限を同期する。
 -- @mTargetLine@ が 'Just ln' の場合は該当ソース行以降で最初に出現する一致を選択し、
 -- アクティブ一致が 250 ブロック制限外にある場合は自動で 'previewRenderLimit' を拡張する。
 syncPreviewSearchStatus :: Maybe Int -> ClientState -> ClientState
-syncPreviewSearchStatus mTargetLine state
-    | state.editorViewMode /= ModePreview || not state.searchPanel.isOpen = state
-    | Txt.null state.searchPanel.query =
-        state
-            { searchPanel = updatePreviewSearchPanel False 0 0 False state.searchPanel
-            }
-    | otherwise =
-        let synced :: ClientState
-            synced = syncPreviewCache state
+syncPreviewSearchStatus mTargetLine state = case workspaceMaybe state of
+    Nothing -> state
+    Just ws
+        | ws.editorViewMode /= ModePreview || not ws.searchPanel.isOpen -> state
+        | Txt.null ws.searchPanel.query ->
+            modifyWorkspace (\ w -> w { searchPanel = updatePreviewSearchPanel False 0 0 False w.searchPanel }) state
+        | otherwise ->
+            let synced :: ClientState
+                synced = syncPreviewCache state
+            in  flip modifyWorkspace synced $ \ sw ->
+                    let blocks :: [LocatedMarkdownBlock]
+                        blocks = sw.previewCache.cachedPreviewBlocks
 
-            blocks :: [LocatedMarkdownBlock]
-            blocks = synced.previewCache.cachedPreviewBlocks
+                        sp :: SearchPanelState
+                        sp = sw.searchPanel
 
-            sp :: SearchPanelState
-            sp = synced.searchPanel
+                        probeSpec :: PreviewSearchSpec
+                        probeSpec = PreviewSearchSpec
+                            { psQuery         = sp.query
+                            , psCaseSensitive = sp.caseSensitive
+                            , psWholeWord     = sp.wholeWord
+                            , psActiveMatch   = 0
+                            }
 
-            probeSpec :: PreviewSearchSpec
-            probeSpec = PreviewSearchSpec
-                { psQuery         = sp.query
-                , psCaseSensitive = sp.caseSensitive
-                , psWholeWord     = sp.wholeWord
-                , psActiveMatch   = 0
-                }
+                        probeRes :: PreviewSearchResult
+                        probeRes = evaluatePreviewSearch probeSpec blocks
 
-            probeRes :: PreviewSearchResult
-            probeRes = evaluatePreviewSearch probeSpec blocks
+                        chosenActive :: Int
+                        chosenActive
+                            | probeRes.psMatchCount <= 0 = 0
+                            | Just ln <- mTargetLine =
+                                let hitIdx :: Int
+                                    hitIdx = firstPreviewMatchForLine probeSpec ln blocks
+                                in  if hitIdx >= 1 && hitIdx <= probeRes.psMatchCount then hitIdx else 1
+                            | sp.activeMatch >= 1 && sp.activeMatch <= probeRes.psMatchCount = sp.activeMatch
+                            | otherwise = 1
 
-            chosenActive :: Int
-            chosenActive
-                | probeRes.psMatchCount <= 0 = 0
-                | Just ln <- mTargetLine =
-                    let hitIdx :: Int
-                        hitIdx = firstPreviewMatchForLine probeSpec ln blocks
-                    in  if hitIdx >= 1 && hitIdx <= probeRes.psMatchCount then hitIdx else 1
-                | sp.activeMatch >= 1 && sp.activeMatch <= probeRes.psMatchCount = sp.activeMatch
-                | otherwise = 1
+                        locatedRes :: PreviewSearchResult
+                        locatedRes =
+                            if chosenActive > 0
+                                then evaluatePreviewSearch (probeSpec { psActiveMatch = chosenActive }) blocks
+                                else probeRes
 
-            locatedRes :: PreviewSearchResult
-            locatedRes =
-                if chosenActive > 0
-                    then evaluatePreviewSearch (probeSpec { psActiveMatch = chosenActive }) blocks
-                    else probeRes
-
-            nextLimit :: Int
-            nextLimit = case locatedRes.psActiveBlockIdx of
-                Just blkIdx | blkIdx >= synced.previewCache.previewRenderLimit -> blkIdx + 1
-                _                                                 -> synced.previewCache.previewRenderLimit
-        in  synced
-                { previewCache = synced.previewCache { previewRenderLimit = nextLimit }
-                , searchPanel        = updatePreviewSearchPanel False locatedRes.psMatchCount chosenActive locatedRes.psMatchCapped sp
-                }
+                        nextLimit :: Int
+                        nextLimit = case locatedRes.psActiveBlockIdx of
+                            Just blkIdx | blkIdx >= sw.previewCache.previewRenderLimit -> blkIdx + 1
+                            _                                                          -> sw.previewCache.previewRenderLimit
+                    in  sw
+                            { previewCache = sw.previewCache { previewRenderLimit = nextLimit }
+                            , searchPanel  = updatePreviewSearchPanel False locatedRes.psMatchCount chosenActive locatedRes.psMatchCapped sp
+                            }
 
 updatePreviewSearchPanel :: Bool -> Int -> Int -> Bool -> SearchPanelState -> SearchPanelState
 updatePreviewSearchPanel showRep cnt act capped sp = SearchPanelState
@@ -2111,346 +2018,263 @@ stepPreviewSearchMatch :: Bool -> ClientState -> ClientState
 stepPreviewSearchMatch forward state =
     let synced :: ClientState
         synced = syncPreviewSearchStatus Nothing state
+    in  case workspaceMaybe synced of
+            Nothing -> synced
+            Just ws ->
+                let sp :: SearchPanelState
+                    sp = ws.searchPanel
 
-        sp :: SearchPanelState
-        sp = synced.searchPanel
+                    cnt :: Int
+                    cnt = sp.matchCount
 
-        cnt :: Int
-        cnt = sp.matchCount
-
-        cur :: Int
-        cur = sp.activeMatch
-    in  if cnt <= 0
-            then synced
-            else
-                let nextIdx :: Int
-                    nextIdx
-                        | forward   = if cur < 1 || cur >= cnt then 1 else cur + 1
-                        | otherwise = if cur <= 1 || cur > cnt then cnt else cur - 1
-                in  syncPreviewSearchStatus Nothing synced
-                        { searchPanel = updatePreviewSearchPanel False cnt nextIdx sp.matchCapped sp
-                        }
+                    cur :: Int
+                    cur = sp.activeMatch
+                in  if cnt <= 0
+                        then synced
+                        else
+                            let nextIdx :: Int
+                                nextIdx
+                                    | forward   = if cur < 1 || cur >= cnt then 1 else cur + 1
+                                    | otherwise = if cur <= 1 || cur > cnt then cnt else cur - 1
+                            in  syncPreviewSearchStatus Nothing
+                                    (modifyWorkspace (\ w -> w { searchPanel = updatePreviewSearchPanel False cnt nextIdx sp.matchCapped sp }) synced)
 
 -- | 選択文書が編集可能状態（ゴミ箱外・エディタ表示中・非プレビュー専用・履歴閉鎖中）かを判定する。
 canRunEditableHelper :: ClientState -> Bool
-canRunEditableHelper st =
-    maybe False (not . isTrashed) st.selectedDocument
-        && isEditorPaneVisible st
-        && st.editorViewMode /= ModePreview
-        && not st.revisionHistory.isHistoryOpen
+canRunEditableHelper st = withWorkspaceOr False checkWs st
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws =
+        maybe False (\ ed -> not (isTrashed ed.selectedDoc)) ws.activeEditor
+            && isEditorPaneVisible st
+            && ws.editorViewMode /= ModePreview
+            && not ws.revisionHistory.isHistoryOpen
 
 -- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
 canRunMarkdownHelper :: ClientState -> Bool
 canRunMarkdownHelper st =
-    canRunEditableHelper st && st.draft.format == FormatMarkdown
+    canRunEditableHelper st && withWorkspaceOr False (\ ws -> maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor) st
 
 -- | コード折りたたみ操作（全折畳・全展開）は本文を変更しない表示操作のため、
 -- ゴミ箱内の読み取り専用 Markdown 文書でもエディタ表示中であれば許可する。
 canFoldMarkdownEditor :: ClientState -> Bool
-canFoldMarkdownEditor st =
-    isJust st.selectedDocument
-        && st.draft.format == FormatMarkdown
-        && isEditorPaneVisible st
-        && st.editorViewMode /= ModePreview
-        && not st.revisionHistory.isHistoryOpen
-        && isNothing st.settingsModalTab
+canFoldMarkdownEditor st = withWorkspaceOr False checkWs st
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws =
+        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+            && isEditorPaneVisible st
+            && ws.editorViewMode /= ModePreview
+            && not ws.revisionHistory.isHistoryOpen
+            && isNothing (settingsModalTabMaybe st)
 
 -- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
 -- 編集・分割・プレビューの全モードおよびゴミ箱内の読み取り専用 Markdown 文書で許可する。
 canToggleOutlinePanel :: ClientState -> Bool
-canToggleOutlinePanel st =
-    isJust st.selectedDocument
-        && st.draft.format == FormatMarkdown
-        && isEditorPaneVisible st
-        && not st.revisionHistory.isHistoryOpen
-        && isNothing st.settingsModalTab
+canToggleOutlinePanel st = withWorkspaceOr False checkWs st
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws =
+        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+            && isEditorPaneVisible st
+            && not ws.revisionHistory.isHistoryOpen
+            && isNothing (settingsModalTabMaybe st)
 
 -- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
 -- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴展開・設定モーダル処理中時は抑止する。
 canToggleZenMode :: ClientState -> Bool
-canToggleZenMode st =
-    isJust st.selectedDocument
-        && isEditorPaneVisible st
-        && not st.revisionHistory.isHistoryOpen
-        && not (isSettingsModalBusy st)
+canToggleZenMode st = withWorkspaceOr False checkWs st
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws =
+        isJust ws.activeEditor
+            && isEditorPaneVisible st
+            && not ws.revisionHistory.isHistoryOpen
+            && not (isSettingsModalBusy st)
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
 -- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtBuiltinShortcut ScToggleZenMode') で単一ソース化し、
 -- 突入時は競合する設定モーダル・文書インスペクタ・統計ポップオーバー・オーバーフローメニューを閉じる。
 toggleZenModeState :: ClientState -> ClientState
-toggleZenModeState s =
-    let nextZen :: Bool
-        nextZen = not s.zenModeActive
+toggleZenModeState s = case workspaceMaybe s of
+    Nothing -> s
+    Just ws ->
+        let nextZen :: Bool
+            nextZen = not ws.zenModeActive
 
-        base :: ClientState
-        base = if nextZen then closeSettingsModalStateIfIdle s else s
-    in  base
-            { zenModeActive      = nextZen
-            , inspectorTab       = if nextZen then Nothing else base.inspectorTab
-            , writingStats       = base.writingStats { statsPopoverOpen = not nextZen && base.writingStats.statsPopoverOpen }
-            , headerMenuOpen     = False
-            , listBottomMenuOpen = False
-            , toolbarMenuOpen    = False
-            , openDocRowMenuId   = Nothing
-            }
+            base :: ClientState
+            base = if nextZen then closeAllMenus (closeSettingsModalStateIfIdle s) else closeOverflowMenusOnly s
+        in  modifyWorkspace
+                (\ w -> w
+                    { zenModeActive = nextZen
+                    , inspectorTab  = if nextZen then Nothing else w.inspectorTab
+                    })
+                base
 
 -- | 現在の画面幅・モバイルペイン選択状態でエディタペインが画面上に表示されているかを判定する。
 isEditorPaneVisible :: ClientState -> Bool
-isEditorPaneVisible st = not (st.isNarrowViewport && st.mobilePane == PaneList)
+isEditorPaneVisible st = not (st.device.isNarrowViewport && withWorkspaceOr True (\ ws -> ws.mobilePane == PaneList) st)
 
 -- | 現在エディタがキーボードマクロの録画・再生を受け付けられる状態かを判定する。
 -- ビュー層 ('View.hs') と更新層 ('App.hs') で判定を単一ソース化するために公開する。
 isEditorEditableForMacro :: ClientState -> Bool
-isEditorEditableForMacro stNow = case stNow.selectedDocument of
-    Just doc ->
-        not (isTrashed doc)
-            && isEditorPaneVisible stNow
-            && stNow.editorViewMode /= ModePreview
-            && not stNow.revisionHistory.isHistoryOpen
-            && isNothing stNow.savingDocument
-            && isNothing stNow.mutatingDocumentId
-            && isNothing stNow.restoringRevisionDoc
-    Nothing ->
-        False
+isEditorEditableForMacro stNow = withWorkspaceOr False checkWs stNow
+  where
+    checkWs :: WorkspaceState -> Bool
+    checkWs ws = case ws.activeEditor of
+        Just ed ->
+            not (isTrashed ed.selectedDoc)
+                && isEditorPaneVisible stNow
+                && ws.editorViewMode /= ModePreview
+                && not ws.revisionHistory.isHistoryOpen
+                && isNothing ws.activeSave
+                && isNothing ws.mutatingDocumentId
+                && isNothing ws.restoringRevisionDoc
+        Nothing ->
+            False
 
 -- | 統合設定モーダルが指定タブで開かれているかを判定する (M78 RF-UI-01)。
 isSettingsTabOpen :: SettingsTab -> ClientState -> Bool
-isSettingsTabOpen tab st = st.settingsModalTab == Just tab
+isSettingsTabOpen tab st = settingsModalTabMaybe st == Just tab
 
 -- | 共通文書インスペクタが指定タブで開かれているかを判定する (M78 RF-UI-03)。
 isInspectorTabOpen :: InspectorTab -> ClientState -> Bool
-isInspectorTabOpen tab st = st.inspectorTab == Just tab
+isInspectorTabOpen tab = withWorkspaceOr False (\ ws -> ws.inspectorTab == Just tab)
 
 -- | 統合設定モーダル内で中断不可な処理（アカウント変更・キャッシュ再構築等）が進行中かを判定する。
 isSettingsModalBusy :: ClientState -> Bool
 isSettingsModalBusy st =
-    isAccountSettingsBusy st.accountSettings || st.versionInfo.isRebuildingCache
+    st.device.versionInfo.isRebuildingCache
+        || withWorkspaceOr False (isAccountSettingsBusy . (.accountSettings)) st
 
 -- | 進行中のアカウント変更・キャッシュ再構築がない場合のみ統合設定モーダルを閉じ、
 -- パスワード入力値や確認ステップ等の一時状態を安全に初期化する (M78 RF-UI-01)。
 closeSettingsModalStateIfIdle :: ClientState -> ClientState
 closeSettingsModalStateIfIdle s
     | isSettingsModalBusy s = s
-    | isNothing s.settingsModalTab = s
-    | otherwise = s
-        { settingsModalTab = Nothing
-        , accountSettings  = emptyAccountSettingsState
-            { sessionsFetchSeq = nextReqSeq s.accountSettings.sessionsFetchSeq
-            }
-        , versionInfo      = s.versionInfo
-            { isCheckingSw           = False
-            , confirmingCacheRebuild = False
-            , isRebuildingCache      = False
-            , fetchSeq               = nextReqSeq s.versionInfo.fetchSeq
-            }
-        }
+    | isNothing (settingsModalTabMaybe s) = s
+    | otherwise =
+        let nextDev :: DeviceState
+            nextDev = s.device
+                { versionInfo = s.device.versionInfo
+                    { isCheckingSw           = False
+                    , confirmingCacheRebuild = False
+                    , isRebuildingCache      = False
+                    , fetchSeq               = nextReqSeq s.device.versionInfo.fetchSeq
+                    }
+                }
+        in  case s.session of
+                SessionWorkspace m ws -> ClientState
+                    { device  = nextDev
+                    , session = SessionWorkspace m ws
+                        { activeModal     = Nothing
+                        , accountSettings = emptyAccountSettingsState
+                            { sessionsFetchSeq = nextReqSeq ws.accountSettings.sessionsFetchSeq
+                            }
+                        }
+                    }
+                SessionUnauthenticated form _ menuOpen -> ClientState
+                    { device  = nextDev
+                    , session = SessionUnauthenticated form Nothing menuOpen
+                    }
+                SessionPublicShare pv prior _ -> ClientState
+                    { device  = nextDev
+                    , session = SessionPublicShare pv prior Nothing
+                    }
+                SessionBooting -> s
 
 -- | 現在の認証・公開共有コンテキストで利用可能な統合設定モーダルタブ一覧を返す。
 availableSettingsTabs :: ClientState -> [SettingsTab]
-availableSettingsTabs st
-    | isJust st.publicShareView = [SettingsTabDisplay]
-    | otherwise = case st.authState of
-        AuthAuthenticated{} ->
-            [ SettingsTabDisplay
-            , SettingsTabExtensions
-            , SettingsTabShortcuts
-            , SettingsTabAccount
-            , SettingsTabAbout
-            ]
-        AuthOfflineCached{} ->
-            [ SettingsTabDisplay
-            , SettingsTabExtensions
-            , SettingsTabShortcuts
-            , SettingsTabAccount
-            , SettingsTabAbout
-            ]
-        _ ->
-            [ SettingsTabDisplay
-            , SettingsTabAbout
-            ]
+availableSettingsTabs st = case st.session of
+    SessionPublicShare{} ->
+        [ SettingsTabDisplay ]
+    SessionWorkspace{} ->
+        [ SettingsTabDisplay
+        , SettingsTabExtensions
+        , SettingsTabShortcuts
+        , SettingsTabAccount
+        , SettingsTabAbout
+        ]
+    _ ->
+        [ SettingsTabDisplay
+        , SettingsTabAbout
+        ]
 
 -- | 背景キーボード操作やショートカット実行を抑止すべきモーダルダイアログが開いているかを判定する。
 hasBlockingModalOpen :: ClientState -> Bool
-hasBlockingModalOpen st =
-    isJust st.settingsModalTab
-        || st.backupZip.backupModalOpen
-        || st.diffBeforeSave.diffModalOpen
-        || st.macroUiState.macroManagerModalOpen
-        || isJust st.conflictMerge
-        || isJust st.pendingNavigation
-        || isJust st.bulkTrash.confirmSoftDelete
-        || isJust st.confirmPermanentDelete
-        || st.bulkTrash.confirmEmptyTrash
-        || st.bulkOrganize.confirmBulkPermanentDelete
-        || st.templateModal.tplModalOpen
-        || st.shareModal.shareModalOpen
-        || st.draftCenter.draftCenterOpen
-        || isJust st.revisionHistory.confirmRestoreRev
-        || isJust st.extRuntime.extParamPrompt
+hasBlockingModalOpen st = case st.session of
+    SessionWorkspace _ ws           -> isJust ws.activeConfirm || maybe False isBlockingActiveModal ws.activeModal
+    SessionUnauthenticated _ mTab _ -> isJust mTab
+    SessionPublicShare _ _ mTab     -> isJust mTab
+    SessionBooting                  -> False
 
 -- | 共有スロット ('activeBatchJob') を使用するバッチ処理（JSON/ZIP エクスポート・バックアップ復元・
 -- 複数ファイルインポート・ゴミ箱一括操作）がいずれか進行中かを判定する (M79 RF-CLH-05)。
 hasActiveBatchJob :: ClientState -> Bool
-hasActiveBatchJob st =
-    isJust st.activeBatchJob
-        || st.bulkExport.isBulkExporting
-        || st.backupZip.isZipExporting
-        || st.backupZip.isRestoring
-        || st.isImportingDocument
-        || st.bulkTrash.isBulkTrashMutating
+hasActiveBatchJob = withWorkspaceOr False $ \ ws ->
+    isJust ws.activeBatchJob
+        || ws.bulkExport.isBulkExporting
+        || ws.backupZip.isZipExporting
+        || ws.backupZip.isRestoring
+        || ws.isImportingDocument
+        || ws.bulkTrash.isBulkTrashMutating
+
+-- | ワークスペース切替（オンライン／オフライン）に共通する 'DeviceState' 初期化と新 'WorkspaceState' 生成。
+resetForWorkspaceMode ::
+       WorkspaceAuthMode
+    -> Maybe NetworkStatus
+    -> Bool
+    -> Maybe (NoticePersistence, Text)
+    -> ClientState
+    -> ClientState
+resetForWorkspaceMode nextMode mNextNet isOfflineCache mNotice state =
+    let dev :: DeviceState
+        dev = state.device
+
+        nextUid :: UserId
+        nextUid = authModeUserId nextMode
+
+        nextDisplay :: DisplaySettings
+        nextDisplay = case sessionOrPriorUserId state.session of
+            Just prevUid | prevUid /= nextUid ->
+                resetSyncedDisplayToBaseline dev.guestDisplaySettings dev.displaySettings
+            _ -> dev.displaySettings
+
+        nextCounters :: SessionResetCounters
+        nextCounters = advanceResetCountersFrom state
+
+        nextWs :: WorkspaceState
+        nextWs = freshWorkspaceState
+            dev.extensionCatalog
+            nextCounters
+            (isJust dev.routing.pendingDeepLinkDocId)
+            isOfflineCache
+
+        nextDev :: DeviceState
+        nextDev = dev
+            { authSessionSeq    = nextSessionSeq dev.authSessionSeq
+            , displaySettings   = nextDisplay
+            , networkStatus     = fromMaybe dev.networkStatus mNextNet
+            , routing           = resetRoutingTransientState dev.routing
+            , editorSyncVersion = dev.editorSyncVersion + 1
+            , lastError         = dev.routing.pendingRouteError
+            , versionInfo       = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
+            , resetCounters     = nextCounters
+            }
+    in  setMaybeNotice mNotice ClientState
+            { device  = nextDev
+            , session = SessionWorkspace nextMode nextWs
+            }
 
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
--- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
+-- CSRF トークンを持たない 'ModeOffline' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
 resetWorkspaceForOfflineCached ::
        UserProfile
     -> Maybe (NoticePersistence, Text)
     -> ClientState
     -> ClientState
-resetWorkspaceForOfflineCached profile mNotice state =
-    setMaybeNotice mNotice state
-    { authState                    = AuthOfflineCached profile
-    , authSessionSeq               = nextSessionSeq state.authSessionSeq
-    , displaySettings              =
-        case currentUserId state of
-            Just prevUid | prevUid /= profile.id ->
-                resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
-            _ -> state.displaySettings
-    , isLoggingOut                 = False
-    , isRevalidatingAuth           = False
-    , isCheckingVisibilityAuth     = False
-    , networkStatus                = NetworkOffline
-    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
-    , editorViewMode               = ModeEdit
-    , filterState                  = defaultFilterState
-    , availableTags                = []
-    , availableTagCounts           = Map.empty
-    , availableFolders             = []
-    , folderCountsResponse         = emptyFolderListResponse
-    , bulkOrganize                 = emptyBulkOrganizeState
-    , collapsedFolders             = Set.empty
-    , pinningDocIds                = Set.empty
-    , duplicatingDocId             = Nothing
-    , documentSummaries            = []
-    , totalDocuments               = 0
-    , serverListOffset             = 0
-    , listRequestSeq               = nextReqSeq state.listRequestSeq
-    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
-    , savedSearch                  = emptySavedSearchState
-    , isLoadingDocuments           = False
-    , isLoadingMoreDocuments       = False
-    , isCreatingDocument           = False
-    , isImportingDocument          = False
-    , bulkExport                   = resetBulkExportState state.bulkExport
-    , bulkTrash                    = resetBulkTrashState state.bulkTrash
-    , activeBatchJob               = Nothing
-    , accountSettings              = emptyAccountSettingsState
-    , shareModal                   = resetDocumentShareModalState state.shareModal
-    , trashRetentionDays           = Nothing
-    , trashNowUtc                  = Nothing
-    , pendingListReloadAfterCreate = False
-    , pendingListReloadAfterImport = False
-    , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
-    , autoOpeningDraftId           = Nothing
-    , routing                      = resetRoutingTransientState state.routing
-    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
-    , savingDocument               = Nothing
-    , savingBaseDocument           = Nothing
-    , savingRevisionNote           = Nothing
-    , savingSnapshotLabel          = Nothing
-    , mutatingDocumentId           = Nothing
-    , restoringRevisionDoc         = Nothing
-    , selectedDocument             = Nothing
-    , draft                        = emptyEditorDraft
-    , draftBodyDirty               = False
-    , draftMetaDirty               = False
-    , hasPendingEditorBody         = False
-    , previewCache                 = resetPreviewCacheState state.previewCache
-    , outline                      = emptyOutlineState
-    , storedDrafts                 = Map.empty
-    , draftSyncState               = DraftSyncIdle
-    , restoredDraftDocId           = Nothing
-    , staleDraftPrompt             = Nothing
-    , orphanedDrafts               = Map.empty
-    , cachedDocuments              = Map.empty
-    , cachedDocSummaries           = Map.empty
-    , cacheAccessSeq               = 0
-    , cacheAccessOrder             = Map.empty
-    , pendingSaves                 = Map.empty
-    , syncConflicts                = Map.empty
-    , syncingDocId                 = Nothing
-    , syncingItem                  = Nothing
-    , syncSkippedDocIds            = Set.empty
-    , syncRetryAttempt             = 0
-    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
-    , syncLockHeld                 = False
-    , syncLockRequesting           = False
-    , retrySyncAfterLockFail       = False
-    , isServingOfflineCache        = True
-    , offlineStoreLoading          = False
-    , draftsLoading                = False
-    , cursorPositionsLoading       = False
-    , cursorPositions              = Map.empty
-    , dirtyCursorDocIds            = Set.empty
-    , cursorPushInFlight           = False
-    , cursorTouchedInSession       = Set.empty
-    , cursorNeedsStamp             = Set.empty
-    , cursorPendingServerResp      = Nothing
-    , docViewModesLoading          = False
-    , docViewModes                 = Map.empty
-    , viewModeTouchedDocIds        = Set.empty
-    , splitFallbackSuppressed      = False
-    , pendingOfflineWrites         = 0
-    , failedOfflineWriteDocIds     = Set.empty
-    , pendingSaveRollbacks         = Map.empty
-    , conflictWriteRollbacks       = Map.empty
-    , conflictMerge                = Nothing
-    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
-    , draftCenter                  = resetDraftCenterState state.draftCenter
-    , editorSyncVersion            = state.editorSyncVersion + 1
-    , editorStats                  = emptyEditorStats
-    , writingStats                 = resetWritingStatsState state.writingStats
-    , canUndo                      = False
-    , canRedo                      = False
-    , inspectorTab                 = Nothing
-    , lastInspectorTab             = InspectorOutline
-    , searchPanel                  = emptySearchPanelState
-    , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
-    , settingsModalTab             = Nothing
-    , headerMenuOpen               = False
-    , listBottomMenuOpen           = False
-    , toolbarMenuOpen              = False
-    , openDocRowMenuId             = Nothing
-    , zenModeActive                = False
-    , listFiltersExpandedOverride  = Nothing
-    , customShortcuts              = Map.empty
-    , macroStore                   = defaultMacroStore
-    , macroUiState                 = emptyMacroUiState
-        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
-        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
-        }
-    , prefsSync                    = resetPrefsSyncState state.prefsSync
-    , quickPalette                 = resetQuickPaletteState state.quickPalette
-    , exportModalOpen              = False
-    , shortcutEditor               = emptyShortcutEditorState
-    , shortcutsTransferError       = Nothing
-    , pendingNavigation            = Nothing
-    , pendingNavAfterSave          = Nothing
-    , pendingImportDiscardDocId    = Nothing
-    , confirmPermanentDelete       = Nothing
-    , lastError                    = state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
-    , backupZip                    = resetBackupZipModalState state.backupZip
-    , importParseFrontmatter       = False
-    , multiImport                  = resetMultiImportState state.multiImport
-    , diffViewMode                 = DiffModeUnified
-    , diffBeforeSave               = initialDiffBeforeSaveState
-    , templates                    = []
-    , templateModal                = resetTemplateModalState state.templateModal
-    , backlinksState               = resetBacklinksState state.backlinksState
-    , viewCache                    = resetViewCacheState state.viewCache
-    }
+resetWorkspaceForOfflineCached profile =
+    resetForWorkspaceMode (ModeOffline profile) (Just NetworkOffline) True
 
 -- | 新たな認証セッション確立時にワークスペース上の旧ユーザー状態を初期化し、新セッションの実行準備を整える。
 resetWorkspaceForAuthenticated ::
@@ -2458,150 +2282,8 @@ resetWorkspaceForAuthenticated ::
     -> Maybe (NoticePersistence, Text)
     -> ClientState
     -> ClientState
-resetWorkspaceForAuthenticated session mNotice state =
-    setMaybeNotice mNotice state
-    { authState                    = AuthAuthenticated session
-    , authSessionSeq               = nextSessionSeq state.authSessionSeq
-    , displaySettings              =
-        case currentUserId state of
-            Just prevUid | prevUid /= session.user.id ->
-                resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
-            _ -> state.displaySettings
-    , isLoggingOut                 = False
-    , isRevalidatingAuth           = False
-    , isCheckingVisibilityAuth     = False
-    , mobilePane                   = if isJust state.routing.pendingDeepLinkDocId then PaneEditor else PaneList
-    , editorViewMode               = ModeEdit
-    , filterState                  = defaultFilterState
-    , availableTags                = []
-    , availableTagCounts           = Map.empty
-    , availableFolders             = []
-    , folderCountsResponse         = emptyFolderListResponse
-    , bulkOrganize                 = emptyBulkOrganizeState
-    , collapsedFolders             = Set.empty
-    , pinningDocIds                = Set.empty
-    , duplicatingDocId             = Nothing
-    , documentSummaries            = []
-    , totalDocuments               = 0
-    , serverListOffset             = 0
-    , listRequestSeq               = nextReqSeq state.listRequestSeq
-    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
-    , savedSearch                  = emptySavedSearchState
-    , isLoadingDocuments           = False
-    , isLoadingMoreDocuments       = False
-    , isCreatingDocument           = False
-    , isImportingDocument          = False
-    , bulkExport                   = resetBulkExportState state.bulkExport
-    , bulkTrash                    = resetBulkTrashState state.bulkTrash
-    , activeBatchJob               = Nothing
-    , accountSettings              = emptyAccountSettingsState
-    , shareModal                   = resetDocumentShareModalState state.shareModal
-    , trashRetentionDays           = Nothing
-    , trashNowUtc                  = Nothing
-    , pendingListReloadAfterCreate = False
-    , pendingListReloadAfterImport = False
-    , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
-    , autoOpeningDraftId           = Nothing
-    , routing                      = resetRoutingTransientState state.routing
-    , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
-    , savingDocument               = Nothing
-    , savingBaseDocument           = Nothing
-    , savingRevisionNote           = Nothing
-    , savingSnapshotLabel          = Nothing
-    , mutatingDocumentId           = Nothing
-    , restoringRevisionDoc         = Nothing
-    , selectedDocument             = Nothing
-    , draft                        = emptyEditorDraft
-    , draftBodyDirty               = False
-    , draftMetaDirty               = False
-    , hasPendingEditorBody         = False
-    , previewCache                 = resetPreviewCacheState state.previewCache
-    , outline                      = emptyOutlineState
-    , storedDrafts                 = Map.empty
-    , draftSyncState               = DraftSyncIdle
-    , restoredDraftDocId           = Nothing
-    , staleDraftPrompt             = Nothing
-    , orphanedDrafts               = Map.empty
-    , cachedDocuments              = Map.empty
-    , cachedDocSummaries           = Map.empty
-    , cacheAccessSeq               = 0
-    , cacheAccessOrder             = Map.empty
-    , pendingSaves                 = Map.empty
-    , syncConflicts                = Map.empty
-    , syncingDocId                 = Nothing
-    , syncingItem                  = Nothing
-    , syncSkippedDocIds            = Set.empty
-    , syncRetryAttempt             = 0
-    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
-    , syncLockHeld                 = False
-    , syncLockRequesting           = False
-    , retrySyncAfterLockFail       = False
-    , isServingOfflineCache        = False
-    , offlineStoreLoading          = False
-    , draftsLoading                = False
-    , cursorPositionsLoading       = False
-    , cursorPositions              = Map.empty
-    , dirtyCursorDocIds            = Set.empty
-    , cursorPushInFlight           = False
-    , cursorTouchedInSession       = Set.empty
-    , cursorNeedsStamp             = Set.empty
-    , cursorPendingServerResp      = Nothing
-    , docViewModesLoading          = False
-    , docViewModes                 = Map.empty
-    , viewModeTouchedDocIds        = Set.empty
-    , splitFallbackSuppressed      = False
-    , pendingOfflineWrites         = 0
-    , failedOfflineWriteDocIds     = Set.empty
-    , pendingSaveRollbacks         = Map.empty
-    , conflictWriteRollbacks       = Map.empty
-    , conflictMerge                = Nothing
-    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
-    , draftCenter                  = resetDraftCenterState state.draftCenter
-    , editorSyncVersion            = state.editorSyncVersion + 1
-    , editorStats                  = emptyEditorStats
-    , writingStats                 = resetWritingStatsState state.writingStats
-    , canUndo                      = False
-    , canRedo                      = False
-    , inspectorTab                 = Nothing
-    , lastInspectorTab             = InspectorOutline
-    , searchPanel                  = emptySearchPanelState
-    , revisionHistory              = resetRevisionHistory state.revisionHistory
-    , extRuntime                   = resetExtensionRuntimeState state.extRuntime
-    , settingsModalTab             = Nothing
-    , headerMenuOpen               = False
-    , listBottomMenuOpen           = False
-    , toolbarMenuOpen              = False
-    , openDocRowMenuId             = Nothing
-    , zenModeActive                = False
-    , listFiltersExpandedOverride  = Nothing
-    , customShortcuts              = Map.empty
-    , macroStore                   = defaultMacroStore
-    , macroUiState                 = emptyMacroUiState
-        { macroRecordSeq = state.macroUiState.macroRecordSeq + 1
-        , macroReplaySeq = state.macroUiState.macroReplaySeq + 1
-        }
-    , prefsSync                    = resetPrefsSyncState state.prefsSync
-    , quickPalette                 = resetQuickPaletteState state.quickPalette
-    , exportModalOpen              = False
-    , shortcutEditor               = emptyShortcutEditorState
-    , shortcutsTransferError       = Nothing
-    , pendingNavigation            = Nothing
-    , pendingNavAfterSave          = Nothing
-    , pendingImportDiscardDocId    = Nothing
-    , confirmPermanentDelete       = Nothing
-    , lastError                    = state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
-    , backupZip                    = resetBackupZipModalState state.backupZip
-    , importParseFrontmatter       = False
-    , multiImport                  = resetMultiImportState state.multiImport
-    , diffViewMode                 = DiffModeUnified
-    , diffBeforeSave               = initialDiffBeforeSaveState
-    , templates                    = []
-    , templateModal                = resetTemplateModalState state.templateModal
-    , backlinksState               = resetBacklinksState state.backlinksState
-    , viewCache                    = resetViewCacheState state.viewCache
-    }
+resetWorkspaceForAuthenticated session =
+    resetForWorkspaceMode (ModeOnline session) Nothing False
 
 -- | IndexedDB から読み込んだドラフト一覧を、指定された所有ユーザー ID に一致するものだけに絞り込む。
 filterDraftsForOwner :: UserId -> [StoredDraft] -> [StoredDraft]
@@ -2613,10 +2295,9 @@ buildCreateRequestFromFilter flt
     | flt.status == StatusTrashed = defaultCreateDocumentRequest
     | otherwise =
         let initialTags :: TagSet
-            initialTags =
-                if flt.untaggedOnly
-                    then emptyTagSet
-                    else fromRight emptyTagSet (mkTagSet flt.selectedTags)
+            initialTags = case flt.tagSelection of
+                TagFilterTags ts _ -> ts
+                _                  -> emptyTagSet
         in  CreateDocumentRequest
                 { title         = defaultCreateDocumentRequest.title
                 , body          = defaultCreateDocumentRequest.body
@@ -2684,9 +2365,7 @@ setFilterStatus :: DocumentStatusFilter -> FilterState -> FilterState
 setFilterStatus nextStatus flt = FilterState
     { status            = nextStatus
     , searchInput       = flt.searchInput
-    , selectedTags      = flt.selectedTags
-    , tagFilterMode     = flt.tagFilterMode
-    , untaggedOnly      = flt.untaggedOnly
+    , tagSelection      = flt.tagSelection
     , selectedFormat    = flt.selectedFormat
     , onlyPinned        = flt.onlyPinned
     , folderSelection   = flt.folderSelection
@@ -2832,55 +2511,52 @@ mergeLoadedDocViewModes = Map.union
 
 -- | 現在選択中の文書・編集ドラフト・ダーティフラグ・関連パネル状態をすべてクリアする。
 clearSelectedDocumentState :: ClientState -> ClientState
-clearSelectedDocumentState s = clearDirtyFlags s
-    { selectedDocument         = Nothing
-    , draft                    = emptyEditorDraft
-    , editorViewMode           = ModeEdit
-    , splitFallbackSuppressed  = False
-    , editorStats              = emptyEditorStats
-    , canUndo                  = False
-    , canRedo                  = False
-    , draftSyncState           = DraftSyncIdle
-    , restoredDraftDocId       = Nothing
-    , staleDraftPrompt         = Nothing
-    , revisionHistory          = resetRevisionHistory s.revisionHistory
-    , settingsModalTab         = if s.settingsModalTab == Just SettingsTabExtensions then Nothing else s.settingsModalTab
-    , inspectorTab             = Nothing
-    , extRuntime = s.extRuntime
-        { lintDiagnostics          = []
-        , lastLintCommand          = Nothing
-        , extParamPrompt           = Nothing
+clearSelectedDocumentState =
+    closeDocumentShareModal
+        . closeDiffBeforeSaveModal
+        . closeModalIf (\ m -> m == ModalSettings SettingsTabExtensions || m == ModalCommandPalette || m == ModalExport || isExtParamPromptModal m)
+        . modifyWorkspace clearWs
+  where
+    clearWs :: WorkspaceState -> WorkspaceState
+    clearWs ws = ws
+        { activeEditor            = Nothing
+        , editorViewMode          = ModeEdit
+        , splitFallbackSuppressed = False
+        , draftSyncState          = DraftSyncIdle
+        , restoredDraftDocId      = Nothing
+        , staleDraftPrompt        = Nothing
+        , revisionHistory         = resetRevisionHistory ws.revisionHistory
+        , inspectorTab            = Nothing
+        , extRuntime              = ws.extRuntime
+            { lintDiagnostics = []
+            , lastLintCommand = Nothing
+            }
+        , quickPalette            = ws.quickPalette
+            { commandPaletteQuery = ""
+            }
+        , searchPanel             = emptySearchPanelState
+        , activeMenu              = if ws.activeMenu == Just MenuWritingStats then Nothing else ws.activeMenu
+        , writingStats            = ws.writingStats
+            { goalInput                = ""
+            , goalInputError           = Nothing
+            , cachedWritingStatsSource = ""
+            , cachedWritingStatsFormat = FormatMarkdown
+            , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
+            , cachedWritingStats       = emptyWritingStats
+            , writingStatsDebounceSeq  = nextReqSeq ws.writingStats.writingStatsDebounceSeq
+            }
+        , backlinksState          = resetBacklinksState ws.backlinksState
+        , previewCache            = ws.previewCache { previewDebounceSeq = nextReqSeq ws.previewCache.previewDebounceSeq }
+        , viewCache               = ws.viewCache
+            { vcDraftBodySeq = ws.viewCache.vcDraftBodySeq + 1
+            , vcExportModal  = Nothing
+            , vcPalette      = Nothing
+            , vcDiffRender   = Map.delete DiffSlotRevDetail
+                (Map.delete DiffSlotRevCompare
+                    (Map.delete DiffSlotRevDraft
+                        (Map.delete DiffSlotSaveDiff ws.viewCache.vcDiffRender)))
+            }
         }
-    , quickPalette = s.quickPalette
-        { commandPaletteOpen       = False
-        , commandPaletteQuery      = ""
-        }
-    , exportModalOpen          = False
-    , diffBeforeSave           = closeDiffBeforeSaveState s.diffBeforeSave
-    , searchPanel              = emptySearchPanelState
-    , writingStats = s.writingStats
-        { statsPopoverOpen         = False
-        , goalInput                = ""
-        , goalInputError           = Nothing
-        , cachedWritingStatsSource = ""
-        , cachedWritingStatsFormat = FormatMarkdown
-        , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
-        , cachedWritingStats       = emptyWritingStats
-        , writingStatsDebounceSeq  = nextReqSeq s.writingStats.writingStatsDebounceSeq
-        }
-    , backlinksState           = resetBacklinksState s.backlinksState
-    , shareModal               = resetDocumentShareModalState s.shareModal
-    , previewCache             = s.previewCache { previewDebounceSeq = nextReqSeq s.previewCache.previewDebounceSeq }
-    , viewCache                = s.viewCache
-        { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1
-        , vcExportModal  = Nothing
-        , vcPalette      = Nothing
-        , vcDiffRender   = Map.delete DiffSlotRevDetail
-            (Map.delete DiffSlotRevCompare
-                (Map.delete DiffSlotRevDraft
-                    (Map.delete DiffSlotSaveDiff s.viewCache.vcDiffRender)))
-        }
-    }
 
 -- | 一覧取得・オフラインキャッシュ反映時に上書き消去すべきでないルーティング／ディープリンク・一括取込中断由来エラーかを判定する。
 isStickyRouteError :: UiMessages -> Maybe Text -> Bool
@@ -2947,20 +2623,22 @@ applyPendingSavesToBulkDocs uid pendingMap baseDocs =
 -- 未同期保存キュー・選択中文書・一覧サマリ・IndexedDB 軽量キャッシュ・クイックスイッチャー検索結果を
 -- 優先順で統合し、ゴミ箱文書は除外する (M67 Phase 3)。
 collectActiveLinkSummaryMap :: ClientState -> Map DocumentId (Text, Maybe FolderPath, UTCTime)
-collectActiveLinkSummaryMap state = case currentUserId state of
-    Nothing  -> Map.empty
-    Just uid ->
-        let fromQuick :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
+collectActiveLinkSummaryMap state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            fromQuick :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromQuick = Map.fromList
                 [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
-                | sm <- state.quickPalette.quickSwitcherDocs
+                | sm <- ws.quickPalette.quickSwitcherDocs
                 , not (isSummaryTrashed sm)
                 ]
 
             fromCached :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromCached = Map.fromList
                 [ (cs.summary.id, (toText cs.summary.title, cs.summary.folder, cs.summary.updatedAt))
-                | cs <- Map.elems state.cachedDocSummaries
+                | cs <- Map.elems ws.cachedDocSummaries
                 , cs.ownerId == uid
                 , not (isSummaryTrashed cs.summary)
                 ]
@@ -2968,23 +2646,24 @@ collectActiveLinkSummaryMap state = case currentUserId state of
             fromList :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromList = Map.fromList
                 [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
-                | sm <- state.documentSummaries
+                | sm <- ws.documentSummaries
                 , not (isSummaryTrashed sm)
                 ]
 
             fromSelected :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
-            fromSelected = case state.selectedDocument of
-                Just doc | not (isTrashed doc) ->
-                    Map.singleton doc.id (toText doc.title, doc.folder, doc.updatedAt)
+            fromSelected = case ws.activeEditor of
+                Just ed | not (isTrashed ed.selectedDoc) ->
+                    Map.singleton ed.selectedDoc.id (toText ed.selectedDoc.title, ed.selectedDoc.folder, ed.selectedDoc.updatedAt)
                 _ -> Map.empty
 
             fromPending :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromPending = Map.fromList
                 [ (ps.docId, (toText ps.title, ps.folder, ps.queuedAt))
-                | ps <- Map.elems state.pendingSaves
+                | ps <- Map.elems ws.pendingSaves
                 , ps.ownerId == uid
                 ]
         in  Map.unions [fromPending, fromSelected, fromList, fromCached, fromQuick]
+    _ -> Map.empty
 
 -- | CodeMirror 6 の @[[文書タイトル]]@ 入力補完へ同期する文書候補一覧を純粋に構築する (M67 Phase 3)。
 -- 未ログイン時は空リストを返し、タイトルが空の文書は補完対象から除外する。
@@ -3029,54 +2708,68 @@ resolveWikiLinkTitleInState state rawTitle =
 -- | オフライン時・ローカル仮文書向けに、クライアントのメモリ上キャッシュ文書と未同期保存キューから
 -- 対象文書へのバックリンク一覧を純粋に算出する (M67 Phase 3)。
 computeOfflineBacklinksForState :: Document -> ClientState -> BacklinksResponse
-computeOfflineBacklinksForState targetDoc state = case currentUserId state of
-    Nothing  -> BacklinksResponse { backlinks = [], total = zeroNonNegativeInt }
-    Just uid ->
-        let cachedOwned :: [Document]
+computeOfflineBacklinksForState targetDoc state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            cachedOwned :: [Document]
             cachedOwned =
                 [ cd.document
-                | cd <- Map.elems state.cachedDocuments
+                | cd <- lruElems ws.cachedDocLru
                 , cd.ownerId == uid
                 ]
 
             mergedDocs :: [Document]
-            mergedDocs = applyPendingSavesToBulkDocs uid state.pendingSaves cachedOwned
+            mergedDocs = applyPendingSavesToBulkDocs uid ws.pendingSaves cachedOwned
         in  computeOfflineBacklinks targetDoc.id targetDoc.title mergedDocs
+    _ -> BacklinksResponse { backlinks = [], total = zeroNonNegativeInt }
 
 -- | ドラフトセンターに表示する未保存ローカルドラフト一覧を全フォルダ横断で収集する (M68 Phase 2)。
 -- 現在編集中の文書に未保存変更があり IndexedDB デバウンス前（'storedDrafts' 未反映）の場合も漏れなく含め、
 -- 更新日時降順で返す。各タプルは @(文書ID, ドラフト, 現在選択中文書か)@。
 collectDraftCenterStoredDrafts :: ClientState -> [(DocumentId, StoredDraft, Bool)]
-collectDraftCenterStoredDrafts state =
-    let mSelectedId :: Maybe DocumentId
-        mSelectedId = fmap (.id) state.selectedDocument
+collectDraftCenterStoredDrafts state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
 
-        baseMap :: Map DocumentId StoredDraft
-        baseMap =
-            let withLive :: Map DocumentId StoredDraft
-                withLive = case (currentUserId state, state.selectedDocument) of
-                    (Just uid, Just doc) | not (isTrashed doc) && isCurrentDocumentDirty state ->
-                        let liveDraft :: StoredDraft
-                            liveDraft = case Map.lookup doc.id state.storedDrafts of
-                                Just prev -> toStoredDraft uid doc state.draft prev.savedAt
-                                Nothing   -> toStoredDraft uid doc state.draft doc.updatedAt
-                        in  Map.insert doc.id liveDraft state.storedDrafts
-                    _ -> state.storedDrafts
-            in  Map.difference withLive state.orphanedDrafts
+            mSelectedId :: Maybe DocumentId
+            mSelectedId = fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
 
-        ordered :: [(DocumentId, StoredDraft)]
-        ordered = sortOn (\ (did, sd) -> (Down sd.savedAt, toText did)) (Map.toList baseMap)
-    in  [ (did, sd, mSelectedId == Just did)
-        | (did, sd) <- ordered
-        ]
+            baseMap :: Map DocumentId StoredDraft
+            baseMap =
+                let withLive :: Map DocumentId StoredDraft
+                    withLive = case ws.activeEditor of
+                        Just ed | not (isTrashed ed.selectedDoc) && (ed.hasPendingEditorBody || ed.bodyDirty || ed.metaDirty) ->
+                            let doc :: Document
+                                doc = ed.selectedDoc
+
+                                liveDraft :: StoredDraft
+                                liveDraft = case Map.lookup doc.id ws.storedDrafts of
+                                    Just prev -> toStoredDraft uid doc ed.draft prev.savedAt
+                                    Nothing   -> toStoredDraft uid doc ed.draft doc.updatedAt
+                            in  Map.insert doc.id liveDraft ws.storedDrafts
+                        _ -> ws.storedDrafts
+                in  Map.difference withLive ws.orphanedDrafts
+
+            ordered :: [(DocumentId, StoredDraft)]
+            ordered = sortOn (\ (did, sd) -> (Down sd.savedAt, toText did)) (Map.toList baseMap)
+        in  [ (did, sd, mSelectedId == Just did)
+            | (did, sd) <- ordered
+            ]
+    _ -> []
 
 -- | ドラフトセンターで注意・確認対象となる全項目（未保存ドラフト・孤立ドラフト・未同期キュー・競合）の総件数を返す (M68 Phase 2)。
 countDraftCenterItems :: ClientState -> Int
-countDraftCenterItems state =
-    length (collectDraftCenterStoredDrafts state)
-        + Map.size state.orphanedDrafts
-        + Map.size state.pendingSaves
-        + Map.size state.syncConflicts
+countDraftCenterItems state = withWorkspaceOr 0 countWs state
+  where
+    countWs :: WorkspaceState -> Int
+    countWs ws =
+        length (collectDraftCenterStoredDrafts state)
+            + Map.size ws.orphanedDrafts
+            + Map.size ws.pendingSaves
+            + Map.size ws.syncConflicts
 
 -- | 3-way マージセッションの現在の選択状態からマージ結果全文と未解決競合件数を生成する (M68 Phase 2)。
 -- 未解決の競合ブロックが残っている場合は、事前差分確認用に競合マーカーで仮展開する。
@@ -3189,59 +2882,75 @@ diffContextCode SaveDiffContextFull      = -1
 -- | リビジョン詳細「差分」タブ用の軽量キャッシュキーを構築する。
 mkRevDetailDiffKey :: ClientState -> RevisionDetail -> DiffRenderKey
 mkRevDetailDiffKey state detail =
-    let raw :: Text
+    let rh :: RevisionHistoryState
+        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+
+        raw :: Text
         raw = toText detail.diff
     in  DiffKeyRevDetail
-            state.revisionHistory.documentId
+            rh.documentId
             detail.revision
-            state.revisionHistory.detailContextLines
-            state.revisionHistory.detailRequestSeq
+            rh.detailContextLines
+            rh.detailRequestSeq
             (Txt.take 32 raw)
             (Txt.takeEnd 32 raw)
             (effectiveDiffDisplayMode state)
-            state.revisionHistory.diffLineLimit
+            rh.diffLineLimit
 
 -- | リビジョン履歴「2 版比較」タブ用の軽量キャッシュキーを構築する。
 mkRevCompareDiffKey :: ClientState -> RevisionCompareResponse -> DiffRenderKey
 mkRevCompareDiffKey state cmp =
-    let raw :: Text
+    let rh :: RevisionHistoryState
+        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+
+        raw :: Text
         raw = toText cmp.bodyDiff
     in  DiffKeyRevCompare
-            state.revisionHistory.documentId
+            rh.documentId
             cmp.fromRevision.revision
             cmp.toRevision.revision
-            state.revisionHistory.compareContextLines
-            state.revisionHistory.compareRequestSeq
+            rh.compareContextLines
+            rh.compareRequestSeq
             (Txt.take 32 raw)
             (Txt.takeEnd 32 raw)
             (effectiveDiffDisplayMode state)
-            state.revisionHistory.diffLineLimit
+            rh.diffLineLimit
 
 -- | リビジョン履歴「編集中と比較」タブ用の軽量キャッシュキーを構築する。
 mkRevDraftDiffKey :: ClientState -> DiffRenderKey
 mkRevDraftDiffKey state =
-    DiffKeyRevDraft
-        state.revisionHistory.documentId
-        state.revisionHistory.selectedRevision
-        (diffContextCode state.revisionHistory.draftDiffContext)
-        state.revisionHistory.draftDiffAdded
-        state.revisionHistory.draftDiffRemoved
-        state.viewCache.vcDraftBodySeq
-        (effectiveDiffDisplayMode state)
-        state.revisionHistory.diffLineLimit
+    let rh :: RevisionHistoryState
+        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+
+        vc :: ViewCacheState
+        vc = maybe emptyViewCacheState (.viewCache) (workspaceMaybe state)
+    in  DiffKeyRevDraft
+            rh.documentId
+            rh.selectedRevision
+            (diffContextCode rh.draftDiffContext)
+            rh.draftDiffAdded
+            rh.draftDiffRemoved
+            vc.vcDraftBodySeq
+            (effectiveDiffDisplayMode state)
+            rh.diffLineLimit
 
 -- | 保存前差分確認モーダル用の軽量キャッシュキーを構築する。
 mkSaveDiffKey :: ClientState -> DiffRenderKey
 mkSaveDiffKey state =
-    DiffKeySaveDiff
-        (fmap (.id) state.selectedDocument)
-        (fmap (.revision) state.selectedDocument)
-        (diffContextCode state.diffBeforeSave.saveDiffContext)
-        state.diffBeforeSave.saveDiffAddedCount
-        state.diffBeforeSave.saveDiffRemovedCount
-        state.viewCache.vcDraftBodySeq
-        (effectiveDiffDisplayMode state)
-        state.diffBeforeSave.saveDiffLineLimit
+    let ds :: DiffBeforeSaveState
+        ds = maybe initialDiffBeforeSaveState (.diffBeforeSave) (workspaceMaybe state)
+
+        vc :: ViewCacheState
+        vc = maybe emptyViewCacheState (.viewCache) (workspaceMaybe state)
+    in  DiffKeySaveDiff
+            (selectedDocId state)
+            (fmap (.revision) (selectedDocumentMaybe state))
+            (diffContextCode ds.saveDiffContext)
+            ds.saveDiffAddedCount
+            ds.saveDiffRemovedCount
+            vc.vcDraftBodySeq
+            (effectiveDiffDisplayMode state)
+            ds.saveDiffLineLimit
 
 -- | 3-way マージ「結果プレビュー」タブ用の軽量キャッシュキーを構築する。
 mkMergePreviewDiffKey :: UiMessages -> ClientState -> MergeSession -> DiffRenderKey
@@ -3279,58 +2988,64 @@ computeParsedDiffRendered effMode lineLimit parsed
 
 -- | 形式変換エクスポートモーダル表示中のみ、変換結果とサイト別警告を状態キャッシュへ同期する (RF-CLH-07)。
 syncExportModalCache :: ClientState -> ClientState
-syncExportModalCache state = case (state.exportModalOpen, state.selectedDocument) of
-    (True, Just doc) ->
-        let gfmBreaks :: Bool
-            gfmBreaks = state.displaySettings.device.markdownGfmBreaks
+syncExportModalCache state = modifyWorkspace syncWs state
+  where
+    gfmBreaks :: Bool
+    gfmBreaks = state.device.displaySettings.device.markdownGfmBreaks
 
-            docTitle :: Text
-            docTitle = state.draft.titleInput
+    opts :: ExportConversionOptions
+    opts = state.device.exportOptions
 
-            docFmt :: DocumentFormat
-            docFmt = state.draft.format
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws = case (ws.activeModal == Just ModalExport, ws.activeEditor) of
+        (True, Just ed) ->
+            let doc :: Document
+                doc = ed.selectedDoc
 
-            opts :: ExportConversionOptions
-            opts = state.exportOptions
+                docTitle :: Text
+                docTitle = ed.draft.titleInput
 
-            bodySeq :: Int
-            bodySeq = state.viewCache.vcDraftBodySeq
+                docFmt :: DocumentFormat
+                docFmt = ed.draft.format
 
-            isFresh :: Bool
-            isFresh = case state.viewCache.vcExportModal of
-                Just cached ->
-                    cached.emcDocId == doc.id
-                        && cached.emcDraftBodySeq == bodySeq
-                        && cached.emcGfmBreaks == gfmBreaks
-                        && cached.emcTitle == docTitle
-                        && cached.emcFormat == docFmt
-                        && cached.emcOptions == opts
-                Nothing -> False
-        in  if isFresh
-                then state
-                else
-                    let spec :: ExportSpec
-                        spec = buildConvertedExportSpecWithGfmBreaks gfmBreaks docTitle state.draft.body docFmt opts
+                bodySeq :: Int
+                bodySeq = ws.viewCache.vcDraftBodySeq
 
-                        warnings :: [ExportSiteWarningKind]
-                        warnings = collectExportSiteWarnings opts.target spec.content
+                isFresh :: Bool
+                isFresh = case ws.viewCache.vcExportModal of
+                    Just cached ->
+                        cached.emcDocId == doc.id
+                            && cached.emcDraftBodySeq == bodySeq
+                            && cached.emcGfmBreaks == gfmBreaks
+                            && cached.emcTitle == docTitle
+                            && cached.emcFormat == docFmt
+                            && cached.emcOptions == opts
+                    Nothing -> False
+            in  if isFresh
+                    then ws
+                    else
+                        let spec :: ExportSpec
+                            spec = buildConvertedExportSpecWithGfmBreaks gfmBreaks docTitle ed.draft.body docFmt opts
 
-                        nextCache :: ExportModalCache
-                        nextCache = ExportModalCache
-                            { emcDocId        = doc.id
-                            , emcDraftBodySeq = bodySeq
-                            , emcGfmBreaks    = gfmBreaks
-                            , emcTitle        = docTitle
-                            , emcFormat       = docFmt
-                            , emcOptions      = opts
-                            , emcSpec         = spec
-                            , emcSiteWarnings = warnings
-                            }
-                    in  state { viewCache = state.viewCache { vcExportModal = Just nextCache } }
-    _ ->
-        if isNothing state.viewCache.vcExportModal
-            then state
-            else state { viewCache = state.viewCache { vcExportModal = Nothing } }
+                            warnings :: [ExportSiteWarningKind]
+                            warnings = collectExportSiteWarnings opts.target spec.content
+
+                            nextCache :: ExportModalCache
+                            nextCache = ExportModalCache
+                                { emcDocId        = doc.id
+                                , emcDraftBodySeq = bodySeq
+                                , emcGfmBreaks    = gfmBreaks
+                                , emcTitle        = docTitle
+                                , emcFormat       = docFmt
+                                , emcOptions      = opts
+                                , emcSpec         = spec
+                                , emcSiteWarnings = warnings
+                                }
+                        in  ws { viewCache = ws.viewCache { vcExportModal = Just nextCache } }
+        _ ->
+            if isNothing ws.viewCache.vcExportModal
+                then ws
+                else ws { viewCache = ws.viewCache { vcExportModal = Nothing } }
 
 -- | 形式変換エクスポートモーダル描画用の変換結果と警告一覧をキャッシュ優先で解決する。
 -- キャッシュ未構築の純粋 View テスト等では安全にオンデマンド算出へフォールバックする。
@@ -3343,10 +3058,12 @@ resolveExportModalResult ::
     -> ExportConversionOptions
     -> (ExportSpec, [ExportSiteWarningKind])
 resolveExportModalResult state docTitle docBody docFmt gfmBreaks opts =
-    case (state.selectedDocument, state.viewCache.vcExportModal) of
-        (Just doc, Just cached)
-            | cached.emcDocId == doc.id
-                && cached.emcDraftBodySeq == state.viewCache.vcDraftBodySeq
+    case workspaceMaybe state of
+        Just ws
+            | Just docId <- fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
+            , Just cached <- ws.viewCache.vcExportModal
+            , cached.emcDocId == docId
+                && cached.emcDraftBodySeq == ws.viewCache.vcDraftBodySeq
                 && cached.emcGfmBreaks == gfmBreaks
                 && cached.emcTitle == docTitle
                 && cached.emcFormat == docFmt
@@ -3368,13 +3085,13 @@ backupPlanSourceKey bz = case (bz.parsedBundle, bz.parsedZipArchive) of
     (Nothing, Nothing) ->
         Nothing
 
-computeBackupPlanStats :: ClientState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
-computeBackupPlanStats state =
+computeBackupPlanStats :: WorkspaceState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
+computeBackupPlanStats ws =
     let bz :: BackupZipModalState
-        bz = state.backupZip
+        bz = ws.backupZip
 
         existing :: [DocumentSummary]
-        existing = fromMaybe state.documentSummaries bz.existingSummaries
+        existing = fromMaybe ws.documentSummaries bz.existingSummaries
     in  case (bz.parsedBundle, bz.parsedZipArchive) of
             (Just bundle, _) ->
                 let plan :: BackupRestorePlan
@@ -3402,71 +3119,74 @@ computeBackupPlanStats state =
 -- 復元ループ実行中 (@isRestoring == True@) は復元開始前の計画スナップショットを凍結保持し、
 -- 1 件ごとの進捗更新に伴う再計算を抑止する。
 syncBackupPlanCache :: ClientState -> ClientState
-syncBackupPlanCache state
-    | not state.backupZip.backupModalOpen =
-        if isNothing state.viewCache.vcBackupPlan
-            then state
-            else state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
-    | otherwise = case backupPlanSourceKey state.backupZip of
-        Nothing ->
-            if isNothing state.viewCache.vcBackupPlan
-                then state
-                else state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
-        Just srcKey ->
-            let bz :: BackupZipModalState
-                bz = state.backupZip
+syncBackupPlanCache = modifyWorkspace syncWs
+  where
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws
+        | ws.activeModal /= Just ModalBackupZip =
+            if isNothing ws.viewCache.vcBackupPlan
+                then ws
+                else ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
+        | otherwise = case backupPlanSourceKey ws.backupZip of
+            Nothing ->
+                if isNothing ws.viewCache.vcBackupPlan
+                    then ws
+                    else ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
+            Just srcKey ->
+                let bz :: BackupZipModalState
+                    bz = ws.backupZip
 
-                fromModal :: Bool
-                fromModal = isJust bz.existingSummaries
+                    fromModal :: Bool
+                    fromModal = isJust bz.existingSummaries
 
-                existing :: [DocumentSummary]
-                existing = fromMaybe state.documentSummaries bz.existingSummaries
-            in  case state.viewCache.vcBackupPlan of
-                    Just cached
-                        | bz.isRestoring
-                            && cached.bpcPolicy == bz.conflictPolicy
-                            && cached.bpcSourceKey == srcKey
-                            && cached.bpcFileName == bz.selectedFileName ->
-                            if cached.bpcFrozenForRestore
-                                then state
-                                else state { viewCache = state.viewCache { vcBackupPlan = Just cached { bpcFrozenForRestore = True } } }
-                    _ ->
-                        let existingSig :: [(DocumentId, DocumentTitle, Maybe FolderPath, DocumentFormat, Bool)]
-                            existingSig = map (\ s -> (s.id, s.title, s.folder, s.format, isSummaryTrashed s)) existing
+                    existing :: [DocumentSummary]
+                    existing = fromMaybe ws.documentSummaries bz.existingSummaries
+                in  case ws.viewCache.vcBackupPlan of
+                        Just cached
+                            | bz.isRestoring
+                                && cached.bpcPolicy == bz.conflictPolicy
+                                && cached.bpcSourceKey == srcKey
+                                && cached.bpcFileName == bz.selectedFileName ->
+                                if cached.bpcFrozenForRestore
+                                    then ws
+                                    else ws { viewCache = ws.viewCache { vcBackupPlan = Just cached { bpcFrozenForRestore = True } } }
+                        _ ->
+                            let existingSig :: [(DocumentId, DocumentTitle, Maybe FolderPath, DocumentFormat, Bool)]
+                                existingSig = map (\ s -> (s.id, s.title, s.folder, s.format, isSummaryTrashed s)) existing
 
-                            isFresh :: Bool
-                            isFresh = case state.viewCache.vcBackupPlan of
-                                Just cached ->
-                                    not cached.bpcFrozenForRestore
-                                        && cached.bpcPolicy == bz.conflictPolicy
-                                        && cached.bpcSourceKey == srcKey
-                                        && cached.bpcFileName == bz.selectedFileName
-                                        && cached.bpcExistingFromModal == fromModal
-                                        && cached.bpcExistingSig == existingSig
-                                Nothing -> False
-                        in  if isFresh
-                                then state
-                                else case computeBackupPlanStats state of
-                                    Nothing -> state { viewCache = state.viewCache { vcBackupPlan = Nothing } }
-                                    Just stats ->
-                                        let nextCache :: BackupPlanCache
-                                            nextCache = BackupPlanCache
-                                                { bpcPolicy            = bz.conflictPolicy
-                                                , bpcSourceKey         = srcKey
-                                                , bpcFileName          = bz.selectedFileName
-                                                , bpcExistingFromModal = fromModal
-                                                , bpcExistingSig       = existingSig
-                                                , bpcFrozenForRestore  = bz.isRestoring
-                                                , bpcStats             = stats
-                                                }
-                                        in  state { viewCache = state.viewCache { vcBackupPlan = Just nextCache } }
+                                isFresh :: Bool
+                                isFresh = case ws.viewCache.vcBackupPlan of
+                                    Just cached ->
+                                        not cached.bpcFrozenForRestore
+                                            && cached.bpcPolicy == bz.conflictPolicy
+                                            && cached.bpcSourceKey == srcKey
+                                            && cached.bpcFileName == bz.selectedFileName
+                                            && cached.bpcExistingFromModal == fromModal
+                                            && cached.bpcExistingSig == existingSig
+                                    Nothing -> False
+                            in  if isFresh
+                                    then ws
+                                    else case computeBackupPlanStats ws of
+                                        Nothing -> ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
+                                        Just stats ->
+                                            let nextCache :: BackupPlanCache
+                                                nextCache = BackupPlanCache
+                                                    { bpcPolicy            = bz.conflictPolicy
+                                                    , bpcSourceKey         = srcKey
+                                                    , bpcFileName          = bz.selectedFileName
+                                                    , bpcExistingFromModal = fromModal
+                                                    , bpcExistingSig       = existingSig
+                                                    , bpcFrozenForRestore  = bz.isRestoring
+                                                    , bpcStats             = stats
+                                                    }
+                                            in  ws { viewCache = ws.viewCache { vcBackupPlan = Just nextCache } }
 
 -- | バックアップ／ZIP モーダルの復元プレビュー集計をキャッシュ優先で解決する。
 resolveBackupPlanStats :: ClientState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
-resolveBackupPlanStats state =
+resolveBackupPlanStats = withWorkspaceOr Nothing $ \ ws ->
     let bz :: BackupZipModalState
-        bz = state.backupZip
-    in  case (backupPlanSourceKey bz, state.viewCache.vcBackupPlan) of
+        bz = ws.backupZip
+    in  case (backupPlanSourceKey bz, ws.viewCache.vcBackupPlan) of
             (Just srcKey, Just cached)
                 | cached.bpcPolicy == bz.conflictPolicy
                     && cached.bpcSourceKey == srcKey
@@ -3476,58 +3196,61 @@ resolveBackupPlanStats state =
                             && not cached.bpcFrozenForRestore
                             && cached.bpcExistingFromModal == isJust bz.existingSummaries)) ->
                     Just cached.bpcStats
-            _ -> computeBackupPlanStats state
+            _ -> computeBackupPlanStats ws
 
 -- | 3-way マージモーダルの「結果プレビュー」タブ表示中のみ、Myers 差分を状態キャッシュへ同期する (RF-CLH-07)。
 syncMergePreviewCache :: UiMessages -> ClientState -> ClientState
-syncMergePreviewCache msgs state = case state.conflictMerge of
-    Just (MergeReady mSess) | mSess.mergeViewTab == MergeTabPreview ->
-        let vsBase :: Bool
-            vsBase = mSess.previewBaseline == MergePreviewVsBase
+syncMergePreviewCache msgs = modifyWorkspace syncWs
+  where
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws = case ws.activeModal of
+        Just (ModalConflictMerge (MergeReady mSess)) | mSess.mergeViewTab == MergeTabPreview ->
+            let vsBase :: Bool
+                vsBase = mSess.previewBaseline == MergePreviewVsBase
 
-            isFresh :: Bool
-            isFresh = case state.viewCache.vcMergePreview of
-                Just cached ->
-                    cached.mpcDocId == mSess.docId
-                        && cached.mpcBaseRevision == mSess.baseRevision
-                        && cached.mpcServerRevision == mSess.serverDocument.revision
-                        && cached.mpcVsBase == vsBase
-                        && cached.mpcChoices == mSess.choices
-                        && cached.mpcOursLabel == msgs.mergeLabelOurs
-                        && cached.mpcTheirsLabel == msgs.mergeLabelTheirs
-                Nothing -> False
-        in  if isFresh
-                then state
-                else
-                    let (parsed, addedCnt, removedCnt, unresolvedCnt) =
-                            buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
+                isFresh :: Bool
+                isFresh = case ws.viewCache.vcMergePreview of
+                    Just cached ->
+                        cached.mpcDocId == mSess.docId
+                            && cached.mpcBaseRevision == mSess.baseRevision
+                            && cached.mpcServerRevision == mSess.serverDocument.revision
+                            && cached.mpcVsBase == vsBase
+                            && cached.mpcChoices == mSess.choices
+                            && cached.mpcOursLabel == msgs.mergeLabelOurs
+                            && cached.mpcTheirsLabel == msgs.mergeLabelTheirs
+                    Nothing -> False
+            in  if isFresh
+                    then ws
+                    else
+                        let (parsed, addedCnt, removedCnt, unresolvedCnt) =
+                                buildMergePreviewDiff msgs.mergeLabelOurs msgs.mergeLabelTheirs mSess
 
-                        nextCache :: MergePreviewCache
-                        nextCache = MergePreviewCache
-                            { mpcDocId          = mSess.docId
-                            , mpcBaseRevision   = mSess.baseRevision
-                            , mpcServerRevision = mSess.serverDocument.revision
-                            , mpcVsBase         = vsBase
-                            , mpcChoices        = mSess.choices
-                            , mpcOursLabel      = msgs.mergeLabelOurs
-                            , mpcTheirsLabel    = msgs.mergeLabelTheirs
-                            , mpcParsedDiff     = parsed
-                            , mpcAddedCount     = addedCnt
-                            , mpcRemovedCount   = removedCnt
-                            , mpcUnresolved     = unresolvedCnt
-                            }
-                    in  state { viewCache = state.viewCache { vcMergePreview = Just nextCache } }
-    _ ->
-        if isNothing state.viewCache.vcMergePreview
-            then state
-            else state { viewCache = state.viewCache { vcMergePreview = Nothing } }
+                            nextCache :: MergePreviewCache
+                            nextCache = MergePreviewCache
+                                { mpcDocId          = mSess.docId
+                                , mpcBaseRevision   = mSess.baseRevision
+                                , mpcServerRevision = mSess.serverDocument.revision
+                                , mpcVsBase         = vsBase
+                                , mpcChoices        = mSess.choices
+                                , mpcOursLabel      = msgs.mergeLabelOurs
+                                , mpcTheirsLabel    = msgs.mergeLabelTheirs
+                                , mpcParsedDiff     = parsed
+                                , mpcAddedCount     = addedCnt
+                                , mpcRemovedCount   = removedCnt
+                                , mpcUnresolved     = unresolvedCnt
+                                }
+                        in  ws { viewCache = ws.viewCache { vcMergePreview = Just nextCache } }
+        _ ->
+            if isNothing ws.viewCache.vcMergePreview
+                then ws
+                else ws { viewCache = ws.viewCache { vcMergePreview = Nothing } }
 
 -- | 3-way マージ結果プレビューの Myers 差分をキャッシュ優先で解決する。
 resolveMergePreviewDiff :: UiMessages -> ClientState -> MergeSession -> (ParsedDiff, Int, Int, Int)
 resolveMergePreviewDiff msgs state mSess =
     let vsBase :: Bool
         vsBase = mSess.previewBaseline == MergePreviewVsBase
-    in  case state.viewCache.vcMergePreview of
+    in  case workspaceMaybe state >>= (\ ws -> ws.viewCache.vcMergePreview) of
             Just cached
                 | cached.mpcDocId == mSess.docId
                     && cached.mpcBaseRevision == mSess.baseRevision
@@ -3556,35 +3279,37 @@ parsePublicShareDocument doc =
 
 -- | 公開共有閲覧ルート (@/shared/\<token\>@) の Markdown AST・見出し・コードハイライトをキャッシュ同期する (RF-CLH-07)。
 syncPublicShareCache :: ClientState -> ClientState
-syncPublicShareCache state = case state.publicShareView of
-    Just pv | Just doc <- pv.pubShareDocument ->
-        let isFresh :: Bool
-            isFresh = case state.viewCache.vcPublicShare of
-                Just cached ->
-                    cached.psrcToken == pv.pubShareToken
-                        && cached.psrcFetchSeq == pv.pubShareFetchSeq
-                        && cached.psrcUpdatedAt == doc.updatedAt
-                        && cached.psrcFormat == doc.format
-                Nothing -> False
-        in  if isFresh
+syncPublicShareCache state = case state.session of
+    SessionPublicShare pv prior mTab -> case publicShareDocumentMaybe pv of
+        Just doc ->
+            let isFresh :: Bool
+                isFresh = case pv.pubShareRenderCache of
+                    Just cached ->
+                        cached.psrcToken == pv.pubShareToken
+                            && cached.psrcFetchSeq == pv.pubShareFetchSeq
+                            && cached.psrcUpdatedAt == doc.updatedAt
+                            && cached.psrcFormat == doc.format
+                    Nothing -> False
+            in  if isFresh
+                    then state
+                    else
+                        let (blocks, headings, codeTokens) = parsePublicShareDocument doc
+                            nextCache :: PublicShareRenderCache
+                            nextCache = PublicShareRenderCache
+                                { psrcToken      = pv.pubShareToken
+                                , psrcFetchSeq   = pv.pubShareFetchSeq
+                                , psrcUpdatedAt  = doc.updatedAt
+                                , psrcFormat     = doc.format
+                                , psrcBlocks     = blocks
+                                , psrcHeadings   = headings
+                                , psrcCodeTokens = codeTokens
+                                }
+                        in  state { session = SessionPublicShare pv { pubShareRenderCache = Just nextCache } prior mTab }
+        Nothing ->
+            if isNothing pv.pubShareRenderCache
                 then state
-                else
-                    let (blocks, headings, codeTokens) = parsePublicShareDocument doc
-                        nextCache :: PublicShareRenderCache
-                        nextCache = PublicShareRenderCache
-                            { psrcToken      = pv.pubShareToken
-                            , psrcFetchSeq   = pv.pubShareFetchSeq
-                            , psrcUpdatedAt  = doc.updatedAt
-                            , psrcFormat     = doc.format
-                            , psrcBlocks     = blocks
-                            , psrcHeadings   = headings
-                            , psrcCodeTokens = codeTokens
-                            }
-                    in  state { viewCache = state.viewCache { vcPublicShare = Just nextCache } }
-    _ ->
-        if isNothing state.viewCache.vcPublicShare
-            then state
-            else state { viewCache = state.viewCache { vcPublicShare = Nothing } }
+                else state { session = SessionPublicShare pv { pubShareRenderCache = Nothing } prior mTab }
+    _ -> state
 
 -- | 公開共有文書のパース済み AST・見出し一覧・コードハイライトトークンをキャッシュ優先で解決する。
 resolvePublicShareRender ::
@@ -3592,7 +3317,7 @@ resolvePublicShareRender ::
     -> PublicShareViewState
     -> PublicSharedDocument
     -> ([LocatedMarkdownBlock], [OutlineHeading], Map (Maybe Text, Text) [(CodeTokenKind, Text)])
-resolvePublicShareRender state pv doc = case state.viewCache.vcPublicShare of
+resolvePublicShareRender _ pv doc = case pv.pubShareRenderCache of
     Just cached
         | cached.psrcToken == pv.pubShareToken
             && cached.psrcFetchSeq == pv.pubShareFetchSeq
@@ -3605,71 +3330,74 @@ resolvePublicShareRender state pv doc = case state.viewCache.vcPublicShare of
 -- パース結果および文字単位インライン差分ハンクをスロット別キャッシュへ同期する (RF-CLH-07)。
 -- 非表示になったスロットは即座に削除してメモリ残留を防ぐ。
 syncDiffRenderCache :: UiMessages -> ClientState -> ClientState
-syncDiffRenderCache msgs state =
-    let prevMap :: Map DiffRenderSlot DiffRenderCache
-        prevMap = state.viewCache.vcDiffRender
+syncDiffRenderCache msgs state = modifyWorkspace syncWs state
+  where
+    effMode :: DiffDisplayMode
+    effMode = effectiveDiffDisplayMode state
 
-        effMode :: DiffDisplayMode
-        effMode = effectiveDiffDisplayMode state
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws =
+        let prevMap :: Map DiffRenderSlot DiffRenderCache
+            prevMap = ws.viewCache.vcDiffRender
 
-        rh :: RevisionHistoryState
-        rh = state.revisionHistory
+            rh :: RevisionHistoryState
+            rh = ws.revisionHistory
 
-        reuseOrCompute ::
-               DiffRenderSlot
-            -> DiffRenderKey
-            -> DiffRenderedContent
-            -> (Map DiffRenderSlot DiffRenderCache, Bool)
-            -> (Map DiffRenderSlot DiffRenderCache, Bool)
-        reuseOrCompute slot key computed (!acc, !changed) = case Map.lookup slot prevMap of
-            Just existing | existing.drcKey == key ->
-                (Map.insert slot existing acc, changed)
-            _ ->
-                (Map.insert slot (DiffRenderCache key computed) acc, True)
+            reuseOrCompute ::
+                   DiffRenderSlot
+                -> DiffRenderKey
+                -> DiffRenderedContent
+                -> (Map DiffRenderSlot DiffRenderCache, Bool)
+                -> (Map DiffRenderSlot DiffRenderCache, Bool)
+            reuseOrCompute slot key computed (!acc, !changed) = case Map.lookup slot prevMap of
+                Just existing | existing.drcKey == key ->
+                    (Map.insert slot existing acc, changed)
+                _ ->
+                    (Map.insert slot (DiffRenderCache key computed) acc, True)
 
-        s1 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-        s1 = case (rh.isHistoryOpen && rh.activeTab == RevTabDiff, rh.revisionDetail) of
-            (True, Just detail) ->
-                let key :: DiffRenderKey
-                    key = mkRevDetailDiffKey state detail
-                in  reuseOrCompute DiffSlotRevDetail key (computeUnifiedDiffRendered effMode rh.diffLineLimit detail.diff) (Map.empty, False)
-            _ -> (Map.empty, False)
+            s1 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+            s1 = case (rh.isHistoryOpen && rh.activeTab == RevTabDiff, rh.revisionDetail) of
+                (True, Just detail) ->
+                    let key :: DiffRenderKey
+                        key = mkRevDetailDiffKey state detail
+                    in  reuseOrCompute DiffSlotRevDetail key (computeUnifiedDiffRendered effMode rh.diffLineLimit detail.diff) (Map.empty, False)
+                _ -> (Map.empty, False)
 
-        s2 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-        s2 = case (rh.isHistoryOpen && rh.activeTab == RevTabCompare, rh.compareResult) of
-            (True, Just cmp) ->
-                let key :: DiffRenderKey
-                    key = mkRevCompareDiffKey state cmp
-                in  reuseOrCompute DiffSlotRevCompare key (computeUnifiedDiffRendered effMode rh.diffLineLimit cmp.bodyDiff) s1
-            _ -> s1
+            s2 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+            s2 = case (rh.isHistoryOpen && rh.activeTab == RevTabCompare, rh.compareResult) of
+                (True, Just cmp) ->
+                    let key :: DiffRenderKey
+                        key = mkRevCompareDiffKey state cmp
+                    in  reuseOrCompute DiffSlotRevCompare key (computeUnifiedDiffRendered effMode rh.diffLineLimit cmp.bodyDiff) s1
+                _ -> s1
 
-        s3 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-        s3
-            | rh.isHistoryOpen && rh.activeTab == RevTabDraftDiff && isJust rh.revisionDetail =
-                let key :: DiffRenderKey
-                    key = mkRevDraftDiffKey state
-                in  reuseOrCompute DiffSlotRevDraft key (computeParsedDiffRendered effMode rh.diffLineLimit rh.draftDiffParsed) s2
-            | otherwise = s2
+            s3 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+            s3
+                | rh.isHistoryOpen && rh.activeTab == RevTabDraftDiff && isJust rh.revisionDetail =
+                    let key :: DiffRenderKey
+                        key = mkRevDraftDiffKey state
+                    in  reuseOrCompute DiffSlotRevDraft key (computeParsedDiffRendered effMode rh.diffLineLimit rh.draftDiffParsed) s2
+                | otherwise = s2
 
-        s4 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-        s4
-            | state.diffBeforeSave.diffModalOpen && isJust state.selectedDocument =
-                let key :: DiffRenderKey
-                    key = mkSaveDiffKey state
-                in  reuseOrCompute DiffSlotSaveDiff key (computeParsedDiffRendered effMode state.diffBeforeSave.saveDiffLineLimit state.diffBeforeSave.saveDiffParsed) s3
-            | otherwise = s3
+            s4 :: (Map DiffRenderSlot DiffRenderCache, Bool)
+            s4
+                | ws.activeModal == Just ModalDiffBeforeSave && isJust ws.activeEditor =
+                    let key :: DiffRenderKey
+                        key = mkSaveDiffKey state
+                    in  reuseOrCompute DiffSlotSaveDiff key (computeParsedDiffRendered effMode ws.diffBeforeSave.saveDiffLineLimit ws.diffBeforeSave.saveDiffParsed) s3
+                | otherwise = s3
 
-        (m5, anyChanged) = case state.conflictMerge of
-            Just (MergeReady mSess) | mSess.mergeViewTab == MergeTabPreview ->
-                let key :: DiffRenderKey
-                    key = mkMergePreviewDiffKey msgs state mSess
+            (m5, anyChanged) = case ws.activeModal of
+                Just (ModalConflictMerge (MergeReady mSess)) | mSess.mergeViewTab == MergeTabPreview ->
+                    let key :: DiffRenderKey
+                        key = mkMergePreviewDiffKey msgs state mSess
 
-                    (parsed, _, _, _) = resolveMergePreviewDiff msgs state mSess
-                in  reuseOrCompute DiffSlotMergePreview key (computeParsedDiffRendered effMode mSess.previewDiffLineLimit parsed) s4
-            _ -> s4
-    in  if not anyChanged && Map.size m5 == Map.size prevMap
-            then state
-            else state { viewCache = state.viewCache { vcDiffRender = m5 } }
+                        (parsed, _, _, _) = resolveMergePreviewDiff msgs state mSess
+                    in  reuseOrCompute DiffSlotMergePreview key (computeParsedDiffRendered effMode mSess.previewDiffLineLimit parsed) s4
+                _ -> s4
+        in  if not anyChanged && Map.size m5 == Map.size prevMap
+                then ws
+                else ws { viewCache = ws.viewCache { vcDiffRender = m5 } }
 
 -- | 指定スロット・キーの差分描画データをキャッシュから O(1) で取得し、未キャッシュ時はフォールバックを評価する。
 resolveDiffRenderedContent ::
@@ -3679,7 +3407,7 @@ resolveDiffRenderedContent ::
     -> DiffRenderedContent
     -> DiffRenderedContent
 resolveDiffRenderedContent slot key state fallback =
-    case Map.lookup slot state.viewCache.vcDiffRender of
+    case workspaceMaybe state >>= (\ ws -> Map.lookup slot ws.viewCache.vcDiffRender) of
         Just cached | cached.drcKey == key -> cached.drcContent
         _                                  -> fallback
 
@@ -3692,59 +3420,64 @@ formatSummaryRowTimestamp tzOffset delPrefix summary = case summary.deletedAt of
 -- タイムゾーンと削除日時接頭辞が変化していない場合、@(updatedAt, deletedAt)@ が一致する行は
 -- 'formatLocalTimestamp' を再実行せず既存文字列をそのまま引き継ぐ。
 syncDocTimestampsCache :: UiMessages -> ClientState -> ClientState
-syncDocTimestampsCache msgs state =
-    let tzOffset :: Int
-        tzOffset = state.tzOffsetMinutes
+syncDocTimestampsCache msgs state = modifyWorkspace syncWs state
+  where
+    tzOffset :: Int
+    tzOffset = state.device.tzOffsetMinutes
 
-        delPrefix :: Text
-        delPrefix = msgs.organizeUi.docDeletedAtPrefix
+    delPrefix :: Text
+    delPrefix = msgs.organizeUi.docDeletedAtPrefix
 
-        prev :: DocTimestampsCache
-        prev = state.viewCache.vcDocTimestamps
+    syncWs :: WorkspaceState -> WorkspaceState
+    syncWs ws =
+        let prev :: DocTimestampsCache
+            prev = ws.viewCache.vcDocTimestamps
 
-        canReusePrev :: Bool
-        canReusePrev = prev.dtcTzOffset == tzOffset && prev.dtcDeletedPrefix == delPrefix
+            canReusePrev :: Bool
+            canReusePrev = prev.dtcTzOffset == tzOffset && prev.dtcDeletedPrefix == delPrefix
 
-        stepEntry ::
-               (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
-            -> DocumentSummary
-            -> (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
-        stepEntry (!acc, !changed) sm =
-            case if canReusePrev then Map.lookup sm.id prev.dtcEntries else Nothing of
-                Just entry@(prevUpd, prevDel, _)
-                    | prevUpd == sm.updatedAt && prevDel == sm.deletedAt ->
-                        (Map.insert sm.id entry acc, changed)
-                _ ->
-                    let formatted :: Text
-                        formatted = formatSummaryRowTimestamp tzOffset delPrefix sm
-                    in  (Map.insert sm.id (sm.updatedAt, sm.deletedAt, formatted) acc, True)
+            stepEntry ::
+                   (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
+                -> DocumentSummary
+                -> (Map DocumentId (UTCTime, Maybe UTCTime, Text), Bool)
+            stepEntry (!acc, !changed) sm =
+                case if canReusePrev then Map.lookup sm.id prev.dtcEntries else Nothing of
+                    Just entry@(prevUpd, prevDel, _)
+                        | prevUpd == sm.updatedAt && prevDel == sm.deletedAt ->
+                            (Map.insert sm.id entry acc, changed)
+                    _ ->
+                        let formatted :: Text
+                            formatted = formatSummaryRowTimestamp tzOffset delPrefix sm
+                        in  (Map.insert sm.id (sm.updatedAt, sm.deletedAt, formatted) acc, True)
 
-        (nextEntries, anyRecomputed) = foldl' stepEntry (Map.empty, False) state.documentSummaries
-    in  if canReusePrev && not anyRecomputed && Map.size nextEntries == Map.size prev.dtcEntries
-            then state
-            else state
-                { viewCache = state.viewCache
-                    { vcDocTimestamps = DocTimestampsCache
-                        { dtcTzOffset      = tzOffset
-                        , dtcDeletedPrefix = delPrefix
-                        , dtcEntries       = nextEntries
+            (nextEntries, anyRecomputed) = foldl' stepEntry (Map.empty, False) ws.documentSummaries
+        in  if canReusePrev && not anyRecomputed && Map.size nextEntries == Map.size prev.dtcEntries
+                then ws
+                else ws
+                    { viewCache = ws.viewCache
+                        { vcDocTimestamps = DocTimestampsCache
+                            { dtcTzOffset      = tzOffset
+                            , dtcDeletedPrefix = delPrefix
+                            , dtcEntries       = nextEntries
+                            }
                         }
                     }
-                }
 
 -- | 文書一覧行の表示用ローカル日時文字列をキャッシュ優先で解決する。
 resolveDocRowTimestamp :: UiMessages -> ClientState -> DocumentSummary -> Text
 resolveDocRowTimestamp msgs state summary =
-    let cache :: DocTimestampsCache
-        cache = state.viewCache.vcDocTimestamps
-
-        delPrefix :: Text
+    let delPrefix :: Text
         delPrefix = msgs.organizeUi.docDeletedAtPrefix
-    in  if cache.dtcTzOffset == state.tzOffsetMinutes && cache.dtcDeletedPrefix == delPrefix
-            then case Map.lookup summary.id cache.dtcEntries of
-                Just (updAt, delAt, cachedTxt)
-                    | updAt == summary.updatedAt && delAt == summary.deletedAt -> cachedTxt
-                _ -> formatSummaryRowTimestamp state.tzOffsetMinutes delPrefix summary
-            else formatSummaryRowTimestamp state.tzOffsetMinutes delPrefix summary
+
+        tzOffset :: Int
+        tzOffset = state.device.tzOffsetMinutes
+    in  case workspaceMaybe state of
+            Just ws
+                | let cache = ws.viewCache.vcDocTimestamps
+                , cache.dtcTzOffset == tzOffset && cache.dtcDeletedPrefix == delPrefix
+                , Just (updAt, delAt, cachedTxt) <- Map.lookup summary.id cache.dtcEntries
+                , updAt == summary.updatedAt && delAt == summary.deletedAt ->
+                    cachedTxt
+            _ -> formatSummaryRowTimestamp tzOffset delPrefix summary
 
 

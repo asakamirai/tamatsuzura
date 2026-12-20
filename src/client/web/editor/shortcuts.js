@@ -25,13 +25,17 @@ import {
   computeTableDeleteRow,
 } from "../editor-assist.js";
 import {
+  DEFAULT_UI_KEY_CONTEXT,
   buildDispatchMap,
+  classifyMergeShortcutKey,
   isFastPathPlainKey,
   isModifierOnlyKey,
   normalizeKeyEvent,
   parseExtensionTarget,
   parseMacroTarget,
 } from "../shortcut-keymap.js";
+import { getBridge } from "../bridge/namespace.js";
+import { isToastFocused } from "../bridge/toast-escape.js";
 import {
   buildFoldingExt,
   buildRubyBoutenHighlightExt,
@@ -43,6 +47,17 @@ import {
 } from "./extensions.js";
 
 export const shortcutMethods = {
+  getKeyContext() {
+    if (this.keyContext && typeof this.keyContext === "object") {
+      return this.keyContext;
+    }
+    const bridged = getBridge("keyContext");
+    if (bridged && typeof bridged === "object") {
+      return bridged;
+    }
+    return DEFAULT_UI_KEY_CONTEXT;
+  },
+
   isEditorEditableForShortcuts() {
     return Boolean(this.view && !this.currentReadOnly && this.isEditorVisibleForSearch());
   },
@@ -473,44 +488,72 @@ export const shortcutMethods = {
       return;
     }
 
-    // 2. Non-customizable active macro replay cancel & search panel Escape / Enter controls.
+    // 2. Non-customizable active macro replay cancel & unified Escape dispatch (M79 RF-WEB-03).
     if (event.key === "Escape") {
-      if (
-        this.macroReplaySession &&
-        !event.ctrlKey &&
-        !event.metaKey &&
-        !event.altKey &&
-        !event.shiftKey
-      ) {
+      if (event.defaultPrevented) {
+        return;
+      }
+      const plainEscape = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
+      if (this.macroReplaySession && plainEscape) {
         event.preventDefault();
         event.stopPropagation();
         this.cancelMacroReplay(true);
         return;
       }
+      const ctx = this.getKeyContext();
       const target = event.target;
       const inSearchPanel = Boolean(target && typeof target.closest === "function" && target.closest(".tt-search-panel"));
       const editorVisible = this.isEditorVisibleForSearch();
       const previewVisible = this.isPreviewVisibleForSearch();
       const inEditorDom = Boolean(editorVisible && this.view && this.view.dom && target && this.view.dom.contains(target));
-      const hasBlockingOverlay = Boolean(
-        typeof document !== "undefined" &&
-          (document.querySelector(".tt-modal-backdrop, .tt-stats-popover, .tt-overflow-panel.tt-overflow-open") ||
-            document.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open"))
+      const toastFocused = isToastFocused(typeof document !== "undefined" ? document : null);
+      const inSearchContext = Boolean(
+        inSearchPanel ||
+          (previewVisible && !isNativeInputTarget(target)) ||
+          (inEditorDom && this.activeSearch !== null)
       );
-      const hasPreviewSearchOpen = Boolean(
-        previewVisible &&
-          !isNativeInputTarget(target) &&
-          typeof document !== "undefined" &&
-          document.querySelector(".tt-search-panel")
-      );
-      if (!hasBlockingOverlay && (inSearchPanel || hasPreviewSearchOpen || (inEditorDom && this.activeSearch !== null))) {
+
+      let willConsumeEscape = false;
+      if (toastFocused && ctx.hasDismissibleToast) {
+        willConsumeEscape = true;
+      } else if (ctx.hasActiveModal) {
+        willConsumeEscape = Boolean(ctx.hasDismissibleModal);
+      } else if (ctx.hasActiveMenu) {
+        willConsumeEscape = true;
+      } else if (ctx.hasSearchPanel) {
+        willConsumeEscape = inSearchContext;
+      } else if (ctx.hasDismissibleToast) {
+        willConsumeEscape = true;
+      } else if (plainEscape && ctx.isZenModeActive) {
+        willConsumeEscape = true;
+      }
+
+      if (willConsumeEscape) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "closeSearch" });
-        if (this.view && editorVisible) {
-          this.view.focus();
+        this.emit({
+          type: "escapePressed",
+          toastFocused,
+          inSearchContext,
+          plainEscape,
+        });
+      }
+      return;
+    }
+
+    // 2b. 3-way conflict merge modal keyboard navigation and choice shortcuts (M79 RF-WEB-03).
+    const keyCtx = this.getKeyContext();
+    if (keyCtx.hasMergeModal) {
+      const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+      const inTextInput = isNativeInputTarget(event.target) || isNativeInputTarget(activeEl);
+      if (!inTextInput) {
+        const mergeKey = classifyMergeShortcutKey(event);
+        if (mergeKey) {
+          event.preventDefault();
+          event.stopPropagation();
+          this.emit({ type: "mergeShortcut", shortcut: mergeKey });
+          return;
         }
-        return;
       }
     }
 
@@ -599,13 +642,12 @@ export const shortcutMethods = {
     const target = event.target;
     const inEditorDom = Boolean(this.view && this.view.dom && target && this.view.dom.contains(target));
     const inNativeInput = isNativeInputTarget(target);
-    const hasActiveModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop"));
-    const hasShortcutsModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-shortcuts-modal"));
-    const hasCommandPaletteModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-command-palette"));
-    const editorShellEl = typeof document !== "undefined" ? document.querySelector(".tt-editor-shell") : null;
-    const hasVisibleEditorShell = Boolean(editorShellEl && editorShellEl.offsetParent !== null);
-    const hasSidePanelOpen = Boolean(typeof document !== "undefined" && document.querySelector(".tt-history-open"));
-    const isAuthenticatedUi = Boolean(typeof document !== "undefined" && document.querySelector(".tt-app:not(.tt-app-auth)"));
+    const hasActiveModal = Boolean(keyCtx.hasActiveModal);
+    const hasShortcutsModal = Boolean(keyCtx.hasShortcutsModal);
+    const hasCommandPaletteModal = Boolean(keyCtx.hasCommandPalette);
+    const hasVisibleEditorShell = Boolean(keyCtx.hasVisibleEditorShell);
+    const hasSidePanelOpen = Boolean(keyCtx.hasSidePanelOpen);
+    const isAuthenticatedUi = Boolean(keyCtx.isAuthenticated);
 
     const initialSelectionQuery = () => {
       if (this.view && this.isEditorVisibleForSearch()) {
@@ -882,11 +924,7 @@ export const shortcutMethods = {
           }
           this.emitSearchStatus(this.view.state);
         }
-      } else if (
-        this.isPreviewVisibleForSearch() &&
-        typeof document !== "undefined" &&
-        document.querySelector(".tt-search-panel")
-      ) {
+      } else if (this.isPreviewVisibleForSearch() && keyCtx.hasSearchPanel) {
         event.preventDefault();
         event.stopPropagation();
         this.emit({ type: "previewFindStep", forward: actionTarget === "builtin:find_next" });

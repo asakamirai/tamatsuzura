@@ -370,3 +370,70 @@ export function shouldExcludeBuiltInBinding(binding, blockedKeysLower, blockedRu
   }
   return false;
 }
+
+export const DEFAULT_UI_KEY_CONTEXT = Object.freeze({
+  isAuthenticated: false,
+  hasActiveModal: false,
+  hasShortcutsModal: false,
+  hasCommandPalette: false,
+  hasMergeModal: false,
+  hasVisibleEditorShell: false,
+  isPreviewOnlyMode: false,
+  hasSidePanelOpen: false,
+  hasSearchPanel: false,
+  hasActiveMenu: false,
+  hasDismissibleModal: false,
+  hasDismissibleToast: false,
+  isZenModeActive: false,
+});
+
+// Pure key classifier for 3-way merge modal keyboard shortcuts (M79 RF-WEB-03).
+// Returns a normalized MergeShortcutKey wire token or null when inactive / ignored.
+export function classifyMergeShortcutKey(event) {
+  if (
+    !event ||
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.ctrlKey ||
+    event.metaKey
+  ) {
+    return null;
+  }
+  const key = typeof event.key === "string" ? event.key : "";
+  if (event.altKey) {
+    if (key === "ArrowDown") {
+      return "next";
+    }
+    if (key === "ArrowUp") {
+      return "prev";
+    }
+    return null;
+  }
+  const lower = key.toLowerCase();
+  if (lower === "n") {
+    return "next";
+  }
+  if (lower === "p") {
+    return "prev";
+  }
+  if (event.shiftKey) {
+    return null;
+  }
+  switch (lower) {
+    case "1":
+      return "ours";
+    case "2":
+      return "theirs";
+    case "3":
+      return "both-ours";
+    case "4":
+      return "both-theirs";
+    case "5":
+      return "base";
+    case "e":
+      return "custom";
+    default:
+      return null;
+  }
+}

@@ -13,7 +13,7 @@ import {
   mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
 import { buildInvisiblesExt } from "./extensions.js";
-import { getBridge } from "../bridge/namespace.js";
+import { getBridge, setBridge } from "../bridge/namespace.js";
 import { TamaTsuzuraUiBridge } from "../bridge/ui-bridge.js";
 
 let fallbackUiBridge = null;
@@ -145,7 +145,8 @@ export const commandDispatchMethods = {
             ) {
               return;
             }
-            if (typeof document !== "undefined" && document.querySelector(".tt-modal-backdrop")) {
+            const activeKeyCtx = this.keyContext || getBridge("keyContext");
+            if (activeKeyCtx && activeKeyCtx.hasActiveModal) {
               return;
             }
             if (this.view.dom.offsetParent !== null) {
@@ -422,6 +423,29 @@ export const commandDispatchMethods = {
         break;
       case "scrollActivePreviewMatch":
         resolveUiBridge().scrollActivePreviewMatch();
+        break;
+      case "syncKeyContext": {
+        const nextCtx = {
+          isAuthenticated: Boolean(cmd.isAuthenticated),
+          hasActiveModal: Boolean(cmd.hasActiveModal),
+          hasShortcutsModal: Boolean(cmd.hasShortcutsModal),
+          hasCommandPalette: Boolean(cmd.hasCommandPalette),
+          hasMergeModal: Boolean(cmd.hasMergeModal),
+          hasVisibleEditorShell: Boolean(cmd.hasVisibleEditorShell),
+          isPreviewOnlyMode: Boolean(cmd.isPreviewOnlyMode),
+          hasSidePanelOpen: Boolean(cmd.hasSidePanelOpen),
+          hasSearchPanel: Boolean(cmd.hasSearchPanel),
+          hasActiveMenu: Boolean(cmd.hasActiveMenu),
+          hasDismissibleModal: Boolean(cmd.hasDismissibleModal),
+          hasDismissibleToast: Boolean(cmd.hasDismissibleToast),
+          isZenModeActive: Boolean(cmd.isZenModeActive),
+        };
+        this.keyContext = nextCtx;
+        setBridge("keyContext", nextCtx);
+        break;
+      }
+      case "restoreMenuTriggerFocus":
+        resolveUiBridge().restoreMenuTriggerFocus(cmd.target, cmd.docId);
         break;
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);

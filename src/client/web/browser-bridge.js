@@ -129,7 +129,6 @@ import {
   computeModalTabTarget,
   initMobileViewportAndFocusBridge,
   isTextEntryElement,
-  resolveMergeModalShortcutSelector,
   selectInitialModalFocusTarget,
   shouldSuppressTouchModalTextFocus,
 } from "./bridge/mobile-viewport.js";
@@ -159,10 +158,6 @@ import {
   TamaTsuzuraToastBridge,
   computeRovingTabIndex,
   computeTreeKeyboardAction,
-  shouldCloseOverflowMenuOnEscape,
-  shouldCloseStatsPopoverOnEscape,
-  shouldDismissToastOnEscape,
-  shouldExitZenModeOnEscape,
 } from "./bridge/toast-escape.js";
 import { TamaTsuzuraUiBridge } from "./bridge/ui-bridge.js";
 
@@ -320,7 +315,6 @@ export {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
-  resolveMergeModalShortcutSelector,
   saveDisplaySettingsSectionsToStorage,
   saveGuestDisplaySettingsToStorage,
   savePwaLastOpenedDoc,
@@ -330,10 +324,6 @@ export {
   selectInitialModalFocusTarget,
   setBridge,
   setConfigValue,
-  shouldCloseOverflowMenuOnEscape,
-  shouldCloseStatsPopoverOnEscape,
-  shouldDismissToastOnEscape,
-  shouldExitZenModeOnEscape,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   startBootPrefetch,

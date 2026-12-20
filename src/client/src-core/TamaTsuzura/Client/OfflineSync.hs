@@ -18,7 +18,6 @@ module TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , toCachedDocumentSummary
     , maxInMemoryCachedDocs
-    , insertCachedDocumentLru
     , BaseMetadataSnapshot(..)
     , PendingSyncSave(..)
     , ConflictKind(..)
@@ -448,49 +447,6 @@ toCachedDocumentSummary cd = CachedDocumentSummary
 -- | Wasm クライアントのメモリ上に本文付きで保持する 'CachedDocument' の既定 LRU 上限件数。
 maxInMemoryCachedDocs :: Int
 maxInMemoryCachedDocs = 8
-
--- | メモリ上の 'cachedDocuments' マップへ 1 件追加しつつ、上限件数を超えた古いエントリを
--- アクセス順位 (@accessOrder@) の昇順で LRU 退避する。
--- @protectedIds@（現在選択中文書・未同期保存キュー中など）に含まれる文書は退避対象から保護する。
-insertCachedDocumentLru ::
-       Int
-    -> Set DocumentId
-    -> Map DocumentId Int
-    -> Int
-    -> CachedDocument
-    -> Map DocumentId CachedDocument
-    -> (Map DocumentId CachedDocument, Map DocumentId Int)
-insertCachedDocumentLru maxEntries protectedIds accessOrder nextTick item currentMap =
-    let inserted :: Map DocumentId CachedDocument
-        inserted = Map.insert item.document.id item currentMap
-
-        updatedOrder :: Map DocumentId Int
-        updatedOrder = Map.insert item.document.id nextTick accessOrder
-
-        limit :: Int
-        limit = max 1 maxEntries
-
-        excess :: Int
-        excess = Map.size inserted - limit
-    in  if excess <= 0
-            then (inserted, updatedOrder)
-            else
-                let protectedAll :: Set DocumentId
-                    protectedAll = Set.insert item.document.id protectedIds
-
-                    evictCandidates :: [(Int, UTCTime, DocumentId)]
-                    evictCandidates =
-                        sortOn id
-                            [ (Map.findWithDefault 0 did updatedOrder, cd.cachedAt, did)
-                            | (did, cd) <- Map.toList inserted
-                            , not (Set.member did protectedAll)
-                            ]
-
-                    victims :: [DocumentId]
-                    victims = map (\ (_, _, did) -> did) (take excess evictCandidates)
-                in  ( foldl' (flip Map.delete) inserted victims
-                    , foldl' (flip Map.delete) updatedOrder victims
-                    )
 
 -- | 編集開始時点のフォルダ・タグ・ピン留め状態の共通祖先スナップショット。
 -- 3-way マージ時のメタデータ自動解決（サーバ側のみ変更されたフォルダ・タグ・ピン留め状態の保護）に用いる。

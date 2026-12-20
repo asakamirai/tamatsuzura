@@ -149,6 +149,8 @@ classifyEditorEvent evt = case evt of
     EvtMacroReplayNeedExtension{}   -> docTimestampEffects { affectWritingStats = True }
     EvtMacroReplayFinished{}        -> docTimestampEffects { affectWritingStats = True }
     EvtBuiltinShortcut scId         -> classifyBuiltinShortcut scId
+    EvtEscapePressed{}              -> noSideEffects
+    EvtMergeShortcut{}              -> noSideEffects
 
 classifyBuiltinShortcut :: ShortcutId -> ActionEffects
 classifyBuiltinShortcut scId = docTimestampEffects

@@ -36,6 +36,7 @@ import           TamaTsuzura.Client.Action
 import           TamaTsuzura.Client.State
     ( AccountSettingsState(..)
     , ClientState(..)
+    , DeviceState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
     , ExtensionRuntimeState(..)
@@ -45,11 +46,21 @@ import           TamaTsuzura.Client.State
     , SettingsTab(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
+    , WorkspaceState(..)
+    , activeDraftOrEmpty
+    , asyncErrorMaybe
+    , asyncReadyMaybe
     , compareClientAndServerVersion
     , computeQuotaPercent
     , currentAuthSession
     , currentUserProfile
+    , hasAsyncLoadedOnce
     , isAccountSettingsBusy
+    , isAsyncLoading
+    , isPublicShareSession
+    , selectedDocumentMaybe
+    , withWorkspaceOr
+    , workspaceMaybe
     )
 import           TamaTsuzura.Client.State.Helpers
     ( availableSettingsTabs
@@ -214,8 +225,8 @@ viewSettingsModal msgs state requestedTab =
 
     modalHeading :: Text
     modalHeading
-        | isJust state.publicShareView = msgs.actionDisplaySettings
-        | otherwise                    = toolsUi.settingsModalTitle
+        | isPublicShareSession state = msgs.actionDisplaySettings
+        | otherwise                  = toolsUi.settingsModalTitle
 
     scrimAttrs :: [Attribute ClientState ClientAction]
     scrimAttrs =
@@ -249,7 +260,7 @@ viewSettingsModal msgs state requestedTab =
             tabDisabled =
                 isBusy
                     || (tab == SettingsTabAccount
-                            && (state.isLoggingOut || isSwrPending state || isNothing (currentUserProfile state)))
+                            && (withWorkspaceOr False (.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state)))
 
             btnClass :: Text
             btnClass =
@@ -273,13 +284,14 @@ viewSettingsModal msgs state requestedTab =
     renderTabBody :: SettingsTab -> View () () ClientState ClientAction
     renderTabBody SettingsTabDisplay =
         viewDisplayTabContent msgs state
-    renderTabBody SettingsTabExtensions =
-        viewExtensionsTabContent msgs state
+    renderTabBody SettingsTabExtensions = case workspaceMaybe state of
+        Just ws -> viewExtensionsTabContent msgs state ws
+        Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
     renderTabBody SettingsTabShortcuts =
         viewShortcutsTabContent msgs state
-    renderTabBody SettingsTabAccount = case currentUserProfile state of
-        Just userProf -> viewAccountTabContent msgs state userProf state.accountSettings
-        Nothing       -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    renderTabBody SettingsTabAccount = case (currentUserProfile state, workspaceMaybe state) of
+        (Just userProf, Just ws) -> viewAccountTabContent msgs state ws userProf ws.accountSettings
+        _                        -> H.div_ [ HP.class_ "tt-slot-empty" ] []
     renderTabBody SettingsTabAbout =
         viewAboutTabContent msgs state
 
@@ -288,7 +300,7 @@ viewSettingsModal msgs state requestedTab =
 -- マルチ端末同期のトグルは「アカウント・同期」タブへ一本化して重複を排除する (RF-UI-01)。
 viewDisplayTabContent :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewDisplayTabContent msgs state
-    | isJust state.publicShareView =
+    | isPublicShareSession state =
         H.div_ [ HP.class_ "tt-settings-display-tab tt-settings-display-public" ]
             [ H.section_ [ HP.class_ "tt-settings-section" ]
                 [ settingGroup msgs.displayThemeLabel "tt-display-setting-group"
@@ -495,7 +507,7 @@ viewDisplayTabContent msgs state
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-sync-shortcut-btn"
                               , HE.onClick (DisplayAct (SwitchSettingsTab SettingsTabAccount))
-                              ] <> disabledAttr (isSettingsModalBusy state || state.isLoggingOut || isSwrPending state || isNothing (currentUserProfile state))
+                              ] <> disabledAttr (isSettingsModalBusy state || withWorkspaceOr False (.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state))
                             )
                             [ text (ms toolsUi.settingsSyncShortcutAction) ]
                         ]
@@ -504,7 +516,7 @@ viewDisplayTabContent msgs state
             )
   where
     ds :: DisplaySettings
-    ds = state.displaySettings
+    ds = state.device.displaySettings
 
     toolsUi :: EditorToolsMessages
     toolsUi = msgs.editorToolsUi
@@ -668,15 +680,16 @@ viewDisplayTabContent msgs state
 viewExtensionsTabContent ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> View () () ClientState ClientAction
-viewExtensionsTabContent msgs state =
+viewExtensionsTabContent msgs state ws =
     H.div_ [ HP.class_ "tt-ext-panel tt-settings-ext-tab", HP.aria_ "label" (ms msgs.extensionsPanelHeading) ]
         [ H.div_ [ HP.class_ "tt-settings-tab-summary-row" ]
             [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms msgs.extensionsPanelHeading) ]
             , H.span_ [ HP.class_ "tt-count" ]
-                [ text (ms (Txt.pack (show enabledCount) <> " / " <> Txt.pack (show (length state.extRuntime.extensionCatalog)) <> msgs.documentsCountUnit)) ]
+                [ text (ms (Txt.pack (show enabledCount) <> " / " <> Txt.pack (show (length catalog)) <> msgs.documentsCountUnit)) ]
             ]
-        , if isNothing state.selectedDocument
+        , if isNothing ws.activeEditor
             then H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
                 [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsNoDocHint) ] ]
             else if readOnly
@@ -686,21 +699,24 @@ viewExtensionsTabContent msgs state =
         , H.div_ [ HP.class_ "tt-ext-panel-body" ]
             [ viewQuickBarConfigSection
             , H.ul_ [ HP.class_ "tt-ext-list" ]
-                (map viewExtensionCard state.extRuntime.extensionCatalog)
+                (map viewExtensionCard catalog)
             ]
         ]
   where
     eUi :: EditorToolsMessages
     eUi = msgs.editorToolsUi
 
+    catalog :: [ExtensionCatalogEntry]
+    catalog = state.device.extensionCatalog
+
     readOnly :: Bool
-    readOnly = maybe True isTrashed state.selectedDocument
+    readOnly = maybe True isTrashed (selectedDocumentMaybe state)
 
     enabledCount :: Int
-    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId state.extRuntime.enabledExtensions) state.extRuntime.extensionCatalog)
+    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId ws.extRuntime.enabledExtensions) catalog)
 
     isBusy :: Bool
-    isBusy = isJust state.savingDocument || isJust state.mutatingDocumentId || isJust state.restoringRevisionDoc
+    isBusy = isJust ws.activeSave || isJust ws.mutatingDocumentId || isJust ws.restoringRevisionDoc
 
     effectiveQb :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
     effectiveQb = effectiveQuickBarCommands state
@@ -709,7 +725,7 @@ viewExtensionsTabContent msgs state =
     pinnedSet = Set.fromList [ (e.metadata.extensionId, c.commandId) | (e, c) <- effectiveQb ]
 
     isCustomQuickBar :: Bool
-    isCustomQuickBar = isJust state.extRuntime.pinnedQuickCommands
+    isCustomQuickBar = isJust ws.extRuntime.pinnedQuickCommands
 
     viewQuickBarConfigSection :: View () () ClientState ClientAction
     viewQuickBarConfigSection =
@@ -789,7 +805,7 @@ viewExtensionsTabContent msgs state =
             extId = entry.metadata.extensionId
 
             isEnabled :: Bool
-            isEnabled = Set.member extId state.extRuntime.enabledExtensions
+            isEnabled = Set.member extId ws.extRuntime.enabledExtensions
 
             toggleLabel :: Text
             toggleLabel = if isEnabled then msgs.extensionsEnabledLabel else msgs.extensionsDisabledLabel
@@ -831,13 +847,13 @@ viewExtensionsTabContent msgs state =
             isMdOnly = isMarkdownOnlyScope cmd.formatScope
 
             formatIncompatible :: Bool
-            formatIncompatible = isMdOnly && state.draft.format /= FormatMarkdown
+            formatIncompatible = isMdOnly && (activeDraftOrEmpty state).format /= FormatMarkdown
 
             isDisabled :: Bool
             isDisabled = readOnly || isBusy || formatIncompatible
 
             cmdParamMap :: Map.Map Text Text
-            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) state.extRuntime.extensionParams
+            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) ws.extRuntime.extensionParams
 
             renderParamControl :: ExtensionParamSpec -> View () () ClientState ClientAction
             renderParamControl spec =
@@ -913,7 +929,7 @@ viewExtensionsTabContent msgs state =
             isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
 
             isSaveHookActive :: Bool
-            isSaveHookActive = (extId, cmd.commandId) `elem` state.extRuntime.saveHookCommands
+            isSaveHookActive = (extId, cmd.commandId) `elem` ws.extRuntime.saveHookCommands
 
             pinBtnClass :: Text
             pinBtnClass =
@@ -981,15 +997,16 @@ viewExtensionsTabContent msgs state =
 viewAccountTabContent ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> UserProfile
     -> AccountSettingsState
     -> View () () ClientState ClientAction
-viewAccountTabContent msgs state userProf acc =
+viewAccountTabContent msgs state ws userProf acc =
     let busy :: Bool
         busy = isAccountSettingsBusy acc
 
         isOfflineCtx :: Bool
-        isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        isOfflineCtx = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         onlineDisabled :: Bool
         onlineDisabled = busy || isOfflineCtx
@@ -1006,7 +1023,7 @@ viewAccountTabContent msgs state userProf acc =
                 <> toText userProf.username
                 <> " · "
                 <> sUi.accountCreatedAtLabel
-                <> formatLocalTimestamp state.tzOffsetMinutes userProf.createdAt
+                <> formatLocalTimestamp state.device.tzOffsetMinutes userProf.createdAt
     in  H.div_ [ HP.class_ "tt-account-modal tt-settings-account-tab" ]
             [ H.p_ [ HP.class_ "tt-modal-body tt-account-identity" ] [ text (ms accountIdentityLine) ]
             , if isOfflineCtx
@@ -1097,7 +1114,7 @@ viewAccountTabContent msgs state userProf acc =
             , H.section_ [ HP.class_ "tt-account-section tt-account-storage-section" ]
                 ( viewAccountStorageSection msgs state acc busy isOfflineCtx )
             , H.section_ [ HP.class_ "tt-account-section tt-account-trash-section" ]
-                ( viewAccountTrashRetentionSection msgs state acc busy isOfflineCtx )
+                ( viewAccountTrashRetentionSection msgs ws acc busy isOfflineCtx )
             , H.section_ [ HP.class_ "tt-account-section tt-account-sync-section" ]
                 ( [ H.h3_ [] [ text (ms pUi.syncSectionTitle) ]
                   , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncSectionDesc) ]
@@ -1112,7 +1129,7 @@ viewAccountTabContent msgs state userProf acc =
                             [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
                         ]
                   ]
-                    <> case state.prefsSync.prefsSyncStatus of
+                    <> case ws.prefsSync.prefsSyncStatus of
                         PrefsSyncError errDetail ->
                             [ H.div_
                                 [ HP.class_ "tt-prefs-sync-error"
@@ -1130,12 +1147,12 @@ viewAccountTabContent msgs state userProf acc =
                             , HP.aria_ "label" (ms pUi.syncDisplayAccountLabel)
                             ]
                             [ H.span_ [ HP.class_ "tt-prefs-sync-display-label" ] [ text (ms pUi.syncDisplayAccountLabel) ]
-                            , viewSyncDisplaySegmented pUi state.displaySettings.device.syncDisplaySettings (busy || state.isLoggingOut)
+                            , viewSyncDisplaySegmented pUi state.device.displaySettings.device.syncDisplaySettings (busy || ws.isLoggingOut)
                             ]
                        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncDisplayHint) ]
                        ]
                     <> [ H.p_ [ HP.class_ "tt-auth-hint tt-prefs-sync-local-note" ] [ text (ms pUi.syncDisplayLocalOnlyNote) ]
-                       | not state.displaySettings.device.syncDisplaySettings
+                       | not state.device.displaySettings.device.syncDisplaySettings
                        ]
                 )
             , H.section_ [ HP.class_ "tt-account-section tt-account-sessions-section" ]
@@ -1158,11 +1175,20 @@ viewAccountSessionsSection msgs state acc busy isOffline =
         onlineDisabled :: Bool
         onlineDisabled = busy || isOffline
 
+        sessionsList :: [ActiveSessionInfo]
+        sessionsList = fromMaybe [] (asyncReadyMaybe acc.activeSessions)
+
+        sessionsLoadedFlag :: Bool
+        sessionsLoadedFlag = hasAsyncLoadedOnce acc.activeSessions
+
+        sessionsLoadingFlag :: Bool
+        sessionsLoadingFlag = isAsyncLoading acc.activeSessions
+
         hasOtherSessions :: Bool
-        hasOtherSessions = not (all (.isCurrent) acc.activeSessions)
+        hasOtherSessions = not (all (.isCurrent) sessionsList)
 
         canRevokeOthers :: Bool
-        canRevokeOthers = not onlineDisabled && (not acc.sessionsLoaded || hasOtherSessions)
+        canRevokeOthers = not onlineDisabled && (not sessionsLoadedFlag || hasOtherSessions)
 
         renderIpLine :: ActiveSessionInfo -> [View () () ClientState ClientAction]
         renderIpLine info = case (info.createdIp, info.lastSeenIp) of
@@ -1194,7 +1220,7 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                         else "tt-session-item"
 
                 tzOff :: Int
-                tzOff = state.tzOffsetMinutes
+                tzOff = state.device.tzOffsetMinutes
             in  H.li_ [ HP.class_ (ms itemCls) ]
                     [ H.div_ [ HP.class_ "tt-session-item-main" ]
                         [ H.div_ [ HP.class_ "tt-session-item-head" ]
@@ -1223,16 +1249,16 @@ viewAccountSessionsSection msgs state acc busy isOffline =
 
         sessionsBody :: [View () () ClientState ClientAction]
         sessionsBody
-            | isOffline && not acc.sessionsLoaded =
+            | isOffline && not sessionsLoadedFlag =
                 [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsOfflineHint) ] ]
-            | acc.isLoadingSessions && null acc.activeSessions =
+            | sessionsLoadingFlag && null sessionsList =
                 [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsLoading) ] ]
-            | acc.sessionsLoaded && null acc.activeSessions =
+            | sessionsLoadedFlag && null sessionsList =
                 [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsEmpty) ] ]
-            | null acc.activeSessions =
+            | null sessionsList =
                 []
             | otherwise =
-                [ H.ul_ [ HP.class_ "tt-sessions-list" ] (map renderSessionItem acc.activeSessions) ]
+                [ H.ul_ [ HP.class_ "tt-sessions-list" ] (map renderSessionItem sessionsList) ]
 
         revokeOthersControl :: View () () ClientState ClientAction
         revokeOthersControl =
@@ -1293,13 +1319,13 @@ viewAccountSessionsSection msgs state acc busy isOffline =
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-sessions-refresh-btn"
                   , HE.onClick (AccountSettingsAct RefreshActiveSessions)
-                  ] <> disabledAttr (onlineDisabled || acc.isLoadingSessions)
+                  ] <> disabledAttr (onlineDisabled || sessionsLoadingFlag)
                 )
                 [ text (ms sUi.sessionsRefreshAction) ]
             ]
         , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]
         ]
-            <> case acc.sessionsError of
+            <> case asyncErrorMaybe acc.activeSessions of
                 Nothing  -> []
                 Just err ->
                     [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
@@ -1392,9 +1418,9 @@ viewAccountStorageSection msgs _state acc busy isOffline =
             | otherwise = "tt-storage-progress"
 
         usageBlock :: [View () () ClientState ClientAction]
-        usageBlock = case acc.storageUsage of
+        usageBlock = case asyncReadyMaybe acc.storageUsage of
             Nothing
-                | acc.isLoadingStorageUsage ->
+                | isAsyncLoading acc.storageUsage ->
                     [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageLoading) ] ]
                 | isOffline ->
                     [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageOfflineHint) ] ]
@@ -1492,9 +1518,9 @@ viewAccountStorageSection msgs _state acc busy isOffline =
         localCacheCard =
             H.div_ [ HP.class_ "tt-local-cache-card" ]
                 ( [ H.h4_ [ HP.class_ "tt-local-cache-title" ] [ text (ms sUi.localCacheTitle) ] ]
-                    <> case acc.localCacheUsage of
+                    <> case asyncReadyMaybe acc.localCacheUsage of
                         Nothing
-                            | acc.isLoadingLocalCache ->
+                            | isAsyncLoading acc.localCacheUsage ->
                                 [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheLoading) ] ]
                             | otherwise -> []
                         Just loc ->
@@ -1507,7 +1533,7 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                                             [ text (ms (formatBrowserStorageEstimate msgs uB qB)) ]
                                         ]
                                     _ -> []
-                    <> case acc.localCacheError of
+                    <> case asyncErrorMaybe acc.localCacheUsage of
                         Nothing  -> []
                         Just err ->
                             [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
@@ -1534,7 +1560,7 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-local-cache-clear-btn"
                                   , HE.onClick (AccountSettingsAct RequestClearLocalCache)
-                                  ] <> disabledAttr (busy || isOffline || acc.isLoadingLocalCache)
+                                  ] <> disabledAttr (busy || isOffline || isAsyncLoading acc.localCacheUsage)
                                 )
                                 [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearAction)) ]
                        ]
@@ -1545,12 +1571,12 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-storage-refresh-btn"
                   , HE.onClick (AccountSettingsAct RefreshStorageUsage)
-                  ] <> disabledAttr (busy || acc.isLoadingStorageUsage)
+                  ] <> disabledAttr (busy || isAsyncLoading acc.storageUsage)
                 )
                 [ text (ms sUi.storageRefreshAction) ]
             ]
         ]
-            <> case acc.storageUsageError of
+            <> case asyncErrorMaybe acc.storageUsage of
                 Nothing  -> []
                 Just err ->
                     [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
@@ -1559,19 +1585,19 @@ viewAccountStorageSection msgs _state acc busy isOffline =
 
 viewAccountTrashRetentionSection ::
        UiMessages
-    -> ClientState
+    -> WorkspaceState
     -> AccountSettingsState
     -> Bool
     -> Bool
     -> [View () () ClientState ClientAction]
-viewAccountTrashRetentionSection msgs state acc busy isOffline =
+viewAccountTrashRetentionSection msgs ws acc busy isOffline =
     let sUi :: AccountStorageUiMessages
         sUi = msgs.accountStorageUi
 
         currentSaved :: Maybe Int
-        currentSaved = case acc.storageUsage of
+        currentSaved = case asyncReadyMaybe acc.storageUsage of
             Just usage -> fmap trashRetentionDaysValue usage.trashRetentionDays
-            Nothing    -> state.trashRetentionDays
+            Nothing    -> ws.trashRetentionDays
 
         presetBtn :: Maybe Int -> Text -> View () () ClientState ClientAction
         presetBtn mDays labelTxt =
@@ -1636,7 +1662,7 @@ viewAboutTabContent msgs state =
         vui = msgs.versionUi
 
         vi :: VersionInfoModalState
-        vi = state.versionInfo
+        vi = state.device.versionInfo
 
         clientInfo :: ClientBuildInfo
         clientInfo = vi.clientBuildInfo
@@ -1645,7 +1671,7 @@ viewAboutTabContent msgs state =
         sw = vi.swStatus
 
         tzOffset :: Int
-        tzOffset = state.tzOffsetMinutes
+        tzOffset = state.device.tzOffsetMinutes
 
         renderField :: Text -> Maybe Text -> Bool -> View () () ClientState ClientAction
         renderField labelTxt mVal isIsoTime =

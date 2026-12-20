@@ -28,9 +28,11 @@ import           TamaTsuzura.Client.Action
     , DisplayAction(..)
     )
 import           TamaTsuzura.Client.State
-    ( AuthState(..)
-    , ClientState(..)
+    ( ClientState(..)
+    , DeviceState(..)
     , MobilePane(..)
+    , SessionState(..)
+    , WorkspaceState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( shouldRenderListPane
@@ -64,9 +66,9 @@ import           TamaTsuzura.Client.View.PublicShare (viewPublicSharePage)
 -- 未認証時は中央配置のログイン・新規登録画面を表示し、認証済み時は
 -- スマートフォン幅で一覧/エディタ切替、PC 広幅で 2 ペインワークスペースを表示する。
 viewClient :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewClient msgs state = case state.publicShareView of
-    Just pv -> viewPublicSharePage msgs state pv
-    Nothing ->
+viewClient msgs state = case state.session of
+    SessionPublicShare pv _ _ -> viewPublicSharePage msgs state pv
+    _ ->
         H.div_ [ HP.class_ (ms appClass) ]
             [ H.a_
                 [ HP.href_ "#tt-main-content"
@@ -77,8 +79,8 @@ viewClient msgs state = case state.publicShareView of
             , viewNotifications msgs state
             , viewMainBody msgs state
             , viewModals msgs state
-            , viewNoticeToast msgs state.statusNotice
-            , if state.zenModeActive
+            , viewNoticeToast msgs state.device.statusNotice
+            , if isZenMode
                 then H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-zen-exit-btn"
@@ -92,39 +94,35 @@ viewClient msgs state = case state.publicShareView of
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             ]
   where
+    isZenMode :: Bool
+    isZenMode = case state.session of
+        SessionWorkspace _ ws -> ws.zenModeActive
+        _                     -> False
+
     appClass :: Text
     appClass =
         let baseClass :: Text
-            baseClass = case state.authState of
-                AuthAuthenticated{} -> case state.mobilePane of
-                    PaneList   -> "tt-app tt-pane-list"
-                    PaneEditor -> "tt-app tt-pane-editor"
-                AuthOfflineCached{} -> case state.mobilePane of
+            baseClass = case state.session of
+                SessionWorkspace _ ws -> case ws.mobilePane of
                     PaneList   -> "tt-app tt-pane-list"
                     PaneEditor -> "tt-app tt-pane-editor"
                 _ -> "tt-app tt-app-auth"
-        in  if state.zenModeActive
+        in  if isZenMode
                 then baseClass <> " tt-app-zen"
                 else baseClass
 
 viewMainBody :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewMainBody msgs state = case state.authState of
-    AuthChecking ->
+viewMainBody msgs state = case state.session of
+    SessionBooting ->
         H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-auth-shell" ]
             [ H.div_ [ HP.class_ "tt-auth-card tt-auth-checking", HP.role_ "status" ]
                 [ H.p_ [] [ text (ms msgs.authCheckingMessage) ] ]
             ]
-    AuthUnauthenticated form ->
-        viewAuthScreen msgs state.registrationEnabled form
-    AuthAuthenticated{} ->
-        H.div_ [ HP.class_ "tt-shell" ]
-            [ if shouldRenderListPane state
-                then viewListPane msgs state
-                else H.div_ [ HP.id_ "tt-doc-sidebar", HP.class_ "tt-slot-empty", HP.aria_ "hidden" "true" ] []
-            , viewEditorPane msgs state
-            , viewFileDropOverlay msgs
-            ]
-    AuthOfflineCached{} ->
+    SessionUnauthenticated form _ _ ->
+        viewAuthScreen msgs state.device.registrationEnabled form
+    SessionPublicShare{} ->
+        H.div_ [ HP.class_ "tt-slot-empty" ] []
+    SessionWorkspace{} ->
         H.div_ [ HP.class_ "tt-shell" ]
             [ if shouldRenderListPane state
                 then viewListPane msgs state

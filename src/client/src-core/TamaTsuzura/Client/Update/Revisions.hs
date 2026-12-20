@@ -99,6 +99,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , UserId
     )
 import           TamaTsuzura.Common.Diff
     ( defaultContextLines
@@ -147,26 +148,44 @@ import           TamaTsuzura.Client.Logic
     )
 import           TamaTsuzura.Client.State
     ( ClientEnv(..)
-    , currentAuthSession
-    , currentUserProfile
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserId
+    , authModeIsSwrPending
+    , workspaceMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
     , currentUserId
     , InspectorTab(..)
     , BulkOrganizeState(..)
     , PendingNavigation(..)
+    , ConfirmDialog(..)
+    , clearConfirmIf
+    , closeAllMenus
+    , isConfirmRestoreRevision
     , FilterState(..)
     , defaultFilterState
+    , ActiveEditor(..)
     , EditorDraft
+    , activeDraftOrEmpty
+    , selectedDocId
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
-    , closeDiffBeforeSaveState
+    , ActiveModal(..)
+    , closeDiffBeforeSaveModal
+    , conflictMergeMaybe
+    , isDiffModalOpen
     , defaultRevBodyDisplayLimit
     , defaultDiffLineLimit
     , ClientState(..)
     , BulkTrashState(..)
-    , WritingStatsState(..)
     , RoutingState(..)
     , QuickPaletteState(..)
     )
@@ -174,7 +193,6 @@ import           TamaTsuzura.Client.State.Helpers
     ( buildDiffBeforeSaveState
     , computeRevisionDraftDiff
     , isCurrentDocumentDirty
-    , isSwrPending
     , isSettingsModalBusy
     , validateEditorDraft
     , validateRevisionMetaInputs
@@ -182,7 +200,11 @@ import           TamaTsuzura.Client.State.Helpers
     , setAutoDismissNotice
     )
 import           TamaTsuzura.Client.Update.Core
-    ( withAuthedApi
+    ( withWorkspaceM
+    , modifyDeviceM
+    , modifyWorkspaceM
+    , modifyWorkspaceWithDeviceM
+    , withAuthedApi
     , guardAuthResponse
     , executeForkFromRevision
     , triggerSaveCurrentDocumentWithRevisionMeta
@@ -200,58 +222,63 @@ import           TamaTsuzura.Client.Update.Core
 handleToggleRevisionHistory :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleRevisionHistory env = do
     st <- get
-    case st.selectedDocument of
-        Nothing -> pure ()
-        Just doc
-            | isLocalDocumentId doc.id -> pure ()
-            | otherwise ->
-                if st.revisionHistory.isHistoryOpen
-                    then modify $ \ s -> s
-                        { revisionHistory = resetRevisionHistory s.revisionHistory
-                        }
-                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not (isSwrPending st) && not (isSettingsModalBusy st)) $ do
-                        closeSettingsModalIfIdle
-                        modify $ \ s -> s
-                            { inspectorTab    = Nothing
-                            , revisionHistory = (resetRevisionHistory s.revisionHistory)
-                                { isHistoryOpen = True
-                                , documentId    = Just doc.id
-                                }
-                            , lastError = Nothing
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Nothing -> pure ()
+            Just ed
+                | isLocalDocumentId ed.selectedDoc.id -> pure ()
+                | otherwise ->
+                    if ws.revisionHistory.isHistoryOpen
+                        then modifyWorkspaceM $ \ w -> w
+                            { revisionHistory = resetRevisionHistory w.revisionHistory
                             }
-                        loadRevisionListForDocument env doc.id False
+                        else when (isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline && not (authModeIsSwrPending mode) && not (isSettingsModalBusy st)) $ do
+                            closeSettingsModalIfIdle
+                            modifyWorkspaceWithDeviceM $ \ d w ->
+                                ( d { lastError = Nothing }
+                                , w
+                                    { inspectorTab    = Nothing
+                                    , revisionHistory = (resetRevisionHistory w.revisionHistory)
+                                        { isHistoryOpen = True
+                                        , documentId    = Just ed.selectedDoc.id
+                                        }
+                                    }
+                                )
+                            loadRevisionListForDocument env ed.selectedDoc.id False
+        _ -> pure ()
 
 -- | 'RefreshRevisionHistory' アクションを処理する: 現在開いている文書のリビジョン履歴一覧を再取得する
 handleRefreshRevisionHistory :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshRevisionHistory env = do
     st <- get
-    case st.selectedDocument of
-        Just doc
-            | st.revisionHistory.isHistoryOpen
-                && st.networkStatus == NetworkOnline
-                && isJust (currentAuthSession st) -> do
-                modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory
-                        { editingMetaRev = Nothing
-                        , editNoteInput  = ""
-                        , editLabelInput = ""
-                        , editMetaError  = Nothing
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | ws.revisionHistory.isHistoryOpen
+                    && st.device.networkStatus == NetworkOnline
+                    && isJust (authModeSession mode) -> do
+                    modifyWorkspaceM $ \ w -> w
+                        { revisionHistory = w.revisionHistory
+                            { editingMetaRev = Nothing
+                            , editNoteInput  = ""
+                            , editLabelInput = ""
+                            , editMetaError  = Nothing
+                            }
                         }
-                    }
-                loadRevisionListForDocument env doc.id False
+                    loadRevisionListForDocument env ed.selectedDoc.id False
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'LoadMoreRevisions' アクションを処理する: 現在開いている文書のリビジョン履歴の次ページを追加取得する
 handleLoadMoreRevisions :: ClientEnv -> Effect () () ClientState ClientAction
-handleLoadMoreRevisions env = do
-    st <- get
-    case st.selectedDocument of
-        Just doc
-            | st.revisionHistory.isHistoryOpen
-                && not st.revisionHistory.isLoadingList
-                && not st.revisionHistory.isLoadingMore
-                && length st.revisionHistory.revisions < st.revisionHistory.totalRevisions ->
-                loadRevisionListForDocument env doc.id True
+handleLoadMoreRevisions env =
+    withWorkspaceM $ \ ws -> case ws.activeEditor of
+        Just ed
+            | ws.revisionHistory.isHistoryOpen
+                && not ws.revisionHistory.isLoadingList
+                && not ws.revisionHistory.isLoadingMore
+                && length ws.revisionHistory.revisions < ws.revisionHistory.totalRevisions ->
+                loadRevisionListForDocument env ed.selectedDoc.id True
         _ -> pure ()
 
 -- | 'RevisionListLoaded' アクションを処理する: @GET /api/documents/{id}/revisions@ の結果受信 (認証世代, 一覧世代, 文書 ID, 追加読み込みフラグ, 結果)
@@ -267,36 +294,37 @@ handleRevisionListLoaded env seqNo reqSeq docId isAppend eList =
     guardAuthResponse env seqNo eList $ do
         stBefore <- get
         let prevDetail :: Maybe RevisionDetail
-            prevDetail = stBefore.revisionHistory.revisionDetail
+            prevDetail = workspaceMaybe stBefore >>= (.revisionHistory.revisionDetail)
         modify (applyRevisionListLoaded env.messages reqSeq docId isAppend eList)
         stAfter <- get
-        case eList of
-            Right _
-                | stAfter.revisionHistory.isHistoryOpen
-                    && stAfter.revisionHistory.documentId == Just docId ->
-                    case stAfter.revisionHistory.selectedRevision of
+        case (eList, workspaceMaybe stAfter) of
+            (Right _, Just wsAfter)
+                | wsAfter.revisionHistory.isHistoryOpen
+                    && wsAfter.revisionHistory.documentId == Just docId ->
+                    case wsAfter.revisionHistory.selectedRevision of
                         Just revNo
                             | fmap (\ d -> (d.documentId, d.revision)) prevDetail /= Just (docId, revNo)
-                                || isNothing stAfter.revisionHistory.revisionDetail ->
+                                || isNothing wsAfter.revisionHistory.revisionDetail ->
                                 loadRevisionDetailForDocument env docId revNo
                         _ -> pure ()
             _ -> pure ()
 
 -- | 'SelectRevision' アクションを処理する: 履歴一覧から特定リビジョンを選択し詳細を取得する
 handleSelectRevision :: ClientEnv -> RevisionNumber -> Effect () () ClientState ClientAction
-handleSelectRevision env revNo = do
-    st <- get
-    case st.selectedDocument of
-        Just doc | st.revisionHistory.isHistoryOpen -> do
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory
-                    { selectedRevision  = Just revNo
-                    , confirmRestoreRev = Nothing
-                    , editingMetaRev    = Nothing
-                    , editMetaError     = Nothing
+handleSelectRevision env revNo =
+    withWorkspaceM $ \ ws -> case ws.activeEditor of
+        Just ed | ws.revisionHistory.isHistoryOpen -> do
+            modify $ \ s -> clearConfirmIf isConfirmRestoreRevision $ modifyWorkspace
+                (\ w -> w
+                    { revisionHistory = w.revisionHistory
+                        { selectedRevision  = Just revNo
+                        , editingMetaRev    = Nothing
+                        , editMetaError     = Nothing
+                        }
                     }
-                }
-            loadRevisionDetailForDocument env doc.id revNo
+                )
+                s
+            loadRevisionDetailForDocument env ed.selectedDoc.id revNo
         _ -> pure ()
 
 -- | 'RevisionDetailLoaded' アクションを処理する: @GET /api/documents/{id}/revisions/{revision}@ の結果受信 (認証世代, 詳細世代, 文書 ID, リビジョン番号, 結果)
@@ -314,12 +342,11 @@ handleRevisionDetailLoaded env seqNo reqSeq docId revNo eDetail =
 
 -- | 'SetRevisionDetailTab' アクションを処理する: リビジョン詳細ビューの本文 / 差分 / 2 版比較タブ切替
 handleSetRevisionDetailTab :: ClientEnv -> RevisionDetailTab -> Effect () () ClientState ClientAction
-handleSetRevisionDetailTab env nextTab = do
-    st <- get
-    case nextTab of
+handleSetRevisionDetailTab env nextTab =
+    withWorkspaceM $ \ ws -> case nextTab of
         RevTabCompare -> do
             let rh :: RevisionHistoryState
-                rh = st.revisionHistory
+                rh = ws.revisionHistory
 
                 (defFrom, defTo) = defaultComparePair rh.selectedRevision rh.revisions
 
@@ -328,43 +355,46 @@ handleSetRevisionDetailTab env nextTab = do
 
                 nextTo :: Maybe RevisionNumber
                 nextTo = rh.compareToRev <|> defTo
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory
+            modifyWorkspaceM $ \ w -> w
+                { revisionHistory = w.revisionHistory
                     { activeTab      = RevTabCompare
                     , compareFromRev = nextFrom
                     , compareToRev   = nextTo
                     }
                 }
-            case (st.selectedDocument, nextFrom, nextTo) of
-                (Just doc, Just fromRev, Just toRev)
-                    | isNothing rh.compareResult -> loadRevisionCompare env doc.id fromRev toRev
+            case (ws.activeEditor, nextFrom, nextTo) of
+                (Just ed, Just fromRev, Just toRev)
+                    | isNothing rh.compareResult -> loadRevisionCompare env ed.selectedDoc.id fromRev toRev
                 _ -> pure ()
         RevTabDraftDiff ->
-            modify $ \ s ->
-                let rh :: RevisionHistoryState
-                    rh = s.revisionHistory
-                in  case rh.revisionDetail of
-                        Just detail ->
-                            let (parsed, addCnt, remCnt) = computeRevisionDraftDiff rh.draftDiffContext detail.body s.draft
-                            in  s
+            modify $ \ s -> modifyWorkspace
+                (\ w ->
+                    let rh :: RevisionHistoryState
+                        rh = w.revisionHistory
+                    in  case rh.revisionDetail of
+                            Just detail ->
+                                let (parsed, addCnt, remCnt) = computeRevisionDraftDiff rh.draftDiffContext detail.body (activeDraftOrEmpty s)
+                                in  w
+                                        { revisionHistory = rh
+                                            { activeTab        = RevTabDraftDiff
+                                            , draftDiffParsed  = parsed
+                                            , draftDiffAdded   = addCnt
+                                            , draftDiffRemoved = remCnt
+                                            , diffLineLimit    = defaultDiffLineLimit
+                                            }
+                                        }
+                            Nothing ->
+                                w
                                     { revisionHistory = rh
-                                        { activeTab        = RevTabDraftDiff
-                                        , draftDiffParsed  = parsed
-                                        , draftDiffAdded   = addCnt
-                                        , draftDiffRemoved = remCnt
-                                        , diffLineLimit    = defaultDiffLineLimit
+                                        { activeTab     = RevTabDraftDiff
+                                        , diffLineLimit = defaultDiffLineLimit
                                         }
                                     }
-                        Nothing ->
-                            s
-                                { revisionHistory = rh
-                                    { activeTab     = RevTabDraftDiff
-                                    , diffLineLimit = defaultDiffLineLimit
-                                    }
-                                }
+                )
+                s
         _ ->
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory
+            modifyWorkspaceM $ \ w -> w
+                { revisionHistory = w.revisionHistory
                     { activeTab     = nextTab
                     , diffLineLimit = defaultDiffLineLimit
                     }
@@ -373,79 +403,81 @@ handleSetRevisionDetailTab env nextTab = do
 -- | 'SetCompareFromRevision' アクションを処理する: 任意 2 版比較の比較元リビジョン番号を選択する
 handleSetCompareFromRevision :: RevisionNumber -> Effect () () ClientState ClientAction
 handleSetCompareFromRevision revNo =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory { compareFromRev = Just revNo }
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory { compareFromRev = Just revNo }
         }
 
 -- | 'SetCompareToRevision' アクションを処理する: 任意 2 版比較の比較先リビジョン番号を選択する
 handleSetCompareToRevision :: RevisionNumber -> Effect () () ClientState ClientAction
 handleSetCompareToRevision revNo =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory { compareToRev = Just revNo }
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory { compareToRev = Just revNo }
         }
 
 -- | 'SetCompareContextLines' アクションを処理する: 任意 2 版比較 API (@context@) のコンテキスト行数を変更する
 handleSetCompareContextLines :: ClientEnv -> Int -> Effect () () ClientState ClientAction
-handleSetCompareContextLines env rawCtx = do
-    stBefore <- get
-    let clampedCtx :: Int
-        clampedCtx = max minDiffContextLines (min maxDiffContextLines rawCtx)
-    when (clampedCtx /= stBefore.revisionHistory.compareContextLines) $ do
-        modify $ \ s -> s
-            { revisionHistory = s.revisionHistory
-                { compareContextLines = clampedCtx
-                , diffLineLimit       = defaultDiffLineLimit
+handleSetCompareContextLines env rawCtx =
+    withWorkspaceM $ \ wsBefore -> do
+        let clampedCtx :: Int
+            clampedCtx = max minDiffContextLines (min maxDiffContextLines rawCtx)
+        when (clampedCtx /= wsBefore.revisionHistory.compareContextLines) $ do
+            modifyWorkspaceM $ \ w -> w
+                { revisionHistory = w.revisionHistory
+                    { compareContextLines = clampedCtx
+                    , diffLineLimit       = defaultDiffLineLimit
+                    }
                 }
-            }
-        st <- get
-        case (st.selectedDocument, st.revisionHistory.compareFromRev, st.revisionHistory.compareToRev) of
-            (Just doc, Just fromRev, Just toRev)
-                | st.revisionHistory.isHistoryOpen
-                    && (isJust st.revisionHistory.compareResult || st.revisionHistory.isLoadingCompare)
-                    && st.networkStatus == NetworkOnline
-                    && isJust (currentAuthSession st) ->
-                    loadRevisionCompare env doc.id fromRev toRev
-            _ -> pure ()
+            st <- get
+            case st.session of
+                SessionWorkspace mode ws ->
+                    case (ws.activeEditor, ws.revisionHistory.compareFromRev, ws.revisionHistory.compareToRev) of
+                        (Just ed, Just fromRev, Just toRev)
+                            | ws.revisionHistory.isHistoryOpen
+                                && (isJust ws.revisionHistory.compareResult || ws.revisionHistory.isLoadingCompare)
+                                && st.device.networkStatus == NetworkOnline
+                                && isJust (authModeSession mode) ->
+                                loadRevisionCompare env ed.selectedDoc.id fromRev toRev
+                        _ -> pure ()
+                _ -> pure ()
 
 -- | 'SetDiffDisplayMode' アクションを処理する: 差分表示レイアウトモード (Unified / Side-by-Side) を切り替える
 handleSetDiffDisplayMode :: DiffDisplayMode -> Effect () () ClientState ClientAction
 handleSetDiffDisplayMode mode =
-    modify (\ s -> s { diffViewMode = mode })
+    modifyWorkspaceM (\ w -> w { diffViewMode = mode })
 
 -- | 'OpenDiffBeforeSaveModal' アクションを処理する: 保存前差分確認モーダルを開き、直近保存版と未保存ドラフトの差分を表示する
 handleOpenDiffBeforeSaveModal :: Effect () () ClientState ClientAction
 handleOpenDiffBeforeSaveModal = do
     st <- get
-    case (currentUserProfile st, st.selectedDocument) of
-        (Just _, Just doc)
-            | not (isTrashed doc)
-                && not (isSwrPending st)
-                && isNothing st.savingDocument
-                && isNothing st.mutatingDocumentId
-                && isNothing st.restoringRevisionDoc
-                && st.syncingDocId /= Just doc.id
-                && (not (hasBlockingModalOpen st) || st.diffBeforeSave.diffModalOpen) ->
-                let nextDiffState :: DiffBeforeSaveState
-                    nextDiffState = buildDiffBeforeSaveState st.diffBeforeSave.saveDiffContext doc st.draft
-                in  modify $ \ s -> s
-                        { diffBeforeSave      = nextDiffState
-                        , quickPalette = s.quickPalette
-                            { commandPaletteOpen  = False
-                            , commandPaletteQuery = ""
-                            }
-                        , settingsModalTab    = Nothing
-                        , exportModalOpen     = False
-                        , headerMenuOpen      = False
-                        , listBottomMenuOpen  = False
-                        , toolbarMenuOpen     = False
-                        , writingStats = s.writingStats { statsPopoverOpen    = False }
-                        }
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | not (isTrashed ed.selectedDoc)
+                    && not (authModeIsSwrPending mode)
+                    && isNothing ws.activeSave
+                    && isNothing ws.mutatingDocumentId
+                    && isNothing ws.restoringRevisionDoc
+                    && ws.syncingDocId /= Just ed.selectedDoc.id
+                    && (not (hasBlockingModalOpen st) || isDiffModalOpen st) ->
+                    let nextDiffState :: DiffBeforeSaveState
+                        nextDiffState = buildDiffBeforeSaveState ws.diffBeforeSave.saveDiffContext ed.selectedDoc ed.draft
+                    in  modify $ \ s -> modifyWorkspace
+                            (\ w -> w
+                                { activeModal    = Just ModalDiffBeforeSave
+                                , diffBeforeSave = nextDiffState
+                                , quickPalette   = w.quickPalette
+                                    { commandPaletteQuery = ""
+                                    }
+                                }
+                            )
+                            (closeAllMenus s)
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'CloseDiffBeforeSaveModal' アクションを処理する: 保存前差分確認モーダルを閉じる
 handleCloseDiffBeforeSaveModal :: Effect () () ClientState ClientAction
 handleCloseDiffBeforeSaveModal =
-    modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
+    modify closeDiffBeforeSaveModal
 
 -- | 'SetDiffBeforeSaveContext' アクションを処理する: 保存前差分確認モーダルのコンテキスト行数オプションを変更して差分を再計算する
 handleSetDiffBeforeSaveContext :: DiffBeforeSaveContext -> Effect () () ClientState ClientAction
@@ -454,55 +486,66 @@ handleSetDiffBeforeSaveContext rawCtx = do
         normalizedCtx = case rawCtx of
             SaveDiffContextLines n -> SaveDiffContextLines (max minDiffContextLines n)
             SaveDiffContextFull    -> SaveDiffContextFull
-    st <- get
-    case st.selectedDocument of
-        Just doc | st.diffBeforeSave.diffModalOpen && not (isTrashed doc) ->
-            modify $ \ s ->
-                let rebuilt :: DiffBeforeSaveState
-                    rebuilt = buildDiffBeforeSaveState normalizedCtx doc s.draft
+    withWorkspaceM $ \ ws -> case ws.activeEditor of
+        Just ed | ws.activeModal == Just ModalDiffBeforeSave && not (isTrashed ed.selectedDoc) ->
+            modify $ \ s -> modifyWorkspace
+                (\ w ->
+                    let curDraft :: EditorDraft
+                        curDraft = activeDraftOrEmpty s
 
-                    noteIn :: Text
-                    noteIn = s.diffBeforeSave.saveDiffNoteInput
+                        rebuilt :: DiffBeforeSaveState
+                        rebuilt = buildDiffBeforeSaveState normalizedCtx ed.selectedDoc curDraft
 
-                    labelIn :: Text
-                    labelIn = s.diffBeforeSave.saveDiffLabelInput
-                in  s
-                        { diffBeforeSave = rebuilt
-                            { saveDiffNoteInput  = noteIn
-                            , saveDiffLabelInput = labelIn
-                            , saveDiffValidation = combineDiffBeforeSaveValidation rebuilt s.draft noteIn labelIn
+                        noteIn :: Text
+                        noteIn = w.diffBeforeSave.saveDiffNoteInput
+
+                        labelIn :: Text
+                        labelIn = w.diffBeforeSave.saveDiffLabelInput
+                    in  w
+                            { diffBeforeSave = rebuilt
+                                { saveDiffNoteInput  = noteIn
+                                , saveDiffLabelInput = labelIn
+                                , saveDiffValidation = combineDiffBeforeSaveValidation rebuilt curDraft noteIn labelIn
+                                }
                             }
-                        }
+                )
+                s
         _ ->
-            modify $ \ s -> s
-                { diffBeforeSave = s.diffBeforeSave { saveDiffContext = normalizedCtx }
+            modifyWorkspaceM $ \ w -> w
+                { diffBeforeSave = w.diffBeforeSave { saveDiffContext = normalizedCtx }
                 }
 
 -- | 'SetDiffBeforeSaveNote' アクションを処理する: 保存前差分モーダルのリビジョンメモ入力欄を更新する (M68 Phase 1)。
 handleSetDiffBeforeSaveNote :: Text -> Effect () () ClientState ClientAction
 handleSetDiffBeforeSaveNote rawNote =
-    modify $ \ s ->
-        let ds :: DiffBeforeSaveState
-            ds = s.diffBeforeSave
-        in  s
-                { diffBeforeSave = ds
-                    { saveDiffNoteInput  = rawNote
-                    , saveDiffValidation = combineDiffBeforeSaveValidation ds s.draft rawNote ds.saveDiffLabelInput
+    modify $ \ s -> modifyWorkspace
+        (\ w ->
+            let ds :: DiffBeforeSaveState
+                ds = w.diffBeforeSave
+            in  w
+                    { diffBeforeSave = ds
+                        { saveDiffNoteInput  = rawNote
+                        , saveDiffValidation = combineDiffBeforeSaveValidation ds (activeDraftOrEmpty s) rawNote ds.saveDiffLabelInput
+                        }
                     }
-                }
+        )
+        s
 
 -- | 'SetDiffBeforeSaveLabel' アクションを処理する: 保存前差分モーダルのスナップショットラベル入力欄を更新する (M68 Phase 1)。
 handleSetDiffBeforeSaveLabel :: Text -> Effect () () ClientState ClientAction
 handleSetDiffBeforeSaveLabel rawLabel =
-    modify $ \ s ->
-        let ds :: DiffBeforeSaveState
-            ds = s.diffBeforeSave
-        in  s
-                { diffBeforeSave = ds
-                    { saveDiffLabelInput = rawLabel
-                    , saveDiffValidation = combineDiffBeforeSaveValidation ds s.draft ds.saveDiffNoteInput rawLabel
+    modify $ \ s -> modifyWorkspace
+        (\ w ->
+            let ds :: DiffBeforeSaveState
+                ds = w.diffBeforeSave
+            in  w
+                    { diffBeforeSave = ds
+                        { saveDiffLabelInput = rawLabel
+                        , saveDiffValidation = combineDiffBeforeSaveValidation ds (activeDraftOrEmpty s) ds.saveDiffNoteInput rawLabel
+                        }
                     }
-                }
+        )
+        s
 
 combineDiffBeforeSaveValidation ::
        DiffBeforeSaveState
@@ -521,150 +564,167 @@ combineDiffBeforeSaveValidation ds currentDraft rawNote rawLabel =
 -- | 'ExpandDiffBeforeSave' アクションを処理する: 保存前差分確認モーダルの表示行数上限を拡張する ('True' で全表示)
 handleExpandDiffBeforeSave :: Bool -> Effect () () ClientState ClientAction
 handleExpandDiffBeforeSave showAll =
-    modify $ \ s ->
+    modifyWorkspaceM $ \ w ->
         let cur :: Int
-            cur = s.diffBeforeSave.saveDiffLineLimit
+            cur = w.diffBeforeSave.saveDiffLineLimit
             nextLim :: Int
             nextLim
                 | showAll                                = maxBound
                 | cur > maxBound - defaultDiffLineLimit  = maxBound
                 | otherwise                              = cur + defaultDiffLineLimit
-        in  s { diffBeforeSave = s.diffBeforeSave { saveDiffLineLimit = nextLim } }
+        in  w { diffBeforeSave = w.diffBeforeSave { saveDiffLineLimit = nextLim } }
 
 -- | 'SaveFromDiffBeforeSave' アクションを処理する: 保存前差分確認モーダルを閉じてそのまま現在のドラフトを保存する
 handleSaveFromDiffBeforeSave :: ClientEnv -> Effect () () ClientState ClientAction
 handleSaveFromDiffBeforeSave env = do
     st <- get
-    case (currentUserProfile st, st.selectedDocument) of
-        (Just _, Just doc)
-            | st.diffBeforeSave.diffModalOpen
-                && not (isTrashed doc)
-                && not (isSwrPending st)
-                && isNothing st.savingDocument
-                && isNothing st.mutatingDocumentId
-                && isNothing st.restoringRevisionDoc
-                && isNothing st.conflictMerge
-                && st.syncingDocId /= Just doc.id ->
-                case validateEditorDraft st.draft of
-                    Left vErr ->
-                        modify $ \ s -> s
-                            { diffBeforeSave = s.diffBeforeSave { saveDiffValidation = Just vErr }
-                            , lastError      = Just (formatValidationError env.messages vErr)
-                            }
-                    Right _ ->
-                        let eMeta =
-                                if st.diffBeforeSave.saveDiffContentChanged
-                                    then validateRevisionMetaInputs st.diffBeforeSave.saveDiffNoteInput st.diffBeforeSave.saveDiffLabelInput
-                                    else Right (Nothing, Nothing)
-                        in  case eMeta of
-                                Left vErr ->
-                                    modify $ \ s -> s
-                                        { diffBeforeSave = s.diffBeforeSave { saveDiffValidation = Just vErr }
-                                        , lastError      = Just (formatValidationError env.messages vErr)
-                                        }
-                                Right (mNote, mLabel) -> do
-                                    modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
-                                    triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | isDiffModalOpen st
+                    && not (isTrashed ed.selectedDoc)
+                    && not (authModeIsSwrPending mode)
+                    && isNothing ws.activeSave
+                    && isNothing ws.mutatingDocumentId
+                    && isNothing ws.restoringRevisionDoc
+                    && isNothing (conflictMergeMaybe st)
+                    && ws.syncingDocId /= Just ed.selectedDoc.id ->
+                    case validateEditorDraft ed.draft of
+                        Left vErr ->
+                            modifyWorkspaceWithDeviceM $ \ d w ->
+                                ( d { lastError = Just (formatValidationError env.messages vErr) }
+                                , w { diffBeforeSave = w.diffBeforeSave { saveDiffValidation = Just vErr } }
+                                )
+                        Right _ ->
+                            let eMeta =
+                                    if ws.diffBeforeSave.saveDiffContentChanged
+                                        then validateRevisionMetaInputs ws.diffBeforeSave.saveDiffNoteInput ws.diffBeforeSave.saveDiffLabelInput
+                                        else Right (Nothing, Nothing)
+                            in  case eMeta of
+                                    Left vErr ->
+                                        modifyWorkspaceWithDeviceM $ \ d w ->
+                                            ( d { lastError = Just (formatValidationError env.messages vErr) }
+                                            , w { diffBeforeSave = w.diffBeforeSave { saveDiffValidation = Just vErr } }
+                                            )
+                                    Right (mNote, mLabel) -> do
+                                        modify closeDiffBeforeSaveModal
+                                        triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ToggleRevisionNamedOnly' アクションを処理する: 履歴パネルの名前付きスナップショットのみフィルタ切替 (M68 Phase 1)。
 handleToggleRevisionNamedOnly :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleRevisionNamedOnly env = do
     st <- get
-    case st.selectedDocument of
-        Just doc
-            | st.revisionHistory.isHistoryOpen
-                && st.networkStatus == NetworkOnline
-                && isJust (currentAuthSession st) -> do
-                modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory
-                        { namedOnly      = not s.revisionHistory.namedOnly
-                        , editingMetaRev = Nothing
-                        , editMetaError  = Nothing
-                        }
-                    , lastError = Nothing
-                    }
-                loadRevisionListForDocument env doc.id False
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | ws.revisionHistory.isHistoryOpen
+                    && st.device.networkStatus == NetworkOnline
+                    && isJust (authModeSession mode) -> do
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { lastError = Nothing }
+                        , w
+                            { revisionHistory = w.revisionHistory
+                                { namedOnly      = not w.revisionHistory.namedOnly
+                                , editingMetaRev = Nothing
+                                , editMetaError  = Nothing
+                                }
+                            }
+                        )
+                    loadRevisionListForDocument env ed.selectedDoc.id False
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'SetRevisionSearchInput' アクションを処理する: 履歴キーワード検索欄の入力文字列更新 (M68 Phase 1)。
 handleSetRevisionSearchInput :: Text -> Effect () () ClientState ClientAction
 handleSetRevisionSearchInput rawInput =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory { revSearchInput = rawInput }
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory { revSearchInput = rawInput }
         }
 
 -- | 'SubmitRevisionSearch' アクションを処理する: 履歴キーワード検索を実行して一覧を再取得する (M68 Phase 1)。
 handleSubmitRevisionSearch :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitRevisionSearch env = do
     st <- get
-    case st.selectedDocument of
-        Just doc
-            | st.revisionHistory.isHistoryOpen
-                && st.networkStatus == NetworkOnline
-                && isJust (currentAuthSession st) ->
-                let raw :: Text
-                    raw = st.revisionHistory.revSearchInput
-                in  case mkSearchQuery raw of
-                        Left vErr ->
-                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
-                        Right mQ -> do
-                            let nextApplied :: Text
-                                nextApplied = maybe "" toText mQ
-                            modify $ \ s -> s
-                                { revisionHistory = s.revisionHistory
-                                    { appliedSearchQuery = nextApplied
-                                    , editingMetaRev     = Nothing
-                                    , editMetaError      = Nothing
-                                    }
-                                , lastError = Nothing
-                                }
-                            loadRevisionListForDocument env doc.id False
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | ws.revisionHistory.isHistoryOpen
+                    && st.device.networkStatus == NetworkOnline
+                    && isJust (authModeSession mode) ->
+                    let raw :: Text
+                        raw = ws.revisionHistory.revSearchInput
+                    in  case mkSearchQuery raw of
+                            Left vErr ->
+                                modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
+                            Right mQ -> do
+                                let nextApplied :: Text
+                                    nextApplied = maybe "" toText mQ
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w
+                                        { revisionHistory = w.revisionHistory
+                                            { appliedSearchQuery = nextApplied
+                                            , editingMetaRev     = Nothing
+                                            , editMetaError      = Nothing
+                                            }
+                                        }
+                                    )
+                                loadRevisionListForDocument env ed.selectedDoc.id False
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ClearRevisionSearch' アクションを処理する: 履歴キーワード検索と名前付きフィルタを解除する (M68 Phase 1)。
 handleClearRevisionSearch :: ClientEnv -> Effect () () ClientState ClientAction
 handleClearRevisionSearch env = do
     st <- get
-    case st.selectedDocument of
-        Just doc
-            | st.revisionHistory.isHistoryOpen
-                && st.networkStatus == NetworkOnline
-                && isJust (currentAuthSession st) -> do
-                modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory
-                        { namedOnly          = False
-                        , revSearchInput     = ""
-                        , appliedSearchQuery = ""
-                        , editingMetaRev     = Nothing
-                        , editMetaError      = Nothing
-                        }
-                    , lastError = Nothing
-                    }
-                loadRevisionListForDocument env doc.id False
+    case st.session of
+        SessionWorkspace mode ws -> case ws.activeEditor of
+            Just ed
+                | ws.revisionHistory.isHistoryOpen
+                    && st.device.networkStatus == NetworkOnline
+                    && isJust (authModeSession mode) -> do
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { lastError = Nothing }
+                        , w
+                            { revisionHistory = w.revisionHistory
+                                { namedOnly          = False
+                                , revSearchInput     = ""
+                                , appliedSearchQuery = ""
+                                , editingMetaRev     = Nothing
+                                , editMetaError      = Nothing
+                                }
+                            }
+                        )
+                    loadRevisionListForDocument env ed.selectedDoc.id False
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'SetRevisionDetailContextLines' アクションを処理する: 単一リビジョン詳細 API (@context@) のコンテキスト行数を変更する (M68 Phase 1)。
 handleSetRevisionDetailContextLines :: ClientEnv -> Int -> Effect () () ClientState ClientAction
-handleSetRevisionDetailContextLines env rawCtx = do
-    stBefore <- get
-    let clampedCtx :: Int
-        clampedCtx = max minDiffContextLines (min maxDiffContextLines rawCtx)
-    when (clampedCtx /= stBefore.revisionHistory.detailContextLines) $ do
-        modify $ \ s -> s
-            { revisionHistory = s.revisionHistory
-                { detailContextLines = clampedCtx
-                , diffLineLimit      = defaultDiffLineLimit
+handleSetRevisionDetailContextLines env rawCtx =
+    withWorkspaceM $ \ wsBefore -> do
+        let clampedCtx :: Int
+            clampedCtx = max minDiffContextLines (min maxDiffContextLines rawCtx)
+        when (clampedCtx /= wsBefore.revisionHistory.detailContextLines) $ do
+            modifyWorkspaceM $ \ w -> w
+                { revisionHistory = w.revisionHistory
+                    { detailContextLines = clampedCtx
+                    , diffLineLimit      = defaultDiffLineLimit
+                    }
                 }
-            }
-        st <- get
-        case (st.selectedDocument, st.revisionHistory.selectedRevision) of
-            (Just doc, Just revNo)
-                | st.revisionHistory.isHistoryOpen
-                    && st.networkStatus == NetworkOnline
-                    && isJust (currentAuthSession st) ->
-                    loadRevisionDetailForDocument env doc.id revNo
-            _ -> pure ()
+            st <- get
+            case st.session of
+                SessionWorkspace mode ws ->
+                    case (ws.activeEditor, ws.revisionHistory.selectedRevision) of
+                        (Just ed, Just revNo)
+                            | ws.revisionHistory.isHistoryOpen
+                                && st.device.networkStatus == NetworkOnline
+                                && isJust (authModeSession mode) ->
+                                loadRevisionDetailForDocument env ed.selectedDoc.id revNo
+                        _ -> pure ()
+                _ -> pure ()
 
 -- | 'SetRevisionDraftDiffContext' アクションを処理する: 編集中ドラフト比較タブのコンテキスト行数を変更する (M68 Phase 1)。
 handleSetRevisionDraftDiffContext :: DiffBeforeSaveContext -> Effect () () ClientState ClientAction
@@ -673,54 +733,60 @@ handleSetRevisionDraftDiffContext rawCtx = do
         normalizedCtx = case rawCtx of
             SaveDiffContextLines n -> SaveDiffContextLines (max minDiffContextLines n)
             SaveDiffContextFull    -> SaveDiffContextFull
-    modify $ \ s ->
-        let rh :: RevisionHistoryState
-            rh = s.revisionHistory
-        in  case rh.revisionDetail of
-                Just detail ->
-                    let (parsed, addCnt, remCnt) = computeRevisionDraftDiff normalizedCtx detail.body s.draft
-                    in  s
+    modify $ \ s -> modifyWorkspace
+        (\ w ->
+            let rh :: RevisionHistoryState
+                rh = w.revisionHistory
+            in  case rh.revisionDetail of
+                    Just detail ->
+                        let (parsed, addCnt, remCnt) = computeRevisionDraftDiff normalizedCtx detail.body (activeDraftOrEmpty s)
+                        in  w
+                                { revisionHistory = rh
+                                    { draftDiffContext = normalizedCtx
+                                    , draftDiffParsed  = parsed
+                                    , draftDiffAdded   = addCnt
+                                    , draftDiffRemoved = remCnt
+                                    , diffLineLimit    = defaultDiffLineLimit
+                                    }
+                                }
+                    Nothing ->
+                        w
                             { revisionHistory = rh
                                 { draftDiffContext = normalizedCtx
-                                , draftDiffParsed  = parsed
-                                , draftDiffAdded   = addCnt
-                                , draftDiffRemoved = remCnt
                                 , diffLineLimit    = defaultDiffLineLimit
                                 }
                             }
-                Nothing ->
-                    s
-                        { revisionHistory = rh
-                            { draftDiffContext = normalizedCtx
-                            , diffLineLimit    = defaultDiffLineLimit
-                            }
-                        }
+        )
+        s
 
 -- | 'RefreshRevisionDraftDiff' アクションを処理する: 編集中ドラフト比較タブを最新の編集内容から再計算する (M68 Phase 1)。
 handleRefreshRevisionDraftDiff :: Effect () () ClientState ClientAction
 handleRefreshRevisionDraftDiff =
-    modify $ \ s ->
-        let rh :: RevisionHistoryState
-            rh = s.revisionHistory
-        in  case rh.revisionDetail of
-                Just detail ->
-                    let (parsed, addCnt, remCnt) = computeRevisionDraftDiff rh.draftDiffContext detail.body s.draft
-                    in  s
-                            { revisionHistory = rh
-                                { draftDiffParsed  = parsed
-                                , draftDiffAdded   = addCnt
-                                , draftDiffRemoved = remCnt
-                                , diffLineLimit    = defaultDiffLineLimit
+    modify $ \ s -> modifyWorkspace
+        (\ w ->
+            let rh :: RevisionHistoryState
+                rh = w.revisionHistory
+            in  case rh.revisionDetail of
+                    Just detail ->
+                        let (parsed, addCnt, remCnt) = computeRevisionDraftDiff rh.draftDiffContext detail.body (activeDraftOrEmpty s)
+                        in  w
+                                { revisionHistory = rh
+                                    { draftDiffParsed  = parsed
+                                    , draftDiffAdded   = addCnt
+                                    , draftDiffRemoved = remCnt
+                                    , diffLineLimit    = defaultDiffLineLimit
+                                    }
                                 }
-                            }
-                Nothing -> s
+                    Nothing -> w
+        )
+        s
 
 -- | 'StartEditRevisionMeta' アクションを処理する: 選択リビジョンのメモ・スナップショットラベル編集フォームを開く (M68 Phase 1)。
 handleStartEditRevisionMeta :: RevisionNumber -> Effect () () ClientState ClientAction
 handleStartEditRevisionMeta revNo =
-    modify $ \ s ->
+    modifyWorkspaceM $ \ w ->
         let rh :: RevisionHistoryState
-            rh = s.revisionHistory
+            rh = w.revisionHistory
 
             (initNote, initLabel) = case rh.revisionDetail of
                 Just detail | detail.revision == revNo ->
@@ -729,7 +795,7 @@ handleStartEditRevisionMeta revNo =
                     case filter (\ item -> item.revision == revNo) rh.revisions of
                         item : _ -> (maybe "" toText item.note, maybe "" toText item.snapshotLabel)
                         []       -> ("", "")
-        in  s
+        in  w
                 { revisionHistory = rh
                     { editingMetaRev = Just revNo
                     , editNoteInput  = initNote
@@ -741,8 +807,8 @@ handleStartEditRevisionMeta revNo =
 -- | 'CancelEditRevisionMeta' アクションを処理する: リビジョンメモ・ラベル編集フォームを閉じる (M68 Phase 1)。
 handleCancelEditRevisionMeta :: Effect () () ClientState ClientAction
 handleCancelEditRevisionMeta =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory
             { editingMetaRev = Nothing
             , editMetaError  = Nothing
             }
@@ -751,8 +817,8 @@ handleCancelEditRevisionMeta =
 -- | 'SetEditRevisionNoteInput' アクションを処理する (M68 Phase 1)。
 handleSetEditRevisionNoteInput :: Text -> Effect () () ClientState ClientAction
 handleSetEditRevisionNoteInput rawNote =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory
             { editNoteInput = rawNote
             , editMetaError = Nothing
             }
@@ -761,8 +827,8 @@ handleSetEditRevisionNoteInput rawNote =
 -- | 'SetEditRevisionLabelInput' アクションを処理する (M68 Phase 1)。
 handleSetEditRevisionLabelInput :: Text -> Effect () () ClientState ClientAction
 handleSetEditRevisionLabelInput rawLabel =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory
+    modifyWorkspaceM $ \ w -> w
+        { revisionHistory = w.revisionHistory
             { editLabelInput = rawLabel
             , editMetaError  = Nothing
             }
@@ -772,35 +838,40 @@ handleSetEditRevisionLabelInput rawLabel =
 handleSaveRevisionMeta :: ClientEnv -> Effect () () ClientState ClientAction
 handleSaveRevisionMeta env = do
     st <- get
-    case (currentAuthSession st, st.selectedDocument, st.revisionHistory.editingMetaRev) of
-        (Just session, Just doc, Just targetRev)
-            | st.revisionHistory.isHistoryOpen
-                && not (isTrashed doc)
-                && not st.revisionHistory.isSavingMeta
-                && not (isSwrPending st)
-                && st.networkStatus == NetworkOnline ->
-                case validateRevisionMetaInputs st.revisionHistory.editNoteInput st.revisionHistory.editLabelInput of
-                    Left vErr ->
-                        modify $ \ s -> s
-                            { revisionHistory = s.revisionHistory
-                                { editMetaError = Just (formatValidationError env.messages vErr)
-                                }
-                            }
-                    Right (mNote, mLabel) -> do
-                        let req :: UpdateRevisionMetadataRequest
-                            req = UpdateRevisionMetadataRequest
-                                { note          = mNote
-                                , snapshotLabel = mLabel
-                                }
-                        modify $ \ s -> s
-                            { revisionHistory = s.revisionHistory
-                                { isSavingMeta  = True
-                                , editMetaError = Nothing
-                                }
-                            , lastError = Nothing
-                            }
-                        withAuthedApi env
-                            (\ api -> RevisionDiffAct . RevisionMetaSaved st.authSessionSeq doc.id targetRev <$> updateRevisionMetadata api session.csrfToken doc.id targetRev req)
+    case st.session of
+        SessionWorkspace mode ws ->
+            case (authModeSession mode, ws.activeEditor, ws.revisionHistory.editingMetaRev) of
+                (Just session, Just ed, Just targetRev)
+                    | ws.revisionHistory.isHistoryOpen
+                        && not (isTrashed ed.selectedDoc)
+                        && not ws.revisionHistory.isSavingMeta
+                        && not (authModeIsSwrPending mode)
+                        && st.device.networkStatus == NetworkOnline ->
+                        case validateRevisionMetaInputs ws.revisionHistory.editNoteInput ws.revisionHistory.editLabelInput of
+                            Left vErr ->
+                                modifyWorkspaceM $ \ w -> w
+                                    { revisionHistory = w.revisionHistory
+                                        { editMetaError = Just (formatValidationError env.messages vErr)
+                                        }
+                                    }
+                            Right (mNote, mLabel) -> do
+                                let req :: UpdateRevisionMetadataRequest
+                                    req = UpdateRevisionMetadataRequest
+                                        { note          = mNote
+                                        , snapshotLabel = mLabel
+                                        }
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w
+                                        { revisionHistory = w.revisionHistory
+                                            { isSavingMeta  = True
+                                            , editMetaError = Nothing
+                                            }
+                                        }
+                                    )
+                                withAuthedApi env
+                                    (\ api -> RevisionDiffAct . RevisionMetaSaved st.device.authSessionSeq ed.selectedDoc.id targetRev <$> updateRevisionMetadata api session.csrfToken ed.selectedDoc.id targetRev req)
+                _ -> pure ()
         _ -> pure ()
 
 -- | 'RevisionMetaSaved' アクションを処理する (M68 Phase 1)。
@@ -820,28 +891,31 @@ handleRevisionMetaSaved env seqNo docId revNo eSummary =
 handleForkFromRevision :: ClientEnv -> RevisionNumber -> Effect () () ClientState ClientAction
 handleForkFromRevision env revNo = do
     st <- get
-    let isBusy :: Bool
-        isBusy =
-            st.revisionHistory.isForkingRev
-                || st.isCreatingDocument
-                || st.isImportingDocument
-                || isJust st.duplicatingDocId
-                || st.bulkOrganize.isMutating
-                || st.bulkTrash.isBulkTrashMutating
-                || isJust st.savingDocument
-                || isJust st.mutatingDocumentId
-                || isJust st.restoringRevisionDoc
-                || st.isLoggingOut
-                || isSwrPending st
-    case (currentAuthSession st, st.selectedDocument, st.revisionHistory.revisionDetail) of
-        (Just _, Just doc, Just detail)
-            | st.revisionHistory.isHistoryOpen
-                && detail.revision == revNo
-                && not isBusy
-                && st.networkStatus == NetworkOnline ->
-                if isCurrentDocumentDirty st
-                    then modify (\ s -> s { pendingNavigation = Just (NavForkFromRevision doc.id detail) })
-                    else executeForkFromRevision env doc.id detail
+    case st.session of
+        SessionWorkspace mode ws ->
+            let isBusy :: Bool
+                isBusy =
+                    ws.revisionHistory.isForkingRev
+                        || ws.isCreatingDocument
+                        || ws.isImportingDocument
+                        || isJust ws.duplicatingDocId
+                        || ws.bulkOrganize.isMutating
+                        || ws.bulkTrash.isBulkTrashMutating
+                        || isJust ws.activeSave
+                        || isJust ws.mutatingDocumentId
+                        || isJust ws.restoringRevisionDoc
+                        || ws.isLoggingOut
+                        || authModeIsSwrPending mode
+            in  case (authModeSession mode, ws.activeEditor, ws.revisionHistory.revisionDetail) of
+                    (Just _, Just ed, Just detail)
+                        | ws.revisionHistory.isHistoryOpen
+                            && detail.revision == revNo
+                            && not isBusy
+                            && st.device.networkStatus == NetworkOnline ->
+                            if isCurrentDocumentDirty st
+                                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavForkFromRevision ed.selectedDoc.id detail)) })
+                                else executeForkFromRevision env ed.selectedDoc.id detail
+                    _ -> pure ()
         _ -> pure ()
 
 -- | 'RevisionForked' アクションを処理する: 過去版フォーク (@POST /api/documents@) の結果受信 (M68 Phase 1)。
@@ -856,16 +930,23 @@ handleRevisionForked env seqNo eDoc =
         case eDoc of
             Right newDoc -> do
                 let shouldReloadList :: Bool
-                    shouldReloadList = stBefore.filterState.status == StatusTrashed
+                    shouldReloadList = withWorkspaceOr False (\ ws -> ws.filterState.status == StatusTrashed) stBefore
                 modify $ \ s ->
-                    let base :: ClientState
-                        base = (applyDocumentCreated env.messages (Right newDoc) s)
-                            { revisionHistory              = resetRevisionHistory s.revisionHistory
-                            , pendingListReloadAfterCreate = False
-                            , routing = (applyDocumentCreated env.messages (Right newDoc) s).routing { pendingDeepLinkDocId         = Nothing }
-                            }
+                    let applied :: ClientState
+                        applied = applyDocumentCreated env.messages (Right newDoc) s
+
                         nextState :: ClientState
-                        nextState = if shouldReloadList then base { filterState = defaultFilterState } else base
+                        nextState = modifyWorkspaceWithDevice
+                            (\ d w ->
+                                ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
+                                , w
+                                    { revisionHistory              = resetRevisionHistory w.revisionHistory
+                                    , pendingListReloadAfterCreate = False
+                                    , filterState                  = if shouldReloadList then defaultFilterState else w.filterState
+                                    }
+                                )
+                            )
+                            applied
                     in  setAutoDismissNotice env.messages.diffUi.noticeRevisionForked nextState
                 syncEditorFromCurrentState env False
                 cacheDocumentLocally env newDoc
@@ -876,37 +957,36 @@ handleRevisionForked env seqNo eDoc =
                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing newDoc.id newDoc.revision))
                 io_ (env.sendEditorCmd CmdFocus)
             Left err ->
-                modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory { isForkingRev = False }
-                    , lastError       = Just (formatApiClientError env.messages err)
-                    }
+                modifyWorkspaceWithDeviceM $ \ d w ->
+                    ( d { lastError = Just (formatApiClientError env.messages err) }
+                    , w { revisionHistory = w.revisionHistory { isForkingRev = False } }
+                    )
 
 -- | 'CopyRevisionBody' アクションを処理する: 選択中の過去リビジョン本文をクリップボードへコピーする (M68 Phase 1)。
 handleCopyRevisionBody :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyRevisionBody env = do
     st <- get
-    case st.revisionHistory.revisionDetail of
-        Just detail | st.revisionHistory.isHistoryOpen ->
-            io (RevisionDiffAct . RevisionBodyCopied st.authSessionSeq <$> env.fileTransfer.copyText (toText detail.body))
+    for_ (workspaceMaybe st) $ \ ws -> case ws.revisionHistory.revisionDetail of
+        Just detail | ws.revisionHistory.isHistoryOpen ->
+            io (RevisionDiffAct . RevisionBodyCopied st.device.authSessionSeq <$> env.fileTransfer.copyText (toText detail.body))
         _ -> pure ()
 
 -- | 'RevisionBodyCopied' アクションを処理する (M68 Phase 1)。
 handleRevisionBodyCopied :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
 handleRevisionBodyCopied env seqNo eCopied = do
     st <- get
-    when (seqNo == st.authSessionSeq) $
+    when (seqNo == st.device.authSessionSeq) $
         case eCopied of
             Right () ->
                 modify (setAutoDismissNotice env.messages.diffUi.noticeRevisionBodyCopied)
             Left errMsg ->
-                modify (\ s -> s { lastError = Just errMsg })
+                modifyDeviceM (\ d -> d { lastError = Just errMsg })
 
 -- | 'ExportRevisionBody' アクションを処理する: 選択中の過去リビジョン本文をファイルとしてダウンロードする (M68 Phase 1)。
 handleExportRevisionBody :: ClientEnv -> Effect () () ClientState ClientAction
-handleExportRevisionBody env = do
-    st <- get
-    case st.revisionHistory.revisionDetail of
-        Just detail | st.revisionHistory.isHistoryOpen ->
+handleExportRevisionBody env =
+    withWorkspaceM $ \ ws -> case ws.revisionHistory.revisionDetail of
+        Just detail | ws.revisionHistory.isHistoryOpen ->
             let rawTitle :: Text
                 rawTitle = Txt.strip (toText detail.title)
 
@@ -923,11 +1003,10 @@ handleExportRevisionBody env = do
 
 -- | 'CompareRevisions' アクションを処理する: 現在選択中の比較元・比較先リビジョンで比較 API を実行する
 handleCompareRevisions :: ClientEnv -> Effect () () ClientState ClientAction
-handleCompareRevisions env = do
-    st <- get
-    case (st.selectedDocument, st.revisionHistory.compareFromRev, st.revisionHistory.compareToRev) of
-        (Just doc, Just fromRev, Just toRev) | st.revisionHistory.isHistoryOpen ->
-            loadRevisionCompare env doc.id fromRev toRev
+handleCompareRevisions env =
+    withWorkspaceM $ \ ws -> case (ws.activeEditor, ws.revisionHistory.compareFromRev, ws.revisionHistory.compareToRev) of
+        (Just ed, Just fromRev, Just toRev) | ws.revisionHistory.isHistoryOpen ->
+            loadRevisionCompare env ed.selectedDoc.id fromRev toRev
         _ -> pure ()
 
 -- | 'RevisionsCompared' アクションを処理する: @GET /api/documents/{id}/revisions/compare@ の結果受信 (認証世代, 比較世代, 文書 ID, 結果)
@@ -946,54 +1025,54 @@ handleRevisionsCompared env seqNo reqSeq docId eCmp =
 handleRequestRestoreRevision :: RevisionNumber -> Effect () () ClientState ClientAction
 handleRequestRestoreRevision revNo = do
     st <- get
-    case (currentAuthSession st, st.selectedDocument) of
-        (Just _, Just doc)
-            | not (isTrashed doc)
-                && not (isSwrPending st)
-                && isNothing st.restoringRevisionDoc
-                && isNothing st.mutatingDocumentId
-                && isNothing st.savingDocument
-                && st.syncingDocId /= Just doc.id
-                && revNo /= doc.revision ->
-                modify $ \ s -> s
-                    { revisionHistory = s.revisionHistory { confirmRestoreRev = Just revNo }
-                    }
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, ws.activeEditor) of
+            (Just _, Just ed)
+                | not (isTrashed ed.selectedDoc)
+                    && not (authModeIsSwrPending mode)
+                    && isNothing ws.restoringRevisionDoc
+                    && isNothing ws.mutatingDocumentId
+                    && isNothing ws.activeSave
+                    && ws.syncingDocId /= Just ed.selectedDoc.id
+                    && revNo /= ed.selectedDoc.revision ->
+                    modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgRestoreRevision revNo) })
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'CancelRestoreRevision' アクションを処理する: 過去リビジョン復元の確認ダイアログを閉じる
 handleCancelRestoreRevision :: Effect () () ClientState ClientAction
 handleCancelRestoreRevision =
-    modify $ \ s -> s
-        { revisionHistory = s.revisionHistory { confirmRestoreRev = Nothing }
-        }
+    modify (clearConfirmIf isConfirmRestoreRevision)
 
 -- | 'ConfirmRestoreRevision' アクションを処理する: 過去リビジョンへの復元を確定実行する (@POST /api/documents/{id}/revisions/{revision}/restore@)
 handleConfirmRestoreRevision :: ClientEnv -> RevisionNumber -> Effect () () ClientState ClientAction
 handleConfirmRestoreRevision env revNo = do
     st <- get
-    case (currentAuthSession st, st.selectedDocument) of
-        (Just session, Just doc)
-            | not (isTrashed doc)
-                && not (isSwrPending st)
-                && isNothing st.restoringRevisionDoc
-                && isNothing st.mutatingDocumentId
-                && isNothing st.savingDocument
-                && st.syncingDocId /= Just doc.id -> do
-                let req :: RestoreRevisionRequest
-                    req = RestoreRevisionRequest
-                        { baseRevision = Just doc.revision
-                        }
-                modify $ \ s -> s
-                    { restoringRevisionDoc = Just doc.id
-                    , revisionHistory      = s.revisionHistory { confirmRestoreRev = Nothing }
-                    , lastError            = Nothing
-                    , statusNotice         = Nothing
-                    }
-                withAuthedApi env (\ api -> RevisionDiffAct . RevisionRestored st.authSessionSeq doc.id <$> restoreDocumentRevision api session.csrfToken doc.id revNo req)
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, ws.activeEditor) of
+            (Just session, Just ed)
+                | not (isTrashed ed.selectedDoc)
+                    && not (authModeIsSwrPending mode)
+                    && isNothing ws.restoringRevisionDoc
+                    && isNothing ws.mutatingDocumentId
+                    && isNothing ws.activeSave
+                    && ws.syncingDocId /= Just ed.selectedDoc.id -> do
+                    let req :: RestoreRevisionRequest
+                        req = RestoreRevisionRequest
+                            { baseRevision = Just ed.selectedDoc.revision
+                            }
+                    modify $ \ s -> clearConfirmIf isConfirmRestoreRevision $ modifyWorkspaceWithDevice
+                        (\ d w ->
+                            ( d { lastError = Nothing, statusNotice = Nothing }
+                            , w { restoringRevisionDoc = Just ed.selectedDoc.id }
+                            )
+                        )
+                        s
+                    withAuthedApi env (\ api -> RevisionDiffAct . RevisionRestored st.device.authSessionSeq ed.selectedDoc.id <$> restoreDocumentRevision api session.csrfToken ed.selectedDoc.id revNo req)
+            _ ->
+                modify (clearConfirmIf isConfirmRestoreRevision)
         _ ->
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory { confirmRestoreRev = Nothing }
-                }
+            modify (clearConfirmIf isConfirmRestoreRevision)
 
 -- | 'RevisionRestored' アクションを処理する: 過去リビジョン復元の結果受信 (認証世代, 文書 ID, 結果)
 handleRevisionRestored ::
@@ -1005,73 +1084,74 @@ handleRevisionRestored ::
 handleRevisionRestored env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
-        when (stBefore.restoringRevisionDoc == Just docId) $ do
+        when (withWorkspaceOr False (\ ws -> ws.restoringRevisionDoc == Just docId) stBefore) $ do
             modify (applyRevisionRestored env.messages docId eDoc)
             case eDoc of
                 Right doc -> do
                     cacheDocumentLocally env doc
                     stAfter <- get
-                    for_ (currentUserId stAfter) $ \ uid -> do
+                    for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
+                        let uid :: UserId
+                            uid = authModeUserId modeAfter
                         io_ $ do
                             env.draftStorage.deleteStoredDraft uid doc.id
                             env.offlineStore.deletePendingSave uid doc.id
                             env.offlineStore.deleteSyncConflict uid doc.id
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
-                    when (fmap (.id) stAfter.selectedDocument == Just doc.id) $ do
-                        syncEditorFromCurrentState env True
-                        when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
-                            loadRevisionListForDocument env doc.id False
-                        when (stAfter.inspectorTab == Just InspectorOrganize) $
-                            requestDocumentBacklinks env doc
+                        when (selectedDocId stAfter == Just doc.id) $ do
+                            syncEditorFromCurrentState env True
+                            when (wsAfter.revisionHistory.isHistoryOpen && wsAfter.revisionHistory.documentId == Just doc.id) $
+                                loadRevisionListForDocument env doc.id False
+                            when (wsAfter.inspectorTab == Just InspectorOrganize) $
+                                requestDocumentBacklinks env doc
                 Left _ -> pure ()
 
 -- | 'ExpandRevisionBody' アクションを処理する: 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)
 handleExpandRevisionBody :: Bool -> Effect () () ClientState ClientAction
 handleExpandRevisionBody showAll =
-    modify $ \ s ->
+    modifyWorkspaceM $ \ w ->
         let cur :: Int
-            cur = s.revisionHistory.bodyDisplayLimit
+            cur = w.revisionHistory.bodyDisplayLimit
             nextLim :: Int
             nextLim
                 | showAll = maxBound
                 | cur > maxBound - defaultRevBodyDisplayLimit = maxBound
                 | otherwise = cur + defaultRevBodyDisplayLimit
-        in  s { revisionHistory = s.revisionHistory { bodyDisplayLimit = nextLim } }
+        in  w { revisionHistory = w.revisionHistory { bodyDisplayLimit = nextLim } }
 
 -- | 'ExpandRevisionDiff' アクションを処理する: 大容量リビジョン差分の表示行数上限を拡張する ('True' で全表示)
 handleExpandRevisionDiff :: Bool -> Effect () () ClientState ClientAction
 handleExpandRevisionDiff showAll =
-    modify $ \ s ->
+    modifyWorkspaceM $ \ w ->
         let cur :: Int
-            cur = s.revisionHistory.diffLineLimit
+            cur = w.revisionHistory.diffLineLimit
             nextLim :: Int
             nextLim
                 | showAll = maxBound
                 | cur > maxBound - defaultDiffLineLimit = maxBound
                 | otherwise = cur + defaultDiffLineLimit
-        in  s { revisionHistory = s.revisionHistory { diffLineLimit = nextLim } }
+        in  w { revisionHistory = w.revisionHistory { diffLineLimit = nextLim } }
 
 loadRevisionDetailForDocument :: ClientEnv -> DocumentId -> RevisionNumber -> Effect () () ClientState ClientAction
 loadRevisionDetailForDocument env docId revNo = do
     st <- get
-    case currentAuthSession st of
-        Nothing -> pure ()
-        Just _ -> do
+    case st.session of
+        SessionWorkspace mode ws | isJust (authModeSession mode) -> do
             let authSeq :: SessionSeq
-                authSeq = st.authSessionSeq
+                authSeq = st.device.authSessionSeq
 
                 nextDetailSeq :: ReqSeq RevisionDetailTag
-                nextDetailSeq = nextReqSeq st.revisionHistory.detailRequestSeq
+                nextDetailSeq = nextReqSeq ws.revisionHistory.detailRequestSeq
 
                 ctxLines :: Int
-                ctxLines = st.revisionHistory.detailContextLines
+                ctxLines = ws.revisionHistory.detailContextLines
 
                 mContextParam :: Maybe Int
                 mContextParam
                     | ctxLines == defaultContextLines = Nothing
                     | otherwise                       = Just ctxLines
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory
+            modifyWorkspaceM $ \ w -> w
+                { revisionHistory = w.revisionHistory
                     { documentId       = Just docId
                     , selectedRevision = Just revNo
                     , detailRequestSeq = nextDetailSeq
@@ -1079,37 +1159,40 @@ loadRevisionDetailForDocument env docId revNo = do
                     }
                 }
             withAuthedApi env (\ api -> RevisionDiffAct . RevisionDetailLoaded authSeq nextDetailSeq docId revNo <$> getDocumentRevisionWithContext api docId revNo mContextParam)
+        _ -> pure ()
 
 loadRevisionCompare :: ClientEnv -> DocumentId -> RevisionNumber -> RevisionNumber -> Effect () () ClientState ClientAction
 loadRevisionCompare env docId fromRev toRev = do
     st <- get
-    case currentAuthSession st of
-        Nothing -> pure ()
-        Just _ -> do
+    case st.session of
+        SessionWorkspace mode ws | isJust (authModeSession mode) -> do
             let authSeq :: SessionSeq
-                authSeq = st.authSessionSeq
+                authSeq = st.device.authSessionSeq
 
                 nextCmpSeq :: ReqSeq RevisionCompareTag
-                nextCmpSeq = nextReqSeq st.revisionHistory.compareRequestSeq
+                nextCmpSeq = nextReqSeq ws.revisionHistory.compareRequestSeq
 
                 ctxLines :: Int
-                ctxLines = st.revisionHistory.compareContextLines
+                ctxLines = ws.revisionHistory.compareContextLines
 
                 mContextParam :: Maybe Int
                 mContextParam
                     | ctxLines == defaultContextLines = Nothing
                     | otherwise                       = Just ctxLines
-            modify $ \ s -> s
-                { revisionHistory = s.revisionHistory
-                    { documentId        = Just docId
-                    , compareFromRev    = Just fromRev
-                    , compareToRev      = Just toRev
-                    , compareRequestSeq = nextCmpSeq
-                    , isLoadingCompare  = True
+            modifyWorkspaceWithDeviceM $ \ d w ->
+                ( d { lastError = Nothing }
+                , w
+                    { revisionHistory = w.revisionHistory
+                        { documentId        = Just docId
+                        , compareFromRev    = Just fromRev
+                        , compareToRev      = Just toRev
+                        , compareRequestSeq = nextCmpSeq
+                        , isLoadingCompare  = True
+                        }
                     }
-                , lastError = Nothing
-                }
+                )
             withAuthedApi env (\ api -> RevisionDiffAct . RevisionsCompared authSeq nextCmpSeq docId <$> compareDocumentRevisionsWithContext api docId fromRev toRev mContextParam)
+        _ -> pure ()
 
 defaultComparePair ::
        Maybe RevisionNumber

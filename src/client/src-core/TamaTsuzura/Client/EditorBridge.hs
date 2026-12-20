@@ -43,6 +43,13 @@ module TamaTsuzura.Client.EditorBridge
     , TableEditOp(..)
     , tableEditOpToText
     , ShortcutSyncPayload(..)
+    , UiKeyContext(..)
+    , defaultUiKeyContext
+    , MergeShortcutKey(..)
+    , mergeShortcutKeyToText
+    , mergeShortcutKeyFromText
+    , MenuFocusTarget(..)
+    , menuFocusTargetToText
     , EditorCommand(..)
     , EditorEvent(..)
     , PendingEditorBody(..)
@@ -1275,6 +1282,120 @@ tableEditOpToText TableDeleteRow      = "deleteRow"
 tableEditOpToText TableAddColumnRight = "addColumnRight"
 tableEditOpToText TableDeleteColumn   = "deleteColumn"
 
+-- | Haskell (Miso) の単一状態機械から JS キーハンドラへ同期する UI 文脈スナップショット (M79 RF-WEB-03)。
+-- JS 側での CSS クラス／@data-*@ DOM スクレイピングを完全に廃止する。
+data UiKeyContext = UiKeyContext
+    { isAuthenticated       :: !Bool
+      -- ^ 認証済みワークスペース画面 (@SessionWorkspace@) がアクティブか
+    , hasActiveModal        :: !Bool
+      -- ^ 任意のモーダルまたは確認ダイアログが表示中か
+    , hasShortcutsModal     :: !Bool
+      -- ^ 統合設定モーダルのショートカットタブが表示中か（確認ダイアログ未表示時）
+    , hasCommandPalette     :: !Bool
+      -- ^ コマンドパレット／クイックスイッチャーが表示中か（確認ダイアログ未表示時）
+    , hasMergeModal         :: !Bool
+      -- ^ 3-way マージモーダルの競合解決タブが表示中でショートカット操作可能か
+    , hasVisibleEditorShell :: !Bool
+      -- ^ 文書選択済みかつエディタシェルが画面上に可視表示されているか
+    , isPreviewOnlyMode     :: !Bool
+      -- ^ 文書選択済みかつプレビュー専用モード (@ModePreview@) が画面上に可視表示されているか
+    , hasSidePanelOpen      :: !Bool
+      -- ^ リビジョン履歴サイドパネルが開いているか
+    , hasSearchPanel        :: !Bool
+      -- ^ エディタ／プレビュー内検索パネルが開いているか
+    , hasActiveMenu         :: !Bool
+      -- ^ 統計ポップオーバーまたはオーバーフロー／文書行メニューが開いているか
+    , hasDismissibleModal   :: !Bool
+      -- ^ Escape で閉じられるモーダルまたは確認ダイアログが表示中か（ビジー抑止中を除く）
+    , hasDismissibleToast   :: !Bool
+      -- ^ Escape で閉じられるステータス通知トーストが表示中か
+    , isZenModeActive       :: !Bool
+      -- ^ 集中（Zen）モードが有効かつ解除可能か
+    } deriving (Eq)
+
+-- | すべて非アクティブな初期 'UiKeyContext'。
+defaultUiKeyContext :: UiKeyContext
+defaultUiKeyContext = UiKeyContext
+    { isAuthenticated       = False
+    , hasActiveModal        = False
+    , hasShortcutsModal     = False
+    , hasCommandPalette     = False
+    , hasMergeModal         = False
+    , hasVisibleEditorShell = False
+    , isPreviewOnlyMode     = False
+    , hasSidePanelOpen      = False
+    , hasSearchPanel        = False
+    , hasActiveMenu         = False
+    , hasDismissibleModal   = False
+    , hasDismissibleToast   = False
+    , isZenModeActive       = False
+    }
+
+-- | 3-way 競合マージモーダル内で押下された正規化ショートカット種別 (M79 RF-WEB-03)。
+data MergeShortcutKey
+    = MergeShortcutNext
+      -- ^ 次の競合ブロックへ移動 (@n@ / @Alt+ArrowDown@)
+    | MergeShortcutPrev
+      -- ^ 前の競合ブロックへ移動 (@p@ / @Alt+ArrowUp@)
+    | MergeShortcutOurs
+      -- ^ ローカル変更を採用 (@1@)
+    | MergeShortcutTheirs
+      -- ^ サーバ最新を採用 (@2@)
+    | MergeShortcutBothOurs
+      -- ^ 両方採用・ローカル先 (@3@)
+    | MergeShortcutBothTheirs
+      -- ^ 両方採用・サーバ先 (@4@)
+    | MergeShortcutBase
+      -- ^ 共通祖先を採用 (@5@)
+    | MergeShortcutCustom
+      -- ^ カスタム編集を選択 (@e@)
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 'MergeShortcutKey' を JS ワイヤ形式の文字列へ変換する。
+mergeShortcutKeyToText :: MergeShortcutKey -> Text
+mergeShortcutKeyToText MergeShortcutNext       = "next"
+mergeShortcutKeyToText MergeShortcutPrev       = "prev"
+mergeShortcutKeyToText MergeShortcutOurs       = "ours"
+mergeShortcutKeyToText MergeShortcutTheirs     = "theirs"
+mergeShortcutKeyToText MergeShortcutBothOurs   = "both-ours"
+mergeShortcutKeyToText MergeShortcutBothTheirs = "both-theirs"
+mergeShortcutKeyToText MergeShortcutBase       = "base"
+mergeShortcutKeyToText MergeShortcutCustom     = "custom"
+
+-- | JS ワイヤ形式の文字列から 'MergeShortcutKey' をデコードする。
+mergeShortcutKeyFromText :: Text -> Maybe MergeShortcutKey
+mergeShortcutKeyFromText "next"        = Just MergeShortcutNext
+mergeShortcutKeyFromText "prev"        = Just MergeShortcutPrev
+mergeShortcutKeyFromText "ours"        = Just MergeShortcutOurs
+mergeShortcutKeyFromText "theirs"      = Just MergeShortcutTheirs
+mergeShortcutKeyFromText "both-ours"   = Just MergeShortcutBothOurs
+mergeShortcutKeyFromText "both-theirs" = Just MergeShortcutBothTheirs
+mergeShortcutKeyFromText "base"        = Just MergeShortcutBase
+mergeShortcutKeyFromText "custom"      = Just MergeShortcutCustom
+mergeShortcutKeyFromText _             = Nothing
+
+-- | Escape キーでメニュー／ポップオーバーを閉じた際にフォーカスを復帰させるトリガ要素種別 (M79 RF-WEB-03)。
+data MenuFocusTarget
+    = FocusStatsTrigger
+      -- ^ ステータスバーの執筆統計ポップオーバートリガ (@.tt-stats-trigger-btn@)
+    | FocusHeaderOverflowTrigger
+      -- ^ モバイルヘッダのオーバーフローメニュートリガ (@#tt-header-menu-trigger@)
+    | FocusEditorOverflowTrigger
+      -- ^ エディタツールバーのオーバーフローメニュートリガ (@.tt-toolbar-more-btn@)
+    | FocusListBottomOverflowTrigger
+      -- ^ モバイル一覧下部バーのオーバーフローメニュートリガ (@.tt-list-bottom-menu-btn@)
+    | FocusDocRowMenuTrigger !Text
+      -- ^ 文書一覧行のアクションメニュートリガ (@#tt-doc-row-menu-trigger-<docId>@)
+    deriving (Eq)
+
+-- | 'MenuFocusTarget' の種別名を JS ワイヤ形式の文字列へ変換する。
+menuFocusTargetToText :: MenuFocusTarget -> Text
+menuFocusTargetToText FocusStatsTrigger          = "stats"
+menuFocusTargetToText FocusHeaderOverflowTrigger = "header"
+menuFocusTargetToText FocusEditorOverflowTrigger     = "toolbar"
+menuFocusTargetToText FocusListBottomOverflowTrigger = "listBottom"
+menuFocusTargetToText FocusDocRowMenuTrigger{}       = "docRow"
+
 -- | Haskell (Miso) から CodeMirror 6 ブリッジへ送信するコマンド。
 data EditorCommand
     = CmdSyncDocument !EditorSyncPayload
@@ -1377,6 +1498,10 @@ data EditorCommand
       -- ^ CodeMirror の校正・診断波線デコレート一覧を同期する (M69 Phase 2)
     | CmdSelectUtf16Range !Int !Int !Bool
       -- ^ 指定 UTF-16 オフセット範囲 @[startUtf16, endUtf16)@ を選択してスクロールする (開始, 終了, フォーカスするか)
+    | CmdSyncKeyContext !UiKeyContext
+      -- ^ Haskell 状態から算出した UI キー文脈スナップショットを JS へ同期する (M79 RF-WEB-03)
+    | CmdRestoreMenuTriggerFocus !MenuFocusTarget
+      -- ^ Escape で閉じたメニュー／ポップオーバーの起動トリガボタンへフォーカスを戻す (M79 RF-WEB-03)
     deriving (Eq)
 
 instance ToJSON EditorCommand where
@@ -1603,6 +1728,29 @@ instance ToJSON EditorCommand where
         , "endUtf16"   Aeson..= endU16
         , "focus"      Aeson..= shouldFocus
         ]
+    toJSON (CmdSyncKeyContext ctx) = Aeson.object
+        [ "type"                  Aeson..= ("syncKeyContext" :: Text)
+        , "isAuthenticated"       Aeson..= ctx.isAuthenticated
+        , "hasActiveModal"        Aeson..= ctx.hasActiveModal
+        , "hasShortcutsModal"     Aeson..= ctx.hasShortcutsModal
+        , "hasCommandPalette"     Aeson..= ctx.hasCommandPalette
+        , "hasMergeModal"         Aeson..= ctx.hasMergeModal
+        , "hasVisibleEditorShell" Aeson..= ctx.hasVisibleEditorShell
+        , "isPreviewOnlyMode"     Aeson..= ctx.isPreviewOnlyMode
+        , "hasSidePanelOpen"      Aeson..= ctx.hasSidePanelOpen
+        , "hasSearchPanel"        Aeson..= ctx.hasSearchPanel
+        , "hasActiveMenu"         Aeson..= ctx.hasActiveMenu
+        , "hasDismissibleModal"   Aeson..= ctx.hasDismissibleModal
+        , "hasDismissibleToast"   Aeson..= ctx.hasDismissibleToast
+        , "isZenModeActive"       Aeson..= ctx.isZenModeActive
+        ]
+    toJSON (CmdRestoreMenuTriggerFocus target) = Aeson.object
+        ( [ "type"   Aeson..= ("restoreMenuTriggerFocus" :: Text)
+          , "target" Aeson..= menuFocusTargetToText target
+          ] <> case target of
+              FocusDocRowMenuTrigger docId -> [ "docId" Aeson..= docId ]
+              _                            -> []
+        )
 
 -- | CodeMirror 6 から同期回収した未反映本文ペイロード。
 -- 遅延・切替直後の文書間汚染を防ぐため、エディタ側の @docId@ および @syncVersion@ を併送する。
@@ -1663,6 +1811,10 @@ data EditorEvent
       -- ^ 協調リプレイ中に同梱 Haskell 拡張コマンド実行が必要になった通知 (replayId, extId, cmdId, 任意パラメータスナップショット, 現在本文, anchor, head)
     | EvtMacroReplayFinished !MacroReplayFinishedPayload
       -- ^ マクロ再生の完了または安全停止通知
+    | EvtEscapePressed !Bool !Bool !Bool
+      -- ^ 正規化 Escape キー押下通知 (トースト内フォーカス中か, 検索パネル／エディタ／プレビュー検索文脈内か, 修飾キーなしの単独 Escape か, M79 RF-WEB-03)
+    | EvtMergeShortcut !MergeShortcutKey
+      -- ^ 3-way 競合マージモーダル内の正規化ショートカット押下通知 (M79 RF-WEB-03)
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -1678,6 +1830,9 @@ deriving instance Show ListFormatKind
 deriving instance Show HeadingLevel
 deriving instance Show TableEditOp
 deriving instance Show ShortcutSyncPayload
+deriving instance Show UiKeyContext
+deriving instance Show MergeShortcutKey
+deriving instance Show MenuFocusTarget
 deriving instance Show EditorCommand
 deriving instance Show PendingEditorBody
 deriving instance Show EditorEvent
@@ -1782,6 +1937,16 @@ instance FromJSON EditorEvent where
                 pure (EvtMacroReplayNeedExtension rid (ExtensionId extRaw) (CommandId cmdRaw) mParams bodyTx anc hd)
             "macroReplayFinished" ->
                 EvtMacroReplayFinished <$> obj Aeson..: "payload"
+            "escapePressed" ->
+                EvtEscapePressed
+                    <$> obj Aeson..:? "toastFocused"    Aeson..!= False
+                    <*> obj Aeson..:? "inSearchContext" Aeson..!= False
+                    <*> obj Aeson..:? "plainEscape"     Aeson..!= True
+            "mergeShortcut" -> do
+                rawKey <- obj Aeson..: "shortcut" :: Parser Text
+                case mergeShortcutKeyFromText rawKey of
+                    Just mk -> pure (EvtMergeShortcut mk)
+                    Nothing -> fail ("Unknown mergeShortcut key: " <> Txt.unpack rawKey)
             other ->
                 fail ("Unknown editor event type: " <> Txt.unpack other)
 

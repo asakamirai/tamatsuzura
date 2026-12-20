@@ -67,7 +67,6 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorStats(..)
     , computeTextStats
     , countCodePointsInUtf16Range
-    , emptyEditorStats
     )
 import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
@@ -132,6 +131,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , UserId
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -190,24 +190,47 @@ import           TamaTsuzura.Client.State
     , AuthFormMode(..)
     , AuthFormState(..)
     , emptyAuthFormState
-    , AuthState(..)
-    , currentAuthSession
-    , currentUserProfile
-    , currentUserId
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserId
+    , workspaceMaybe
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
     , MobilePane(..)
     , EditorViewMode(..)
     , SettingsTab(..)
     , InspectorTab(..)
     , FilterState(..)
     , filterStateToOfflineFilter
+    , ActiveSaveOp(..)
+    , ConfirmDialog(..)
+    , clearConfirmIf
+    , isConfirmRestoreRevision
+    , ActiveModal(..)
+    , isExtParamPromptModal
+    , closeModalIf
+    , closeDiffBeforeSaveModal
+    , LruCache(..)
+    , lruAdjust
+    , lruToList
+    , lruUnionMissing
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , selectedDocId
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , mapActiveEditor
     , EditorDraft(..)
-    , emptyEditorDraft
     , DraftReconcileResult(..)
     , SearchPanelState(..)
+    , emptySearchPanelState
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
-    , closeDiffBeforeSaveState
     , defaultRevBodyDisplayLimit
     , defaultDiffLineLimit
     , ClientState(..)
@@ -219,6 +242,7 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( resetWorkspaceForUnauthenticated
     , draftFromDocument
+    , mkCleanActiveEditor
     , editorDraftFromStored
     , reconcileDocumentWithDraft
     , resetWorkspaceForAuthenticated
@@ -254,19 +278,15 @@ applyAuthSessionChecked ::
     -> ClientState
     -> ClientState
 applyAuthSessionChecked msgs seqNo result state
-    | seqNo /= state.authSessionSeq = state
+    | seqNo /= state.device.authSessionSeq = state
     | otherwise = case result of
         Right session ->
-            (resetWorkspaceForAuthenticated session Nothing state)
-                { connectionStatus = ConnOnline
-                , networkStatus    = NetworkOnline
-                }
+            modifyDevice (\ d -> d { connectionStatus = ConnOnline, networkStatus = NetworkOnline })
+                (resetWorkspaceForAuthenticated session Nothing state)
         Left err
             | isUnauthorizedError err ->
-                (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing state)
-                    { connectionStatus = ConnOnline
-                    , networkStatus    = NetworkOnline
-                    }
+                modifyDevice (\ d -> d { connectionStatus = ConnOnline, networkStatus = NetworkOnline })
+                    (resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing state)
             | otherwise ->
                 resetWorkspaceForUnauthenticated
                     emptyAuthFormState
@@ -283,29 +303,27 @@ applyAuthSubmitted ::
     -> ClientState
     -> ClientState
 applyAuthSubmitted msgs seqNo submittedMode result state
-    | seqNo /= state.authSessionSeq = state
+    | seqNo /= state.device.authSessionSeq = state
     | otherwise = case result of
         Right session ->
             let noticeText :: Text
                 noticeText = case submittedMode of
                     AuthModeLogin    -> msgs.noticeLoggedIn
                     AuthModeRegister -> msgs.noticeRegistered
-            in  (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, noticeText)) state)
-                    { connectionStatus = ConnOnline
-                    , networkStatus    = NetworkOnline
-                    }
+            in  modifyDevice (\ d -> d { connectionStatus = ConnOnline, networkStatus = NetworkOnline })
+                    (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, noticeText)) state)
         Left err ->
             let errText :: Text
                 errText = case submittedMode of
                     AuthModeLogin    -> formatLoginApiError msgs err
                     AuthModeRegister -> formatRegisterApiError msgs err
-
-                nextForm :: AuthFormState
-                nextForm = case state.authState of
-                    AuthUnauthenticated form ->
+            in  case state.session of
+                    SessionUnauthenticated form mTab menuOpen ->
                         let forceLogin :: Bool
-                            forceLogin = not state.registrationEnabled && form.mode == AuthModeRegister
-                        in  form
+                            forceLogin = not state.device.registrationEnabled && form.mode == AuthModeRegister
+
+                            nextForm :: AuthFormState
+                            nextForm = form
                                 { mode                 = if forceLogin then AuthModeLogin else form.mode
                                 , passwordConfirmInput = if forceLogin then "" else form.passwordConfirmInput
                                 , showPassword         = False
@@ -313,25 +331,20 @@ applyAuthSubmitted msgs seqNo submittedMode result state
                                 , isSubmitting         = False
                                 , formError            = Just errText
                                 }
-                    _ -> emptyAuthFormState
-                        { mode      = submittedMode
-                        , formError = Just errText
-                        }
-            in  state
-                    { authState = AuthUnauthenticated nextForm
-                    }
+                        in  state { session = SessionUnauthenticated nextForm mTab menuOpen }
+                    _ ->
+                        let nextForm :: AuthFormState
+                            nextForm = emptyAuthFormState
+                                { mode      = submittedMode
+                                , formError = Just errText
+                                }
+                        in  state { session = SessionUnauthenticated nextForm Nothing False }
 
 -- | 認証済みセッションの失効 (HTTP 401) を状態へ純粋に反映する。
 -- すでに未認証状態へ遷移済みの場合はログインフォームの入力内容を保護するため何もしない。
 applySessionExpired :: UiMessages -> ClientState -> ClientState
-applySessionExpired msgs state = case state.authState of
-    AuthAuthenticated{} ->
-        resetWorkspaceForUnauthenticated
-            emptyAuthFormState
-            (Just msgs.errSessionExpired)
-            Nothing
-            state
-    AuthOfflineCached{} ->
+applySessionExpired msgs state = case state.session of
+    SessionWorkspace{} ->
         resetWorkspaceForUnauthenticated
             emptyAuthFormState
             (Just msgs.errSessionExpired)
@@ -404,32 +417,40 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
         Nothing ->
             Left (ExtensionCommandNotFound targetExtId targetCmdId)
         Just ext ->
-            let currentSel :: TextSelection
+            let curDraft :: EditorDraft
+                curDraft = activeDraftOrEmpty state
+
+                curStats :: EditorStats
+                curStats = activeEditorStatsOrEmpty state
+
+                currentSel :: TextSelection
                 currentSel = TextSelection
-                    { anchor  = state.editorStats.selectionStart
-                    , headPos = state.editorStats.selectionEnd
+                    { anchor  = curStats.selectionStart
+                    , headPos = curStats.selectionEnd
                     }
 
                 cmdParams :: Map Text Text
-                cmdParams = fromMaybe (Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extRuntime.extensionParams) mOverrideParams
+                cmdParams = fromMaybe
+                    (maybe Map.empty (\ ws -> Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.extRuntime.extensionParams) (workspaceMaybe state))
+                    mOverrideParams
 
                 isDiagCmd :: Bool
                 isDiagCmd = maybe False (profileProducesDiagnostics . (.executionProfile)) (findExtensionCommand ext targetCmdId)
 
                 ctx :: ExtensionContext
                 ctx = ExtensionContext
-                    { body      = state.draft.body
-                    , format    = state.draft.format
+                    { body      = curDraft.body
+                    , format    = curDraft.format
                     , selection = Just currentSel
                     , params    = cmdParams
-                    , docMeta   = Just (buildExtensionDocumentMeta state.draft)
+                    , docMeta   = Just (buildExtensionDocumentMeta curDraft)
                     , locale    = resolveStateLocale state
                     }
             in  case runExtensionCommand ext targetCmdId ctx of
                     Left err -> Left err
                     Right res ->
                         let bodyUnchanged :: Bool
-                            bodyUnchanged = res.nextBody == state.draft.body
+                            bodyUnchanged = res.nextBody == curDraft.body
 
                             nextBodyText :: Text
                             nextBodyText = toText res.nextBody
@@ -450,19 +471,19 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                                         headU16 :: Int
                                         headU16 = max 0 (min maxUtf16 sel.headPos)
                                         template :: EditorStats
-                                        template = if bodyUnchanged then state.editorStats else baseStats
+                                        template = if bodyUnchanged then curStats else baseStats
                                     in  template
                                             { selectionStart     = anchorU16
                                             , selectionEnd       = headU16
                                             , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
                                             }
                                 Nothing
-                                    | bodyUnchanged -> state.editorStats
+                                    | bodyUnchanged -> curStats
                                     | otherwise ->
                                         let anchorU16 :: Int
-                                            anchorU16 = max 0 (min maxUtf16 state.editorStats.selectionStart)
+                                            anchorU16 = max 0 (min maxUtf16 curStats.selectionStart)
                                             headU16 :: Int
-                                            headU16 = max 0 (min maxUtf16 state.editorStats.selectionEnd)
+                                            headU16 = max 0 (min maxUtf16 curStats.selectionEnd)
                                         in  baseStats
                                                 { selectionStart     = anchorU16
                                                 , selectionEnd       = headU16
@@ -470,7 +491,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                                                 }
 
                             draftWithBody :: EditorDraft
-                            draftWithBody = setDraftBody res.nextBody state.draft
+                            draftWithBody = setDraftBody res.nextBody curDraft
 
                             (draftFinal, metaDidChange) = case res.metaPatch of
                                 Just patch | hasMetadataPatchChanges patch ->
@@ -499,11 +520,9 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                             syncDirty = if metaDidChange then syncAllDirtyFlags else syncBodyDirtyFlag
 
                             nextSt :: ClientState
-                            nextSt = syncDirty state
-                                { draft             = draftFinal
-                                , editorSyncVersion = if shouldSyncEditor then state.editorSyncVersion + 1 else state.editorSyncVersion
-                                , editorStats       = nextStats
-                                }
+                            nextSt = syncDirty
+                                $ mapActiveEditor (\ ed -> ed { draft = draftFinal, editorStats = nextStats })
+                                $ modifyDevice (\ d -> d { editorSyncVersion = if shouldSyncEditor then d.editorSyncVersion + 1 else d.editorSyncVersion }) state
                         in  Right ExtensionApplyResult
                                 { nextState           = nextSt
                                 , summary             = res.summary
@@ -517,41 +536,49 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
 -- 有効化済みかつ 'supportsSaveHook == True' で文書フォーマットが適合するコマンドのみを全文対象 ('selection = Nothing') で適用し、
 -- エラー時は保存自体を阻害せずスキップする。変更が発生したコマンド件数を併せて返す。
 runSaveHooksBeforeSave :: [Extension] -> ClientState -> (ClientState, Int)
-runSaveHooksBeforeSave exts initState =
-    foldl' stepHook (initState, 0) initState.extRuntime.saveHookCommands
+runSaveHooksBeforeSave exts initState = case workspaceMaybe initState of
+    Nothing     -> (initState, 0)
+    Just initWs -> foldl' stepHook (initState, 0) initWs.extRuntime.saveHookCommands
   where
     stepHook :: (ClientState, Int) -> (ExtensionId, CommandId) -> (ClientState, Int)
-    stepHook (st, !changedCount) (extId, cmdId)
-        | not (Set.member extId st.extRuntime.enabledExtensions) = (st, changedCount)
-        | otherwise = case find (\ ext -> ext.metadata.extensionId == extId) exts of
-            Nothing -> (st, changedCount)
-            Just ext -> case findExtensionCommand ext cmdId of
+    stepHook (st, !changedCount) (extId, cmdId) = case workspaceMaybe st of
+        Nothing -> (st, changedCount)
+        Just ws
+            | not (Set.member extId ws.extRuntime.enabledExtensions) -> (st, changedCount)
+            | otherwise -> case ws.activeEditor of
                 Nothing -> (st, changedCount)
-                Just cmd
-                    | not (profileSupportsSaveHook cmd.executionProfile) -> (st, changedCount)
-                    | isMarkdownOnlyScope cmd.formatScope && st.draft.format /= FormatMarkdown -> (st, changedCount)
-                    | otherwise ->
-                        let ctx :: ExtensionContext
-                            ctx = ExtensionContext
-                                { body      = st.draft.body
-                                , format    = st.draft.format
-                                , selection = Nothing
-                                , params    = Map.findWithDefault Map.empty (extId, cmdId) st.extRuntime.extensionParams
-                                , docMeta   = Just (buildExtensionDocumentMeta st.draft)
-                                , locale    = resolveStateLocale st
-                                }
-                        in  case runExtensionCommand ext cmdId ctx of
-                                Right res | res.nextBody /= st.draft.body ->
-                                    let nextBodyText :: Text
-                                        nextBodyText = toText res.nextBody
-                                        nextSt :: ClientState
-                                        nextSt = syncBodyDirtyFlag st
-                                            { draft             = setDraftBody res.nextBody st.draft
-                                            , editorSyncVersion = st.editorSyncVersion + 1
-                                            , editorStats       = computeTextStats nextBodyText
-                                            }
-                                    in  (nextSt, changedCount + 1)
-                                _ -> (st, changedCount)
+                Just ed -> case find (\ ext -> ext.metadata.extensionId == extId) exts of
+                    Nothing -> (st, changedCount)
+                    Just ext -> case findExtensionCommand ext cmdId of
+                        Nothing -> (st, changedCount)
+                        Just cmd
+                            | not (profileSupportsSaveHook cmd.executionProfile) -> (st, changedCount)
+                            | isMarkdownOnlyScope cmd.formatScope && ed.draft.format /= FormatMarkdown -> (st, changedCount)
+                            | otherwise ->
+                                let ctx :: ExtensionContext
+                                    ctx = ExtensionContext
+                                        { body      = ed.draft.body
+                                        , format    = ed.draft.format
+                                        , selection = Nothing
+                                        , params    = Map.findWithDefault Map.empty (extId, cmdId) ws.extRuntime.extensionParams
+                                        , docMeta   = Just (buildExtensionDocumentMeta ed.draft)
+                                        , locale    = resolveStateLocale st
+                                        }
+                                in  case runExtensionCommand ext cmdId ctx of
+                                        Right res | res.nextBody /= ed.draft.body ->
+                                            let nextBodyText :: Text
+                                                nextBodyText = toText res.nextBody
+                                                nextSt :: ClientState
+                                                nextSt = syncBodyDirtyFlag
+                                                    $ mapActiveEditor
+                                                        (\ curEd -> curEd
+                                                            { draft       = setDraftBody res.nextBody curEd.draft
+                                                            , editorStats = computeTextStats nextBodyText
+                                                            }
+                                                        )
+                                                    $ modifyDevice (\ d -> d { editorSyncVersion = d.editorSyncVersion + 1 }) st
+                                            in  (nextSt, changedCount + 1)
+                                        _ -> (st, changedCount)
 
 -- | 診断一覧の指定インデックスにある Quick Fix を本文へ適用し、更新後本文と置換後選択範囲を返す (M69 Phase 2)。
 applyDiagnosticQuickFixToBody ::
@@ -641,55 +668,67 @@ runExtensionCommandForMacroReplay ::
     -> Int
     -> ClientState
     -> MacroReplayExtResult
-runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepParams currentBody anc hd state
-    | not (Set.member targetExtId state.extRuntime.enabledExtensions) =
-        MacroReplayExtResult
-            { replayId  = rid
-            , ok        = False
-            , nextBody  = Nothing
-            , selection = Nothing
-            , errDetail = Just msgs.errExtensionNotEnabled
-            }
-    | otherwise = case find (\ ext -> ext.metadata.extensionId == targetExtId) exts of
+runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepParams currentBody anc hd state =
+    case workspaceMaybe state of
         Nothing ->
             MacroReplayExtResult
                 { replayId  = rid
                 , ok        = False
                 , nextBody  = Nothing
                 , selection = Nothing
-                , errDetail = Just (formatExtensionError msgs (ExtensionCommandNotFound targetExtId targetCmdId))
+                , errDetail = Just msgs.errExtensionNotEnabled
                 }
-        Just ext ->
-            let baseParams :: Map Text Text
-                baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) state.extRuntime.extensionParams
-                effectiveParams :: Map Text Text
-                effectiveParams = fromMaybe baseParams mStepParams
-                ctx :: ExtensionContext
-                ctx = ExtensionContext
-                    { body      = DocumentBody currentBody
-                    , format    = state.draft.format
-                    , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
-                    , params    = effectiveParams
-                    , docMeta   = Just (buildExtensionDocumentMeta state.draft)
-                    , locale    = msgs.uiLocale
+        Just ws
+            | not (Set.member targetExtId ws.extRuntime.enabledExtensions) ->
+                MacroReplayExtResult
+                    { replayId  = rid
+                    , ok        = False
+                    , nextBody  = Nothing
+                    , selection = Nothing
+                    , errDetail = Just msgs.errExtensionNotEnabled
                     }
-            in  case runExtensionCommand ext targetCmdId ctx of
-                    Left err ->
-                        MacroReplayExtResult
-                            { replayId  = rid
-                            , ok        = False
-                            , nextBody  = Nothing
-                            , selection = Nothing
-                            , errDetail = Just (formatExtensionError msgs err)
+            | otherwise -> case find (\ ext -> ext.metadata.extensionId == targetExtId) exts of
+                Nothing ->
+                    MacroReplayExtResult
+                        { replayId  = rid
+                        , ok        = False
+                        , nextBody  = Nothing
+                        , selection = Nothing
+                        , errDetail = Just (formatExtensionError msgs (ExtensionCommandNotFound targetExtId targetCmdId))
+                        }
+                Just ext ->
+                    let baseParams :: Map Text Text
+                        baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.extRuntime.extensionParams
+                        effectiveParams :: Map Text Text
+                        effectiveParams = fromMaybe baseParams mStepParams
+                        curDraft :: EditorDraft
+                        curDraft = activeDraftOrEmpty state
+                        ctx :: ExtensionContext
+                        ctx = ExtensionContext
+                            { body      = DocumentBody currentBody
+                            , format    = curDraft.format
+                            , selection = Just TextSelection { anchor = max 0 anc, headPos = max 0 hd }
+                            , params    = effectiveParams
+                            , docMeta   = Just (buildExtensionDocumentMeta curDraft)
+                            , locale    = msgs.uiLocale
                             }
-                    Right res ->
-                        MacroReplayExtResult
-                            { replayId  = rid
-                            , ok        = True
-                            , nextBody  = Just (toText res.nextBody)
-                            , selection = fmap (\ sel -> (sel.anchor, sel.headPos)) res.nextSelection
-                            , errDetail = Nothing
-                            }
+                    in  case runExtensionCommand ext targetCmdId ctx of
+                            Left err ->
+                                MacroReplayExtResult
+                                    { replayId  = rid
+                                    , ok        = False
+                                    , nextBody  = Nothing
+                                    , selection = Nothing
+                                    , errDetail = Just (formatExtensionError msgs err)
+                                    }
+                            Right res ->
+                                MacroReplayExtResult
+                                    { replayId  = rid
+                                    , ok        = True
+                                    , nextBody  = Just (toText res.nextBody)
+                                    , selection = fmap (\ sel -> (sel.anchor, sel.headPos)) res.nextSelection
+                                    , errDetail = Nothing
+                                    }
 
 -- | マクロ再生完了・安全停止ペイロードからユーザー通知の持続種別と文言を生成する。
 -- キャンセル時は 'Nothing' (無通知) を返す。
@@ -731,39 +770,48 @@ applyHealthResult ::
     -> ClientState
     -> ClientState
 applyHealthResult _ (Right health) state =
-    let nextAuthState :: AuthState
-        nextAuthState = case state.authState of
-            AuthUnauthenticated form
+    let nextSession :: SessionState
+        nextSession = case state.session of
+            SessionUnauthenticated form mTab menuOpen
                 | not form.isSubmitting
                     && not health.registrationEnabled
                     && form.mode == AuthModeRegister ->
-                    AuthUnauthenticated form
-                        { mode                 = AuthModeLogin
-                        , passwordConfirmInput = ""
-                        , showPassword         = False
-                        , showPasswordConfirm  = False
-                        , formError            = Nothing
-                        }
+                    SessionUnauthenticated
+                        form
+                            { mode                 = AuthModeLogin
+                            , passwordConfirmInput = ""
+                            , showPassword         = False
+                            , showPasswordConfirm  = False
+                            , formError            = Nothing
+                            }
+                        mTab
+                        menuOpen
             other -> other
-    in  state
-            { connectionStatus    = ConnOnline
-            , networkStatus       = NetworkOnline
-            , registrationEnabled = health.registrationEnabled
-            , authState           = nextAuthState
+    in  ClientState
+            { device = state.device
+                { connectionStatus    = ConnOnline
+                , networkStatus       = NetworkOnline
+                , registrationEnabled = health.registrationEnabled
+                }
+            , session = nextSession
             }
 applyHealthResult msgs (Left err) state =
     let formatted :: Text
         formatted = formatApiClientError msgs err
 
         suppressErrorBanner :: Bool
-        suppressErrorBanner = case state.authState of
-            AuthOfflineCached{} -> True
-            AuthUnauthenticated{} | isJust state.lastError -> True
-            _                   -> state.networkStatus == NetworkOffline && isNetworkError err
-    in  state
-            { connectionStatus = ConnError formatted
-            , lastError        = if suppressErrorBanner then state.lastError else Just formatted
-            }
+        suppressErrorBanner = case state.session of
+            SessionWorkspace ModeOffline{} _     -> True
+            SessionWorkspace ModeSwrPending{} _  -> True
+            SessionUnauthenticated{} | isJust state.device.lastError -> True
+            _                                    -> state.device.networkStatus == NetworkOffline && isNetworkError err
+    in  modifyDevice
+            (\ d -> d
+                { connectionStatus = ConnError formatted
+                , lastError        = if suppressErrorBanner then d.lastError else Just formatted
+                }
+            )
+            state
 
 -- | 文書一覧応答をクライアント状態へ純粋に反映する。
 -- リクエスト世代番号が最新と一致しない古い応答は無視し、素早いタブ/フィルタ切替での上書きを防ぐ。
@@ -773,131 +821,153 @@ applyDocumentsResult ::
     -> Either ApiClientError DocumentListResponse
     -> ClientState
     -> ClientState
-applyDocumentsResult msgs reqSeq result state
-    | reqSeq /= state.listRequestSeq = state
-    | otherwise = case result of
-        Right res ->
-            let nextError :: Maybe Text
-                nextError = case state.connectionStatus of
-                    ConnError{}                                    -> state.lastError
-                    _ | isStickyRouteError msgs state.lastError    -> state.lastError
-                    _                                              -> Nothing
+applyDocumentsResult msgs reqSeq result state = case state.session of
+    SessionWorkspace mode ws
+        | reqSeq /= ws.listRequestSeq -> state
+        | otherwise -> case result of
+            Right res ->
+                let dev :: DeviceState
+                    dev = state.device
 
-                -- オンライン復帰直後や同期スキップ/待機中に未同期の local-* 文書が一覧から消えないよう、
-                -- 稼働中タブ表示時は現在のフィルタ条件に一致する未同期 local-* サマリを合成維持する。
-                (localPendingSummaries, localPendingMatches) = case (state.filterState.status, currentUserId state) of
-                    (StatusTrashed, _) -> ([], Map.empty)
-                    (_, Just uid) ->
-                        let localPendingIds :: Set DocumentId
-                            localPendingIds = Set.filter isLocalDocumentId (Map.keysSet state.pendingSaves)
-
-                            localCachedDocs :: [CachedDocument]
-                            localCachedDocs =
-                                [ cd
-                                | (docId, cd) <- Map.toList state.cachedDocuments
-                                , Set.member docId localPendingIds
-                                ]
-
-                            offlineFlt :: OfflineDocumentFilter
-                            offlineFlt = filterStateToOfflineFilter state.filterState
-
-                            localBodyMatched :: [DocumentSummary]
-                            localBodyMatched = filterCachedDocumentsByFilter
-                                uid
-                                offlineFlt
-                                localCachedDocs
-
-                            localSummaryOnly :: [CachedDocumentSummary]
-                            localSummaryOnly =
-                                [ cs
-                                | (docId, cs) <- Map.toList (Map.difference state.cachedDocSummaries state.cachedDocuments)
-                                , Set.member docId localPendingIds
-                                ]
-
-                            localMetaMatched :: [DocumentSummary]
-                            localMetaMatched = filterCachedSummariesByFilter
-                                uid
-                                offlineFlt
-                                localSummaryOnly
-
-                            serverIds :: Set DocumentId
-                            serverIds = Set.fromList (map (.id) res.documents)
-
-                            mergedLocal :: Map DocumentId DocumentSummary
-                            mergedLocal = Map.fromList
-                                [ (s.id, s)
-                                | s <- localMetaMatched <> localBodyMatched
-                                , not (Set.member s.id serverIds)
-                                ]
-
-                            localMatches :: Map DocumentId SearchMatchInfo
-                            localMatches = Map.filterWithKey
-                                (\ did _ -> not (Set.member did serverIds))
-                                (computeOfflineSearchMatches uid offlineFlt localCachedDocs)
-                        in  (Map.elems mergedLocal, localMatches)
-                    _ -> ([], Map.empty)
-
-                mergedSummaries :: [DocumentSummary]
-                mergedSummaries =
-                    if null localPendingSummaries
-                        then res.documents
-                        else sortDocumentSummaries state.filterState.sortOrder (localPendingSummaries <> res.documents)
-
-                mergedMatches :: Map DocumentId SearchMatchInfo
-                mergedMatches = Map.union res.searchMatches localPendingMatches
-            in  state
-                    { documentSummaries      = mergedSummaries
-                    , savedSearch = state.savedSearch { listSearchMatches      = mergedMatches }
-                    , totalDocuments         = nonNegativeIntValue res.total + length localPendingSummaries
-                    , serverListOffset       = length res.documents
-                    , isLoadingDocuments     = False
-                    , isLoadingMoreDocuments = False
-                    , isServingOfflineCache  = False
-                    , networkStatus          = NetworkOnline
-                    , lastError              = nextError
-                    }
-        Left err
-            | isNetworkError err, Just uid <- currentUserId state ->
-                let cachedSummaries :: [DocumentSummary]
-                    cachedSummaries = filterOfflineSummariesForState uid state
-
-                    cachedMatches :: Map DocumentId SearchMatchInfo
-                    cachedMatches = computeOfflineSearchMatchesForState uid state
-
-                    cachedTagCounts :: Map Tag Int
-                    cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status state.cachedDocSummaries
-
-                    cachedTags :: [Tag]
-                    cachedTags = collectCachedTagsByStatus uid state.filterState.status state.cachedDocSummaries
-                    cachedFolderRes :: FolderListResponse
-                    cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status state.cachedDocSummaries
+                    uid :: UserId
+                    uid = authModeUserId mode
 
                     nextError :: Maybe Text
-                    nextError = case state.connectionStatus of
-                        ConnError{} -> state.lastError
-                        _
-                            | state.networkStatus == NetworkOffline -> Nothing
-                            | otherwise                             -> Just (formatApiClientError msgs err)
-                in  state
-                        { documentSummaries      = cachedSummaries
-                        , savedSearch = state.savedSearch { listSearchMatches      = cachedMatches }
-                        , totalDocuments         = length cachedSummaries
-                        , serverListOffset       = 0
-                        , availableTags          = cachedTags
-                        , availableTagCounts     = cachedTagCounts
-                        , availableFolders       = if null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                        , folderCountsResponse   = if nonNegativeIntValue state.folderCountsResponse.totalCount == 0 && nonNegativeIntValue cachedFolderRes.totalCount > 0 then cachedFolderRes else state.folderCountsResponse
-                        , isLoadingDocuments     = False
-                        , isLoadingMoreDocuments = False
-                        , isServingOfflineCache  = True
-                        , lastError              = nextError
+                    nextError = case dev.connectionStatus of
+                        ConnError{}                                 -> dev.lastError
+                        _ | isStickyRouteError msgs dev.lastError   -> dev.lastError
+                        _                                           -> Nothing
+
+                    -- オンライン復帰直後や同期スキップ/待機中に未同期の local-* 文書が一覧から消えないよう、
+                    -- 稼働中タブ表示時は現在のフィルタ条件に一致する未同期 local-* サマリを合成維持する。
+                    (localPendingSummaries, localPendingMatches) = case ws.filterState.status of
+                        StatusTrashed -> ([], Map.empty)
+                        _ ->
+                            let localPendingIds :: Set DocumentId
+                                localPendingIds = Set.filter isLocalDocumentId (Map.keysSet ws.pendingSaves)
+
+                                localCachedDocs :: [CachedDocument]
+                                localCachedDocs =
+                                    [ cd
+                                    | (docId, cd) <- lruToList ws.cachedDocLru
+                                    , Set.member docId localPendingIds
+                                    ]
+
+                                offlineFlt :: OfflineDocumentFilter
+                                offlineFlt = filterStateToOfflineFilter ws.filterState
+
+                                localBodyMatched :: [DocumentSummary]
+                                localBodyMatched = filterCachedDocumentsByFilter
+                                    uid
+                                    offlineFlt
+                                    localCachedDocs
+
+                                localSummaryOnly :: [CachedDocumentSummary]
+                                localSummaryOnly =
+                                    [ cs
+                                    | (docId, cs) <- Map.toList (Map.difference ws.cachedDocSummaries ws.cachedDocLru.entries)
+                                    , Set.member docId localPendingIds
+                                    ]
+
+                                localMetaMatched :: [DocumentSummary]
+                                localMetaMatched = filterCachedSummariesByFilter
+                                    uid
+                                    offlineFlt
+                                    localSummaryOnly
+
+                                serverIds :: Set DocumentId
+                                serverIds = Set.fromList (map (.id) res.documents)
+
+                                mergedLocal :: Map DocumentId DocumentSummary
+                                mergedLocal = Map.fromList
+                                    [ (s.id, s)
+                                    | s <- localMetaMatched <> localBodyMatched
+                                    , not (Set.member s.id serverIds)
+                                    ]
+
+                                localMatches :: Map DocumentId SearchMatchInfo
+                                localMatches = Map.filterWithKey
+                                    (\ did _ -> not (Set.member did serverIds))
+                                    (computeOfflineSearchMatches uid offlineFlt localCachedDocs)
+                            in  (Map.elems mergedLocal, localMatches)
+
+                    mergedSummaries :: [DocumentSummary]
+                    mergedSummaries =
+                        if null localPendingSummaries
+                            then res.documents
+                            else sortDocumentSummaries ws.filterState.sortOrder (localPendingSummaries <> res.documents)
+
+                    mergedMatches :: Map DocumentId SearchMatchInfo
+                    mergedMatches = Map.union res.searchMatches localPendingMatches
+                in  ClientState
+                        { device = dev
+                            { networkStatus = NetworkOnline
+                            , lastError     = nextError
+                            }
+                        , session = SessionWorkspace mode ws
+                            { documentSummaries      = mergedSummaries
+                            , savedSearch            = ws.savedSearch { listSearchMatches = mergedMatches }
+                            , totalDocuments         = nonNegativeIntValue res.total + length localPendingSummaries
+                            , serverListOffset       = length res.documents
+                            , isLoadingDocuments     = False
+                            , isLoadingMoreDocuments = False
+                            , isServingOfflineCache  = False
+                            }
                         }
-            | otherwise ->
-                state
-                    { isLoadingDocuments     = False
-                    , isLoadingMoreDocuments = False
-                    , lastError              = Just (formatApiClientError msgs err)
-                    }
+            Left err
+                | isNetworkError err ->
+                    let dev :: DeviceState
+                        dev = state.device
+
+                        uid :: UserId
+                        uid = authModeUserId mode
+
+                        cachedSummaries :: [DocumentSummary]
+                        cachedSummaries = filterOfflineSummariesForState uid state
+
+                        cachedMatches :: Map DocumentId SearchMatchInfo
+                        cachedMatches = computeOfflineSearchMatchesForState uid state
+
+                        cachedTagCounts :: Map Tag Int
+                        cachedTagCounts = collectCachedTagCountsByStatus uid ws.filterState.status ws.cachedDocSummaries
+
+                        cachedTags :: [Tag]
+                        cachedTags = collectCachedTagsByStatus uid ws.filterState.status ws.cachedDocSummaries
+
+                        cachedFolderRes :: FolderListResponse
+                        cachedFolderRes = collectFolderListFromSummaries uid ws.filterState.status ws.cachedDocSummaries
+
+                        nextError :: Maybe Text
+                        nextError = case dev.connectionStatus of
+                            ConnError{} -> dev.lastError
+                            _
+                                | dev.networkStatus == NetworkOffline -> Nothing
+                                | otherwise                           -> Just (formatApiClientError msgs err)
+                    in  ClientState
+                            { device = dev { lastError = nextError }
+                            , session = SessionWorkspace mode ws
+                                { documentSummaries      = cachedSummaries
+                                , savedSearch            = ws.savedSearch { listSearchMatches = cachedMatches }
+                                , totalDocuments         = length cachedSummaries
+                                , serverListOffset       = 0
+                                , availableTags          = cachedTags
+                                , availableTagCounts     = cachedTagCounts
+                                , availableFolders       = if null ws.availableFolders then cachedFolderRes.folders else ws.availableFolders
+                                , folderCountsResponse   = if nonNegativeIntValue ws.folderCountsResponse.totalCount == 0 && nonNegativeIntValue cachedFolderRes.totalCount > 0 then cachedFolderRes else ws.folderCountsResponse
+                                , isLoadingDocuments     = False
+                                , isLoadingMoreDocuments = False
+                                , isServingOfflineCache  = True
+                                }
+                            }
+                | otherwise ->
+                    ClientState
+                        { device = state.device { lastError = Just (formatApiClientError msgs err) }
+                        , session = SessionWorkspace mode ws
+                            { isLoadingDocuments     = False
+                            , isLoadingMoreDocuments = False
+                            }
+                        }
+    _ -> state
 
 -- | 文書一覧の次ページ追加取得応答 (@MoreDocumentsLoaded@) を純粋に反映する。
 -- 重複 ID を除外しつつ既存一覧の末尾へ追記し、総件数を最新値へ更新する。
@@ -908,141 +978,171 @@ applyMoreDocumentsResult ::
     -> Either ApiClientError DocumentListResponse
     -> ClientState
     -> ClientState
-applyMoreDocumentsResult msgs reqSeq sentOffset result state
-    | reqSeq /= state.listRequestSeq = state
-    | otherwise = case result of
-        Right res ->
-            let existingIds :: Set DocumentId
-                existingIds = Set.fromList (map (.id) state.documentSummaries)
+applyMoreDocumentsResult msgs reqSeq sentOffset result state = case state.session of
+    SessionWorkspace mode ws
+        | reqSeq /= ws.listRequestSeq -> state
+        | otherwise -> case result of
+            Right res ->
+                let dev :: DeviceState
+                    dev = state.device
 
-                appended :: [DocumentSummary]
-                appended = filter (\ item -> not (Set.member item.id existingIds)) res.documents
+                    existingIds :: Set DocumentId
+                    existingIds = Set.fromList (map (.id) ws.documentSummaries)
 
-                nextError :: Maybe Text
-                nextError = case state.connectionStatus of
-                    ConnError{} -> state.lastError
-                    _           -> Nothing
-                localCount :: Int
-                localCount = length (filter (isLocalDocumentId . (.id)) state.documentSummaries)
+                    appended :: [DocumentSummary]
+                    appended = filter (\ item -> not (Set.member item.id existingIds)) res.documents
 
-                nextServerOffset :: Int
-                nextServerOffset =
-                    if null res.documents
-                        then nonNegativeIntValue res.total
-                        else sentOffset + length res.documents
-            in  state
-                    { documentSummaries      = sortDocumentSummaries state.filterState.sortOrder (state.documentSummaries <> appended)
-                    , savedSearch = state.savedSearch { listSearchMatches      = Map.union res.searchMatches state.savedSearch.listSearchMatches }
-                    , totalDocuments         = nonNegativeIntValue res.total + localCount
-                    , serverListOffset       = nextServerOffset
-                    , isLoadingMoreDocuments = False
-                    , isServingOfflineCache  = False
-                    , networkStatus          = NetworkOnline
-                    , lastError              = nextError
+                    nextError :: Maybe Text
+                    nextError = case dev.connectionStatus of
+                        ConnError{} -> dev.lastError
+                        _           -> Nothing
+
+                    localCount :: Int
+                    localCount = length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)
+
+                    nextServerOffset :: Int
+                    nextServerOffset =
+                        if null res.documents
+                            then nonNegativeIntValue res.total
+                            else sentOffset + length res.documents
+                in  ClientState
+                        { device = dev
+                            { networkStatus = NetworkOnline
+                            , lastError     = nextError
+                            }
+                        , session = SessionWorkspace mode ws
+                            { documentSummaries      = sortDocumentSummaries ws.filterState.sortOrder (ws.documentSummaries <> appended)
+                            , savedSearch            = ws.savedSearch { listSearchMatches = Map.union res.searchMatches ws.savedSearch.listSearchMatches }
+                            , totalDocuments         = nonNegativeIntValue res.total + localCount
+                            , serverListOffset       = nextServerOffset
+                            , isLoadingMoreDocuments = False
+                            , isServingOfflineCache  = False
+                            }
+                        }
+            Left err ->
+                ClientState
+                    { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                    , session = SessionWorkspace mode ws { isLoadingMoreDocuments = False }
                     }
-        Left err ->
-            state
-                { isLoadingMoreDocuments = False
-                , lastError              = Just (formatApiClientError msgs err)
-                }
+    _ -> state
 
 -- | タグ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存タグ・件数を維持する。
 applyTagsResult :: Either ApiClientError TagListResponse -> ClientState -> ClientState
-applyTagsResult (Right res) state =
-    state
-        { availableTags      = res.tags
-        , availableTagCounts = Map.fromList [ (entry.tag, nonNegativeIntValue entry.count) | entry <- res.tagCounts ]
-        }
-applyTagsResult (Left _) state = state
+applyTagsResult (Right res) = modifyWorkspace $ \ ws -> ws
+    { availableTags      = res.tags
+    , availableTagCounts = Map.fromList [ (entry.tag, nonNegativeIntValue entry.count) | entry <- res.tagCounts ]
+    }
+applyTagsResult (Left _) = id
 
 -- | フォルダ一覧応答を反映する。失敗時は一覧表示を阻害しないよう既存フォルダおよび件数を維持する。
 applyFoldersResult :: Either ApiClientError FolderListResponse -> ClientState -> ClientState
-applyFoldersResult (Right res) state = state
+applyFoldersResult (Right res) = modifyWorkspace $ \ ws -> ws
     { availableFolders     = res.folders
     , folderCountsResponse = res
     }
-applyFoldersResult (Left _) state = state
+applyFoldersResult (Left _) = id
 
 -- | IndexedDB ドラフト一覧読み込み結果をクライアント状態へ純粋に反映する。
--- マルチユーザー分離を保証するため、現在認証済みユーザー ('currentUserId') と 'ownerId' が
+-- マルチユーザー分離を保証するため、現在認証済みユーザーと 'ownerId' が
 -- 一致するドラフトのみを採用し、他ユーザーおよび所有者未記録のレガシードラフトは無視する。
 applyDraftsLoaded :: UiMessages -> Either Text [StoredDraft] -> ClientState -> ClientState
 applyDraftsLoaded _ (Left errMsg) state =
-    state { draftSyncState = DraftSyncFailed errMsg }
-applyDraftsLoaded msgs (Right drafts) state = case currentUserId state of
-    Nothing -> state
-    Just uid ->
-        let ownedDrafts :: [StoredDraft]
+    modifyWorkspace (\ ws -> ws { draftSyncState = DraftSyncFailed errMsg }) state
+applyDraftsLoaded msgs (Right drafts) state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            ownedDrafts :: [StoredDraft]
             ownedDrafts = filterDraftsForOwner uid drafts
 
             loadedMap :: Map DocumentId StoredDraft
             loadedMap = Map.fromList [ (sd.docId, sd) | sd <- ownedDrafts ]
 
             mergedMap :: Map DocumentId StoredDraft
-            mergedMap = Map.union state.storedDrafts loadedMap
+            mergedMap = Map.union ws.storedDrafts loadedMap
 
             baseState :: ClientState
-            baseState = state { storedDrafts = mergedMap }
-        in  case state.selectedDocument of
-                Just doc | not (isCurrentDocumentDirty state || isDraftDirty doc state.draft) ->
-                    case reconcileDocumentWithDraft doc (Map.lookup doc.id mergedMap) of
-                        NoLocalDraft -> baseState
-                        RedundantLocalDraft ->
-                            baseState { storedDrafts = Map.delete doc.id mergedMap }
-                        RestoreLocalDraft sd ->
-                            setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags baseState
-                                { draft              = editorDraftFromStored sd
-                                , editorSyncVersion  = baseState.editorSyncVersion + 1
-                                , editorStats        = computeTextStats (toText sd.body)
-                                , editorViewMode          = normalizeViewMode sd.format baseState.editorViewMode
-                                , splitFallbackSuppressed = baseState.splitFallbackSuppressed
-                                , draftSyncState          = DraftSyncSaved sd.savedAt
-                                , restoredDraftDocId = Just doc.id
-                                , staleDraftPrompt   = Nothing
-                                }
-                        PromptStaleLocalDraft sd ->
-                            baseState { staleDraftPrompt = Just sd }
+            baseState = state { session = SessionWorkspace mode ws { storedDrafts = mergedMap } }
+        in  case ws.activeEditor of
+                Just ed | not (isCurrentDocumentDirty state || isDraftDirty ed.selectedDoc ed.draft) ->
+                    let doc :: Document
+                        doc = ed.selectedDoc
+                    in  case reconcileDocumentWithDraft doc (Map.lookup doc.id mergedMap) of
+                            NoLocalDraft -> baseState
+                            RedundantLocalDraft ->
+                                modifyWorkspace (\ w -> w { storedDrafts = Map.delete doc.id mergedMap }) baseState
+                            RestoreLocalDraft sd ->
+                                setAutoDismissNotice msgs.noticeDraftRestored
+                                    $ syncAllDirtyFlags
+                                    $ modifyWorkspaceWithDevice
+                                        (\ d w ->
+                                            ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                            , w
+                                                { activeEditor = fmap
+                                                    (\ curEd -> curEd
+                                                        { draft       = editorDraftFromStored sd
+                                                        , editorStats = computeTextStats (toText sd.body)
+                                                        }
+                                                    )
+                                                    w.activeEditor
+                                                , editorViewMode          = normalizeViewMode sd.format w.editorViewMode
+                                                , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                                , draftSyncState          = DraftSyncSaved sd.savedAt
+                                                , restoredDraftDocId      = Just doc.id
+                                                , staleDraftPrompt        = Nothing
+                                                }
+                                            )
+                                        )
+                                        baseState
+                            PromptStaleLocalDraft sd ->
+                                modifyWorkspace (\ w -> w { staleDraftPrompt = Just sd }) baseState
                 _ -> baseState
+    _ -> state
 
 -- | IndexedDB ブリッジからの非同期退避イベントをクライアント状態へ反映する。
 applyDraftStorageEvent :: DraftStorageEvent -> ClientState -> ClientState
-applyDraftStorageEvent evt state = case currentUserProfile state of
-    Just _ -> case evt of
+applyDraftStorageEvent evt state = case state.session of
+    SessionWorkspace mode ws -> case evt of
         DraftEvtSaved docId ts ->
             let nextStored :: Map DocumentId StoredDraft
-                nextStored = Map.adjust (\ sd -> sd { savedAt = ts }) docId state.storedDrafts
+                nextStored = Map.adjust (\ sd -> sd { savedAt = ts }) docId ws.storedDrafts
 
                 isSelectedDirty :: Bool
                 isSelectedDirty =
-                    fmap (.id) state.selectedDocument == Just docId
+                    selectedDocId state == Just docId
                         && isCurrentDocumentDirty state
-                        && state.draftSyncState /= DraftSyncIdle
+                        && ws.draftSyncState /= DraftSyncIdle
             in  state
-                    { storedDrafts   = nextStored
-                    , draftSyncState = if isSelectedDirty then DraftSyncSaved ts else state.draftSyncState
+                    { session = SessionWorkspace mode ws
+                        { storedDrafts   = nextStored
+                        , draftSyncState = if isSelectedDirty then DraftSyncSaved ts else ws.draftSyncState
+                        }
                     }
         DraftEvtSaveFailed mDocId errMsg ->
             let matchesSelected :: Bool
                 matchesSelected = case mDocId of
-                    Nothing    -> isJust state.selectedDocument
-                    Just docId -> fmap (.id) state.selectedDocument == Just docId
+                    Nothing    -> isJust ws.activeEditor
+                    Just docId -> selectedDocId state == Just docId
             in  if matchesSelected
-                    then state { draftSyncState = DraftSyncFailed errMsg }
+                    then state { session = SessionWorkspace mode ws { draftSyncState = DraftSyncFailed errMsg } }
                     else state
-    Nothing -> state
+    _ -> state
 
 -- | IndexedDB のオフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果を状態へ純粋に反映する。
--- マルチユーザー分離を保証するため、現在認証済みユーザー ('currentUserId') と 'ownerId' が一致するレコードのみを採用する。
+-- マルチユーザー分離を保証するため、現在認証済みユーザーと 'ownerId' が一致するレコードのみを採用する。
 applyOfflineStoreLoaded ::
        Either Text [CachedDocument]
     -> Either Text [PendingSyncSave]
     -> Either Text [SyncConflict]
     -> ClientState
     -> ClientState
-applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId state of
-    Nothing  -> state
-    Just uid ->
-        let loadedCached :: Map DocumentId CachedDocument
+applyOfflineStoreLoaded eCached ePending eConflicts state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            loadedCached :: Map DocumentId CachedDocument
             loadedCached = case eCached of
                 Left _   -> Map.empty
                 Right xs -> Map.fromList [ (cd.document.id, cd) | cd <- xs, cd.ownerId == uid ]
@@ -1058,31 +1158,35 @@ applyOfflineStoreLoaded eCached ePending eConflicts state = case currentUserId s
                 Right xs -> Map.fromList [ (sc.docId, sc) | sc <- xs, sc.ownerId == uid ]
 
             nextSummaries :: Map DocumentId CachedDocumentSummary
-            nextSummaries = Map.union state.cachedDocSummaries (Map.map toCachedDocumentSummary loadedCached)
+            nextSummaries = Map.union ws.cachedDocSummaries (Map.map toCachedDocumentSummary loadedCached)
 
             useCachedFacets :: Bool
             useCachedFacets =
-                state.isServingOfflineCache
-                    || state.networkStatus == NetworkOffline
-                    || isNothing (currentAuthSession state)
+                ws.isServingOfflineCache
+                    || state.device.networkStatus == NetworkOffline
+                    || isNothing (authModeSession mode)
 
             cachedTagCounts :: Map Tag Int
-            cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status nextSummaries
+            cachedTagCounts = collectCachedTagCountsByStatus uid ws.filterState.status nextSummaries
 
             cachedTags :: [Tag]
-            cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
+            cachedTags = collectCachedTagsByStatus uid ws.filterState.status nextSummaries
+
             cachedFolderRes :: FolderListResponse
-            cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
+            cachedFolderRes = collectFolderListFromSummaries uid ws.filterState.status nextSummaries
         in  state
-                { cachedDocuments      = Map.union state.cachedDocuments loadedCached
-                , cachedDocSummaries   = nextSummaries
-                , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
-                , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
-                , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                , folderCountsResponse = if useCachedFacets || nonNegativeIntValue state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
-                , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
-                , syncConflicts        = Map.union state.syncConflicts loadedConflicts
+                { session = SessionWorkspace mode ws
+                    { cachedDocLru         = lruUnionMissing ws.cachedDocLru loadedCached
+                    , cachedDocSummaries   = nextSummaries
+                    , availableTags        = if useCachedFacets || null ws.availableTags then cachedTags else ws.availableTags
+                    , availableTagCounts   = if useCachedFacets || Map.null ws.availableTagCounts then cachedTagCounts else ws.availableTagCounts
+                    , availableFolders     = if useCachedFacets || null ws.availableFolders then cachedFolderRes.folders else ws.availableFolders
+                    , folderCountsResponse = if useCachedFacets || nonNegativeIntValue ws.folderCountsResponse.totalCount == 0 then cachedFolderRes else ws.folderCountsResponse
+                    , pendingSaves         = mergeLoadedPendingSaves ws.pendingSaves loadedPending
+                    , syncConflicts        = Map.union ws.syncConflicts loadedConflicts
+                    }
                 }
+    _ -> state
 
 -- | 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果を状態へ反映する。
 -- 本文をメモリに展開しないため、32-bit Wasm 環境でも多数の大規模文書を安全に起動できる。
@@ -1092,10 +1196,12 @@ applyOfflineSummariesLoaded ::
     -> Either Text [SyncConflict]
     -> ClientState
     -> ClientState
-applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentUserId state of
-    Nothing  -> state
-    Just uid ->
-        let loadedSummaries :: Map DocumentId CachedDocumentSummary
+applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case state.session of
+    SessionWorkspace mode ws ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            loadedSummaries :: Map DocumentId CachedDocumentSummary
             loadedSummaries = case eSummaries of
                 Left _   -> Map.empty
                 Right xs -> Map.fromList [ (cs.summary.id, cs) | cs <- xs, cs.ownerId == uid ]
@@ -1111,36 +1217,38 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case currentU
                 Right xs -> Map.fromList [ (sc.docId, sc) | sc <- xs, sc.ownerId == uid ]
 
             nextSummaries :: Map DocumentId CachedDocumentSummary
-            nextSummaries = Map.union state.cachedDocSummaries loadedSummaries
+            nextSummaries = Map.union ws.cachedDocSummaries loadedSummaries
 
             useCachedFacets :: Bool
             useCachedFacets =
-                state.isServingOfflineCache
-                    || state.networkStatus == NetworkOffline
-                    || isNothing (currentAuthSession state)
+                ws.isServingOfflineCache
+                    || state.device.networkStatus == NetworkOffline
+                    || isNothing (authModeSession mode)
 
             cachedTagCounts :: Map Tag Int
-            cachedTagCounts = collectCachedTagCountsByStatus uid state.filterState.status nextSummaries
+            cachedTagCounts = collectCachedTagCountsByStatus uid ws.filterState.status nextSummaries
 
             cachedTags :: [Tag]
-            cachedTags = collectCachedTagsByStatus uid state.filterState.status nextSummaries
+            cachedTags = collectCachedTagsByStatus uid ws.filterState.status nextSummaries
+
             cachedFolderRes :: FolderListResponse
-            cachedFolderRes = collectFolderListFromSummaries uid state.filterState.status nextSummaries
+            cachedFolderRes = collectFolderListFromSummaries uid ws.filterState.status nextSummaries
         in  state
-                { cachedDocSummaries   = nextSummaries
-                , availableTags        = if useCachedFacets || null state.availableTags then cachedTags else state.availableTags
-                , availableTagCounts   = if useCachedFacets || Map.null state.availableTagCounts then cachedTagCounts else state.availableTagCounts
-                , availableFolders     = if useCachedFacets || null state.availableFolders then cachedFolderRes.folders else state.availableFolders
-                , folderCountsResponse = if useCachedFacets || nonNegativeIntValue state.folderCountsResponse.totalCount == 0 then cachedFolderRes else state.folderCountsResponse
-                , pendingSaves         = mergeLoadedPendingSaves state.pendingSaves loadedPending
-                , syncConflicts        = Map.union state.syncConflicts loadedConflicts
+                { session = SessionWorkspace mode ws
+                    { cachedDocSummaries   = nextSummaries
+                    , availableTags        = if useCachedFacets || null ws.availableTags then cachedTags else ws.availableTags
+                    , availableTagCounts   = if useCachedFacets || Map.null ws.availableTagCounts then cachedTagCounts else ws.availableTagCounts
+                    , availableFolders     = if useCachedFacets || null ws.availableFolders then cachedFolderRes.folders else ws.availableFolders
+                    , folderCountsResponse = if useCachedFacets || nonNegativeIntValue ws.folderCountsResponse.totalCount == 0 then cachedFolderRes else ws.folderCountsResponse
+                    , pendingSaves         = mergeLoadedPendingSaves ws.pendingSaves loadedPending
+                    , syncConflicts        = Map.union ws.syncConflicts loadedConflicts
+                    }
                 }
+    _ -> state
 
 -- | ブラウザのオンライン / オフライン状態変化を状態へ純粋に反映する。
 applyNetworkStatusChanged :: NetworkStatus -> ClientState -> ClientState
-applyNetworkStatusChanged nextStatus state = state
-    { networkStatus = nextStatus
-    }
+applyNetworkStatusChanged nextStatus = modifyDevice (\ d -> d { networkStatus = nextStatus })
 
 -- | 単一文書取得応答を反映する。より新しい選択要求が発生済みの古い応答は無視する。
 -- ローカル IndexedDB に未保存ドラフトが存在する場合は 'reconcileDocumentWithDraft' に従って復元または警告提示する。
@@ -1150,232 +1258,165 @@ applyDocumentLoaded ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyDocumentLoaded msgs reqId result state
-    | state.openingDocumentId /= Just reqId = state
-    | otherwise = case result of
-        Right doc ->
-            let nextRecent :: [DocumentId]
-                nextRecent =
-                    if isTrashed doc
-                        then removeMruItem doc.id state.quickPalette.recentDocIds
-                        else recordMruItem maxRecentDocuments doc.id state.quickPalette.recentDocIds
+applyDocumentLoaded msgs reqId result state = case state.session of
+    SessionWorkspace mode ws
+        | ws.openingDocumentId /= Just reqId -> state
+        | otherwise ->
+            let dev :: DeviceState
+                dev = state.device
+            in  case result of
+                    Right doc ->
+                        let nextRecent :: [DocumentId]
+                            nextRecent =
+                                if isTrashed doc
+                                    then removeMruItem doc.id ws.quickPalette.recentDocIds
+                                    else recordMruItem maxRecentDocuments doc.id ws.quickPalette.recentDocIds
 
-                isNarrow :: Bool
-                isNarrow = state.isNarrowViewport || state.isCompactViewport
+                            isNarrow :: Bool
+                            isNarrow = dev.isNarrowViewport || dev.isCompactViewport
 
-                resolveForFormat :: DocumentFormat -> (EditorViewMode, Bool, SearchPanelState)
-                resolveForFormat fmt =
-                    let (mode, splitSuppressed) =
-                            resolveDocumentViewMode state.displaySettings isNarrow state.docViewModes doc.id fmt
-                        nextSearch :: SearchPanelState
-                        nextSearch =
-                            if mode == ModePreview
-                                then state.searchPanel { showReplace = False }
-                                else state.searchPanel
-                    in  (mode, splitSuppressed, nextSearch)
-            in  syncPreviewSearchStatus Nothing $ invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id state.storedDrafts) of
-                RestoreLocalDraft sd ->
-                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat sd.format
-                    in  setAutoDismissNotice msgs.noticeDraftRestored $ syncAllDirtyFlags state
-                        { openingDocumentId       = Nothing
-                        , autoOpeningDraftId      = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode      = Nothing
-                            , openingFromDeepLink     = False
-                            }
-                        , selectedDocument        = Just doc
-                        , quickPalette = state.quickPalette
-                            { recentDocIds            = nextRecent
-                            , commandPaletteOpen      = False
-                            , commandPaletteQuery     = ""
-                            , paletteActiveIndex      = 0
-                            }
-                        , draft                   = editorDraftFromStored sd
-                        , draftSyncState          = DraftSyncSaved sd.savedAt
-                        , restoredDraftDocId      = Just doc.id
-                        , staleDraftPrompt        = Nothing
-                        , editorSyncVersion       = state.editorSyncVersion + 1
-                        , editorStats             = computeTextStats (toText sd.body)
-                        , editorViewMode          = nextMode
-                        , splitFallbackSuppressed = nextSplitSuppressed
-                        , searchPanel             = nextSearch
-                        , canUndo                 = False
-                        , canRedo                 = False
-                        , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
-                        , extRuntime = state.extRuntime
-                            { lintDiagnostics         = []
-                            , lastLintCommand         = Nothing
-                            , extParamPrompt          = Nothing
-                            }
-                        , exportModalOpen         = False
-                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane              = PaneEditor
-                        , lastError               = Nothing
-                        }
-                PromptStaleLocalDraft sd ->
-                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
-                    in  clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId       = Nothing
-                        , autoOpeningDraftId      = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode      = Nothing
-                            , openingFromDeepLink     = False
-                            }
-                        , selectedDocument        = Just doc
-                        , quickPalette = state.quickPalette
-                            { recentDocIds            = nextRecent
-                            , commandPaletteOpen      = False
-                            , commandPaletteQuery     = ""
-                            , paletteActiveIndex      = 0
-                            }
-                        , draft                   = draftFromDocument doc
-                        , draftSyncState          = DraftSyncIdle
-                        , restoredDraftDocId      = Nothing
-                        , staleDraftPrompt        = Just sd
-                        , editorSyncVersion       = state.editorSyncVersion + 1
-                        , editorStats             = computeTextStats (toText doc.body)
-                        , editorViewMode          = nextMode
-                        , splitFallbackSuppressed = nextSplitSuppressed
-                        , searchPanel             = nextSearch
-                        , canUndo                 = False
-                        , canRedo                 = False
-                        , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
-                        , extRuntime = state.extRuntime
-                            { lintDiagnostics         = []
-                            , lastLintCommand         = Nothing
-                            , extParamPrompt          = Nothing
-                            }
-                        , exportModalOpen         = False
-                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane              = PaneEditor
-                        , lastError               = Nothing
-                        }
-                RedundantLocalDraft ->
-                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
-                    in  clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId       = Nothing
-                        , autoOpeningDraftId      = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode      = Nothing
-                            , openingFromDeepLink     = False
-                            }
-                        , selectedDocument        = Just doc
-                        , quickPalette = state.quickPalette
-                            { recentDocIds            = nextRecent
-                            , commandPaletteOpen      = False
-                            , commandPaletteQuery     = ""
-                            , paletteActiveIndex      = 0
-                            }
-                        , draft                   = draftFromDocument doc
-                        , storedDrafts            = Map.delete doc.id state.storedDrafts
-                        , draftSyncState          = DraftSyncIdle
-                        , restoredDraftDocId      = Nothing
-                        , staleDraftPrompt        = Nothing
-                        , editorSyncVersion       = state.editorSyncVersion + 1
-                        , editorStats             = computeTextStats (toText doc.body)
-                        , editorViewMode          = nextMode
-                        , splitFallbackSuppressed = nextSplitSuppressed
-                        , searchPanel             = nextSearch
-                        , canUndo                 = False
-                        , canRedo                 = False
-                        , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
-                        , extRuntime = state.extRuntime
-                            { lintDiagnostics         = []
-                            , lastLintCommand         = Nothing
-                            , extParamPrompt          = Nothing
-                            }
-                        , exportModalOpen         = False
-                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane              = PaneEditor
-                        , lastError               = Nothing
-                        }
-                NoLocalDraft ->
-                    let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat doc.format
-                    in  clearAutoDismissNotice $ clearDirtyFlags state
-                        { openingDocumentId       = Nothing
-                        , autoOpeningDraftId      = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode      = Nothing
-                            , openingFromDeepLink     = False
-                            }
-                        , selectedDocument        = Just doc
-                        , quickPalette = state.quickPalette
-                            { recentDocIds            = nextRecent
-                            , commandPaletteOpen      = False
-                            , commandPaletteQuery     = ""
-                            , paletteActiveIndex      = 0
-                            }
-                        , draft                   = draftFromDocument doc
-                        , draftSyncState          = DraftSyncIdle
-                        , restoredDraftDocId      = Nothing
-                        , staleDraftPrompt        = Nothing
-                        , editorSyncVersion       = state.editorSyncVersion + 1
-                        , editorStats             = computeTextStats (toText doc.body)
-                        , editorViewMode          = nextMode
-                        , splitFallbackSuppressed = nextSplitSuppressed
-                        , searchPanel             = nextSearch
-                        , canUndo                 = False
-                        , canRedo                 = False
-                        , revisionHistory         = resetRevisionHistory state.revisionHistory
-                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
-                        , extRuntime = state.extRuntime
-                            { lintDiagnostics         = []
-                            , lastLintCommand         = Nothing
-                            , extParamPrompt          = Nothing
-                            }
-                        , exportModalOpen         = False
-                        , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
-                        , mobilePane              = PaneEditor
-                        , lastError               = Nothing
-                        }
-        Left err ->
-            let wasAutoOpen :: Bool
-                wasAutoOpen = state.autoOpeningDraftId == Just reqId
+                            resolveForFormat :: DocumentFormat -> (EditorViewMode, Bool, SearchPanelState)
+                            resolveForFormat fmt =
+                                let (vMode, splitSuppressed) =
+                                        resolveDocumentViewMode dev.displaySettings isNarrow ws.docViewModes doc.id fmt
+                                    nextSearch :: SearchPanelState
+                                    nextSearch =
+                                        if vMode == ModePreview
+                                            then ws.searchPanel { showReplace = False }
+                                            else ws.searchPanel
+                                in  (vMode, splitSuppressed, nextSearch)
 
-                wasDeepLink :: Bool
-                wasDeepLink = state.routing.openingFromDeepLink
+                            baseOpened ::
+                                   DocumentFormat
+                                -> ActiveEditor
+                                -> Map DocumentId StoredDraft
+                                -> DraftSyncState
+                                -> Maybe DocumentId
+                                -> Maybe StoredDraft
+                                -> ClientState
+                            baseOpened fmt nextEd nextDrafts nextSync nextRestored nextStale =
+                                let (nextMode, nextSplitSuppressed, nextSearch) = resolveForFormat fmt
+                                in  ClientState
+                                        { device = dev
+                                            { routing = dev.routing
+                                                { openingHistoryMode  = Nothing
+                                                , openingFromDeepLink = False
+                                                }
+                                            , editorSyncVersion = dev.editorSyncVersion + 1
+                                            , lastError         = Nothing
+                                            }
+                                        , session = SessionWorkspace mode ws
+                                            { openingDocumentId       = Nothing
+                                            , autoOpeningDraftId      = Nothing
+                                            , activeEditor            = Just nextEd
+                                            , quickPalette            = ws.quickPalette
+                                                { recentDocIds        = nextRecent
+                                                , commandPaletteQuery = ""
+                                                , paletteActiveIndex  = 0
+                                                }
+                                            , storedDrafts            = nextDrafts
+                                            , draftSyncState          = nextSync
+                                            , restoredDraftDocId      = nextRestored
+                                            , staleDraftPrompt        = nextStale
+                                            , editorViewMode          = nextMode
+                                            , splitFallbackSuppressed = nextSplitSuppressed
+                                            , searchPanel             = nextSearch
+                                            , revisionHistory         = resetRevisionHistory ws.revisionHistory
+                                            , inspectorTab            = if ws.inspectorTab == Just InspectorDiagnostics then Nothing else ws.inspectorTab
+                                            , extRuntime              = ws.extRuntime
+                                                { lintDiagnostics = []
+                                                , lastLintCommand = Nothing
+                                                }
+                                            , mobilePane              = PaneEditor
+                                            }
+                                        }
+                                        & closeDiffBeforeSaveModal
+                                        & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || m == ModalSettings SettingsTabExtensions || isExtParamPromptModal m)
+                        in  syncPreviewSearchStatus Nothing $ invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id ws.storedDrafts) of
+                                RestoreLocalDraft sd ->
+                                    setAutoDismissNotice msgs.noticeDraftRestored
+                                        $ syncAllDirtyFlags
+                                        $ baseOpened
+                                            sd.format
+                                            (mkActiveEditor doc (editorDraftFromStored sd) (computeTextStats (toText sd.body)))
+                                            ws.storedDrafts
+                                            (DraftSyncSaved sd.savedAt)
+                                            (Just doc.id)
+                                            Nothing
+                                PromptStaleLocalDraft sd ->
+                                    clearAutoDismissNotice $ baseOpened
+                                        doc.format
+                                        (mkCleanActiveEditor doc)
+                                        ws.storedDrafts
+                                        DraftSyncIdle
+                                        Nothing
+                                        (Just sd)
+                                RedundantLocalDraft ->
+                                    clearAutoDismissNotice $ baseOpened
+                                        doc.format
+                                        (mkCleanActiveEditor doc)
+                                        (Map.delete doc.id ws.storedDrafts)
+                                        DraftSyncIdle
+                                        Nothing
+                                        Nothing
+                                NoLocalDraft ->
+                                    clearAutoDismissNotice $ baseOpened
+                                        doc.format
+                                        (mkCleanActiveEditor doc)
+                                        ws.storedDrafts
+                                        DraftSyncIdle
+                                        Nothing
+                                        Nothing
+                    Left err ->
+                        let wasAutoOpen :: Bool
+                            wasAutoOpen = ws.autoOpeningDraftId == Just reqId
 
-                mOrphan :: Maybe StoredDraft
-                mOrphan =
-                    if isNotFoundError err
-                        then Map.lookup reqId state.storedDrafts
-                        else Nothing
+                            wasDeepLink :: Bool
+                            wasDeepLink = dev.routing.openingFromDeepLink
 
-                errMessage :: Text
-                errMessage
-                    | wasDeepLink && isNotFoundError err = msgs.errDeepLinkUnavailable
-                    | otherwise                          = formatApiClientError msgs err
-            in  case mOrphan of
-                    Just sd -> state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode  = Nothing
-                            , openingFromDeepLink = False
-                            }
-                        , savedSearch = state.savedSearch { pendingSearchJump   = Nothing }
-                        , mobilePane          = PaneList
-                        , orphanedDrafts      = Map.insert reqId sd state.orphanedDrafts
-                        , lastError           = if wasAutoOpen then Nothing else Just errMessage
-                        }
-                    Nothing -> state
-                        { openingDocumentId   = Nothing
-                        , autoOpeningDraftId  = Nothing
-                        , routing = state.routing
-                            { openingHistoryMode  = Nothing
-                            , openingFromDeepLink = False
-                            }
-                        , savedSearch = state.savedSearch { pendingSearchJump   = Nothing }
-                        , mobilePane          = if wasAutoOpen || wasDeepLink then PaneList else state.mobilePane
-                        , lastError           = Just errMessage
-                        }
+                            mOrphan :: Maybe StoredDraft
+                            mOrphan =
+                                if isNotFoundError err
+                                    then Map.lookup reqId ws.storedDrafts
+                                    else Nothing
+
+                            errMessage :: Text
+                            errMessage
+                                | wasDeepLink && isNotFoundError err = msgs.errDeepLinkUnavailable
+                                | otherwise                          = formatApiClientError msgs err
+
+                            nextRouting :: RoutingState
+                            nextRouting = dev.routing
+                                { openingHistoryMode  = Nothing
+                                , openingFromDeepLink = False
+                                }
+                        in  case mOrphan of
+                                Just sd -> ClientState
+                                    { device = dev
+                                        { routing   = nextRouting
+                                        , lastError = if wasAutoOpen then Nothing else Just errMessage
+                                        }
+                                    , session = SessionWorkspace mode ws
+                                        { openingDocumentId  = Nothing
+                                        , autoOpeningDraftId = Nothing
+                                        , savedSearch        = ws.savedSearch { pendingSearchJump = Nothing }
+                                        , mobilePane         = PaneList
+                                        , orphanedDrafts     = Map.insert reqId sd ws.orphanedDrafts
+                                        }
+                                    }
+                                Nothing -> ClientState
+                                    { device = dev
+                                        { routing   = nextRouting
+                                        , lastError = Just errMessage
+                                        }
+                                    , session = SessionWorkspace mode ws
+                                        { openingDocumentId  = Nothing
+                                        , autoOpeningDraftId = Nothing
+                                        , savedSearch        = ws.savedSearch { pendingSearchJump = Nothing }
+                                        , mobilePane         = if wasAutoOpen || wasDeepLink then PaneList else ws.mobilePane
+                                        }
+                                    }
+    _ -> state
 
 -- | 文書新規作成応答をクライアント状態へ純粋に反映する。
 applyDocumentCreated ::
@@ -1383,83 +1424,87 @@ applyDocumentCreated ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyDocumentCreated _ (Right doc) state =
-    let summary :: DocumentSummary
-        summary = toDocumentSummary doc
+applyDocumentCreated _ (Right doc) state = case state.session of
+    SessionWorkspace mode ws ->
+        let summary :: DocumentSummary
+            summary = toDocumentSummary doc
 
-        remaining :: [DocumentSummary]
-        remaining = filter (\ item -> item.id /= doc.id) state.documentSummaries
+            remaining :: [DocumentSummary]
+            remaining = filter (\ item -> item.id /= doc.id) ws.documentSummaries
 
-        isNewDoc :: Bool
-        isNewDoc = length remaining == length state.documentSummaries
+            isNewDoc :: Bool
+            isNewDoc = length remaining == length ws.documentSummaries
 
-        nextTotal :: Int
-        nextTotal =
-            if isNewDoc
-                then state.totalDocuments + 1
-                else state.totalDocuments
+            nextTotal :: Int
+            nextTotal =
+                if isNewDoc
+                    then ws.totalDocuments + 1
+                    else ws.totalDocuments
 
-        localCount :: Int
-        localCount = length (filter (isLocalDocumentId . (.id)) state.documentSummaries)
+            localCount :: Int
+            localCount = length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)
 
-        prevServerTotal :: Int
-        prevServerTotal = max 0 (state.totalDocuments - localCount)
+            prevServerTotal :: Int
+            prevServerTotal = max 0 (ws.totalDocuments - localCount)
 
-        -- 未読ページが残っている状態で非 UpdatedDesc/CreatedDesc ソート時に新規作成すると、
-        -- 新規文書はサーバ側の未読ページ末尾側に位置し得るため serverListOffset を進めない
-        -- (進めると 1 件スキップして取りこぼす)。全件読込済みか先頭挿入ソート時のみ +1 する。
-        nextServerOffset :: Int
-        nextServerOffset =
-            if isNewDoc
-                && not (isLocalDocumentId doc.id)
-                && (state.serverListOffset >= prevServerTotal
-                    || state.filterState.sortOrder == SortUpdatedDesc
-                    || state.filterState.sortOrder == SortCreatedDesc)
-                then state.serverListOffset + 1
-                else state.serverListOffset
-    in  invalidateOutlineCache $ clearDirtyFlags state
-            { documentSummaries       = sortDocumentSummaries state.filterState.sortOrder (summary : remaining)
-            , totalDocuments          = nextTotal
-            , serverListOffset        = nextServerOffset
-            , isCreatingDocument      = False
-            , openingDocumentId       = Nothing
-            , autoOpeningDraftId      = Nothing
-            , selectedDocument        = Just doc
-            , quickPalette = state.quickPalette
-                { recentDocIds            = recordMruItem maxRecentDocuments doc.id state.quickPalette.recentDocIds
-                , commandPaletteOpen      = False
-                , commandPaletteQuery     = ""
+            -- 未読ページが残っている状態で非 UpdatedDesc/CreatedDesc ソート時に新規作成すると、
+            -- 新規文書はサーバ側の未読ページ末尾側に位置し得るため serverListOffset を進めない
+            -- (進めると 1 件スキップして取りこぼす)。全件読込済みか先頭挿入ソート時のみ +1 する。
+            nextServerOffset :: Int
+            nextServerOffset =
+                if isNewDoc
+                    && not (isLocalDocumentId doc.id)
+                    && (ws.serverListOffset >= prevServerTotal
+                        || ws.filterState.sortOrder == SortUpdatedDesc
+                        || ws.filterState.sortOrder == SortCreatedDesc)
+                    then ws.serverListOffset + 1
+                    else ws.serverListOffset
+        in  invalidateOutlineCache ClientState
+                { device = state.device
+                    { editorSyncVersion = state.device.editorSyncVersion + 1
+                    , lastError         = Nothing
+                    , statusNotice      = Nothing
+                    }
+                , session = SessionWorkspace mode ws
+                    { documentSummaries       = sortDocumentSummaries ws.filterState.sortOrder (summary : remaining)
+                    , totalDocuments          = nextTotal
+                    , serverListOffset        = nextServerOffset
+                    , isCreatingDocument      = False
+                    , openingDocumentId       = Nothing
+                    , autoOpeningDraftId      = Nothing
+                    , activeEditor            = Just (mkCleanActiveEditor doc)
+                    , quickPalette            = ws.quickPalette
+                        { recentDocIds        = recordMruItem maxRecentDocuments doc.id ws.quickPalette.recentDocIds
+                        , commandPaletteQuery = ""
+                        }
+                    , draftSyncState          = DraftSyncIdle
+                    , restoredDraftDocId      = Nothing
+                    , staleDraftPrompt        = Nothing
+                    , editorViewMode          = ModeEdit
+                    , splitFallbackSuppressed = False
+                    , revisionHistory         = resetRevisionHistory ws.revisionHistory
+                    , inspectorTab            = if ws.inspectorTab == Just InspectorDiagnostics then Nothing else ws.inspectorTab
+                    , extRuntime              = ws.extRuntime
+                        { lintDiagnostics = []
+                        , lastLintCommand = Nothing
+                        }
+                    , mobilePane              = PaneEditor
+                    }
                 }
-            , draft                   = draftFromDocument doc
-            , draftSyncState          = DraftSyncIdle
-            , restoredDraftDocId      = Nothing
-            , staleDraftPrompt        = Nothing
-            , editorSyncVersion       = state.editorSyncVersion + 1
-            , editorStats             = computeTextStats (toText doc.body)
-            , editorViewMode          = ModeEdit
-            , splitFallbackSuppressed = False
-            , canUndo                 = False
-            , canRedo                 = False
-            , revisionHistory         = resetRevisionHistory state.revisionHistory
-            , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-            , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
-            , extRuntime = state.extRuntime
-                { lintDiagnostics         = []
-                , lastLintCommand         = Nothing
-                , extParamPrompt          = Nothing
-                }
-            , exportModalOpen         = False
-            , diffBeforeSave          = closeDiffBeforeSaveState state.diffBeforeSave
-            , mobilePane              = PaneEditor
-            , lastError               = Nothing
-            , statusNotice            = Nothing
-            }
+                & closeDiffBeforeSaveModal
+                & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || m == ModalSettings SettingsTabExtensions || isExtParamPromptModal m)
+    _ -> state
 applyDocumentCreated msgs (Left err) state =
-    state
-        { isCreatingDocument           = False
-        , pendingListReloadAfterCreate = False
-        , lastError                    = Just (formatApiClientError msgs err)
-        }
+    modifyWorkspaceWithDevice
+        (\ d ws ->
+            ( d { lastError = Just (formatApiClientError msgs err) }
+            , ws
+                { isCreatingDocument           = False
+                , pendingListReloadAfterCreate = False
+                }
+            )
+        )
+        state
 
 -- | 文書保存 (@PUT /api/documents/{id}@) の応答をクライアント状態へ反映する。
 -- 保存通信中にユーザーが追記したフィールドは 'mergeDraftAfterSave' で保持し、
@@ -1470,111 +1515,112 @@ applyDocumentSaved ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyDocumentSaved msgs savedId result state = case state.savingDocument of
-    Just (inFlightId, sentDraft)
-        | inFlightId == savedId -> case result of
-            Right doc ->
-                let summary :: DocumentSummary
-                    summary = toDocumentSummary doc
+applyDocumentSaved msgs savedId result state = case state.session of
+    SessionWorkspace mode ws -> case ws.activeSave of
+        Just saveOp
+            | saveOp.docId == savedId -> case result of
+                Right doc ->
+                    let sentDraft :: EditorDraft
+                        sentDraft = saveOp.sentDraft
 
-                    nextSummaries :: [DocumentSummary]
-                    nextSummaries = case state.filterState.status of
-                        StatusTrashed -> state.documentSummaries
-                        _             ->
-                            if any (\ item -> item.id == savedId || item.id == doc.id) state.documentSummaries
-                                then sortDocumentSummaries state.filterState.sortOrder (summary : filter (\ item -> item.id /= savedId && item.id /= doc.id) state.documentSummaries)
-                                else state.documentSummaries
+                        summary :: DocumentSummary
+                        summary = toDocumentSummary doc
 
-                    isSameSelected :: Bool
-                    isSameSelected =
-                        fmap (.id) state.selectedDocument == Just savedId
-                            || fmap (.id) state.selectedDocument == Just doc.id
+                        nextSummaries :: [DocumentSummary]
+                        nextSummaries = case ws.filterState.status of
+                            StatusTrashed -> ws.documentSummaries
+                            _             ->
+                                if any (\ item -> item.id == savedId || item.id == doc.id) ws.documentSummaries
+                                    then sortDocumentSummaries ws.filterState.sortOrder (summary : filter (\ item -> item.id /= savedId && item.id /= doc.id) ws.documentSummaries)
+                                    else ws.documentSummaries
 
-                    nextDraft :: EditorDraft
-                    nextDraft =
-                        if isSameSelected
-                            then mergeDraftAfterSave sentDraft (draftFromDocument doc) state.draft
-                            else state.draft
+                        isSameSelected :: Bool
+                        isSameSelected =
+                            selectedDocId state == Just savedId
+                                || selectedDocId state == Just doc.id
 
-                    stillDirty :: Bool
-                    stillDirty = isSameSelected && isDraftDirty doc nextDraft
-
-                    idChanged :: Bool
-                    idChanged = savedId /= doc.id
-
-                    nextStoredDrafts :: Map DocumentId StoredDraft
-                    nextStoredDrafts =
-                        let baseWithoutOld :: Map DocumentId StoredDraft
-                            baseWithoutOld = Map.delete savedId state.storedDrafts
-                        in  if isSameSelected
-                                then
-                                    if stillDirty
-                                        then baseWithoutOld
-                                        else Map.delete doc.id baseWithoutOld
-                                else case (idChanged, Map.lookup savedId state.storedDrafts) of
-                                    (True, Just oldDraft) ->
-                                        let migrated :: StoredDraft
-                                            migrated = StoredDraft
-                                                { docId         = doc.id
-                                                , ownerId       = oldDraft.ownerId
-                                                , titleInput    = oldDraft.titleInput
-                                                , body          = oldDraft.body
-                                                , format        = oldDraft.format
-                                                , folderInput   = oldDraft.folderInput
-                                                , tagsInput     = oldDraft.tagsInput
-                                                , baseUpdatedAt = doc.updatedAt
-                                                , savedAt       = oldDraft.savedAt
-                                                }
-                                        in  Map.insert doc.id migrated baseWithoutOld
-                                    _ -> Map.delete doc.id baseWithoutOld
-
-                    nextDraftSyncState :: DraftSyncState
-                    nextDraftSyncState
-                        | not isSameSelected = state.draftSyncState
-                        | stillDirty         = DraftSyncPending
-                        | otherwise          = DraftSyncIdle
-
-                    nextRestoredDocId :: Maybe DocumentId
-                    nextRestoredDocId
-                        | not isSameSelected = state.restoredDraftDocId
-                        | stillDirty         =
-                            if idChanged && state.restoredDraftDocId == Just savedId
-                                then Just doc.id
-                                else state.restoredDraftDocId
-                        | otherwise          = Nothing
-
-                    nextStalePrompt :: Maybe StoredDraft
-                    nextStalePrompt =
-                        if isSameSelected then Nothing else state.staleDraftPrompt
-                in  (if isSameSelected then syncDirtyFlagsKeepPending else id) state
-                        { savingDocument      = Nothing
-                        , savingBaseDocument  = Nothing
-                        , savingRevisionNote  = Nothing
-                        , savingSnapshotLabel = Nothing
-                        , documentSummaries   = nextSummaries
-                        , selectedDocument   = if isSameSelected then Just doc else state.selectedDocument
-                        , draft              = nextDraft
-                        , storedDrafts       = nextStoredDrafts
-                        , draftSyncState     = nextDraftSyncState
-                        , restoredDraftDocId = nextRestoredDocId
-                        , staleDraftPrompt   = nextStalePrompt
-                        , diffBeforeSave     =
+                        nextDraft :: EditorDraft
+                        nextDraft =
                             if isSameSelected
-                                then closeDiffBeforeSaveState state.diffBeforeSave
-                                else state.diffBeforeSave
-                        , connectionStatus   = ConnOnline
-                        , networkStatus      = NetworkOnline
-                        , lastError          = Nothing
+                                then mergeDraftAfterSave sentDraft (draftFromDocument doc) (activeDraftOrEmpty state)
+                                else activeDraftOrEmpty state
+
+                        stillDirty :: Bool
+                        stillDirty = isSameSelected && isDraftDirty doc nextDraft
+
+                        idChanged :: Bool
+                        idChanged = savedId /= doc.id
+
+                        nextStoredDrafts :: Map DocumentId StoredDraft
+                        nextStoredDrafts =
+                            let baseWithoutOld :: Map DocumentId StoredDraft
+                                baseWithoutOld = Map.delete savedId ws.storedDrafts
+                            in  if isSameSelected
+                                    then
+                                        if stillDirty
+                                            then baseWithoutOld
+                                            else Map.delete doc.id baseWithoutOld
+                                    else case (idChanged, Map.lookup savedId ws.storedDrafts) of
+                                        (True, Just oldDraft) ->
+                                            let migrated :: StoredDraft
+                                                migrated = StoredDraft
+                                                    { docId         = doc.id
+                                                    , ownerId       = oldDraft.ownerId
+                                                    , titleInput    = oldDraft.titleInput
+                                                    , body          = oldDraft.body
+                                                    , format        = oldDraft.format
+                                                    , folderInput   = oldDraft.folderInput
+                                                    , tagsInput     = oldDraft.tagsInput
+                                                    , baseUpdatedAt = doc.updatedAt
+                                                    , savedAt       = oldDraft.savedAt
+                                                    }
+                                            in  Map.insert doc.id migrated baseWithoutOld
+                                        _ -> Map.delete doc.id baseWithoutOld
+
+                        nextDraftSyncState :: DraftSyncState
+                        nextDraftSyncState
+                            | not isSameSelected = ws.draftSyncState
+                            | stillDirty         = DraftSyncPending
+                            | otherwise          = DraftSyncIdle
+
+                        nextRestoredDocId :: Maybe DocumentId
+                        nextRestoredDocId
+                            | not isSameSelected = ws.restoredDraftDocId
+                            | stillDirty         =
+                                if idChanged && ws.restoredDraftDocId == Just savedId
+                                    then Just doc.id
+                                    else ws.restoredDraftDocId
+                            | otherwise          = Nothing
+
+                        nextStalePrompt :: Maybe StoredDraft
+                        nextStalePrompt =
+                            if isSameSelected then Nothing else ws.staleDraftPrompt
+                    in  (if isSameSelected then syncDirtyFlagsKeepPending else id) ClientState
+                            { device = state.device
+                                { connectionStatus = ConnOnline
+                                , networkStatus    = NetworkOnline
+                                , lastError        = Nothing
+                                }
+                            , session = SessionWorkspace mode ws
+                                { activeSave         = Nothing
+                                , documentSummaries  = nextSummaries
+                                , activeEditor       = if isSameSelected
+                                    then fmap (\ ed -> ed { selectedDoc = doc, draft = nextDraft }) ws.activeEditor
+                                    else ws.activeEditor
+                                , storedDrafts       = nextStoredDrafts
+                                , draftSyncState     = nextDraftSyncState
+                                , restoredDraftDocId = nextRestoredDocId
+                                , staleDraftPrompt   = nextStalePrompt
+                                }
+                            }
+                            & (if isSameSelected then closeDiffBeforeSaveModal else id)
+                            & setAutoDismissNotice msgs.noticeSaved
+                Left err ->
+                    ClientState
+                        { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                        , session = SessionWorkspace mode ws { activeSave = Nothing }
                         }
-                        & setAutoDismissNotice msgs.noticeSaved
-            Left err ->
-                state
-                    { savingDocument      = Nothing
-                    , savingBaseDocument  = Nothing
-                    , savingRevisionNote  = Nothing
-                    , savingSnapshotLabel = Nothing
-                    , lastError           = Just (formatApiClientError msgs err)
-                    }
+        _ -> state
     _ -> state
 
 -- | ピン留め状態のみを置き換えた新しい 'Document' を返す (ゴミ箱内文書は変更しない)。
@@ -1590,28 +1636,29 @@ setSummaryPinned nextPinned summary = case summary.lifecycle of
 -- | 指定文書のピン留め状態を一覧・選択文書・キャッシュへ一貫反映し、現在のソート順（ピン優先）で再整列する。
 -- 編集中ドラフトやダーティ状態は一切変更しない。
 applyPinFlagToState :: DocumentId -> Bool -> ClientState -> ClientState
-applyPinFlagToState targetId nextPinned state =
+applyPinFlagToState targetId nextPinned = modifyWorkspace $ \ ws ->
     let nextSummaries :: [DocumentSummary]
         nextSummaries =
-            if any (\ item -> item.id == targetId) state.documentSummaries
-                then sortDocumentSummaries state.filterState.sortOrder
-                    (map (\ item -> if item.id == targetId then setSummaryPinned nextPinned item else item) state.documentSummaries)
-                else state.documentSummaries
+            if any (\ item -> item.id == targetId) ws.documentSummaries
+                then sortDocumentSummaries ws.filterState.sortOrder
+                    (map (\ item -> if item.id == targetId then setSummaryPinned nextPinned item else item) ws.documentSummaries)
+                else ws.documentSummaries
 
-        nextSelected :: Maybe Document
-        nextSelected = case state.selectedDocument of
-            Just sel | sel.id == targetId -> Just (setDocPinned nextPinned sel)
-            other                         -> other
+        nextEditor :: Maybe ActiveEditor
+        nextEditor = case ws.activeEditor of
+            Just ed | ed.selectedDoc.id == targetId ->
+                Just ed { selectedDoc = setDocPinned nextPinned ed.selectedDoc }
+            other -> other
 
-        nextCachedDocs :: Map DocumentId CachedDocument
-        nextCachedDocs = Map.adjust (\ cd -> cd { document = setDocPinned nextPinned cd.document }) targetId state.cachedDocuments
+        nextCachedDocs :: LruCache DocumentId CachedDocument
+        nextCachedDocs = lruAdjust (\ cd -> cd { document = setDocPinned nextPinned cd.document }) targetId ws.cachedDocLru
 
         nextCachedSummaries :: Map DocumentId CachedDocumentSummary
-        nextCachedSummaries = Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (setSummaryPinned nextPinned cs.summary) cs.cachedAt) targetId state.cachedDocSummaries
-    in  state
+        nextCachedSummaries = Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (setSummaryPinned nextPinned cs.summary) cs.cachedAt) targetId ws.cachedDocSummaries
+    in  ws
             { documentSummaries  = nextSummaries
-            , selectedDocument   = nextSelected
-            , cachedDocuments    = nextCachedDocs
+            , activeEditor       = nextEditor
+            , cachedDocLru       = nextCachedDocs
             , cachedDocSummaries = nextCachedSummaries
             }
 
@@ -1635,8 +1682,8 @@ applyDocumentPinned msgs targetId result state = case result of
                     else msgs.organizeUi.noticeDocumentUnpinned
 
             -- サーバ側ピン留めが確定したため、同文書の未同期編集キューに残っていた旧ピン指定をクリアして巻き戻りを防ぐ
-            nextPending :: Map DocumentId PendingSyncSave
-            nextPending = Map.adjust
+            updatePending :: Map DocumentId PendingSyncSave -> Map DocumentId PendingSyncSave
+            updatePending = Map.adjust
                 (\ ps -> PendingSyncSave
                     { docId         = ps.docId
                     , ownerId       = ps.ownerId
@@ -1656,22 +1703,31 @@ applyDocumentPinned msgs targetId result state = case result of
                     }
                 )
                 targetId
-                state.pendingSaves
 
             updated :: ClientState
-            updated = (applyPinFlagToState targetId nextPin state)
-                { pinningDocIds    = Set.delete targetId state.pinningDocIds
-                , pendingSaves     = nextPending
-                , connectionStatus = ConnOnline
-                , networkStatus    = NetworkOnline
-                , lastError        = Nothing
-                }
+            updated = modifyWorkspaceWithDevice
+                (\ d ws ->
+                    ( d
+                        { connectionStatus = ConnOnline
+                        , networkStatus    = NetworkOnline
+                        , lastError        = Nothing
+                        }
+                    , ws
+                        { pinningDocIds = Set.delete targetId ws.pinningDocIds
+                        , pendingSaves  = updatePending ws.pendingSaves
+                        }
+                    )
+                )
+                (applyPinFlagToState targetId nextPin state)
         in  setAutoDismissNotice noticeMsg updated
     Left err ->
-        state
-            { pinningDocIds = Set.delete targetId state.pinningDocIds
-            , lastError     = Just (formatApiClientError msgs err)
-            }
+        modifyWorkspaceWithDevice
+            (\ d ws ->
+                ( d { lastError = Just (formatApiClientError msgs err) }
+                , ws { pinningDocIds = Set.delete targetId ws.pinningDocIds }
+                )
+            )
+            state
 
 -- | 論理削除 (ゴミ箱移動) の応答をクライアント状態へ反映する。
 applyDocumentSoftDeleted ::
@@ -1680,65 +1736,64 @@ applyDocumentSoftDeleted ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyDocumentSoftDeleted msgs targetId result state = case result of
-    Right doc ->
-        let remaining :: [DocumentSummary]
-            remaining = filter (\ item -> item.id /= targetId) state.documentSummaries
+applyDocumentSoftDeleted msgs targetId result state = case state.session of
+    SessionWorkspace mode ws -> case result of
+        Right doc ->
+            let remaining :: [DocumentSummary]
+                remaining = filter (\ item -> item.id /= targetId) ws.documentSummaries
 
-            nextSummaries :: [DocumentSummary]
-            nextSummaries = case state.filterState.status of
-                StatusActive  -> remaining
-                StatusTrashed -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
-                StatusAll     -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
+                nextSummaries :: [DocumentSummary]
+                nextSummaries = case ws.filterState.status of
+                    StatusActive  -> remaining
+                    StatusTrashed -> sortDocumentSummaries ws.filterState.sortOrder (toDocumentSummary doc : remaining)
+                    StatusAll     -> sortDocumentSummaries ws.filterState.sortOrder (toDocumentSummary doc : remaining)
 
-            removedCount :: Int
-            removedCount = length state.documentSummaries - length remaining
+                removedCount :: Int
+                removedCount = length ws.documentSummaries - length remaining
 
-            nextTotal :: Int
-            nextTotal = case state.filterState.status of
-                StatusActive -> max 0 (state.totalDocuments - removedCount)
-                _            -> state.totalDocuments
+                nextTotal :: Int
+                nextTotal = case ws.filterState.status of
+                    StatusActive -> max 0 (ws.totalDocuments - removedCount)
+                    _            -> ws.totalDocuments
 
-            nextServerOffset :: Int
-            nextServerOffset = case state.filterState.status of
-                StatusActive | not (isLocalDocumentId targetId) ->
-                    max 0 (state.serverListOffset - removedCount)
-                _ -> state.serverListOffset
+                nextServerOffset :: Int
+                nextServerOffset = case ws.filterState.status of
+                    StatusActive | not (isLocalDocumentId targetId) ->
+                        max 0 (ws.serverListOffset - removedCount)
+                    _ -> ws.serverListOffset
 
-            wasSelected :: Bool
-            wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  (if wasSelected then clearDirtyFlags else id) state
-                { mutatingDocumentId = Nothing
-                , documentSummaries  = nextSummaries
-                , totalDocuments     = nextTotal
-                , serverListOffset   = nextServerOffset
-                , selectedDocument   = if wasSelected then Nothing else state.selectedDocument
-                , draft              = if wasSelected then emptyEditorDraft else state.draft
-                , storedDrafts       = Map.delete targetId state.storedDrafts
-                , quickPalette = state.quickPalette { recentDocIds       = removeMruItem targetId state.quickPalette.recentDocIds }
-                , draftSyncState     = if wasSelected then DraftSyncIdle else state.draftSyncState
-                , restoredDraftDocId = if wasSelected then Nothing else state.restoredDraftDocId
-                , staleDraftPrompt   = if wasSelected then Nothing else state.staleDraftPrompt
-                , editorStats        = if wasSelected then emptyEditorStats else state.editorStats
-                , canUndo             = not wasSelected && state.canUndo
-                , canRedo             = not wasSelected && state.canRedo
-                , revisionHistory     = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
-                , settingsModalTab    = if wasSelected && state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                , inspectorTab        = if wasSelected then Nothing else state.inspectorTab
-                , extRuntime = state.extRuntime
-                    { lintDiagnostics     = if wasSelected then [] else state.extRuntime.lintDiagnostics
-                    , extParamPrompt      = if wasSelected then Nothing else state.extRuntime.extParamPrompt
+                wasSelected :: Bool
+                wasSelected = selectedDocId state == Just targetId
+            in  ClientState
+                    { device  = state.device { lastError = Nothing }
+                    , session = SessionWorkspace mode ws
+                        { mutatingDocumentId = Nothing
+                        , documentSummaries  = nextSummaries
+                        , totalDocuments     = nextTotal
+                        , serverListOffset   = nextServerOffset
+                        , activeEditor       = if wasSelected then Nothing else ws.activeEditor
+                        , storedDrafts       = Map.delete targetId ws.storedDrafts
+                        , quickPalette       = ws.quickPalette { recentDocIds = removeMruItem targetId ws.quickPalette.recentDocIds }
+                        , draftSyncState     = if wasSelected then DraftSyncIdle else ws.draftSyncState
+                        , restoredDraftDocId = if wasSelected then Nothing else ws.restoredDraftDocId
+                        , staleDraftPrompt   = if wasSelected then Nothing else ws.staleDraftPrompt
+                        , revisionHistory    = if wasSelected then resetRevisionHistory ws.revisionHistory else ws.revisionHistory
+                        , searchPanel        = if wasSelected then emptySearchPanelState else ws.searchPanel
+                        , inspectorTab       = if wasSelected then Nothing else ws.inspectorTab
+                        , extRuntime         = ws.extRuntime
+                            { lintDiagnostics = if wasSelected then [] else ws.extRuntime.lintDiagnostics
+                            }
+                        , mobilePane         = if wasSelected then PaneList else ws.mobilePane
+                        }
                     }
-                , diffBeforeSave      = if wasSelected then closeDiffBeforeSaveState state.diffBeforeSave else state.diffBeforeSave
-                , mobilePane          = if wasSelected then PaneList else state.mobilePane
-                , lastError          = Nothing
+                    & (if wasSelected then closeDiffBeforeSaveModal . closeModalIf (\ m -> m == ModalSettings SettingsTabExtensions || m == ModalExport || isExtParamPromptModal m) else id)
+                    & setAutoDismissNotice msgs.noticeMovedToTrash
+        Left err ->
+            ClientState
+                { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                , session = SessionWorkspace mode ws { mutatingDocumentId = Nothing }
                 }
-                & setAutoDismissNotice msgs.noticeMovedToTrash
-    Left err ->
-        state
-            { mutatingDocumentId = Nothing
-            , lastError          = Just (formatApiClientError msgs err)
-            }
+    _ -> state
 
 -- | ゴミ箱からの復元応答をクライアント状態へ反映する。
 applyDocumentRestored ::
@@ -1747,49 +1802,56 @@ applyDocumentRestored ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyDocumentRestored msgs targetId result state = case result of
-    Right doc ->
-        let remaining :: [DocumentSummary]
-            remaining = filter (\ item -> item.id /= targetId) state.documentSummaries
+applyDocumentRestored msgs targetId result state = case state.session of
+    SessionWorkspace mode ws -> case result of
+        Right doc ->
+            let remaining :: [DocumentSummary]
+                remaining = filter (\ item -> item.id /= targetId) ws.documentSummaries
 
-            nextSummaries :: [DocumentSummary]
-            nextSummaries = case state.filterState.status of
-                StatusTrashed -> remaining
-                StatusActive  -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
-                StatusAll     -> sortDocumentSummaries state.filterState.sortOrder (toDocumentSummary doc : remaining)
+                nextSummaries :: [DocumentSummary]
+                nextSummaries = case ws.filterState.status of
+                    StatusTrashed -> remaining
+                    StatusActive  -> sortDocumentSummaries ws.filterState.sortOrder (toDocumentSummary doc : remaining)
+                    StatusAll     -> sortDocumentSummaries ws.filterState.sortOrder (toDocumentSummary doc : remaining)
 
-            removedCount :: Int
-            removedCount = length state.documentSummaries - length remaining
+                removedCount :: Int
+                removedCount = length ws.documentSummaries - length remaining
 
-            nextTotal :: Int
-            nextTotal = case state.filterState.status of
-                StatusTrashed -> max 0 (state.totalDocuments - removedCount)
-                _             -> state.totalDocuments
+                nextTotal :: Int
+                nextTotal = case ws.filterState.status of
+                    StatusTrashed -> max 0 (ws.totalDocuments - removedCount)
+                    _             -> ws.totalDocuments
 
-            nextServerOffset :: Int
-            nextServerOffset = case state.filterState.status of
-                StatusTrashed | not (isLocalDocumentId targetId) ->
-                    max 0 (state.serverListOffset - removedCount)
-                _ -> state.serverListOffset
+                nextServerOffset :: Int
+                nextServerOffset = case ws.filterState.status of
+                    StatusTrashed | not (isLocalDocumentId targetId) ->
+                        max 0 (ws.serverListOffset - removedCount)
+                    _ -> ws.serverListOffset
 
-            wasSelected :: Bool
-            wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  (if wasSelected then clearDirtyFlags else id) state
-                { mutatingDocumentId = Nothing
-                , documentSummaries  = nextSummaries
-                , totalDocuments     = nextTotal
-                , serverListOffset   = nextServerOffset
-                , selectedDocument   = if wasSelected then Just doc else state.selectedDocument
-                , draft              = if wasSelected then draftFromDocument doc else state.draft
-                , editorSyncVersion  = if wasSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
-                , lastError          = Nothing
+                wasSelected :: Bool
+                wasSelected = selectedDocId state == Just targetId
+            in  (if wasSelected then clearDirtyFlags else id) ClientState
+                    { device = state.device
+                        { editorSyncVersion = if wasSelected then state.device.editorSyncVersion + 1 else state.device.editorSyncVersion
+                        , lastError         = Nothing
+                        }
+                    , session = SessionWorkspace mode ws
+                        { mutatingDocumentId = Nothing
+                        , documentSummaries  = nextSummaries
+                        , totalDocuments     = nextTotal
+                        , serverListOffset   = nextServerOffset
+                        , activeEditor       = if wasSelected
+                            then fmap (\ ed -> ed { selectedDoc = doc, draft = draftFromDocument doc }) ws.activeEditor
+                            else ws.activeEditor
+                        }
+                    }
+                    & setAutoDismissNotice msgs.noticeRestored
+        Left err ->
+            ClientState
+                { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                , session = SessionWorkspace mode ws { mutatingDocumentId = Nothing }
                 }
-                & setAutoDismissNotice msgs.noticeRestored
-    Left err ->
-        state
-            { mutatingDocumentId = Nothing
-            , lastError          = Just (formatApiClientError msgs err)
-            }
+    _ -> state
 
 -- | 完全削除応答をクライアント状態へ反映する。
 applyDocumentPermanentlyDeleted ::
@@ -1798,51 +1860,50 @@ applyDocumentPermanentlyDeleted ::
     -> Either ApiClientError ()
     -> ClientState
     -> ClientState
-applyDocumentPermanentlyDeleted msgs targetId result state = case result of
-    Right () ->
-        let remaining :: [DocumentSummary]
-            remaining = filter (\ item -> item.id /= targetId) state.documentSummaries
+applyDocumentPermanentlyDeleted msgs targetId result state = case state.session of
+    SessionWorkspace mode ws -> case result of
+        Right () ->
+            let remaining :: [DocumentSummary]
+                remaining = filter (\ item -> item.id /= targetId) ws.documentSummaries
 
-            removedCount :: Int
-            removedCount = length state.documentSummaries - length remaining
+                removedCount :: Int
+                removedCount = length ws.documentSummaries - length remaining
 
-            nextServerOffset :: Int
-            nextServerOffset =
-                if isLocalDocumentId targetId
-                    then state.serverListOffset
-                    else max 0 (state.serverListOffset - removedCount)
+                nextServerOffset :: Int
+                nextServerOffset =
+                    if isLocalDocumentId targetId
+                        then ws.serverListOffset
+                        else max 0 (ws.serverListOffset - removedCount)
 
-            wasSelected :: Bool
-            wasSelected = fmap (.id) state.selectedDocument == Just targetId
-        in  (if wasSelected then clearDirtyFlags else id) state
-                { mutatingDocumentId     = Nothing
-                , confirmPermanentDelete = Nothing
-                , documentSummaries      = remaining
-                , totalDocuments         = max 0 (state.totalDocuments - removedCount)
-                , serverListOffset       = nextServerOffset
-                , selectedDocument       = if wasSelected then Nothing else state.selectedDocument
-                , draft                  = if wasSelected then emptyEditorDraft else state.draft
-                , storedDrafts           = Map.delete targetId state.storedDrafts
-                , quickPalette = state.quickPalette { recentDocIds           = removeMruItem targetId state.quickPalette.recentDocIds }
-                , draftSyncState         = if wasSelected then DraftSyncIdle else state.draftSyncState
-                , restoredDraftDocId     = if wasSelected then Nothing else state.restoredDraftDocId
-                , staleDraftPrompt       = if wasSelected then Nothing else state.staleDraftPrompt
-                , editorStats            = if wasSelected then emptyEditorStats else state.editorStats
-                , canUndo                = not wasSelected && state.canUndo
-                , canRedo                = not wasSelected && state.canRedo
-                , revisionHistory        = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
-                , settingsModalTab       = if wasSelected && state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
-                , inspectorTab           = if wasSelected then Nothing else state.inspectorTab
-                , mobilePane             = if wasSelected then PaneList else state.mobilePane
-                , lastError              = Nothing
+                wasSelected :: Bool
+                wasSelected = selectedDocId state == Just targetId
+            in  clearConfirmIf (\ d -> d == DlgPermanentDelete targetId) ClientState
+                    { device  = state.device { lastError = Nothing }
+                    , session = SessionWorkspace mode ws
+                        { mutatingDocumentId = Nothing
+                        , documentSummaries  = remaining
+                        , totalDocuments     = max 0 (ws.totalDocuments - removedCount)
+                        , serverListOffset   = nextServerOffset
+                        , activeEditor       = if wasSelected then Nothing else ws.activeEditor
+                        , storedDrafts       = Map.delete targetId ws.storedDrafts
+                        , quickPalette       = ws.quickPalette { recentDocIds = removeMruItem targetId ws.quickPalette.recentDocIds }
+                        , draftSyncState     = if wasSelected then DraftSyncIdle else ws.draftSyncState
+                        , restoredDraftDocId = if wasSelected then Nothing else ws.restoredDraftDocId
+                        , staleDraftPrompt   = if wasSelected then Nothing else ws.staleDraftPrompt
+                        , revisionHistory    = if wasSelected then resetRevisionHistory ws.revisionHistory else ws.revisionHistory
+                        , searchPanel        = if wasSelected then emptySearchPanelState else ws.searchPanel
+                        , inspectorTab       = if wasSelected then Nothing else ws.inspectorTab
+                        , mobilePane         = if wasSelected then PaneList else ws.mobilePane
+                        }
+                    }
+                    & (if wasSelected then closeDiffBeforeSaveModal . closeModalIf (\ m -> m == ModalSettings SettingsTabExtensions || m == ModalExport || isExtParamPromptModal m) else id)
+                    & setAutoDismissNotice msgs.noticePermanentlyDeleted
+        Left err ->
+            clearConfirmIf (\ d -> d == DlgPermanentDelete targetId) ClientState
+                { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                , session = SessionWorkspace mode ws { mutatingDocumentId = Nothing }
                 }
-                & setAutoDismissNotice msgs.noticePermanentlyDeleted
-    Left err ->
-        state
-            { mutatingDocumentId     = Nothing
-            , confirmPermanentDelete = Nothing
-            , lastError              = Just (formatApiClientError msgs err)
-            }
+    _ -> state
 
 -- | リビジョン履歴一覧 (@GET /api/documents/{id}/revisions@) の応答をクライアント状態へ反映する。
 -- パネルが閉じられている場合・対象文書が変わっていた場合・一覧世代番号が一致しない陳腐応答は無視する。
@@ -1854,60 +1915,66 @@ applyRevisionListLoaded ::
     -> Either ApiClientError RevisionListResponse
     -> ClientState
     -> ClientState
-applyRevisionListLoaded msgs reqSeq docId isAppend result state
-    | not state.revisionHistory.isHistoryOpen         = state
-    | reqSeq /= state.revisionHistory.listRequestSeq  = state
-    | state.revisionHistory.documentId /= Just docId  = state
-    | fmap (.id) state.selectedDocument /= Just docId = state
-    | otherwise = case result of
-        Right res ->
-            let rh :: RevisionHistoryState
-                rh = state.revisionHistory
+applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.session of
+    SessionWorkspace mode ws
+        | not ws.revisionHistory.isHistoryOpen        -> state
+        | reqSeq /= ws.revisionHistory.listRequestSeq -> state
+        | ws.revisionHistory.documentId /= Just docId -> state
+        | selectedDocId state /= Just docId           -> state
+        | otherwise -> case result of
+            Right res ->
+                let rh :: RevisionHistoryState
+                    rh = ws.revisionHistory
 
-                mergedRevisions :: [RevisionSummary]
-                mergedRevisions
-                    | isAppend =
-                        let existingNums :: [RevisionNumber]
-                            existingNums = map (.revision) rh.revisions
-                        in  rh.revisions <> filter (\ item -> item.revision `notElem` existingNums) res.revisions
-                    | otherwise = res.revisions
+                    mergedRevisions :: [RevisionSummary]
+                    mergedRevisions
+                        | isAppend =
+                            let existingNums :: [RevisionNumber]
+                                existingNums = map (.revision) rh.revisions
+                            in  rh.revisions <> filter (\ item -> item.revision `notElem` existingNums) res.revisions
+                        | otherwise = res.revisions
 
-                stillHasSelected :: Bool
-                stillHasSelected = case rh.selectedRevision of
-                    Nothing  -> False
-                    Just rev -> any (\ item -> item.revision == rev) mergedRevisions
+                    stillHasSelected :: Bool
+                    stillHasSelected = case rh.selectedRevision of
+                        Nothing  -> False
+                        Just rev -> any (\ item -> item.revision == rev) mergedRevisions
 
-                nextSelected :: Maybe RevisionNumber
-                nextSelected
-                    | stillHasSelected = rh.selectedRevision
-                    | otherwise        = case mergedRevisions of
-                        firstRev : _ -> Just firstRev.revision
-                        []           -> Nothing
+                    nextSelected :: Maybe RevisionNumber
+                    nextSelected
+                        | stillHasSelected = rh.selectedRevision
+                        | otherwise        = case mergedRevisions of
+                            firstRev : _ -> Just firstRev.revision
+                            []           -> Nothing
 
-                nextDetail :: Maybe RevisionDetail
-                nextDetail = case (nextSelected, rh.revisionDetail) of
-                    (Just sel, Just detail)
-                        | detail.documentId == docId && detail.revision == sel -> Just detail
-                    _ -> Nothing
-            in  state
-                    { revisionHistory = rh
-                        { isLoadingList    = False
-                        , isLoadingMore    = False
-                        , revisions        = mergedRevisions
-                        , totalRevisions   = nonNegativeIntValue res.total
-                        , selectedRevision = nextSelected
-                        , revisionDetail   = nextDetail
+                    nextDetail :: Maybe RevisionDetail
+                    nextDetail = case (nextSelected, rh.revisionDetail) of
+                        (Just sel, Just detail)
+                            | detail.documentId == docId && detail.revision == sel -> Just detail
+                        _ -> Nothing
+                in  ClientState
+                        { device  = state.device { lastError = Nothing }
+                        , session = SessionWorkspace mode ws
+                            { revisionHistory = rh
+                                { isLoadingList    = False
+                                , isLoadingMore    = False
+                                , revisions        = mergedRevisions
+                                , totalRevisions   = nonNegativeIntValue res.total
+                                , selectedRevision = nextSelected
+                                , revisionDetail   = nextDetail
+                                }
+                            }
                         }
-                    , lastError = Nothing
+            Left err ->
+                ClientState
+                    { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                    , session = SessionWorkspace mode ws
+                        { revisionHistory = ws.revisionHistory
+                            { isLoadingList = False
+                            , isLoadingMore = False
+                            }
+                        }
                     }
-        Left err ->
-            state
-                { revisionHistory = state.revisionHistory
-                    { isLoadingList = False
-                    , isLoadingMore = False
-                    }
-                , lastError = Just (formatApiClientError msgs err)
-                }
+    _ -> state
 
 -- | 特定リビジョン詳細 (@GET /api/documents/{id}/revisions/{revision}@) の応答を状態へ反映する。
 -- パネルが閉じられている場合・詳細世代番号・対象文書 ID・選択中リビジョン番号が一致しない陳腐応答は無視する。
@@ -1919,40 +1986,46 @@ applyRevisionDetailLoaded ::
     -> Either ApiClientError RevisionDetail
     -> ClientState
     -> ClientState
-applyRevisionDetailLoaded msgs reqSeq docId revNo result state
-    | not state.revisionHistory.isHistoryOpen              = state
-    | reqSeq /= state.revisionHistory.detailRequestSeq     = state
-    | state.revisionHistory.documentId /= Just docId       = state
-    | state.revisionHistory.selectedRevision /= Just revNo = state
-    | otherwise = case result of
-        Right detail ->
-            let rh :: RevisionHistoryState
-                rh = state.revisionHistory
+applyRevisionDetailLoaded msgs reqSeq docId revNo result state = case state.session of
+    SessionWorkspace mode ws
+        | not ws.revisionHistory.isHistoryOpen              -> state
+        | reqSeq /= ws.revisionHistory.detailRequestSeq     -> state
+        | ws.revisionHistory.documentId /= Just docId       -> state
+        | ws.revisionHistory.selectedRevision /= Just revNo -> state
+        | otherwise -> case result of
+            Right detail ->
+                let rh :: RevisionHistoryState
+                    rh = ws.revisionHistory
 
-                (draftParsed, draftAdd, draftRem) =
-                    if rh.activeTab == RevTabDraftDiff
-                        then computeRevisionDraftDiff rh.draftDiffContext detail.body state.draft
-                        else (rh.draftDiffParsed, rh.draftDiffAdded, rh.draftDiffRemoved)
-            in  state
-                    { revisionHistory = rh
-                        { isLoadingDetail  = False
-                        , revisionDetail   = Just detail
-                        , draftDiffParsed  = draftParsed
-                        , draftDiffAdded   = draftAdd
-                        , draftDiffRemoved = draftRem
-                        , bodyDisplayLimit = defaultRevBodyDisplayLimit
-                        , diffLineLimit    = defaultDiffLineLimit
+                    (draftParsed, draftAdd, draftRem) =
+                        if rh.activeTab == RevTabDraftDiff
+                            then computeRevisionDraftDiff rh.draftDiffContext detail.body (activeDraftOrEmpty state)
+                            else (rh.draftDiffParsed, rh.draftDiffAdded, rh.draftDiffRemoved)
+                in  ClientState
+                        { device  = state.device { lastError = Nothing }
+                        , session = SessionWorkspace mode ws
+                            { revisionHistory = rh
+                                { isLoadingDetail  = False
+                                , revisionDetail   = Just detail
+                                , draftDiffParsed  = draftParsed
+                                , draftDiffAdded   = draftAdd
+                                , draftDiffRemoved = draftRem
+                                , bodyDisplayLimit = defaultRevBodyDisplayLimit
+                                , diffLineLimit    = defaultDiffLineLimit
+                                }
+                            }
                         }
-                    , lastError = Nothing
+            Left err ->
+                ClientState
+                    { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                    , session = SessionWorkspace mode ws
+                        { revisionHistory = ws.revisionHistory
+                            { isLoadingDetail = False
+                            , revisionDetail  = Nothing
+                            }
+                        }
                     }
-        Left err ->
-            state
-                { revisionHistory = state.revisionHistory
-                    { isLoadingDetail = False
-                    , revisionDetail  = Nothing
-                    }
-                , lastError = Just (formatApiClientError msgs err)
-                }
+    _ -> state
 
 -- | 既存リビジョンメタデータ更新 (@PUT /api/documents/{id}/revisions/{revision}/metadata@) の応答を状態へ反映する (M68 Phase 1)。
 applyRevisionMetaSaved ::
@@ -1962,68 +2035,74 @@ applyRevisionMetaSaved ::
     -> Either ApiClientError RevisionSummary
     -> ClientState
     -> ClientState
-applyRevisionMetaSaved msgs docId revNo result state
-    | not state.revisionHistory.isHistoryOpen        = state
-    | state.revisionHistory.documentId /= Just docId = state
-    | otherwise = case result of
-        Right updatedSummary ->
-            let rh :: RevisionHistoryState
-                rh = state.revisionHistory
+applyRevisionMetaSaved msgs docId revNo result state = case state.session of
+    SessionWorkspace mode ws
+        | not ws.revisionHistory.isHistoryOpen        -> state
+        | ws.revisionHistory.documentId /= Just docId -> state
+        | otherwise -> case result of
+            Right updatedSummary ->
+                let rh :: RevisionHistoryState
+                    rh = ws.revisionHistory
 
-                replaceOrFilter :: RevisionSummary -> [RevisionSummary]
-                replaceOrFilter item
-                    | item.revision /= revNo = [item]
-                    | rh.namedOnly && isNothing updatedSummary.snapshotLabel = []
-                    | otherwise = [updatedSummary]
+                    replaceOrFilter :: RevisionSummary -> [RevisionSummary]
+                    replaceOrFilter item
+                        | item.revision /= revNo = [item]
+                        | rh.namedOnly && isNothing updatedSummary.snapshotLabel = []
+                        | otherwise = [updatedSummary]
 
-                nextRevisions :: [RevisionSummary]
-                nextRevisions = concatMap replaceOrFilter rh.revisions
+                    nextRevisions :: [RevisionSummary]
+                    nextRevisions = concatMap replaceOrFilter rh.revisions
 
-                removedFromNamed :: Bool
-                removedFromNamed =
-                    rh.namedOnly
-                        && isNothing updatedSummary.snapshotLabel
-                        && any (\ item -> item.revision == revNo) rh.revisions
+                    removedFromNamed :: Bool
+                    removedFromNamed =
+                        rh.namedOnly
+                            && isNothing updatedSummary.snapshotLabel
+                            && any (\ item -> item.revision == revNo) rh.revisions
 
-                nextTotal :: Int
-                nextTotal
-                    | removedFromNamed = max 0 (rh.totalRevisions - 1)
-                    | otherwise        = rh.totalRevisions
+                    nextTotal :: Int
+                    nextTotal
+                        | removedFromNamed = max 0 (rh.totalRevisions - 1)
+                        | otherwise        = rh.totalRevisions
 
-                nextDetail :: Maybe RevisionDetail
-                nextDetail = case rh.revisionDetail of
-                    Just detail
-                        | detail.documentId == docId && detail.revision == revNo ->
-                            Just RevisionDetail
-                                { summary = detail.summary
-                                    { note          = updatedSummary.note
-                                    , snapshotLabel = updatedSummary.snapshotLabel
+                    nextDetail :: Maybe RevisionDetail
+                    nextDetail = case rh.revisionDetail of
+                        Just detail
+                            | detail.documentId == docId && detail.revision == revNo ->
+                                Just RevisionDetail
+                                    { summary = detail.summary
+                                        { note          = updatedSummary.note
+                                        , snapshotLabel = updatedSummary.snapshotLabel
+                                        }
+                                    , body    = detail.body
+                                    , diff    = detail.diff
                                     }
-                                , body    = detail.body
-                                , diff    = detail.diff
+                        other -> other
+                in  setAutoDismissNotice msgs.diffUi.noticeRevisionMetaSaved ClientState
+                        { device  = state.device { lastError = Nothing }
+                        , session = SessionWorkspace mode ws
+                            { revisionHistory = rh
+                                { revisions      = nextRevisions
+                                , totalRevisions = nextTotal
+                                , revisionDetail = nextDetail
+                                , editingMetaRev = Nothing
+                                , editMetaError  = Nothing
+                                , isSavingMeta   = False
                                 }
-                    other -> other
-            in  setAutoDismissNotice msgs.diffUi.noticeRevisionMetaSaved state
-                    { revisionHistory = rh
-                        { revisions      = nextRevisions
-                        , totalRevisions = nextTotal
-                        , revisionDetail = nextDetail
-                        , editingMetaRev = Nothing
-                        , editMetaError  = Nothing
-                        , isSavingMeta   = False
+                            }
                         }
-                    , lastError = Nothing
-                    }
-        Left err ->
-            let errMsg :: Text
-                errMsg = formatApiClientError msgs err
-            in  state
-                    { revisionHistory = state.revisionHistory
-                        { isSavingMeta  = False
-                        , editMetaError = Just errMsg
+            Left err ->
+                let errMsg :: Text
+                    errMsg = formatApiClientError msgs err
+                in  ClientState
+                        { device  = state.device { lastError = Just errMsg }
+                        , session = SessionWorkspace mode ws
+                            { revisionHistory = ws.revisionHistory
+                                { isSavingMeta  = False
+                                , editMetaError = Just errMsg
+                                }
+                            }
                         }
-                    , lastError = Just errMsg
-                    }
+    _ -> state
 
 -- | 任意 2 リビジョン比較 (@GET /api/documents/{id}/revisions/compare@) の応答を状態へ純粋に反映する。
 -- パネルが閉じられている場合・比較世代番号・対象文書 ID が一致しない陳腐応答は無視する。
@@ -2034,28 +2113,34 @@ applyRevisionCompareLoaded ::
     -> Either ApiClientError RevisionCompareResponse
     -> ClientState
     -> ClientState
-applyRevisionCompareLoaded msgs reqSeq docId result state
-    | not state.revisionHistory.isHistoryOpen           = state
-    | reqSeq /= state.revisionHistory.compareRequestSeq = state
-    | state.revisionHistory.documentId /= Just docId    = state
-    | otherwise = case result of
-        Right cmpRes ->
-            state
-                { revisionHistory = state.revisionHistory
-                    { isLoadingCompare = False
-                    , compareResult    = Just cmpRes
-                    , diffLineLimit    = defaultDiffLineLimit
+applyRevisionCompareLoaded msgs reqSeq docId result state = case state.session of
+    SessionWorkspace mode ws
+        | not ws.revisionHistory.isHistoryOpen           -> state
+        | reqSeq /= ws.revisionHistory.compareRequestSeq -> state
+        | ws.revisionHistory.documentId /= Just docId    -> state
+        | otherwise -> case result of
+            Right cmpRes ->
+                ClientState
+                    { device  = state.device { lastError = Nothing }
+                    , session = SessionWorkspace mode ws
+                        { revisionHistory = ws.revisionHistory
+                            { isLoadingCompare = False
+                            , compareResult    = Just cmpRes
+                            , diffLineLimit    = defaultDiffLineLimit
+                            }
+                        }
                     }
-                , lastError = Nothing
-                }
-        Left err ->
-            state
-                { revisionHistory = state.revisionHistory
-                    { isLoadingCompare = False
-                    , compareResult    = Nothing
+            Left err ->
+                ClientState
+                    { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                    , session = SessionWorkspace mode ws
+                        { revisionHistory = ws.revisionHistory
+                            { isLoadingCompare = False
+                            , compareResult    = Nothing
+                            }
+                        }
                     }
-                , lastError = Just (formatApiClientError msgs err)
-                }
+    _ -> state
 
 -- | 過去リビジョン復元 (@POST /api/documents/{id}/revisions/{revision}/restore@) の応答を状態へ反映する。
 -- 進行中の復元対象文書 ID ('restoringRevisionDoc') と一致しない陳腐応答は無視する。
@@ -2066,73 +2151,70 @@ applyRevisionRestored ::
     -> Either ApiClientError Document
     -> ClientState
     -> ClientState
-applyRevisionRestored msgs targetId result state
-    | state.restoringRevisionDoc /= Just targetId = state
-    | otherwise = case result of
-        Right doc ->
-            let summary :: DocumentSummary
-                summary = toDocumentSummary doc
+applyRevisionRestored msgs targetId result state = case state.session of
+    SessionWorkspace mode ws
+        | ws.restoringRevisionDoc /= Just targetId -> state
+        | otherwise -> case result of
+            Right doc ->
+                let summary :: DocumentSummary
+                    summary = toDocumentSummary doc
 
-                nextSummaries :: [DocumentSummary]
-                nextSummaries = case state.filterState.status of
-                    StatusTrashed -> state.documentSummaries
-                    _             ->
-                        if any (\ item -> item.id == doc.id) state.documentSummaries
-                            then sortDocumentSummaries state.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) state.documentSummaries)
-                            else state.documentSummaries
+                    nextSummaries :: [DocumentSummary]
+                    nextSummaries = case ws.filterState.status of
+                        StatusTrashed -> ws.documentSummaries
+                        _             ->
+                            if any (\ item -> item.id == doc.id) ws.documentSummaries
+                                then sortDocumentSummaries ws.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) ws.documentSummaries)
+                                else ws.documentSummaries
 
-                isSameSelected :: Bool
-                isSameSelected = fmap (.id) state.selectedDocument == Just targetId
+                    isSameSelected :: Bool
+                    isSameSelected = selectedDocId state == Just targetId
 
-                restoredDraft :: EditorDraft
-                restoredDraft = draftFromDocument doc
-
-                nextRevisionHistory :: RevisionHistoryState
-                nextRevisionHistory = state.revisionHistory
-                    { confirmRestoreRev = Nothing
-                    , selectedRevision  = if isSameSelected then Just doc.revision else state.revisionHistory.selectedRevision
-                    , revisionDetail    = if isSameSelected then Nothing else state.revisionHistory.revisionDetail
-                    , editingMetaRev    = Nothing
-                    , editNoteInput     = ""
-                    , editLabelInput    = ""
-                    , editMetaError     = Nothing
-                    , isSavingMeta      = False
-                    }
-            in  (if isSameSelected then clearDirtyFlags else id) state
-                    { restoringRevisionDoc = Nothing
-                    , documentSummaries    = nextSummaries
-                    , selectedDocument     = if isSameSelected then Just doc else state.selectedDocument
-                    , draft                = if isSameSelected then restoredDraft else state.draft
-                    , storedDrafts             = Map.delete targetId state.storedDrafts
-                    , pendingSaves             = Map.delete targetId state.pendingSaves
-                    , syncConflicts            = Map.delete targetId state.syncConflicts
-                    , syncSkippedDocIds        = Set.delete targetId state.syncSkippedDocIds
-                    , failedOfflineWriteDocIds = Set.delete targetId state.failedOfflineWriteDocIds
-                    , pendingSaveRollbacks     = Map.delete targetId state.pendingSaveRollbacks
-                    , conflictWriteRollbacks   = Map.delete targetId state.conflictWriteRollbacks
-                    , draftSyncState       = if isSameSelected then DraftSyncIdle else state.draftSyncState
-                    , restoredDraftDocId   = if isSameSelected then Nothing else state.restoredDraftDocId
-                    , staleDraftPrompt     = if isSameSelected then Nothing else state.staleDraftPrompt
-                    , editorSyncVersion    = if isSameSelected then state.editorSyncVersion + 1 else state.editorSyncVersion
-                    , editorStats          = if isSameSelected then computeTextStats (toText doc.body) else state.editorStats
-                    , editorViewMode          = if isSameSelected then normalizeViewMode doc.format state.editorViewMode else state.editorViewMode
-                    , splitFallbackSuppressed = state.splitFallbackSuppressed
-                    , canUndo                 = not isSameSelected && state.canUndo
-                    , canRedo              = not isSameSelected && state.canRedo
-                    , revisionHistory      = nextRevisionHistory
-                    , extRuntime = state.extRuntime
-                        { lintDiagnostics      = if isSameSelected then [] else state.extRuntime.lintDiagnostics
-                        , extParamPrompt       = if isSameSelected then Nothing else state.extRuntime.extParamPrompt
+                    nextRevisionHistory :: RevisionHistoryState
+                    nextRevisionHistory = ws.revisionHistory
+                        { selectedRevision = if isSameSelected then Just doc.revision else ws.revisionHistory.selectedRevision
+                        , revisionDetail   = if isSameSelected then Nothing else ws.revisionHistory.revisionDetail
+                        , editingMetaRev   = Nothing
+                        , editNoteInput    = ""
+                        , editLabelInput   = ""
+                        , editMetaError    = Nothing
+                        , isSavingMeta     = False
                         }
-                    , lastError            = Nothing
+                in  clearConfirmIf isConfirmRestoreRevision ClientState
+                        { device = state.device
+                            { editorSyncVersion = if isSameSelected then state.device.editorSyncVersion + 1 else state.device.editorSyncVersion
+                            , lastError         = Nothing
+                            }
+                        , session = SessionWorkspace mode ws
+                            { restoringRevisionDoc     = Nothing
+                            , documentSummaries        = nextSummaries
+                            , activeEditor             = if isSameSelected then Just (mkCleanActiveEditor doc) else ws.activeEditor
+                            , storedDrafts             = Map.delete targetId ws.storedDrafts
+                            , pendingSaves             = Map.delete targetId ws.pendingSaves
+                            , syncConflicts            = Map.delete targetId ws.syncConflicts
+                            , syncSkippedDocIds        = Set.delete targetId ws.syncSkippedDocIds
+                            , failedOfflineWriteDocIds = Set.delete targetId ws.failedOfflineWriteDocIds
+                            , pendingSaveRollbacks     = Map.delete targetId ws.pendingSaveRollbacks
+                            , conflictWriteRollbacks   = Map.delete targetId ws.conflictWriteRollbacks
+                            , draftSyncState           = if isSameSelected then DraftSyncIdle else ws.draftSyncState
+                            , restoredDraftDocId       = if isSameSelected then Nothing else ws.restoredDraftDocId
+                            , staleDraftPrompt         = if isSameSelected then Nothing else ws.staleDraftPrompt
+                            , editorViewMode           = if isSameSelected then normalizeViewMode doc.format ws.editorViewMode else ws.editorViewMode
+                            , splitFallbackSuppressed  = ws.splitFallbackSuppressed
+                            , revisionHistory          = nextRevisionHistory
+                            , extRuntime               = ws.extRuntime
+                                { lintDiagnostics = if isSameSelected then [] else ws.extRuntime.lintDiagnostics
+                                }
+                            }
+                        }
+                        & (if isSameSelected then closeModalIf isExtParamPromptModal else id)
+                        & setAutoDismissNotice msgs.noticeRevisionRestored
+            Left err ->
+                clearConfirmIf isConfirmRestoreRevision ClientState
+                    { device  = state.device { lastError = Just (formatApiClientError msgs err) }
+                    , session = SessionWorkspace mode ws { restoringRevisionDoc = Nothing }
                     }
-                    & setAutoDismissNotice msgs.noticeRevisionRestored
-        Left err ->
-            state
-                { restoringRevisionDoc = Nothing
-                , revisionHistory      = state.revisionHistory { confirmRestoreRev = Nothing }
-                , lastError            = Just (formatApiClientError msgs err)
-                }
+    _ -> state
 
 -- | エディタから届いた本文イベントの送信元 (@docId@, @syncVersion@) が現在の選択文書と整合するか検証する。
 -- @Nothing@ のフィールドは検証を省略し、指定がある場合のみ厳密一致を要求する。
@@ -2146,70 +2228,82 @@ matchesEditorOrigin doc state mDocId mSyncVer =
         verMatches :: Bool
         verMatches = case mSyncVer of
             Nothing  -> True
-            Just ver -> ver == state.editorSyncVersion
+            Just ver -> ver == state.device.editorSyncVersion
     in  docMatches && verMatches
 
 -- | CodeMirror 6 から受信したイベントを状態へ純粋に反映する (保存ショートカット実行は MVU 側で処理)。
 applyEditorEvent :: EditorEvent -> ClientState -> ClientState
 applyEditorEvent evt state = case evt of
     EvtBodyDirty stats mDocId mSyncVer ->
-        case state.selectedDocument of
-            Just doc
-                | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
-                    clearAutoDismissNotice state
-                        { hasPendingEditorBody = True
-                        , editorStats          = stats
-                        }
+        case workspaceMaybe state >>= (.activeEditor) of
+            Just ed
+                | not (isTrashed ed.selectedDoc) && matchesEditorOrigin ed.selectedDoc state mDocId mSyncVer ->
+                    clearAutoDismissNotice $ mapActiveEditor
+                        (\ curEd -> curEd
+                            { hasPendingEditorBody = True
+                            , editorStats          = stats
+                            }
+                        )
+                        state
             _ ->
                 state
     EvtBodyChanged nextBodyText stats mDocId mSyncVer ->
-        case state.selectedDocument of
-            Just doc
-                | not (isTrashed doc) && matchesEditorOrigin doc state mDocId mSyncVer ->
+        case workspaceMaybe state >>= (.activeEditor) of
+            Just ed
+                | not (isTrashed ed.selectedDoc) && matchesEditorOrigin ed.selectedDoc state mDocId mSyncVer ->
                     let nextBody :: DocumentBody
                         nextBody = DocumentBody nextBodyText
                         bodyChanged :: Bool
-                        bodyChanged = nextBody /= state.draft.body
-                    in  clearAutoDismissNotice $ syncBodyDirtyFlag state
-                            { draft           = setDraftBody nextBody state.draft
-                            , editorStats     = stats
-                            , extRuntime = state.extRuntime { lintDiagnostics = if bodyChanged then [] else state.extRuntime.lintDiagnostics }
-                            }
+                        bodyChanged = nextBody /= ed.draft.body
+                    in  clearAutoDismissNotice
+                            $ syncBodyDirtyFlag
+                            $ modifyWorkspace
+                                (\ ws -> ws
+                                    { activeEditor = fmap
+                                        (\ curEd -> curEd
+                                            { draft       = setDraftBody nextBody curEd.draft
+                                            , editorStats = stats
+                                            }
+                                        )
+                                        ws.activeEditor
+                                    , extRuntime = ws.extRuntime
+                                        { lintDiagnostics = if bodyChanged then [] else ws.extRuntime.lintDiagnostics
+                                        }
+                                    }
+                                )
+                                state
             _ ->
                 state
     EvtCursorMoved stats ->
-        state { editorStats = stats }
+        mapActiveEditor (\ ed -> ed { editorStats = stats }) state
     EvtCursorPositionChanged{} ->
         state
     EvtOpenSearch showRep mInitQuery ->
-        let isEditable :: Bool
-            isEditable = maybe False (not . isTrashed) state.selectedDocument && state.editorViewMode /= ModePreview
-            nextQuery :: Text
-            nextQuery = case mInitQuery of
-                Just q | not (Txt.null q) -> q
-                _                         -> state.searchPanel.query
-        in  syncPreviewSearchStatus Nothing state
-                { searchPanel = state.searchPanel
-                    { isOpen      = True
-                    , showReplace = isEditable && (showRep || state.searchPanel.showReplace)
-                    , query       = nextQuery
-                    }
-                }
+        syncPreviewSearchStatus Nothing $ modifyWorkspace
+            (\ ws ->
+                let isEditable :: Bool
+                    isEditable = maybe False (\ ed -> not (isTrashed ed.selectedDoc)) ws.activeEditor && ws.editorViewMode /= ModePreview
+                    nextQuery :: Text
+                    nextQuery = case mInitQuery of
+                        Just q | not (Txt.null q) -> q
+                        _                         -> ws.searchPanel.query
+                in  ws
+                        { searchPanel = ws.searchPanel
+                            { isOpen      = True
+                            , showReplace = isEditable && (showRep || ws.searchPanel.showReplace)
+                            , query       = nextQuery
+                            }
+                        }
+            )
+            state
     EvtCloseSearch ->
-        state
-            { searchPanel = state.searchPanel { isOpen = False }
-            }
+        modifyWorkspace (\ ws -> ws { searchPanel = ws.searchPanel { isOpen = False } }) state
     EvtPreviewFindStep{} ->
         state
     EvtSearchStatus status ->
-        state
-            { searchPanel = setSearchStatus status state.searchPanel
-            }
+        modifyWorkspace (\ ws -> ws { searchPanel = setSearchStatus status ws.searchPanel }) state
     EvtHistoryState undoable redoable ->
-        state
-            { canUndo = undoable
-            , canRedo = redoable
-            }
+        mapActiveEditor (\ ed -> ed { canUndo = undoable, canRedo = redoable }) state
     EvtPaletteKeyNav{} ->
         state
     EvtSplitRatioChanged{} ->
@@ -2227,7 +2321,7 @@ applyEditorEvent evt state = case evt of
     EvtBuiltinShortcut{} ->
         state
     EvtHardwareKeyboardDetected ->
-        state { hasExternalKeyboard = True }
+        modifyDevice (\ d -> d { hasExternalKeyboard = True }) state
     EvtMacroRecordingStateChanged{} ->
         state
     EvtMacroRecorded{} ->
@@ -2235,5 +2329,9 @@ applyEditorEvent evt state = case evt of
     EvtMacroReplayNeedExtension{} ->
         state
     EvtMacroReplayFinished{} ->
+        state
+    EvtEscapePressed{} ->
+        state
+    EvtMergeShortcut{} ->
         state
 

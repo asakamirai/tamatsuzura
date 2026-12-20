@@ -47,24 +47,24 @@ import           TamaTsuzura.Client.Action
     , PaletteAction(..)
     )
 import           TamaTsuzura.Client.State
-    ( AuthState(..)
+    ( ActiveEditor(..)
+    , ActiveModal(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , BulkExportState(..)
     , BulkOrganizeState(..)
     , BulkTrashState(..)
     , ClientState(..)
+    , ConfirmDialog(..)
     , ConflictMergeState(..)
-    , DiffBeforeSaveState(..)
+    , DeviceState(..)
     , DiffRenderSlot(..)
     , DocumentShareModalState(..)
     , DraftCenterState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
     , ExtensionParamPromptState(..)
-    , ExtensionRuntimeState(..)
     , FilterState(..)
-    , MacroUiState(..)
     , MergeCompareBaseline(..)
     , MergePreviewBaseline(..)
     , MergeSession(..)
@@ -73,13 +73,17 @@ import           TamaTsuzura.Client.State
     , MetadataField(..)
     , PendingNavigation(..)
     , QuickPaletteState(..)
-    , RevisionHistoryState(..)
     , RoutingState(..)
+    , SessionState(..)
     , ShareExpiryPreset(..)
     , TemplateModalState(..)
+    , WorkspaceAuthMode
     , WorkspaceLoadState(..)
+    , WorkspaceState(..)
+    , activeEditorStatsOrEmpty
+    , authModeSession
+    , conflictMergeMaybe
     , currentAuthSession
-    , currentUserProfile
     )
 import           TamaTsuzura.Client.State.Helpers
     ( collectDraftCenterStoredDrafts
@@ -241,205 +245,200 @@ import           TamaTsuzura.ExtensionApi
 
 -- | 現在開いている各種確認・設定・診断・エクスポート・マージモーダル領域を描画する。
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewModals msgs state =
-    H.div_ [ HP.class_ "tt-modals" ]
-        ( [ case state.settingsModalTab of
-                Just tab -> viewSettingsModal msgs state tab
-                Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-          ]
-            <> authModals
-        )
+viewModals msgs state = case state.session of
+    SessionBooting ->
+        H.div_ [ HP.class_ "tt-modals" ]
+            [ emptySlot
+            , emptySlot
+            ]
+    SessionUnauthenticated _ mTab _ ->
+        H.div_ [ HP.class_ "tt-modals" ]
+            [ maybe emptySlot (viewSettingsModal msgs state) mTab
+            , emptySlot
+            ]
+    SessionPublicShare _ _ mTab ->
+        H.div_ [ HP.class_ "tt-modals" ]
+            [ maybe emptySlot (viewSettingsModal msgs state) mTab
+            , emptySlot
+            ]
+    SessionWorkspace mode ws ->
+        H.div_ [ HP.class_ "tt-modals" ]
+            [ activeModalView ws
+            , activeConfirmView mode ws
+            ]
   where
-    authModals :: [View () () ClientState ClientAction]
-    authModals = case state.authState of
-        AuthAuthenticated{} -> workspaceModals
-        AuthOfflineCached{} -> workspaceModals
-        _                   -> []
+    emptySlot :: View () () ClientState ClientAction
+    emptySlot = H.div_ [ HP.class_ "tt-slot-empty" ] []
 
-    workspaceModals :: [View () () ClientState ClientAction]
-    workspaceModals =
-        [ case state.bulkTrash.confirmSoftDelete of
-                Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just docId ->
-                    if isLocalDocumentId docId
-                        then viewConfirmModal
-                            msgs.confirmLocalDeleteTitle
-                            msgs.confirmLocalDeleteBody
-                            msgs.actionConfirmLocalDelete
-                            msgs.actionCancel
-                            (DocumentsAct (ConfirmSoftDeleteDocument docId))
-                            (DocumentsAct CancelSoftDeleteDocument)
-                            "tt-btn tt-btn-danger"
-                        else viewConfirmModal
-                            msgs.confirmSoftDeleteTitle
-                            msgs.confirmSoftDeleteBody
-                            msgs.actionConfirmSoftDelete
-                            msgs.actionCancel
-                            (DocumentsAct (ConfirmSoftDeleteDocument docId))
-                            (DocumentsAct CancelSoftDeleteDocument)
-                            "tt-btn tt-btn-danger"
-            , case state.confirmPermanentDelete of
-                Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just docId ->
-                    if isLocalDocumentId docId
-                        then viewConfirmModal
-                            msgs.confirmLocalDeleteTitle
-                            msgs.confirmLocalDeleteBody
-                            msgs.actionConfirmLocalDelete
-                            msgs.actionCancel
-                            (DocumentsAct (ConfirmPermanentDelete docId))
-                            (DocumentsAct CancelPermanentDelete)
-                            "tt-btn tt-btn-danger"
-                        else viewConfirmModal
-                            msgs.confirmPermanentDelTitle
-                            msgs.confirmPermanentDelBody
-                            msgs.actionConfirmPermanentDel
-                            msgs.actionCancel
-                            (DocumentsAct (ConfirmPermanentDelete docId))
-                            (DocumentsAct CancelPermanentDelete)
-                            "tt-btn tt-btn-danger"
-            , if state.bulkTrash.confirmEmptyTrash
-                then
-                    let hasTrashFilter :: Bool
-                        hasTrashFilter = hasActiveFilters state.filterState
-                    in  viewConfirmModal
-                            (if hasTrashFilter then msgs.confirmEmptyFilteredTrashTitle else msgs.confirmEmptyTrashTitle)
-                            (if hasTrashFilter then msgs.confirmEmptyFilteredTrashBody else msgs.confirmEmptyTrashBody)
-                            (if hasTrashFilter then msgs.actionConfirmEmptyFilteredTrash else msgs.actionConfirmEmptyTrash)
-                            msgs.actionCancel
-                            (DocumentsAct ConfirmEmptyTrash)
-                            (DocumentsAct CancelEmptyTrash)
-                            "tt-btn tt-btn-danger"
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.bulkOrganize.confirmBulkPermanentDelete
-                then
-                    let cnt :: Int
-                        cnt = Set.size state.bulkOrganize.selectedDocIds
-                    in  viewConfirmModal
-                            msgs.organizeUi.confirmBulkPermanentDelTitle
-                            (msgs.organizeUi.confirmBulkPermanentDelPrefix <> Txt.pack (show cnt) <> msgs.organizeUi.confirmBulkPermanentDelSuffix)
-                            msgs.actionConfirmPermanentDel
-                            msgs.actionCancel
-                            (BulkOrganizeAct BulkActConfirmPermanentDelete)
-                            (BulkOrganizeAct BulkActCancelPermanentDelete)
-                            "tt-btn tt-btn-danger"
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , case state.revisionHistory.confirmRestoreRev of
-                Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just revNo ->
-                    viewConfirmModal
-                        msgs.confirmRestoreRevTitle
-                        msgs.confirmRestoreRevBody
-                        msgs.actionConfirmRestoreRev
-                        msgs.actionCancel
-                        (RevisionDiffAct (ConfirmRestoreRevision revNo))
-                        (RevisionDiffAct CancelRestoreRevision)
-                        "tt-btn tt-btn-primary"
-            , case state.conflictMerge of
-                Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just mergeState -> viewConflictMergeModal msgs state mergeState
-            , if state.quickPalette.commandPaletteOpen && isJust (currentUserProfile state)
-                then viewCommandPaletteModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.exportModalOpen && isJust state.selectedDocument
-                then viewExportModal
+    activeModalView :: WorkspaceState -> View () () ClientState ClientAction
+    activeModalView ws = case ws.activeModal of
+        Nothing -> emptySlot
+        Just (ModalSettings tab) ->
+            viewSettingsModal msgs state tab
+        Just (ModalConflictMerge mergeState) ->
+            viewConflictMergeModal msgs state ws mergeState
+        Just ModalCommandPalette ->
+            viewCommandPaletteModal msgs state ws
+        Just ModalExport -> case ws.activeEditor of
+            Just ed ->
+                viewExportModal
                     msgs
                     state
-                    state.draft.titleInput
-                    state.draft.body
-                    state.draft.format
-                    state.displaySettings.device.markdownGfmBreaks
-                    state.exportOptions
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.backupZip.backupModalOpen && isJust (currentUserProfile state)
-                then viewBackupZipModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.templateModal.tplModalOpen && isJust (currentUserProfile state)
-                then viewTemplateModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.shareModal.shareModalOpen && isJust (currentUserProfile state)
-                then viewDocumentShareModal msgs state state.shareModal
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , case (state.diffBeforeSave.diffModalOpen, state.selectedDocument) of
-                (True, Just doc) -> viewDiffBeforeSaveModal msgs state doc
-                _                -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.macroUiState.macroManagerModalOpen
-                then viewMacroManagerModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.draftCenter.draftCenterOpen && isJust (currentUserProfile state)
-                then viewDraftCenterModal msgs state
-                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-            , case state.extRuntime.extParamPrompt of
-                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                Just pr -> viewExtensionParamPromptModal msgs state pr
-            , case state.pendingNavigation of
-                Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                Just NavLogout ->
-                    let hasPendingOrConflicts :: Bool
-                        hasPendingOrConflicts =
-                            not (Map.null state.pendingSaves)
-                                || not (Map.null state.syncConflicts)
+                    ed.draft.titleInput
+                    ed.draft.body
+                    ed.draft.format
+                    state.device.displaySettings.device.markdownGfmBreaks
+                    state.device.exportOptions
+            Nothing -> emptySlot
+        Just ModalBackupZip ->
+            viewBackupZipModal msgs state ws
+        Just ModalTemplate ->
+            viewTemplateModal msgs state ws
+        Just ModalShare ->
+            viewDocumentShareModal msgs state ws.shareModal
+        Just ModalDiffBeforeSave -> case ws.activeEditor of
+            Just ed -> viewDiffBeforeSaveModal msgs state ed.selectedDoc
+            Nothing -> emptySlot
+        Just ModalMacroManager ->
+            viewMacroManagerModal msgs state
+        Just ModalDraftCenter ->
+            viewDraftCenterModal msgs state ws
+        Just (ModalExtensionParamPrompt pr) ->
+            viewExtensionParamPromptModal msgs state pr
 
-                        hasStoredOrOrphanedDrafts :: Bool
-                        hasStoredOrOrphanedDrafts =
-                            not (Map.null state.storedDrafts)
-                                || not (Map.null state.orphanedDrafts)
+    activeConfirmView :: WorkspaceAuthMode -> WorkspaceState -> View () () ClientState ClientAction
+    activeConfirmView mode ws = case ws.activeConfirm of
+        Nothing -> emptySlot
+        Just (DlgSoftDelete docId) ->
+            if isLocalDocumentId docId
+                then viewConfirmModal
+                    msgs.confirmLocalDeleteTitle
+                    msgs.confirmLocalDeleteBody
+                    msgs.actionConfirmLocalDelete
+                    msgs.actionCancel
+                    (DocumentsAct (ConfirmSoftDeleteDocument docId))
+                    (DocumentsAct CancelSoftDeleteDocument)
+                    "tt-btn tt-btn-danger"
+                else viewConfirmModal
+                    msgs.confirmSoftDeleteTitle
+                    msgs.confirmSoftDeleteBody
+                    msgs.actionConfirmSoftDelete
+                    msgs.actionCancel
+                    (DocumentsAct (ConfirmSoftDeleteDocument docId))
+                    (DocumentsAct CancelSoftDeleteDocument)
+                    "tt-btn tt-btn-danger"
+        Just (DlgPermanentDelete docId) ->
+            if isLocalDocumentId docId
+                then viewConfirmModal
+                    msgs.confirmLocalDeleteTitle
+                    msgs.confirmLocalDeleteBody
+                    msgs.actionConfirmLocalDelete
+                    msgs.actionCancel
+                    (DocumentsAct (ConfirmPermanentDelete docId))
+                    (DocumentsAct CancelPermanentDelete)
+                    "tt-btn tt-btn-danger"
+                else viewConfirmModal
+                    msgs.confirmPermanentDelTitle
+                    msgs.confirmPermanentDelBody
+                    msgs.actionConfirmPermanentDel
+                    msgs.actionCancel
+                    (DocumentsAct (ConfirmPermanentDelete docId))
+                    (DocumentsAct CancelPermanentDelete)
+                    "tt-btn tt-btn-danger"
+        Just DlgEmptyTrash ->
+            let hasTrashFilter :: Bool
+                hasTrashFilter = hasActiveFilters ws.filterState
+            in  viewConfirmModal
+                    (if hasTrashFilter then msgs.confirmEmptyFilteredTrashTitle else msgs.confirmEmptyTrashTitle)
+                    (if hasTrashFilter then msgs.confirmEmptyFilteredTrashBody else msgs.confirmEmptyTrashBody)
+                    (if hasTrashFilter then msgs.actionConfirmEmptyFilteredTrash else msgs.actionConfirmEmptyTrash)
+                    msgs.actionCancel
+                    (DocumentsAct ConfirmEmptyTrash)
+                    (DocumentsAct CancelEmptyTrash)
+                    "tt-btn tt-btn-danger"
+        Just DlgBulkPermanentDelete ->
+            let cnt :: Int
+                cnt = Set.size ws.bulkOrganize.selectedDocIds
+            in  viewConfirmModal
+                    msgs.organizeUi.confirmBulkPermanentDelTitle
+                    (msgs.organizeUi.confirmBulkPermanentDelPrefix <> Txt.pack (show cnt) <> msgs.organizeUi.confirmBulkPermanentDelSuffix)
+                    msgs.actionConfirmPermanentDel
+                    msgs.actionCancel
+                    (BulkOrganizeAct BulkActConfirmPermanentDelete)
+                    (BulkOrganizeAct BulkActCancelPermanentDelete)
+                    "tt-btn tt-btn-danger"
+        Just (DlgRestoreRevision revNo) ->
+            viewConfirmModal
+                msgs.confirmRestoreRevTitle
+                msgs.confirmRestoreRevBody
+                msgs.actionConfirmRestoreRev
+                msgs.actionCancel
+                (RevisionDiffAct (ConfirmRestoreRevision revNo))
+                (RevisionDiffAct CancelRestoreRevision)
+                "tt-btn tt-btn-primary"
+        Just (DlgPendingNav NavLogout) ->
+            let hasPendingOrConflicts :: Bool
+                hasPendingOrConflicts =
+                    not (Map.null ws.pendingSaves)
+                        || not (Map.null ws.syncConflicts)
 
-                        hasUnverifiedProtected :: Bool
-                        hasUnverifiedProtected = state.workspaceLoad.logoutProtectedWarning
+                hasStoredOrOrphanedDrafts :: Bool
+                hasStoredOrOrphanedDrafts =
+                    not (Map.null ws.storedDrafts)
+                        || not (Map.null ws.orphanedDrafts)
 
-                        isDirty :: Bool
-                        isDirty = isCurrentDocumentDirty state
+                hasUnverifiedProtected :: Bool
+                hasUnverifiedProtected = ws.workspaceLoad.logoutProtectedWarning
 
-                        isOfflineLogout :: Bool
-                        isOfflineLogout =
-                            state.networkStatus == NetworkOffline
-                                || case state.authState of
-                                    AuthOfflineCached{} -> True
-                                    _                   -> False
-                    in  if isOfflineLogout
+                isDirty :: Bool
+                isDirty = isCurrentDocumentDirty state
+
+                isOfflineLogout :: Bool
+                isOfflineLogout =
+                    state.device.networkStatus == NetworkOffline
+                        || isNothing (authModeSession mode)
+            in  if isOfflineLogout
+                    then viewConfirmModal
+                        msgs.confirmOfflineLogoutTitle
+                        (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
+                            then msgs.confirmOfflineLogoutUnsyncedBody
+                            else msgs.confirmOfflineLogoutBody)
+                        msgs.actionOfflineLocalLogout
+                        msgs.actionCancel
+                        (DocumentsAct ConfirmDiscardNavigation)
+                        (DocumentsAct CancelPendingNavigation)
+                        "tt-btn tt-btn-danger"
+                    else if isDirty
+                        then viewUnsavedNavModal
+                            msgs.confirmUnsavedTitle
+                            (if hasPendingOrConflicts || hasUnverifiedProtected then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
+                            msgs.actionSaveAndLogout
+                            msgs.actionDiscardAndLogout
+                            msgs.actionCancel
+                        else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
                             then viewConfirmModal
-                                msgs.confirmOfflineLogoutTitle
-                                (if isDirty || hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
-                                    then msgs.confirmOfflineLogoutUnsyncedBody
-                                    else msgs.confirmOfflineLogoutBody)
-                                msgs.actionOfflineLocalLogout
+                                msgs.confirmLogoutPendingTitle
+                                msgs.confirmLogoutPendingOnlyBody
+                                msgs.actionLogoutAnyway
                                 msgs.actionCancel
                                 (DocumentsAct ConfirmDiscardNavigation)
                                 (DocumentsAct CancelPendingNavigation)
                                 "tt-btn tt-btn-danger"
-                            else if isDirty
-                                then viewUnsavedNavModal
-                                    msgs.confirmUnsavedTitle
-                                    (if hasPendingOrConflicts || hasUnverifiedProtected then msgs.confirmUnsavedLogoutPendingBody else msgs.confirmUnsavedLogoutBody)
-                                    msgs.actionSaveAndLogout
-                                    msgs.actionDiscardAndLogout
-                                    msgs.actionCancel
-                                else if hasPendingOrConflicts || hasStoredOrOrphanedDrafts || hasUnverifiedProtected
-                                    then viewConfirmModal
-                                        msgs.confirmLogoutPendingTitle
-                                        msgs.confirmLogoutPendingOnlyBody
-                                        msgs.actionLogoutAnyway
-                                        msgs.actionCancel
-                                        (DocumentsAct ConfirmDiscardNavigation)
-                                        (DocumentsAct CancelPendingNavigation)
-                                        "tt-btn tt-btn-danger"
-                                    else viewConfirmModal
-                                        msgs.confirmLogoutPendingTitle
-                                        msgs.confirmLogoutCleanBody
-                                        msgs.actionLogout
-                                        msgs.actionCancel
-                                        (DocumentsAct ConfirmDiscardNavigation)
-                                        (DocumentsAct CancelPendingNavigation)
-                                        "tt-btn tt-btn-primary"
-                Just _ ->
-                    viewUnsavedNavModal
-                        msgs.confirmUnsavedTitle
-                        msgs.confirmUnsavedBody
-                        msgs.actionSaveAndContinue
-                        msgs.actionDiscardAndContinue
-                        msgs.actionCancel
-        ]
+                            else viewConfirmModal
+                                msgs.confirmLogoutPendingTitle
+                                msgs.confirmLogoutCleanBody
+                                msgs.actionLogout
+                                msgs.actionCancel
+                                (DocumentsAct ConfirmDiscardNavigation)
+                                (DocumentsAct CancelPendingNavigation)
+                                "tt-btn tt-btn-primary"
+        Just (DlgPendingNav _) ->
+            viewUnsavedNavModal
+                msgs.confirmUnsavedTitle
+                msgs.confirmUnsavedBody
+                msgs.actionSaveAndContinue
+                msgs.actionDiscardAndContinue
+                msgs.actionCancel
 
 viewExportModal ::
        UiMessages
@@ -660,27 +659,28 @@ viewExportModal msgs state docTitle docBody docFmt gfmBreaks opts =
 viewBackupZipModal ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> View () () ClientState ClientAction
-viewBackupZipModal msgs state =
+viewBackupZipModal msgs state ws =
     let bUi :: BackupZipUiMessages
         bUi = msgs.backupZipUi
 
         bz :: BackupZipModalState
-        bz = state.backupZip
+        bz = ws.backupZip
 
         isBusy :: Bool
-        isBusy = bz.isZipExporting || bz.isRestoring || state.bulkExport.isBulkExporting
+        isBusy = bz.isZipExporting || bz.isRestoring || ws.bulkExport.isBulkExporting
 
         isWorkspaceImportBusy :: Bool
         isWorkspaceImportBusy =
-            state.isImportingDocument
-                || state.isCreatingDocument
-                || isJust state.duplicatingDocId
-                || state.bulkOrganize.isMutating
-                || state.bulkTrash.isBulkTrashMutating
+            ws.isImportingDocument
+                || ws.isCreatingDocument
+                || isJust ws.duplicatingDocId
+                || ws.bulkOrganize.isMutating
+                || ws.bulkTrash.isBulkTrashMutating
 
         isOfflineCtx :: Bool
-        isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        isOfflineCtx = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         scrimAttrs :: [Attribute ClientState ClientAction]
         scrimAttrs =
@@ -688,8 +688,8 @@ viewBackupZipModal msgs state =
                 : [ HE.onClick (BackupZipAct CloseBackupZipModal) | not isBusy ]
 
         bulkProgressView :: View () () ClientState ClientAction
-        bulkProgressView = case state.bulkExport.bulkExportProgress of
-            Just (doneCnt, totalCnt) | state.bulkExport.isBulkExporting ->
+        bulkProgressView = case ws.bulkExport.bulkExportProgress of
+            Just (doneCnt, totalCnt) | ws.bulkExport.isBulkExporting ->
                 renderProgressRow msgs.actionBulkExporting doneCnt totalCnt (BackupZipAct CancelBulkExport)
             _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
 
@@ -726,7 +726,7 @@ viewBackupZipModal msgs state =
                         not isBusy
                             && not isWorkspaceImportBusy
                             && not bz.isLoadingExisting
-                            && not state.isLoggingOut
+                            && not ws.isLoggingOut
                             && importCount > 0
 
                     startLabel :: Text
@@ -860,7 +860,7 @@ viewBackupZipModal msgs state =
                                   , HP.class_ "tt-backup-include-trashed-checkbox"
                                   , HP.checked_ bz.backupIncludeTrashed
                                   , HE.onChange (const (BackupZipAct ToggleBackupIncludeTrashed))
-                                  ] <> disabledAttr (isBusy || state.bulkExport.isBulkExporting || state.isLoggingOut)
+                                  ] <> disabledAttr (isBusy || ws.bulkExport.isBulkExporting || ws.isLoggingOut)
                                 )
                             , H.span_ [] [ text (ms bUi.jsonBackupIncludeTrashedLabel) ]
                             ]
@@ -870,7 +870,7 @@ viewBackupZipModal msgs state =
                                   , HP.class_ "tt-backup-include-revisions-checkbox"
                                   , HP.checked_ (bz.backupIncludeRevisions && not isOfflineCtx)
                                   , HE.onChange (const (BackupZipAct ToggleBackupIncludeRevisions))
-                                  ] <> disabledAttr (isBusy || state.bulkExport.isBulkExporting || state.isLoggingOut || isOfflineCtx)
+                                  ] <> disabledAttr (isBusy || ws.bulkExport.isBulkExporting || ws.isLoggingOut || isOfflineCtx)
                                 )
                             , H.span_ [] [ text (ms bUi.jsonBackupIncludeRevisionsLabel) ]
                             ]
@@ -878,14 +878,14 @@ viewBackupZipModal msgs state =
                     , if isOfflineCtx
                         then H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.jsonBackupRevisionsOfflineHint) ]
                         else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                    , if state.bulkExport.isBulkExporting
+                    , if ws.bulkExport.isBulkExporting
                         then H.span_ [ HP.class_ "tt-slot-empty" ] []
                         else H.div_ [ HP.class_ "tt-backup-action-row" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-json-backup-run-btn"
                                   , HE.onClick (BackupZipAct RequestBulkExport)
-                                  ] <> disabledAttr (isBusy || state.isLoggingOut)
+                                  ] <> disabledAttr (isBusy || ws.isLoggingOut)
                                 )
                                 [ text (ms bUi.actionStartJsonBackup) ]
                             ]
@@ -901,7 +901,7 @@ viewBackupZipModal msgs state =
                             ]
                       ]
                         <> [ H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.zipScopeTrashHint) ]
-                           | bz.zipScope == ZipScopeCurrentFilter && state.filterState.status == StatusTrashed
+                           | bz.zipScope == ZipScopeCurrentFilter && ws.filterState.status == StatusTrashed
                            ]
                         <> [ H.div_ [ HP.class_ "tt-backup-zip-error", HP.role_ "alert" ] [ text (ms errTxt) ]
                            | Just errTxt <- [bz.zipExportError]
@@ -911,7 +911,7 @@ viewBackupZipModal msgs state =
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-primary tt-zip-export-run-btn"
                                       , HE.onClick (BackupZipAct RequestZipExport)
-                                      ] <> disabledAttr (isBusy || state.isLoggingOut)
+                                      ] <> disabledAttr (isBusy || ws.isLoggingOut)
                                     )
                                     [ text (ms bUi.actionStartZipExport) ]
                                 ]
@@ -931,7 +931,7 @@ viewBackupZipModal msgs state =
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-secondary tt-backup-pick-btn"
                                           , HE.onClick (BackupZipAct RequestPickBackupJsonFile)
-                                          ] <> disabledAttr (isBusy || isWorkspaceImportBusy || state.isLoggingOut)
+                                          ] <> disabledAttr (isBusy || isWorkspaceImportBusy || ws.isLoggingOut)
                                         )
                                         [ text (ms (if isJust bz.parsedBundle || isJust bz.parsedZipArchive then bUi.actionChangeBackupFile else bUi.actionPickBackupFile)) ]
                                   ]
@@ -958,9 +958,9 @@ viewBackupZipModal msgs state =
                         [ H.input_
                             ( [ HP.type_ "checkbox"
                               , HP.class_ "tt-import-frontmatter-checkbox"
-                              , HP.checked_ state.importParseFrontmatter
+                              , HP.checked_ ws.importParseFrontmatter
                               , HE.onChange (const (BackupZipAct ToggleImportParseFrontmatter))
-                              ] <> disabledAttr (isBusy || state.isImportingDocument || state.isLoggingOut)
+                              ] <> disabledAttr (isBusy || ws.isImportingDocument || ws.isLoggingOut)
                             )
                         , H.span_ [] [ text (ms bUi.importFrontmatterLabel) ]
                         ]
@@ -970,7 +970,7 @@ viewBackupZipModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
                               , HE.onClick (BackupZipAct RequestImportDocument)
-                              ] <> disabledAttr (isBusy || isSwrPending state || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating || state.isLoggingOut)
+                              ] <> disabledAttr (isBusy || isSwrPending state || ws.isImportingDocument || ws.isCreatingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating || ws.isLoggingOut)
                             )
                             [ text (ms msgs.actionImport) ]
                         ]
@@ -985,9 +985,9 @@ viewBackupZipModal msgs state =
                 ( [ HP.type_ "radio"
                   , HP.name_ "tt-zip-export-scope"
                   , HP.value_ (ms rawVal)
-                  , HP.checked_ (state.backupZip.zipScope == scopeVal)
+                  , HP.checked_ (ws.backupZip.zipScope == scopeVal)
                   , HE.onChange (const (BackupZipAct (SetZipExportScope scopeVal)))
-                  ] <> disabledAttr (state.backupZip.isZipExporting || state.backupZip.isRestoring)
+                  ] <> disabledAttr (ws.backupZip.isZipExporting || ws.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
             ]
@@ -999,9 +999,9 @@ viewBackupZipModal msgs state =
                 ( [ HP.type_ "radio"
                   , HP.name_ "tt-backup-restore-policy"
                   , HP.value_ (ms rawVal)
-                  , HP.checked_ (state.backupZip.conflictPolicy == polVal)
+                  , HP.checked_ (ws.backupZip.conflictPolicy == polVal)
                   , HE.onChange (const (BackupZipAct (SetBackupRestoreConflictPolicy polVal)))
-                  ] <> disabledAttr (state.backupZip.isZipExporting || state.backupZip.isRestoring)
+                  ] <> disabledAttr (ws.backupZip.isZipExporting || ws.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
             ]
@@ -1043,13 +1043,13 @@ viewBackupZipModal msgs state =
                     []
                 ]
 
-viewCommandPaletteModal :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewCommandPaletteModal msgs state =
+viewCommandPaletteModal :: UiMessages -> ClientState -> WorkspaceState -> View () () ClientState ClientAction
+viewCommandPaletteModal msgs state ws =
     let pUi :: PaletteUiMessages
         pUi = msgs.paletteUi
 
         effectiveInput :: EffectivePaletteInput
-        effectiveInput = resolveEffectivePaletteInput state.quickPalette.paletteMode state.quickPalette.commandPaletteQuery
+        effectiveInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
 
         isQuickTabActive :: Bool
         isQuickTabActive = case effectiveInput of
@@ -1078,10 +1078,10 @@ viewCommandPaletteModal msgs state =
             PaletteInputGoToLine{} -> pUi.goToLineModeTitle
 
         totalDocLines :: Int
-        totalDocLines = max 1 state.editorStats.lineCount
+        totalDocLines = max 1 (activeEditorStatsOrEmpty state).lineCount
 
         currentCursorLine :: Int
-        currentCursorLine = max 1 state.editorStats.cursorLine
+        currentCursorLine = max 1 (activeEditorStatsOrEmpty state).cursorLine
 
         lineRangeGuideText :: Text
         lineRangeGuideText = formatGoToLinePrompt msgs totalDocLines currentCursorLine
@@ -1091,11 +1091,11 @@ viewCommandPaletteModal msgs state =
             PaletteInputDocs{}     -> pUi.quickSwitcherEmpty
             PaletteInputCommands{} -> msgs.commandPaletteEmpty
             PaletteInputHeadings{} ->
-                if isNothing state.selectedDocument || state.draft.format /= FormatMarkdown
+                if maybe True (\ ed -> ed.draft.format /= FormatMarkdown) ws.activeEditor
                     then pUi.headingModeEmptyNoDoc
                     else pUi.headingModeEmptyNoMatch
             PaletteInputGoToLine{} ->
-                if isNothing state.selectedDocument
+                if isNothing ws.activeEditor
                     then pUi.goToLinePromptNoDoc
                     else lineRangeGuideText
 
@@ -1117,7 +1117,7 @@ viewCommandPaletteModal msgs state =
         mGoToLineTarget :: Maybe (Int, Int)
         mGoToLineTarget = case effectiveInput of
             PaletteInputGoToLine _ (Just rawLine)
-                | isJust state.selectedDocument ->
+                | isJust ws.activeEditor ->
                     Just (rawLine, max 1 (min totalDocLines rawLine))
             _ -> Nothing
 
@@ -1144,7 +1144,7 @@ viewCommandPaletteModal msgs state =
             PaletteInputGoToLine{} -> maybe 0 (const 1) mGoToLineTarget
 
         activeIdx :: Int
-        activeIdx = clampActiveIndex totalCount state.quickPalette.paletteActiveIndex
+        activeIdx = clampActiveIndex totalCount ws.quickPalette.paletteActiveIndex
 
         optionIdFor :: Int -> Text
         optionIdFor idx = "tt-palette-opt-" <> Txt.pack (show idx)
@@ -1176,7 +1176,7 @@ viewCommandPaletteModal msgs state =
                 searchableMeta = Txt.intercalate " · " (folderParts <> tagParts)
 
                 timePart :: Text
-                timePart = formatLocalTimestamp state.tzOffsetMinutes cand.summary.updatedAt
+                timePart = formatLocalTimestamp state.device.tzOffsetMinutes cand.summary.updatedAt
 
                 metaNodes :: [View () () ClientState ClientAction]
                 metaNodes
@@ -1238,15 +1238,15 @@ viewCommandPaletteModal msgs state =
                 shortcutLabels :: [Text]
                 shortcutLabels = case cand.shortcutId of
                     Just scId ->
-                        map (formatKeyChordDisplay state.shortcutPlatform)
-                            (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetBuiltin scId))
+                        map (formatKeyChordDisplay state.device.shortcutPlatform)
+                            (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetBuiltin scId))
                     Nothing -> case cand.key of
                         PalKeyExt extId cmdId ->
-                            map (formatKeyChordDisplay state.shortcutPlatform)
-                                (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetExtension extId cmdId))
+                            map (formatKeyChordDisplay state.device.shortcutPlatform)
+                                (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetExtension extId cmdId))
                         PalKeyMacroRunSlot slotId ->
-                            map (formatKeyChordDisplay state.shortcutPlatform)
-                                (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetMacroSlot slotId))
+                            map (formatKeyChordDisplay state.device.shortcutPlatform)
+                                (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetMacroSlot slotId))
                         _ -> []
 
                 rightBadges :: [View () () ClientState ClientAction]
@@ -1380,7 +1380,7 @@ viewCommandPaletteModal msgs state =
 
         isQuickDocsLoading :: Bool
         isQuickDocsLoading = case effectiveInput of
-            PaletteInputDocs{} -> state.quickPalette.quickSwitcherLoading
+            PaletteInputDocs{} -> ws.quickPalette.quickSwitcherLoading
             _                  -> False
 
         statusCountText :: Text
@@ -1432,7 +1432,7 @@ viewCommandPaletteModal msgs state =
                       , HP.aria_ "controls" "tt-command-palette-listbox"
                       , textProp "autocomplete" "off"
                       , textProp "spellcheck" "false"
-                      , HP.value_ (ms state.quickPalette.commandPaletteQuery)
+                      , HP.value_ (ms ws.quickPalette.commandPaletteQuery)
                       , HP.placeholder_ (ms inputPlaceholder)
                       , HE.onInput (PaletteAct . UpdateCommandPaletteQuery . toTextFromMiso)
                       ] <> activeDescAttr
@@ -1483,11 +1483,12 @@ viewCommandPaletteModal msgs state =
 viewConflictMergeModal ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> ConflictMergeState
     -> View () () ClientState ClientAction
-viewConflictMergeModal msgs state mergeState =
+viewConflictMergeModal msgs state ws mergeState =
     let mErr :: Maybe Text
-        mErr = state.lastError
+        mErr = state.device.lastError
 
         isSaving :: Bool
         isSaving = case mergeState of
@@ -1525,7 +1526,7 @@ viewConflictMergeModal msgs state mergeState =
                     isBusy = mSess.isSavingMerge || mSess.isSavingAsNew
 
                     isOffline :: Bool
-                    isOffline = state.networkStatus == NetworkOffline
+                    isOffline = state.device.networkStatus == NetworkOffline
 
                     summaryText :: Text
                     summaryText
@@ -1705,7 +1706,7 @@ viewConflictMergeModal msgs state mergeState =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-merge-save-as-new-btn"
                                   , HE.onClick (DraftCenterMergeAct SaveMergedAsNewDocument)
-                                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || state.isCreatingDocument || state.isImportingDocument)
+                                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || ws.isCreatingDocument || ws.isImportingDocument)
                                 )
                                 [ text (ms saveAsNewLabel) ]
                             , H.button_
@@ -2057,8 +2058,9 @@ viewConflictMergeModal msgs state mergeState =
 viewDraftCenterModal ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> View () () ClientState ClientAction
-viewDraftCenterModal msgs state =
+viewDraftCenterModal msgs state ws =
     let dUi :: DiffUiMessages
         dUi = msgs.diffUi
 
@@ -2066,25 +2068,25 @@ viewDraftCenterModal msgs state =
         storedItems = collectDraftCenterStoredDrafts state
 
         orphans :: [StoredDraft]
-        orphans = Map.elems state.orphanedDrafts
+        orphans = Map.elems ws.orphanedDrafts
 
         pendingItems :: [PendingSyncSave]
-        pendingItems = Map.elems state.pendingSaves
+        pendingItems = Map.elems ws.pendingSaves
 
         conflicts :: [SyncConflict]
-        conflicts = Map.elems state.syncConflicts
+        conflicts = Map.elems ws.syncConflicts
 
         totalCount :: Int
         totalCount = countDraftCenterItems state
 
         isOffline :: Bool
-        isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        isOffline = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         isSaving :: Bool
-        isSaving = isJust state.savingDocument
+        isSaving = isJust ws.activeSave
 
         isDocCreateBusy :: Bool
-        isDocCreateBusy = state.isCreatingDocument || state.isImportingDocument
+        isDocCreateBusy = ws.isCreatingDocument || ws.isImportingDocument
 
         renderStat :: Text -> Int -> Text -> View () () ClientState ClientAction
         renderStat lbl cnt cls =
@@ -2115,7 +2117,7 @@ viewDraftCenterModal msgs state =
                                    ]
                             )
                         , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
-                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes sd.savedAt)) ]
+                            [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes sd.savedAt)) ]
                         ]
                     , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
                         [ H.button_
@@ -2148,7 +2150,7 @@ viewDraftCenterModal msgs state =
                                ]
                         )
                     , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
-                        [ text (ms (formatLocalTimestamp state.tzOffsetMinutes ps.queuedAt)) ]
+                        [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes ps.queuedAt)) ]
                     ]
                 , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
                     [ H.button_
@@ -2174,7 +2176,7 @@ viewDraftCenterModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-merge-btn"
                               , HE.onClick (DraftCenterMergeAct (DraftCenterOpenMerge conflict.docId))
-                              ] <> disabledAttr (isOffline || isJust state.conflictMerge)
+                              ] <> disabledAttr (isOffline || isJust (conflictMergeMaybe state))
                             )
                             [ text (ms msgs.actionOpenConflictMerge) ]
                       | isMergeableConflict conflict
@@ -2207,7 +2209,7 @@ viewDraftCenterModal msgs state =
                     [ H.div_ [ HP.class_ "tt-draft-center-row-info" ]
                         [ H.span_ [ HP.class_ "tt-draft-center-row-title" ] [ text (ms titleTxt) ]
                         , H.span_ [ HP.class_ "tt-draft-center-row-meta" ]
-                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes sd.savedAt)) ]
+                            [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes sd.savedAt)) ]
                         ]
                     , H.div_ [ HP.class_ "tt-draft-center-row-actions" ]
                         [ H.button_
@@ -2228,7 +2230,7 @@ viewDraftCenterModal msgs state =
 
         discardAllControls :: View () () ClientState ClientAction
         discardAllControls
-            | state.draftCenter.confirmDiscardAllDrafts =
+            | ws.draftCenter.confirmDiscardAllDrafts =
                 H.div_ [ HP.class_ "tt-draft-center-section-actions" ]
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -2298,7 +2300,7 @@ viewDraftCenterModal msgs state =
                                         ( [ HP.type_ "button"
                                           , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-sync-btn"
                                           , HE.onClick (DraftCenterMergeAct DraftCenterSyncNow)
-                                          ] <> disabledAttr (isOffline || isSaving || isJust state.syncingDocId)
+                                          ] <> disabledAttr (isOffline || isSaving || isJust ws.syncingDocId)
                                         )
                                         [ text (ms dUi.draftCenterActionSyncAll) ]
                                     ]
@@ -2416,16 +2418,17 @@ viewConfirmModal titleText bodyText confirmLabel cancelLabel onConfirm onCancel 
 viewTemplateModal ::
        UiMessages
     -> ClientState
+    -> WorkspaceState
     -> View () () ClientState ClientAction
-viewTemplateModal msgs state =
+viewTemplateModal msgs state ws =
     let tui :: TemplateUiMessages
         tui = msgs.templateUi
 
         tm :: TemplateModalState
-        tm = state.templateModal
+        tm = ws.templateModal
 
         isOffline :: Bool
-        isOffline = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
+        isOffline = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         isMutatingTpl :: Bool
         isMutatingTpl = tm.tplSaving || isJust tm.tplDeletingId
@@ -2433,17 +2436,17 @@ viewTemplateModal msgs state =
         isDocBusy :: Bool
         isDocBusy =
             isSwrPending state
-                || state.isCreatingDocument
-                || state.isImportingDocument
-                || isJust state.duplicatingDocId
-                || state.bulkOrganize.isMutating
-                || state.bulkTrash.isBulkTrashMutating
+                || ws.isCreatingDocument
+                || ws.isImportingDocument
+                || isJust ws.duplicatingDocId
+                || ws.bulkOrganize.isMutating
+                || ws.bulkTrash.isBulkTrashMutating
                 || isMutatingTpl
 
         countLabel :: Text
         countLabel =
             tui.countPrefix
-                <> Txt.pack (show (length state.templates))
+                <> Txt.pack (show (length ws.templates))
                 <> " / "
                 <> Txt.pack (show maxTemplatesPerUser)
 
@@ -2460,7 +2463,7 @@ viewTemplateModal msgs state =
 
                 expandText :: Text -> Text -> Text
                 expandText titleVar src = case tm.tplPreviewNow of
-                    Just now -> expandTemplateVariables state.tzOffsetMinutes now titleVar src
+                    Just now -> expandTemplateVariables state.device.tzOffsetMinutes now titleVar src
                     Nothing  -> src
 
                 previewTitle :: Text
@@ -2637,11 +2640,11 @@ viewTemplateModal msgs state =
                         ]
                     , H.p_ [ HP.class_ "tt-template-var-hint" ] [ text (ms tui.variableHint) ]
                     ]
-                , if tm.tplLoading && null state.templates
+                , if tm.tplLoading && null ws.templates
                     then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.loadingLabel) ]
-                    else if null state.templates
+                    else if null ws.templates
                         then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.emptyListHint) ]
-                        else H.ul_ [ HP.class_ "tt-template-list" ] (map renderTemplateCard state.templates)
+                        else H.ul_ [ HP.class_ "tt-template-list" ] (map renderTemplateCard ws.templates)
                 , H.div_ [ HP.class_ "tt-template-form-section" ]
                     [ H.div_ [ HP.class_ "tt-template-form-header" ]
                         [ H.h3_ [ HP.class_ "tt-template-form-heading" ] [ text (ms formHeading) ]
@@ -2649,7 +2652,7 @@ viewTemplateModal msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-template-fill-current-btn"
                               , HE.onClick (TemplateAct TplActFillFromCurrentDoc)
-                              ] <> disabledAttr (isNothing state.selectedDocument || isOffline || isMutatingTpl)
+                              ] <> disabledAttr (isNothing ws.activeEditor || isOffline || isMutatingTpl)
                             )
                             [ text (ms tui.actionFillFromCurrentDoc) ]
                         ]
@@ -2795,7 +2798,7 @@ viewExtensionParamPromptModal msgs state pr =
   where
     lookupCmd :: Maybe ExtensionCommandInfo
     lookupCmd = do
-        entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.extRuntime.extensionCatalog
+        entry <- find (\ e -> e.metadata.extensionId == pr.promptExtId) state.device.extensionCatalog
         find (\ c -> c.commandId == pr.promptCmdId) entry.commands
 
     renderField :: ExtensionParamSpec -> View () () ClientState ClientAction
@@ -2930,12 +2933,12 @@ viewDocumentShareModal msgs state sm =
             Nothing -> []
             Just info ->
                 let fullUrl :: Text
-                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.routing.appBasePath info.token
+                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.device.routing.appBasePath info.token
 
                     expirySummary :: Text
                     expirySummary = case info.expiresAt of
                         Nothing    -> sUi.currentExpiresLabel <> sUi.currentExpiresNever
-                        Just expTs -> sUi.currentExpiresLabel <> formatLocalTimestamp state.tzOffsetMinutes expTs
+                        Just expTs -> sUi.currentExpiresLabel <> formatLocalTimestamp state.device.tzOffsetMinutes expTs
                 in  [ H.div_ [ HP.class_ "tt-share-url-section" ]
                         [ H.label_ [ HP.for_ "tt-share-url-input", HP.class_ "tt-field-label" ]
                             [ text (ms sUi.urlLabel) ]

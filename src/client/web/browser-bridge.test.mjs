@@ -96,16 +96,11 @@ import {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
-  resolveMergeModalShortcutSelector,
   savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
   setBridge,
-  shouldCloseOverflowMenuOnEscape,
-  shouldCloseStatsPopoverOnEscape,
-  shouldDismissToastOnEscape,
-  shouldExitZenModeOnEscape,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   startBootPrefetch,
@@ -1080,45 +1075,6 @@ describe("M36 TamaTsuzuraToastBridge and Escape dismissal priority", () => {
     clock.advance(5000);
     assert.deepEqual(expired, []);
   });
-
-  it("respects Escape dismissal priority (yields to modals/search/recording/menus unless focus is inside toast)", () => {
-    const mkDoc = ({
-      hasToast = true,
-      focusInsideToast = false,
-      hasModal = false,
-      hasRecording = false,
-      hasSearch = false,
-      hasOverflow = false,
-    } = {}) => ({
-      activeElement: focusInsideToast
-        ? { closest: (sel) => (sel === ".tt-toast" ? {} : null) }
-        : { closest: () => null },
-      querySelector: (sel) => {
-        if (sel === '.tt-toast [data-toast-close="true"]:not(:disabled)') {
-          return hasToast ? { click() {} } : null;
-        }
-        if (sel === ".tt-modal-backdrop") return hasModal ? {} : null;
-        if (sel === '[data-shortcut-recording="true"]') return hasRecording ? {} : null;
-        if (sel === ".tt-search-panel") return hasSearch ? {} : null;
-        if (sel === ".tt-overflow-panel.tt-overflow-open") return hasOverflow ? {} : null;
-        return null;
-      },
-    });
-
-    const esc = { key: "Escape", isComposing: false, keyCode: 27, defaultPrevented: false };
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc()), true);
-    assert.equal(shouldDismissToastOnEscape({ ...esc, defaultPrevented: true }, mkDoc()), false);
-    assert.equal(shouldDismissToastOnEscape({ key: "Enter", isComposing: false, keyCode: 13 }, mkDoc()), false);
-    assert.equal(shouldDismissToastOnEscape({ key: "Escape", isComposing: true, keyCode: 229 }, mkDoc()), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasToast: false })), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasModal: true })), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasRecording: true })), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasRecording: true, focusInsideToast: true })), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasSearch: true })), false);
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasOverflow: true })), false);
-    // Explicit focus inside the toast allows Escape to dismiss it directly even if a modal is open behind it.
-    assert.equal(shouldDismissToastOnEscape(esc, mkDoc({ hasModal: true, focusInsideToast: true })), true);
-  });
 });
 
 describe("M38: client diagnostics and Service Worker update check bridge", () => {
@@ -1883,104 +1839,6 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     }
   });
 
-  it("shouldCloseOverflowMenuOnEscape closes open menus only when no modal/recording blocks Escape", () => {
-    const makeDoc = (selectors) => ({
-      querySelector: (sel) => (selectors.includes(sel) ? {} : null),
-    });
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([".tt-overflow-panel.tt-overflow-open"])),
-      true
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open"])),
-      true
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape(
-        { key: "Escape" },
-        makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open", ".tt-modal-backdrop"])
-      ),
-      false
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape(
-        { key: "Escape" },
-        makeDoc([".tt-doc-row-menu-panel.tt-doc-row-menu-open", '[data-shortcut-recording="true"]'])
-      ),
-      false
-    );
-    assert.equal(
-      shouldDismissToastOnEscape(
-        { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27 },
-        makeDoc(['.tt-toast [data-toast-close="true"]:not(:disabled)', ".tt-doc-row-menu-panel.tt-doc-row-menu-open"])
-      ),
-      false
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape({ key: "Escape" }, makeDoc([])),
-      false
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape(
-        { key: "Escape" },
-        makeDoc([".tt-overflow-panel.tt-overflow-open", ".tt-modal-backdrop"])
-      ),
-      false
-    );
-    assert.equal(
-      shouldCloseOverflowMenuOnEscape(
-        { key: "Escape", isComposing: true },
-        makeDoc([".tt-overflow-panel.tt-overflow-open"])
-      ),
-      false
-    );
-  });
-
-  it("shouldCloseStatsPopoverOnEscape closes popover with higher priority than toast and yields to modals/recording/IME", () => {
-    const makeDoc = (selectors) => ({
-      querySelector: (sel) => (selectors.includes(sel) ? {} : null),
-      activeElement: null,
-    });
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([".tt-stats-popover"])),
-      true
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([".tt-stats-popover", ".tt-modal-backdrop"])),
-      false
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape(
-        { key: "Escape" },
-        makeDoc([".tt-stats-popover", '[data-shortcut-recording="true"]'])
-      ),
-      false
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape", isComposing: true }, makeDoc([".tt-stats-popover"])),
-      false
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape", keyCode: 229 }, makeDoc([".tt-stats-popover"])),
-      false
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape", defaultPrevented: true }, makeDoc([".tt-stats-popover"])),
-      false
-    );
-    assert.equal(
-      shouldCloseStatsPopoverOnEscape({ key: "Escape" }, makeDoc([])),
-      false
-    );
-    assert.equal(
-      shouldDismissToastOnEscape(
-        { key: "Escape" },
-        makeDoc(['.tt-toast [data-toast-close="true"]:not(:disabled)', ".tt-stats-popover"])
-      ),
-      false
-    );
-  });
-
   it("extractPreviewAnchorTargetId decodes valid hash anchors and ignores non-anchors", () => {
     assert.equal(extractPreviewAnchorTargetId("#tt-md-h-my-heading"), "tt-md-h-my-heading");
     assert.equal(extractPreviewAnchorTargetId("#tt-md-h-%E7%AC%AC1%E7%AB%A0"), "tt-md-h-第1章");
@@ -2331,30 +2189,6 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       } else {
         delete globalThis.document;
       }
-    }
-
-    const mkDoc = (selectors) => ({
-      querySelector: (sel) => (selectors.includes(sel) ? { click: () => {} } : null),
-    });
-    const esc = { key: "Escape", isComposing: false, keyCode: 27, defaultPrevented: false };
-    assert.equal(shouldExitZenModeOnEscape(esc, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), true);
-    assert.equal(shouldExitZenModeOnEscape(esc, mkDoc([])), false);
-    assert.equal(shouldExitZenModeOnEscape({ ...esc, shiftKey: true }, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), false);
-    assert.equal(shouldExitZenModeOnEscape({ ...esc, isComposing: true }, mkDoc(['[data-zen-exit="true"]:not(:disabled)'])), false);
-    for (const blocking of [
-      ".tt-modal-backdrop",
-      '[data-shortcut-recording="true"]',
-      '.tt-toast [data-toast-close="true"]:not(:disabled)',
-      ".tt-stats-popover",
-      ".tt-overflow-panel.tt-overflow-open",
-      ".tt-doc-row-menu-panel.tt-doc-row-menu-open",
-      ".tt-search-panel",
-    ]) {
-      assert.equal(
-        shouldExitZenModeOnEscape(esc, mkDoc(['[data-zen-exit="true"]:not(:disabled)', blocking])),
-        false,
-        `Zen Escape must yield to ${blocking}`
-      );
     }
   });
 
@@ -4039,61 +3873,6 @@ describe("M68 Phase 2: idleAutoSaveInterval normalization and 3-way merge keyboa
     } finally {
       globalThis.localStorage = prevStorage;
     }
-  });
-
-  it("resolves 3-way merge shortcuts only when merge modal is topmost and focus is outside text inputs", () => {
-    const mergeBackdrop = {
-      querySelector(sel) {
-        return sel === ".tt-merge-modal" ? {} : null;
-      },
-    };
-    const otherBackdrop = {
-      querySelector() {
-        return null;
-      },
-    };
-    const makeDoc = (backdrops, activeElement = { tagName: "BODY", isContentEditable: false }) => ({
-      activeElement,
-      querySelectorAll(sel) {
-        return sel === ".tt-modal-backdrop" ? backdrops : [];
-      },
-    });
-    const makeKeyEvent = (overrides = {}) => ({
-      key: "",
-      ctrlKey: false,
-      metaKey: false,
-      altKey: false,
-      shiftKey: false,
-      isComposing: false,
-      keyCode: 0,
-      defaultPrevented: false,
-      ...overrides,
-    });
-
-    const docWithMerge = makeDoc([mergeBackdrop]);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "n" }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "N", shiftKey: true }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "ArrowDown", altKey: true }), docWithMerge), '[data-merge-shortcut="next"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "p" }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "P", shiftKey: true }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "ArrowUp", altKey: true }), docWithMerge), '[data-merge-shortcut="prev"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", shiftKey: true }), docWithMerge), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), docWithMerge), '[data-merge-shortcut="ours"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "2" }), docWithMerge), '[data-merge-shortcut="theirs"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "3" }), docWithMerge), '[data-merge-shortcut="both-ours"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "4" }), docWithMerge), '[data-merge-shortcut="both-theirs"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "5" }), docWithMerge), '[data-merge-shortcut="base"]:not(:disabled)');
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "e" }), docWithMerge), '[data-merge-shortcut="custom"]:not(:disabled)');
-
-    // Guards: IME, Ctrl/Meta, input/textarea/contentEditable, non-topmost merge modal
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", isComposing: true }), docWithMerge), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", ctrlKey: true }), docWithMerge), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1", metaKey: true }), docWithMerge), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([mergeBackdrop], { tagName: "TEXTAREA", isContentEditable: false })), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "n" }), makeDoc([mergeBackdrop], { tagName: "INPUT", isContentEditable: false })), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "2" }), makeDoc([mergeBackdrop], { tagName: "DIV", isContentEditable: true })), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([mergeBackdrop, otherBackdrop])), null);
-    assert.equal(resolveMergeModalShortcutSelector(makeKeyEvent({ key: "1" }), makeDoc([])), null);
   });
 });
 

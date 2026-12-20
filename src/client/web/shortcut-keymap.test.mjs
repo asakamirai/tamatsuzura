@@ -5,6 +5,7 @@ import {
   buildDefaultShortcutBindings,
   buildDispatchMap,
   chordToCodeMirrorKey,
+  classifyMergeShortcutKey,
   isFastPathPlainKey,
   isModifierOnlyKey,
   normalizeKeyEvent,
@@ -239,4 +240,37 @@ test("shouldExcludeBuiltInBinding catches OS-specific properties including linux
   assert.equal(shouldExcludeBuiltInBinding({ linux: "Ctrl-Shift-z", run: otherFn }, blockedKeys, blockedFns), true);
   assert.equal(shouldExcludeBuiltInBinding({ key: "Mod-z", run: undoFn }, new Set(), blockedFns), true);
   assert.equal(shouldExcludeBuiltInBinding({ key: "Mod-u", run: otherFn }, blockedKeys, blockedFns), false);
+});
+
+test("classifyMergeShortcutKey normalizes 3-way merge shortcuts and respects modifier/IME guards (M79 RF-WEB-03)", () => {
+  const mk = (overrides = {}) => ({
+    key: "",
+    ctrlKey: false,
+    metaKey: false,
+    altKey: false,
+    shiftKey: false,
+    isComposing: false,
+    keyCode: 0,
+    defaultPrevented: false,
+    ...overrides,
+  });
+
+  assert.equal(classifyMergeShortcutKey(mk({ key: "n" })), "next");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "N", shiftKey: true })), "next");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "ArrowDown", altKey: true })), "next");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "p" })), "prev");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "P", shiftKey: true })), "prev");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "ArrowUp", altKey: true })), "prev");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1" })), "ours");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "2" })), "theirs");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "3" })), "both-ours");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "4" })), "both-theirs");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "5" })), "base");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "e" })), "custom");
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1", shiftKey: true })), null);
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1", ctrlKey: true })), null);
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1", metaKey: true })), null);
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1", isComposing: true })), null);
+  assert.equal(classifyMergeShortcutKey(mk({ key: "1", defaultPrevented: true })), null);
+  assert.equal(classifyMergeShortcutKey(mk({ key: "ArrowLeft", altKey: true })), null);
 });

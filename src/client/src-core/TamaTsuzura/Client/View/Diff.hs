@@ -36,6 +36,7 @@ import           TamaTsuzura.Client.State
     ( BulkOrganizeState(..)
     , BulkTrashState(..)
     , ClientState(..)
+    , DeviceState(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
     , DiffRenderKey(..)
@@ -44,7 +45,11 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
+    , WorkspaceState(..)
+    , activeDraftOrEmpty
     , currentAuthSession
+    , withWorkspaceOr
+    , workspaceMaybe
     )
 import           TamaTsuzura.Client.State.Helpers
     ( canUseSideBySideDiff
@@ -119,7 +124,18 @@ viewRevisionHistoryPanel ::
     -> Document
     -> Bool
     -> View () () ClientState ClientAction
-viewRevisionHistoryPanel msgs state doc readOnly =
+viewRevisionHistoryPanel msgs state doc readOnly = case workspaceMaybe state of
+    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Just ws -> viewRevisionHistoryPanelWs msgs state ws doc readOnly
+
+viewRevisionHistoryPanelWs ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> Bool
+    -> View () () ClientState ClientAction
+viewRevisionHistoryPanelWs msgs state ws doc readOnly =
     H.section_ [ HP.class_ "tt-history-panel", HP.aria_ "label" (ms msgs.historyHeading) ]
         [ H.div_ [ HP.class_ "tt-history-header" ]
             [ H.div_ [ HP.class_ "tt-section-header" ]
@@ -158,19 +174,19 @@ viewRevisionHistoryPanel msgs state doc readOnly =
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = state.revisionHistory
+    rh = ws.revisionHistory
 
     isSaving :: Bool
-    isSaving = isJust state.savingDocument
+    isSaving = isJust ws.activeSave
 
     isRestoring :: Bool
-    isRestoring = isJust state.restoringRevisionDoc
+    isRestoring = isJust ws.restoringRevisionDoc
 
     isMutating :: Bool
-    isMutating = isJust state.mutatingDocumentId
+    isMutating = isJust ws.mutatingDocumentId
 
     isOnlineAuthed :: Bool
-    isOnlineAuthed = isJust (currentAuthSession state) && state.networkStatus == NetworkOnline
+    isOnlineAuthed = isJust (currentAuthSession state) && state.device.networkStatus == NetworkOnline
 
     hasActiveHistoryFilter :: Bool
     hasActiveHistoryFilter = rh.namedOnly || not (Txt.null (Txt.strip rh.appliedSearchQuery))
@@ -296,7 +312,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                             else H.div_ [ HP.class_ "tt-slot-empty" ] []
                         , viewLineStatsPills (nonNegativeIntValue summary.addedLines) (nonNegativeIntValue summary.removedLines)
                         , H.span_ [ HP.class_ "tt-rev-time" ]
-                            [ text (ms (formatLocalTimestamp state.tzOffsetMinutes summary.createdAt)) ]
+                            [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes summary.createdAt)) ]
                         ]
                     , H.div_ [ HP.class_ "tt-rev-title" ]
                         [ text (ms (displayTitle msgs summary.title)) ]
@@ -343,7 +359,7 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                                     [ text (ms (formatDocumentFormat msgs detail.format)) ]
                                 , viewLineStatsPills (nonNegativeIntValue detail.addedLines) (nonNegativeIntValue detail.removedLines)
                                 , H.span_ [ HP.class_ "tt-rev-time" ]
-                                    [ text (ms (formatLocalTimestamp state.tzOffsetMinutes detail.createdAt)) ]
+                                    [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes detail.createdAt)) ]
                                 ]
                             , H.div_ [ HP.class_ "tt-rev-detail-title" ]
                                 [ text (ms (displayTitle msgs detail.title)) ]
@@ -492,11 +508,14 @@ viewRevisionHistoryPanel msgs state doc readOnly =
 
     viewRevisionDraftDiffTab :: RevisionDetail -> View () () ClientState ClientAction
     viewRevisionDraftDiffTab detail =
-        let titleChanged :: Bool
-            titleChanged = mkDocumentTitle state.draft.titleInput /= Right detail.title
+        let curDraft :: EditorDraft
+            curDraft = activeDraftOrEmpty state
+
+            titleChanged :: Bool
+            titleChanged = mkDocumentTitle curDraft.titleInput /= Right detail.title
 
             fmtChanged :: Bool
-            fmtChanged = state.draft.format /= detail.format
+            fmtChanged = curDraft.format /= detail.format
 
             bodyUnchanged :: Bool
             bodyUnchanged = null rh.draftDiffParsed.hunks
@@ -714,12 +733,12 @@ viewRevisionHistoryPanel msgs state doc readOnly =
                             || isSaving
                             || isMutating
                             || rh.isForkingRev
-                            || state.isCreatingDocument
-                            || state.isImportingDocument
-                            || isJust state.duplicatingDocId
-                            || state.bulkOrganize.isMutating
-                            || state.bulkTrash.isBulkTrashMutating
-                            || state.isLoggingOut
+                            || ws.isCreatingDocument
+                            || ws.isImportingDocument
+                            || isJust ws.duplicatingDocId
+                            || ws.bulkOrganize.isMutating
+                            || ws.bulkTrash.isBulkTrashMutating
+                            || ws.isLoggingOut
                             || not isOnlineAuthed
                         )
                 )
@@ -1042,7 +1061,7 @@ viewDiffControlsBar msgs state mExtraControl =
         effMode = effectiveDiffDisplayMode state
 
         isFallbackActive :: Bool
-        isFallbackActive = state.diffViewMode == DiffModeSideBySide && not sbsAllowed
+        isFallbackActive = withWorkspaceOr DiffModeUnified (.diffViewMode) state == DiffModeSideBySide && not sbsAllowed
 
         modeBtn :: DiffDisplayMode -> Text -> Bool -> Maybe Text -> View () () ClientState ClientAction
         modeBtn mode labelTxt isDisabled mTitle =
@@ -1089,12 +1108,22 @@ viewDiffBeforeSaveModal ::
     -> ClientState
     -> Document
     -> View () () ClientState ClientAction
-viewDiffBeforeSaveModal msgs state doc =
+viewDiffBeforeSaveModal msgs state doc = case workspaceMaybe state of
+    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Just ws -> viewDiffBeforeSaveModalWs msgs state ws doc
+
+viewDiffBeforeSaveModalWs ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> View () () ClientState ClientAction
+viewDiffBeforeSaveModalWs msgs state ws doc =
     let dUi :: DiffUiMessages
         dUi = msgs.diffUi
 
         ds :: DiffBeforeSaveState
-        ds = state.diffBeforeSave
+        ds = ws.diffBeforeSave
 
         hasChanges :: Bool
         hasChanges = diffBeforeSaveHasChanges ds
@@ -1107,14 +1136,14 @@ viewDiffBeforeSaveModal msgs state doc =
                 || isJust ds.saveDiffTagsChange
 
         isOffline :: Bool
-        isOffline = isNothing (currentAuthSession state) || state.networkStatus == NetworkOffline
+        isOffline = isNothing (currentAuthSession state) || state.device.networkStatus == NetworkOffline
 
         isBusy :: Bool
         isBusy =
-            isJust state.savingDocument
-                || isJust state.mutatingDocumentId
-                || isJust state.restoringRevisionDoc
-                || state.syncingDocId == Just doc.id
+            isJust ws.activeSave
+                || isJust ws.mutatingDocumentId
+                || isJust ws.restoringRevisionDoc
+                || ws.syncingDocId == Just doc.id
 
         saveBtnLabel :: Text
         saveBtnLabel

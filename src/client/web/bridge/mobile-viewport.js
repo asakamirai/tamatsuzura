@@ -23,11 +23,12 @@ import {
   computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
-  shouldCloseOverflowMenuOnEscape,
-  shouldCloseStatsPopoverOnEscape,
-  shouldDismissToastOnEscape,
-  shouldExitZenModeOnEscape,
 } from "./toast-escape.js";
+
+function isShortcutRecordingActive() {
+  const editor = getBridge("editor");
+  return Boolean(editor && editor.isRecordingShortcut);
+}
 
 const MODAL_NON_TEXT_INPUT_TYPES = new Set([
   "button", "checkbox", "color", "file", "hidden", "image", "radio", "range", "reset", "submit",
@@ -760,7 +761,7 @@ function initMobileViewportAndFocusBridge() {
         if (NAV_KEYS.has(event.key)) {
           // WAI-ARIA tablist keyboard navigation (Left/Right/Up/Down/Home/End)
           const tabEl = keyTarget.closest('[role="tab"]');
-          if (tabEl && !document.querySelector('[data-shortcut-recording="true"]')) {
+          if (tabEl && !isShortcutRecordingActive()) {
             const tablist = tabEl.closest('[role="tablist"]');
             if (tablist) {
               const tabs = Array.from(tablist.querySelectorAll('[role="tab"]')).filter((el) => {
@@ -785,21 +786,6 @@ function initMobileViewportAndFocusBridge() {
                   targetTab.focus();
                 }
                 if (nextIdx !== curIdx && typeof targetTab.click === "function") {
-                  if (tablist.classList && tablist.classList.contains("tt-palette-tabs")) {
-                    // Keep keyboard focus on the newly activated palette tab instead of letting
-                    // CmdFocusCommandPaletteInput pull focus back into the search input.
-                    const uiBridge = getBridge("ui");
-                    if (uiBridge) {
-                      uiBridge.suppressNextPaletteInputFocus = true;
-                      if (typeof requestAnimationFrame === "function") {
-                        requestAnimationFrame(() =>
-                          requestAnimationFrame(() => {
-                            uiBridge.suppressNextPaletteInputFocus = false;
-                          })
-                        );
-                      }
-                    }
-                  }
                   targetTab.click();
                 }
                 return;
@@ -809,7 +795,7 @@ function initMobileViewportAndFocusBridge() {
 
           // WAI-ARIA tree keyboard navigation for folder hierarchy (Up/Down/Left/Right/Home/End)
           const treeBtn = keyTarget.closest(".tt-folder-tree-btn");
-          if (treeBtn && !document.querySelector('[data-shortcut-recording="true"]')) {
+          if (treeBtn && !isShortcutRecordingActive()) {
             const treeEl = treeBtn.closest('[role="tree"]');
             if (treeEl) {
               const treeItems = Array.from(treeEl.querySelectorAll('[role="treeitem"]'));
@@ -893,130 +879,22 @@ function initMobileViewportAndFocusBridge() {
           }
         }
       }
-      // M68 Phase 2: 3-way merge modal keyboard navigation and conflict choice shortcuts
-      const mergeShortcutSelector = resolveMergeModalShortcutSelector(event, document);
-      if (mergeShortcutSelector) {
-        const topBackdrop = getTopModalBackdrop();
-        const mergeBtn = topBackdrop && typeof topBackdrop.querySelector === "function"
-          ? topBackdrop.querySelector(mergeShortcutSelector)
-          : null;
-        if (mergeBtn && typeof mergeBtn.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          mergeBtn.click();
-          return;
-        }
-      }
-      if (event.key !== "Escape" && event.key !== "Tab") {
+      // Focus trap inside active modal (pure DOM focus assistance; Escape & merge shortcuts
+      // are dispatched directly to Haskell MVU from editor/shortcuts.js, M79 RF-WEB-03).
+      if (event.key !== "Tab") {
         return;
-      }
-      if (event.key === "Escape" && shouldDismissToastOnEscape(event, document)) {
-        const toastCloseBtn = document.querySelector('.tt-toast [data-toast-close="true"]:not(:disabled)');
-        if (toastCloseBtn && typeof toastCloseBtn.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          toastCloseBtn.click();
-          return;
-        }
-      }
-      if (event.key === "Escape" && shouldCloseStatsPopoverOnEscape(event, document)) {
-        const closeBtn = document.querySelector('.tt-stats-popover [data-stats-popover-close="true"]:not(:disabled)');
-        const triggerBtn = document.querySelector(".tt-stats-trigger-btn");
-        if (closeBtn && typeof closeBtn.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          closeBtn.click();
-          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => {
-              if (triggerBtn.isConnected) {
-                triggerBtn.focus();
-              }
-            });
-          }
-          return;
-        }
-      }
-      if (event.key === "Escape" && shouldCloseOverflowMenuOnEscape(event, document)) {
-        const openPanel =
-          document.querySelector(".tt-overflow-panel.tt-overflow-open") ||
-          document.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open");
-        const wrap = openPanel && typeof openPanel.closest === "function"
-          ? openPanel.closest(".tt-overflow-wrap") || openPanel.closest(".tt-doc-row-menu-wrap")
-          : null;
-        let triggerBtn = null;
-        if (wrap) {
-          try {
-            triggerBtn = wrap.querySelector(':scope > button[aria-expanded="true"]');
-          } catch (_scopeErr) {
-            triggerBtn = null;
-          }
-          if (!triggerBtn) {
-            triggerBtn = wrap.querySelector('button[aria-expanded="true"]');
-          }
-        } else {
-          triggerBtn = document.querySelector('.tt-overflow-wrap > button[aria-expanded="true"]') ||
-            document.querySelector('.tt-overflow-wrap button[aria-expanded="true"]') ||
-            document.querySelector('.tt-doc-row-menu-wrap > button[aria-expanded="true"]') ||
-            document.querySelector('.tt-doc-row-menu-wrap button[aria-expanded="true"]');
-        }
-        const closeTarget =
-          (wrap && (wrap.querySelector(".tt-overflow-backdrop") || wrap.querySelector(".tt-doc-row-menu-backdrop"))) ||
-          document.querySelector(".tt-overflow-backdrop") ||
-          document.querySelector(".tt-doc-row-menu-backdrop") ||
-          triggerBtn;
-        if (closeTarget && typeof closeTarget.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          closeTarget.click();
-          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => {
-              if (triggerBtn.isConnected) {
-                triggerBtn.focus();
-              }
-            });
-          }
-          return;
-        }
       }
       const backdrop = getTopModalBackdrop();
-      if (!backdrop) {
-        if (event.key === "Escape" && shouldExitZenModeOnEscape(event, document)) {
-          const zenExitBtn = document.querySelector('[data-zen-exit="true"]:not(:disabled)');
-          if (zenExitBtn && typeof zenExitBtn.click === "function") {
-            event.preventDefault();
-            event.stopPropagation();
-            zenExitBtn.click();
-          }
-        }
+      if (!backdrop || isShortcutRecordingActive()) {
         return;
       }
-
-      // Yield Escape and Tab while shortcut key recording is active inside the shortcuts modal.
-      if (backdrop.querySelector('[data-shortcut-recording="true"]')) {
-        return;
-      }
-
-      if (event.key === "Escape") {
-        const closeBtn = backdrop.querySelector('[data-modal-close="true"]:not(:disabled)');
-        if (closeBtn && typeof closeBtn.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          closeBtn.click();
+      const focusables = getModalFocusables(backdrop);
+      const tabDecision = computeModalTabTarget(backdrop, focusables, document.activeElement, event.shiftKey);
+      if (tabDecision.prevent) {
+        event.preventDefault();
+        if (tabDecision.target && typeof tabDecision.target.focus === "function") {
+          tabDecision.target.focus();
         }
-        return;
-      }
-
-      // Focus trap inside active modal
-      if (event.key === "Tab") {
-        const focusables = getModalFocusables(backdrop);
-        const tabDecision = computeModalTabTarget(backdrop, focusables, document.activeElement, event.shiftKey);
-        if (tabDecision.prevent) {
-          event.preventDefault();
-          if (tabDecision.target && typeof tabDecision.target.focus === "function") {
-            tabDecision.target.focus();
-          }
-        }
-        return;
       }
     });
 
@@ -1107,85 +985,11 @@ function initMobileViewportAndFocusBridge() {
   }
 }
 
-/**
- * Pure keydown classifier for 3-way merge modal keyboard shortcuts (M68 Phase 2).
- * Returns a button selector inside `.tt-merge-modal`, or `null` when inactive / inside editable inputs.
- */
-function resolveMergeModalShortcutSelector(event, doc) {
-  if (
-    !event ||
-    event.defaultPrevented ||
-    event.isComposing ||
-    event.keyCode === 229 ||
-    event.ctrlKey ||
-    event.metaKey ||
-    !doc ||
-    typeof doc.querySelectorAll !== "function"
-  ) {
-    return null;
-  }
-  const backdrops = doc.querySelectorAll(".tt-modal-backdrop");
-  if (!backdrops || backdrops.length === 0) {
-    return null;
-  }
-  const topBackdrop = backdrops[backdrops.length - 1];
-  if (!topBackdrop || typeof topBackdrop.querySelector !== "function") {
-    return null;
-  }
-  if (!topBackdrop.querySelector(".tt-merge-modal")) {
-    return null;
-  }
-  const active = doc.activeElement;
-  if (active) {
-    const tag = typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || active.isContentEditable) {
-      return null;
-    }
-  }
-  const key = typeof event.key === "string" ? event.key : "";
-  if (event.altKey) {
-    if (key === "ArrowDown") {
-      return '[data-merge-shortcut="next"]:not(:disabled)';
-    }
-    if (key === "ArrowUp") {
-      return '[data-merge-shortcut="prev"]:not(:disabled)';
-    }
-    return null;
-  }
-  const lower = key.toLowerCase();
-  if (lower === "n") {
-    return '[data-merge-shortcut="next"]:not(:disabled)';
-  }
-  if (lower === "p") {
-    return '[data-merge-shortcut="prev"]:not(:disabled)';
-  }
-  if (event.shiftKey) {
-    return null;
-  }
-  switch (lower) {
-    case "1":
-      return '[data-merge-shortcut="ours"]:not(:disabled)';
-    case "2":
-      return '[data-merge-shortcut="theirs"]:not(:disabled)';
-    case "3":
-      return '[data-merge-shortcut="both-ours"]:not(:disabled)';
-    case "4":
-      return '[data-merge-shortcut="both-theirs"]:not(:disabled)';
-    case "5":
-      return '[data-merge-shortcut="base"]:not(:disabled)';
-    case "e":
-      return '[data-merge-shortcut="custom"]:not(:disabled)';
-    default:
-      return null;
-  }
-}
-
 export {
   computeModalIdentityKey,
   computeModalTabTarget,
   initMobileViewportAndFocusBridge,
   isTextEntryElement,
-  resolveMergeModalShortcutSelector,
   selectInitialModalFocusTarget,
   shouldSuppressTouchModalTextFocus,
 };

@@ -83,7 +83,7 @@ import           TamaTsuzura.Client.Api
     )
 import           TamaTsuzura.Client.App
     ( AuthFormMode(..)
-    , AuthState(..)
+    , AuthFormState(..)
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , ClientAction(..)
@@ -91,19 +91,18 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , EditorDraft(..)
     , EditorViewMode(..)
+    , MacroUiState(..)
     , MobilePane(..)
     , PendingNavigation(..)
     , SettingsTab(..)
     , WorkspaceLoadState(..)
-    , SwrStatus(..)
     , SwrBootPayload(..)
+    , defaultEnabledExtensions
     , isBackupRestoreQuotaError
     , isSwrAuthUnconfirmed
     , isSwrPending
     , shouldRenderListPane
     , TemplateModalState(..)
-    , BackupZipModalState(..)
-    , DiffBeforeSaveState(..)
     , DocumentShareModalState(..)
     , applyAuthSessionChecked
     , applyDocumentCreated
@@ -124,6 +123,7 @@ import           TamaTsuzura.Client.App
     , mkReqSeq
     , mkSessionSeq
     , nextReqSeq
+    , nextSessionSeq
     , shouldAutoFocusEditorOnOpen
     , mkClientComponent
     , resetWorkspaceForOfflineCached
@@ -177,9 +177,56 @@ import           TamaTsuzura.Client.App
     , PaletteAction(..)
     , PrefsSyncAction(..)
     , ShortcutEditorOp(..)
+    , NoticeTimerClient(..)
+    , PriorSessionAuth(..)
+    , ExtensionParamPromptState(..)
+    , isPublicShareSession
+    , lruUnionMissing
+    , toPriorSessionAuth
+    , ActiveModal(..)
+    , AsyncData(..)
+    , ConfirmDialog(..)
+    , ConflictMergeState(..)
+    , EscapeResolution(..)
+    , MergeCompareBaseline(..)
+    , MergePreviewBaseline(..)
+    , MergeSession(..)
+    , MergeViewTab(..)
+    , SearchPanelState(..)
+    , SecretText(..)
+    , SyncLockState(..)
+    , buildUiKeyContext
+    , emptyLruCache
+    , failAsyncLoad
+    , finishAsyncMutation
+    , isSyncLockAcquiring
+    , isSyncLockHeld
+    , lruInsert
+    , lruKeys
+    , lruLookup
+    , lruSize
+    , lruTouch
+    , mkSecretText
+    , resolveEscapeAction
+    , resolveMergeShortcutAction
+    , setAutoDismissNotice
+    , setStickyNotice
+    , shouldRetrySyncAfterLockFail
+    , startAsyncLoad
     )
 import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredDraft(..))
-import           TamaTsuzura.Client.EditorBridge      (EditorEvent(..), PendingEditorBody(..), emptyEditorStats)
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorEvent(..)
+    , MenuFocusTarget(..)
+    , MergeShortcutKey(..)
+    , PendingEditorBody(..)
+    , UiKeyContext(..)
+    , decodeEditorEventJson
+    , defaultUiKeyContext
+    , emptyEditorStats
+    , encodeEditorCommandJson
+    )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
     ( CacheRebuildOutcome(..)
@@ -202,7 +249,8 @@ import           TamaTsuzura.Client.Ffi
     , emptyServiceWorkerStatus
     , encodeFetchMetaJson
     )
-import           TamaTsuzura.Client.FileTransfer      (FilePickResult(..))
+import           TamaTsuzura.Client.FileTransfer      (FilePickResult(..), FileTransferClient(..))
+import           TamaTsuzura.Client.Ids               (mkJsHandle)
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , VersionUiMessages(..)
@@ -295,6 +343,7 @@ import           TamaTsuzura.Common.Auth
     , mkPassword
     , mkUsername
     )
+import           TamaTsuzura.Common.Display           (ThemeMode(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -313,12 +362,20 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , withDocumentSummary
     )
+import           TamaTsuzura.Common.Merge
+    ( ConflictBlock(..)
+    , ConflictChoice(..)
+    , MergeOutcome(..)
+    , MergeRegion(..)
+    )
 import           TamaTsuzura.Common.Preferences
     ( CursorPositionsResponse(..)
+    , SyncedDisplaySettings(..)
     , UserPreferencesResponse(..)
     , emptyUserPreferencesPayload
     )
-import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt, zeroNonNegativeInt)
+import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionId(..))
+import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt, zeroConflictIndex, zeroNonNegativeInt)
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( AuthValidationError(..)
@@ -341,7 +398,43 @@ import           Test.Hspec
 import           Test.QuickCheck                      (property)
 import           TestHelpers
     ( recordingTransport
+    , setDisplayDevice
+    , ActiveEditor(..)
+    , ActiveMenu(..)
+    , DeviceState(..)
+    , SessionResetCounters(..)
+    , SessionState(..)
+    , WorkspaceAuthMode(..)
+    , WorkspaceState(..)
+    , activeDraftOrEmpty
+    , canEditorUndo
+    , expectWorkspace
+    , freshWorkspaceState
+    , hasPendingBody
+    , isUnauthenticatedSession
+    , mapActiveEditor
+    , mkCleanActiveEditor
+    , mkOfflineStateFor
+    , mkUnauthenticatedState
+    , modifyWorkspaceMode
+    , selectedDocId
+    , selectedDocumentMaybe
+    , withDev
+    , withEditorDoc
+    , withEditorDocAndDraft
+    , withWs
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , isBackupModalOpen
+    , isDiffModalOpen
+    , isDraftCenterOpen
+    , isTemplateModalOpen
+    , settingsModalTabMaybe
     , encodeStrict
+    , isConfirmEmptyTrashOpen
+    , lruCacheSingleton
+    , mkActiveSaveOp
+    , pendingNavigationMaybe
     , sampleUtcTime
     , sampleLaterUtcTime
     , mkSampleDocument
@@ -357,6 +450,7 @@ import           TestHelpers
     , mkFullMockClientEnv
     , runUpdateStep
     , runActionQueue
+    , mkSampleUserId
     , mkSampleCsrfToken
     , mkSampleAuthSession
     , mkAuthenticatedState
@@ -846,8 +940,8 @@ spec = do
                         }
                     }
             (stDeep, _) <- runActionQueue envDeep [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stDeep.selectedDocument `shouldBe` Just docB.id
-            stDeep.routing.pendingDeepLinkDocId `shouldBe` Nothing
+            selectedDocId stDeep `shouldBe` Just docB.id
+            stDeep.device.routing.pendingDeepLinkDocId `shouldBe` Nothing
             deepLog <- readIORef navLogRef
             deepLog `shouldBe` [(HistoryReplace, "/editor/documents/doc-b")]
 
@@ -858,7 +952,7 @@ spec = do
                     { router = envDeep.router { readPathname = pure "/editor/" }
                     }
             (stRoot, _) <- runActionQueue envRoot [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stRoot.selectedDocument `shouldBe` Just docA.id
+            selectedDocId stRoot `shouldBe` Just docA.id
             rootLog <- readIORef navLogRef
             rootLog `shouldBe` [(HistoryReplace, "/editor/documents/doc-a")]
 
@@ -925,15 +1019,15 @@ spec = do
             let envAlice :: ClientEnv
                 envAlice = mkEnvAt "/documents/doc-alice-1"
             (stUnauth, _) <- runActionQueue envAlice [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stUnauth.routing.pendingDeepLinkDocId `shouldBe` Just aliceDoc.id
+            stUnauth.device.routing.pendingDeepLinkDocId `shouldBe` Just aliceDoc.id
             (stAuthedAlice, _) <- runActionQueue envAlice
                 [ AuthAct (UpdateAuthUsername "alice")
                 , AuthAct (UpdateAuthPassword "alice-secret-123")
                 , AuthAct SubmitAuthForm
                 ]
                 stUnauth
-            fmap (.id) stAuthedAlice.selectedDocument `shouldBe` Just aliceDoc.id
-            stAuthedAlice.routing.pendingDeepLinkDocId `shouldBe` Nothing
+            selectedDocId stAuthedAlice `shouldBe` Just aliceDoc.id
+            stAuthedAlice.device.routing.pendingDeepLinkDocId `shouldBe` Nothing
 
             -- 2. Unauthenticated deep-link -> login as different user (Bob) -> 404 rejected, URL reset to root
             writeIORef loggedInRef Nothing
@@ -945,9 +1039,10 @@ spec = do
                 , AuthAct SubmitAuthForm
                 ]
                 stUnauth2
-            stAuthedBob.selectedDocument `shouldBe` Nothing
-            stAuthedBob.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
-            stAuthedBob.mobilePane `shouldBe` PaneList
+            wsAuthedBob <- expectWorkspace stAuthedBob
+            selectedDocumentMaybe stAuthedBob `shouldBe` Nothing
+            stAuthedBob.device.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
+            wsAuthedBob.mobilePane `shouldBe` PaneList
             bobLog <- readIORef navLogRef
             bobLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -963,9 +1058,9 @@ spec = do
                 , AuthAct SubmitAuthForm
                 ]
                 stUnauth3
-            stReg.selectedDocument `shouldBe` Nothing
-            stReg.routing.pendingDeepLinkDocId `shouldBe` Nothing
-            stReg.lastError `shouldBe` Nothing
+            selectedDocumentMaybe stReg `shouldBe` Nothing
+            stReg.device.routing.pendingDeepLinkDocId `shouldBe` Nothing
+            stReg.device.lastError `shouldBe` Nothing
             regLog <- readIORef navLogRef
             regLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -973,14 +1068,14 @@ spec = do
             writeIORef loggedInRef (Just aliceSession)
             writeIORef navLogRef []
             (stTrash, _) <- runActionQueue (mkEnvAt "/documents/doc-alice-trash") [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stTrash.selectedDocument `shouldBe` Just trashedDoc.id
-            fmap isTrashed stTrash.selectedDocument `shouldBe` Just True
+            selectedDocId stTrash `shouldBe` Just trashedDoc.id
+            fmap isTrashed (selectedDocumentMaybe stTrash) `shouldBe` Just True
 
             -- 5. Invalid document URL resets immediately to root with error banner
             writeIORef navLogRef []
             (stInvalid, _) <- runActionQueue (mkEnvAt "/documents/bad.id") [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stInvalid.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
-            stInvalid.routing.pendingDeepLinkDocId `shouldBe` Nothing
+            stInvalid.device.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            stInvalid.device.routing.pendingDeepLinkDocId `shouldBe` Nothing
             invalidLog <- readIORef navLogRef
             invalidLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -1022,16 +1117,17 @@ spec = do
 
             -- Own cached document opens offline
             (stOwn, _) <- runActionQueue (mkOfflineEnv "/documents/doc-off-alice") [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stOwn.selectedDocument `shouldBe` Just aliceDoc.id
+            selectedDocId stOwn `shouldBe` Just aliceDoc.id
             ownLog <- readIORef navLogRef
             ownLog `shouldBe` [(HistoryReplace, "/documents/doc-off-alice")]
 
             -- Foreign user's cached document is rejected and URL reverts to root
             writeIORef navLogRef []
             (stForeign, _) <- runActionQueue (mkOfflineEnv "/documents/doc-off-bob") [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stForeign.selectedDocument `shouldBe` Nothing
-            stForeign.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
-            stForeign.mobilePane `shouldBe` PaneList
+            wsForeign <- expectWorkspace stForeign
+            selectedDocumentMaybe stForeign `shouldBe` Nothing
+            stForeign.device.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
+            wsForeign.mobilePane `shouldBe` PaneList
             foreignLog <- readIORef navLogRef
             foreignLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -1074,7 +1170,7 @@ spec = do
             (sA, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] s0
             (sB, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id)] sA
             (sC, _) <- runActionQueue env [DocumentsAct RequestCreateDocument] sB
-            fmap (.id) sC.selectedDocument `shouldBe` Just docC.id
+            selectedDocId sC `shouldBe` Just docC.id
             log1 <- readIORef navLogRef
             log1 `shouldBe`
                 [ (HistoryPush, "/documents/doc-a")
@@ -1086,34 +1182,35 @@ spec = do
             writeIORef navLogRef []
             (sDirty, _) <- runActionQueue env [DocumentsAct (UpdateDraftTitle "未保存タイトル")] sC
             (sAfterTocPop, _) <- runActionQueue env [LifecycleAct (BrowserPopState "/documents/doc-c")] sDirty
-            sAfterTocPop.pendingNavigation `shouldBe` Nothing
+            pendingNavigationMaybe sAfterTocPop `shouldBe` Nothing
             tocLog <- readIORef navLogRef
             tocLog `shouldBe` []
 
             -- 3. popstate to docA while dirty restores docC URL via replaceState and opens unsaved modal; cancel keeps docC
             (sPopModal, _) <- runActionQueue env [LifecycleAct (BrowserPopState "/documents/doc-a")] sAfterTocPop
-            sPopModal.pendingNavigation `shouldBe` Just (NavPopStateRoute (RouteDocument docA.id))
+            pendingNavigationMaybe sPopModal `shouldBe` Just (NavPopStateRoute (RouteDocument docA.id))
             popModalLog <- readIORef navLogRef
             popModalLog `shouldBe` [(HistoryReplace, "/documents/doc-c")]
 
             writeIORef navLogRef []
             (sCancelled, _) <- runActionQueue env [DocumentsAct CancelPendingNavigation] sPopModal
-            sCancelled.pendingNavigation `shouldBe` Nothing
-            fmap (.id) sCancelled.selectedDocument `shouldBe` Just docC.id
+            pendingNavigationMaybe sCancelled `shouldBe` Nothing
+            selectedDocId sCancelled `shouldBe` Just docC.id
 
             -- 4. Confirming discard navigates to docA and syncs URL via replaceState
             (sPopModal2, _) <- runActionQueue env [LifecycleAct (BrowserPopState "/documents/doc-a")] sCancelled
             writeIORef navLogRef []
             (sConfirmedA, _) <- runActionQueue env [DocumentsAct ConfirmDiscardNavigation] sPopModal2
-            fmap (.id) sConfirmedA.selectedDocument `shouldBe` Just docA.id
+            selectedDocId sConfirmedA `shouldBe` Just docA.id
             confirmLog <- readIORef navLogRef
             confirmLog `shouldBe` [(HistoryReplace, "/documents/doc-a")]
 
             -- 5. Clean popstate to root clears selection without pushing extra history
             writeIORef navLogRef []
             (sHome, _) <- runActionQueue env [LifecycleAct (BrowserPopState "/")] sConfirmedA
-            sHome.selectedDocument `shouldBe` Nothing
-            sHome.mobilePane `shouldBe` PaneList
+            wsHome <- expectWorkspace sHome
+            selectedDocumentMaybe sHome `shouldBe` Nothing
+            wsHome.mobilePane `shouldBe` PaneList
             homeLog <- readIORef navLogRef
             homeLog `shouldBe` []
 
@@ -1121,26 +1218,27 @@ spec = do
             (sReopenA, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] sHome
             writeIORef navLogRef []
             (sDeleted, _) <- runActionQueue env [DocumentsAct (SoftDeleteDocument docA.id)] sReopenA
-            sDeleted.selectedDocument `shouldBe` Nothing
+            selectedDocumentMaybe sDeleted `shouldBe` Nothing
             delLog <- readIORef navLogRef
             delLog `shouldBe` [(HistoryReplace, "/")]
 
             -- 7. Multi-tab promotion of local-* document updates URL via replaceState, and logout resets URL to root
             let sLocal :: ClientState
-                sLocal = sDeleted
-                    { selectedDocument = Just localDoc
-                    , draft            = draftFromDocument localDoc
-                    , mobilePane       = PaneEditor
-                    }
+                sLocal = withWs
+                    (\ ws -> ws
+                        { activeEditor = Just (mkCleanActiveEditor localDoc)
+                        , mobilePane   = PaneEditor
+                        })
+                    sDeleted
             writeIORef navLogRef []
             (sPromoted, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabDocSaved session.user.id (Just localId) docC.id initialRevisionNumber))] sLocal
-            fmap (.id) sPromoted.selectedDocument `shouldBe` Just docC.id
+            selectedDocId sPromoted `shouldBe` Just docC.id
             promoLog <- readIORef navLogRef
             promoLog `shouldBe` [(HistoryReplace, "/documents/doc-c")]
 
             writeIORef navLogRef []
             (sLoggedOut, _) <- runActionQueue env [AuthAct RequestLogout] sPromoted
-            sLoggedOut.selectedDocument `shouldBe` Nothing
+            selectedDocumentMaybe sLoggedOut `shouldBe` Nothing
             logoutLog <- readIORef navLogRef
             logoutLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -1189,8 +1287,8 @@ spec = do
 
             -- 1. Invalid initial URL with an existing stored draft suppresses auto-open and preserves error + root URL
             (stBadWithDraft, _) <- runActionQueue (mkEnv "/documents/bad.id") [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stBadWithDraft.selectedDocument `shouldBe` Nothing
-            stBadWithDraft.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            selectedDocumentMaybe stBadWithDraft `shouldBe` Nothing
+            stBadWithDraft.device.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
             badDraftLog <- readIORef navLogRef
             badDraftLog `shouldBe` [(HistoryReplace, "/")]
 
@@ -1201,7 +1299,7 @@ spec = do
                     { draftStorage = baseEnv.draftStorage { listStoredDrafts = \ _ -> pure (Left "idb failed") }
                     }
             (stDraftErr, _) <- runActionQueue envDraftErr [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stDraftErr.selectedDocument `shouldBe` Just docB.id
+            selectedDocId stDraftErr `shouldBe` Just docB.id
             draftErrLog <- readIORef navLogRef
             draftErrLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
 
@@ -1229,24 +1327,25 @@ spec = do
                     }
 
                 sLocalOpen :: ClientState
-                sLocalOpen = (mkAuthenticatedStateFor session)
-                    { selectedDocument = Just localDoc
-                    , draft            = draftFromDocument localDoc
-                    , mobilePane       = PaneEditor
-                    , pendingSaves     = Map.singleton localDoc.id pendingLocal
-                    }
+                sLocalOpen = withWs
+                    (\ ws -> ws
+                        { activeEditor = Just (mkCleanActiveEditor localDoc)
+                        , mobilePane   = PaneEditor
+                        , pendingSaves = Map.singleton localDoc.id pendingLocal
+                        })
+                    (mkAuthenticatedStateFor session)
             writeIORef navLogRef []
             (sSavedPromoted, _) <- runActionQueue envNorm [DocumentsAct SaveCurrentDocument] sLocalOpen
-            fmap (.id) sSavedPromoted.selectedDocument `shouldBe` Just docB.id
+            selectedDocId sSavedPromoted `shouldBe` Just docB.id
             savePromoLog <- readIORef navLogRef
             savePromoLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
 
-            -- 4. Clean popstate to missing document (404) clears selectedDocument and resets URL to root;
+            -- 4. Clean popstate to missing document (404) clears activeEditor and resets URL to root;
             --    dirty popstate to invalid URL preserves current doc and restores its URL.
             writeIORef navLogRef []
             (sPop404, _) <- runActionQueue envNorm [LifecycleAct (BrowserPopState "/documents/missing-doc-999")] sSavedPromoted
-            sPop404.selectedDocument `shouldBe` Nothing
-            sPop404.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
+            selectedDocumentMaybe sPop404 `shouldBe` Nothing
+            sPop404.device.lastError `shouldBe` Just jaMessages.errDeepLinkUnavailable
             pop404Log <- readIORef navLogRef
             pop404Log `shouldBe` [(HistoryReplace, "/")]
 
@@ -1254,8 +1353,8 @@ spec = do
             (sDirtyB, _) <- runActionQueue envNorm [DocumentsAct (UpdateDraftTitle "編集中B")] sOpenB
             writeIORef navLogRef []
             (sDirtyInvalidPop, _) <- runActionQueue envNorm [LifecycleAct (BrowserPopState "/documents/bad.id")] sDirtyB
-            fmap (.id) sDirtyInvalidPop.selectedDocument `shouldBe` Just docB.id
-            sDirtyInvalidPop.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
+            selectedDocId sDirtyInvalidPop `shouldBe` Just docB.id
+            sDirtyInvalidPop.device.lastError `shouldBe` Just jaMessages.errInvalidDocumentUrl
             dirtyPopLog <- readIORef navLogRef
             dirtyPopLog `shouldBe` [(HistoryReplace, "/documents/doc-b")]
 
@@ -1271,19 +1370,21 @@ spec = do
                     }
 
                 sWithConflict :: ClientState
-                sWithConflict = (mkAuthenticatedStateFor session)
-                    { cachedDocuments = Map.singleton docA.id (CachedDocument session.user.id docA sampleUtcTime)
-                    , syncConflicts   = Map.singleton docA.id conflictItem
-                    }
+                sWithConflict = withWs
+                    (\ ws -> ws
+                        { cachedDocLru  = lruCacheSingleton docA.id (CachedDocument session.user.id docA sampleUtcTime)
+                        , syncConflicts = Map.singleton docA.id conflictItem
+                        })
+                    (mkAuthenticatedStateFor session)
             writeIORef navLogRef []
             (sAppliedConflict, _) <- runActionQueue envNorm [OfflineSyncAct (ApplyConflictLocalCopy docA.id)] sWithConflict
-            fmap (.id) sAppliedConflict.selectedDocument `shouldBe` Just docA.id
+            selectedDocId sAppliedConflict `shouldBe` Just docA.id
             conflictLog <- readIORef navLogRef
             conflictLog `shouldBe` [(HistoryPush, "/documents/doc-a")]
 
             writeIORef navLogRef []
             (sMerged, _) <- runActionQueue envNorm [DraftCenterMergeAct (ConflictMergeSaved (mkSessionSeq 1) docB.id (Right docB))] (mkAuthenticatedStateFor session)
-            fmap (.id) sMerged.selectedDocument `shouldBe` Just docB.id
+            selectedDocId sMerged `shouldBe` Just docB.id
             mergeLog <- readIORef navLogRef
             mergeLog `shouldBe` [(HistoryPush, "/documents/doc-b")]
 
@@ -1297,12 +1398,13 @@ spec = do
             localDoc  <- mkSampleDocument "local-1763631000000000-1" "オフライン新規文書"
 
             let stActive :: ClientState
-                stActive = stBase
-                    { documentSummaries = [toDocumentSummary activeDoc, toDocumentSummary otherDoc, toDocumentSummary localDoc]
-                    , totalDocuments    = 3
-                    , selectedDocument  = Just activeDoc
-                    , draft             = draftFromDocument activeDoc
-                    }
+                stActive = withWs
+                    (\ ws -> ws
+                        { documentSummaries = [toDocumentSummary activeDoc, toDocumentSummary otherDoc, toDocumentSummary localDoc]
+                        , totalDocuments    = 3
+                        , activeEditor      = Just (mkCleanActiveEditor activeDoc)
+                        })
+                    stBase
                 htmlActive :: Text
                 htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stActive (viewClient jaMessages stActive)))
 
@@ -1312,10 +1414,7 @@ spec = do
             htmlActive `shouldSatisfy` Txt.isInfixOf "<button type=\"button\" class=\"tt-doc-select-btn\" ><div class=\"tt-doc-title\">オフライン新規文書"
 
             let stLocalSelected :: ClientState
-                stLocalSelected = stActive
-                    { selectedDocument = Just localDoc
-                    , draft            = draftFromDocument localDoc
-                    }
+                stLocalSelected = withEditorDoc localDoc stActive
                 htmlLocalSelected :: Text
                 htmlLocalSelected = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stLocalSelected (viewClient jaMessages stLocalSelected)))
 
@@ -1323,11 +1422,13 @@ spec = do
             htmlLocalSelected `shouldSatisfy` Txt.isInfixOf "<a href=\"/documents/doc-link-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
 
             let stTrash :: ClientState
-                stTrash = stBase
-                    { filterState       = withFilterStatus StatusTrashed stBase.filterState
-                    , documentSummaries = [toDocumentSummary trashDoc]
-                    , totalDocuments    = 1
-                    }
+                stTrash = withWs
+                    (\ ws -> ws
+                        { filterState       = withFilterStatus StatusTrashed ws.filterState
+                        , documentSummaries = [toDocumentSummary trashDoc]
+                        , totalDocuments    = 1
+                        })
+                    stBase
                 htmlTrash :: Text
                 htmlTrash = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTrash (viewClient jaMessages stTrash)))
 
@@ -1360,10 +1461,10 @@ spec = do
                 comp = mkClientComponent envSub viewClient
                 compModel :: ClientState
                 compModel = comp.model
-            compModel.routing.appBasePath `shouldBe` subBase
+            compModel.device.routing.appBasePath `shouldBe` subBase
 
             (stInit, _) <- runActionQueue envSub [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stInit.routing.appBasePath `shouldBe` subBase
+            stInit.device.routing.appBasePath `shouldBe` subBase
             let htmlSub :: Text
                 htmlSub = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stInit (viewClient jaMessages stInit)))
             htmlSub `shouldSatisfy` Txt.isInfixOf "<a href=\"/editor/documents/doc-sub-1\" class=\"tt-doc-select-btn\" draggable=\"false\" >"
@@ -1372,8 +1473,8 @@ spec = do
                 stAfterLogout = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stInit
                 stAfterOffline :: ClientState
                 stAfterOffline = resetWorkspaceForOfflineCached session.user Nothing stAfterLogout
-            stAfterLogout.routing.appBasePath `shouldBe` subBase
-            stAfterOffline.routing.appBasePath `shouldBe` subBase
+            stAfterLogout.device.routing.appBasePath `shouldBe` subBase
+            stAfterOffline.device.routing.appBasePath `shouldBe` subBase
 
 
     describe "M38 version info modal, client/server comparison, and SW diagnostics" $ do
@@ -1472,10 +1573,9 @@ spec = do
                         }
                     baseEnv
                 unauthSt :: ClientState
-                unauthSt = (initialClientState bundledExtensions)
-                    { authState        = AuthUnauthenticated emptyAuthFormState
-                    , settingsModalTab = Just SettingsTabDisplay
-                    , tzOffsetMinutes  = 540
+                unauthSt = ClientState
+                    { device  = (initialClientState bundledExtensions).device { tzOffsetMinutes = 540 }
+                    , session = SessionUnauthenticated emptyAuthFormState (Just SettingsTabDisplay) False
                     }
             -- Unauthenticated settings modal exposes the About / Version tab even before login
             let barHtml :: Text
@@ -1483,12 +1583,12 @@ spec = do
             barHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.actionOpenVersionInfo
 
             (sOpened, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) unauthSt
-            sOpened.settingsModalTab `shouldBe` Just SettingsTabAbout
-            sOpened.versionInfo.serverState `shouldBe` ServerVersionUnauthenticated
+            settingsModalTabMaybe sOpened `shouldBe` Just SettingsTabAbout
+            sOpened.device.versionInfo.serverState `shouldBe` ServerVersionUnauthenticated
             sAfterDiag <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpened effOpen
             readIORef reqRef >>= (`shouldBe` [])
-            sAfterDiag.versionInfo.clientBuildInfo `shouldBe` sampleBuild
-            sAfterDiag.versionInfo.swStatus `shouldBe` sampleSw
+            sAfterDiag.device.versionInfo.clientBuildInfo `shouldBe` sampleBuild
+            sAfterDiag.device.versionInfo.swStatus `shouldBe` sampleSw
 
             let modalHtml :: Text
                 modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfterDiag (viewClient jaMessages sAfterDiag)))
@@ -1503,9 +1603,9 @@ spec = do
             -- Offline authenticated state sets ServerVersionOffline without hitting network
             authSt <- mkAuthenticatedState
             let offlineSt :: ClientState
-                offlineSt = authSt { networkStatus = NetworkOffline }
+                offlineSt = withDev (\ d -> d { networkStatus = NetworkOffline }) authSt
             (sOff, effOff) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) offlineSt
-            sOff.versionInfo.serverState `shouldBe` ServerVersionOffline
+            sOff.device.versionInfo.serverState `shouldBe` ServerVersionOffline
             foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sOff effOff
             readIORef reqRef >>= (`shouldBe` [])
 
@@ -1552,11 +1652,11 @@ spec = do
                     baseEnv
             authSt <- mkAuthenticatedState
             (sOpen, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) authSt
-            sOpen.versionInfo.serverState `shouldBe` ServerVersionLoading
+            sOpen.device.versionInfo.serverState `shouldBe` ServerVersionLoading
             sLoaded <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
             reqs <- readIORef reqRef
             map (.url) reqs `shouldBe` ["/api/system/version"]
-            sLoaded.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
+            sLoaded.device.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
 
             let mismatchHtml :: Text
                 mismatchHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoaded (viewClient jaMessages sLoaded)))
@@ -1566,30 +1666,30 @@ spec = do
 
             -- Manual SW update check transitions isCheckingSw and updates status + outcome
             (sChecking, effCheck) <- runUpdateStep env (VersionInfoAct TriggerSwUpdateCheck) sLoaded
-            sChecking.versionInfo.isCheckingSw `shouldBe` True
+            sChecking.device.versionInfo.isCheckingSw `shouldBe` True
             sChecked <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sChecking effCheck
-            sChecked.versionInfo.isCheckingSw `shouldBe` False
-            sChecked.versionInfo.swStatus `shouldBe` swAfter
-            sChecked.versionInfo.swCheckOutcome `shouldBe` Just SwUpdateAvailable
+            sChecked.device.versionInfo.isCheckingSw `shouldBe` False
+            sChecked.device.versionInfo.swStatus `shouldBe` swAfter
+            sChecked.device.versionInfo.swCheckOutcome `shouldBe` Just SwUpdateAvailable
             let checkedHtml :: Text
                 checkedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sChecked (viewClient jaMessages sChecked)))
             checkedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionSwCheckUpdateAvailable
 
             -- Closing modal increments fetchSeq so stale async responses are ignored
             let staleSeq :: ReqSeq VersionFetchTag
-                staleSeq = sChecked.versionInfo.fetchSeq
+                staleSeq = sChecked.device.versionInfo.fetchSeq
             (sClosed, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sChecked
-            sClosed.settingsModalTab `shouldBe` Nothing
-            (sAfterStale, _) <- runUpdateStep env (VersionInfoAct (ServerVersionLoadedResult sClosed.authSessionSeq staleSeq (Left (ClientNetworkError "late")))) sClosed
-            sAfterStale.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
+            settingsModalTabMaybe sClosed `shouldBe` Nothing
+            (sAfterStale, _) <- runUpdateStep env (VersionInfoAct (ServerVersionLoadedResult sClosed.device.authSessionSeq staleSeq (Left (ClientNetworkError "late")))) sClosed
+            sAfterStale.device.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
 
             -- Auth mismatch on /api/system/version resets workspace safely
             (sOpen2, _) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) authSt
-            (sReset, _) <- runUpdateStep env (VersionInfoAct (ServerVersionLoadedResult sOpen2.authSessionSeq sOpen2.versionInfo.fetchSeq (Left (ClientAuthMismatch "other-user")))) sOpen2
-            case sReset.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected workspace reset on auth mismatch, got: " <> show other)
-            sReset.settingsModalTab `shouldBe` Nothing
+            (sReset, _) <- runUpdateStep env (VersionInfoAct (ServerVersionLoadedResult sOpen2.device.authSessionSeq sOpen2.device.versionInfo.fetchSeq (Left (ClientAuthMismatch "other-user")))) sOpen2
+            case sReset.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected workspace reset on auth mismatch, got: " <> show other)
+            settingsModalTabMaybe sReset `shouldBe` Nothing
 
             -- buildGetSystemVersionRequest & fetchSystemVersion unit check
             let reqSpec :: HttpRequest
@@ -1599,7 +1699,7 @@ spec = do
             resDirect <- fetchSystemVersion env.apiClient
             resDirect `shouldBe` Right srvInfo
 
-        it "handles RefreshVersionInfo, 401/error responses, AuthOfflineCached, workspace resets, modal blocking/auto-focus, and SW status race protection" $ do
+        it "handles RefreshVersionInfo, 401/error responses, ModeOffline, workspace resets, modal blocking/auto-focus, and SW status race protection" $ do
             doc <- mkSampleDocument "doc-m38-focus" "フォーカス確認"
             authBase <- mkAuthenticatedState
             let docSt :: ClientState
@@ -1636,11 +1736,11 @@ spec = do
             (sOpen, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) docSt
             shouldAutoFocusEditorOnOpen sOpen `shouldBe` False
             (sSwitchedShortcut, _) <- runUpdateStep env (DisplayAct ToggleShortcutsModal) sOpen
-            sSwitchedShortcut.settingsModalTab `shouldBe` Just SettingsTabShortcuts
+            settingsModalTabMaybe sSwitchedShortcut `shouldBe` Just SettingsTabShortcuts
 
             -- Server error renders ServerVersionError cleanly
             sErr <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
-            case sErr.versionInfo.serverState of
+            case sErr.device.versionInfo.serverState of
                 ServerVersionError _ -> pure ()
                 other                -> expectationFailure ("Expected ServerVersionError, got: " <> show other)
             let errHtml :: Text
@@ -1649,37 +1749,37 @@ spec = do
 
             -- RefreshVersionInfo bumps fetchSeq and re-triggers /api/system/version
             let prevSeq :: ReqSeq VersionFetchTag
-                prevSeq = sErr.versionInfo.fetchSeq
+                prevSeq = sErr.device.versionInfo.fetchSeq
             (sRefreshed, effRef) <- runUpdateStep env (VersionInfoAct RefreshVersionInfo) sErr
-            sRefreshed.versionInfo.fetchSeq `shouldBe` nextReqSeq prevSeq
-            sRefreshed.versionInfo.serverState `shouldBe` ServerVersionLoading
+            sRefreshed.device.versionInfo.fetchSeq `shouldBe` nextReqSeq prevSeq
+            sRefreshed.device.versionInfo.serverState `shouldBe` ServerVersionLoading
             -- Late diagnostic result after manual SW check completes must not overwrite newer swStatus
             (sChecking, effCheck) <- runUpdateStep env (VersionInfoAct TriggerSwUpdateCheck) sRefreshed
             sChecked <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sChecking effCheck
-            sChecked.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
-            (sAfterLateDiag, _) <- runUpdateStep env (VersionInfoAct (VersionDiagnosticsLoaded sChecked.versionInfo.fetchSeq emptyClientBuildInfo swInit)) sChecked
-            sAfterLateDiag.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
+            sChecked.device.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
+            (sAfterLateDiag, _) <- runUpdateStep env (VersionInfoAct (VersionDiagnosticsLoaded sChecked.device.versionInfo.fetchSeq emptyClientBuildInfo swInit)) sChecked
+            sAfterLateDiag.device.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
             foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sRefreshed effRef
 
             -- HTTP 401 on /api/system/version resets workspace to unauthenticated and closes modal
             (s401, _) <- runUpdateStep env
-                (VersionInfoAct (ServerVersionLoadedResult sOpen.authSessionSeq sOpen.versionInfo.fetchSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))))
+                (VersionInfoAct (ServerVersionLoadedResult sOpen.device.authSessionSeq sOpen.device.versionInfo.fetchSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))))
                 sOpen
-            case s401.authState of
-                AuthUnauthenticated{} -> pure ()
-                other                 -> expectationFailure ("Expected unauthenticated after 401, got: " <> show other)
-            s401.settingsModalTab `shouldBe` Nothing
+            case s401.session of
+                SessionUnauthenticated{} -> pure ()
+                other                    -> expectationFailure ("Expected unauthenticated after 401, got: " <> show other)
+            settingsModalTabMaybe s401 `shouldBe` Nothing
 
-            -- AuthOfflineCached opens modal without calling /api/system/version and workspace resets close modal
+            -- ModeOffline opens modal without calling /api/system/version and workspace resets close modal
             userProf <- case currentUserProfile authBase of
                 Just p  -> pure p
                 Nothing -> fail "Expected authenticated user profile"
             let sOfflineReset :: ClientState
                 sOfflineReset = resetWorkspaceForOfflineCached userProf Nothing sOpen
-            sOfflineReset.settingsModalTab `shouldBe` Nothing
+            settingsModalTabMaybe sOfflineReset `shouldBe` Nothing
             writeIORef reqRef []
             (sOffModal, effOffModal) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) sOfflineReset
-            sOffModal.versionInfo.serverState `shouldBe` ServerVersionOffline
+            sOffModal.device.versionInfo.serverState `shouldBe` ServerVersionOffline
             foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sOffModal effOffModal
             readIORef reqRef >>= (`shouldBe` [])
 
@@ -1688,8 +1788,8 @@ spec = do
                 Just sess -> pure sess
                 Nothing   -> fail "Expected authenticated session"
             let sAuthReset :: ClientState
-                sAuthReset = applyAuthSessionChecked jaMessages sOffModal.authSessionSeq (Right authSess) sOffModal
-            sAuthReset.settingsModalTab `shouldBe` Nothing
+                sAuthReset = applyAuthSessionChecked jaMessages sOffModal.device.authSessionSeq (Right authSess) sOffModal
+            settingsModalTabMaybe sAuthReset `shouldBe` Nothing
 
         it "supports M55 Phase 3 cache rebuild confirmation, unsaved-change warning, offline guard, pending-body flush, and result decoding" $ do
             -- Pure JSON decoder coverage
@@ -1742,7 +1842,7 @@ spec = do
             (dirtyDocSt, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "未保存のタイトル")) openedSt
             (sOpen, _) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) dirtyDocSt
             (sAsk, _) <- runUpdateStep env (VersionInfoAct RequestRebuildAppCache) sOpen
-            sAsk.versionInfo.confirmingCacheRebuild `shouldBe` True
+            sAsk.device.versionInfo.confirmingCacheRebuild `shouldBe` True
             let confirmHtml :: Text
                 confirmHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAsk (viewClient jaMessages sAsk)))
             confirmHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildConfirmPrompt
@@ -1751,46 +1851,46 @@ spec = do
 
             -- Cancel closes confirmation without triggering rebuild
             (sCancelled, _) <- runUpdateStep env (VersionInfoAct CancelRebuildAppCache) sAsk
-            sCancelled.versionInfo.confirmingCacheRebuild `shouldBe` False
+            sCancelled.device.versionInfo.confirmingCacheRebuild `shouldBe` False
             readIORef rebuildCallsRef >>= (`shouldBe` 0)
 
             -- Offline state blocks cache rebuild without invoking JS bridge
-            (sAskOff, _) <- runUpdateStep env (VersionInfoAct RequestRebuildAppCache) (sOpen { networkStatus = NetworkOffline })
+            (sAskOff, _) <- runUpdateStep env (VersionInfoAct RequestRebuildAppCache) (withDev (\ d -> d { networkStatus = NetworkOffline }) sOpen)
             (sOffBlocked, effOffBlocked) <- runUpdateStep env (VersionInfoAct ConfirmRebuildAppCache) sAskOff
             effOffBlocked `shouldBe` []
-            sOffBlocked.versionInfo.isRebuildingCache `shouldBe` False
-            sOffBlocked.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildOffline
+            sOffBlocked.device.versionInfo.isRebuildingCache `shouldBe` False
+            sOffBlocked.device.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildOffline
             readIORef rebuildCallsRef >>= (`shouldBe` 0)
             let offHtml :: Text
                 offHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOffBlocked (viewClient jaMessages sOffBlocked)))
             offHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionRebuildOutcomeOffline
 
             -- Online confirmation flushes pending editor body first, then runs diagnostics.rebuildAppCache
-            (sPendingFlush, effPending) <- runUpdateStep env (VersionInfoAct ConfirmRebuildAppCache) (sAsk { hasPendingEditorBody = True })
+            (sPendingFlush, effPending) <- runUpdateStep env (VersionInfoAct ConfirmRebuildAppCache) (mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True }) sAsk)
             readIORef rebuildCallsRef >>= (`shouldBe` 0)
             sRebuilding <- case effPending of
                 [PendingBodySynced nextAct mPending] -> do
                     readIORef pendingFlushCallsRef >>= (`shouldBe` 1)
                     (sFlushed, effAfterFlush) <- runUpdateStep env (PendingBodySynced nextAct mPending) sPendingFlush
-                    sFlushed.versionInfo.isRebuildingCache `shouldBe` True
-                    sFlushed.versionInfo.confirmingCacheRebuild `shouldBe` False
+                    sFlushed.device.versionInfo.isRebuildingCache `shouldBe` True
+                    sFlushed.device.versionInfo.confirmingCacheRebuild `shouldBe` False
                     (sCloseBlocked, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sFlushed
-                    sCloseBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
+                    settingsModalTabMaybe sCloseBlocked `shouldBe` Just SettingsTabAbout
                     (sReopenBlocked, _) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) sFlushed
-                    sReopenBlocked.versionInfo.isRebuildingCache `shouldBe` True
-                    sReopenBlocked.versionInfo.fetchSeq `shouldBe` sFlushed.versionInfo.fetchSeq
+                    sReopenBlocked.device.versionInfo.isRebuildingCache `shouldBe` True
+                    sReopenBlocked.device.versionInfo.fetchSeq `shouldBe` sFlushed.device.versionInfo.fetchSeq
                     (sPopBlocked, _) <- runUpdateStep env (LifecycleAct (BrowserPopState "/")) sFlushed
-                    sPopBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
-                    sPopBlocked.versionInfo.isRebuildingCache `shouldBe` True
+                    settingsModalTabMaybe sPopBlocked `shouldBe` Just SettingsTabAbout
+                    sPopBlocked.device.versionInfo.isRebuildingCache `shouldBe` True
                     (sAccBlocked, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sFlushed
-                    sAccBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
+                    settingsModalTabMaybe sAccBlocked `shouldBe` Just SettingsTabAbout
                     foldM (\ acc act -> fst <$> runUpdateStep env act acc) sFlushed effAfterFlush
                 other -> do
                     expectationFailure ("Expected PendingBodySynced before cache rebuild, got: " <> show other)
                     pure sPendingFlush
             readIORef rebuildCallsRef >>= (`shouldBe` 1)
-            sRebuilding.versionInfo.isRebuildingCache `shouldBe` False
-            sRebuilding.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildReloaded
+            sRebuilding.device.versionInfo.isRebuildingCache `shouldBe` False
+            sRebuilding.device.versionInfo.cacheRebuildOutcome `shouldBe` Just CacheRebuildReloaded
             let sDone :: ClientState
                 sDone = sRebuilding
             let doneHtml :: Text
@@ -1806,17 +1906,17 @@ spec = do
             (sAsk2, _) <- runUpdateStep env (VersionInfoAct RequestRebuildAppCache) sDone
             (sReb2, effReb2) <- runUpdateStep env (VersionInfoAct ConfirmRebuildAppCache) sAsk2
             sFailed <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sReb2 effReb2
-            sFailed.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
+            sFailed.device.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
             let failedHtml :: Text
                 failedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sFailed (viewClient jaMessages sFailed)))
             failedHtml `shouldSatisfy` Txt.isInfixOf "QuotaDenied"
 
             let staleSeq :: ReqSeq VersionFetchTag
-                staleSeq = sFailed.versionInfo.fetchSeq
+                staleSeq = sFailed.device.versionInfo.fetchSeq
             (sClosed, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sFailed
-            sClosed.settingsModalTab `shouldBe` Nothing
+            settingsModalTabMaybe sClosed `shouldBe` Nothing
             (sAfterStale, _) <- runUpdateStep env (VersionInfoAct (AppCacheRebuildCompleted staleSeq (CacheRebuildResult CacheRebuildReloaded 1 []))) sClosed
-            sAfterStale.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
+            sAfterStale.device.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
 
 
     describe "M58 browser tab title synchronization" $ do
@@ -1831,88 +1931,70 @@ spec = do
                 baseAuthed = mkAuthenticatedStateFor sessionAlice
 
                 baseOffline :: ClientState
-                baseOffline = (initialClientState bundledExtensions)
-                    { authState = AuthOfflineCached sessionAlice.user
-                    }
+                baseOffline = mkOfflineStateFor sessionAlice.user
 
-            -- 1) Unauthenticated states always use default appTitle even if a document were selected
+            -- 1) Booting & unauthenticated states always use default appTitle (cannot hold activeEditor by construction)
             computeBrowserTitle jaMessages (initialClientState bundledExtensions)
                 `shouldBe` "TamaTsuzura"
-            computeBrowserTitle jaMessages
-                (initialClientState bundledExtensions)
-                    { authState        = AuthUnauthenticated emptyAuthFormState
-                    , selectedDocument = Just titledDoc
-                    , mobilePane       = PaneEditor
-                    }
+            computeBrowserTitle jaMessages mkUnauthenticatedState
                 `shouldBe` "TamaTsuzura"
 
             -- 2) Authenticated without selected document uses default appTitle
             computeBrowserTitle jaMessages baseAuthed `shouldBe` "TamaTsuzura"
 
             -- 3) Authenticated / offline-cached with clean titled or untitled document
-            computeBrowserTitle jaMessages baseAuthed { selectedDocument = Just titledDoc, mobilePane = PaneEditor }
+            computeBrowserTitle jaMessages
+                (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor titledDoc), mobilePane = PaneEditor }) baseAuthed)
                 `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
-            computeBrowserTitle jaMessages baseOffline { selectedDocument = Just titledDoc, mobilePane = PaneEditor }
+            computeBrowserTitle jaMessages
+                (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor titledDoc), mobilePane = PaneEditor }) baseOffline)
                 `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
-            computeBrowserTitle jaMessages baseAuthed { selectedDocument = Just untitledDoc, mobilePane = PaneEditor }
+            computeBrowserTitle jaMessages
+                (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor untitledDoc), mobilePane = PaneEditor }) baseAuthed)
                 `shouldBe` "無題 - TamaTsuzura"
 
             -- 4) Dirty flags prefix with "* " while keeping saved DocumentTitle (ignoring unsaved draft.titleInput)
             let draftEdited :: EditorDraft
                 draftEdited = withDraftTitle "保存前の下書きタイトル" (draftFromDocument titledDoc)
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just titledDoc
-                , mobilePane       = PaneEditor
-                , draft            = draftEdited
-                , draftMetaDirty   = True
-                }
+            computeBrowserTitle jaMessages
+                (mapActiveEditor (\ ed -> ed { metaDirty = True })
+                    (withEditorDocAndDraft titledDoc draftEdited (withWs (\ ws -> ws { mobilePane = PaneEditor }) baseAuthed)))
                 `shouldBe` "* 銀河鉄道の夜 - TamaTsuzura"
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just titledDoc
-                , mobilePane       = PaneEditor
-                , draftBodyDirty   = True
-                }
+            computeBrowserTitle jaMessages
+                (mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    (withEditorDoc titledDoc (withWs (\ ws -> ws { mobilePane = PaneEditor }) baseAuthed)))
                 `shouldBe` "* 銀河鉄道の夜 - TamaTsuzura"
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument     = Just untitledDoc
-                , mobilePane           = PaneEditor
-                , hasPendingEditorBody = True
-                }
+            computeBrowserTitle jaMessages
+                (mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True })
+                    (withEditorDoc untitledDoc (withWs (\ ws -> ws { mobilePane = PaneEditor }) baseAuthed)))
                 `shouldBe` "* 無題 - TamaTsuzura"
 
             -- 5) Trashed documents show saved title without dirty indicator
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just trashedDoc
-                , mobilePane       = PaneEditor
-                , draftBodyDirty   = True
-                }
+            computeBrowserTitle jaMessages
+                (mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    (withEditorDoc trashedDoc (withWs (\ ws -> ws { mobilePane = PaneEditor }) baseAuthed)))
                 `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
 
             -- 6) Narrow mobile list pane reverts to appTitle; narrow editor pane & desktop keep document title
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just titledDoc
-                , isNarrowViewport = True
-                , mobilePane       = PaneList
-                }
+            computeBrowserTitle jaMessages
+                (withDev (\ d -> d { isNarrowViewport = True })
+                    (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor titledDoc), mobilePane = PaneList }) baseAuthed))
                 `shouldBe` "TamaTsuzura"
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just titledDoc
-                , isNarrowViewport = True
-                , mobilePane       = PaneEditor
-                }
+            computeBrowserTitle jaMessages
+                (withDev (\ d -> d { isNarrowViewport = True })
+                    (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor titledDoc), mobilePane = PaneEditor }) baseAuthed))
                 `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
-            computeBrowserTitle jaMessages baseAuthed
-                { selectedDocument = Just titledDoc
-                , isNarrowViewport = False
-                , mobilePane       = PaneList
-                }
+            computeBrowserTitle jaMessages
+                (withDev (\ d -> d { isNarrowViewport = False })
+                    (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor titledDoc), mobilePane = PaneList }) baseAuthed))
                 `shouldBe` "銀河鉄道の夜 - TamaTsuzura"
 
             -- 7) Respects custom UiMessages catalog labels
             let customMsgs :: UiMessages
                 customMsgs = jaMessages { appTitle = "MyEditor", untitledDocument = "Untitled" }
             computeBrowserTitle customMsgs baseAuthed `shouldBe` "MyEditor"
-            computeBrowserTitle customMsgs baseAuthed { selectedDocument = Just untitledDoc, mobilePane = PaneEditor }
+            computeBrowserTitle customMsgs
+                (withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor untitledDoc), mobilePane = PaneEditor }) baseAuthed)
                 `shouldBe` "Untitled - MyEditor"
 
         it "syncs document.title via updateClient on open, edit, save, untitled create, offline save, restore, multi-tab reload, narrow pane, and logout without duplicate writes" $ do
@@ -1935,9 +2017,9 @@ spec = do
 
             -- 1) Opening a document sets "<saved title> - TamaTsuzura"
             let stOpening :: ClientState
-                stOpening = stAuthed { openingDocumentId = Just docInitial.id }
-            (stOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpening.authSessionSeq docInitial.id (Right docInitial))) stOpening
-            stOpened.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
+                stOpening = withWs (\ ws -> ws { openingDocumentId = Just docInitial.id }) stAuthed
+            (stOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpening.device.authSessionSeq docInitial.id (Right docInitial))) stOpening
+            stOpened.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["保存済みタイトル - TamaTsuzura"]
 
             -- 2) Unrelated UI action does not emit a duplicate setDocumentTitle call
@@ -1947,7 +2029,7 @@ spec = do
             -- 3) Editing title input adds "* " while keeping saved title; further typing does not duplicate calls
             (stTitleDirty1, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "入力中の新タイトル")) stToggled
             (stTitleDirty2, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "入力中の新タイトル2")) stTitleDirty1
-            stTitleDirty2.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
+            stTitleDirty2.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "保存済みタイトル - TamaTsuzura"
                 , "* 保存済みタイトル - TamaTsuzura"
@@ -1955,7 +2037,7 @@ spec = do
 
             -- 4) Reverting title input back to saved title clears "* "
             (stReverted, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "保存済みタイトル")) stTitleDirty2
-            stReverted.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
+            stReverted.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "保存済みタイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "保存済みタイトル - TamaTsuzura"
                 , "* 保存済みタイトル - TamaTsuzura"
@@ -1965,9 +2047,9 @@ spec = do
             -- 5) Immediate editor dirty hint (EvtBodyDirty) prefixes "* " before body debounce completes
             (stBodyPending, _) <- runUpdateStep
                 env
-                (EditorAct (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docInitial.id)) (Just stReverted.editorSyncVersion))))
+                (EditorAct (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docInitial.id)) (Just stReverted.device.editorSyncVersion))))
                 stReverted
-            stBodyPending.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
+            stBodyPending.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 保存済みタイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "保存済みタイトル - TamaTsuzura"
                 , "* 保存済みタイトル - TamaTsuzura"
@@ -1977,24 +2059,21 @@ spec = do
 
             -- 6) Online save completion updates to the newly saved title and removes "* "
             let stBeforeSave :: ClientState
-                stBeforeSave = stTitleDirty2
-                    { savingDocument     = Just (docInitial.id, draftFromDocument docSaved)
-                    , savingBaseDocument = Just docInitial
-                    , draft              = draftFromDocument docSaved
-                    }
+                stBeforeSave = mapActiveEditor (\ ed -> ed { draft = draftFromDocument docSaved })
+                    $ withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp docInitial (draftFromDocument docSaved)) }) stTitleDirty2
             writeIORef titleLogRef []
-            (stSaved, _) <- runUpdateStep env (DocumentsAct (DocumentSaved stBeforeSave.authSessionSeq docInitial.id (Right docSaved))) stBeforeSave
-            stSaved.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "確定後の新タイトル - TamaTsuzura"
+            (stSaved, _) <- runUpdateStep env (DocumentsAct (DocumentSaved stBeforeSave.device.authSessionSeq docInitial.id (Right docSaved))) stBeforeSave
+            stSaved.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "確定後の新タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["確定後の新タイトル - TamaTsuzura"]
 
             -- 7) Offline save updates selectedDocument title and clears "* "
             writeIORef titleLogRef []
             let stOfflineEditing :: ClientState
-                stOfflineEditing = stSaved { networkStatus = NetworkOffline }
+                stOfflineEditing = withDev (\ d -> d { networkStatus = NetworkOffline }) stSaved
             (stOfflineDirty, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "オフライン保存タイトル")) stOfflineEditing
             readIORef titleLogRef `shouldReturn` ["* 確定後の新タイトル - TamaTsuzura"]
             (stOfflineSaved, _) <- runActionQueue env [DocumentsAct SaveCurrentDocument] stOfflineDirty
-            stOfflineSaved.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "オフライン保存タイトル - TamaTsuzura"
+            stOfflineSaved.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "オフライン保存タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "* 確定後の新タイトル - TamaTsuzura"
                 , "オフライン保存タイトル - TamaTsuzura"
@@ -2004,33 +2083,34 @@ spec = do
             writeIORef titleLogRef []
             (stTabReloaded, _) <- runUpdateStep
                 env
-                (OfflineSyncAct (TabDocReloaded stSaved.authSessionSeq docInitial.id False (Right docRenamed)))
+                (OfflineSyncAct (TabDocReloaded stSaved.device.authSessionSeq docInitial.id False (Right docRenamed)))
                 stSaved
-            stTabReloaded.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "別タブ更新タイトル - TamaTsuzura"
+            stTabReloaded.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "別タブ更新タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["別タブ更新タイトル - TamaTsuzura"]
 
             -- 9) Revision restore updates tab title to restored revision's title
             writeIORef titleLogRef []
             let stRestoring :: ClientState
-                stRestoring = stTabReloaded { restoringRevisionDoc = Just docInitial.id }
+                stRestoring = withWs (\ ws -> ws { restoringRevisionDoc = Just docInitial.id }) stTabReloaded
             (stRestored, _) <- runUpdateStep
                 env
-                (RevisionDiffAct (RevisionRestored stRestoring.authSessionSeq docInitial.id (Right docRestored)))
+                (RevisionDiffAct (RevisionRestored stRestoring.device.authSessionSeq docInitial.id (Right docRestored)))
                 stRestoring
-            stRestored.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            stRestored.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["復元版タイトル - TamaTsuzura"]
 
             -- 10) Narrow mobile ReturnToList reverts to "TamaTsuzura"; popstate / desktop resize restores document title
             writeIORef titleLogRef []
             let stNarrow :: ClientState
-                stNarrow = stRestored { isNarrowViewport = True, mobilePane = PaneEditor }
+                stNarrow = withDev (\ d -> d { isNarrowViewport = True })
+                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) stRestored
             (stNarrowList, _) <- runUpdateStep env (DocumentsAct ReturnToList) stNarrow
-            stNarrowList.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            stNarrowList.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             (stNarrowBack, _) <- runUpdateStep env (LifecycleAct (BrowserPopState ("/documents/" <> toText docInitial.id))) stNarrowList
-            stNarrowBack.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            stNarrowBack.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
             (stNarrowListAgain, _) <- runUpdateStep env (DocumentsAct ReturnToList) stNarrowBack
             (stWidened, _) <- runUpdateStep env (LifecycleAct (ViewportNarrowChanged False)) stNarrowListAgain
-            stWidened.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
+            stWidened.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "復元版タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "TamaTsuzura"
                 , "復元版タイトル - TamaTsuzura"
@@ -2041,15 +2121,15 @@ spec = do
             -- 11) Creating an untitled document sets "無題 - TamaTsuzura"
             writeIORef titleLogRef []
             let stCreating :: ClientState
-                stCreating = stWidened { isCreatingDocument = True }
-            (stCreated, _) <- runUpdateStep env (DocumentsAct (DocumentCreated stCreating.authSessionSeq (Right docUntitled))) stCreating
-            stCreated.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "無題 - TamaTsuzura"
+                stCreating = withWs (\ ws -> ws { isCreatingDocument = True }) stWidened
+            (stCreated, _) <- runUpdateStep env (DocumentsAct (DocumentCreated stCreating.device.authSessionSeq (Right docUntitled))) stCreating
+            stCreated.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "無題 - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["無題 - TamaTsuzura"]
 
             -- 12) Logging out reverts document.title to "TamaTsuzura"
             writeIORef titleLogRef []
-            (stLoggedOut, _) <- runUpdateStep env (AuthAct (LoggedOut stCreated.authSessionSeq (Right ()))) stCreated
-            stLoggedOut.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stLoggedOut, _) <- runUpdateStep env (AuthAct (LoggedOut stCreated.device.authSessionSeq (Right ()))) stCreated
+            stLoggedOut.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
 
         it "syncs document.title across initial auth, 401 session expiry, 3-way merge save, soft/permanent delete, pending body flush, and recursive palette dispatch" $ do
@@ -2068,38 +2148,38 @@ spec = do
                     , consumePendingBody = readIORef pendingRef
                     }
 
-            -- 1) Boot (AuthChecking -> AuthUnauthenticated / AuthAuthenticated with no doc) emits "TamaTsuzura" once with no duplicates
+            -- 1) Boot (SessionBooting -> SessionUnauthenticated / SessionWorkspace with no doc) emits "TamaTsuzura" once with no duplicates
             let stInit :: ClientState
                 stInit = initialClientState bundledExtensions
             (stInitialized, _) <- runUpdateStep env (LifecycleAct Initialize) stInit
-            stInitialized.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            stInitialized.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
 
-            (stUnauth, _) <- runUpdateStep env (AuthAct (AuthSessionChecked stInitialized.authSessionSeq (Left (ClientHttpError 401 "Unauthorized")))) stInitialized
-            stUnauth.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
-            (stAuthedBoot, _) <- runUpdateStep env (AuthAct (AuthSessionChecked stUnauth.authSessionSeq (Right sessionAlice))) stUnauth
-            stAuthedBoot.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stUnauth, _) <- runUpdateStep env (AuthAct (AuthSessionChecked stInitialized.device.authSessionSeq (Left (ClientHttpError 401 "Unauthorized")))) stInitialized
+            stUnauth.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stAuthedBoot, _) <- runUpdateStep env (AuthAct (AuthSessionChecked stUnauth.device.authSessionSeq (Right sessionAlice))) stUnauth
+            stAuthedBoot.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
 
             -- 2) Pending body flush (hasPendingEditorBody && requiresPendingBodyFlush) avoids duplicate writes and clears "*" on reverted PendingBodySynced
             let stOpening :: ClientState
-                stOpening = stAuthedBoot { openingDocumentId = Just docBase.id }
-            (stOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpening.authSessionSeq docBase.id (Right docBase))) stOpening
+                stOpening = withWs (\ ws -> ws { openingDocumentId = Just docBase.id }) stAuthedBoot
+            (stOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpening.device.authSessionSeq docBase.id (Right docBase))) stOpening
             (stPending, _) <- runUpdateStep
                 env
-                (EditorAct (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docBase.id)) (Just stOpened.editorSyncVersion))))
+                (EditorAct (EditorEventReceived (EvtBodyDirty emptyEditorStats (Just (toText docBase.id)) (Just stOpened.device.editorSyncVersion))))
                 stOpened
-            stPending.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 元の文書 - TamaTsuzura"
+            stPending.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "* 元の文書 - TamaTsuzura"
 
             writeIORef titleLogRef []
-            writeIORef pendingRef (Just (PendingEditorBody (toText docBase.body) emptyEditorStats (Just (toText docBase.id)) (Just stPending.editorSyncVersion)))
+            writeIORef pendingRef (Just (PendingEditorBody (toText docBase.body) emptyEditorStats (Just (toText docBase.id)) (Just stPending.device.editorSyncVersion)))
             (stFlushStep, flushActions) <- runUpdateStep env (EditorAct ToggleStatsPopover) stPending
             readIORef titleLogRef `shouldReturn` []
             case flushActions of
                 [PendingBodySynced (EditorAct ToggleStatsPopover) mPendingBody] -> do
                     (stFlushed, _) <- runUpdateStep env (PendingBodySynced (EditorAct ToggleStatsPopover) mPendingBody) stFlushStep
-                    stFlushed.hasPendingEditorBody `shouldBe` False
-                    stFlushed.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
+                    hasPendingBody stFlushed `shouldBe` False
+                    stFlushed.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
                     readIORef titleLogRef `shouldReturn` ["元の文書 - TamaTsuzura"]
                 other ->
                     expectationFailure ("Expected single PendingBodySynced action, got " <> show (length other) <> " actions")
@@ -2107,33 +2187,33 @@ spec = do
             -- 3) Recursive dispatch via ExecutePaletteAppCommand emits no duplicate write and updates once when offline saving
             writeIORef titleLogRef []
             (stPaletteTheme, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdCycleTheme)] stOpened
-            stPaletteTheme.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
+            stPaletteTheme.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "元の文書 - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` []
 
             let stOfflinePalette :: ClientState
-                stOfflinePalette = stOpened { networkStatus = NetworkOffline }
+                stOfflinePalette = withDev (\ d -> d { networkStatus = NetworkOffline }) stOpened
             (stOfflineDirty, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "パレット保存タイトル")) stOfflinePalette
             writeIORef titleLogRef []
             (stPaletteSaved, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdSaveDocument)] stOfflineDirty
-            stPaletteSaved.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "パレット保存タイトル - TamaTsuzura"
+            stPaletteSaved.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "パレット保存タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["パレット保存タイトル - TamaTsuzura"]
 
             -- 4) 3-way merge save (ConflictMergeSaved) updates tab title to merged title and clears "*"
             writeIORef titleLogRef []
-            (stMergeSaved, _) <- runUpdateStep env (DraftCenterMergeAct (ConflictMergeSaved stOfflineDirty.authSessionSeq docBase.id (Right docMerged))) stOfflineDirty
-            stMergeSaved.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
+            (stMergeSaved, _) <- runUpdateStep env (DraftCenterMergeAct (ConflictMergeSaved stOfflineDirty.device.authSessionSeq docBase.id (Right docMerged))) stOfflineDirty
+            stMergeSaved.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["マージ後タイトル - TamaTsuzura"]
 
             -- 5) Soft delete clears selection -> "TamaTsuzura"; opening trashed doc shows title without "*"; permanent delete reverts to "TamaTsuzura"
             writeIORef titleLogRef []
-            (stSoftDeleted, _) <- runUpdateStep env (DocumentsAct (DocumentSoftDeleted stMergeSaved.authSessionSeq docMerged.id (Right docTrashed))) stMergeSaved
-            stSoftDeleted.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+            (stSoftDeleted, _) <- runUpdateStep env (DocumentsAct (DocumentSoftDeleted stMergeSaved.device.authSessionSeq docMerged.id (Right docTrashed))) stMergeSaved
+            stSoftDeleted.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             let stOpenTrashed :: ClientState
-                stOpenTrashed = stSoftDeleted { openingDocumentId = Just docTrashed.id }
-            (stTrashedOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpenTrashed.authSessionSeq docTrashed.id (Right docTrashed))) stOpenTrashed
-            stTrashedOpened.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
-            (stPermDeleted, _) <- runUpdateStep env (DocumentsAct (DocumentPermanentlyDeleted stTrashedOpened.authSessionSeq docTrashed.id (Right ()))) stTrashedOpened
-            stPermDeleted.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+                stOpenTrashed = withWs (\ ws -> ws { openingDocumentId = Just docTrashed.id }) stSoftDeleted
+            (stTrashedOpened, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stOpenTrashed.device.authSessionSeq docTrashed.id (Right docTrashed))) stOpenTrashed
+            stTrashedOpened.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "マージ後タイトル - TamaTsuzura"
+            (stPermDeleted, _) <- runUpdateStep env (DocumentsAct (DocumentPermanentlyDeleted stTrashedOpened.device.authSessionSeq docTrashed.id (Right ()))) stTrashedOpened
+            stPermDeleted.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn`
                 [ "TamaTsuzura"
                 , "マージ後タイトル - TamaTsuzura"
@@ -2143,9 +2223,9 @@ spec = do
             -- 6) 401 session expiry while a document is open reverts tab title to "TamaTsuzura"
             writeIORef titleLogRef []
             let stExpiredOpening :: ClientState
-                stExpiredOpening = stMergeSaved { openingDocumentId = Just docMerged.id }
-            (stExpired, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stExpiredOpening.authSessionSeq docMerged.id (Left (ClientHttpError 401 "Unauthorized")))) stExpiredOpening
-            stExpired.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
+                stExpiredOpening = withWs (\ ws -> ws { openingDocumentId = Just docMerged.id }) stMergeSaved
+            (stExpired, _) <- runUpdateStep env (DocumentsAct (DocumentLoaded stExpiredOpening.device.authSessionSeq docMerged.id (Left (ClientHttpError 401 "Unauthorized")))) stExpiredOpening
+            stExpired.device.bridgeSync.lastSyncedDocumentTitle `shouldBe` Just "TamaTsuzura"
             readIORef titleLogRef `shouldReturn` ["TamaTsuzura"]
 
     describe "M72 Phase 3: Domain sub-states, sub-actions, exhaustive classifiers, and Show redaction" $ do
@@ -2241,60 +2321,93 @@ spec = do
             show (AccountSettingsAct (InputDeleteAccountPassword "p3")) `shouldContain` "<redacted>"
 
         it "resets domain sub-states (including cachedPreviewFormat) via workspace reset helpers while preserving bootstrap routing and catalog" $ do
+            session <- mkSampleAuthSession "user-m72-reset" "alice" (Just "アリス")
             deepLinkDocId <- expectRight (mkDocumentId "doc-m72-deeplink")
             let st0 :: ClientState
-                st0 = initialClientState bundledExtensions
+                st0 = mkAuthenticatedStateFor session
                 stDirty :: ClientState
-                stDirty = st0
-                    { previewCache = st0.previewCache
-                        { hasCachedPreview    = True
-                        , cachedPreviewFormat = FormatPlainText
-                        , cachedPreviewSource = "plain body"
-                        }
-                    , routing = st0.routing
-                        { pendingDeepLinkDocId = Just deepLinkDocId
-                        , openingHistoryMode   = Just HistoryPush
-                        , openingFromDeepLink  = True
-                        , pendingRouteError    = Just "stale route err"
-                        }
-                    }
-                stReset :: ClientState
+                stDirty = withDev
+                    (\ d -> d
+                        { routing = d.routing
+                            { pendingDeepLinkDocId = Just deepLinkDocId
+                            , openingHistoryMode   = Just HistoryPush
+                            , openingFromDeepLink  = True
+                            , pendingRouteError    = Just "stale route err"
+                            }
+                        })
+                    $ withWs
+                        (\ ws -> ws
+                            { previewCache = ws.previewCache
+                                { hasCachedPreview    = True
+                                , cachedPreviewFormat = FormatPlainText
+                                , cachedPreviewSource = "plain body"
+                                }
+                            , macroUiState = ws.macroUiState
+                                { macroRecordSeq = 3
+                                , macroReplaySeq = 5
+                                }
+                            })
+                        st0
+            wsDirty <- expectWorkspace stDirty
+            let stReset :: ClientState
                 stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stDirty
                 rtReset :: RoutingState
-                rtReset = resetRoutingTransientState stDirty.routing
+                rtReset = resetRoutingTransientState stDirty.device.routing
             -- Direct sub-state reset helpers advance generation counters and clear transient fields
-            (resetPreviewCacheState stDirty.previewCache).cachedPreviewFormat `shouldBe` FormatMarkdown
-            (resetBulkExportState stDirty.bulkExport).bulkExportSeq `shouldBe` nextReqSeq stDirty.bulkExport.bulkExportSeq
-            (resetBulkTrashState stDirty.bulkTrash).bulkTrashSeq `shouldBe` nextReqSeq stDirty.bulkTrash.bulkTrashSeq
-            (resetDraftCenterState stDirty.draftCenter).idleAutoSaveSeq `shouldBe` nextReqSeq stDirty.draftCenter.idleAutoSaveSeq
-            (resetWritingStatsState stDirty.writingStats).writingStatsDebounceSeq `shouldBe` nextReqSeq stDirty.writingStats.writingStatsDebounceSeq
-            (resetPrefsSyncState stDirty.prefsSync).userPrefsMutationSeq `shouldBe` nextReqSeq stDirty.prefsSync.userPrefsMutationSeq
-            (resetQuickPaletteState stDirty.quickPalette).quickSwitcherReqSeq `shouldBe` nextReqSeq stDirty.quickPalette.quickSwitcherReqSeq
-            (resetQuickPaletteState stDirty.quickPalette).quickSwitcherDebSeq `shouldBe` nextReqSeq stDirty.quickPalette.quickSwitcherDebSeq
-            (resetExtensionRuntimeState stDirty.extRuntime).extensionCatalog `shouldBe` stDirty.extRuntime.extensionCatalog
+            (resetPreviewCacheState wsDirty.previewCache).cachedPreviewFormat `shouldBe` FormatMarkdown
+            (resetBulkExportState wsDirty.bulkExport).bulkExportSeq `shouldBe` nextReqSeq wsDirty.bulkExport.bulkExportSeq
+            (resetBulkTrashState wsDirty.bulkTrash).bulkTrashSeq `shouldBe` nextReqSeq wsDirty.bulkTrash.bulkTrashSeq
+            (resetDraftCenterState wsDirty.draftCenter).idleAutoSaveSeq `shouldBe` nextReqSeq wsDirty.draftCenter.idleAutoSaveSeq
+            (resetWritingStatsState wsDirty.writingStats).writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
+            (resetPrefsSyncState wsDirty.prefsSync).userPrefsMutationSeq `shouldBe` nextReqSeq wsDirty.prefsSync.userPrefsMutationSeq
+            (resetQuickPaletteState wsDirty.quickPalette).quickSwitcherReqSeq `shouldBe` nextReqSeq wsDirty.quickPalette.quickSwitcherReqSeq
+            (resetQuickPaletteState wsDirty.quickPalette).quickSwitcherDebSeq `shouldBe` nextReqSeq wsDirty.quickPalette.quickSwitcherDebSeq
+            (resetExtensionRuntimeState stDirty.device.extensionCatalog wsDirty.extRuntime).enabledExtensions
+                `shouldBe` defaultEnabledExtensions stDirty.device.extensionCatalog
             rtReset.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
             rtReset.openingHistoryMode `shouldBe` Nothing
             rtReset.openingFromDeepLink `shouldBe` False
             rtReset.pendingRouteError `shouldBe` Nothing
-            -- Workspace reset actually invokes resetPreviewCacheState (clearing cachedPreviewFormat) and preserves routing/catalog
-            stReset.previewCache.previewDebounceSeq `shouldBe` nextReqSeq stDirty.previewCache.previewDebounceSeq
-            stReset.previewCache.hasCachedPreview `shouldBe` False
-            stReset.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
-            stReset.previewCache.cachedPreviewSource `shouldBe` ""
-            stReset.bulkExport.bulkExportSeq `shouldBe` nextReqSeq stDirty.bulkExport.bulkExportSeq
-            stReset.bulkTrash.bulkTrashSeq `shouldBe` nextReqSeq stDirty.bulkTrash.bulkTrashSeq
-            stReset.draftCenter.idleAutoSaveSeq `shouldBe` nextReqSeq stDirty.draftCenter.idleAutoSaveSeq
-            stReset.writingStats.writingStatsDebounceSeq `shouldBe` nextReqSeq stDirty.writingStats.writingStatsDebounceSeq
-            stReset.prefsSync.userPrefsMutationSeq `shouldBe` nextReqSeq stDirty.prefsSync.userPrefsMutationSeq
-            stReset.quickPalette.quickSwitcherReqSeq `shouldBe` nextReqSeq stDirty.quickPalette.quickSwitcherReqSeq
-            stReset.quickPalette.quickSwitcherDebSeq `shouldBe` nextReqSeq stDirty.quickPalette.quickSwitcherDebSeq
-            stReset.routing.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
-            stReset.routing.openingHistoryMode `shouldBe` Nothing
-            stReset.routing.openingFromDeepLink `shouldBe` False
-            stReset.routing.pendingRouteError `shouldBe` Nothing
-            stReset.lastError `shouldBe` Just "stale route err"
-            stReset.extRuntime.extensionCatalog `shouldBe` stDirty.extRuntime.extensionCatalog
-            stReset.settingsModalTab `shouldBe` Nothing
+            -- Unauthenticated reset structurally drops WorkspaceState and monotonically advances resetCounters + authSessionSeq
+            workspaceMaybe stReset `shouldBe` Nothing
+            isUnauthenticatedSession stReset `shouldBe` True
+            stReset.device.authSessionSeq `shouldBe` nextSessionSeq stDirty.device.authSessionSeq
+            stReset.device.resetCounters.rcPreviewDebounceSeq `shouldBe` nextReqSeq wsDirty.previewCache.previewDebounceSeq
+            stReset.device.resetCounters.rcWritingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
+            stReset.device.resetCounters.rcMacroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
+            stReset.device.resetCounters.rcMacroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+            stReset.device.routing.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
+            stReset.device.routing.openingHistoryMode `shouldBe` Nothing
+            stReset.device.routing.openingFromDeepLink `shouldBe` False
+            stReset.device.routing.pendingRouteError `shouldBe` Nothing
+            stReset.device.lastError `shouldBe` Just "stale route err"
+            stReset.device.extensionCatalog `shouldBe` stDirty.device.extensionCatalog
+            settingsModalTabMaybe stReset `shouldBe` Nothing
+            -- Next freshWorkspaceState and next authenticated workspace (via applyAuthSessionChecked -> resetWorkspaceForAuthenticated)
+            -- inherit monotonically incremented debounce/macro sequences and start with clean preview cache
+            let wsFresh :: WorkspaceState
+                wsFresh = freshWorkspaceState stReset.device.extensionCatalog stReset.device.resetCounters False False
+            wsFresh.previewCache.previewDebounceSeq `shouldBe` nextReqSeq wsDirty.previewCache.previewDebounceSeq
+            wsFresh.previewCache.hasCachedPreview `shouldBe` False
+            wsFresh.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
+            wsFresh.previewCache.cachedPreviewSource `shouldBe` ""
+            wsFresh.writingStats.writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
+            wsFresh.macroUiState.macroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
+            wsFresh.macroUiState.macroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+
+            let stReauthed :: ClientState
+                stReauthed = applyAuthSessionChecked jaMessages stReset.device.authSessionSeq (Right session) stReset
+            wsReauthed <- expectWorkspace stReauthed
+            stReauthed.device.authSessionSeq `shouldBe` nextSessionSeq stReset.device.authSessionSeq
+            wsReauthed.previewCache.previewDebounceSeq `shouldBe` nextReqSeq wsDirty.previewCache.previewDebounceSeq
+            wsReauthed.previewCache.hasCachedPreview `shouldBe` False
+            wsReauthed.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
+            wsReauthed.previewCache.cachedPreviewSource `shouldBe` ""
+            wsReauthed.writingStats.writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
+            wsReauthed.macroUiState.macroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
+            wsReauthed.macroUiState.macroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+            stReauthed.device.routing.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
+            stReauthed.device.extensionCatalog `shouldBe` stDirty.device.extensionCatalog
 
     describe "M73 Phase 1: Document-first launch, lazy list loading, single-key IDB bootstrap, and hidden list VDOM omission" $ do
         it "decodes DocumentLocalBootstrap and LocalProtectedDataSummary JSON payloads defensively" $ do
@@ -2428,13 +2541,14 @@ spec = do
                     runUntilIdle (rest <> emitted) nextSt
 
             (stMobileOpen, heldIdleActs) <- runUntilIdle [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stMobileOpen.selectedDocument `shouldBe` Just docFast.id
-            stMobileOpen.mobilePane `shouldBe` PaneEditor
-            stMobileOpen.editorViewMode `shouldBe` ModePreview
-            Map.lookup docFast.id stMobileOpen.cursorPositions `shouldBe` Just savedCursor
-            stMobileOpen.workspaceLoad.isDocumentFirstBoot `shouldBe` True
-            stMobileOpen.workspaceLoad.listDataRequested `shouldBe` False
-            stMobileOpen.workspaceLoad.fullOfflineStoreLoaded `shouldBe` False
+            wsMobileOpen <- expectWorkspace stMobileOpen
+            selectedDocId stMobileOpen `shouldBe` Just docFast.id
+            wsMobileOpen.mobilePane `shouldBe` PaneEditor
+            wsMobileOpen.editorViewMode `shouldBe` ModePreview
+            Map.lookup docFast.id wsMobileOpen.cursorPositions `shouldBe` Just savedCursor
+            wsMobileOpen.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            wsMobileOpen.workspaceLoad.listDataRequested `shouldBe` False
+            wsMobileOpen.workspaceLoad.fullOfflineStoreLoaded `shouldBe` False
             -- Critical path issued ONLY /api/auth/me and /api/documents/doc-fast (zero list/tags/folders/templates/health/prefs)
             initReqs <- readIORef reqRef
             map (\ r -> (r.method, r.url)) initReqs
@@ -2453,36 +2567,41 @@ spec = do
             -- On-demand triggers: metadata panel loads tags/folders; command palette loads templates; Wiki link resolves via search
             writeIORef reqRef []
             (stMeta, _) <- runActionQueue mobileEnv [DocumentsAct ToggleMetadataPanel] stMobileOpen
+            wsMeta <- expectWorkspace stMeta
             metaUrls <- map (.url) <$> readIORef reqRef
             metaUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
             metaUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
-            stMeta.workspaceLoad.listDataRequested `shouldBe` False
+            wsMeta.workspaceLoad.listDataRequested `shouldBe` False
 
             writeIORef reqRef []
             (stPal, _) <- runActionQueue mobileEnv [PaletteAct ToggleCommandPalette] stMeta
+            wsPal <- expectWorkspace stPal
             palUrls <- map (.url) <$> readIORef reqRef
             palUrls `shouldBe` ["/api/templates"]
-            stPal.workspaceLoad.templatesRequested `shouldBe` True
+            wsPal.workspaceLoad.templatesRequested `shouldBe` True
 
             writeIORef reqRef []
             (stWiki, _) <- runActionQueue mobileEnv [DocumentsAct (OpenWikiLinkTitle "リンク先文書")] stMobileOpen
-            fmap (.id) stWiki.selectedDocument `shouldBe` Just docLinked.id
-            stWiki.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
-            stWiki.editorViewMode `shouldBe` ModePreview
+            wsWiki <- expectWorkspace stWiki
+            selectedDocId stWiki `shouldBe` Just docLinked.id
+            wsWiki.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsWiki.editorViewMode `shouldBe` ModePreview
 
             -- Idle hydration with 0 protected local items syncs preferences/cursors in a single bootstrap request without full IDB scan or list APIs
             writeIORef reqRef []
             writeIORef fullScanCountRef 0
             (stAfterIdleZero, _) <- runActionQueue mobileEnv heldIdleActs stMobileOpen
+            wsAfterIdleZero <- expectWorkspace stAfterIdleZero
             idleZeroUrls <- map (.url) <$> readIORef reqRef
             idleZeroUrls `shouldBe` ["/api/workspace/bootstrap?include=preferences%2Ccursors"]
             readIORef fullScanCountRef `shouldReturn` 0
-            stAfterIdleZero.workspaceLoad.listDataRequested `shouldBe` False
+            wsAfterIdleZero.workspaceLoad.listDataRequested `shouldBe` False
 
             -- Returning to list on mobile lazily fetches documents, tags, and folders in a single bootstrap request and mounts .tt-sidebar
             writeIORef reqRef []
             (stReturnedList, _) <- runActionQueue mobileEnv [DocumentsAct ReturnToList] stMobileOpen
-            stReturnedList.mobilePane `shouldBe` PaneList
+            wsReturnedList <- expectWorkspace stReturnedList
+            wsReturnedList.mobilePane `shouldBe` PaneList
             shouldRenderListPane stReturnedList `shouldBe` True
             returnUrls <- map (.url) <$> readIORef reqRef
             returnUrls `shouldBe` ["/api/workspace/bootstrap?include=documents%2Ctags%2Cfolders"]
@@ -2491,8 +2610,9 @@ spec = do
             writeIORef protectedCountRef (LocalProtectedDataSummary 1 0 0)
             writeIORef reqRef []
             (stGuardLogout, _) <- runActionQueue mobileEnv [AuthAct RequestLogout] stMobileOpen
-            stGuardLogout.pendingNavigation `shouldBe` Just NavLogout
-            stGuardLogout.isLoggingOut `shouldBe` False
+            wsGuardLogout <- expectWorkspace stGuardLogout
+            pendingNavigationMaybe stGuardLogout `shouldBe` Just NavLogout
+            wsGuardLogout.isLoggingOut `shouldBe` False
             readIORef reqRef >>= (`shouldBe` [])
             readIORef fullScanCountRef >>= (`shouldSatisfy` (> 0))
 
@@ -2500,9 +2620,9 @@ spec = do
             writeIORef protectedCountRef emptyLocalProtectedDataSummary
             writeIORef reqRef []
             (stDirectLogout, _) <- runActionQueue mobileEnv [AuthAct RequestLogout] stMobileOpen
-            case stDirectLogout.authState of
-                AuthUnauthenticated{} -> pure ()
-                other -> expectationFailure ("Expected AuthUnauthenticated after safe logout, got: " <> show other)
+            case stDirectLogout.session of
+                SessionUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected SessionUnauthenticated after safe logout, got: " <> show other)
 
         it "prioritizes target document on desktop 2-pane, omits list when collapsed, and lazily fetches /api/health registrationEnabled on 401" $ do
             session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -2535,13 +2655,13 @@ spec = do
                     { router = baseEnv.router { readPathname = pure "/documents/doc-pc-fast" }
                     , offlineStore = noopOfflineStore
                         { isViewportNarrow           = pure False
-                        , loadDisplaySettings        = pure (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { sidebarCollapsed = False } })
+                        , loadDisplaySettings        = pure (setDisplayDevice (defaultDeviceLayoutPrefs { sidebarCollapsed = False }) defaultDisplaySettings)
                         , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
                         , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
                         }
                     }
             (stPcExp, _) <- runActionQueue desktopExpandedEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stPcExp.selectedDocument `shouldBe` Just docFast.id
+            selectedDocId stPcExp `shouldBe` Just docFast.id
             expUrls <- map (.url) <$> readIORef reqRef
             take 2 expUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pc-fast"]
             expUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
@@ -2552,11 +2672,11 @@ spec = do
             let desktopCollapsedEnv :: ClientEnv
                 desktopCollapsedEnv = desktopExpandedEnv
                     { offlineStore = desktopExpandedEnv.offlineStore
-                        { loadDisplaySettings = pure (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { sidebarCollapsed = True } })
+                        { loadDisplaySettings = pure (setDisplayDevice (defaultDeviceLayoutPrefs { sidebarCollapsed = True }) defaultDisplaySettings)
                         }
                     }
             (stPcCol, _) <- runActionQueue desktopCollapsedEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stPcCol.selectedDocument `shouldBe` Just docFast.id
+            selectedDocId stPcCol `shouldBe` Just docFast.id
             shouldRenderListPane stPcCol `shouldBe` False
             colUrls <- map (.url) <$> readIORef reqRef
             colUrls `shouldNotSatisfy` any (\ u -> u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u)
@@ -2585,7 +2705,7 @@ spec = do
                 _ ->
                     pure (Left ("unexpected: " <> req.url))
             (stUnauth, _) <- runActionQueue unauthEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stUnauth.registrationEnabled `shouldBe` False
+            stUnauth.device.registrationEnabled `shouldBe` False
             unauthUrls <- map (.url) <$> readIORef unauthReqRef
             unauthUrls `shouldBe` ["/api/auth/me", "/api/health"]
 
@@ -2641,17 +2761,17 @@ spec = do
             -- 1. AuthSessionChecked arrives BEFORE InitialRouteLoaded, InitialRouteLoaded arrives BEFORE BootCachedAuthScrubChecked,
             --    and initial NetworkStatusChanged NetworkOnline arrives AFTER AuthSessionChecked -> single document-first boot, zero list/health/prefs APIs
             let stInit :: ClientState
-                stInit = (initialClientState bundledExtensions)
-                    { routing       = (initialClientState bundledExtensions).routing { initialRoutePending = True }
-                    , authState     = AuthChecking
-                    , workspaceLoad = (initialClientState bundledExtensions).workspaceLoad
-                        { viewportNarrowResolved  = False
+                stInit = withDev
+                    (\ d -> d
+                        { routing                 = d.routing { initialRoutePending = True }
+                        , viewportNarrowResolved  = False
                         , displaySettingsResolved = False
-                        }
-                    }
+                        })
+                    (initialClientState bundledExtensions)
             (stAfterAuth, authEffs) <- runUpdateStep env (AuthAct (AuthSessionChecked (mkSessionSeq 0) (Right session))) stInit
-            stAfterAuth.workspaceLoad.bootAuthScrubPending `shouldBe` True
-            -- Even though AuthAuthenticated arrived, initialRoutePending=True prevents list pane mounting
+            wsAfterAuth <- expectWorkspace stAfterAuth
+            wsAfterAuth.workspaceLoad.bootAuthScrubPending `shouldBe` True
+            -- Even though ModeOnline arrived, initialRoutePending=True prevents list pane mounting
             shouldRenderListPane stAfterAuth `shouldBe` False
 
             -- Late initial NetworkStatusChanged NetworkOnline while already online must NOT emit /api/health, prefs, or templates
@@ -2661,15 +2781,17 @@ spec = do
 
             -- InitialRouteLoaded arrives while bootAuthScrubPending is still True -> must NOT start bootstrap yet
             (stAfterRoute, routeEffs) <- runUpdateStep env (LifecycleAct (InitialRouteLoaded "/documents/doc-race")) stAfterLateOnline
+            wsAfterRoute <- expectWorkspace stAfterRoute
             routeEffs `shouldBe` []
-            stAfterRoute.workspaceLoad.workspaceBootstrapped `shouldBe` False
-            stAfterRoute.routing.pendingDeepLinkDocId `shouldBe` Just docRace.id
+            wsAfterRoute.workspaceLoad.workspaceBootstrapped `shouldBe` False
+            stAfterRoute.device.routing.pendingDeepLinkDocId `shouldBe` Just docRace.id
 
             -- Now BootCachedAuthScrubChecked arrives -> single document-first bootstrap runs once (zero list APIs)
             (stRaceDone, _) <- runActionQueue env (LifecycleAct (ViewportNarrowChanged True) : LifecycleAct (ClientPreferencesLoaded 540 defaultDisplaySettings) : authEffs) stAfterRoute
-            fmap (.id) stRaceDone.selectedDocument `shouldBe` Just docRace.id
-            stRaceDone.workspaceLoad.isDocumentFirstBoot `shouldBe` True
-            stRaceDone.workspaceLoad.listDataRequested `shouldBe` False
+            wsRaceDone <- expectWorkspace stRaceDone
+            selectedDocId stRaceDone `shouldBe` Just docRace.id
+            wsRaceDone.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            wsRaceDone.workspaceLoad.listDataRequested `shouldBe` False
             raceUrls <- map (.url) <$> readIORef reqRef
             raceUrls `shouldBe` ["/api/documents/doc-race", "/api/workspace/bootstrap?include=preferences%2Ccursors"]
 
@@ -2694,52 +2816,61 @@ spec = do
                     , snapshotLabel = Nothing
                     }
                 stWaitingBoot :: ClientState
-                stWaitingBoot = (mkAuthenticatedStateFor session)
-                    { openingDocumentId = Just docRace.id
-                    , mobilePane        = PaneEditor
-                    , routing           = (mkAuthenticatedStateFor session).routing
-                        { openingHistoryMode  = Just HistoryReplace
-                        , openingFromDeepLink = True
-                        }
-                    , workspaceLoad     = (mkAuthenticatedStateFor session).workspaceLoad
-                        { isDocumentFirstBoot   = True
-                        , pendingDocBootstrapId = Just docRace.id
-                        }
-                    }
-            (stBufferedOk, effBufOk) <- runUpdateStep env (DocumentsAct (DocumentLoaded stWaitingBoot.authSessionSeq docRace.id (Right docRace))) stWaitingBoot
+                stWaitingBoot = withDev
+                    (\ d -> d
+                        { routing = d.routing
+                            { openingHistoryMode  = Just HistoryReplace
+                            , openingFromDeepLink = True
+                            }
+                        })
+                    $ withWs
+                        (\ ws -> ws
+                            { openingDocumentId = Just docRace.id
+                            , mobilePane        = PaneEditor
+                            , workspaceLoad     = ws.workspaceLoad
+                                { isDocumentFirstBoot   = True
+                                , pendingDocBootstrapId = Just docRace.id
+                                }
+                            })
+                        (mkAuthenticatedStateFor session)
+            (stBufferedOk, effBufOk) <- runUpdateStep env (DocumentsAct (DocumentLoaded stWaitingBoot.device.authSessionSeq docRace.id (Right docRace))) stWaitingBoot
+            wsBufferedOk <- expectWorkspace stBufferedOk
             effBufOk `shouldBe` []
-            stBufferedOk.selectedDocument `shouldBe` Nothing
+            selectedDocumentMaybe stBufferedOk `shouldBe` Nothing
             readIORef putCacheCountRef `shouldReturn` 0
 
             let bootWithPending :: DocumentLocalBootstrap
                 bootWithPending = emptyDocumentLocalBootstrap { pendingSave = Just pendingEdit }
             (stReplayedOk, _) <- runActionQueue env
-                [LifecycleAct (DocumentLocalBootstrapLoaded stBufferedOk.authSessionSeq stBufferedOk.prefsSync.userPrefsMutationSeq docRace.id (Right bootWithPending))]
+                [LifecycleAct (DocumentLocalBootstrapLoaded stBufferedOk.device.authSessionSeq wsBufferedOk.prefsSync.userPrefsMutationSeq docRace.id (Right bootWithPending))]
                 stBufferedOk
-            fmap (.body) stReplayedOk.selectedDocument `shouldBe` Just (DocumentBody "未同期のローカル編集本文")
-            stReplayedOk.draft.body `shouldBe` DocumentBody "未同期のローカル編集本文"
+            fmap (.body) (selectedDocumentMaybe stReplayedOk) `shouldBe` Just (DocumentBody "未同期のローカル編集本文")
+            (activeDraftOrEmpty stReplayedOk).body `shouldBe` DocumentBody "未同期のローカル編集本文"
             -- Server response must NOT have overwritten local cache when pendingSave existed
             readIORef putCacheCountRef `shouldReturn` 0
 
             -- 3. DocumentLoaded (Left networkErr) arrives BEFORE DocumentLocalBootstrapLoaded containing cachedDocument
             let stWaitNet :: ClientState
-                stWaitNet = stWaitingBoot
-                    { openingDocumentId = Just docNet.id
-                    , workspaceLoad     = stWaitingBoot.workspaceLoad { pendingDocBootstrapId = Just docNet.id }
-                    }
+                stWaitNet = withWs
+                    (\ ws -> ws
+                        { openingDocumentId = Just docNet.id
+                        , workspaceLoad     = ws.workspaceLoad { pendingDocBootstrapId = Just docNet.id }
+                        })
+                    stWaitingBoot
                 bootWithCache :: DocumentLocalBootstrap
                 bootWithCache = emptyDocumentLocalBootstrap
                     { cachedDocument = Just (CachedDocument session.user.id docNet sampleUtcTime)
                     }
             (stBufNet, _) <- runUpdateStep env
-                (DocumentsAct (DocumentLoaded stWaitNet.authSessionSeq docNet.id (Left (ClientNetworkError "offline"))))
+                (DocumentsAct (DocumentLoaded stWaitNet.device.authSessionSeq docNet.id (Left (ClientNetworkError "offline"))))
                 stWaitNet
-            stBufNet.openingDocumentId `shouldBe` Just docNet.id
+            wsBufNet <- expectWorkspace stBufNet
+            wsBufNet.openingDocumentId `shouldBe` Just docNet.id
             (stReplayedNet, _) <- runActionQueue env
-                [LifecycleAct (DocumentLocalBootstrapLoaded stBufNet.authSessionSeq stBufNet.prefsSync.userPrefsMutationSeq docNet.id (Right bootWithCache))]
+                [LifecycleAct (DocumentLocalBootstrapLoaded stBufNet.device.authSessionSeq wsBufNet.prefsSync.userPrefsMutationSeq docNet.id (Right bootWithCache))]
                 stBufNet
-            fmap (.id) stReplayedNet.selectedDocument `shouldBe` Just docNet.id
-            stReplayedNet.lastError `shouldBe` Nothing
+            selectedDocId stReplayedNet `shouldBe` Just docNet.id
+            stReplayedNet.device.lastError `shouldBe` Nothing
 
             -- 4. DocumentLoaded (Left 404) arrives BEFORE DocumentLocalBootstrapLoaded containing storedDraft -> rescues orphanedDraft
             let orphanDraft :: StoredDraft
@@ -2755,24 +2886,28 @@ spec = do
                     , savedAt       = sampleLaterUtcTime
                     }
                 stWait404 :: ClientState
-                stWait404 = stWaitingBoot
-                    { openingDocumentId = Just doc404.id
-                    , workspaceLoad     = stWaitingBoot.workspaceLoad { pendingDocBootstrapId = Just doc404.id }
-                    }
+                stWait404 = withWs
+                    (\ ws -> ws
+                        { openingDocumentId = Just doc404.id
+                        , workspaceLoad     = ws.workspaceLoad { pendingDocBootstrapId = Just doc404.id }
+                        })
+                    stWaitingBoot
                 bootWithDraft :: DocumentLocalBootstrap
                 bootWithDraft = emptyDocumentLocalBootstrap { storedDraft = Just orphanDraft }
             (stBuf404, _) <- runUpdateStep env
-                (DocumentsAct (DocumentLoaded stWait404.authSessionSeq doc404.id (Left (ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing)))))
+                (DocumentsAct (DocumentLoaded stWait404.device.authSessionSeq doc404.id (Left (ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing)))))
                 stWait404
+            wsBuf404 <- expectWorkspace stBuf404
             (stReplayed404, _) <- runActionQueue env
-                [LifecycleAct (DocumentLocalBootstrapLoaded stBuf404.authSessionSeq stBuf404.prefsSync.userPrefsMutationSeq doc404.id (Right bootWithDraft))]
+                [LifecycleAct (DocumentLocalBootstrapLoaded stBuf404.device.authSessionSeq wsBuf404.prefsSync.userPrefsMutationSeq doc404.id (Right bootWithDraft))]
                 stBuf404
-            Map.lookup doc404.id stReplayed404.orphanedDrafts `shouldBe` Just orphanDraft
-            stReplayed404.mobilePane `shouldBe` PaneList
-            stReplayed404.workspaceLoad.listDataRequested `shouldBe` True
-            stReplayed404.workspaceLoad.bgHydrationScheduled `shouldBe` True
+            wsReplayed404 <- expectWorkspace stReplayed404
+            Map.lookup doc404.id wsReplayed404.orphanedDrafts `shouldBe` Just orphanDraft
+            wsReplayed404.mobilePane `shouldBe` PaneList
+            wsReplayed404.workspaceLoad.listDataRequested `shouldBe` True
+            wsReplayed404.workspaceLoad.bgHydrationScheduled `shouldBe` True
 
-        it "supports AuthOfflineCached direct document launch (hit and miss) and background auto-sync on protected items" $ do
+        it "supports ModeOffline direct document launch (hit and miss) and background auto-sync on protected items" $ do
             session <- mkSampleAuthSession "user-off" "alice" (Just "アリス")
             docHit  <- mkSampleDocument "doc-off-hit" "オフラインキャッシュ文書"
             docSync <- mkSampleDocument "doc-bg-sync" "バックグラウンド同期対象"
@@ -2833,8 +2968,8 @@ spec = do
                         }
                     }
             (stOffHit, _) <- runActionQueue offHitEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stOffHit.authState `shouldBe` AuthOfflineCached session.user
-            fmap (.id) stOffHit.selectedDocument `shouldBe` Just docHit.id
+            workspaceModeMaybe stOffHit `shouldBe` Just (ModeOffline session.user)
+            selectedDocId stOffHit `shouldBe` Just docHit.id
             readIORef fullScanRef `shouldReturn` 0
             shouldRenderListPane stOffHit `shouldBe` False
 
@@ -2844,11 +2979,12 @@ spec = do
                     { router = offHitEnv.router { readPathname = pure "/documents/doc-off-miss" }
                     }
             (stOffMiss, _) <- runActionQueue offMissEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stOffMiss.selectedDocument `shouldBe` Nothing
-            stOffMiss.mobilePane `shouldBe` PaneList
-            stOffMiss.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
-            stOffMiss.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
-            stOffMiss.workspaceLoad.bgHydrationScheduled `shouldBe` True
+            wsOffMiss <- expectWorkspace stOffMiss
+            selectedDocumentMaybe stOffMiss `shouldBe` Nothing
+            wsOffMiss.mobilePane `shouldBe` PaneList
+            stOffMiss.device.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
+            wsOffMiss.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsOffMiss.workspaceLoad.bgHydrationScheduled `shouldBe` True
             readIORef offReqRef >>= (`shouldSatisfy` all (\ r -> r.url == "/api/auth/me"))
 
             -- 3. Online BackgroundProtectedDataChecked with pendingSaveCount > 0 triggers full IDB load + automatic PUT sync
@@ -2873,18 +3009,18 @@ spec = do
                         }
                     }
                 stDocFirst :: ClientState
-                stDocFirst = (mkAuthenticatedStateFor session)
-                    { selectedDocument = Just docHit
-                    , draft            = draftFromDocument docHit
-                    , mobilePane       = PaneEditor
-                    , workspaceLoad    = (mkAuthenticatedStateFor session).workspaceLoad
-                        { isDocumentFirstBoot = True
-                        }
-                    }
+                stDocFirst = withWs
+                    (\ ws -> ws
+                        { activeEditor  = Just (mkCleanActiveEditor docHit)
+                        , mobilePane    = PaneEditor
+                        , workspaceLoad = ws.workspaceLoad { isDocumentFirstBoot = True }
+                        })
+                    (mkAuthenticatedStateFor session)
             (stAfterBgSync, _) <- runActionQueue syncEnv
-                [LifecycleAct (BackgroundProtectedDataChecked stDocFirst.authSessionSeq (Right (LocalProtectedDataSummary 0 1 0)))]
+                [LifecycleAct (BackgroundProtectedDataChecked stDocFirst.device.authSessionSeq (Right (LocalProtectedDataSummary 0 1 0)))]
                 stDocFirst
-            stAfterBgSync.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsAfterBgSync <- expectWorkspace stAfterBgSync
+            wsAfterBgSync.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
             syncReqs <- readIORef syncReqRef
             map (\ r -> (r.method, r.url)) syncReqs `shouldSatisfy` elem (MethodPut, "/api/documents/doc-bg-sync")
 
@@ -2928,57 +3064,64 @@ spec = do
                     }
 
                 stMobileBase :: ClientState
-                stMobileBase = (mkAuthenticatedStateFor session)
-                    { selectedDocument = Just docMain
-                    , draft            = draftFromDocument docMain
-                    , isNarrowViewport = True
-                    , mobilePane       = PaneEditor
-                    , workspaceLoad    = (mkAuthenticatedStateFor session).workspaceLoad
-                        { isDocumentFirstBoot   = True
-                        , workspaceBootstrapped = True
-                        }
-                    }
+                stMobileBase = withDev (\ d -> d { isNarrowViewport = True })
+                    $ withWs
+                        (\ ws -> ws
+                            { activeEditor  = Just (mkCleanActiveEditor docMain)
+                            , mobilePane    = PaneEditor
+                            , workspaceLoad = ws.workspaceLoad
+                                { isDocumentFirstBoot   = True
+                                , workspaceBootstrapped = True
+                                }
+                            })
+                        (mkAuthenticatedStateFor session)
 
             -- 1. IDB error during RequestLogout shows fail-closed danger warning modal (never clean logout)
             (stLogoutErr, _) <- runActionQueue env [AuthAct RequestLogout] stMobileBase
-            stLogoutErr.pendingNavigation `shouldBe` Just NavLogout
-            stLogoutErr.workspaceLoad.logoutProtectedWarning `shouldBe` True
+            wsLogoutErr <- expectWorkspace stLogoutErr
+            pendingNavigationMaybe stLogoutErr `shouldBe` Just NavLogout
+            wsLogoutErr.workspaceLoad.logoutProtectedWarning `shouldBe` True
             let logoutModalHtml :: Text
                 logoutModalHtml = TxtEnc.decodeUtf8Lenient
                     (LazyBS.toStrict (toHtmlWith () () stLogoutErr (viewClient jaMessages stLogoutErr)))
             logoutModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmLogoutPendingOnlyBody
             logoutModalHtml `shouldSatisfy` Txt.isInfixOf "tt-btn-danger"
             (stCancelLogout, _) <- runUpdateStep env (DocumentsAct CancelPendingNavigation) stLogoutErr
-            stCancelLogout.workspaceLoad.logoutProtectedWarning `shouldBe` False
+            wsCancelLogout <- expectWorkspace stCancelLogout
+            wsCancelLogout.workspaceLoad.logoutProtectedWarning `shouldBe` False
 
             -- 2. Switching Quick Switcher to '>' (PaletteInputCommands) lazily loads templates
             writeIORef reqRef []
             (stPalCmd, _) <- runActionQueue env [PaletteAct OpenQuickSwitcher, PaletteAct (UpdateCommandPaletteQuery ">")] stMobileBase
-            stPalCmd.workspaceLoad.templatesRequested `shouldBe` True
+            wsPalCmd <- expectWorkspace stPalCmd
+            wsPalCmd.workspaceLoad.templatesRequested `shouldBe` True
             palCmdUrls <- map (.url) <$> readIORef reqRef
             palCmdUrls `shouldSatisfy` elem "/api/templates"
 
             -- 3. Typing "[[" in editor lazily loads document list for Wiki link autocomplete
             writeIORef reqRef []
             (stWikiType, _) <- runActionQueue env
-                [EditorAct (EditorEventReceived (EvtBodyChanged "リンク [[" emptyEditorStats (Just (toText docMain.id)) (Just stMobileBase.editorSyncVersion)))]
+                [EditorAct (EditorEventReceived (EvtBodyChanged "リンク [[" emptyEditorStats (Just (toText docMain.id)) (Just stMobileBase.device.editorSyncVersion)))]
                 stMobileBase
-            stWikiType.workspaceLoad.listDataRequested `shouldBe` True
+            wsWikiType <- expectWorkspace stWikiType
+            wsWikiType.workspaceLoad.listDataRequested `shouldBe` True
             wikiTypeUrls <- map (.url) <$> readIORef reqRef
             wikiTypeUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
 
             -- 4. OpenDraftCenter lazily triggers full offline store load
             writeIORef fullScanRef 0
             (stDraftCenter, _) <- runActionQueue env [DraftCenterMergeAct OpenDraftCenter] stMobileBase
-            stDraftCenter.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsDraftCenter <- expectWorkspace stDraftCenter
+            wsDraftCenter.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
             readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
 
             -- 5. OpenBackupZipModal triggers BOTH full offline store load and document list load
             writeIORef reqRef []
             writeIORef fullScanRef 0
             (stBackup, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stMobileBase
-            stBackup.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
-            stBackup.workspaceLoad.listDataRequested `shouldBe` True
+            wsBackup <- expectWorkspace stBackup
+            wsBackup.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsBackup.workspaceLoad.listDataRequested `shouldBe` True
             readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
             backupUrls <- map (.url) <$> readIORef reqRef
             backupUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
@@ -2994,18 +3137,21 @@ spec = do
 
             writeIORef reqRef []
             let stZen :: ClientState
-                stZen = stMobileBase { isNarrowViewport = False, zenModeActive = True }
+                stZen = withDev (\ d -> d { isNarrowViewport = False })
+                    $ withWs (\ ws -> ws { zenModeActive = True }) stMobileBase
             (stExitZen, _) <- runActionQueue env [DisplayAct ExitZenMode] stZen
-            stExitZen.zenModeActive `shouldBe` False
+            wsExitZen <- expectWorkspace stExitZen
+            wsExitZen.zenModeActive `shouldBe` False
             exitZenUrls <- map (.url) <$> readIORef reqRef
             exitZenUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
 
             -- 7. Forced PaneList transition on soft-delete automatically loads sidebar list/tags/folders
             writeIORef reqRef []
             (stDeleted, _) <- runActionQueue env
-                [DocumentsAct (DocumentSoftDeleted stMobileBase.authSessionSeq docMain.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docMain)))]
+                [DocumentsAct (DocumentSoftDeleted stMobileBase.device.authSessionSeq docMain.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docMain)))]
                 stMobileBase
-            stDeleted.mobilePane `shouldBe` PaneList
+            wsDeleted <- expectWorkspace stDeleted
+            wsDeleted.mobilePane `shouldBe` PaneList
             delUrls <- map (.url) <$> readIORef reqRef
             delUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
             delUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
@@ -3013,17 +3159,18 @@ spec = do
 
             -- 8. Offline OpenQuickSwitcher triggers full IDB load, and offline Wiki link resolution respects dirty edits
             let stOffMobile :: ClientState
-                stOffMobile = stMobileBase { networkStatus = NetworkOffline }
+                stOffMobile = withDev (\ d -> d { networkStatus = NetworkOffline }) stMobileBase
             writeIORef fullScanRef 0
             (stOffQuick, _) <- runActionQueue env [PaletteAct OpenQuickSwitcher] stOffMobile
-            stOffQuick.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            wsOffQuick <- expectWorkspace stOffQuick
+            wsOffQuick.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
             readIORef fullScanRef >>= (`shouldSatisfy` (> 0))
 
             (stDirtyOff, _) <- runUpdateStep env (DocumentsAct (UpdateDraftTitle "未保存タイトル変更")) stOffMobile
             (stWikiDirty, _) <- runActionQueue env [DocumentsAct (OpenWikiLinkTitle "オフラインリンク先")] stDirtyOff
             -- Dirty document must NOT be clobbered; NavOpenDocument confirmation modal is raised instead
-            fmap (.id) stWikiDirty.selectedDocument `shouldBe` Just docMain.id
-            stWikiDirty.pendingNavigation `shouldBe` Just (NavOpenDocument docTarget.id)
+            selectedDocId stWikiDirty `shouldBe` Just docMain.id
+            pendingNavigationMaybe stWikiDirty `shouldBe` Just (NavOpenDocument docTarget.id)
 
     describe "M73 Phase 2: Decoupled SWR cache-first rendering, CSRF guards, M33 defense-in-depth, and PWA standalone-only restore" $ do
         it "renders cached document immediately via SWR before auth confirms, guards CSRF mutations, promotes non-destructively, and handles all revalidation outcomes" $ do
@@ -3126,16 +3273,13 @@ spec = do
                         }
                     }
                 stChecking :: ClientState
-                stChecking = (initialClientState bundledExtensions)
-                    { authState     = AuthChecking
-                    , authSessionSeq = mkSessionSeq 1
-                    }
+                stChecking = withDev (\ d -> d { authSessionSeq = mkSessionSeq 1 }) (initialClientState bundledExtensions)
             (stSwrActive, _) <- runActionQueue env1 [LifecycleAct (SwrBootProbeLoaded (mkSessionSeq 1) (mkReqSeq 0) Nothing (Just swrPayload))] stChecking
-            stSwrActive.workspaceLoad.swrStatus `shouldBe` SwrActive sessionAlice.user docBase.id
+            workspaceModeMaybe stSwrActive `shouldBe` Just (ModeSwrPending sessionAlice.user docBase.id)
             isSwrAuthUnconfirmed stSwrActive `shouldBe` True
             -- PendingSave overlaid immediately so old cached doc never hides unsynced local edits
-            fmap (.body) stSwrActive.selectedDocument `shouldBe` Just (DocumentBody "未同期ローカル編集本文")
-            -- CSRF-requiring mutations MUST be blocked while SwrActive auth is unconfirmed
+            fmap (.body) (selectedDocumentMaybe stSwrActive) `shouldBe` Just (DocumentBody "未同期ローカル編集本文")
+            -- CSRF-requiring mutations MUST be blocked while ModeSwrPending auth is unconfirmed
             writeIORef reqRef1 []
             (stBlockedMut, _) <- runActionQueue env1
                 [ DocumentsAct (TogglePinDocument docBase.id)
@@ -3153,19 +3297,20 @@ spec = do
                 , OfflineSyncAct TriggerSyncQueue
                 ]
                 stSwrActive
-            stBlockedMut.isCreatingDocument `shouldBe` False
-            stBlockedMut.isLoggingOut `shouldBe` False
-            stBlockedMut.pendingNavigation `shouldBe` Nothing
-            stBlockedMut.templateModal.tplModalOpen `shouldBe` False
-            stBlockedMut.backupZip.backupModalOpen `shouldBe` False
-            stBlockedMut.diffBeforeSave.diffModalOpen `shouldBe` False
-            stBlockedMut.draftCenter.draftCenterOpen `shouldBe` False
-            stBlockedMut.isRevalidatingAuth `shouldBe` False
+            wsBlockedMut <- expectWorkspace stBlockedMut
+            wsBlockedMut.isCreatingDocument `shouldBe` False
+            wsBlockedMut.isLoggingOut `shouldBe` False
+            pendingNavigationMaybe stBlockedMut `shouldBe` Nothing
+            isTemplateModalOpen stBlockedMut `shouldBe` False
+            isBackupModalOpen stBlockedMut `shouldBe` False
+            isDiffModalOpen stBlockedMut `shouldBe` False
+            isDraftCenterOpen stBlockedMut `shouldBe` False
+            wsBlockedMut.isRevalidatingAuth `shouldBe` False
             readIORef reqRef1 >>= (`shouldBe` [])
 
             -- View disables mutating buttons while SWR is pending (aligned with MT-104)
             let stSwrMenu :: ClientState
-                stSwrMenu = stSwrActive { toolbarMenuOpen = True }
+                stSwrMenu = withWs (\ ws -> ws { activeMenu = Just MenuEditorToolbar }) stSwrActive
                 swrHtml :: Text
                 swrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSwrMenu (viewClient jaMessages stSwrMenu)))
                 btnTagAfter :: Text -> Text
@@ -3176,39 +3321,42 @@ spec = do
 
             -- IdleAutoSaveTimerFired does NOT queue swrPendingSave while SWR is pending
             let stSwrIdle :: ClientState
-                stSwrIdle = stSwrActive
-                    { displaySettings = stSwrActive.displaySettings { device = stSwrActive.displaySettings.device { idleAutoSaveInterval = IdleAutoSave60s } }
-                    , draftBodyDirty  = True
-                    }
-            (stAfterIdleSwr, _) <- runUpdateStep env1 (DisplayAct (IdleAutoSaveTimerFired stSwrIdle.authSessionSeq stSwrIdle.draftCenter.idleAutoSaveSeq docBase.id)) stSwrIdle
-            stAfterIdleSwr.workspaceLoad.swrPendingSave `shouldBe` False
+                stSwrIdle = mapActiveEditor (\ ed -> ed { bodyDirty = True })
+                    $ withDev (\ d -> d { displaySettings = setDisplayDevice (d.displaySettings.device { idleAutoSaveInterval = IdleAutoSave60s }) d.displaySettings })
+                        stSwrActive
+            wsSwrIdle <- expectWorkspace stSwrIdle
+            (stAfterIdleSwr, _) <- runUpdateStep env1 (DisplayAct (IdleAutoSaveTimerFired stSwrIdle.device.authSessionSeq wsSwrIdle.draftCenter.idleAutoSaveSeq docBase.id)) stSwrIdle
+            wsAfterIdleSwr <- expectWorkspace stAfterIdleSwr
+            wsAfterIdleSwr.workspaceLoad.swrPendingSave `shouldBe` False
 
             -- Local editing works immediately and Save queues swrPendingSave instead of firing un-CSRF'd PUT
             (stSwrDirty, _) <- runUpdateStep env1 (DocumentsAct (UpdateDraftTitle "SWR 中のローカル入力")) stSwrActive
             let syncVerBeforePromote :: Int
-                syncVerBeforePromote = stSwrDirty.editorSyncVersion
+                syncVerBeforePromote = stSwrDirty.device.editorSyncVersion
             (stSwrSaveQueued, _) <- runUpdateStep env1 (DocumentsAct SaveCurrentDocument) stSwrDirty
-            stSwrSaveQueued.workspaceLoad.swrPendingSave `shouldBe` True
+            wsSwrSaveQueued <- expectWorkspace stSwrSaveQueued
+            wsSwrSaveQueued.workspaceLoad.swrPendingSave `shouldBe` True
             readIORef reqRef1 >>= (`shouldBe` [])
 
             -- Same-user AuthSessionChecked promotes non-destructively (keeps draft, syncVersion, Undo) and revalidates
             writeIORef savePwaRef []
             (stPromoted, promoEffs) <- runUpdateStep env1 (AuthAct (AuthSessionChecked (mkSessionSeq 1) (Right sessionAlice))) stSwrSaveQueued
-            stPromoted.authState `shouldBe` AuthAuthenticated sessionAlice
-            stPromoted.draft.titleInput `shouldBe` "SWR 中のローカル入力"
-            stPromoted.editorSyncVersion `shouldBe` syncVerBeforePromote
-            stPromoted.workspaceLoad.swrRevalidateDocPending `shouldBe` True
+            workspaceModeMaybe stPromoted `shouldBe` Just (ModeOnlineRevalidating sessionAlice docBase.id)
+            (activeDraftOrEmpty stPromoted).titleInput `shouldBe` "SWR 中のローカル入力"
+            stPromoted.device.editorSyncVersion `shouldBe` syncVerBeforePromote
             isSwrPending stPromoted `shouldBe` True
             -- Before SwrDocumentRevalidated arrives, PWA save and mutating actions (including trash/bulk/account) remain blocked
             readIORef savePwaRef >>= (`shouldBe` [])
             folderForGuard <- either (fail . show) pure (mkFolderPath "guard-folder")
             let stPromotedWithSelection :: ClientState
-                stPromotedWithSelection = stPromoted
-                    { bulkOrganize = stPromoted.bulkOrganize
-                        { bulkSelectMode = True
-                        , selectedDocIds = Set.singleton docBase.id
-                        }
-                    }
+                stPromotedWithSelection = withWs
+                    (\ ws -> ws
+                        { bulkOrganize = ws.bulkOrganize
+                            { bulkSelectMode = True
+                            , selectedDocIds = Set.singleton docBase.id
+                            }
+                        })
+                    stPromoted
             (stBlockedPostPromo, _) <- runActionQueue env1
                 [ DocumentsAct (TogglePinDocument docBase.id)
                 , DocumentsAct (DuplicateDocument docBase.id)
@@ -3230,21 +3378,23 @@ spec = do
                 , DocumentsAct SaveCurrentDocument
                 ]
                 stPromotedWithSelection
-            stBlockedPostPromo.workspaceLoad.swrPendingSave `shouldBe` True
-            stBlockedPostPromo.diffBeforeSave.diffModalOpen `shouldBe` False
-            stBlockedPostPromo.templateModal.tplModalOpen `shouldBe` False
-            stBlockedPostPromo.settingsModalTab `shouldBe` Nothing
-            stBlockedPostPromo.bulkTrash.confirmEmptyTrash `shouldBe` False
-            stBlockedPostPromo.bulkTrash.isBulkTrashMutating `shouldBe` False
-            stBlockedPostPromo.bulkOrganize.isMutating `shouldBe` False
-            stBlockedPostPromo.bulkOrganize.managingFolder `shouldBe` Nothing
-            stBlockedPostPromo.bulkOrganize.tagManagerOpen `shouldBe` False
+            wsBlockedPostPromo <- expectWorkspace stBlockedPostPromo
+            wsBlockedPostPromo.workspaceLoad.swrPendingSave `shouldBe` True
+            isDiffModalOpen stBlockedPostPromo `shouldBe` False
+            isTemplateModalOpen stBlockedPostPromo `shouldBe` False
+            settingsModalTabMaybe stBlockedPostPromo `shouldBe` Nothing
+            isConfirmEmptyTrashOpen stBlockedPostPromo `shouldBe` False
+            wsBlockedPostPromo.bulkTrash.isBulkTrashMutating `shouldBe` False
+            wsBlockedPostPromo.bulkOrganize.isMutating `shouldBe` False
+            wsBlockedPostPromo.bulkOrganize.managingFolder `shouldBe` Nothing
+            wsBlockedPostPromo.bulkOrganize.tagManagerOpen `shouldBe` False
             -- Only the single background revalidation GET was issued; zero mutating PUT/POST/DELETE requests
             readIORef reqRef1 >>= (\ reqs -> map (\ r -> (r.method, r.url)) reqs `shouldBe` [(MethodGet, "/api/documents/doc-swr-1")])
             -- Running revalidation fires GET /api/documents/doc-swr-1, persists PWA doc, then flushes queued swrPendingSave via PUT
             (stAfterReval, _) <- runActionQueue env1 promoEffs stPromoted
-            stAfterReval.workspaceLoad.swrStatus `shouldBe` SwrInactive
-            stAfterReval.workspaceLoad.swrPendingSave `shouldBe` False
+            wsAfterReval <- expectWorkspace stAfterReval
+            workspaceModeMaybe stAfterReval `shouldBe` Just (ModeOnline sessionAlice)
+            wsAfterReval.workspaceLoad.swrPendingSave `shouldBe` False
             isSwrPending stAfterReval `shouldBe` False
             readIORef savePwaRef >>= (`shouldSatisfy` elem ("", toText sessionAlice.user.id, toText docBase.id))
             revalReqs <- readIORef reqRef1
@@ -3255,38 +3405,36 @@ spec = do
             --    newer+dirty (never overwrite + sticky notice), trashed+dirty (protect + sticky notice), 404+dirty (orphanedDraft)
             (envClean, _) <- mkSwrEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}"))) emptyDocumentLocalBootstrap
             let swrCleanBase :: ClientState
-                swrCleanBase = (mkAuthenticatedStateFor sessionAlice)
-                    { selectedDocument = Just docBase
-                    , draft            = draftFromDocument docBase
-                    , mobilePane       = PaneEditor
-                    , canUndo          = True
-                    , workspaceLoad    = (mkAuthenticatedStateFor sessionAlice).workspaceLoad
-                        { isDocumentFirstBoot     = True
-                        , swrStatus               = SwrActive sessionAlice.user docBase.id
-                        , swrRevalidateDocPending = True
-                        }
-                    }
+                swrCleanBase = mapActiveEditor (\ ed -> ed { canUndo = True })
+                    $ modifyWorkspaceMode (const (ModeOnlineRevalidating sessionAlice docBase.id))
+                    $ withWs
+                        (\ ws -> ws
+                            { activeEditor  = Just (mkCleanActiveEditor docBase)
+                            , mobilePane    = PaneEditor
+                            , workspaceLoad = ws.workspaceLoad { isDocumentFirstBoot = True }
+                            })
+                        (mkAuthenticatedStateFor sessionAlice)
             -- Exact match: keeps editorSyncVersion and canUndo intact
-            (stMatch, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated swrCleanBase.authSessionSeq docBase.id (Right docBase))) swrCleanBase
-            stMatch.editorSyncVersion `shouldBe` swrCleanBase.editorSyncVersion
-            stMatch.canUndo `shouldBe` True
-            stMatch.workspaceLoad.swrStatus `shouldBe` SwrInactive
+            (stMatch, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated swrCleanBase.device.authSessionSeq docBase.id (Right docBase))) swrCleanBase
+            stMatch.device.editorSyncVersion `shouldBe` swrCleanBase.device.editorSyncVersion
+            canEditorUndo stMatch `shouldBe` True
+            workspaceModeMaybe stMatch `shouldBe` Just (ModeOnline sessionAlice)
 
             -- Newer + clean: quietly updates body to newer server revision
-            (stQuietUpd, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated swrCleanBase.authSessionSeq docBase.id (Right docNewer))) swrCleanBase
-            fmap (.body) stQuietUpd.selectedDocument `shouldBe` Just (DocumentBody "サーバ側の最新更新本文")
-            stQuietUpd.draft.body `shouldBe` DocumentBody "サーバ側の最新更新本文"
+            (stQuietUpd, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated swrCleanBase.device.authSessionSeq docBase.id (Right docNewer))) swrCleanBase
+            fmap (.body) (selectedDocumentMaybe stQuietUpd) `shouldBe` Just (DocumentBody "サーバ側の最新更新本文")
+            (activeDraftOrEmpty stQuietUpd).body `shouldBe` DocumentBody "サーバ側の最新更新本文"
 
             -- Newer + dirty: NEVER overwrites user's edits; preserves curDoc revision base and sets sticky notice
             (stDirtyBase, _) <- runUpdateStep envClean (DocumentsAct (UpdateDraftTitle "編集開始済みのタイトル")) swrCleanBase
-            (stDirtyNewer, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated stDirtyBase.authSessionSeq docBase.id (Right docNewer))) stDirtyBase
-            stDirtyNewer.draft.titleInput `shouldBe` "編集開始済みのタイトル"
-            fmap (.revision) stDirtyNewer.selectedDocument `shouldBe` Just docBase.revision
+            (stDirtyNewer, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated stDirtyBase.device.authSessionSeq docBase.id (Right docNewer))) stDirtyBase
+            (activeDraftOrEmpty stDirtyNewer).titleInput `shouldBe` "編集開始済みのタイトル"
+            fmap (.revision) (selectedDocumentMaybe stDirtyNewer) `shouldBe` Just docBase.revision
             statusNoticeMessage stDirtyNewer `shouldBe` Just jaMessages.noticeSwrServerUpdated
 
             -- Trashed + dirty: preserves edits and surfaces trashed protection notice
-            (stDirtyTrash, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated stDirtyBase.authSessionSeq docBase.id (Right docTrashed))) stDirtyBase
-            stDirtyTrash.draft.titleInput `shouldBe` "編集開始済みのタイトル"
+            (stDirtyTrash, _) <- runUpdateStep envClean (LifecycleAct (SwrDocumentRevalidated stDirtyBase.device.authSessionSeq docBase.id (Right docTrashed))) stDirtyBase
+            (activeDraftOrEmpty stDirtyTrash).titleInput `shouldBe` "編集開始済みのタイトル"
             statusNoticeMessage stDirtyTrash `shouldBe` Just jaMessages.noticeSwrServerTrashed
 
             -- 404 + dirty with un-flushed pending editor body: flushes pending body before saving orphanedDraft
@@ -3298,29 +3446,30 @@ spec = do
                         { body        = "直前にCodeMirrorへ入力した未フラッシュ本文"
                         , stats       = emptyEditorStats
                         , docId       = Just (toText docBase.id)
-                        , syncVersion = Just stDirtyBase.editorSyncVersion
+                        , syncVersion = Just stDirtyBase.device.editorSyncVersion
                         })
                     }
                 stDirtyPendingBody :: ClientState
-                stDirtyPendingBody = stDirtyBase { hasPendingEditorBody = True }
+                stDirtyPendingBody = mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True }) stDirtyBase
             (stDirty404, _) <- runActionQueue pendingBodyEnv
-                [LifecycleAct (SwrDocumentRevalidated stDirtyPendingBody.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))]
+                [LifecycleAct (SwrDocumentRevalidated stDirtyPendingBody.device.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))]
                 stDirtyPendingBody
-            Map.member docBase.id stDirty404.orphanedDrafts `shouldBe` True
-            fmap (.body) (Map.lookup docBase.id stDirty404.orphanedDrafts) `shouldBe` Just (DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文")
-            stDirty404.mobilePane `shouldBe` PaneList
-            stDirty404.selectedDocument `shouldBe` Nothing
+            wsDirty404 <- expectWorkspace stDirty404
+            Map.member docBase.id wsDirty404.orphanedDrafts `shouldBe` True
+            fmap (.body) (Map.lookup docBase.id wsDirty404.orphanedDrafts) `shouldBe` Just (DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文")
+            wsDirty404.mobilePane `shouldBe` PaneList
+            selectedDocumentMaybe stDirty404 `shouldBe` Nothing
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText sessionAlice.user.id), Just (toText docBase.id)))
             readIORef savedDraftsRef >>= (`shouldSatisfy` any (\ sd -> sd.docId == docBase.id && sd.body == DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文"))
 
-            -- 3. Non-destructive demotion to AuthOfflineCached on network failure preserves edits & Undo
+            -- 3. Non-destructive demotion to ModeOffline on network failure preserves edits & Undo
             let stSwrWithUndo :: ClientState
-                stSwrWithUndo = stSwrDirty { canUndo = True }
+                stSwrWithUndo = mapActiveEditor (\ ed -> ed { canUndo = True }) stSwrDirty
             (stDemoted, _) <- runUpdateStep env1 (AuthAct (OfflineAuthProfileLoaded (mkSessionSeq 1) sampleUtcTime (Right (Just cachedAlice)))) stSwrWithUndo
-            stDemoted.authState `shouldBe` AuthOfflineCached sessionAlice.user
-            stDemoted.draft.titleInput `shouldBe` "SWR 中のローカル入力"
-            stDemoted.canUndo `shouldBe` True
-            stDemoted.workspaceLoad.swrStatus `shouldBe` SwrInactive
+            workspaceModeMaybe stDemoted `shouldBe` Just (ModeOffline sessionAlice.user)
+            (activeDraftOrEmpty stDemoted).titleInput `shouldBe` "SWR 中のローカル入力"
+            canEditorUndo stDemoted `shouldBe` True
+            isSwrPending stDemoted `shouldBe` False
 
             -- 4. 401 and different-user AuthSessionChecked during SWR trigger full M33 defense-in-depth teardown
             writeIORef cancelRef []
@@ -3331,11 +3480,11 @@ spec = do
             (st401Swr, _) <- runActionQueue env1
                 [AuthAct (AuthSessionChecked (mkSessionSeq 1) (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))]
                 stSwrDirty
-            case st401Swr.authState of
-                AuthUnauthenticated{} -> pure ()
-                other -> expectationFailure ("Expected AuthUnauthenticated after SWR 401, got: " <> show other)
-            st401Swr.selectedDocument `shouldBe` Nothing
-            st401Swr.workspaceLoad.swrStatus `shouldBe` SwrInactive
+            case st401Swr.session of
+                SessionUnauthenticated{} -> pure ()
+                other -> expectationFailure ("Expected SessionUnauthenticated after SWR 401, got: " <> show other)
+            selectedDocumentMaybe st401Swr `shouldBe` Nothing
+            isSwrPending st401Swr `shouldBe` False
             readIORef cancelRef `shouldReturn` [toText sessionAlice.user.id]
             readIORef clearCacheRef `shouldReturn` [toText sessionAlice.user.id]
             readIORef delAuthRef `shouldReturn` 1
@@ -3348,8 +3497,8 @@ spec = do
             writeIORef clearCacheRef []
             writeIORef delAuthRef 0
             (stDiffUser, _) <- runUpdateStep env1 (AuthAct (AuthSessionChecked (mkSessionSeq 1) (Right sessionBob))) stSwrActive
-            stDiffUser.authState `shouldBe` AuthAuthenticated sessionBob
-            stDiffUser.selectedDocument `shouldBe` Nothing
+            workspaceModeMaybe stDiffUser `shouldBe` Just (ModeOnline sessionBob)
+            selectedDocumentMaybe stDiffUser `shouldBe` Nothing
             readIORef cancelRef `shouldReturn` [toText sessionAlice.user.id]
             readIORef clearCacheRef >>= (`shouldSatisfy` elem (toText sessionAlice.user.id))
             -- Bob's putCachedAuthProfile atomically overwrites auth_profile without a racing deleteCachedAuthProfile
@@ -3414,10 +3563,11 @@ spec = do
             let pwaHomeEnv :: ClientEnv
                 pwaHomeEnv = mkPwaEnv True "/" (Just docPwa.id)
             (stPwaHome, _) <- runActionQueue pwaHomeEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stPwaHome.selectedDocument `shouldBe` Just docPwa.id
-            stPwaHome.workspaceLoad.pwaStandaloneMode `shouldBe` True
-            stPwaHome.workspaceLoad.isDocumentFirstBoot `shouldBe` True
-            stPwaHome.workspaceLoad.listDataRequested `shouldBe` False
+            wsPwaHome <- expectWorkspace stPwaHome
+            selectedDocId stPwaHome `shouldBe` Just docPwa.id
+            stPwaHome.device.pwaStandaloneMode `shouldBe` True
+            wsPwaHome.workspaceLoad.isDocumentFirstBoot `shouldBe` True
+            wsPwaHome.workspaceLoad.listDataRequested `shouldBe` False
             pwaHomeUrls <- map (.url) <$> readIORef reqRef
             take 2 pwaHomeUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pwa-last"]
             pwaHomeUrls `shouldNotSatisfy` any (\ u -> u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u)
@@ -3428,26 +3578,28 @@ spec = do
             let pwaExplicitEnv :: ClientEnv
                 pwaExplicitEnv = mkPwaEnv True "/documents/doc-explicit-url" (Just docPwa.id)
             (stPwaExplicit, _) <- runActionQueue pwaExplicitEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            fmap (.id) stPwaExplicit.selectedDocument `shouldBe` Just docExplicit.id
+            selectedDocId stPwaExplicit `shouldBe` Just docExplicit.id
 
             -- 3. Normal browser mode (standalone = False) on '/': does NOT restore PWA last-opened doc (multi-tab non-interference)
             writeIORef reqRef []
             let browserHomeEnv :: ClientEnv
                 browserHomeEnv = mkPwaEnv False "/" (Just docPwa.id)
             (stBrowserHome, _) <- runActionQueue browserHomeEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
-            stBrowserHome.selectedDocument `shouldBe` Nothing
-            stBrowserHome.workspaceLoad.pwaStandaloneMode `shouldBe` False
-            stBrowserHome.workspaceLoad.listDataRequested `shouldBe` True
+            wsBrowserHome <- expectWorkspace stBrowserHome
+            selectedDocumentMaybe stBrowserHome `shouldBe` Nothing
+            stBrowserHome.device.pwaStandaloneMode `shouldBe` False
+            wsBrowserHome.workspaceLoad.listDataRequested `shouldBe` True
 
             -- 4. local-* promotion tracks to server ID via DocumentSaved and TabDocSaved
             writeIORef promotePwaRef []
             let stSavingLocal :: ClientState
-                stSavingLocal = stPwaHome
-                    { selectedDocument = Just docLocal
-                    , draft            = draftFromDocument docLocal
-                    , savingDocument   = Just (localId, draftFromDocument docLocal)
-                    }
-            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingLocal.authSessionSeq localId (Right docPromoted))) stSavingLocal
+                stSavingLocal = withWs
+                    (\ ws -> ws
+                        { activeEditor = Just (mkCleanActiveEditor docLocal)
+                        , activeSave   = Just (mkActiveSaveOp docLocal (draftFromDocument docLocal))
+                        })
+                    stPwaHome
+            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingLocal.device.authSessionSeq localId (Right docPromoted))) stSavingLocal
             readIORef promotePwaRef >>= (`shouldSatisfy` elem ("", toText session.user.id, toText localId, toText docPromoted.id))
 
             writeIORef promotePwaRef []
@@ -3472,18 +3624,18 @@ spec = do
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
 
             writeIORef clearPwaRef []
-            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSoftDeleted stPwaHome.authSessionSeq docPwa.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docPwa)))) stPwaHome
+            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSoftDeleted stPwaHome.device.authSessionSeq docPwa.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) docPwa)))) stPwaHome
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
 
             -- Saving a document that was deleted (404) or moved to trash (409 document_in_trash) clears PWA restore target
             let stSavingPwa :: ClientState
-                stSavingPwa = stPwaHome { savingDocument = Just (docPwa.id, draftFromDocument docPwa) }
+                stSavingPwa = withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp docPwa (draftFromDocument docPwa)) }) stPwaHome
             writeIORef clearPwaRef []
-            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))) stSavingPwa
+            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingPwa.device.authSessionSeq docPwa.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))) stSavingPwa
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
 
             writeIORef clearPwaRef []
-            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 409 (mkApiError ErrConflict "Document is in trash" (Just "deleted_at")))))) stSavingPwa
+            _ <- runUpdateStep pwaHomeEnv (DocumentsAct (DocumentSaved stSavingPwa.device.authSessionSeq docPwa.id (Left (ClientApiError 409 (mkApiError ErrConflict "Document is in trash" (Just "deleted_at")))))) stSavingPwa
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
 
     describe "M77 Phase 3 (RF-API-02/04): EtagCache, ApiError.reason classification, and localization" $ do
@@ -3650,14 +3802,16 @@ spec = do
                     }
 
                 stLoading :: ClientState
-                stLoading = authBase
-                    { isLoadingDocuments = True
-                    , listRequestSeq     = mkReqSeq 2
-                    , templateModal      = authBase.templateModal { tplLoading = True, tplRequestSeq = mkReqSeq 3 }
-                    }
+                stLoading = withWs
+                    (\ ws -> ws
+                        { isLoadingDocuments = True
+                        , listRequestSeq     = mkReqSeq 2
+                        , templateModal      = ws.templateModal { tplLoading = True, tplRequestSeq = mkReqSeq 3 }
+                        })
+                    authBase
             (stAfter, _) <- runActionQueue env
                 [ LifecycleAct (WorkspaceBootstrapLoaded
-                    stLoading.authSessionSeq
+                    stLoading.device.authSessionSeq
                     (mkReqSeq 2)
                     (mkReqSeq 3)
                     uid
@@ -3667,9 +3821,10 @@ spec = do
                     (Right partialBoot))
                 ]
                 stLoading
-            stAfter.isLoadingDocuments `shouldBe` False
-            map (.id) stAfter.documentSummaries `shouldBe` [docA.id]
-            stAfter.templateModal.tplLoading `shouldBe` False
+            wsAfter <- expectWorkspace stAfter
+            wsAfter.isLoadingDocuments `shouldBe` False
+            map (.id) wsAfter.documentSummaries `shouldBe` [docA.id]
+            wsAfter.templateModal.tplLoading `shouldBe` False
             calledUrls <- readIORef calledUrlsRef
             any (Txt.isInfixOf "/api/templates") calledUrls `shouldBe` True
             any (Txt.isInfixOf "/api/documents") calledUrls `shouldBe` False
@@ -3782,10 +3937,12 @@ spec = do
             sampleDoc <- mkSampleDocument "doc-di-share" "Share DI"
             authBase0 <- mkAuthenticatedState
             let authBase :: ClientState
-                authBase = authBase0
-                    { documentSummaries = [toDocumentSummary sampleDoc]
-                    , selectedDocument  = Just sampleDoc
-                    }
+                authBase = withWs
+                    (\ ws -> ws
+                        { documentSummaries = [toDocumentSummary sampleDoc]
+                        , activeEditor      = Just (mkCleanActiveEditor sampleDoc)
+                        })
+                    authBase0
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ _ -> pure (Right (mkHttpResponse 404 "{}")))
                 (pure (Right []))
@@ -3795,5 +3952,410 @@ spec = do
                     { readLocationOrigin = modifyIORef' originCallsRef (+ 1) >> pure "https://di-test.example.test"
                     }
             (stAfter, _) <- runActionQueue env [ShareAct ShareActOpenModal] authBase
+            wsAfter <- expectWorkspace stAfter
             readIORef originCallsRef `shouldReturn` 1
-            stAfter.shareModal.shareOriginUrl `shouldBe` "https://di-test.example.test"
+            wsAfter.shareModal.shareOriginUrl `shouldBe` "https://di-test.example.test"
+
+    describe "M79 Phase 2 (RF-CLH-02 / RF-CLH-03 / RF-CLH-04 / RF-WEB-03): Primitives, Escape priority, Merge shortcuts, and diffed UiKeyContext" $ do
+        it "enforces LruCache capacity/touch/protection, AsyncData transitions, SecretText redaction, and SyncLockState predicates" $ do
+            let c0 = emptyLruCache 2
+                c1 = lruInsert (const False) ("a" :: Text) (1 :: Int) c0
+                c2 = lruInsert (const False) "b" 2 c1
+                c3 = lruTouch "a" c2
+                c4 = lruInsert (const False) "c" 3 c3
+                -- Protected key "a" is never evicted even when oldest
+                c5 = lruInsert (== "a") "d" 4 c4
+            lruSize c4 `shouldBe` 2
+            lruLookup "a" c4 `shouldBe` Just 1
+            lruLookup "b" c4 `shouldBe` Nothing
+            lruLookup "c" c4 `shouldBe` Just 3
+            length (lruKeys c4) `shouldBe` 2
+            lruLookup "a" c5 `shouldBe` Just 1
+            lruLookup "c" c5 `shouldBe` Nothing
+            lruLookup "d" c5 `shouldBe` Just 4
+
+            let a0 :: AsyncData Text Int
+                a0 = AsyncIdle
+                a1 = startAsyncLoad a0
+                a2 = failAsyncLoad "err-1" a1
+                a3 :: AsyncData Text Int
+                a3 = finishAsyncMutation 0 (+ 1) (AsyncReady 41)
+            a1 `shouldBe` AsyncLoading Nothing
+            a2 `shouldBe` AsyncError "err-1" Nothing
+            a3 `shouldBe` AsyncReady 42
+
+            let secret = mkSecretText "super-secret-passcode-99"
+            secret.unWrap `shouldBe` "super-secret-passcode-99"
+            show secret `shouldBe` "\"<redacted>\""
+
+            isSyncLockHeld SyncLockHeld `shouldBe` True
+            isSyncLockHeld SyncLockFree `shouldBe` False
+            isSyncLockAcquiring (SyncLockAcquiring False) `shouldBe` True
+            shouldRetrySyncAfterLockFail (SyncLockAcquiring True) `shouldBe` True
+            shouldRetrySyncAfterLockFail (SyncLockAcquiring False) `shouldBe` False
+            shouldRetrySyncAfterLockFail SyncLockFree `shouldBe` False
+
+        it "encodes CmdSyncKeyContext / CmdRestoreMenuTriggerFocus and decodes EvtEscapePressed / EvtMergeShortcut cleanly" $ do
+            let ctx = defaultUiKeyContext { isAuthenticated = True, hasMergeModal = True, hasActiveModal = True }
+                cmdJson = encodeEditorCommandJson (CmdSyncKeyContext ctx)
+            cmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"syncKeyContext\""
+            cmdJson `shouldSatisfy` Txt.isInfixOf "\"hasMergeModal\":true"
+            encodeEditorCommandJson (CmdRestoreMenuTriggerFocus FocusStatsTrigger)
+                `shouldSatisfy` Txt.isInfixOf "\"target\":\"stats\""
+            encodeEditorCommandJson (CmdRestoreMenuTriggerFocus FocusListBottomOverflowTrigger)
+                `shouldSatisfy` Txt.isInfixOf "\"target\":\"listBottom\""
+            encodeEditorCommandJson (CmdRestoreMenuTriggerFocus (FocusDocRowMenuTrigger "doc-7"))
+                `shouldSatisfy` Txt.isInfixOf "\"docId\":\"doc-7\""
+
+            decodeEditorEventJson "{\"type\":\"escapePressed\",\"toastFocused\":true,\"inSearchContext\":false,\"plainEscape\":true}"
+                `shouldBe` Right (EvtEscapePressed True False True)
+            decodeEditorEventJson "{\"type\":\"escapePressed\"}"
+                `shouldBe` Right (EvtEscapePressed False False True)
+            decodeEditorEventJson "{\"type\":\"mergeShortcut\",\"shortcut\":\"next\"}"
+                `shouldBe` Right (EvtMergeShortcut MergeShortcutNext)
+            decodeEditorEventJson "{\"type\":\"mergeShortcut\",\"shortcut\":\"both-ours\"}"
+                `shouldBe` Right (EvtMergeShortcut MergeShortcutBothOurs)
+            decodeEditorEventJson "{\"type\":\"mergeShortcut\",\"shortcut\":\"custom\"}"
+                `shouldBe` Right (EvtMergeShortcut MergeShortcutCustom)
+            isLeftEither (decodeEditorEventJson "{\"type\":\"mergeShortcut\",\"shortcut\":\"invalid\"}") `shouldBe` True
+
+        it "resolves Escape 6-tier priority strictly and executes MVU menu focus restoration, search close, and merge shortcuts" $ do
+            doc <- mkSampleDocument "doc-m79-esc" "Escape 優先順位"
+            authBase <- mkAuthenticatedState
+            let stDoc :: ClientState
+                stDoc = withEditorDoc doc authBase
+
+            -- 1. Focused toast beats busy modal & confirm dialog
+            let stBusyWithToast :: ClientState
+                stBusyWithToast = setStickyNotice "通知" $ withWs
+                    (\ ws -> ws
+                        { activeModal   = Just ModalShare
+                        , shareModal    = ws.shareModal { shareSubmitting = True }
+                        , activeMenu    = Just MenuWritingStats
+                        , zenModeActive = True
+                        })
+                    stDoc
+            resolveEscapeAction True False True stBusyWithToast
+                `shouldBe` Just (EscapeDispatch (DisplayAct DismissNotice))
+            -- Unfocused Escape on busy modal must NOT fall through to menu/toast/zen
+            resolveEscapeAction False False True stBusyWithToast `shouldBe` Nothing
+
+            -- 2. Confirm dialog beats underlying modal
+            let stConfirmOverModal :: ClientState
+                stConfirmOverModal = withWs
+                    (\ ws -> ws
+                        { activeModal   = Just ModalCommandPalette
+                        , activeConfirm = Just (DlgSoftDelete doc.id)
+                        })
+                    stDoc
+            resolveEscapeAction False False True stConfirmOverModal
+                `shouldBe` Just (EscapeDispatch (DocumentsAct CancelSoftDeleteDocument))
+
+            -- 3. Active menu closes via MVU and emits CmdRestoreMenuTriggerFocus
+            (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            let stStatsMenu = withWs (\ ws -> ws { activeMenu = Just MenuWritingStats }) stDoc
+            (stAfterStatsEsc, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtEscapePressed False False True))] stStatsMenu
+            wsAfterStats <- expectWorkspace stAfterStatsEsc
+            wsAfterStats.activeMenu `shouldBe` Nothing
+            readIORef cmdRef >>= (`shouldSatisfy` elem (CmdRestoreMenuTriggerFocus FocusStatsTrigger))
+
+            -- 4. Search panel closes with CmdFocus in ModeEdit and without CmdFocus in ModePreview,
+            --    and blocks fallthrough to unfocused toast / Zen mode when inSearchContext = False
+            let stSearchEdit = setStickyNotice "背景通知" $ withWs
+                    (\ ws -> ws
+                        { editorViewMode = ModeEdit
+                        , searchPanel    = ws.searchPanel { isOpen = True }
+                        , zenModeActive  = True
+                        })
+                    stDoc
+            resolveEscapeAction False False True stSearchEdit `shouldBe` Nothing
+            resolveEscapeAction False True True stSearchEdit `shouldBe` Just (EscapeCloseSearch True)
+            writeIORef cmdRef []
+            (stSearchClosed, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtEscapePressed False True True))] stSearchEdit
+            wsSearchClosed <- expectWorkspace stSearchClosed
+            wsSearchClosed.searchPanel.isOpen `shouldBe` False
+            cmdsEditEsc <- readIORef cmdRef
+            cmdsEditEsc `shouldSatisfy` elem CmdClearSearch
+            cmdsEditEsc `shouldSatisfy` elem CmdFocus
+
+            let stSearchPreview = withWs (\ ws -> ws { editorViewMode = ModePreview }) stSearchEdit
+            resolveEscapeAction False True True stSearchPreview `shouldBe` Just (EscapeCloseSearch False)
+
+            -- 5. Unfocused toast beats Zen mode; Zen mode exits only on plain Escape
+            let stToastAndZen = setStickyNotice "保存済み" $ withWs (\ ws -> ws { zenModeActive = True }) stDoc
+            resolveEscapeAction False False True stToastAndZen
+                `shouldBe` Just (EscapeDispatch (DisplayAct DismissNotice))
+            let stZenOnly = withWs (\ ws -> ws { zenModeActive = True }) stDoc
+            resolveEscapeAction False False False stZenOnly `shouldBe` Nothing
+            resolveEscapeAction False False True stZenOnly `shouldBe` Just (EscapeDispatch (DisplayAct ExitZenMode))
+
+            -- 6. Merge modal shortcuts execute choice & guard confirm/preview/busy states
+            uidMerge <- mkSampleUserId "user-m79-merge"
+            let cb0 :: ConflictBlock
+                cb0 = ConflictBlock
+                    { conflictIndex = zeroConflictIndex
+                    , baseLines     = ["base\n"]
+                    , oursLines     = ["ours\n"]
+                    , theirsLines   = ["theirs\n"]
+                    }
+                localSave0 :: PendingSyncSave
+                localSave0 = PendingSyncSave
+                    { docId         = doc.id
+                    , ownerId       = uidMerge
+                    , title         = doc.title
+                    , body          = doc.body
+                    , format        = doc.format
+                    , folder        = doc.folder
+                    , tags          = doc.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = doc.summary.revision
+                    , baseUpdatedAt = Just doc.summary.updatedAt
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                mSess :: MergeSession
+                mSess = MergeSession
+                    { docId                 = doc.id
+                    , baseRevision          = doc.summary.revision
+                    , baseTitle             = doc.title
+                    , baseFormat            = doc.format
+                    , serverDocument        = doc
+                    , localSave             = localSave0
+                    , baseBody              = doc.body
+                    , mergeOutcome          = MergeOutcome [MergeConflict cb0]
+                    , choices               = Map.empty
+                    , metadataChoices       = Map.empty
+                    , isSavingMerge         = False
+                    , isSavingAsNew         = False
+                    , expandedCleanRegions  = Set.empty
+                    , lastJumpedConflictIdx = Nothing
+                    , activeConflictIdx     = Just zeroConflictIndex
+                    , mergeViewTab          = MergeTabResolve
+                    , compareBaseline       = MergeCompareOursVsTheirs
+                    , previewBaseline       = MergePreviewVsServer
+                    , previewDiffLineLimit  = 400
+                    }
+                stMerge = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady mSess)) }) stDoc
+            (buildUiKeyContext stMerge).hasMergeModal `shouldBe` True
+            resolveMergeShortcutAction MergeShortcutNext stMerge
+                `shouldBe` Just (DraftCenterMergeAct (JumpToMergeConflictStep 1))
+            resolveMergeShortcutAction MergeShortcutTheirs stMerge
+                `shouldBe` Just (DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex ChooseTheirs))
+            resolveMergeShortcutAction MergeShortcutCustom stMerge
+                `shouldBe` Just (DraftCenterMergeAct (SelectMergeChoice zeroConflictIndex (ChooseCustom "ours\n")))
+            -- Blocked when preview tab or confirm dialog or busy saving
+            let stMergePrev = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady mSess { mergeViewTab = MergeTabPreview })) }) stDoc
+                stMergeConf = withWs (\ ws -> ws { activeConfirm = Just DlgEmptyTrash }) stMerge
+                stMergeBusy = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady mSess { isSavingMerge = True })) }) stDoc
+            (buildUiKeyContext stMergePrev).hasMergeModal `shouldBe` False
+            resolveMergeShortcutAction MergeShortcutOurs stMergePrev `shouldBe` Nothing
+            resolveMergeShortcutAction MergeShortcutOurs stMergeConf `shouldBe` Nothing
+            resolveMergeShortcutAction MergeShortcutOurs stMergeBusy `shouldBe` Nothing
+
+            -- 7. Diffed syncKeyContext fires only when UiKeyContext actually changes
+            syncedCtxRef <- newIORef ([] :: [UiKeyContext])
+            let envCtx = env { syncKeyContext = \ c -> modifyIORef' syncedCtxRef (<> [c]) }
+            (stSync1, _) <- runUpdateStep envCtx (DisplayAct DismissError) stDoc
+            (stSync2, _) <- runUpdateStep envCtx (DisplayAct DismissError) stSync1
+            (stSync3, _) <- runUpdateStep envCtx (DisplayAct ToggleZenMode) stSync2
+            syncedCtxs <- readIORef syncedCtxRef
+            length syncedCtxs `shouldBe` 2
+            case syncedCtxs of
+                [c1, c2] -> do
+                    c1.isZenModeActive `shouldBe` False
+                    c2.isZenModeActive `shouldBe` True
+                other -> expectationFailure ("Expected exactly 2 diffed UiKeyContext syncs, got: " <> show (length other))
+            (buildUiKeyContext stSync3).isZenModeActive `shouldBe` True
+
+        it "enforces review invariants: C-1 PriorSessionAuth, C-2 public-share seq/abort, M-1..M-6, and lruUnionMissing capacity" $ do
+            -- Minor #1: lruUnionMissing enforces capacity and preserves existing entries' recency
+            let cBase = lruInsert (const False) ("keep" :: Text) (1 :: Int) (emptyLruCache 2)
+                cMerged = lruUnionMissing cBase (Map.fromList [("keep", 99), ("a", 2), ("b", 3), ("c", 4)])
+            lruSize cMerged `shouldBe` 2
+            length (lruKeys cMerged) `shouldBe` 2
+            lruLookup "keep" cMerged `shouldBe` Just 1
+
+            -- C-1: ModeSwrPending maps to PriorBooting (never PriorOffline), and SessionUnauthenticated scrubs secrets
+            session <- mkSampleAuthSession "user-m79-rev" "alice" (Just "アリス")
+            doc <- mkSampleDocument "doc-m79-rev" "レビュー回帰テスト"
+            let stBase = withEditorDoc doc (mkAuthenticatedStateFor session)
+                stSwr  = modifyWorkspaceMode (const (ModeSwrPending session.user doc.id)) stBase
+            toPriorSessionAuth stSwr.session `shouldBe` PriorBooting
+            let dirtyForm :: AuthFormState
+                dirtyForm = emptyAuthFormState
+                    { usernameInput        = "alice"
+                    , passwordInput        = mkSecretText "leaked-pw"
+                    , passwordConfirmInput = mkSecretText "leaked-pw"
+                    , showPassword         = True
+                    , showPasswordConfirm  = True
+                    , isSubmitting         = True
+                    }
+            case toPriorSessionAuth (SessionUnauthenticated dirtyForm Nothing False) of
+                PriorUnauthenticated scrubbed -> do
+                    scrubbed.usernameInput `shouldBe` "alice"
+                    scrubbed.passwordInput.unWrap `shouldBe` ""
+                    scrubbed.passwordConfirmInput.unWrap `shouldBe` ""
+                    scrubbed.showPassword `shouldBe` False
+                    scrubbed.showPasswordConfirm `shouldBe` False
+                    scrubbed.isSubmitting `shouldBe` False
+                other -> expectationFailure ("Expected PriorUnauthenticated, got " <> show (other == PriorBooting))
+
+            -- C-2: Entering valid or invalid /shared/<token> increments authSessionSeq, clears statusNotice,
+            --      aborts transfer handles, and blocks late AuthSubmitted / LoggedOut responses
+            abortedRef <- newIORef (0 :: Int)
+            guestSavedRef <- newIORef (0 :: Int)
+            cancelTimerRef <- newIORef (0 :: Int)
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 404 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { abortBulkExport = \ _ -> modifyIORef' abortedRef (+ 1)
+                        }
+                    , offlineStore = baseEnv.offlineStore
+                        { saveGuestDisplaySettings = \ _ -> modifyIORef' guestSavedRef (+ 1)
+                        }
+                    , noticeTimer = baseEnv.noticeTimer
+                        { cancelTimer = modifyIORef' cancelTimerRef (+ 1)
+                        }
+                    }
+                stWithNoticeAndHandle :: ClientState
+                stWithNoticeAndHandle = setStickyNotice "事前通知" $ withWs
+                    (\ ws -> ws
+                        { bulkExport = ws.bulkExport
+                            { bulkExportHandle = Just (mkJsHandle 1)
+                            }
+                        })
+                    stBase
+            (stPublicValid, _) <- runUpdateStep env (LifecycleAct (BrowserPopState "/shared/validtoken1234567890abcdef12")) stWithNoticeAndHandle
+            isPublicShareSession stPublicValid `shouldBe` True
+            stPublicValid.device.authSessionSeq `shouldBe` nextSessionSeq stWithNoticeAndHandle.device.authSessionSeq
+            stPublicValid.device.statusNotice `shouldBe` Nothing
+            readIORef abortedRef `shouldReturn` 1
+
+            -- Late AuthSubmitted and LoggedOut (even with matching seq) cannot hijack SessionPublicShare
+            (stAfterLateAuth, _) <- runUpdateStep env (AuthAct (AuthSubmitted stPublicValid.device.authSessionSeq AuthModeLogin (Right session))) stPublicValid
+            isPublicShareSession stAfterLateAuth `shouldBe` True
+            (stAfterLateLogout, _) <- runUpdateStep env (AuthAct (LoggedOut stPublicValid.device.authSessionSeq (Right ()))) stPublicValid
+            isPublicShareSession stAfterLateLogout `shouldBe` True
+
+            -- Invalid /shared/<bad> also advances seq, clears notice, and aborts active handles
+            writeIORef abortedRef 0
+            (stPublicInvalid, _) <- runUpdateStep env (LifecycleAct (BrowserPopState "/shared/bad!")) stWithNoticeAndHandle
+            isPublicShareSession stPublicInvalid `shouldBe` True
+            stPublicInvalid.device.authSessionSeq `shouldBe` nextSessionSeq stWithNoticeAndHandle.device.authSessionSeq
+            stPublicInvalid.device.statusNotice `shouldBe` Nothing
+            readIORef abortedRef `shouldReturn` 1
+
+            -- M-3: Logged-in user on /shared/<token> changing theme updates displaySettings WITHOUT touching guestDisplaySettings
+            let initialGuestTheme = stPublicValid.device.guestDisplaySettings.synced.theme
+                targetTheme = if initialGuestTheme == ThemeDark then ThemeSepia else ThemeDark
+            writeIORef guestSavedRef 0
+            (stPublicThemed, _) <- runUpdateStep env (DisplayAct (SetThemeMode targetTheme)) stPublicValid
+            stPublicThemed.device.displaySettings.synced.theme `shouldBe` targetTheme
+            stPublicThemed.device.guestDisplaySettings.synced.theme `shouldBe` initialGuestTheme
+            readIORef guestSavedRef `shouldReturn` 0
+
+            -- M-2 & Minor #2: Invisible search panel on narrow PaneList does NOT block unfocused toast Escape;
+            --                 invisible toast on SessionPublicShare has hasDismissibleToast = False;
+            --                 deleting selected doc clears ModalExport & ModalExtensionParamPrompt
+            let stNarrowListSearch :: ClientState
+                stNarrowListSearch = setStickyNotice "一覧通知" $ withDev (\ d -> d { isNarrowViewport = True }) $ withWs
+                    (\ ws -> ws
+                        { mobilePane  = PaneList
+                        , searchPanel = ws.searchPanel { isOpen = True }
+                        })
+                    stBase
+            (buildUiKeyContext stNarrowListSearch).hasSearchPanel `shouldBe` False
+            resolveEscapeAction False False True stNarrowListSearch
+                `shouldBe` Just (EscapeDispatch (DisplayAct DismissNotice))
+
+            let stPublicWithNotice = setStickyNotice "非表示通知" stPublicValid
+            (buildUiKeyContext stPublicWithNotice).hasDismissibleToast `shouldBe` False
+
+            let stExportOpen = withWs (\ ws -> ws { activeModal = Just ModalExport }) stBase
+            (stAfterSoftDel, _) <- runUpdateStep env (DocumentsAct (DocumentSoftDeleted stExportOpen.device.authSessionSeq doc.id (Right doc))) stExportOpen
+            wsAfterSoftDel <- expectWorkspace stAfterSoftDel
+            wsAfterSoftDel.activeModal `shouldBe` Nothing
+
+            let stPromptOpenOffline = withDev (\ d -> d { networkStatus = NetworkOffline }) $ withWs
+                    (\ ws -> ws
+                        { activeModal = Just (ModalExtensionParamPrompt ExtensionParamPromptState
+                            { promptExtId  = ExtensionId "text-transform"
+                            , promptCmdId  = CommandId "prefix-suffix-lines"
+                            , promptValues = Map.empty
+                            })
+                        })
+                    stBase
+            (stAfterTabDelOffline, _) <- runUpdateStep env (OfflineSyncAct (TabEventReceived (TabDocDeleted session.user.id doc.id TabPermanentDelete))) stPromptOpenOffline
+            wsAfterTabDelOffline <- expectWorkspace stAfterTabDelOffline
+            wsAfterTabDelOffline.activeModal `shouldBe` Nothing
+
+            let stPromptOpenOnline = withWs
+                    (\ ws -> ws
+                        { activeModal = Just (ModalExtensionParamPrompt ExtensionParamPromptState
+                            { promptExtId  = ExtensionId "text-transform"
+                            , promptCmdId  = CommandId "prefix-suffix-lines"
+                            , promptValues = Map.empty
+                            })
+                        })
+                    stBase
+            (stAfterTabDelOnline, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabDocDeleted session.user.id doc.id TabPermanentDelete))] stPromptOpenOnline
+            wsAfterTabDelOnline <- expectWorkspace stAfterTabDelOnline
+            wsAfterTabDelOnline.activeModal `shouldBe` Nothing
+
+            -- M-1: UiKeyContext exposes isPreviewOnlyMode accurately
+            let stEditMode    = withWs (\ ws -> ws { editorViewMode = ModeEdit }) stBase
+                stPreviewMode = withWs (\ ws -> ws { editorViewMode = ModePreview }) stBase
+            (buildUiKeyContext stEditMode).isPreviewOnlyMode `shouldBe` False
+            (buildUiKeyContext stPreviewMode).isPreviewOnlyMode `shouldBe` True
+
+            -- M-4: OpenExportModal & RunExtensionCommand param prompt do not clobber busy modal;
+            --      CloseBackupZipModal respects isBulkExporting
+            let stBusyBackup = withWs
+                    (\ ws -> ws
+                        { activeModal = Just ModalBackupZip
+                        , bulkExport  = ws.bulkExport { isBulkExporting = True }
+                        })
+                    stBase
+            (stAfterExportTry, _) <- runUpdateStep env (ExportModalAct OpenExportModal) stBusyBackup
+            wsAfterExportTry <- expectWorkspace stAfterExportTry
+            wsAfterExportTry.activeModal `shouldBe` Just ModalBackupZip
+
+            (stAfterPromptTry, _) <- runUpdateStep env (ExtensionAct (RunExtensionCommand (ExtensionId "text-transform") (CommandId "prefix-suffix-lines"))) stBusyBackup
+            wsAfterPromptTry <- expectWorkspace stAfterPromptTry
+            wsAfterPromptTry.activeModal `shouldBe` Just ModalBackupZip
+
+            (stAfterCloseTry, _) <- runUpdateStep env (BackupZipAct CloseBackupZipModal) stBusyBackup
+            wsAfterCloseTry <- expectWorkspace stAfterCloseTry
+            wsAfterCloseTry.activeModal `shouldBe` Just ModalBackupZip
+
+            -- M-5: Stale ShareActOriginLoaded / ShareActUrlCopied from an old SessionSeq are ignored
+            let stShareOpen = withWs
+                    (\ ws -> ws
+                        { activeModal = Just ModalShare
+                        , shareModal  = ws.shareModal
+                            { shareFetchSeq  = mkReqSeq 5
+                            , shareOriginUrl = "https://current.example.test"
+                            }
+                        })
+                    stBase
+                staleSeq = mkSessionSeq 9999
+            (stAfterStaleOrigin, _) <- runUpdateStep env (ShareAct (ShareActOriginLoaded staleSeq (mkReqSeq 5) "https://stale.example.test")) stShareOpen
+            wsAfterStaleOrigin <- expectWorkspace stAfterStaleOrigin
+            wsAfterStaleOrigin.shareModal.shareOriginUrl `shouldBe` "https://current.example.test"
+
+            (stAfterStaleCopy, _) <- runUpdateStep env (ShareAct (ShareActUrlCopied staleSeq (mkReqSeq 5) (Right ()))) stShareOpen
+            stAfterStaleCopy.device.statusNotice `shouldBe` Nothing
+
+            -- M-6: EvtEscapePressed dismissing auto-dismiss toast runs noticeTimer.cancelTimer exactly once (no double post-hook)
+            let stToastOnly = setAutoDismissNotice "単発キャンセル確認" stBase
+            writeIORef cancelTimerRef 0
+            (stToastDismissed, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtEscapePressed False False True))) stToastOnly
+            stToastDismissed.device.statusNotice `shouldBe` Nothing
+            readIORef cancelTimerRef `shouldReturn` 1

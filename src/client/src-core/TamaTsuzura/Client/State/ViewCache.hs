@@ -6,9 +6,8 @@
 {-# LANGUAGE StandaloneDeriving    #-}
 
 -- | View 層の計算ホットパスを状態側へメモ化するための純粋キャッシュ型群 (M75 Phase 3 / RF-CLH-07)。
--- エクスポート変換・バックアップ復元計画・3-way マージ事前差分・コマンドパレット候補・
--- 公開共有 Markdown AST・統一／並列差分パース＋文字単位インライン差分・一覧タイムスタンプ整形を
--- それぞれ厳格フィールド付きレコードとして保持し、モーダル閉鎖やセッション切替時に確実に解放する。
+-- 公開共有 Markdown AST ('PublicShareRenderCache') は 'PublicShareViewState' が直接保持し、
+-- その他のワークスペース固有キャッシュは 'ViewCacheState' へ集約する (M79 RF-CLH-02)。
 module TamaTsuzura.Client.State.ViewCache
     ( -- * ローカル日時整形（一覧キャッシュおよび View 共通）
       formatLocalTimestamp
@@ -284,8 +283,6 @@ data ViewCacheState = ViewCacheState
       -- ^ 3-way マージ結果プレビュー差分キャッシュ
     , vcPalette       :: !(Maybe PaletteCandidatesCache)
       -- ^ コマンドパレット／クイックスイッチャー候補キャッシュ
-    , vcPublicShare   :: !(Maybe PublicShareRenderCache)
-      -- ^ 公開共有閲覧 AST・見出し・コードハイライトキャッシュ
     , vcDiffRender    :: !(Map DiffRenderSlot DiffRenderCache)
       -- ^ 差分パース＋文字単位インライン差分キャッシュ (スロット別)
     , vcDocTimestamps :: !DocTimestampsCache
@@ -300,13 +297,12 @@ emptyViewCacheState = ViewCacheState
     , vcBackupPlan    = Nothing
     , vcMergePreview  = Nothing
     , vcPalette       = Nothing
-    , vcPublicShare   = Nothing
     , vcDiffRender    = Map.empty
     , vcDocTimestamps = emptyDocTimestampsCache
     }
 
--- | 認証セッション切替・ログアウト時に世代番号を進めつつ全 View キャッシュを解放する。
--- 公開共有キャッシュ ('vcPublicShare') は未認証共有閲覧用であり別途同期管理するため解放する。
+-- | 認証セッション切替・ログアウト時に世代番号を進めつつ全ワークスペース View キャッシュを解放する。
+-- 公開共有レンダリングキャッシュは 'PublicShareViewState.pubShareRenderCache' 側で独立管理される。
 resetViewCacheState :: ViewCacheState -> ViewCacheState
 resetViewCacheState vc = emptyViewCacheState
     { vcDraftBodySeq = vc.vcDraftBodySeq + 1

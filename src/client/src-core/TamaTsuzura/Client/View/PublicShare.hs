@@ -36,7 +36,13 @@ import           TamaTsuzura.Client.OfflineSync
     )
 import           TamaTsuzura.Client.State
     ( ClientState(..)
+    , DeviceState(..)
+    , PublicPasscodeGate(..)
+    , PublicSharePhase(..)
     , PublicShareViewState(..)
+    , isSecretEmpty
+    , publicShareDocumentMaybe
+    , settingsModalTabMaybe
     , SettingsTab(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -71,7 +77,7 @@ viewPublicSharePage msgs state pv =
         , H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-public-share-main" ]
             [ viewPublicShareContent msgs state pv ]
         , H.div_ [ HP.class_ "tt-modals" ]
-            [ case state.settingsModalTab of
+            [ case settingsModalTabMaybe state of
                 Just tab -> viewSettingsModal msgs state tab
                 Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             ]
@@ -111,7 +117,7 @@ viewPublicShareHeader msgs state pv =
                         , HE.onClick (ShareAct ShareActPublicToggleWritingDirection)
                         ]
                         [ text (ms writingBtnLabel) ]
-                  | Just _ <- [pv.pubShareDocument]
+                  | Just _ <- [publicShareDocumentMaybe pv]
                   ]
                     <> [ H.button_
                             [ HP.type_ "button"
@@ -131,11 +137,11 @@ viewPublicShareHeader msgs state pv =
             ]
 
 viewPublicShareContent :: UiMessages -> ClientState -> PublicShareViewState -> View () () ClientState ClientAction
-viewPublicShareContent msgs state pv
-    | pv.pubShareLoading =
+viewPublicShareContent msgs state pv = case pv.pubSharePhase of
+    PublicShareLoading ->
         H.div_ [ HP.class_ "tt-public-share-card tt-public-share-loading", HP.role_ "status" ]
             [ H.p_ [] [ text (ms sUi.publicLoadingMessage) ] ]
-    | pv.pubShareNotFound =
+    PublicShareNotFound ->
         H.div_ [ HP.class_ "tt-public-share-card tt-public-share-notfound", HP.role_ "status" ]
             [ H.h1_ [ HP.class_ "tt-public-share-card-title" ] [ text (ms sUi.publicNotFoundTitle) ]
             , H.p_ [ HP.class_ "tt-public-share-card-desc" ] [ text (ms sUi.publicNotFoundMessage) ]
@@ -148,7 +154,7 @@ viewPublicShareContent msgs state pv
                     [ text (ms sUi.publicActionOpenApp) ]
                 ]
             ]
-    | Just errMsg <- pv.pubShareErrorMessage =
+    PublicShareError errMsg ->
         H.div_ [ HP.class_ "tt-public-share-card tt-public-share-error", HP.role_ "alert" ]
             [ H.h1_ [ HP.class_ "tt-public-share-card-title" ] [ text (ms sUi.publicLoadErrorTitle) ]
             , H.p_ [ HP.class_ "tt-public-share-card-desc" ] [ text (ms errMsg) ]
@@ -167,32 +173,27 @@ viewPublicShareContent msgs state pv
                     [ text (ms sUi.publicActionOpenApp) ]
                 ]
             ]
-    | pv.pubSharePasscodeRequired =
-        viewPasscodeGate msgs state pv
-    | Just doc <- pv.pubShareDocument =
+    PublicSharePasscodeLocked gate ->
+        viewPasscodeGate msgs state gate
+    PublicShareReady doc ->
         viewPublicDocumentArticle msgs state pv doc
-    | otherwise =
-        H.div_ [ HP.class_ "tt-public-share-card tt-public-share-notfound", HP.role_ "status" ]
-            [ H.h1_ [ HP.class_ "tt-public-share-card-title" ] [ text (ms sUi.publicNotFoundTitle) ]
-            , H.p_ [ HP.class_ "tt-public-share-card-desc" ] [ text (ms sUi.publicNotFoundMessage) ]
-            ]
   where
     sUi :: ShareUiMessages
     sUi = msgs.shareUi
 
-viewPasscodeGate :: UiMessages -> ClientState -> PublicShareViewState -> View () () ClientState ClientAction
-viewPasscodeGate msgs state pv =
+viewPasscodeGate :: UiMessages -> ClientState -> PublicPasscodeGate -> View () () ClientState ClientAction
+viewPasscodeGate msgs state gate =
     let sUi :: ShareUiMessages
         sUi = msgs.shareUi
     in  H.div_ [ HP.class_ "tt-public-share-card tt-public-passcode-card" ]
             [ H.h1_ [ HP.class_ "tt-public-share-card-title" ] [ text (ms sUi.publicPasscodeTitle) ]
             , H.p_ [ HP.class_ "tt-public-share-card-desc" ] [ text (ms sUi.publicPasscodeLead) ]
-            , case pv.pubShareExpiresAt of
+            , case gate.expiresAt of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just expTs ->
                     H.p_ [ HP.class_ "tt-public-share-meta-note" ]
-                        [ text (ms (sUi.publicExpiresLabel <> formatLocalTimestamp state.tzOffsetMinutes expTs)) ]
-            , case pv.pubShareUnlockError of
+                        [ text (ms (sUi.publicExpiresLabel <> formatLocalTimestamp state.device.tzOffsetMinutes expTs)) ]
+            , case gate.unlockError of
                 Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just errTxt ->
                     H.div_ [ HP.class_ "tt-banner tt-banner-error tt-public-passcode-error", HP.role_ "alert" ]
@@ -205,11 +206,11 @@ viewPasscodeGate msgs state pv =
                     { fieldId      = "tt-public-passcode-input"
                     , fieldName    = "public-share-passcode"
                     , labelText    = sUi.publicPasscodeLabel
-                    , fieldValue   = pv.pubSharePasscodeInput
+                    , fieldValue   = gate.passcodeInput
                     , placeholder  = Just sUi.publicPasscodePlaceholder
                     , autoComplete = "off"
-                    , isVisible    = pv.pubShareShowPasscode
-                    , isDisabled   = pv.pubShareUnlocking
+                    , isVisible    = gate.showPasscode
+                    , isDisabled   = gate.isUnlocking
                     , onInputAct   = ShareAct . ShareActPublicInputPasscode
                     , onToggleAct  = ShareAct ShareActPublicTogglePasscodeVisibility
                     }
@@ -217,9 +218,9 @@ viewPasscodeGate msgs state pv =
                     [ H.button_
                         ( [ HP.type_ "submit"
                           , HP.class_ "tt-btn tt-btn-primary tt-public-unlock-submit"
-                          ] <> disabledAttr (pv.pubShareUnlocking || Txt.null pv.pubSharePasscodeInput)
+                          ] <> disabledAttr (gate.isUnlocking || isSecretEmpty gate.passcodeInput)
                         )
-                        [ text (ms (if pv.pubShareUnlocking then sUi.publicUnlocking else sUi.publicActionUnlock)) ]
+                        [ text (ms (if gate.isUnlocking then sUi.publicUnlocking else sUi.publicActionUnlock)) ]
                     ]
                 ]
             ]
@@ -249,7 +250,7 @@ viewPublicDocumentArticle msgs state pv doc =
         previewOpts = defaultMarkdownPreviewOptions
             { mpoCodeCopy         = Nothing
             , mpoUseTcy           = isVertical
-            , mpoGfmBreaks        = state.displaySettings.device.markdownGfmBreaks
+            , mpoGfmBreaks        = state.device.displaySettings.device.markdownGfmBreaks
             , mpoSearchSpec       = Nothing
             , mpoTaskToggle       = Nothing
             , mpoAllHeadings      = if doc.format == FormatMarkdown then Just headings else Nothing
@@ -274,7 +275,7 @@ viewPublicDocumentArticle msgs state pv doc =
                     if doc.format == FormatPlainText
                         then base <> " tt-public-share-preview-plain"
                         else base
-            in  if isVertical && state.displaySettings.device.verticalParagraphIndent
+            in  if isVertical && state.device.displaySettings.device.verticalParagraphIndent
                     then withPlain <> " tt-public-share-preview-indent"
                     else withPlain
 
@@ -288,10 +289,10 @@ viewPublicDocumentArticle msgs state pv doc =
                 [ H.h1_ [ HP.class_ "tt-public-share-doc-title" ] [ text (ms titleText) ]
                 , H.div_ [ HP.class_ "tt-public-share-doc-meta" ]
                     ( [ H.span_ [ HP.class_ "tt-public-share-meta-item" ]
-                            [ text (ms (sUi.publicUpdatedLabel <> formatLocalTimestamp state.tzOffsetMinutes doc.updatedAt)) ]
+                            [ text (ms (sUi.publicUpdatedLabel <> formatLocalTimestamp state.device.tzOffsetMinutes doc.updatedAt)) ]
                       ]
                         <> [ H.span_ [ HP.class_ "tt-public-share-meta-item" ]
-                                [ text (ms (sUi.publicExpiresLabel <> formatLocalTimestamp state.tzOffsetMinutes expTs)) ]
+                                [ text (ms (sUi.publicExpiresLabel <> formatLocalTimestamp state.device.tzOffsetMinutes expTs)) ]
                            | Just expTs <- [doc.expiresAt]
                            ]
                     )

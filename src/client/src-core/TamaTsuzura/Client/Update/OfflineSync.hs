@@ -106,7 +106,6 @@ import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorSearchParams(..)
     , computeTextStats
-    , emptyEditorStats
     )
 import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
@@ -239,22 +238,57 @@ import           TamaTsuzura.Client.Logic
 import           TamaTsuzura.Client.State
     ( ClientEnv(..)
     , ConnectionStatus(..)
-    , AuthState(..)
-    , currentAuthSession
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserId
+    , authModeIsSwrPending
+    , workspaceMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
     , currentUserProfile
     , currentUserId
     , MobilePane(..)
     , PendingNavigation(..)
     , FilterState(..)
+    , ConfirmDialog(..)
+    , LruCache(..)
+    , clearBulkConfirmIfEmpty
+    , clearConfirmForDocIds
     , defaultFilterState
     , filterStateToOfflineFilter
+    , lruAdjust
+    , lruDelete
+    , lruElems
+    , lruLookup
+    , lruMember
+    , lruWithoutKeys
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , selectedDocId
+    , activeDraftOrEmpty
+    , hasPendingBody
     , EditorDraft(..)
-    , emptyEditorDraft
     , DraftReconcileResult(..)
     , SearchPanelState(..)
     , BulkOrganizeState(..)
+    , ActiveModal(..)
+    , closeDiffBeforeSaveModal
+    , closeModalIf
+    , conflictMergeMaybe
+    , isConflictMergeModal
+    , isDraftCenterOpen
+    , isExtParamPromptModal
+    , mapConflictMergeModal
+    , SearchPanelState(..)
+    , emptySearchPanelState
     , RevisionHistoryState(..)
-    , closeDiffBeforeSaveState
+    , resetRevisionHistory
     , MetadataField(..)
     , MetadataChoice(..)
     , MergeViewTab(..)
@@ -267,7 +301,10 @@ import           TamaTsuzura.Client.State
     , resolveMergeMetadata
     , ConflictMergeState(..)
     , ClientState(..)
-    , BulkTrashState(..)
+    , SyncLockState(..)
+    , isSyncLockHeld
+    , isSyncLockAcquiring
+    , shouldRetrySyncAfterLockFail
     , DraftCenterState(..)
     , WritingStatsState(..)
     , PrefsSyncState(..)
@@ -278,6 +315,7 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
+    , mkCleanActiveEditor
     , editorDraftFromStored
     , reconcileDocumentWithDraft
     , filterDraftsForOwner
@@ -293,7 +331,6 @@ import           TamaTsuzura.Client.State.Helpers
     , isSwrPending
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
-    , clearDirtyFlags
     , setAutoDismissNotice
     , setStickyNotice
     , setAutoDismissNoticeIfEmpty
@@ -306,7 +343,12 @@ import           TamaTsuzura.Client.State.Helpers
     , buildMergeSaveAsNewRequest
     )
 import           TamaTsuzura.Client.Update.Core
-    ( syncBrowserUrl
+    ( withWorkspaceM
+    , withWorkspaceWithModeM
+    , modifyDeviceM
+    , modifyWorkspaceM
+    , modifyWorkspaceWithDeviceM
+    , syncBrowserUrl
     , isShowingDocumentUrl
     , triggerRevalidateOfflineAuth
     , resetEditorForDocumentLeave
@@ -352,9 +394,11 @@ import           TamaTsuzura.Client.Update.Nav
 handleDraftsLoaded :: ClientEnv -> SessionSeq -> Either Text [StoredDraft] -> Effect () () ClientState ClientAction
 handleDraftsLoaded env seqNo eDrafts = do
     stBefore <- get
-    case currentUserId stBefore of
-        Just uid | seqNo == stBefore.authSessionSeq -> do
-            modify (\ s -> (applyDraftsLoaded env.messages eDrafts s) { draftsLoading = False })
+    case stBefore.session of
+        SessionWorkspace mode wsBefore | seqNo == stBefore.device.authSessionSeq -> do
+            let uid :: UserId
+                uid = authModeUserId mode
+            modify (modifyWorkspace (\ w -> w { draftsLoading = False }) . applyDraftsLoaded env.messages eDrafts)
             case eDrafts of
                 Left _ -> pure ()
                 Right drafts -> do
@@ -363,11 +407,11 @@ handleDraftsLoaded env seqNo eDrafts = do
 
                         loadedMap :: Map DocumentId StoredDraft
                         loadedMap = Map.fromList [ (sd.docId, sd) | sd <- ownedDrafts ]
-                    case stBefore.selectedDocument of
-                        Just doc | not (isCurrentDocumentDirty stBefore || isDraftDirty doc stBefore.draft) ->
-                            case reconcileDocumentWithDraft doc (Map.lookup doc.id (Map.union stBefore.storedDrafts loadedMap)) of
+                    case wsBefore.activeEditor of
+                        Just ed | not (isCurrentDocumentDirty stBefore || isDraftDirty ed.selectedDoc ed.draft) ->
+                            case reconcileDocumentWithDraft ed.selectedDoc (Map.lookup ed.selectedDoc.id (Map.union wsBefore.storedDrafts loadedMap)) of
                                 RedundantLocalDraft ->
-                                    io_ (env.draftStorage.deleteStoredDraft uid doc.id)
+                                    io_ (env.draftStorage.deleteStoredDraft uid ed.selectedDoc.id)
                                 RestoreLocalDraft{} ->
                                     syncEditorFromCurrentState env False
                                 _ -> pure ()
@@ -375,10 +419,11 @@ handleDraftsLoaded env seqNo eDrafts = do
             stAfterDrafts <- get
             -- ドラフト読込が成功・失敗のいずれであっても、OfflineSummariesLoaded・
             -- CursorPositionsLoaded・DocViewModesLoaded 完了後かつ未選択であれば初期文書オープンを決定的に実行する。
-            when (not stAfterDrafts.offlineStoreLoading
-                    && not stAfterDrafts.cursorPositionsLoading
-                    && not stAfterDrafts.docViewModesLoading) $
-                finalizeFullOfflineStoreConvergence env seqNo
+            for_ (workspaceMaybe stAfterDrafts) $ \ wsAfter ->
+                when (not wsAfter.offlineStoreLoading
+                        && not wsAfter.cursorPositionsLoading
+                        && not wsAfter.docViewModesLoading) $
+                    finalizeFullOfflineStoreConvergence env seqNo
         _ -> pure ()
 
 -- | 'DraftStorageEventReceived' アクションを処理する: IndexedDB ドラフト自動退避の完了/失敗通知
@@ -388,93 +433,109 @@ handleDraftStorageEventReceived evt =
 
 -- | 'ApplyStaleDraft' アクションを処理する: サーバ側更新済み文書に対して残存ローカルドラフトを手動適用する
 handleApplyStaleDraft :: ClientEnv -> Effect () () ClientState ClientAction
-handleApplyStaleDraft env = do
-    st <- get
-    case (st.selectedDocument, st.staleDraftPrompt) of
-        (Just doc, Just sd)
-            | not (isTrashed doc)
-                && sd.docId == doc.id
-                && isNothing st.savingDocument -> do
-                let restoredDraft :: EditorDraft
+handleApplyStaleDraft env =
+    withWorkspaceM $ \ ws -> case (ws.activeEditor, ws.staleDraftPrompt) of
+        (Just ed, Just sd)
+            | not (isTrashed ed.selectedDoc)
+                && sd.docId == ed.selectedDoc.id
+                && isNothing ws.activeSave -> do
+                let doc :: Document
+                    doc = ed.selectedDoc
+
+                    restoredDraft :: EditorDraft
                     restoredDraft = editorDraftFromStored sd
-                modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftRestored $ syncAllDirtyFlags s
-                    { draft              = restoredDraft
-                    , editorSyncVersion  = s.editorSyncVersion + 1
-                    , editorStats        = computeTextStats (toText restoredDraft.body)
-                    , editorViewMode          = normalizeViewMode restoredDraft.format s.editorViewMode
-                    , splitFallbackSuppressed = s.splitFallbackSuppressed
-                    , canUndo                 = False
-                    , canRedo            = False
-                    , quickPalette = s.quickPalette
-                        { commandPaletteOpen  = False
-                        , commandPaletteQuery = ""
-                        }
-                    , exportModalOpen     = False
-                    , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
-                    , extRuntime = s.extRuntime
-                        { lintDiagnostics     = []
-                        , extParamPrompt      = Nothing
-                        }
-                    , restoredDraftDocId  = Just doc.id
-                    , staleDraftPrompt    = Nothing
-                    }
-                unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
+                modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftRestored
+                    $ syncAllDirtyFlags
+                    $ modifyWorkspaceWithDevice
+                        (\ d w ->
+                            ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                            , w
+                                { activeEditor            = Just (mkActiveEditor doc restoredDraft (computeTextStats (toText restoredDraft.body)))
+                                , editorViewMode          = normalizeViewMode restoredDraft.format w.editorViewMode
+                                , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                , quickPalette            = w.quickPalette
+                                    { commandPaletteQuery = ""
+                                    }
+                                , extRuntime              = w.extRuntime
+                                    { lintDiagnostics = []
+                                    }
+                                , restoredDraftDocId      = Just doc.id
+                                , staleDraftPrompt        = Nothing
+                                }
+                            )
+                        )
+                        s
+                    & closeDiffBeforeSaveModal
+                    & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || isExtParamPromptModal m)
+                unless (null ws.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                 syncLocalDraftForCurrentState env
                 syncEditorFromCurrentState env True
         _ -> pure ()
 
 -- | 'DiscardCurrentDraft' アクションを処理する: 現在文書に紐づくローカル未保存ドラフトを破棄してサーバ版へ戻す
 handleDiscardCurrentDraft :: ClientEnv -> Effect () () ClientState ClientAction
-handleDiscardCurrentDraft env = do
-    st <- get
-    case st.selectedDocument of
+handleDiscardCurrentDraft env =
+    withWorkspaceWithModeM $ \ mode ws -> case ws.activeEditor of
         Nothing -> pure ()
-        Just doc
-            | isJust st.savingDocument -> pure ()
+        Just ed
+            | isJust ws.activeSave -> pure ()
             | otherwise -> do
-                let isOnlyStalePrompt :: Bool
-                    isOnlyStalePrompt = isJust st.staleDraftPrompt
+                let doc :: Document
+                    doc = ed.selectedDoc
+
+                    uid :: UserId
+                    uid = authModeUserId mode
+
+                    isOnlyStalePrompt :: Bool
+                    isOnlyStalePrompt = isJust ws.staleDraftPrompt
                 if isOnlyStalePrompt
-                    then modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
-                        { storedDrafts     = Map.delete doc.id s.storedDrafts
-                        , staleDraftPrompt = Nothing
-                        }
-                    else do
-                        let serverDraft :: EditorDraft
-                            serverDraft = draftFromDocument doc
-                        modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded $ clearDirtyFlags s
-                            { draft              = serverDraft
-                            , storedDrafts       = Map.delete doc.id s.storedDrafts
-                            , draftSyncState     = DraftSyncIdle
-                            , restoredDraftDocId = Nothing
-                            , staleDraftPrompt   = Nothing
-                            , editorSyncVersion  = s.editorSyncVersion + 1
-                            , editorStats        = computeTextStats (toText serverDraft.body)
-                            , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
-                            , splitFallbackSuppressed = s.splitFallbackSuppressed
-                            , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
-                            , extRuntime = s.extRuntime
-                                { lintDiagnostics         = []
-                                , extParamPrompt          = Nothing
+                    then modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { storedDrafts     = Map.delete doc.id w.storedDrafts
+                                , staleDraftPrompt = Nothing
                                 }
-                            , canUndo            = False
-                            , canRedo            = False
-                            }
-                        unless (null st.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
+                            )
+                            s
+                    else do
+                        modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded
+                            $ modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                    , w
+                                        { activeEditor            = Just (mkCleanActiveEditor doc)
+                                        , storedDrafts            = Map.delete doc.id w.storedDrafts
+                                        , draftSyncState          = DraftSyncIdle
+                                        , restoredDraftDocId      = Nothing
+                                        , staleDraftPrompt        = Nothing
+                                        , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
+                                        , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                        , extRuntime              = w.extRuntime
+                                            { lintDiagnostics = []
+                                            }
+                                        }
+                                    )
+                                )
+                                s
+                            & closeDiffBeforeSaveModal
+                            & closeModalIf isExtParamPromptModal
+                        unless (null ws.extRuntime.lintDiagnostics) (io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale [])))
                         syncEditorFromCurrentState env True
-                for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
+                io_ (env.draftStorage.deleteStoredDraft uid doc.id)
 
 -- | 'RecoverOrphanedDraft' アクションを処理する: サーバ削除済み文書の孤立ドラフトを新規文書として復元する
 handleRecoverOrphanedDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleRecoverOrphanedDraft env docId = do
     st <- get
-    case (currentAuthSession st, Map.lookup docId st.orphanedDrafts) of
-        (Just _, Just _)
-            | st.networkStatus /= NetworkOnline || st.isCreatingDocument || st.isImportingDocument -> pure ()
-            | isCurrentDocumentDirty st ->
-                modify (\ s -> s { pendingNavigation = Just (NavRecoverOrphanedDraft docId) })
-            | otherwise ->
-                executeNavigation env (NavRecoverOrphanedDraft docId)
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, Map.lookup docId ws.orphanedDrafts) of
+            (Just _, Just _)
+                | st.device.networkStatus /= NetworkOnline || ws.isCreatingDocument || ws.isImportingDocument -> pure ()
+                | isCurrentDocumentDirty st ->
+                    modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavRecoverOrphanedDraft docId)) })
+                | otherwise ->
+                    executeNavigation env (NavRecoverOrphanedDraft docId)
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'OrphanDraftRecovered' アクションを処理する: 孤立ドラフトからの新規文書作成応答 (認証セッション世代番号, 元文書 ID, 結果)
@@ -488,23 +549,25 @@ handleOrphanDraftRecovered env seqNo oldDocId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
         let shouldReloadList :: Bool
-            shouldReloadList = stBefore.pendingListReloadAfterCreate
+            shouldReloadList = withWorkspaceOr False (.pendingListReloadAfterCreate) stBefore
         modify $ \ s ->
             let base :: ClientState
-                base = (applyDocumentCreated env.messages eDoc s)
-                    { pendingListReloadAfterCreate = False
-                    }
+                base = modifyWorkspace (\ w -> w { pendingListReloadAfterCreate = False }) (applyDocumentCreated env.messages eDoc s)
             in  case eDoc of
-                    Right _ -> setAutoDismissNotice env.messages.noticeDraftRestored base
-                        { orphanedDrafts = Map.delete oldDocId base.orphanedDrafts
-                        , storedDrafts   = Map.delete oldDocId base.storedDrafts
-                        , filterState    = if shouldReloadList then defaultFilterState else base.filterState
-                        }
+                    Right _ -> setAutoDismissNotice env.messages.noticeDraftRestored
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { orphanedDrafts = Map.delete oldDocId w.orphanedDrafts
+                                , storedDrafts   = Map.delete oldDocId w.storedDrafts
+                                , filterState    = if shouldReloadList then defaultFilterState else w.filterState
+                                }
+                            )
+                            base
                     Left _ -> base
         syncEditorFromCurrentState env False
         case eDoc of
             Right doc -> do
-                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
+                modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                 syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stBefore) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid oldDocId))
                 when shouldReloadList (reloadDocumentsForCurrentFilter env)
@@ -515,50 +578,61 @@ handleOrphanDraftRecovered env seqNo oldDocId eDoc =
 
 -- | 'DiscardOrphanedDraft' アクションを処理する: 孤立ドラフトをローカルから破棄する
 handleDiscardOrphanedDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
-handleDiscardOrphanedDraft env docId = do
-    st <- get
-    unless (isSwrPending st) $
-        for_ (Map.lookup docId st.orphanedDrafts) $ \ sd -> do
-            modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded s
-                { orphanedDrafts = Map.delete sd.docId s.orphanedDrafts
-                , storedDrafts   = Map.delete sd.docId s.storedDrafts
-                }
-            for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid sd.docId))
+handleDiscardOrphanedDraft env docId =
+    withWorkspaceWithModeM $ \ mode ws ->
+        unless (authModeIsSwrPending mode) $
+            for_ (Map.lookup docId ws.orphanedDrafts) $ \ sd -> do
+                modify $ \ s -> setAutoDismissNotice env.messages.noticeDraftDiscarded
+                    $ modifyWorkspace
+                        (\ w -> w
+                            { orphanedDrafts = Map.delete sd.docId w.orphanedDrafts
+                            , storedDrafts   = Map.delete sd.docId w.storedDrafts
+                            }
+                        )
+                        s
+                io_ (env.draftStorage.deleteStoredDraft (authModeUserId mode) sd.docId)
 
 -- | 'NetworkStatusChanged' アクションを処理する: ブラウザのオンライン / オフライン状態変化通知
 handleNetworkStatusChanged :: ClientEnv -> NetworkStatus -> Effect () () ClientState ClientAction
 handleNetworkStatusChanged env nextStatus = do
     stBefore <- get
-    modify $ \ s -> (applyNetworkStatusChanged nextStatus s)
-        { syncRetryAttempt = 0
-        , syncRetrySeq     = nextReqSeq s.syncRetrySeq
-        }
+    modify $ \ s -> modifyWorkspace
+        (\ w -> w
+            { syncRetryAttempt = 0
+            , syncRetrySeq     = nextReqSeq w.syncRetrySeq
+            }
+        )
+        (applyNetworkStatusChanged nextStatus s)
     case nextStatus of
         NetworkOffline -> releaseSyncLockIfHeld env
         NetworkOnline -> do
-            modify (\ s -> s { syncSkippedDocIds = Set.empty })
-            let isRedundantOnlineEvent :: Bool
+            modifyWorkspaceM (\ w -> w { syncSkippedDocIds = Set.empty })
+            let isOfflineAuthBefore :: Bool
+                isOfflineAuthBefore = case stBefore.session of
+                    SessionWorkspace ModeOffline{} _ -> True
+                    _                                -> False
+
+                isRedundantOnlineEvent :: Bool
                 isRedundantOnlineEvent =
                     isSwrPending stBefore
-                        || ( stBefore.networkStatus == NetworkOnline
-                                && (case stBefore.connectionStatus of
+                        || ( stBefore.device.networkStatus == NetworkOnline
+                                && (case stBefore.device.connectionStatus of
                                         ConnError{} -> False
                                         _           -> True)
-                                && (case stBefore.authState of
-                                        AuthOfflineCached{} -> False
-                                        _                   -> True)
+                                && not isOfflineAuthBefore
                            )
             unless isRedundantOnlineEvent $ do
                 io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                 st <- get
-                case st.authState of
-                    AuthAuthenticated{} -> do
-                        unless (Map.null st.pendingSaves) (triggerSyncNext env)
-                        triggerPreferencesAndCursorsSync env
-                        loadUserTemplatesFromServer env
-                    AuthOfflineCached{}
-                        | not (isSwrPending st) -> triggerRevalidateOfflineAuth env False
-                        | otherwise             -> pure ()
+                case st.session of
+                    SessionWorkspace mode ws
+                        | isJust (authModeSession mode) -> do
+                            unless (Map.null ws.pendingSaves) (triggerSyncNext env)
+                            triggerPreferencesAndCursorsSync env
+                            loadUserTemplatesFromServer env
+                        | ModeOffline{} <- mode ->
+                            triggerRevalidateOfflineAuth env False
+                        | otherwise -> pure ()
                     _ -> pure ()
 
 -- | 'OfflineStoreLoaded' アクションを処理する: IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
@@ -571,7 +645,7 @@ handleOfflineStoreLoaded ::
     -> Effect () () ClientState ClientAction
 handleOfflineStoreLoaded env seqNo eCached ePending eConflicts = do
     st <- get
-    when (seqNo == st.authSessionSeq && isJust (currentUserProfile st)) $ do
+    when (seqNo == st.device.authSessionSeq && isJust (currentUserProfile st)) $ do
         modify (applyOfflineStoreLoaded eCached ePending eConflicts)
         postOfflineStoreLoaded env seqNo
 
@@ -585,7 +659,7 @@ handleOfflineSummariesLoaded ::
     -> Effect () () ClientState ClientAction
 handleOfflineSummariesLoaded env seqNo eSummaries ePending eConflicts = do
     st <- get
-    when (seqNo == st.authSessionSeq && isJust (currentUserProfile st)) $ do
+    when (seqNo == st.device.authSessionSeq && isJust (currentUserProfile st)) $ do
         modify (applyOfflineSummariesLoaded eSummaries ePending eConflicts)
         postOfflineStoreLoaded env seqNo
 
@@ -598,23 +672,24 @@ handleCursorPositionsLoaded ::
     -> Effect () () ClientState ClientAction
 handleCursorPositionsLoaded env seqNo uid ePositions = do
     st <- get
-    when (seqNo == st.authSessionSeq && currentUserId st == Just uid) $ do
-        modify $ \ s ->
+    when (seqNo == st.device.authSessionSeq && currentUserId st == Just uid) $ do
+        modifyWorkspaceM $ \ w ->
             let loadedMap :: Map DocumentId DocumentCursorPosition
                 loadedMap = case ePositions of
                     Right items -> filterCursorPositionsForUser uid items
                     Left _      -> Map.empty
-            in  s
-                    { cursorPositions        = mergeLoadedCursorPositions s.dirtyCursorDocIds s.cursorPositions loadedMap
+            in  w
+                    { cursorPositions        = mergeLoadedCursorPositions w.dirtyCursorDocIds w.cursorPositions loadedMap
                     , cursorPositionsLoading = False
                     }
         stAfterLoad <- get
-        for_ stAfterLoad.cursorPendingServerResp $ \ pendingSrv -> do
-            modify (\ s -> s { cursorPendingServerResp = Nothing })
+        for_ (workspaceMaybe stAfterLoad >>= (.cursorPendingServerResp)) $ \ pendingSrv -> do
+            modifyWorkspaceM (\ w -> w { cursorPendingServerResp = Nothing })
             reconcileServerCursorPositions env uid pendingSrv
         stAfter <- get
-        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.docViewModesLoading) $
-            finalizeFullOfflineStoreConvergence env seqNo
+        for_ (workspaceMaybe stAfter) $ \ wsAfter ->
+            when (not wsAfter.offlineStoreLoading && not wsAfter.draftsLoading && not wsAfter.docViewModesLoading) $
+                finalizeFullOfflineStoreConvergence env seqNo
 
 -- | 'DocViewModesLoaded' アクションを処理する: 起動時のユーザー別 Markdown 表示モード記憶一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
 -- 読込完了前に手動オープンされた未操作の Markdown 文書がある場合は記憶値を安全に遅延適用し、
@@ -627,73 +702,83 @@ handleDocViewModesLoaded ::
     -> Effect () () ClientState ClientAction
 handleDocViewModesLoaded env seqNo uid eModes = do
     st <- get
-    when (seqNo == st.authSessionSeq && currentUserId st == Just uid) $ do
-        let loadedMap :: Map DocumentId EditorViewMode
-            loadedMap = case eModes of
-                Right items -> filterDocViewModesForUser uid items
-                Left _      -> Map.empty
+    case st.session of
+        SessionWorkspace mode ws | seqNo == st.device.authSessionSeq && authModeUserId mode == uid -> do
+            let loadedMap :: Map DocumentId EditorViewMode
+                loadedMap = case eModes of
+                    Right items -> filterDocViewModesForUser uid items
+                    Left _      -> Map.empty
 
-            mergedMap :: Map DocumentId EditorViewMode
-            mergedMap = mergeLoadedDocViewModes st.docViewModes loadedMap
+                mergedMap :: Map DocumentId EditorViewMode
+                mergedMap = mergeLoadedDocViewModes ws.docViewModes loadedMap
 
-            isNarrow :: Bool
-            isNarrow = st.isNarrowViewport || st.isCompactViewport
+                isNarrow :: Bool
+                isNarrow = st.device.isNarrowViewport || st.device.isCompactViewport
 
-            mDelayedMode :: Maybe (EditorViewMode, Bool)
-            mDelayedMode = case st.selectedDocument of
-                Just doc
-                    | st.displaySettings.device.rememberDocViewMode
-                        && not (Set.member doc.id st.viewModeTouchedDocIds)
-                        && Map.member doc.id mergedMap ->
-                        Just (resolveDocumentViewMode st.displaySettings isNarrow mergedMap doc.id st.draft.format)
-                _ -> Nothing
+                mDelayedMode :: Maybe (EditorViewMode, Bool)
+                mDelayedMode = case ws.activeEditor of
+                    Just ed
+                        | st.device.displaySettings.device.rememberDocViewMode
+                            && not (Set.member ed.selectedDoc.id ws.viewModeTouchedDocIds)
+                            && Map.member ed.selectedDoc.id mergedMap ->
+                            Just (resolveDocumentViewMode st.device.displaySettings isNarrow mergedMap ed.selectedDoc.id ed.draft.format)
+                    _ -> Nothing
 
-            enteredPreviewWithSearch :: Bool
-            enteredPreviewWithSearch = case mDelayedMode of
-                Just (ModePreview, _) -> st.searchPanel.isOpen
-                _                     -> False
+                enteredPreviewWithSearch :: Bool
+                enteredPreviewWithSearch = case mDelayedMode of
+                    Just (ModePreview, _) -> ws.searchPanel.isOpen
+                    _                     -> False
 
-            leftPreviewWithSearch :: Bool
-            leftPreviewWithSearch = case mDelayedMode of
-                Just (nextMode, _) ->
-                    st.editorViewMode == ModePreview && nextMode /= ModePreview && st.searchPanel.isOpen
-                Nothing -> False
-        modify $ \ s ->
-            let base :: ClientState
-                base = s
-                    { docViewModes        = mergedMap
-                    , docViewModesLoading = False
-                    }
-            in  case mDelayedMode of
-                    Just (nextMode, nextSplitSuppressed) ->
-                        let updated :: ClientState
-                            updated = base
-                                { editorViewMode          = nextMode
-                                , splitFallbackSuppressed = nextSplitSuppressed
-                                , searchPanel             = if nextMode == ModePreview then base.searchPanel { showReplace = False } else base.searchPanel
-                                }
-                        in  if nextMode == ModePreview
-                                then syncPreviewSearchStatus Nothing updated
-                                else updated
-                    Nothing -> base
-        when enteredPreviewWithSearch $ do
-            io_ (env.sendEditorCmd CmdClearSearch)
-            unless (Txt.null st.searchPanel.query) $
-                io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
-        when leftPreviewWithSearch $ do
-            stNow <- get
-            let sp :: SearchPanelState
-                sp = stNow.searchPanel
-            io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
-                { query         = sp.query
-                , replacement   = sp.replacement
-                , caseSensitive = sp.caseSensitive
-                , wholeWord     = sp.wholeWord
-                , useRegex      = sp.useRegex
-                }
-        stAfter <- get
-        when (not stAfter.offlineStoreLoading && not stAfter.draftsLoading && not stAfter.cursorPositionsLoading) $
-            finalizeFullOfflineStoreConvergence env seqNo
+                leftPreviewWithSearch :: Bool
+                leftPreviewWithSearch = case mDelayedMode of
+                    Just (nextMode, _) ->
+                        ws.editorViewMode == ModePreview && nextMode /= ModePreview && ws.searchPanel.isOpen
+                    Nothing -> False
+            modify $ \ s ->
+                let base :: ClientState
+                    base = modifyWorkspace
+                        (\ w -> w
+                            { docViewModes        = mergedMap
+                            , docViewModesLoading = False
+                            }
+                        )
+                        s
+                in  case mDelayedMode of
+                        Just (nextMode, nextSplitSuppressed) ->
+                            let updated :: ClientState
+                                updated = modifyWorkspace
+                                    (\ w -> w
+                                        { editorViewMode          = nextMode
+                                        , splitFallbackSuppressed = nextSplitSuppressed
+                                        , searchPanel             = if nextMode == ModePreview then w.searchPanel { showReplace = False } else w.searchPanel
+                                        }
+                                    )
+                                    base
+                            in  if nextMode == ModePreview
+                                    then syncPreviewSearchStatus Nothing updated
+                                    else updated
+                        Nothing -> base
+            when enteredPreviewWithSearch $ do
+                io_ (env.sendEditorCmd CmdClearSearch)
+                unless (Txt.null ws.searchPanel.query) $
+                    io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+            when leftPreviewWithSearch $ do
+                stNow <- get
+                for_ (workspaceMaybe stNow) $ \ wsNow ->
+                    let sp :: SearchPanelState
+                        sp = wsNow.searchPanel
+                    in  io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
+                            { query         = sp.query
+                            , replacement   = sp.replacement
+                            , caseSensitive = sp.caseSensitive
+                            , wholeWord     = sp.wholeWord
+                            , useRegex      = sp.useRegex
+                            }
+            stAfter <- get
+            for_ (workspaceMaybe stAfter) $ \ wsAfter ->
+                when (not wsAfter.offlineStoreLoading && not wsAfter.draftsLoading && not wsAfter.cursorPositionsLoading) $
+                    finalizeFullOfflineStoreConvergence env seqNo
+        _ -> pure ()
 
 -- | 'CachedDocumentLoaded' アクションを処理する: IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
 handleCachedDocumentLoaded ::
@@ -706,74 +791,82 @@ handleCachedDocumentLoaded ::
     -> Effect () () ClientState ClientAction
 handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
     st <- get
-    when (seqNo == st.authSessionSeq && st.openingDocumentId == Just docId) $
-        let mPending :: Maybe PendingSyncSave
-            mPending = Map.lookup docId st.pendingSaves
+    case st.session of
+        SessionWorkspace mode ws | seqNo == st.device.authSessionSeq && ws.openingDocumentId == Just docId ->
+            let uid :: UserId
+                uid = authModeUserId mode
 
-            mHistoryMode :: Maybe HistoryMode
-            mHistoryMode = st.routing.openingHistoryMode
+                mPending :: Maybe PendingSyncSave
+                mPending = Map.lookup docId ws.pendingSaves
 
-            wasDeepLink :: Bool
-            wasDeepLink = st.routing.openingFromDeepLink
-        in  case (currentUserId st, eCached) of
-                (Just uid, Right (Just cached)) | cached.ownerId == uid -> do
-                    let effectiveDoc :: Document
-                        effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
-                    modify $ \ s ->
-                        let withLru :: ClientState
-                            withLru = insertCachedDocWithLru (cached { document = effectiveDoc }) s
+                mHistoryMode :: Maybe HistoryMode
+                mHistoryMode = st.device.routing.openingHistoryMode
 
-                            opened :: ClientState
-                            opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) withLru
-                        in  if isAutoOpen
-                                then opened
-                                else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
-                    for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
-                    syncEditorForOpen env False
-                    schedulePostOpenIdleHydration env
-                (Just uid, _) | Just ps <- mPending, ps.ownerId == uid -> do
-                    let fallbackDoc :: Document
-                        fallbackDoc = documentFromPendingSave ps
-                    modify $ \ s ->
-                        let opened :: ClientState
-                            opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
-                        in  if isAutoOpen
-                                then opened
-                                else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
-                    for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument fallbackDoc.id))
-                    syncEditorForOpen env False
-                    schedulePostOpenIdleHydration env
-                _ -> case mFallbackErr of
-                    Just apiErr -> do
-                        modify (applyDocumentLoaded env.messages docId (Left apiErr))
-                        if wasDeepLink
-                            then reconcileFailedDeepLinkRoute env
-                            else syncEditorFromCurrentState env False
-                    Nothing -> do
-                        let errDetail :: Text
-                            errDetail = case eCached of
-                                Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
-                                Right _
-                                    | wasDeepLink -> env.messages.errDeepLinkOfflineUnavailable
-                                    | otherwise   -> env.messages.errNotFoundMessage
-                        modify $ \ s -> s
-                            { openingDocumentId   = Nothing
-                            , autoOpeningDraftId  = Nothing
-                            , routing = s.routing
-                                { openingHistoryMode  = Nothing
-                                , openingFromDeepLink = False
-                                }
-                            , savedSearch = s.savedSearch { pendingSearchJump   = Nothing }
-                            , mobilePane          = if isAutoOpen || wasDeepLink then PaneList else s.mobilePane
-                            , lastError           =
-                                if isAutoOpen
-                                    then s.lastError
-                                    else Just errDetail
-                            }
-                        when wasDeepLink $ do
-                            for_ (currentUserId st) $ \ uid ->
-                                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
-                            reconcileFailedDeepLinkRoute env
+                wasDeepLink :: Bool
+                wasDeepLink = st.device.routing.openingFromDeepLink
+            in  case eCached of
+                    Right (Just cached) | cached.ownerId == uid -> do
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
+                        modify $ \ s ->
+                            let withLru :: ClientState
+                                withLru = insertCachedDocWithLru (cached { document = effectiveDoc }) s
+
+                                opened :: ClientState
+                                opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) withLru
+                            in  if isAutoOpen
+                                    then opened
+                                    else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
+                        for_ mHistoryMode (\ histMode -> syncBrowserUrl env histMode (RouteDocument effectiveDoc.id))
+                        syncEditorForOpen env False
+                        schedulePostOpenIdleHydration env
+                    _ | Just ps <- mPending, ps.ownerId == uid -> do
+                        let fallbackDoc :: Document
+                            fallbackDoc = documentFromPendingSave ps
+                        modify $ \ s ->
+                            let opened :: ClientState
+                                opened = applyDocumentLoaded env.messages docId (Right fallbackDoc) s
+                            in  if isAutoOpen
+                                    then opened
+                                    else setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
+                        for_ mHistoryMode (\ histMode -> syncBrowserUrl env histMode (RouteDocument fallbackDoc.id))
+                        syncEditorForOpen env False
+                        schedulePostOpenIdleHydration env
+                    _ -> case mFallbackErr of
+                        Just apiErr -> do
+                            modify (applyDocumentLoaded env.messages docId (Left apiErr))
+                            if wasDeepLink
+                                then reconcileFailedDeepLinkRoute env
+                                else syncEditorFromCurrentState env False
+                        Nothing -> do
+                            let errDetail :: Text
+                                errDetail = case eCached of
+                                    Left dbErr -> env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")"
+                                    Right _
+                                        | wasDeepLink -> env.messages.errDeepLinkOfflineUnavailable
+                                        | otherwise   -> env.messages.errNotFoundMessage
+                            modifyWorkspaceWithDeviceM $ \ d w ->
+                                ( d
+                                    { routing = d.routing
+                                        { openingHistoryMode  = Nothing
+                                        , openingFromDeepLink = False
+                                        }
+                                    , lastError =
+                                        if isAutoOpen
+                                            then d.lastError
+                                            else Just errDetail
+                                    }
+                                , w
+                                    { openingDocumentId  = Nothing
+                                    , autoOpeningDraftId = Nothing
+                                    , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
+                                    , mobilePane         = if isAutoOpen || wasDeepLink then PaneList else w.mobilePane
+                                    }
+                                )
+                            when wasDeepLink $ do
+                                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just uid) (Just docId))
+                                reconcileFailedDeepLinkRoute env
+        _ -> pure ()
 
 -- | 'OfflineWriteChecked' アクションを処理する: IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知 (認証世代, 対象文書 ID, 結果)
 handleOfflineWriteChecked ::
@@ -784,19 +877,23 @@ handleOfflineWriteChecked ::
     -> Effect () () ClientState ClientAction
 handleOfflineWriteChecked env seqNo mDocId eRes = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eRes of
+    when (seqNo == st.device.authSessionSeq) $ case eRes of
         Right () ->
-            modify $ \ s -> s
-                { pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                , failedOfflineWriteDocIds = maybe s.failedOfflineWriteDocIds (`Set.delete` s.failedOfflineWriteDocIds) mDocId
+            modifyWorkspaceM $ \ w -> w
+                { pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                , failedOfflineWriteDocIds = maybe w.failedOfflineWriteDocIds (`Set.delete` w.failedOfflineWriteDocIds) mDocId
                 }
         Left errMsg ->
-            modify $ \ s -> s
-                { pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                , failedOfflineWriteDocIds = maybe s.failedOfflineWriteDocIds (`Set.insert` s.failedOfflineWriteDocIds) mDocId
-                , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
-                , statusNotice             = Nothing
-                }
+            modifyWorkspaceWithDeviceM $ \ d w ->
+                ( d
+                    { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                    , statusNotice = Nothing
+                    }
+                , w
+                    { pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                    , failedOfflineWriteDocIds = maybe w.failedOfflineWriteDocIds (`Set.insert` w.failedOfflineWriteDocIds) mDocId
+                    }
+                )
 
 -- | 'PendingSavePersisted' アクションを処理する: オフライン保存キュー項目の IndexedDB 書き込み完了と @queuedAt@ 基準時刻同期 (認証世代, 文書 ID, 確定 queuedAt, pending_saves 結果, cached_docs 結果)
 handlePendingSavePersisted ::
@@ -809,21 +906,25 @@ handlePendingSavePersisted ::
     -> Effect () () ClientState ClientAction
 handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eWrite of
+    when (seqNo == st.device.authSessionSeq) $ case eWrite of
         Right () -> do
-            modify $ \ s -> s
-                { pendingSaves             = Map.adjust (\ ps -> ps { queuedAt = persistedAt }) docId s.pendingSaves
-                , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-                , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
-                , lastError                = case eCache of
-                    Left cacheErr -> Just (env.messages.errOfflinePersistPrefix <> " (" <> cacheErr <> ")")
-                    Right ()      -> s.lastError
-                }
+            modifyWorkspaceWithDeviceM $ \ d w ->
+                ( d
+                    { lastError = case eCache of
+                        Left cacheErr -> Just (env.messages.errOfflinePersistPrefix <> " (" <> cacheErr <> ")")
+                        Right ()      -> d.lastError
+                    }
+                , w
+                    { pendingSaves             = Map.adjust (\ ps -> ps { queuedAt = persistedAt }) docId w.pendingSaves
+                    , pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                    , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
+                    , pendingSaveRollbacks     = Map.delete docId w.pendingSaveRollbacks
+                    }
+                )
             stAfter <- get
-            case stAfter.pendingNavAfterSave of
+            case workspaceMaybe stAfter >>= (.pendingNavAfterSave) of
                 Just (navDocId, nav) | navDocId == docId -> do
-                    modify (\ s -> s { pendingNavAfterSave = Nothing })
+                    modifyWorkspaceM (\ w -> w { pendingNavAfterSave = Nothing })
                     if isCurrentDocumentDirty stAfter
                         then abortPendingNavHandle env (Just nav)
                         else case nav of
@@ -833,62 +934,65 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
                 _ -> pure ()
         Left errMsg -> do
             stFail <- get
-            abortPendingNavHandle env (fmap snd stFail.pendingNavAfterSave)
+            abortPendingNavHandle env (fmap snd (workspaceMaybe stFail >>= (.pendingNavAfterSave)))
             modify $ \ s ->
-                let mRollback :: Maybe (Document, Maybe PendingSyncSave)
-                    mRollback = Map.lookup docId s.pendingSaveRollbacks
-
-                    isSelected :: Bool
-                    isSelected = fmap (.id) s.selectedDocument == Just docId
-
-                    restoredPending :: Map DocumentId PendingSyncSave
-                    restoredPending = case mRollback of
-                        Just (_, Just prevPs) -> Map.insert docId prevPs s.pendingSaves
-                        _                     -> Map.delete docId s.pendingSaves
-
-                    restoredSelected :: Maybe Document
-                    restoredSelected = case (isSelected, mRollback) of
-                        (True, Just (prevDoc, _)) -> Just prevDoc
-                        _                         -> s.selectedDocument
-
-                    restoredCached :: Map DocumentId CachedDocument
-                    restoredCached = case mRollback of
-                        Just (prevDoc, _) -> Map.adjust (\ cd -> cd { document = prevDoc }) docId s.cachedDocuments
-                        Nothing           -> s.cachedDocuments
-
-                    restoredCachedSummaries :: Map DocumentId CachedDocumentSummary
-                    restoredCachedSummaries = case mRollback of
-                        Just (prevDoc, _) -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (toDocumentSummary prevDoc) cs.cachedAt) docId s.cachedDocSummaries
-                        Nothing           -> s.cachedDocSummaries
-
-                    restoredDocSummaries :: [DocumentSummary]
-                    restoredDocSummaries = case mRollback of
-                        Just (prevDoc, _) ->
-                            let prevSum :: DocumentSummary
-                                prevSum = toDocumentSummary prevDoc
-                            in  sortDocumentSummaries s.filterState.sortOrder
-                                    (map (\ item -> if item.id == docId then prevSum else item) s.documentSummaries)
-                        Nothing -> s.documentSummaries
+                let isSelected :: Bool
+                    isSelected = selectedDocId s == Just docId
 
                     baseRolled :: ClientState
-                    baseRolled = s
-                        { selectedDocument         = restoredSelected
-                        , documentSummaries        = restoredDocSummaries
-                        , cachedDocuments          = restoredCached
-                        , cachedDocSummaries       = restoredCachedSummaries
-                        , pendingSaves             = restoredPending
-                        , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
-                        , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                        , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
-                        , pendingNavAfterSave      = Nothing
-                        , savedSearch = s.savedSearch { pendingSearchJump        = Nothing }
-                        , diffBeforeSave           =
-                            if isSelected
-                                then closeDiffBeforeSaveState s.diffBeforeSave
-                                else s.diffBeforeSave
-                        , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
-                        , statusNotice             = Nothing
-                        }
+                    baseRolled = modifyWorkspaceWithDevice
+                        (\ d w ->
+                            let mRollback :: Maybe (Document, Maybe PendingSyncSave)
+                                mRollback = Map.lookup docId w.pendingSaveRollbacks
+
+                                restoredPending :: Map DocumentId PendingSyncSave
+                                restoredPending = case mRollback of
+                                    Just (_, Just prevPs) -> Map.insert docId prevPs w.pendingSaves
+                                    _                     -> Map.delete docId w.pendingSaves
+
+                                restoredEditor :: Maybe ActiveEditor
+                                restoredEditor = case (isSelected, mRollback) of
+                                    (True, Just (prevDoc, _)) -> fmap (\ ed -> ed { selectedDoc = prevDoc }) w.activeEditor
+                                    _                         -> w.activeEditor
+
+                                restoredCached :: LruCache DocumentId CachedDocument
+                                restoredCached = case mRollback of
+                                    Just (prevDoc, _) -> lruAdjust (\ cd -> cd { document = prevDoc }) docId w.cachedDocLru
+                                    Nothing           -> w.cachedDocLru
+
+                                restoredCachedSummaries :: Map DocumentId CachedDocumentSummary
+                                restoredCachedSummaries = case mRollback of
+                                    Just (prevDoc, _) -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (toDocumentSummary prevDoc) cs.cachedAt) docId w.cachedDocSummaries
+                                    Nothing           -> w.cachedDocSummaries
+
+                                restoredDocSummaries :: [DocumentSummary]
+                                restoredDocSummaries = case mRollback of
+                                    Just (prevDoc, _) ->
+                                        let prevSum :: DocumentSummary
+                                            prevSum = toDocumentSummary prevDoc
+                                        in  sortDocumentSummaries w.filterState.sortOrder
+                                                (map (\ item -> if item.id == docId then prevSum else item) w.documentSummaries)
+                                    Nothing -> w.documentSummaries
+                            in  ( d
+                                    { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                                    , statusNotice = Nothing
+                                    }
+                                , w
+                                    { activeEditor             = restoredEditor
+                                    , documentSummaries        = restoredDocSummaries
+                                    , cachedDocLru             = restoredCached
+                                    , cachedDocSummaries       = restoredCachedSummaries
+                                    , pendingSaves             = restoredPending
+                                    , pendingSaveRollbacks     = Map.delete docId w.pendingSaveRollbacks
+                                    , pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                                    , failedOfflineWriteDocIds = Set.insert docId w.failedOfflineWriteDocIds
+                                    , pendingNavAfterSave      = Nothing
+                                    , savedSearch              = w.savedSearch { pendingSearchJump = Nothing }
+                                    }
+                                )
+                        )
+                        s
+                        & (if isSelected then closeDiffBeforeSaveModal else id)
                 in  if isSelected
                         then syncAllDirtyFlags baseRolled
                         else baseRolled
@@ -897,10 +1001,10 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
 handleCachedDocWriteChecked :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
 handleCachedDocWriteChecked env seqNo eRes = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eRes of
+    when (seqNo == st.device.authSessionSeq) $ case eRes of
         Right () -> pure ()
         Left errMsg ->
-            modify $ \ s -> s
+            modifyDeviceM $ \ d -> d
                 { lastError = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
                 }
 
@@ -909,281 +1013,300 @@ handleTriggerSyncQueue :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSyncQueue env = do
     st0 <- get
     unless (isSwrPending st0) $ do
-        modify $ \ s -> s
+        modifyWorkspaceM $ \ w -> w
             { syncSkippedDocIds = Set.empty
             , syncRetryAttempt  = 0
-            , syncRetrySeq      = nextReqSeq s.syncRetrySeq
+            , syncRetrySeq      = nextReqSeq w.syncRetrySeq
             }
         st <- get
-        case st.authState of
-            AuthOfflineCached{} ->
+        case st.session of
+            SessionWorkspace ModeOffline{} _ ->
                 triggerRevalidateOfflineAuth env True
-            _ ->
-                if st.networkStatus == NetworkOffline
+            SessionWorkspace _ ws ->
+                if st.device.networkStatus == NetworkOffline
                     then io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                     else do
-                        case st.connectionStatus of
+                        case st.device.connectionStatus of
                             ConnError{} -> io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                             _           -> pure ()
                         triggerSyncNext env
-                        when (st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
+                        when (ws.prefsSync.prefsLocalLoaded || ws.prefsSync.prefsDirty || not (Set.null ws.dirtyCursorDocIds)) $
                             triggerPreferencesAndCursorsSync env
+            _ -> pure ()
 
 -- | 'SyncLockAcquired' アクションを処理する: タブ間排他同期ロックの取得結果 (認証世代, 取得成功か)
 handleSyncLockAcquired :: ClientEnv -> SessionSeq -> Bool -> Effect () () ClientState ClientAction
 handleSyncLockAcquired env seqNo acquired = do
     st <- get
-    if seqNo == st.authSessionSeq
-        then do
+    case st.session of
+        SessionWorkspace _ ws | seqNo == st.device.authSessionSeq -> do
             let shouldRetry :: Bool
-                shouldRetry = not acquired && st.retrySyncAfterLockFail
-            modify $ \ s -> s
-                { syncLockRequesting     = False
-                , syncLockHeld           = acquired
-                , retrySyncAfterLockFail = False
+                shouldRetry = not acquired && shouldRetrySyncAfterLockFail ws.syncLockState
+            modifyWorkspaceM $ \ w -> w
+                { syncLockState = if acquired then SyncLockHeld else SyncLockFree
                 }
             if acquired
                 then executeSyncNextItem env
                 else when shouldRetry (triggerSyncNext env)
-        else when acquired (io_ env.offlineStore.releaseSyncLock)
+        _ -> when acquired (io_ env.offlineStore.releaseSyncLock)
 
 -- | 'TabEventReceived' アクションを処理する: 他タブからの @BroadcastChannel@ 同期イベント受信
 handleTabEventReceived :: ClientEnv -> TabSyncEvent -> Effect () () ClientState ClientAction
 handleTabEventReceived env ev = do
     st <- get
     let authSeq :: SessionSeq
-        authSeq = st.authSessionSeq
-    case (currentUserId st, ev) of
-        (Just curUid, TabAuthStateChanged mNextUid)
-            | mNextUid /= Just curUid ->
-                handleAuthUserMismatch env
-        (Just uid, TabDocSaved evUid mOldId newDocId _rev) | uid == evUid -> do
-            let matchSelected :: Bool
-                matchSelected = case st.selectedDocument of
-                    Just selDoc -> selDoc.id == newDocId || mOldId == Just selDoc.id
-                    Nothing     -> False
+        authSeq = st.device.authSessionSeq
+    case st.session of
+        SessionWorkspace mode ws ->
+            let curUid :: UserId
+                curUid = authModeUserId mode
+            in  case ev of
+                    TabAuthStateChanged mNextUid
+                        | mNextUid /= Just curUid ->
+                            handleAuthUserMismatch env
+                    TabDocSaved evUid mOldId newDocId _rev | curUid == evUid -> do
+                        let matchSelected :: Bool
+                            matchSelected = case selectedDocId st of
+                                Just selId -> selId == newDocId || mOldId == Just selId
+                                Nothing    -> False
 
-                promotedSelected :: Bool
-                promotedSelected = case (mOldId, st.selectedDocument) of
-                    (Just oldId, Just selDoc) -> selDoc.id == oldId && oldId /= newDocId
-                    _                         -> False
+                            promotedSelected :: Bool
+                            promotedSelected = case (mOldId, selectedDocId st) of
+                                (Just oldId, Just selId) -> selId == oldId && oldId /= newDocId
+                                _                        -> False
 
-                isDirtySelected :: Bool
-                isDirtySelected = matchSelected && isCurrentDocumentDirty st
-            modify $ \ s ->
-                let promotedDoc :: Maybe Document
-                    promotedDoc = case (promotedSelected, s.selectedDocument) of
-                        (True, Just selDoc) -> Just (withDocumentSummary (\ sm -> sm { id = newDocId }) selDoc)
-                        _                   -> s.selectedDocument
+                            isDirtySelected :: Bool
+                            isDirtySelected = matchSelected && isCurrentDocumentDirty st
+                        modify $ \ s -> modifyWorkspace
+                            (\ w ->
+                                let promotedEditor :: Maybe ActiveEditor
+                                    promotedEditor =
+                                        if promotedSelected
+                                            then fmap (\ ed -> ed { selectedDoc = withDocumentSummary (\ sm -> sm { id = newDocId }) ed.selectedDoc }) w.activeEditor
+                                            else w.activeEditor
 
-                    nextStoredDrafts :: Map DocumentId StoredDraft
-                    nextStoredDrafts = case mOldId of
-                        Just oldId | oldId /= newDocId ->
-                            case Map.lookup oldId s.storedDrafts of
-                                Just oldSd | promotedSelected && isDirtySelected ->
-                                    let migrated :: StoredDraft
-                                        migrated = StoredDraft newDocId oldSd.ownerId oldSd.titleInput oldSd.body oldSd.format oldSd.folderInput oldSd.tagsInput oldSd.baseUpdatedAt oldSd.savedAt
-                                    in  Map.insert newDocId migrated (Map.delete oldId s.storedDrafts)
-                                _ -> Map.delete oldId s.storedDrafts
-                        _ -> s.storedDrafts
-                in  s
-                        { selectedDocument         = promotedDoc
-                        , storedDrafts             = nextStoredDrafts
-                        , cursorPositions          = maybe s.cursorPositions (\ oldId -> renameCursorPositionInMap uid oldId newDocId s.cursorPositions) mOldId
-                        , dirtyCursorDocIds        = maybe s.dirtyCursorDocIds (\ oldId -> renameDocIdInSet oldId newDocId s.dirtyCursorDocIds) mOldId
-                        , cursorTouchedInSession   = maybe s.cursorTouchedInSession (\ oldId -> renameDocIdInSet oldId newDocId s.cursorTouchedInSession) mOldId
-                        , cursorNeedsStamp         = maybe s.cursorNeedsStamp (\ oldId -> renameDocIdInSet oldId newDocId s.cursorNeedsStamp) mOldId
-                        , docViewModes             = maybe s.docViewModes (\ oldId -> renameDocViewModeInMap oldId newDocId s.docViewModes) mOldId
-                        , viewModeTouchedDocIds    = maybe s.viewModeTouchedDocIds (\ oldId -> renameDocIdInSet oldId newDocId s.viewModeTouchedDocIds) mOldId
-                        , writingStats = s.writingStats { writingGoals             = maybe s.writingStats.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId s.writingStats.writingGoals) mOldId }
-                        , quickPalette = s.quickPalette { recentDocIds             = maybe s.quickPalette.recentDocIds (\ oldId -> renameMruItem oldId newDocId s.quickPalette.recentDocIds) mOldId }
-                        , cachedDocuments          = maybe id Map.delete mOldId s.cachedDocuments
-                        , cachedDocSummaries       = maybe id Map.delete mOldId s.cachedDocSummaries
-                        , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaves)
-                        , syncSkippedDocIds        = maybe id Set.delete mOldId (Set.delete newDocId s.syncSkippedDocIds)
-                        , syncConflicts            = maybe id Map.delete mOldId (Map.delete newDocId s.syncConflicts)
-                        , failedOfflineWriteDocIds = maybe id Set.delete mOldId (Set.delete newDocId s.failedOfflineWriteDocIds)
-                        , pendingSaveRollbacks     = maybe id Map.delete mOldId (Map.delete newDocId s.pendingSaveRollbacks)
-                        , conflictWriteRollbacks   = maybe id Map.delete mOldId (Map.delete newDocId s.conflictWriteRollbacks)
-                        }
-                        & (if isDirtySelected then setStickyNotice env.messages.noticeOtherTabUpdated else id)
-            for_ mOldId $ \ oldId ->
-                io_ $ do
-                    env.offlineStore.renameCursorPosition uid oldId newDocId
-                    env.offlineStore.renameDocViewMode uid oldId newDocId
-                    when (oldId /= newDocId) $
-                        env.offlineStore.promotePwaLastOpenedDoc (toText st.routing.appBasePath) uid oldId newDocId
-            when promotedSelected $
-                for_ mOldId $ \ oldId -> do
-                    io_ (env.sendEditorCmd (CmdRenameDocumentId (toText oldId) (toText newDocId)))
-                    io_ (env.draftStorage.deleteStoredDraft uid oldId)
-                    stAfterPromote <- get
-                    when (isShowingDocumentUrl stAfterPromote) $
-                        syncBrowserUrl env HistoryReplace (RouteDocument newDocId)
-                    when isDirtySelected (syncLocalDraftForCurrentState env)
-            when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
-                when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
-                    withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
-                when (isNothing st.savingDocument && isNothing st.syncingDocId) (reloadDocumentsForCurrentFilter env)
-        (Just uid, TabDocPinned evUid docId nextPinned) | uid == evUid ->
-            modify (applyPinFlagToState docId nextPinned)
-        (Just uid, TabDocDeleted evUid docId deleteKind) | uid == evUid -> do
-            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
-            let matchSelected :: Bool
-                matchSelected = fmap (.id) st.selectedDocument == Just docId
+                                    nextStoredDrafts :: Map DocumentId StoredDraft
+                                    nextStoredDrafts = case mOldId of
+                                        Just oldId | oldId /= newDocId ->
+                                            case Map.lookup oldId w.storedDrafts of
+                                                Just oldSd | promotedSelected && isDirtySelected ->
+                                                    let migrated :: StoredDraft
+                                                        migrated = StoredDraft newDocId oldSd.ownerId oldSd.titleInput oldSd.body oldSd.format oldSd.folderInput oldSd.tagsInput oldSd.baseUpdatedAt oldSd.savedAt
+                                                    in  Map.insert newDocId migrated (Map.delete oldId w.storedDrafts)
+                                                _ -> Map.delete oldId w.storedDrafts
+                                        _ -> w.storedDrafts
+                                in  w
+                                        { activeEditor             = promotedEditor
+                                        , storedDrafts             = nextStoredDrafts
+                                        , cursorPositions          = maybe w.cursorPositions (\ oldId -> renameCursorPositionInMap curUid oldId newDocId w.cursorPositions) mOldId
+                                        , dirtyCursorDocIds        = maybe w.dirtyCursorDocIds (\ oldId -> renameDocIdInSet oldId newDocId w.dirtyCursorDocIds) mOldId
+                                        , cursorTouchedInSession   = maybe w.cursorTouchedInSession (\ oldId -> renameDocIdInSet oldId newDocId w.cursorTouchedInSession) mOldId
+                                        , cursorNeedsStamp         = maybe w.cursorNeedsStamp (\ oldId -> renameDocIdInSet oldId newDocId w.cursorNeedsStamp) mOldId
+                                        , docViewModes             = maybe w.docViewModes (\ oldId -> renameDocViewModeInMap oldId newDocId w.docViewModes) mOldId
+                                        , viewModeTouchedDocIds    = maybe w.viewModeTouchedDocIds (\ oldId -> renameDocIdInSet oldId newDocId w.viewModeTouchedDocIds) mOldId
+                                        , writingStats             = w.writingStats { writingGoals = maybe w.writingStats.writingGoals (\ oldId -> renameWritingGoalInMap oldId newDocId w.writingStats.writingGoals) mOldId }
+                                        , quickPalette             = w.quickPalette { recentDocIds = maybe w.quickPalette.recentDocIds (\ oldId -> renameMruItem oldId newDocId w.quickPalette.recentDocIds) mOldId }
+                                        , cachedDocLru             = maybe id lruDelete mOldId w.cachedDocLru
+                                        , cachedDocSummaries       = maybe id Map.delete mOldId w.cachedDocSummaries
+                                        , pendingSaves             = maybe id Map.delete mOldId (Map.delete newDocId w.pendingSaves)
+                                        , syncSkippedDocIds        = maybe id Set.delete mOldId (Set.delete newDocId w.syncSkippedDocIds)
+                                        , syncConflicts            = maybe id Map.delete mOldId (Map.delete newDocId w.syncConflicts)
+                                        , failedOfflineWriteDocIds = maybe id Set.delete mOldId (Set.delete newDocId w.failedOfflineWriteDocIds)
+                                        , pendingSaveRollbacks     = maybe id Map.delete mOldId (Map.delete newDocId w.pendingSaveRollbacks)
+                                        , conflictWriteRollbacks   = maybe id Map.delete mOldId (Map.delete newDocId w.conflictWriteRollbacks)
+                                        }
+                            )
+                            s
+                            & (if isDirtySelected then setStickyNotice env.messages.noticeOtherTabUpdated else id)
+                        for_ mOldId $ \ oldId ->
+                            io_ $ do
+                                env.offlineStore.renameCursorPosition curUid oldId newDocId
+                                env.offlineStore.renameDocViewMode curUid oldId newDocId
+                                when (oldId /= newDocId) $
+                                    env.offlineStore.promotePwaLastOpenedDoc (toText st.device.routing.appBasePath) curUid oldId newDocId
+                        when promotedSelected $
+                            for_ mOldId $ \ oldId -> do
+                                io_ (env.sendEditorCmd (CmdRenameDocumentId (toText oldId) (toText newDocId)))
+                                io_ (env.draftStorage.deleteStoredDraft curUid oldId)
+                                stAfterPromote <- get
+                                when (isShowingDocumentUrl stAfterPromote) $
+                                    syncBrowserUrl env HistoryReplace (RouteDocument newDocId)
+                                when isDirtySelected (syncLocalDraftForCurrentState env)
+                        when (st.device.networkStatus == NetworkOnline && isJust (authModeSession mode)) $ do
+                            when (matchSelected && not isDirtySelected && isNothing ws.activeSave) $
+                                withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
+                            when (isNothing ws.activeSave && isNothing ws.syncingDocId) (reloadDocumentsForCurrentFilter env)
+                    TabDocPinned evUid docId nextPinned | curUid == evUid ->
+                        modify (applyPinFlagToState docId nextPinned)
+                    TabDocDeleted evUid docId deleteKind | curUid == evUid -> do
+                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just curUid) (Just docId))
+                        let matchSelected :: Bool
+                            matchSelected = selectedDocId st == Just docId
 
-                isDirtySelected :: Bool
-                isDirtySelected = matchSelected && isCurrentDocumentDirty st
+                            isDirtySelected :: Bool
+                            isDirtySelected = matchSelected && isCurrentDocumentDirty st
 
-                isPermanent :: Bool
-                isPermanent = case deleteKind of
-                    TabPermanentDelete -> True
-                    TabSoftDelete{}    -> False
+                            isPermanent :: Bool
+                            isPermanent = case deleteKind of
+                                TabPermanentDelete -> True
+                                TabSoftDelete{}    -> False
 
-                shouldClearLocalSelected :: Bool
-                shouldClearLocalSelected =
-                    isPermanent
-                        && matchSelected
-                        && not isDirtySelected
-                        && (isLocalDocumentId docId || st.networkStatus == NetworkOffline || isNothing (currentAuthSession st))
+                            isOfflineAuth :: Bool
+                            isOfflineAuth = st.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)
 
-                becameTrashedOffline :: Bool
-                becameTrashedOffline =
-                    not shouldClearLocalSelected
-                        && matchSelected
-                        && not isDirtySelected
-                        && (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st))
-                        && case (deleteKind, st.selectedDocument) of
-                            (TabSoftDelete (Just _), Just selDoc) -> isNothing selDoc.deletedAt
-                            _                                     -> False
+                            shouldClearLocalSelected :: Bool
+                            shouldClearLocalSelected =
+                                isPermanent
+                                    && matchSelected
+                                    && not isDirtySelected
+                                    && (isLocalDocumentId docId || isOfflineAuth)
 
-                markSummaryTrashed :: Maybe UTCTime -> DocumentSummary -> DocumentSummary
-                markSummaryTrashed mTs ds = case (mTs, ds.lifecycle) of
-                    (Just ts, _)            -> ds { lifecycle = DocTrashed ts }
-                    (Nothing, DocTrashed _) -> ds
-                    (Nothing, DocActive _)  -> ds { lifecycle = DocActive False }
+                            becameTrashedOffline :: Bool
+                            becameTrashedOffline =
+                                not shouldClearLocalSelected
+                                    && matchSelected
+                                    && not isDirtySelected
+                                    && isOfflineAuth
+                                    && case (deleteKind, ws.activeEditor) of
+                                        (TabSoftDelete (Just _), Just ed) -> isNothing ed.selectedDoc.deletedAt
+                                        _                                 -> False
 
-                markDocTrashed :: Maybe UTCTime -> Document -> Document
-                markDocTrashed mTs = withDocumentSummary (markSummaryTrashed mTs)
-            modify $ \ s ->
-                let nextCachedDocs :: Map DocumentId CachedDocument
-                    nextCachedDocs = case deleteKind of
-                        TabPermanentDelete -> Map.delete docId s.cachedDocuments
-                        TabSoftDelete mTs  -> Map.adjust (\ cd -> cd { document = markDocTrashed mTs cd.document }) docId s.cachedDocuments
+                            markSummaryTrashed :: Maybe UTCTime -> DocumentSummary -> DocumentSummary
+                            markSummaryTrashed mTs ds = case (mTs, ds.lifecycle) of
+                                (Just ts, _)            -> ds { lifecycle = DocTrashed ts }
+                                (Nothing, DocTrashed _) -> ds
+                                (Nothing, DocActive _)  -> ds { lifecycle = DocActive False }
 
-                    nextCachedSummaries :: Map DocumentId CachedDocumentSummary
-                    nextCachedSummaries = case deleteKind of
-                        TabPermanentDelete -> Map.delete docId s.cachedDocSummaries
-                        TabSoftDelete mTs  -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (markSummaryTrashed mTs cs.summary) cs.cachedAt) docId s.cachedDocSummaries
+                            markDocTrashed :: Maybe UTCTime -> Document -> Document
+                            markDocTrashed mTs = withDocumentSummary (markSummaryTrashed mTs)
+                        modify $ \ s ->
+                            let nextBulkSelectedIds :: Set DocumentId
+                                nextBulkSelectedIds = Set.delete docId (withWorkspaceOr Set.empty (.bulkOrganize.selectedDocIds) s)
 
-                    nextSelectedDoc :: Maybe Document
-                    nextSelectedDoc
-                        | shouldClearLocalSelected = Nothing
-                        | matchSelected && not isDirtySelected = case deleteKind of
-                            TabSoftDelete mTs | st.networkStatus == NetworkOffline || isNothing (currentAuthSession st) ->
-                                fmap (markDocTrashed mTs) s.selectedDocument
-                            _ -> s.selectedDocument
-                        | otherwise = s.selectedDocument
+                                base :: ClientState
+                                base = clearBulkConfirmIfEmpty nextBulkSelectedIds
+                                    $ clearConfirmForDocIds isPermanent (Set.singleton docId)
+                                    $ modifyWorkspaceWithDevice
+                                        (\ d w ->
+                                            let nextCachedDocs :: LruCache DocumentId CachedDocument
+                                                nextCachedDocs = case deleteKind of
+                                                    TabPermanentDelete -> lruDelete docId w.cachedDocLru
+                                                    TabSoftDelete mTs  -> lruAdjust (\ cd -> cd { document = markDocTrashed mTs cd.document }) docId w.cachedDocLru
 
-                    nextBulkSelectedIds :: Set DocumentId
-                    nextBulkSelectedIds = Set.delete docId s.bulkOrganize.selectedDocIds
+                                                nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+                                                nextCachedSummaries = case deleteKind of
+                                                    TabPermanentDelete -> Map.delete docId w.cachedDocSummaries
+                                                    TabSoftDelete mTs  -> Map.adjust (\ cs -> CachedDocumentSummary cs.ownerId (markSummaryTrashed mTs cs.summary) cs.cachedAt) docId w.cachedDocSummaries
 
-                    nextBulkOrganize :: BulkOrganizeState
-                    nextBulkOrganize = s.bulkOrganize
-                        { selectedDocIds             = nextBulkSelectedIds
-                        , confirmBulkPermanentDelete = s.bulkOrganize.confirmBulkPermanentDelete && not (Set.null nextBulkSelectedIds)
-                        }
+                                                nextEditor :: Maybe ActiveEditor
+                                                nextEditor
+                                                    | shouldClearLocalSelected = Nothing
+                                                    | matchSelected && not isDirtySelected = case deleteKind of
+                                                        TabSoftDelete mTs | isOfflineAuth ->
+                                                            fmap (\ ed -> ed { selectedDoc = markDocTrashed mTs ed.selectedDoc }) w.activeEditor
+                                                        _ -> w.activeEditor
+                                                    | otherwise = w.activeEditor
 
-                    base :: ClientState
-                    base = (if shouldClearLocalSelected then clearDirtyFlags else id) s
-                        { bulkTrash = s.bulkTrash { confirmSoftDelete        = if s.bulkTrash.confirmSoftDelete == Just docId then Nothing else s.bulkTrash.confirmSoftDelete }
-                        , confirmPermanentDelete   = if isPermanent && s.confirmPermanentDelete == Just docId then Nothing else s.confirmPermanentDelete
-                        , bulkOrganize             = nextBulkOrganize
-                        , pendingSaves             = Map.delete docId s.pendingSaves
-                        , syncSkippedDocIds        = Set.delete docId s.syncSkippedDocIds
-                        , syncConflicts            = if isPermanent then Map.delete docId s.syncConflicts else s.syncConflicts
-                        , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-                        , pendingSaveRollbacks     = Map.delete docId s.pendingSaveRollbacks
-                        , conflictWriteRollbacks   = if isPermanent then Map.delete docId s.conflictWriteRollbacks else s.conflictWriteRollbacks
-                        , storedDrafts             = if isDirtySelected then s.storedDrafts else Map.delete docId s.storedDrafts
-                        , orphanedDrafts           = if isPermanent then Map.delete docId s.orphanedDrafts else s.orphanedDrafts
-                        , cursorPositions          = if isPermanent then Map.delete docId s.cursorPositions else s.cursorPositions
-                        , dirtyCursorDocIds        = if isPermanent then Set.delete docId s.dirtyCursorDocIds else s.dirtyCursorDocIds
-                        , cursorTouchedInSession   = if isPermanent then Set.delete docId s.cursorTouchedInSession else s.cursorTouchedInSession
-                        , cursorNeedsStamp         = if isPermanent then Set.delete docId s.cursorNeedsStamp else s.cursorNeedsStamp
-                        , docViewModes             = if isPermanent then Map.delete docId s.docViewModes else s.docViewModes
-                        , viewModeTouchedDocIds    = if isPermanent then Set.delete docId s.viewModeTouchedDocIds else s.viewModeTouchedDocIds
-                        , writingStats = s.writingStats { writingGoals             = if isPermanent then Map.delete docId s.writingStats.writingGoals else s.writingStats.writingGoals }
-                        , quickPalette = s.quickPalette
-                            { recentDocIds             = removeMruItem docId s.quickPalette.recentDocIds
-                            , quickSwitcherDocs        = filter (\ d -> d.id /= docId) s.quickPalette.quickSwitcherDocs
-                            }
-                        , cachedDocuments          = nextCachedDocs
-                        , cachedDocSummaries       = nextCachedSummaries
-                        , selectedDocument         = nextSelectedDoc
-                        , editorSyncVersion        = if becameTrashedOffline then s.editorSyncVersion + 1 else s.editorSyncVersion
-                        , openingDocumentId        = if shouldClearLocalSelected && s.openingDocumentId == Just docId then Nothing else s.openingDocumentId
-                        , restoredDraftDocId       = if shouldClearLocalSelected && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
-                        , staleDraftPrompt         = if shouldClearLocalSelected then case s.staleDraftPrompt of
-                            Just sd | sd.docId == docId -> Nothing
-                            other                       -> other
-                            else s.staleDraftPrompt
-                        , draft                    = if shouldClearLocalSelected then emptyEditorDraft else s.draft
-                        , editorViewMode           = if shouldClearLocalSelected then ModeEdit else s.editorViewMode
-                        , splitFallbackSuppressed  = not shouldClearLocalSelected && s.splitFallbackSuppressed
-                        , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
-                        , inspectorTab             = if shouldClearLocalSelected then Nothing else s.inspectorTab
-                        , mobilePane               = if shouldClearLocalSelected then PaneList else s.mobilePane
-                        }
-                        & (if matchSelected then setStickyNotice env.messages.noticeOtherTabDeleted else id)
-                in  if base.isServingOfflineCache || base.networkStatus == NetworkOffline || isNothing (currentAuthSession base)
-                        then
-                            let activeSummaries :: [DocumentSummary]
-                                activeSummaries = filterOfflineSummariesForState uid base
+                                                nextBulkOrganize :: BulkOrganizeState
+                                                nextBulkOrganize = w.bulkOrganize
+                                                    { selectedDocIds = nextBulkSelectedIds
+                                                    }
+                                            in  ( d { editorSyncVersion = if becameTrashedOffline then d.editorSyncVersion + 1 else d.editorSyncVersion }
+                                                , w
+                                                    { bulkOrganize             = nextBulkOrganize
+                                                    , pendingSaves             = Map.delete docId w.pendingSaves
+                                                    , syncSkippedDocIds        = Set.delete docId w.syncSkippedDocIds
+                                                    , syncConflicts            = if isPermanent then Map.delete docId w.syncConflicts else w.syncConflicts
+                                                    , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
+                                                    , pendingSaveRollbacks     = Map.delete docId w.pendingSaveRollbacks
+                                                    , conflictWriteRollbacks   = if isPermanent then Map.delete docId w.conflictWriteRollbacks else w.conflictWriteRollbacks
+                                                    , storedDrafts             = if isDirtySelected then w.storedDrafts else Map.delete docId w.storedDrafts
+                                                    , orphanedDrafts           = if isPermanent then Map.delete docId w.orphanedDrafts else w.orphanedDrafts
+                                                    , cursorPositions          = if isPermanent then Map.delete docId w.cursorPositions else w.cursorPositions
+                                                    , dirtyCursorDocIds        = if isPermanent then Set.delete docId w.dirtyCursorDocIds else w.dirtyCursorDocIds
+                                                    , cursorTouchedInSession   = if isPermanent then Set.delete docId w.cursorTouchedInSession else w.cursorTouchedInSession
+                                                    , cursorNeedsStamp         = if isPermanent then Set.delete docId w.cursorNeedsStamp else w.cursorNeedsStamp
+                                                    , docViewModes             = if isPermanent then Map.delete docId w.docViewModes else w.docViewModes
+                                                    , viewModeTouchedDocIds    = if isPermanent then Set.delete docId w.viewModeTouchedDocIds else w.viewModeTouchedDocIds
+                                                    , writingStats             = w.writingStats { writingGoals = if isPermanent then Map.delete docId w.writingStats.writingGoals else w.writingStats.writingGoals }
+                                                    , quickPalette             = w.quickPalette
+                                                        { recentDocIds      = removeMruItem docId w.quickPalette.recentDocIds
+                                                        , quickSwitcherDocs = filter (\ dSum -> dSum.id /= docId) w.quickPalette.quickSwitcherDocs
+                                                        }
+                                                    , cachedDocLru             = nextCachedDocs
+                                                    , cachedDocSummaries       = nextCachedSummaries
+                                                    , activeEditor             = nextEditor
+                                                    , openingDocumentId        = if shouldClearLocalSelected && w.openingDocumentId == Just docId then Nothing else w.openingDocumentId
+                                                    , restoredDraftDocId       = if shouldClearLocalSelected && w.restoredDraftDocId == Just docId then Nothing else w.restoredDraftDocId
+                                                    , staleDraftPrompt         = if shouldClearLocalSelected then case w.staleDraftPrompt of
+                                                        Just sd | sd.docId == docId -> Nothing
+                                                        other                       -> other
+                                                        else w.staleDraftPrompt
+                                                    , editorViewMode           = if shouldClearLocalSelected then ModeEdit else w.editorViewMode
+                                                    , splitFallbackSuppressed  = not shouldClearLocalSelected && w.splitFallbackSuppressed
+                                                    , searchPanel              = if shouldClearLocalSelected then emptySearchPanelState else w.searchPanel
+                                                    , revisionHistory          = if shouldClearLocalSelected then resetRevisionHistory w.revisionHistory else w.revisionHistory
+                                                    , inspectorTab             = if shouldClearLocalSelected then Nothing else w.inspectorTab
+                                                    , mobilePane               = if shouldClearLocalSelected then PaneList else w.mobilePane
+                                                    }
+                                                )
+                                        )
+                                        s
+                                    & (if shouldClearLocalSelected then closeDiffBeforeSaveModal . closeModalIf (\ m -> m == ModalExport || isExtParamPromptModal m) else id)
+                                    & (if matchSelected then setStickyNotice env.messages.noticeOtherTabDeleted else id)
+                            in  case base.session of
+                                    SessionWorkspace mB wsB
+                                        | wsB.isServingOfflineCache || base.device.networkStatus == NetworkOffline || isNothing (authModeSession mB) ->
+                                            let activeSummaries :: [DocumentSummary]
+                                                activeSummaries = filterOfflineSummariesForState curUid base
 
-                                cachedTagCounts :: Map Tag Int
-                                cachedTagCounts = collectCachedTagCountsByStatus uid base.filterState.status base.cachedDocSummaries
+                                                cachedTagCounts :: Map Tag Int
+                                                cachedTagCounts = collectCachedTagCountsByStatus curUid wsB.filterState.status wsB.cachedDocSummaries
 
-                                cachedTags :: [Tag]
-                                cachedTags = collectCachedTagsByStatus uid base.filterState.status base.cachedDocSummaries
-                                cachedFolderRes :: FolderListResponse
-                                cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status base.cachedDocSummaries
-                            in  base
-                                    { documentSummaries    = activeSummaries
-                                    , totalDocuments       = length activeSummaries
-                                    , availableTags        = cachedTags
-                                    , availableTagCounts   = cachedTagCounts
-                                    , availableFolders     = cachedFolderRes.folders
-                                    , folderCountsResponse = cachedFolderRes
-                                    }
-                        else base
-            when isPermanent $
-                io_ $ do
-                    env.offlineStore.deleteCursorPosition uid docId
-                    env.offlineStore.deleteDocViewMode uid docId
-            when shouldClearLocalSelected $ do
-                resetEditorForDocumentLeave env
-                syncBrowserUrl env HistoryReplace RouteHome
-            when becameTrashedOffline (syncEditorFromCurrentState env False)
-            when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
-                when (matchSelected && not isDirtySelected && isNothing st.savingDocument && not (isLocalDocumentId docId)) $
-                    withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq docId True <$> getDocument api docId)
-                when (isNothing st.savingDocument) (reloadDocumentsForCurrentFilter env)
-        (Just uid, TabPendingUpdated evUid) | uid == evUid ->
-            io $ do
-                eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
-                ePending   <- env.offlineStore.listPendingSaves uid
-                OfflineSyncAct . TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
-        (Just uid, TabSyncLockReleased evUid) | uid == evUid ->
-            if st.syncLockRequesting
-                then modify (\ s -> s { retrySyncAfterLockFail = True })
-                else when (not (Map.null st.pendingSaves) && isNothing st.syncingDocId && not st.syncLockHeld) $
-                    triggerSyncNext env
-        (Just uid, TabUserPrefsUpdated evUid) | uid == evUid ->
-            unless st.prefsSync.prefsPushInFlight $
-                io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-        (Just uid, TabDocViewModeUpdated evUid docId mode) | uid == evUid ->
-            modify (\ s -> s { docViewModes = Map.insert docId mode s.docViewModes })
+                                                cachedTags :: [Tag]
+                                                cachedTags = collectCachedTagsByStatus curUid wsB.filterState.status wsB.cachedDocSummaries
+
+                                                cachedFolderRes :: FolderListResponse
+                                                cachedFolderRes = collectFolderListFromSummaries curUid wsB.filterState.status wsB.cachedDocSummaries
+                                            in  base
+                                                    { session = SessionWorkspace mB wsB
+                                                        { documentSummaries    = activeSummaries
+                                                        , totalDocuments       = length activeSummaries
+                                                        , availableTags        = cachedTags
+                                                        , availableTagCounts   = cachedTagCounts
+                                                        , availableFolders     = cachedFolderRes.folders
+                                                        , folderCountsResponse = cachedFolderRes
+                                                        }
+                                                    }
+                                    _ -> base
+                        when isPermanent $
+                            io_ $ do
+                                env.offlineStore.deleteCursorPosition curUid docId
+                                env.offlineStore.deleteDocViewMode curUid docId
+                        when shouldClearLocalSelected $ do
+                            resetEditorForDocumentLeave env
+                            syncBrowserUrl env HistoryReplace RouteHome
+                        when becameTrashedOffline (syncEditorFromCurrentState env False)
+                        when (st.device.networkStatus == NetworkOnline && isJust (authModeSession mode)) $ do
+                            when (matchSelected && not isDirtySelected && isNothing ws.activeSave && not (isLocalDocumentId docId)) $
+                                withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq docId True <$> getDocument api docId)
+                            when (isNothing ws.activeSave) (reloadDocumentsForCurrentFilter env)
+                    TabPendingUpdated evUid | curUid == evUid ->
+                        io $ do
+                            eSummaries <- env.offlineStore.listCachedDocumentSummaries curUid
+                            ePending   <- env.offlineStore.listPendingSaves curUid
+                            OfflineSyncAct . TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts curUid
+                    TabSyncLockReleased evUid | curUid == evUid ->
+                        if isSyncLockAcquiring ws.syncLockState
+                            then modifyWorkspaceM (\ w -> w { syncLockState = SyncLockAcquiring True })
+                            else when (not (Map.null ws.pendingSaves) && isNothing ws.syncingDocId && not (isSyncLockHeld ws.syncLockState)) $
+                                triggerSyncNext env
+                    TabUserPrefsUpdated evUid | curUid == evUid ->
+                        unless ws.prefsSync.prefsPushInFlight $
+                            io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq curUid <$> env.offlineStore.loadUserExtensionPrefs curUid)
+                    TabDocViewModeUpdated evUid docId viewMode | curUid == evUid ->
+                        modifyWorkspaceM (\ w -> w { docViewModes = Map.insert docId viewMode w.docViewModes })
+                    _ -> pure ()
         _ -> pure ()
 
 -- | 'TabDocReloaded' アクションを処理する: 他タブ通知に伴うクリーン状態文書のバックグラウンド再読込結果 (認証世代, 文書 ID, 削除通知由来か, 結果)
@@ -1197,67 +1320,78 @@ handleTabDocReloaded ::
 handleTabDocReloaded env seqNo docId fromDelete eDoc =
     guardAuthResponse env seqNo eDoc $ do
         st <- get
-        when (fmap (.id) st.selectedDocument == Just docId) $
-            case eDoc of
-                Right doc -> do
-                    cacheDocumentLocally env doc
-                    if isCurrentDocumentDirty st || st.hasPendingEditorBody || isJust st.savingDocument
-                        then modify (setStickyNotice env.messages.noticeOtherTabUpdated)
-                        else do
-                            let bodyUnchanged :: Bool
-                                bodyUnchanged =
-                                    fmap (.body) st.selectedDocument == Just doc.body
-                                        && st.draft.body == doc.body
+        case st.session of
+            SessionWorkspace _ ws | Just ed <- ws.activeEditor, ed.selectedDoc.id == docId ->
+                case eDoc of
+                    Right doc -> do
+                        cacheDocumentLocally env doc
+                        if isCurrentDocumentDirty st || ed.hasPendingEditorBody || isJust ws.activeSave
+                            then modify (setStickyNotice env.messages.noticeOtherTabUpdated)
+                            else do
+                                let bodyUnchanged :: Bool
+                                    bodyUnchanged =
+                                        ed.selectedDoc.body == doc.body
+                                            && ed.draft.body == doc.body
 
-                                editorConfigChanged :: Bool
-                                editorConfigChanged =
-                                    fmap (.deletedAt) st.selectedDocument /= Just doc.deletedAt
-                                        || fmap (.format) st.selectedDocument /= Just doc.format
-                            modify $ \ s -> clearDirtyFlags s
-                                { selectedDocument  = Just doc
-                                , draft             = draftFromDocument doc
-                                , editorStats       = computeTextStats (toText doc.body)
-                                , editorViewMode          = normalizeViewMode doc.format s.editorViewMode
-                                , splitFallbackSuppressed = s.splitFallbackSuppressed
-                                , editorSyncVersion       = if bodyUnchanged && not editorConfigChanged then s.editorSyncVersion else s.editorSyncVersion + 1
-                                , extRuntime = s.extRuntime { lintDiagnostics         = if bodyUnchanged then s.extRuntime.lintDiagnostics else [] }
-                                , canUndo           = bodyUnchanged && s.canUndo
-                                , canRedo           = bodyUnchanged && s.canRedo
+                                    editorConfigChanged :: Bool
+                                    editorConfigChanged =
+                                        ed.selectedDoc.deletedAt /= doc.deletedAt
+                                            || ed.selectedDoc.format /= doc.format
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    let nextEditor :: Maybe ActiveEditor
+                                        nextEditor = Just $ case w.activeEditor of
+                                            Just curEd | bodyUnchanged ->
+                                                curEd
+                                                    { selectedDoc          = doc
+                                                    , draft                = draftFromDocument doc
+                                                    , bodyDirty            = False
+                                                    , metaDirty            = False
+                                                    , hasPendingEditorBody = False
+                                                    , editorStats          = computeTextStats (toText doc.body)
+                                                    }
+                                            _ -> mkCleanActiveEditor doc
+                                    in  ( d { editorSyncVersion = if bodyUnchanged && not editorConfigChanged then d.editorSyncVersion else d.editorSyncVersion + 1 }
+                                        , w
+                                            { activeEditor            = nextEditor
+                                            , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
+                                            , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                            , extRuntime              = w.extRuntime { lintDiagnostics = if bodyUnchanged then w.extRuntime.lintDiagnostics else [] }
+                                            }
+                                        )
+                                when (not bodyUnchanged && not (null ws.extRuntime.lintDiagnostics)) $
+                                    io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
+                                when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
+                    Left err | fromDelete && isNotFoundError err -> do
+                        for_ (currentUserId st) $ \ uid ->
+                            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just uid) (Just docId))
+                        modify $ \ s -> modifyWorkspace
+                            (\ w -> w
+                                { activeEditor            = Nothing
+                                , editorViewMode          = ModeEdit
+                                , splitFallbackSuppressed = False
+                                , cursorPositions         = Map.delete docId w.cursorPositions
+                                , dirtyCursorDocIds       = Set.delete docId w.dirtyCursorDocIds
+                                , cursorTouchedInSession  = Set.delete docId w.cursorTouchedInSession
+                                , cursorNeedsStamp        = Set.delete docId w.cursorNeedsStamp
+                                , docViewModes            = Map.delete docId w.docViewModes
+                                , viewModeTouchedDocIds   = Set.delete docId w.viewModeTouchedDocIds
+                                , writingStats            = w.writingStats { writingGoals = Map.delete docId w.writingStats.writingGoals }
+                                , inspectorTab            = Nothing
+                                , extRuntime              = w.extRuntime { lintDiagnostics = [] }
+                                , mobilePane              = PaneList
                                 }
-                            when (not bodyUnchanged && not (null st.extRuntime.lintDiagnostics)) $
-                                io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
-                            when (not bodyUnchanged || editorConfigChanged) (syncEditorFromCurrentState env False)
-                Left err | fromDelete && isNotFoundError err -> do
-                    for_ (currentUserId st) $ \ uid ->
-                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) (Just uid) (Just docId))
-                    modify $ \ s -> clearDirtyFlags s
-                        { selectedDocument        = Nothing
-                        , draft                   = emptyEditorDraft
-                        , editorViewMode          = ModeEdit
-                        , splitFallbackSuppressed = False
-                        , editorStats             = emptyEditorStats
-                        , cursorPositions        = Map.delete docId s.cursorPositions
-                        , dirtyCursorDocIds      = Set.delete docId s.dirtyCursorDocIds
-                        , cursorTouchedInSession = Set.delete docId s.cursorTouchedInSession
-                        , cursorNeedsStamp       = Set.delete docId s.cursorNeedsStamp
-                        , docViewModes           = Map.delete docId s.docViewModes
-                        , viewModeTouchedDocIds  = Set.delete docId s.viewModeTouchedDocIds
-                        , writingStats = s.writingStats { writingGoals           = Map.delete docId s.writingStats.writingGoals }
-                        , inspectorTab = Nothing
-                        , extRuntime = s.extRuntime
-                            { lintDiagnostics     = []
-                            , extParamPrompt      = Nothing
-                            }
-                        , mobilePane          = PaneList
-                        }
-                        & setStickyNotice env.messages.noticeOtherTabDeleted
-                    for_ (currentUserId st) $ \ uid ->
-                        io_ $ do
-                            env.offlineStore.deleteCursorPosition uid docId
-                            env.offlineStore.deleteDocViewMode uid docId
-                    resetEditorForDocumentLeave env
-                    syncBrowserUrl env HistoryReplace RouteHome
-                Left _ -> pure ()
+                            )
+                            s
+                            & closeModalIf isExtParamPromptModal
+                            & setStickyNotice env.messages.noticeOtherTabDeleted
+                        for_ (currentUserId st) $ \ uid ->
+                            io_ $ do
+                                env.offlineStore.deleteCursorPosition uid docId
+                                env.offlineStore.deleteDocViewMode uid docId
+                        resetEditorForDocumentLeave env
+                        syncBrowserUrl env HistoryReplace RouteHome
+                    Left _ -> pure ()
+            _ -> pure ()
 
 -- | 'TabPendingReloaded' アクションを処理する: 他タブ通知に伴うキャッシュサマリ・未同期キュー・競合退避の再読込結果 (認証世代, 各結果)
 handleTabPendingReloaded ::
@@ -1269,76 +1403,86 @@ handleTabPendingReloaded ::
     -> Effect () () ClientState ClientAction
 handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
     st <- get
-    case currentUserId st of
-        Just uid | seqNo == st.authSessionSeq -> do
-            modify $ \ s ->
-                let loadedSummaries :: Map DocumentId CachedDocumentSummary
-                    loadedSummaries = case eSummaries of
-                        Right items -> Map.fromList [ (cs.summary.id, cs) | cs <- items, cs.ownerId == uid ]
-                        Left _      -> Map.empty
+    case st.session of
+        SessionWorkspace mode _ | seqNo == st.device.authSessionSeq -> do
+            let uid :: UserId
+                uid = authModeUserId mode
+            modify $ \ s -> case s.session of
+                SessionWorkspace m w ->
+                    let loadedSummaries :: Map DocumentId CachedDocumentSummary
+                        loadedSummaries = case eSummaries of
+                            Right items -> Map.fromList [ (cs.summary.id, cs) | cs <- items, cs.ownerId == uid ]
+                            Left _      -> Map.empty
 
-                    nextSummariesMap :: Map DocumentId CachedDocumentSummary
-                    nextSummariesMap =
-                        if isRight eSummaries
-                            then Map.union loadedSummaries s.cachedDocSummaries
-                            else s.cachedDocSummaries
+                        nextSummariesMap :: Map DocumentId CachedDocumentSummary
+                        nextSummariesMap =
+                            if isRight eSummaries
+                                then Map.union loadedSummaries w.cachedDocSummaries
+                                else w.cachedDocSummaries
 
-                    loadedPending :: Map DocumentId PendingSyncSave
-                    loadedPending = case ePending of
-                        Right items -> Map.fromList [ (ps.docId, ps) | ps <- items, ps.ownerId == uid ]
-                        Left _      -> s.pendingSaves
+                        loadedPending :: Map DocumentId PendingSyncSave
+                        loadedPending = case ePending of
+                            Right items -> Map.fromList [ (ps.docId, ps) | ps <- items, ps.ownerId == uid ]
+                            Left _      -> w.pendingSaves
 
-                    nextPending :: Map DocumentId PendingSyncSave
-                    nextPending =
-                        if isJust s.syncingDocId || s.pendingOfflineWrites > 0
-                            then mergeLoadedPendingSaves s.pendingSaves loadedPending
-                            else loadedPending
+                        nextPending :: Map DocumentId PendingSyncSave
+                        nextPending =
+                            if isJust w.syncingDocId || w.pendingOfflineWrites > 0
+                                then mergeLoadedPendingSaves w.pendingSaves loadedPending
+                                else loadedPending
 
-                    nextConflicts :: Map DocumentId SyncConflict
-                    nextConflicts = case eConflicts of
-                        Right items -> Map.fromList [ (sc.docId, sc) | sc <- items, sc.ownerId == uid ]
-                        Left _      -> s.syncConflicts
+                        nextConflicts :: Map DocumentId SyncConflict
+                        nextConflicts = case eConflicts of
+                            Right items -> Map.fromList [ (sc.docId, sc) | sc <- items, sc.ownerId == uid ]
+                            Left _      -> w.syncConflicts
 
-                    -- 他タブで更新された文書の旧メモリ LRU キャッシュが最新サマリ・本文検索をシャドウしないよう追い出す
-                    updatedIds :: Set DocumentId
-                    updatedIds = Set.union (Map.keysSet loadedSummaries) (Map.keysSet loadedPending)
+                        -- 他タブで更新された文書の旧メモリ LRU キャッシュが最新サマリ・本文検索をシャドウしないよう追い出す
+                        updatedIds :: Set DocumentId
+                        updatedIds = Set.union (Map.keysSet loadedSummaries) (Map.keysSet loadedPending)
 
-                    base :: ClientState
-                    base = s
-                        { cachedDocuments    = Map.withoutKeys s.cachedDocuments updatedIds
-                        , cachedDocSummaries = nextSummariesMap
-                        , pendingSaves       = nextPending
-                        , syncConflicts      = nextConflicts
-                        }
+                        baseWs :: WorkspaceState
+                        baseWs = w
+                            { cachedDocLru       = lruWithoutKeys w.cachedDocLru updatedIds
+                            , cachedDocSummaries = nextSummariesMap
+                            , pendingSaves       = nextPending
+                            , syncConflicts      = nextConflicts
+                            }
 
-                    cachedTags :: [Tag]
-                    cachedTags = collectCachedTagsByStatus uid base.filterState.status nextSummariesMap
-                    cachedFolderRes :: FolderListResponse
-                    cachedFolderRes = collectFolderListFromSummaries uid base.filterState.status nextSummariesMap
-                in  if base.isServingOfflineCache
-                        then
-                            let activeSummaries :: [DocumentSummary]
-                                activeSummaries = filterOfflineSummariesForState uid base
-                            in  base
-                                    { documentSummaries    = activeSummaries
-                                    , totalDocuments       = length activeSummaries
-                                    , availableTags        = cachedTags
-                                    , availableFolders     = cachedFolderRes.folders
-                                    , folderCountsResponse = cachedFolderRes
-                                    }
-                        else base
+                        base :: ClientState
+                        base = s { session = SessionWorkspace m baseWs }
+
+                        cachedTags :: [Tag]
+                        cachedTags = collectCachedTagsByStatus uid baseWs.filterState.status nextSummariesMap
+
+                        cachedFolderRes :: FolderListResponse
+                        cachedFolderRes = collectFolderListFromSummaries uid baseWs.filterState.status nextSummariesMap
+                    in  if baseWs.isServingOfflineCache
+                            then
+                                let activeSummaries :: [DocumentSummary]
+                                    activeSummaries = filterOfflineSummariesForState uid base
+                                in  base
+                                        { session = SessionWorkspace m baseWs
+                                            { documentSummaries    = activeSummaries
+                                            , totalDocuments       = length activeSummaries
+                                            , availableTags        = cachedTags
+                                            , availableFolders     = cachedFolderRes.folders
+                                            , folderCountsResponse = cachedFolderRes
+                                            }
+                                        }
+                            else base
+                _ -> s
             stAfter <- get
-            when stAfter.isServingOfflineCache $
-                let q :: Text
-                    q = Txt.strip stAfter.filterState.searchInput
-                in  unless (Txt.null q) $
-                        io (OfflineSyncAct . OfflineBodySearchFinished seqNo stAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
-            when (stAfter.networkStatus == NetworkOnline
-                    && not (Map.null stAfter.pendingSaves)
-                    && isNothing stAfter.syncingDocId
-                    && not stAfter.syncLockHeld
-                    && not stAfter.syncLockRequesting) $
-                triggerSyncNext env
+            for_ (workspaceMaybe stAfter) $ \ wsAfter -> do
+                when wsAfter.isServingOfflineCache $
+                    let q :: Text
+                        q = Txt.strip wsAfter.filterState.searchInput
+                    in  unless (Txt.null q) $
+                            io (OfflineSyncAct . OfflineBodySearchFinished seqNo wsAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
+                when (stAfter.device.networkStatus == NetworkOnline
+                        && not (Map.null wsAfter.pendingSaves)
+                        && isNothing wsAfter.syncingDocId
+                        && wsAfter.syncLockState == SyncLockFree) $
+                    triggerSyncNext env
         _ -> pure ()
 
 -- | 'OfflineBodySearchFinished' アクションを処理する: オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧とスニペットマップ (認証世代, 一覧世代, 結果)
@@ -1349,74 +1493,76 @@ handleOfflineBodySearchFinished ::
     -> Effect () () ClientState ClientAction
 handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
     st <- get
-    case (currentUserId st, eSearchRes) of
-        (Just uid, Right searchRes)
-            | seqNo == st.authSessionSeq
-                && reqSeq == st.listRequestSeq
-                && st.isServingOfflineCache ->
-                modify $ \ s ->
-                    let matchedIds :: [DocumentId]
-                        matchedIds = searchRes.obsDocIds
+    case (st.session, eSearchRes) of
+        (SessionWorkspace mode ws, Right searchRes)
+            | seqNo == st.device.authSessionSeq
+                && reqSeq == ws.listRequestSeq
+                && ws.isServingOfflineCache ->
+                let uid :: UserId
+                    uid = authModeUserId mode
+                in  modifyWorkspaceM $ \ w ->
+                        let matchedIds :: [DocumentId]
+                            matchedIds = searchRes.obsDocIds
 
-                        matchedSet :: Set DocumentId
-                        matchedSet = Set.fromList matchedIds
+                            matchedSet :: Set DocumentId
+                            matchedSet = Set.fromList matchedIds
 
-                        -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
-                        -- 除外語 (-term) がある場合はメモリ上に本文がない文書のうち本文に除外語を含む偽陽性を排除するため、
-                        -- メモリ上本文キャッシュの厳密結果と IndexedDB 全文検索の一致集合で再構築する。
-                        offlineFlt :: OfflineDocumentFilter
-                        offlineFlt = filterStateToOfflineFilter s.filterState
+                            -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
+                            -- 除外語 (-term) がある場合はメモリ上に本文がない文書のうち本文に除外語を含む偽陽性を排除するため、
+                            -- メモリ上本文キャッシュの厳密結果と IndexedDB 全文検索の一致集合で再構築する。
+                            offlineFlt :: OfflineDocumentFilter
+                            offlineFlt = filterStateToOfflineFilter w.filterState
 
-                        offlineFltNoSearch :: OfflineDocumentFilter
-                        offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
+                            offlineFltNoSearch :: OfflineDocumentFilter
+                            offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
 
-                        parsedSearch :: ParsedSearchQuery
-                        parsedSearch = parseSearchQueryText (Txt.strip s.filterState.searchInput)
+                            parsedSearch :: ParsedSearchQuery
+                            parsedSearch = parseSearchQueryText (Txt.strip w.filterState.searchInput)
 
-                        candidateSummaries :: [CachedDocumentSummary]
-                        candidateSummaries =
-                            [ cs
-                            | (docId, cs) <- Map.toList s.cachedDocSummaries
-                            , Set.member docId matchedSet
-                            , not (Map.member docId s.cachedDocuments)
-                            ]
+                            candidateSummaries :: [CachedDocumentSummary]
+                            candidateSummaries =
+                                [ cs
+                                | (docId, cs) <- Map.toList w.cachedDocSummaries
+                                , Set.member docId matchedSet
+                                , not (lruMember docId w.cachedDocLru)
+                                ]
 
-                        bodyMatchedSummaries :: [DocumentSummary]
-                        bodyMatchedSummaries = filterCachedSummariesByFilter
-                            uid
-                            offlineFltNoSearch
-                            candidateSummaries
+                            bodyMatchedSummaries :: [DocumentSummary]
+                            bodyMatchedSummaries = filterCachedSummariesByFilter
+                                uid
+                                offlineFltNoSearch
+                                candidateSummaries
 
-                        combinedMap :: Map DocumentId DocumentSummary
-                        combinedMap
-                            | not (null parsedSearch.excludeTerms) =
-                                let memMatched :: [DocumentSummary]
-                                    memMatched = filterCachedDocumentsByFilter uid offlineFlt (Map.elems s.cachedDocuments)
-                                in  Map.fromList [ (item.id, item) | item <- bodyMatchedSummaries <> memMatched ]
-                            | otherwise =
-                                Map.fromList [ (item.id, item) | item <- s.documentSummaries <> bodyMatchedSummaries ]
+                            combinedMap :: Map DocumentId DocumentSummary
+                            combinedMap
+                                | not (null parsedSearch.excludeTerms) =
+                                    let memMatched :: [DocumentSummary]
+                                        memMatched = filterCachedDocumentsByFilter uid offlineFlt (lruElems w.cachedDocLru)
+                                    in  Map.fromList [ (item.id, item) | item <- bodyMatchedSummaries <> memMatched ]
+                                | otherwise =
+                                    Map.fromList [ (item.id, item) | item <- w.documentSummaries <> bodyMatchedSummaries ]
 
-                        merged :: [DocumentSummary]
-                        merged = sortDocumentSummaries s.filterState.sortOrder (Map.elems combinedMap)
+                            merged :: [DocumentSummary]
+                            merged = sortDocumentSummaries w.filterState.sortOrder (Map.elems combinedMap)
 
-                        mergedIds :: Set DocumentId
-                        mergedIds = Map.keysSet combinedMap
+                            mergedIds :: Set DocumentId
+                            mergedIds = Map.keysSet combinedMap
 
-                        memMatches :: Map DocumentId SearchMatchInfo
-                        memMatches = computeOfflineSearchMatches uid offlineFlt (Map.elems s.cachedDocuments)
+                            memMatches :: Map DocumentId SearchMatchInfo
+                            memMatches = computeOfflineSearchMatches uid offlineFlt (lruElems w.cachedDocLru)
 
-                        idbMatches :: Map DocumentId SearchMatchInfo
-                        idbMatches = Map.filterWithKey
-                            (\ did _ -> Set.member did mergedIds && not (Map.member did s.cachedDocuments))
-                            searchRes.obsMatches
+                            idbMatches :: Map DocumentId SearchMatchInfo
+                            idbMatches = Map.filterWithKey
+                                (\ did _ -> Set.member did mergedIds && not (lruMember did w.cachedDocLru))
+                                searchRes.obsMatches
 
-                        mergedMatches :: Map DocumentId SearchMatchInfo
-                        mergedMatches = Map.union memMatches idbMatches
-                    in  s
-                            { documentSummaries = merged
-                            , savedSearch = s.savedSearch { listSearchMatches = mergedMatches }
-                            , totalDocuments    = length merged
-                            }
+                            mergedMatches :: Map DocumentId SearchMatchInfo
+                            mergedMatches = Map.union memMatches idbMatches
+                        in  w
+                                { documentSummaries = merged
+                                , savedSearch       = w.savedSearch { listSearchMatches = mergedMatches }
+                                , totalDocuments    = length merged
+                                }
         _ -> pure ()
 
 -- | 'StoredDraftProbed' アクションを処理する: 起動時の複数孤立ドラフト検出用バックグラウンド GET 応答 (認証世代, 文書 ID, 結果)
@@ -1430,9 +1576,9 @@ handleStoredDraftProbed env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $
         case eDoc of
             Left err | isNotFoundError err ->
-                modify $ \ s -> case Map.lookup docId s.storedDrafts of
-                    Just sd -> s { orphanedDrafts = Map.insert docId sd s.orphanedDrafts }
-                    Nothing -> s
+                modifyWorkspaceM $ \ w -> case Map.lookup docId w.storedDrafts of
+                    Just sd -> w { orphanedDrafts = Map.insert docId sd w.orphanedDrafts }
+                    Nothing -> w
             _ -> pure ()
 
 -- | 'SyncConflictPersisted' アクションを処理する: 競合退避レコードの IndexedDB 書き込み完了応答 (失敗時ロールバック用)
@@ -1444,38 +1590,41 @@ handleSyncConflictPersisted ::
     -> Effect () () ClientState ClientAction
 handleSyncConflictPersisted env seqNo docId eWrite = do
     st <- get
-    when (seqNo == st.authSessionSeq) $ case eWrite of
+    when (seqNo == st.device.authSessionSeq) $ case eWrite of
         Right () ->
-            modify $ \ s -> s
-                { pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-                , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
+            modifyWorkspaceM $ \ w -> w
+                { pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
+                , conflictWriteRollbacks   = Map.delete docId w.conflictWriteRollbacks
                 }
         Left errMsg ->
-            modify $ \ s ->
+            modifyWorkspaceWithDeviceM $ \ d w ->
                 let mRollback :: Maybe (Maybe PendingSyncSave, Maybe SyncConflict)
-                    mRollback = Map.lookup docId s.conflictWriteRollbacks
+                    mRollback = Map.lookup docId w.conflictWriteRollbacks
 
                     restoredPending :: Map DocumentId PendingSyncSave
                     restoredPending = case mRollback of
-                        Just (Just prevPs, _) -> Map.insert docId prevPs s.pendingSaves
-                        Just (Nothing, _)     -> Map.delete docId s.pendingSaves
-                        Nothing               -> s.pendingSaves
+                        Just (Just prevPs, _) -> Map.insert docId prevPs w.pendingSaves
+                        Just (Nothing, _)     -> Map.delete docId w.pendingSaves
+                        Nothing               -> w.pendingSaves
 
                     restoredConflicts :: Map DocumentId SyncConflict
                     restoredConflicts = case mRollback of
-                        Just (_, Just prevSc) -> Map.insert docId prevSc s.syncConflicts
-                        Just (_, Nothing)     -> Map.delete docId s.syncConflicts
-                        Nothing               -> s.syncConflicts
-                in  s
+                        Just (_, Just prevSc) -> Map.insert docId prevSc w.syncConflicts
+                        Just (_, Nothing)     -> Map.delete docId w.syncConflicts
+                        Nothing               -> w.syncConflicts
+                in  ( d
+                        { lastError    = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
+                        , statusNotice = Nothing
+                        }
+                    , w
                         { pendingSaves             = restoredPending
                         , syncConflicts            = restoredConflicts
-                        , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
-                        , pendingOfflineWrites     = max 0 (s.pendingOfflineWrites - 1)
-                        , failedOfflineWriteDocIds = Set.insert docId s.failedOfflineWriteDocIds
-                        , lastError                = Just (env.messages.errOfflinePersistPrefix <> " (" <> errMsg <> ")")
-                        , statusNotice             = Nothing
+                        , conflictWriteRollbacks   = Map.delete docId w.conflictWriteRollbacks
+                        , pendingOfflineWrites     = max 0 (w.pendingOfflineWrites - 1)
+                        , failedOfflineWriteDocIds = Set.insert docId w.failedOfflineWriteDocIds
                         }
+                    )
 
 -- | 'SyncItemCompleted' アクションを処理する: 未同期保存キュー 1 件分の @PUT /api/documents/{id}@ 結果受信 (認証世代, 文書 ID, 結果)
 handleSyncItemCompleted ::
@@ -1487,324 +1636,347 @@ handleSyncItemCompleted ::
 handleSyncItemCompleted env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
-        when (stBefore.syncingDocId == Just docId) $ case eDoc of
-            Right doc -> do
-                let idChanged :: Bool
-                    idChanged = docId /= doc.id
+        for_ (workspaceMaybe stBefore) $ \ wsBefore ->
+            when (wsBefore.syncingDocId == Just docId) $ case eDoc of
+                Right doc -> do
+                    let idChanged :: Bool
+                        idChanged = docId /= doc.id
 
-                    isSameSelected :: Bool
-                    isSameSelected =
-                        fmap (.id) stBefore.selectedDocument == Just docId
-                            || fmap (.id) stBefore.selectedDocument == Just doc.id
+                        isSameSelected :: Bool
+                        isSameSelected =
+                            selectedDocId stBefore == Just docId
+                                || selectedDocId stBefore == Just doc.id
 
-                    mSentItem :: Maybe PendingSyncSave
-                    mSentItem = stBefore.syncingItem <|> Map.lookup docId stBefore.pendingSaves
+                        mSentItem :: Maybe PendingSyncSave
+                        mSentItem = wsBefore.syncingItem <|> Map.lookup docId wsBefore.pendingSaves
 
-                    sentDraft :: EditorDraft
-                    sentDraft = case mSentItem of
-                        Just ps -> draftFromPendingSave ps
-                        Nothing -> draftFromDocument doc
+                        sentDraft :: EditorDraft
+                        sentDraft = case mSentItem of
+                            Just ps -> draftFromPendingSave ps
+                            Nothing -> draftFromDocument doc
 
-                    mergedDraft :: EditorDraft
-                    mergedDraft =
-                        if isSameSelected
-                            then mergeDraftAfterSave sentDraft (draftFromDocument doc) stBefore.draft
-                            else stBefore.draft
+                        mergedDraft :: EditorDraft
+                        mergedDraft =
+                            if isSameSelected
+                                then mergeDraftAfterSave sentDraft (draftFromDocument doc) (activeDraftOrEmpty stBefore)
+                                else activeDraftOrEmpty stBefore
 
-                    stillDirty :: Bool
-                    stillDirty = isSameSelected && (stBefore.hasPendingEditorBody || isDraftDirty doc mergedDraft)
+                        stillDirty :: Bool
+                        stillDirty = isSameSelected && (hasPendingBody stBefore || isDraftDirty doc mergedDraft)
 
-                    -- 同期通信中に実質ペイロードが異なる新しい未同期保存が積まれていた場合は削除せず最新 baseRevision へ引き継ぐ
-                    mSupersededPending :: Maybe PendingSyncSave
-                    mSupersededPending = case (mSentItem, Map.lookup docId stBefore.pendingSaves) of
-                        (Just sent, Just cur)
-                            | hasPendingSavePayloadDiff sent cur -> Just PendingSyncSave
-                                { docId         = doc.id
-                                , ownerId       = cur.ownerId
-                                , title         = cur.title
-                                , body          = cur.body
-                                , format        = cur.format
-                                , folder        = cur.folder
-                                , tags          = cur.tags
-                                , isPinned      = cur.isPinned
-                                , baseRevision  = doc.revision
-                                , baseUpdatedAt = Just doc.updatedAt
-                                , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned))
-                                , isLocalCreate = False
-                                , queuedAt      = cur.queuedAt
-                                , revisionNote  = cur.revisionNote
-                                , snapshotLabel = cur.snapshotLabel
-                                }
-                        _ -> Nothing
-                modify $ \ s ->
-                    let basePending :: Map DocumentId PendingSyncSave
-                        basePending = Map.delete docId (Map.delete doc.id s.pendingSaves)
-
-                        nextPending :: Map DocumentId PendingSyncSave
-                        nextPending = case mSupersededPending of
-                            Just newer -> Map.insert doc.id newer basePending
-                            Nothing    -> basePending
-
-                        nextCached :: Map DocumentId CachedDocument
-                        nextCached = if idChanged then Map.delete docId s.cachedDocuments else s.cachedDocuments
-
-                        nextCachedSummaries :: Map DocumentId CachedDocumentSummary
-                        nextCachedSummaries = if idChanged then Map.delete docId s.cachedDocSummaries else s.cachedDocSummaries
-
-                        nextStoredDrafts :: Map DocumentId StoredDraft
-                        nextStoredDrafts =
-                            let cleanedOld :: Map DocumentId StoredDraft
-                                cleanedOld = Map.delete docId s.storedDrafts
-                            in  if isSameSelected
-                                    then
-                                        if stillDirty
-                                            then cleanedOld
-                                            else Map.delete doc.id cleanedOld
-                                    else case (idChanged, Map.lookup docId s.storedDrafts) of
-                                        (True, Just oldDraft) ->
-                                            let migrated :: StoredDraft
-                                                migrated = StoredDraft
-                                                    { docId         = doc.id
-                                                    , ownerId       = oldDraft.ownerId
-                                                    , titleInput    = oldDraft.titleInput
-                                                    , body          = oldDraft.body
-                                                    , format        = oldDraft.format
-                                                    , folderInput   = oldDraft.folderInput
-                                                    , tagsInput     = oldDraft.tagsInput
-                                                    , baseUpdatedAt = doc.updatedAt
-                                                    , savedAt       = oldDraft.savedAt
-                                                    }
-                                            in  Map.insert doc.id migrated cleanedOld
-                                        _ -> Map.delete doc.id cleanedOld
-
-                        nextConflicts :: Map DocumentId SyncConflict
-                        nextConflicts = Map.delete docId (Map.delete doc.id s.syncConflicts)
-
-                        summary :: DocumentSummary
-                        summary = toDocumentSummary doc
-
-                        nextSummaries :: [DocumentSummary]
-                        nextSummaries = case s.filterState.status of
-                            StatusTrashed -> s.documentSummaries
-                            _             ->
-                                if any (\ item -> item.id == docId || item.id == doc.id) s.documentSummaries
-                                    then sortDocumentSummaries s.filterState.sortOrder (summary : filter (\ item -> item.id /= docId && item.id /= doc.id) s.documentSummaries)
-                                    else s.documentSummaries
-                    in  (if isSameSelected then syncDirtyFlagsKeepPending else id) s
-                            { syncingDocId             = Nothing
-                            , syncingItem              = Nothing
-                            , syncSkippedDocIds        = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
-                            , pendingSaves             = nextPending
-                            , pendingOfflineWrites     = s.pendingOfflineWrites + 1
-                            , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id s.failedOfflineWriteDocIds)
-                            , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id s.pendingSaveRollbacks)
-                            , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id s.conflictWriteRollbacks)
-                            , cachedDocuments          = nextCached
-                            , cachedDocSummaries = nextCachedSummaries
-                            , storedDrafts       = nextStoredDrafts
-                            , cursorPositions    =
-                                if idChanged
-                                    then maybe s.cursorPositions (\ uid -> renameCursorPositionInMap uid docId doc.id s.cursorPositions) (currentUserId s)
-                                    else s.cursorPositions
-                            , dirtyCursorDocIds  =
-                                if idChanged && (Set.member docId s.dirtyCursorDocIds || Map.member docId s.cursorPositions)
-                                    then Set.insert doc.id (Set.delete docId s.dirtyCursorDocIds)
-                                    else s.dirtyCursorDocIds
-                            , cursorTouchedInSession =
-                                if idChanged
-                                    then renameDocIdInSet docId doc.id s.cursorTouchedInSession
-                                    else s.cursorTouchedInSession
-                            , cursorNeedsStamp         =
-                                if idChanged
-                                    then renameDocIdInSet docId doc.id s.cursorNeedsStamp
-                                    else s.cursorNeedsStamp
-                            , docViewModes             =
-                                if idChanged
-                                    then renameDocViewModeInMap docId doc.id s.docViewModes
-                                    else s.docViewModes
-                            , viewModeTouchedDocIds    =
-                                if idChanged
-                                    then renameDocIdInSet docId doc.id s.viewModeTouchedDocIds
-                                    else s.viewModeTouchedDocIds
-                            , writingStats = s.writingStats
-                                { writingGoals             =
-                                if idChanged
-                                    then renameWritingGoalInMap docId doc.id s.writingStats.writingGoals
-                                    else s.writingStats.writingGoals
-                                }
-                            , quickPalette = s.quickPalette
-                                { recentDocIds       =
-                                if idChanged
-                                    then renameMruItem docId doc.id s.quickPalette.recentDocIds
-                                    else s.quickPalette.recentDocIds
-                                }
-                            , syncConflicts      = nextConflicts
-                            , documentSummaries  = nextSummaries
-                            , selectedDocument   = if isSameSelected then Just doc else s.selectedDocument
-                            , draft              = mergedDraft
-                            , openingDocumentId  =
-                                if idChanged && s.openingDocumentId == Just docId
-                                    then Just doc.id
-                                    else s.openingDocumentId
-                            , routing = s.routing
-                                { pendingDeepLinkDocId =
-                                if idChanged && s.routing.pendingDeepLinkDocId == Just docId
-                                    then Just doc.id
-                                    else s.routing.pendingDeepLinkDocId
-                                }
-                            , restoredDraftDocId =
-                                if idChanged && s.restoredDraftDocId == Just docId
-                                    then if stillDirty then Just doc.id else Nothing
-                                    else s.restoredDraftDocId
-                            , editorSyncVersion  = if isSameSelected && not stillDirty then s.editorSyncVersion + 1 else s.editorSyncVersion
-                            , editorStats        = if isSameSelected && not stillDirty then computeTextStats (toText doc.body) else s.editorStats
-                            , connectionStatus   = ConnOnline
-                            , networkStatus      = NetworkOnline
-                            , syncRetryAttempt   = 0
-                            , syncRetrySeq       = nextReqSeq s.syncRetrySeq
-                            , lastError          =
-                                let nextSkipped :: Set DocumentId
-                                    nextSkipped = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
-                                in  if Set.null nextSkipped then Nothing else s.lastError
-                            }
-                            & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
-                cacheDocumentLocally env doc
-                when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
-                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
-                    persistCurrentUserPrefs env
-                stPostSync <- get
-                let mMigratedDraft :: Maybe StoredDraft
-                    mMigratedDraft =
-                        if idChanged && not isSameSelected
-                            then Map.lookup doc.id stPostSync.storedDrafts
-                            else Nothing
-                io $ do
-                    let mUid :: Maybe UserId
-                        mUid = currentUserId stPostSync
-                    eWrite <- case mSupersededPending of
-                        Just newer -> do
-                            res <- env.offlineStore.putPendingSave newer
-                            when (idChanged && isRight res) $
-                                for_ mUid (\ uid -> env.offlineStore.deletePendingSave uid docId)
-                            pure res
-                        Nothing -> do
-                            for_ mUid (\ uid -> env.offlineStore.deletePendingSave uid docId)
-                            pure (Right ())
-                    for_ mUid $ \ uid -> do
-                        env.offlineStore.deleteSyncConflict uid docId
-                        when idChanged $ do
-                            env.offlineStore.deleteCachedDocument uid docId
-                            env.offlineStore.deleteSyncConflict uid doc.id
-                            env.draftStorage.deleteStoredDraft uid docId
-                            env.offlineStore.renameCursorPosition uid docId doc.id
-                            env.offlineStore.renameDocViewMode uid docId doc.id
-                    for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
-                    when (isSameSelected && not stillDirty) $
-                        for_ mUid (\ uid -> env.draftStorage.deleteStoredDraft uid doc.id)
-                    pure (OfflineSyncAct (OfflineWriteChecked seqNo (Just doc.id) eWrite))
-                when isSameSelected $ do
-                    when idChanged $ do
-                        io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id)))
-                        when (isShowingDocumentUrl stPostSync) $
-                            syncBrowserUrl env HistoryReplace (RouteDocument doc.id)
-                    if stillDirty
-                        then syncLocalDraftForCurrentState env
-                        else syncEditorFromCurrentState env False
-                -- 同期中に別経路 (自動ドラフト復元・一覧クリック・popstate) で同文書を開き始めていた場合、
-                -- 後着の古い CachedDocumentLoaded を待たず最新サーバ確定版で即座に開き切る。
-                when (not isSameSelected && stBefore.openingDocumentId == Just docId) $ do
-                    let effectiveDoc :: Document
-                        effectiveDoc = maybe doc (`applyPendingSaveToDocument` doc) mSupersededPending
-
-                        mHistoryMode :: Maybe HistoryMode
-                        mHistoryMode = if idChanged then Just HistoryReplace else stBefore.routing.openingHistoryMode
-                    modify $ \ s ->
-                        applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (s { openingDocumentId = Just doc.id })
-                    for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument doc.id))
-                    syncEditorForOpen env False
-                stAfter <- get
-                for_ (currentUserId stAfter) $ \ uid -> do
-                    when idChanged $
-                        io_ (env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.routing.appBasePath) uid docId doc.id)
-                    io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
-                flushDirtyCursorsToServer env
-                if Map.null stAfter.pendingSaves
-                    then do
-                        releaseSyncLockIfHeld env
-                        reloadDocumentsForCurrentFilter env
-                        reloadTagsAndFolders env
-                    else triggerSyncNext env
-            Left err
-                | isNetworkError err -> do
-                    modify $ \ s -> s
-                        { syncingDocId  = Nothing
-                        , syncingItem   = Nothing
-                        , networkStatus = NetworkOffline
-                        }
-                    releaseSyncLockIfHeld env
-                    scheduleReconnectProbeIfOnline env
-                | isConflictError err || isNotFoundError err || isPermanentSyncError err -> do
-                    let reasonText :: Text
-                        reasonText
-                            | isNotFoundError err        = env.messages.errSyncNotFoundReason
-                            | isDocumentInTrashError err = env.messages.errSyncInTrashReason
-                            | isConflictError err        = env.messages.errSyncConflictReason
-                            | otherwise                  = env.messages.errSyncPermanentPrefix <> formatApiClientError env.messages err
-
-                        conflictKind :: ConflictKind
-                        conflictKind
-                            | isNotFoundError err        = ConflictServerNotFound
-                            | isDocumentInTrashError err = ConflictInTrash
-                            | isConflictError err        = ConflictRevisionMismatch
-                            | otherwise                  = ConflictPermanentRejected
-                    case stBefore.syncingItem <|> Map.lookup docId stBefore.pendingSaves of
-                        Nothing ->
-                            modify (\ s -> s { syncingDocId = Nothing, syncingItem = Nothing })
-                        Just pendingItem -> do
-                            let provisionalConflict :: SyncConflict
-                                provisionalConflict = SyncConflict
-                                    { docId      = docId
-                                    , ownerId    = pendingItem.ownerId
-                                    , localSave  = pendingItem
-                                    , detectedAt = pendingItem.queuedAt
-                                    , reason     = reasonText
-                                    , kind       = conflictKind
+                        -- 同期通信中に実質ペイロードが異なる新しい未同期保存が積まれていた場合は削除せず最新 baseRevision へ引き継ぐ
+                        mSupersededPending :: Maybe PendingSyncSave
+                        mSupersededPending = case (mSentItem, Map.lookup docId wsBefore.pendingSaves) of
+                            (Just sent, Just cur)
+                                | hasPendingSavePayloadDiff sent cur -> Just PendingSyncSave
+                                    { docId         = doc.id
+                                    , ownerId       = cur.ownerId
+                                    , title         = cur.title
+                                    , body          = cur.body
+                                    , format        = cur.format
+                                    , folder        = cur.folder
+                                    , tags          = cur.tags
+                                    , isPinned      = cur.isPinned
+                                    , baseRevision  = doc.revision
+                                    , baseUpdatedAt = Just doc.updatedAt
+                                    , baseMetadata  = Just (BaseMetadataSnapshot doc.folder doc.tags (Just doc.isPinned))
+                                    , isLocalCreate = False
+                                    , queuedAt      = cur.queuedAt
+                                    , revisionNote  = cur.revisionNote
+                                    , snapshotLabel = cur.snapshotLabel
                                     }
-                            modify $ \ s -> s
-                                { syncingDocId           = Nothing
-                                , syncingItem            = Nothing
-                                , syncSkippedDocIds      = Set.delete docId s.syncSkippedDocIds
-                                , pendingSaves           = Map.delete docId s.pendingSaves
-                                , syncConflicts          = Map.insert docId provisionalConflict s.syncConflicts
-                                , conflictWriteRollbacks = Map.insertWith (\ _ old -> old) docId (Map.lookup docId s.pendingSaves, Map.lookup docId s.syncConflicts) s.conflictWriteRollbacks
-                                , pendingOfflineWrites   = s.pendingOfflineWrites + 1
-                                , lastError              = Nothing
-                                }
-                            io $ do
-                                when (isNotFoundError err || isDocumentInTrashError err) $
-                                    env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) (Just pendingItem.ownerId) (Just docId)
-                                now <- env.getCurrentUtcTime
-                                eWrite <- env.offlineStore.putSyncConflict provisionalConflict { detectedAt = now }
-                                when (isRight eWrite) $ do
-                                    env.offlineStore.deletePendingSave pendingItem.ownerId docId
-                                    env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId)
-                                pure (OfflineSyncAct (SyncConflictPersisted seqNo docId eWrite))
+                            _ -> Nothing
+                    modify $ \ s -> case s.session of
+                        SessionWorkspace m w ->
+                            let curUid :: UserId
+                                curUid = authModeUserId m
+
+                                basePending :: Map DocumentId PendingSyncSave
+                                basePending = Map.delete docId (Map.delete doc.id w.pendingSaves)
+
+                                nextPending :: Map DocumentId PendingSyncSave
+                                nextPending = case mSupersededPending of
+                                    Just newer -> Map.insert doc.id newer basePending
+                                    Nothing    -> basePending
+
+                                nextCached :: LruCache DocumentId CachedDocument
+                                nextCached = if idChanged then lruDelete docId w.cachedDocLru else w.cachedDocLru
+
+                                nextCachedSummaries :: Map DocumentId CachedDocumentSummary
+                                nextCachedSummaries = if idChanged then Map.delete docId w.cachedDocSummaries else w.cachedDocSummaries
+
+                                nextStoredDrafts :: Map DocumentId StoredDraft
+                                nextStoredDrafts =
+                                    let cleanedOld :: Map DocumentId StoredDraft
+                                        cleanedOld = Map.delete docId w.storedDrafts
+                                    in  if isSameSelected
+                                            then
+                                                if stillDirty
+                                                    then cleanedOld
+                                                    else Map.delete doc.id cleanedOld
+                                            else case (idChanged, Map.lookup docId w.storedDrafts) of
+                                                (True, Just oldDraft) ->
+                                                    let migrated :: StoredDraft
+                                                        migrated = StoredDraft
+                                                            { docId         = doc.id
+                                                            , ownerId       = oldDraft.ownerId
+                                                            , titleInput    = oldDraft.titleInput
+                                                            , body          = oldDraft.body
+                                                            , format        = oldDraft.format
+                                                            , folderInput   = oldDraft.folderInput
+                                                            , tagsInput     = oldDraft.tagsInput
+                                                            , baseUpdatedAt = doc.updatedAt
+                                                            , savedAt       = oldDraft.savedAt
+                                                            }
+                                                    in  Map.insert doc.id migrated cleanedOld
+                                                _ -> Map.delete doc.id cleanedOld
+
+                                nextConflicts :: Map DocumentId SyncConflict
+                                nextConflicts = Map.delete docId (Map.delete doc.id w.syncConflicts)
+
+                                summary :: DocumentSummary
+                                summary = toDocumentSummary doc
+
+                                nextSummaries :: [DocumentSummary]
+                                nextSummaries = case w.filterState.status of
+                                    StatusTrashed -> w.documentSummaries
+                                    _             ->
+                                        if any (\ item -> item.id == docId || item.id == doc.id) w.documentSummaries
+                                            then sortDocumentSummaries w.filterState.sortOrder (summary : filter (\ item -> item.id /= docId && item.id /= doc.id) w.documentSummaries)
+                                            else w.documentSummaries
+
+                                nextSkipped :: Set DocumentId
+                                nextSkipped = Set.delete docId (Set.delete doc.id w.syncSkippedDocIds)
+
+                                updated :: ClientState
+                                updated = ClientState
+                                    { device = s.device
+                                        { routing = s.device.routing
+                                            { pendingDeepLinkDocId =
+                                                if idChanged && s.device.routing.pendingDeepLinkDocId == Just docId
+                                                    then Just doc.id
+                                                    else s.device.routing.pendingDeepLinkDocId
+                                            }
+                                        , editorSyncVersion = if isSameSelected && not stillDirty then s.device.editorSyncVersion + 1 else s.device.editorSyncVersion
+                                        , connectionStatus  = ConnOnline
+                                        , networkStatus     = NetworkOnline
+                                        , lastError         = if Set.null nextSkipped then Nothing else s.device.lastError
+                                        }
+                                    , session = SessionWorkspace m w
+                                        { syncingDocId             = Nothing
+                                        , syncingItem              = Nothing
+                                        , syncSkippedDocIds        = nextSkipped
+                                        , pendingSaves             = nextPending
+                                        , pendingOfflineWrites     = w.pendingOfflineWrites + 1
+                                        , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id w.failedOfflineWriteDocIds)
+                                        , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id w.pendingSaveRollbacks)
+                                        , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id w.conflictWriteRollbacks)
+                                        , cachedDocLru             = nextCached
+                                        , cachedDocSummaries       = nextCachedSummaries
+                                        , storedDrafts             = nextStoredDrafts
+                                        , cursorPositions          =
+                                            if idChanged
+                                                then renameCursorPositionInMap curUid docId doc.id w.cursorPositions
+                                                else w.cursorPositions
+                                        , dirtyCursorDocIds        =
+                                            if idChanged && (Set.member docId w.dirtyCursorDocIds || Map.member docId w.cursorPositions)
+                                                then Set.insert doc.id (Set.delete docId w.dirtyCursorDocIds)
+                                                else w.dirtyCursorDocIds
+                                        , cursorTouchedInSession   =
+                                            if idChanged
+                                                then renameDocIdInSet docId doc.id w.cursorTouchedInSession
+                                                else w.cursorTouchedInSession
+                                        , cursorNeedsStamp         =
+                                            if idChanged
+                                                then renameDocIdInSet docId doc.id w.cursorNeedsStamp
+                                                else w.cursorNeedsStamp
+                                        , docViewModes             =
+                                            if idChanged
+                                                then renameDocViewModeInMap docId doc.id w.docViewModes
+                                                else w.docViewModes
+                                        , viewModeTouchedDocIds    =
+                                            if idChanged
+                                                then renameDocIdInSet docId doc.id w.viewModeTouchedDocIds
+                                                else w.viewModeTouchedDocIds
+                                        , writingStats             = w.writingStats
+                                            { writingGoals =
+                                                if idChanged
+                                                    then renameWritingGoalInMap docId doc.id w.writingStats.writingGoals
+                                                    else w.writingStats.writingGoals
+                                            }
+                                        , quickPalette             = w.quickPalette
+                                            { recentDocIds =
+                                                if idChanged
+                                                    then renameMruItem docId doc.id w.quickPalette.recentDocIds
+                                                    else w.quickPalette.recentDocIds
+                                            }
+                                        , syncConflicts            = nextConflicts
+                                        , documentSummaries        = nextSummaries
+                                        , activeEditor             = if isSameSelected
+                                            then fmap (\ ed -> ed
+                                                { selectedDoc = doc
+                                                , draft       = mergedDraft
+                                                , editorStats = if not stillDirty then computeTextStats (toText doc.body) else ed.editorStats
+                                                }) w.activeEditor
+                                            else w.activeEditor
+                                        , openingDocumentId        =
+                                            if idChanged && w.openingDocumentId == Just docId
+                                                then Just doc.id
+                                                else w.openingDocumentId
+                                        , restoredDraftDocId       =
+                                            if idChanged && w.restoredDraftDocId == Just docId
+                                                then if stillDirty then Just doc.id else Nothing
+                                                else w.restoredDraftDocId
+                                        , syncRetryAttempt         = 0
+                                        , syncRetrySeq             = nextReqSeq w.syncRetrySeq
+                                        }
+                                    }
+                            in  (if isSameSelected then syncDirtyFlagsKeepPending else id) updated
+                                    & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
+                        _ -> s
+                    cacheDocumentLocally env doc
+                    when (idChanged && Map.member docId wsBefore.writingStats.writingGoals) $ do
+                        modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+                        persistCurrentUserPrefs env
+                    stPostSync <- get
+                    let mMigratedDraft :: Maybe StoredDraft
+                        mMigratedDraft =
+                            if idChanged && not isSameSelected
+                                then workspaceMaybe stPostSync >>= (Map.lookup doc.id . (.storedDrafts))
+                                else Nothing
+                    io $ do
+                        let mUid :: Maybe UserId
+                            mUid = currentUserId stPostSync
+                        eWrite <- case mSupersededPending of
+                            Just newer -> do
+                                res <- env.offlineStore.putPendingSave newer
+                                when (idChanged && isRight res) $
+                                    for_ mUid (\ uid -> env.offlineStore.deletePendingSave uid docId)
+                                pure res
+                            Nothing -> do
+                                for_ mUid (\ uid -> env.offlineStore.deletePendingSave uid docId)
+                                pure (Right ())
+                        for_ mUid $ \ uid -> do
+                            env.offlineStore.deleteSyncConflict uid docId
+                            when idChanged $ do
+                                env.offlineStore.deleteCachedDocument uid docId
+                                env.offlineStore.deleteSyncConflict uid doc.id
+                                env.draftStorage.deleteStoredDraft uid docId
+                                env.offlineStore.renameCursorPosition uid docId doc.id
+                                env.offlineStore.renameDocViewMode uid docId doc.id
+                        for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
+                        when (isSameSelected && not stillDirty) $
+                            for_ mUid (\ uid -> env.draftStorage.deleteStoredDraft uid doc.id)
+                        pure (OfflineSyncAct (OfflineWriteChecked seqNo (Just doc.id) eWrite))
+                    when isSameSelected $ do
+                        when idChanged $ do
+                            io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id)))
+                            when (isShowingDocumentUrl stPostSync) $
+                                syncBrowserUrl env HistoryReplace (RouteDocument doc.id)
+                        if stillDirty
+                            then syncLocalDraftForCurrentState env
+                            else syncEditorFromCurrentState env False
+                    -- 同期中に別経路 (自動ドラフト復元・一覧クリック・popstate) で同文書を開き始めていた場合、
+                    -- 後着の古い CachedDocumentLoaded を待たず最新サーバ確定版で即座に開き切る。
+                    when (not isSameSelected && wsBefore.openingDocumentId == Just docId) $ do
+                        let effectiveDoc :: Document
+                            effectiveDoc = maybe doc (`applyPendingSaveToDocument` doc) mSupersededPending
+
+                            mHistoryMode :: Maybe HistoryMode
+                            mHistoryMode = if idChanged then Just HistoryReplace else stBefore.device.routing.openingHistoryMode
+                        modify $ \ s ->
+                            applyDocumentLoaded env.messages doc.id (Right effectiveDoc) (modifyWorkspace (\ w -> w { openingDocumentId = Just doc.id }) s)
+                        for_ mHistoryMode (\ histMode -> syncBrowserUrl env histMode (RouteDocument doc.id))
+                        syncEditorForOpen env False
                     stAfter <- get
-                    if Map.null stAfter.pendingSaves
-                        then do
-                            modify (\ s -> s { syncRetryAttempt = 0, syncRetrySeq = nextReqSeq s.syncRetrySeq })
-                            releaseSyncLockIfHeld env
-                            reloadDocumentsForCurrentFilter env
-                        else triggerSyncNext env
-                | otherwise -> do
-                    -- 5xx 等の一時エラーは当パス内のみスキップして後続文書の同期を継続する (Head-of-line blocking 回避)
-                    modify $ \ s -> s
-                        { syncingDocId      = Nothing
-                        , syncingItem       = Nothing
-                        , syncSkippedDocIds = Set.insert docId s.syncSkippedDocIds
-                        , lastError         = Just (formatApiClientError env.messages err)
-                        }
-                    triggerSyncNext env
+                    for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
+                        let uid :: UserId
+                            uid = authModeUserId modeAfter
+                        when idChanged $
+                            io_ (env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id)
+                        io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
+                        flushDirtyCursorsToServer env
+                        if Map.null wsAfter.pendingSaves
+                            then do
+                                releaseSyncLockIfHeld env
+                                reloadDocumentsForCurrentFilter env
+                                reloadTagsAndFolders env
+                            else triggerSyncNext env
+                Left err
+                    | isNetworkError err -> do
+                        modifyWorkspaceWithDeviceM $ \ d w ->
+                            ( d { networkStatus = NetworkOffline }
+                            , w { syncingDocId = Nothing, syncingItem = Nothing }
+                            )
+                        releaseSyncLockIfHeld env
+                        scheduleReconnectProbeIfOnline env
+                    | isConflictError err || isNotFoundError err || isPermanentSyncError err -> do
+                        let reasonText :: Text
+                            reasonText
+                                | isNotFoundError err        = env.messages.errSyncNotFoundReason
+                                | isDocumentInTrashError err = env.messages.errSyncInTrashReason
+                                | isConflictError err        = env.messages.errSyncConflictReason
+                                | otherwise                  = env.messages.errSyncPermanentPrefix <> formatApiClientError env.messages err
+
+                            conflictKind :: ConflictKind
+                            conflictKind
+                                | isNotFoundError err        = ConflictServerNotFound
+                                | isDocumentInTrashError err = ConflictInTrash
+                                | isConflictError err        = ConflictRevisionMismatch
+                                | otherwise                  = ConflictPermanentRejected
+                        case wsBefore.syncingItem <|> Map.lookup docId wsBefore.pendingSaves of
+                            Nothing ->
+                                modifyWorkspaceM (\ w -> w { syncingDocId = Nothing, syncingItem = Nothing })
+                            Just pendingItem -> do
+                                let provisionalConflict :: SyncConflict
+                                    provisionalConflict = SyncConflict
+                                        { docId      = docId
+                                        , ownerId    = pendingItem.ownerId
+                                        , localSave  = pendingItem
+                                        , detectedAt = pendingItem.queuedAt
+                                        , reason     = reasonText
+                                        , kind       = conflictKind
+                                        }
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w
+                                        { syncingDocId           = Nothing
+                                        , syncingItem            = Nothing
+                                        , syncSkippedDocIds      = Set.delete docId w.syncSkippedDocIds
+                                        , pendingSaves           = Map.delete docId w.pendingSaves
+                                        , syncConflicts          = Map.insert docId provisionalConflict w.syncConflicts
+                                        , conflictWriteRollbacks = Map.insertWith (\ _ old -> old) docId (Map.lookup docId w.pendingSaves, Map.lookup docId w.syncConflicts) w.conflictWriteRollbacks
+                                        , pendingOfflineWrites   = w.pendingOfflineWrites + 1
+                                        }
+                                    )
+                                io $ do
+                                    when (isNotFoundError err || isDocumentInTrashError err) $
+                                        env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) (Just pendingItem.ownerId) (Just docId)
+                                    now <- env.getCurrentUtcTime
+                                    eWrite <- env.offlineStore.putSyncConflict provisionalConflict { detectedAt = now }
+                                    when (isRight eWrite) $ do
+                                        env.offlineStore.deletePendingSave pendingItem.ownerId docId
+                                        env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId)
+                                    pure (OfflineSyncAct (SyncConflictPersisted seqNo docId eWrite))
+                        stAfter <- get
+                        for_ (workspaceMaybe stAfter) $ \ wsAfter ->
+                            if Map.null wsAfter.pendingSaves
+                                then do
+                                    modifyWorkspaceM (\ w -> w { syncRetryAttempt = 0, syncRetrySeq = nextReqSeq w.syncRetrySeq })
+                                    releaseSyncLockIfHeld env
+                                    reloadDocumentsForCurrentFilter env
+                                else triggerSyncNext env
+                    | otherwise -> do
+                        -- 5xx 等の一時エラーは当パス内のみスキップして後続文書の同期を継続する (Head-of-line blocking 回避)
+                        modifyWorkspaceWithDeviceM $ \ d w ->
+                            ( d { lastError = Just (formatApiClientError env.messages err) }
+                            , w
+                                { syncingDocId      = Nothing
+                                , syncingItem       = Nothing
+                                , syncSkippedDocIds = Set.insert docId w.syncSkippedDocIds
+                                }
+                            )
+                        triggerSyncNext env
 
 -- | 'SyncRetryTimerFired' アクションを処理する: 指数バックオフ自動再試行タイマーの発火。
 -- オフライン状態かつブラウザがオンライン (@navigator.onLine === true@) の場合は @GET /api/health@ で再接続を確認し、
@@ -1812,16 +1984,18 @@ handleSyncItemCompleted env seqNo docId eDoc =
 handleSyncRetryTimerFired :: ClientEnv -> SessionSeq -> ReqSeq SyncRetryTag -> Int -> Effect () () ClientState ClientAction
 handleSyncRetryTimerFired env authSeq retrySeq attempt = do
     st <- get
-    when (authSeq == st.authSessionSeq && retrySeq == st.syncRetrySeq && isJust (currentUserProfile st)) $
-        if st.networkStatus == NetworkOffline
-            then withSink $ \ sink -> do
-                browserOnline <- env.offlineStore.isBrowserOnline
-                when browserOnline $ do
-                    eHealth <- fetchHealth env.apiClient
-                    sink (OfflineSyncAct (SyncReconnectProbed authSeq retrySeq attempt eHealth))
-            else when (not (Map.null st.pendingSaves) && not (Set.null st.syncSkippedDocIds)) $ do
-                modify (\ s -> s { syncSkippedDocIds = Set.empty })
-                triggerSyncNext env
+    case st.session of
+        SessionWorkspace _ ws | authSeq == st.device.authSessionSeq && retrySeq == ws.syncRetrySeq ->
+            if st.device.networkStatus == NetworkOffline
+                then withSink $ \ sink -> do
+                    browserOnline <- env.offlineStore.isBrowserOnline
+                    when browserOnline $ do
+                        eHealth <- fetchHealth env.apiClient
+                        sink (OfflineSyncAct (SyncReconnectProbed authSeq retrySeq attempt eHealth))
+                else when (not (Map.null ws.pendingSaves) && not (Set.null ws.syncSkippedDocIds)) $ do
+                    modifyWorkspaceM (\ w -> w { syncSkippedDocIds = Set.empty })
+                    triggerSyncNext env
+        _ -> pure ()
 
 -- | 'SyncReconnectProbed' アクションを処理する: 一時通信エラー後の再接続ヘルスプローブ応答。
 -- 疎通回復時はオンライン復帰して未同期キュー・設定同期を再開し、失敗時は上限回数まで指数バックオフで再予約する。
@@ -1834,46 +2008,51 @@ handleSyncReconnectProbed ::
     -> Effect () () ClientState ClientAction
 handleSyncReconnectProbed env authSeq retrySeq _attempt eHealth = do
     st <- get
-    when (authSeq == st.authSessionSeq && retrySeq == st.syncRetrySeq && isJust (currentUserProfile st)) $
-        case eHealth of
-            Right health -> do
-                modify $ \ s ->
-                    let base :: ClientState
-                        base = (applyHealthResult env.messages (Right health) s)
-                            { syncSkippedDocIds = Set.empty
-                            }
-                    in  if Map.null base.pendingSaves
-                            then base
-                                { syncRetryAttempt = 0
-                                , syncRetrySeq     = nextReqSeq base.syncRetrySeq
-                                }
-                            else base
-                stOnline <- get
-                case stOnline.authState of
-                    AuthAuthenticated{} -> do
-                        unless (Map.null stOnline.pendingSaves) (triggerSyncNext env)
-                        when (stOnline.prefsSync.prefsLocalLoaded || stOnline.prefsSync.prefsDirty || not (Set.null stOnline.dirtyCursorDocIds)) $
-                            triggerPreferencesAndCursorsSync env
-                    AuthOfflineCached{}
-                        | not (isSwrPending stOnline) -> triggerRevalidateOfflineAuth env False
-                        | otherwise                   -> pure ()
-                    _ -> pure ()
-            Left err -> do
-                modify (applyHealthResult env.messages (Left err))
-                stAfter <- get
-                when (stAfter.networkStatus == NetworkOffline) $
-                    scheduleReconnectProbeIfOnline env
+    case st.session of
+        SessionWorkspace _ ws | authSeq == st.device.authSessionSeq && retrySeq == ws.syncRetrySeq ->
+            case eHealth of
+                Right health -> do
+                    modify $ \ s -> modifyWorkspace
+                        (\ w ->
+                            if Map.null w.pendingSaves
+                                then w
+                                    { syncSkippedDocIds = Set.empty
+                                    , syncRetryAttempt  = 0
+                                    , syncRetrySeq      = nextReqSeq w.syncRetrySeq
+                                    }
+                                else w { syncSkippedDocIds = Set.empty }
+                        )
+                        (applyHealthResult env.messages (Right health) s)
+                    stOnline <- get
+                    case stOnline.session of
+                        SessionWorkspace modeOnline wsOnline
+                            | isJust (authModeSession modeOnline) -> do
+                                unless (Map.null wsOnline.pendingSaves) (triggerSyncNext env)
+                                when (wsOnline.prefsSync.prefsLocalLoaded || wsOnline.prefsSync.prefsDirty || not (Set.null wsOnline.dirtyCursorDocIds)) $
+                                    triggerPreferencesAndCursorsSync env
+                            | ModeOffline{} <- modeOnline ->
+                                triggerRevalidateOfflineAuth env False
+                            | otherwise -> pure ()
+                        _ -> pure ()
+                Left err -> do
+                    modify (applyHealthResult env.messages (Left err))
+                    stAfter <- get
+                    when (stAfter.device.networkStatus == NetworkOffline) $
+                        scheduleReconnectProbeIfOnline env
+        _ -> pure ()
 
 -- | 'ApplyConflictLocalCopy' アクションを処理する: 競合退避されたローカル変更をエディタへ反映して確認・編集する
 handleApplyConflictLocalCopy :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleApplyConflictLocalCopy env docId = do
     st <- get
-    case (currentAuthSession st, Map.lookup docId st.syncConflicts) of
-        (Just _, Just conflict)
-            | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash ->
-                if isCurrentDocumentDirty st
-                    then modify (\ s -> s { pendingNavigation = Just (NavApplyConflictLocal docId) })
-                    else executeNavigation env (NavApplyConflictLocal docId)
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, Map.lookup docId ws.syncConflicts) of
+            (Just _, Just conflict)
+                | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash ->
+                    if isCurrentDocumentDirty st
+                        then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavApplyConflictLocal docId)) })
+                        else executeNavigation env (NavApplyConflictLocal docId)
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ConflictLocalApplyLoaded' アクションを処理する: 競合退避反映前の最新サーバ文書取得応答 (認証世代, 文書 ID, 結果)
@@ -1884,50 +2063,54 @@ handleConflictLocalApplyLoaded ::
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
 handleConflictLocalApplyLoaded env seqNo docId eDoc =
-    guardAuthResponse env seqNo eDoc $ do
-        st <- get
-        case Map.lookup docId st.syncConflicts of
-            Nothing -> pure ()
-            Just conflict -> case eDoc of
-                Right serverDoc
-                    | isTrashed serverDoc ->
-                        markConflictInTrash env docId conflict
-                    | otherwise -> do
-                        cacheDocumentLocally env serverDoc
-                        applyConflictToEditor env serverDoc conflict
-                Left _ ->
-                    case fmap (.document) (Map.lookup docId st.cachedDocuments) of
-                        Just cachedDoc
-                            | isTrashed cachedDoc -> markConflictInTrash env docId conflict
-                            | otherwise           -> applyConflictToEditor env cachedDoc conflict
-                        Nothing -> pure ()
+    guardAuthResponse env seqNo eDoc $
+        withWorkspaceM $ \ ws ->
+            case Map.lookup docId ws.syncConflicts of
+                Nothing -> pure ()
+                Just conflict -> case eDoc of
+                    Right serverDoc
+                        | isTrashed serverDoc ->
+                            markConflictInTrash env docId conflict
+                        | otherwise -> do
+                            cacheDocumentLocally env serverDoc
+                            applyConflictToEditor env serverDoc conflict
+                    Left _ ->
+                        case fmap (.document) (lruLookup docId ws.cachedDocLru) of
+                            Just cachedDoc
+                                | isTrashed cachedDoc -> markConflictInTrash env docId conflict
+                                | otherwise           -> applyConflictToEditor env cachedDoc conflict
+                            Nothing -> pure ()
 
 -- | 'RecoverConflictAsNewDocument' アクションを処理する: 競合退避されたローカル変更を別名の新規文書としてサーバへ保存する
 handleRecoverConflictAsNewDocument :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleRecoverConflictAsNewDocument env docId = do
     st <- get
-    case (currentAuthSession st, Map.lookup docId st.syncConflicts) of
-        (Just _, Just conflict)
-            | st.networkStatus == NetworkOnline
-                && not st.isCreatingDocument
-                && not st.isImportingDocument ->
-                -- 同一文書を開いており、かつ現在のドラフトが退避済みの conflict.localSave と完全一致している場合のみ
-                -- 不要な未保存確認モーダルをスキップする (退避後に追記編集がある場合は確認モーダルで保護する)。
-                let isUnmodifiedSameConflictDraft :: Bool
-                    isUnmodifiedSameConflictDraft =
-                        fmap (.id) st.selectedDocument == Just docId
-                            && not st.hasPendingEditorBody
-                            && case validateEditorDraft st.draft of
-                                Right req ->
-                                    req.title == conflict.localSave.title
-                                        && req.body == conflict.localSave.body
-                                        && req.format == conflict.localSave.format
-                                        && req.folder == conflict.localSave.folder
-                                        && req.tags == conflict.localSave.tags
-                                Left _ -> False
-                in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
-                        then modify (\ s -> s { pendingNavigation = Just (NavRecoverConflictAsNew docId) })
-                        else executeNavigation env (NavRecoverConflictAsNew docId)
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, Map.lookup docId ws.syncConflicts) of
+            (Just _, Just conflict)
+                | st.device.networkStatus == NetworkOnline
+                    && not ws.isCreatingDocument
+                    && not ws.isImportingDocument ->
+                    -- 同一文書を開いており、かつ現在のドラフトが退避済みの conflict.localSave と完全一致している場合のみ
+                    -- 不要な未保存確認モーダルをスキップする (退避後に追記編集がある場合は確認モーダルで保護する)。
+                    let isUnmodifiedSameConflictDraft :: Bool
+                        isUnmodifiedSameConflictDraft = case ws.activeEditor of
+                            Just ed
+                                | ed.selectedDoc.id == docId
+                                    && not ed.hasPendingEditorBody ->
+                                    case validateEditorDraft ed.draft of
+                                        Right req ->
+                                            req.title == conflict.localSave.title
+                                                && req.body == conflict.localSave.body
+                                                && req.format == conflict.localSave.format
+                                                && req.folder == conflict.localSave.folder
+                                                && req.tags == conflict.localSave.tags
+                                        Left _ -> False
+                            _ -> False
+                    in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
+                            then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavRecoverConflictAsNew docId)) })
+                            else executeNavigation env (NavRecoverConflictAsNew docId)
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ConflictRecoveredAsNew' アクションを処理する: 競合退避からの別文書作成応答 (認証世代, 元文書 ID, 結果)
@@ -1941,24 +2124,26 @@ handleConflictRecoveredAsNew env seqNo oldDocId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
         let shouldReloadList :: Bool
-            shouldReloadList = stBefore.pendingListReloadAfterCreate
+            shouldReloadList = withWorkspaceOr False (.pendingListReloadAfterCreate) stBefore
         modify $ \ s ->
             let base :: ClientState
-                base = (applyDocumentCreated env.messages eDoc s)
-                    { pendingListReloadAfterCreate = False
-                    }
+                base = modifyWorkspace (\ w -> w { pendingListReloadAfterCreate = False }) (applyDocumentCreated env.messages eDoc s)
             in  case eDoc of
-                    Right _ -> setAutoDismissNotice env.messages.noticeConflictRecovered base
-                        { syncConflicts          = Map.delete oldDocId base.syncConflicts
-                        , conflictWriteRollbacks = Map.delete oldDocId base.conflictWriteRollbacks
-                        , storedDrafts           = Map.delete oldDocId base.storedDrafts
-                        , filterState            = if shouldReloadList then defaultFilterState else base.filterState
-                        }
+                    Right _ -> setAutoDismissNotice env.messages.noticeConflictRecovered
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { syncConflicts          = Map.delete oldDocId w.syncConflicts
+                                , conflictWriteRollbacks = Map.delete oldDocId w.conflictWriteRollbacks
+                                , storedDrafts           = Map.delete oldDocId w.storedDrafts
+                                , filterState            = if shouldReloadList then defaultFilterState else w.filterState
+                                }
+                            )
+                            base
                     Left _ -> base
         syncEditorFromCurrentState env False
         case eDoc of
             Right doc -> do
-                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
+                modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                 cacheDocumentLocally env doc
                 syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stBefore) $ \ uid ->
@@ -1980,21 +2165,21 @@ handleDismissSyncConflict env docId = do
     unless (isSwrPending st) $ do
         let shouldDeleteDraft :: Bool
             shouldDeleteDraft =
-                fmap (.id) st.selectedDocument /= Just docId || not (isCurrentDocumentDirty st)
-        modify $ \ s -> s
-            { syncConflicts            = Map.delete docId s.syncConflicts
-            , failedOfflineWriteDocIds = Set.delete docId s.failedOfflineWriteDocIds
-            , conflictWriteRollbacks   = Map.delete docId s.conflictWriteRollbacks
-            , storedDrafts             = if shouldDeleteDraft then Map.delete docId s.storedDrafts else s.storedDrafts
-            , restoredDraftDocId       = if shouldDeleteDraft && s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
-            , staleDraftPrompt         = case s.staleDraftPrompt of
-                Just sd | shouldDeleteDraft && sd.docId == docId -> Nothing
-                other                                            -> other
-            , conflictMerge            = case s.conflictMerge of
-                Just (MergeLoading _ mid) | mid == docId      -> Nothing
-                Just (MergeReady ms)      | ms.docId == docId -> Nothing
-                other                                         -> other
-            }
+                selectedDocId st /= Just docId || not (isCurrentDocumentDirty st)
+        modify $ \ s -> modifyWorkspace
+            (\ w -> w
+                { syncConflicts            = Map.delete docId w.syncConflicts
+                , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
+                , conflictWriteRollbacks   = Map.delete docId w.conflictWriteRollbacks
+                , storedDrafts             = if shouldDeleteDraft then Map.delete docId w.storedDrafts else w.storedDrafts
+                , restoredDraftDocId       = if shouldDeleteDraft && w.restoredDraftDocId == Just docId then Nothing else w.restoredDraftDocId
+                , staleDraftPrompt         = case w.staleDraftPrompt of
+                    Just sd | shouldDeleteDraft && sd.docId == docId -> Nothing
+                    other                                            -> other
+                }
+            )
+            s
+            & closeModalIf (isConflictModalForDoc docId)
             & setAutoDismissNotice env.messages.noticeConflictDismissed
         for_ (currentUserId st) $ \ uid ->
             io_ $ do
@@ -2006,25 +2191,29 @@ handleDismissSyncConflict env docId = do
 handleOpenConflictMerge :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 handleOpenConflictMerge env docId = do
     st <- get
-    case (currentAuthSession st, Map.lookup docId st.syncConflicts) of
-        (Just _, Just conflict)
-            | st.networkStatus == NetworkOnline
-                && isNothing st.conflictMerge
-                && isMergeableConflict conflict -> do
-            let nextSeq :: ReqSeq MergeTag
-                nextSeq = nextReqSeq st.mergeRequestSeq
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, Map.lookup docId ws.syncConflicts) of
+            (Just _, Just conflict)
+                | st.device.networkStatus == NetworkOnline
+                    && isNothing (conflictMergeMaybe st)
+                    && isMergeableConflict conflict -> do
+                let nextSeq :: ReqSeq MergeTag
+                    nextSeq = nextReqSeq ws.mergeRequestSeq
 
-                authSeq :: SessionSeq
-                authSeq = st.authSessionSeq
-            modify $ \ s -> s
-                { mergeRequestSeq = nextSeq
-                , conflictMerge   = Just (MergeLoading nextSeq docId)
-                , lastError       = Nothing
-                }
-            withAuthedApi env $ \ api -> do
-                eServerDoc <- getDocument api docId
-                eBaseRev   <- getDocumentRevision api docId conflict.localSave.baseRevision
-                pure (DraftCenterMergeAct (ConflictMergeLoaded authSeq nextSeq docId eServerDoc eBaseRev))
+                    authSeq :: SessionSeq
+                    authSeq = st.device.authSessionSeq
+                modifyWorkspaceWithDeviceM $ \ d w ->
+                    ( d { lastError = Nothing }
+                    , w
+                        { mergeRequestSeq = nextSeq
+                        , activeModal     = Just (ModalConflictMerge (MergeLoading nextSeq docId))
+                        }
+                    )
+                withAuthedApi env $ \ api -> do
+                    eServerDoc <- getDocument api docId
+                    eBaseRev   <- getDocumentRevision api docId conflict.localSave.baseRevision
+                    pure (DraftCenterMergeAct (ConflictMergeLoaded authSeq nextSeq docId eServerDoc eBaseRev))
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ConflictMergeLoaded' アクションを処理する: 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
@@ -2042,89 +2231,87 @@ handleConflictMergeLoaded env seqNo reqSeq docId eServerDoc eBaseRev = do
             (Left err, _) | isUnauthorizedError err || isAuthMismatchError err -> Left err
             (_, Left err) | isUnauthorizedError err || isAuthMismatchError err -> Left err
             _                                                                  -> Right ()
-    guardAuthResponse env seqNo firstAuthErr $ do
-        st <- get
-        case (st.conflictMerge, Map.lookup docId st.syncConflicts) of
-            (Just (MergeLoading activeSeq activeDocId), Just conflict)
-                | activeSeq == reqSeq && activeDocId == docId ->
-                    case (eServerDoc, eBaseRev) of
-                        (Right serverDoc, _) | isTrashed serverDoc ->
-                            markConflictInTrash env docId conflict
-                        (Right serverDoc, Right baseDetail) -> do
-                            let outcome :: MergeOutcome
-                                outcome = mergeThreeWay
-                                    (toText baseDetail.body)
-                                    (toText conflict.localSave.body)
-                                    (toText serverDoc.body)
+    guardAuthResponse env seqNo firstAuthErr $
+        withWorkspaceM $ \ ws ->
+            case (ws.activeModal, Map.lookup docId ws.syncConflicts) of
+                (Just (ModalConflictMerge (MergeLoading activeSeq activeDocId)), Just conflict)
+                    | activeSeq == reqSeq && activeDocId == docId ->
+                        case (eServerDoc, eBaseRev) of
+                            (Right serverDoc, _) | isTrashed serverDoc ->
+                                markConflictInTrash env docId conflict
+                            (Right serverDoc, Right baseDetail) -> do
+                                let outcome :: MergeOutcome
+                                    outcome = mergeThreeWay
+                                        (toText baseDetail.body)
+                                        (toText conflict.localSave.body)
+                                        (toText serverDoc.body)
 
-                                session :: MergeSession
-                                session = MergeSession
-                                    { docId                 = docId
-                                    , baseRevision          = conflict.localSave.baseRevision
-                                    , baseTitle             = baseDetail.title
-                                    , baseFormat            = baseDetail.format
-                                    , serverDocument        = serverDoc
-                                    , localSave             = conflict.localSave
-                                    , baseBody              = baseDetail.body
-                                    , mergeOutcome          = outcome
-                                    , choices               = Map.empty
-                                    , metadataChoices       = initialMergeMetadataChoices baseDetail conflict.localSave serverDoc
-                                    , isSavingMerge         = False
-                                    , isSavingAsNew         = False
-                                    , expandedCleanRegions  = Set.empty
-                                    , lastJumpedConflictIdx = Nothing
-                                    , activeConflictIdx     = if outcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
-                                    , mergeViewTab          = MergeTabResolve
-                                    , compareBaseline       = MergeCompareOursVsTheirs
-                                    , previewBaseline       = MergePreviewVsServer
-                                    , previewDiffLineLimit  = defaultDiffLineLimit
-                                    }
-                            modify $ \ s -> s
-                                { conflictMerge = Just (MergeReady session)
-                                , lastError     = Nothing
-                                }
-                        (Left err, _) ->
-                            modify $ \ s -> s
-                                { conflictMerge = Nothing
-                                , lastError     = Just (formatApiClientError env.messages err)
-                                }
-                        (_, Left err) ->
-                            modify $ \ s -> s
-                                { conflictMerge = Nothing
-                                , lastError     = Just (formatApiClientError env.messages err)
-                                }
-            _ -> pure ()
+                                    session :: MergeSession
+                                    session = MergeSession
+                                        { docId                 = docId
+                                        , baseRevision          = conflict.localSave.baseRevision
+                                        , baseTitle             = baseDetail.title
+                                        , baseFormat            = baseDetail.format
+                                        , serverDocument        = serverDoc
+                                        , localSave             = conflict.localSave
+                                        , baseBody              = baseDetail.body
+                                        , mergeOutcome          = outcome
+                                        , choices               = Map.empty
+                                        , metadataChoices       = initialMergeMetadataChoices baseDetail conflict.localSave serverDoc
+                                        , isSavingMerge         = False
+                                        , isSavingAsNew         = False
+                                        , expandedCleanRegions  = Set.empty
+                                        , lastJumpedConflictIdx = Nothing
+                                        , activeConflictIdx     = if outcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
+                                        , mergeViewTab          = MergeTabResolve
+                                        , compareBaseline       = MergeCompareOursVsTheirs
+                                        , previewBaseline       = MergePreviewVsServer
+                                        , previewDiffLineLimit  = defaultDiffLineLimit
+                                        }
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w { activeModal = Just (ModalConflictMerge (MergeReady session)) }
+                                    )
+                            (Left err, _) ->
+                                modify $ \ s -> closeModalIf isConflictMergeModal
+                                    $ modifyDevice (\ d -> d { lastError = Just (formatApiClientError env.messages err) }) s
+                            (_, Left err) ->
+                                modify $ \ s -> closeModalIf isConflictMergeModal
+                                    $ modifyDevice (\ d -> d { lastError = Just (formatApiClientError env.messages err) }) s
+                _ -> pure ()
 
 -- | 'SelectMergeChoice' アクションを処理する: 3-way マージ内の特定競合ブロックの解決方針を選択する
 handleSelectMergeChoice :: ConflictIndex -> ConflictChoice -> Effect () () ClientState ClientAction
 handleSelectMergeChoice idx choice =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
-            s
-                { conflictMerge = Just (MergeReady ms
+    modifyWorkspaceWithDeviceM $ \ d w -> case w.activeModal of
+        Just (ModalConflictMerge (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+            ( d { lastError = Nothing }
+            , w
+                { activeModal = Just (ModalConflictMerge (MergeReady ms
                     { choices           = Map.insert idx choice ms.choices
                     , activeConflictIdx = Just idx
-                    })
-                , lastError     = Nothing
+                    }))
                 }
-        _ -> s
+            )
+        _ -> (d, w)
 
 -- | 'SelectMergeMetadataChoice' アクションを処理する: 3-way マージ内の特定メタデータ項目 (タイトル・形式・フォルダ・タグ) の採用方針を選択する
 handleSelectMergeMetadataChoice :: MetadataField -> MetadataChoice -> Effect () () ClientState ClientAction
 handleSelectMergeMetadataChoice field metaChoice =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
-            s
-                { conflictMerge = Just (MergeReady ms { metadataChoices = Map.insert field metaChoice ms.metadataChoices })
-                , lastError     = Nothing
+    modifyWorkspaceWithDeviceM $ \ d w -> case w.activeModal of
+        Just (ModalConflictMerge (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+            ( d { lastError = Nothing }
+            , w
+                { activeModal = Just (ModalConflictMerge (MergeReady ms { metadataChoices = Map.insert field metaChoice ms.metadataChoices }))
                 }
-        _ -> s
+            )
+        _ -> (d, w)
 
 -- | 'SelectAllMergeChoices' アクションを処理する: 3-way マージ内の全競合ブロックへ一括で解決方針を設定する
 handleSelectAllMergeChoices :: ConflictChoice -> Effect () () ClientState ClientAction
 handleSelectAllMergeChoices choice =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+    modifyWorkspaceWithDeviceM $ \ d w -> case w.activeModal of
+        Just (ModalConflictMerge (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             let allChoices :: Map ConflictIndex ConflictChoice
                 allChoices = Map.fromList [ (cb.conflictIndex, choice) | MergeConflict cb <- ms.mergeOutcome.regions ]
 
@@ -2154,47 +2341,48 @@ handleSelectAllMergeChoices choice =
                         , (MetaFieldPinned, MetaChooseTheirs)
                         ]
                     _ -> ms.metadataChoices
-            in  s
-                    { conflictMerge = Just (MergeReady ms { choices = allChoices, metadataChoices = nextMeta })
-                    , lastError     = Nothing
-                    }
-        _ -> s
+            in  ( d { lastError = Nothing }
+                , w { activeModal = Just (ModalConflictMerge (MergeReady ms { choices = allChoices, metadataChoices = nextMeta })) }
+                )
+        _ -> (d, w)
 
 -- | 'SaveResolvedMerge' アクションを処理する: 3-way マージ結果をサーバへ保存 (@PUT /api/documents/{id}@ with @base_revision@) する
 handleSaveResolvedMerge :: ClientEnv -> Effect () () ClientState ClientAction
 handleSaveResolvedMerge env = do
     st <- get
-    case (currentAuthSession st, st.conflictMerge) of
-        (Just session, Just (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
-            case resolveMergeOutcome ms.choices ms.mergeOutcome of
-                Left _ ->
-                    modify (\ s -> s { lastError = Just env.messages.errMergeUnresolved })
-                Right mergedText ->
-                    case validateDocumentBody (DocumentBody mergedText) of
-                        Left vErr ->
-                            modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
-                        Right validBody -> do
-                            let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags, resolvedPinned) =
-                                    resolveMergeMetadata ms
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, ws.activeModal) of
+            (Just session, Just (ModalConflictMerge (MergeReady ms))) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+                case resolveMergeOutcome ms.choices ms.mergeOutcome of
+                    Left _ ->
+                        modifyDeviceM (\ d -> d { lastError = Just env.messages.errMergeUnresolved })
+                    Right mergedText ->
+                        case validateDocumentBody (DocumentBody mergedText) of
+                            Left vErr ->
+                                modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
+                            Right validBody -> do
+                                let (resolvedTitle, resolvedFormat, resolvedFolder, resolvedTags, resolvedPinned) =
+                                        resolveMergeMetadata ms
 
-                                updateReq :: UpdateDocumentRequest
-                                updateReq = UpdateDocumentRequest
-                                    { title         = resolvedTitle
-                                    , body          = validBody
-                                    , format        = resolvedFormat
-                                    , folder        = resolvedFolder
-                                    , tags          = resolvedTags
-                                    , isPinned      = resolvedPinned
-                                    , baseRevision  = Just ms.serverDocument.revision
-                                    , baseUpdatedAt = Just ms.serverDocument.updatedAt
-                                    , revisionNote  = ms.localSave.revisionNote
-                                    , snapshotLabel = ms.localSave.snapshotLabel
-                                    }
-                            modify $ \ s -> s
-                                { conflictMerge = Just (MergeReady ms { isSavingMerge = True })
-                                , lastError     = Nothing
-                                }
-                            withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeSaved st.authSessionSeq ms.docId <$> updateDocument api session.csrfToken ms.docId updateReq)
+                                    updateReq :: UpdateDocumentRequest
+                                    updateReq = UpdateDocumentRequest
+                                        { title         = resolvedTitle
+                                        , body          = validBody
+                                        , format        = resolvedFormat
+                                        , folder        = resolvedFolder
+                                        , tags          = resolvedTags
+                                        , isPinned      = resolvedPinned
+                                        , baseRevision  = Just ms.serverDocument.revision
+                                        , baseUpdatedAt = Just ms.serverDocument.updatedAt
+                                        , revisionNote  = ms.localSave.revisionNote
+                                        , snapshotLabel = ms.localSave.snapshotLabel
+                                        }
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w { activeModal = Just (ModalConflictMerge (MergeReady ms { isSavingMerge = True })) }
+                                    )
+                                withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeSaved st.device.authSessionSeq ms.docId <$> updateDocument api session.csrfToken ms.docId updateReq)
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'ConflictMergeSaved' アクションを処理する: 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
@@ -2207,74 +2395,79 @@ handleConflictMergeSaved ::
 handleConflictMergeSaved env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
-        case eDoc of
+        for_ (workspaceMaybe stBefore) $ \ wsBefore -> case eDoc of
             Right doc -> do
                 let openingFresh :: Bool
-                    openingFresh = isNothing stBefore.selectedDocument
+                    openingFresh = isNothing wsBefore.activeEditor
 
                     shouldOpenOrSync :: Bool
                     shouldOpenOrSync =
                         openingFresh
-                            || fmap (.id) stBefore.selectedDocument == Just doc.id
+                            || selectedDocId stBefore == Just doc.id
 
                     isNarrow :: Bool
-                    isNarrow = stBefore.isNarrowViewport || stBefore.isCompactViewport
+                    isNarrow = stBefore.device.isNarrowViewport || stBefore.device.isCompactViewport
 
                     (nextMode, nextSplitSuppressed)
                         | openingFresh =
-                            resolveDocumentViewMode stBefore.displaySettings isNarrow stBefore.docViewModes doc.id doc.format
+                            resolveDocumentViewMode stBefore.device.displaySettings isNarrow wsBefore.docViewModes doc.id doc.format
                         | shouldOpenOrSync =
-                            ( normalizeViewMode doc.format stBefore.editorViewMode
-                            , stBefore.splitFallbackSuppressed
+                            ( normalizeViewMode doc.format wsBefore.editorViewMode
+                            , wsBefore.splitFallbackSuppressed
                             )
                         | otherwise =
-                            (stBefore.editorViewMode, stBefore.splitFallbackSuppressed)
+                            (wsBefore.editorViewMode, wsBefore.splitFallbackSuppressed)
 
                     enteredPreviewWithSearch :: Bool
-                    enteredPreviewWithSearch = openingFresh && nextMode == ModePreview && stBefore.searchPanel.isOpen
+                    enteredPreviewWithSearch = openingFresh && nextMode == ModePreview && wsBefore.searchPanel.isOpen
                 modify $ \ s ->
-                    let summary :: DocumentSummary
-                        summary = toDocumentSummary doc
+                    let updated :: ClientState
+                        updated = closeModalIf isConflictMergeModal
+                            $ modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    let summary :: DocumentSummary
+                                        summary = toDocumentSummary doc
 
-                        nextSummaries :: [DocumentSummary]
-                        nextSummaries = case s.filterState.status of
-                            StatusTrashed -> s.documentSummaries
-                            _             ->
-                                if any (\ item -> item.id == doc.id) s.documentSummaries
-                                    then sortDocumentSummaries s.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) s.documentSummaries)
-                                    else s.documentSummaries
-                        updated :: ClientState
-                        updated = (if shouldOpenOrSync then clearDirtyFlags else id) s
-                            { conflictMerge            = Nothing
-                            , syncConflicts            = Map.delete doc.id s.syncConflicts
-                            , pendingSaves             = Map.delete doc.id s.pendingSaves
-                            , storedDrafts             = Map.delete doc.id s.storedDrafts
-                            , failedOfflineWriteDocIds = Set.delete doc.id s.failedOfflineWriteDocIds
-                            , pendingSaveRollbacks     = Map.delete doc.id s.pendingSaveRollbacks
-                            , conflictWriteRollbacks   = Map.delete doc.id s.conflictWriteRollbacks
-                            , documentSummaries        = nextSummaries
-                            , selectedDocument         = if shouldOpenOrSync then Just doc else s.selectedDocument
-                            , routing = s.routing { pendingDeepLinkDocId     = if shouldOpenOrSync then Nothing else s.routing.pendingDeepLinkDocId }
-                            , draft                    = if shouldOpenOrSync then draftFromDocument doc else s.draft
-                            , draftSyncState           = if shouldOpenOrSync then DraftSyncIdle else s.draftSyncState
-                            , restoredDraftDocId       = if shouldOpenOrSync then Nothing else s.restoredDraftDocId
-                            , staleDraftPrompt         = if shouldOpenOrSync then Nothing else s.staleDraftPrompt
-                            , editorSyncVersion        = if shouldOpenOrSync then s.editorSyncVersion + 1 else s.editorSyncVersion
-                            , editorStats              = if shouldOpenOrSync then computeTextStats (toText doc.body) else s.editorStats
-                            , editorViewMode           = nextMode
-                            , splitFallbackSuppressed  = nextSplitSuppressed
-                            , searchPanel              = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
-                            , canUndo                  = not shouldOpenOrSync && s.canUndo
-                            , canRedo                  = not shouldOpenOrSync && s.canRedo
-                            , lastError                = Nothing
-                            }
+                                        nextSummaries :: [DocumentSummary]
+                                        nextSummaries = case w.filterState.status of
+                                            StatusTrashed -> w.documentSummaries
+                                            _             ->
+                                                if any (\ item -> item.id == doc.id) w.documentSummaries
+                                                    then sortDocumentSummaries w.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) w.documentSummaries)
+                                                    else w.documentSummaries
+                                    in  ( d
+                                            { routing = d.routing
+                                                { pendingDeepLinkDocId = if shouldOpenOrSync then Nothing else d.routing.pendingDeepLinkDocId
+                                                }
+                                            , editorSyncVersion = if shouldOpenOrSync then d.editorSyncVersion + 1 else d.editorSyncVersion
+                                            , lastError         = Nothing
+                                            }
+                                        , w
+                                            { syncConflicts            = Map.delete doc.id w.syncConflicts
+                                            , pendingSaves             = Map.delete doc.id w.pendingSaves
+                                            , storedDrafts             = Map.delete doc.id w.storedDrafts
+                                            , failedOfflineWriteDocIds = Set.delete doc.id w.failedOfflineWriteDocIds
+                                            , pendingSaveRollbacks     = Map.delete doc.id w.pendingSaveRollbacks
+                                            , conflictWriteRollbacks   = Map.delete doc.id w.conflictWriteRollbacks
+                                            , documentSummaries        = nextSummaries
+                                            , activeEditor             = if shouldOpenOrSync then Just (mkCleanActiveEditor doc) else w.activeEditor
+                                            , draftSyncState           = if shouldOpenOrSync then DraftSyncIdle else w.draftSyncState
+                                            , restoredDraftDocId       = if shouldOpenOrSync then Nothing else w.restoredDraftDocId
+                                            , staleDraftPrompt         = if shouldOpenOrSync then Nothing else w.staleDraftPrompt
+                                            , editorViewMode           = nextMode
+                                            , splitFallbackSuppressed  = nextSplitSuppressed
+                                            , searchPanel              = if enteredPreviewWithSearch then w.searchPanel { showReplace = False } else w.searchPanel
+                                            }
+                                        )
+                                )
+                                s
                             & setAutoDismissNotice env.messages.noticeMergeSaved
                     in  if enteredPreviewWithSearch
                             then syncPreviewSearchStatus Nothing updated
                             else updated
                 when enteredPreviewWithSearch $ do
                     io_ (env.sendEditorCmd CmdClearSearch)
-                    unless (Txt.null stBefore.searchPanel.query) $
+                    unless (Txt.null wsBefore.searchPanel.query) $
                         io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
                 cacheDocumentLocally env doc
                 stAfter <- get
@@ -2288,20 +2481,18 @@ handleConflictMergeSaved env seqNo docId eDoc =
                     syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stAfter) $ \ uid ->
                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
-                when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
+                when (withWorkspaceOr False (\ w -> w.revisionHistory.isHistoryOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
                     loadRevisionListForDocument env doc.id False
                 reloadDocumentsForCurrentFilter env
                 reloadTagsAndFolders env
             Left err ->
-                case stBefore.conflictMerge of
+                case conflictMergeMaybe stBefore of
                     Just (MergeReady ms) | ms.docId == docId && isDocumentInTrashError err ->
-                        case Map.lookup docId stBefore.syncConflicts of
+                        case Map.lookup docId wsBefore.syncConflicts of
                             Just conflict -> markConflictInTrash env docId conflict
                             Nothing ->
-                                modify $ \ s -> s
-                                    { conflictMerge = Nothing
-                                    , lastError     = Just env.messages.errSyncInTrashReason
-                                    }
+                                modify $ \ s -> closeModalIf isConflictMergeModal
+                                    $ modifyDevice (\ d -> d { lastError = Just env.messages.errSyncInTrashReason }) s
                     Just (MergeReady ms) | ms.docId == docId && isConflictError err -> do
                         -- 連続 409 時はユーザーが手動解決・編集済みだった本文とメタデータを保持したまま
                         -- 最新サーバ版を再取得し、再マージセッションへ引き継ぐ。
@@ -2332,20 +2523,20 @@ handleConflictMergeSaved env seqNo docId eDoc =
                                 }
 
                             nextMergeSeq :: ReqSeq MergeTag
-                            nextMergeSeq = nextReqSeq stBefore.mergeRequestSeq
-                        modify $ \ s -> s
-                            { mergeRequestSeq = nextMergeSeq
-                            , conflictMerge   = Just (MergeReady ms { isSavingMerge = True })
-                            , lastError       = Nothing
-                            }
+                            nextMergeSeq = nextReqSeq wsBefore.mergeRequestSeq
+                        modifyWorkspaceWithDeviceM $ \ d w ->
+                            ( d { lastError = Nothing }
+                            , w
+                                { mergeRequestSeq = nextMergeSeq
+                                , activeModal     = Just (ModalConflictMerge (MergeReady ms { isSavingMerge = True }))
+                                }
+                            )
                         withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeReloaded seqNo nextMergeSeq docId preservedLocal <$> getDocument api docId)
                     _ ->
-                        modify $ \ s -> s
-                            { conflictMerge = case s.conflictMerge of
-                                Just (MergeReady ms) | ms.docId == docId -> Just (MergeReady ms { isSavingMerge = False })
-                                other                                    -> other
-                            , lastError     = Just (formatApiClientError env.messages err)
-                            }
+                        modify $ \ s ->
+                            mapConflictMergeModal
+                                (mapMergeReady (\ ms -> if ms.docId == docId then ms { isSavingMerge = False } else ms))
+                                (modifyDevice (\ d -> d { lastError = Just (formatApiClientError env.messages err) }) s)
 
 -- | 'ConflictMergeReloaded' アクションを処理する: 連続 409 時の最新サーバ版再取得応答 (認証世代, マージ世代, 文書 ID, 編集維持済みローカル案, 最新サーバ文書)
 handleConflictMergeReloaded ::
@@ -2357,92 +2548,90 @@ handleConflictMergeReloaded ::
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
 handleConflictMergeReloaded env seqNo reqSeq docId preservedLocal eNewServerDoc =
-    guardAuthResponse env seqNo eNewServerDoc $ do
-        st <- get
-        when (st.mergeRequestSeq == reqSeq) $ case (st.conflictMerge, eNewServerDoc) of
-            (Just (MergeReady prevMs), Right newServerDoc) | prevMs.docId == docId ->
-                if isTrashed newServerDoc
-                    then case Map.lookup docId st.syncConflicts of
-                        Just conflict -> markConflictInTrash env docId conflict
-                        Nothing ->
-                            modify $ \ s -> s
-                                { conflictMerge = Nothing
-                                , lastError     = Just env.messages.errSyncInTrashReason
-                                }
-                    else do
-                        -- 直前のマージ済み内容 (preservedLocal) は prevMs.serverDocument の変更を統合済みのため、
-                        -- 新しい共通祖先 (BASE) を prevMs.serverDocument へ進めて再マージすることで、
-                        -- 既解決競合の再燃や前回サーバ側メタデータ変更による最新版巻き戻りを防ぐ。
-                        let prevSrv :: Document
-                            prevSrv = prevMs.serverDocument
+    guardAuthResponse env seqNo eNewServerDoc $
+        withWorkspaceM $ \ ws ->
+            when (ws.mergeRequestSeq == reqSeq) $ case (ws.activeModal, eNewServerDoc) of
+                (Just (ModalConflictMerge (MergeReady prevMs)), Right newServerDoc) | prevMs.docId == docId ->
+                    if isTrashed newServerDoc
+                        then case Map.lookup docId ws.syncConflicts of
+                            Just conflict -> markConflictInTrash env docId conflict
+                            Nothing ->
+                                modify $ \ s -> closeModalIf isConflictMergeModal
+                                    $ modifyDevice (\ d -> d { lastError = Just env.messages.errSyncInTrashReason }) s
+                        else do
+                            -- 直前のマージ済み内容 (preservedLocal) は prevMs.serverDocument の変更を統合済みのため、
+                            -- 新しい共通祖先 (BASE) を prevMs.serverDocument へ進めて再マージすることで、
+                            -- 既解決競合の再燃や前回サーバ側メタデータ変更による最新版巻き戻りを防ぐ。
+                            let prevSrv :: Document
+                                prevSrv = prevMs.serverDocument
 
-                            nextOutcome :: MergeOutcome
-                            nextOutcome = mergeThreeWay
-                                (toText prevSrv.body)
-                                (toText preservedLocal.body)
-                                (toText newServerDoc.body)
+                                nextOutcome :: MergeOutcome
+                                nextOutcome = mergeThreeWay
+                                    (toText prevSrv.body)
+                                    (toText preservedLocal.body)
+                                    (toText newServerDoc.body)
 
-                            nextSession :: MergeSession
-                            nextSession = MergeSession
-                                { docId                 = docId
-                                , baseRevision          = prevSrv.revision
-                                , baseTitle             = prevSrv.title
-                                , baseFormat            = prevSrv.format
-                                , serverDocument        = newServerDoc
-                                , localSave             = preservedLocal
-                                , baseBody              = prevSrv.body
-                                , mergeOutcome          = nextOutcome
-                                , choices               = Map.empty
-                                , metadataChoices       = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
-                                , isSavingMerge         = False
-                                , isSavingAsNew         = False
-                                , expandedCleanRegions  = Set.empty
-                                , lastJumpedConflictIdx = Nothing
-                                , activeConflictIdx     = if nextOutcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
-                                , mergeViewTab          = MergeTabResolve
-                                , compareBaseline       = prevMs.compareBaseline
-                                , previewBaseline       = prevMs.previewBaseline
-                                , previewDiffLineLimit  = defaultDiffLineLimit
-                                }
-                        modify $ \ s -> setStickyNotice env.messages.noticeMergeReloaded s
-                            { conflictMerge = Just (MergeReady nextSession)
-                            , lastError     = Nothing
-                            }
-            (Just (MergeReady prevMs), Left err) | prevMs.docId == docId ->
-                modify $ \ s -> s
-                    { conflictMerge = Just (MergeReady prevMs { isSavingMerge = False })
-                    , lastError     = Just (formatApiClientError env.messages err)
-                    }
-            _ -> pure ()
+                                nextSession :: MergeSession
+                                nextSession = MergeSession
+                                    { docId                 = docId
+                                    , baseRevision          = prevSrv.revision
+                                    , baseTitle             = prevSrv.title
+                                    , baseFormat            = prevSrv.format
+                                    , serverDocument        = newServerDoc
+                                    , localSave             = preservedLocal
+                                    , baseBody              = prevSrv.body
+                                    , mergeOutcome          = nextOutcome
+                                    , choices               = Map.empty
+                                    , metadataChoices       = initialMergeMetadataChoicesFromBase prevSrv.title prevSrv.format preservedLocal newServerDoc
+                                    , isSavingMerge         = False
+                                    , isSavingAsNew         = False
+                                    , expandedCleanRegions  = Set.empty
+                                    , lastJumpedConflictIdx = Nothing
+                                    , activeConflictIdx     = if nextOutcome.conflictCount > 0 then Just zeroConflictIndex else Nothing
+                                    , mergeViewTab          = MergeTabResolve
+                                    , compareBaseline       = prevMs.compareBaseline
+                                    , previewBaseline       = prevMs.previewBaseline
+                                    , previewDiffLineLimit  = defaultDiffLineLimit
+                                    }
+                            modify $ \ s -> setStickyNotice env.messages.noticeMergeReloaded
+                                $ modifyWorkspaceWithDevice
+                                    (\ d w ->
+                                        ( d { lastError = Nothing }
+                                        , w { activeModal = Just (ModalConflictMerge (MergeReady nextSession)) }
+                                        )
+                                    )
+                                    s
+                (Just (ModalConflictMerge (MergeReady prevMs)), Left err) | prevMs.docId == docId ->
+                    modifyWorkspaceWithDeviceM $ \ d w ->
+                        ( d { lastError = Just (formatApiClientError env.messages err) }
+                        , w { activeModal = Just (ModalConflictMerge (MergeReady prevMs { isSavingMerge = False })) }
+                        )
+                _ -> pure ()
 
 -- | 'CloseConflictMerge' アクションを処理する: 3-way マージ解決モーダルを閉じる
 handleCloseConflictMerge :: Effect () () ClientState ClientAction
 handleCloseConflictMerge =
-    modify $ \ s -> case s.conflictMerge of
+    modify $ \ s -> case conflictMergeMaybe s of
         Just (MergeReady ms) | ms.isSavingMerge || ms.isSavingAsNew -> s
-        _ -> s
-            { conflictMerge   = Nothing
-            , mergeRequestSeq = nextReqSeq s.mergeRequestSeq
-            }
+        _ -> closeModalIf isConflictMergeModal
+            $ modifyWorkspace (\ w -> w { mergeRequestSeq = nextReqSeq w.mergeRequestSeq }) s
 
 -- | 'ToggleMergeCleanRegion' アクションを処理する: 3-way マージ内の折りたたまれた無競合 ('MergeClean') ブロックを開閉する
 handleToggleMergeCleanRegion :: Int -> Effect () () ClientState ClientAction
 handleToggleMergeCleanRegion regionIdx =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) ->
-            let nextExpanded :: Set Int
-                nextExpanded =
-                    if Set.member regionIdx ms.expandedCleanRegions
-                        then Set.delete regionIdx ms.expandedCleanRegions
-                        else Set.insert regionIdx ms.expandedCleanRegions
-            in  s { conflictMerge = Just (MergeReady ms { expandedCleanRegions = nextExpanded }) }
-        _ -> s
+    modify $ mapConflictMergeModal $ mapMergeReady $ \ ms ->
+        let nextExpanded :: Set Int
+            nextExpanded =
+                if Set.member regionIdx ms.expandedCleanRegions
+                    then Set.delete regionIdx ms.expandedCleanRegions
+                    else Set.insert regionIdx ms.expandedCleanRegions
+        in  ms { expandedCleanRegions = nextExpanded }
 
 -- | 'JumpToNextUnresolvedConflict' アクションを処理する: 3-way マージ内の次の未解決競合カードへスクロール移動する
 handleJumpToNextUnresolvedConflict :: ClientEnv -> Effect () () ClientState ClientAction
 handleJumpToNextUnresolvedConflict env = do
     st <- get
-    case st.conflictMerge of
+    case conflictMergeMaybe st of
         Just (MergeReady ms) ->
             let unresolvedIndices :: [ConflictIndex]
                 unresolvedIndices =
@@ -2461,12 +2650,12 @@ handleJumpToNextUnresolvedConflict env = do
                                         (x : _) -> x
                                         []      -> firstIdx
                         in  do
-                            modify $ \ s -> s
-                                { conflictMerge = Just (MergeReady ms
+                            modifyWorkspaceM $ \ w -> w
+                                { activeModal = Just (ModalConflictMerge (MergeReady ms
                                     { lastJumpedConflictIdx = Just nextIdx
                                     , activeConflictIdx     = Just nextIdx
                                     , mergeViewTab          = MergeTabResolve
-                                    })
+                                    }))
                                 }
                             io_ (env.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
@@ -2476,133 +2665,147 @@ handleJumpToNextUnresolvedConflict env = do
 handleOpenDraftCenter :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenDraftCenter env = do
     st <- get
-    when (isJust (currentUserProfile st)
-            && not st.isLoggingOut
-            && not (isSwrPending st)
-            && (not (hasBlockingModalOpen st) || st.draftCenter.draftCenterOpen)) $ do
-        modify $ \ s -> s
-            { draftCenter = s.draftCenter
-                { draftCenterOpen         = True
-                , confirmDiscardAllDrafts = False
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
+        when (not ws.isLoggingOut
+                && not (authModeIsSwrPending mode)
+                && (not (hasBlockingModalOpen st) || isDraftCenterOpen st)) $ do
+            modifyWorkspaceM $ \ w -> w
+                { activeModal  = Just ModalDraftCenter
+                , draftCenter  = w.draftCenter
+                    { confirmDiscardAllDrafts = False
+                    }
+                , quickPalette = w.quickPalette
+                    { commandPaletteQuery = ""
+                    }
+                , activeMenu   = Nothing
                 }
-            , quickPalette = s.quickPalette
-                { commandPaletteOpen      = False
-                , commandPaletteQuery     = ""
-                }
-            , settingsModalTab        = Nothing
-            , exportModalOpen         = False
-            , headerMenuOpen          = False
-            , listBottomMenuOpen      = False
-            , toolbarMenuOpen         = False
-            , openDocRowMenuId        = Nothing
-            }
-        ensureFullOfflineStoreLoaded env
+            ensureFullOfflineStoreLoaded env
 
 -- | 'CloseDraftCenter' アクションを処理する: ドラフトセンターモーダルを閉じる (M68 Phase 2)
 handleCloseDraftCenter :: Effect () () ClientState ClientAction
 handleCloseDraftCenter =
-    modify $ \ s -> s
-        { draftCenter = s.draftCenter
-            { draftCenterOpen         = False
-            , confirmDiscardAllDrafts = False
-            }
-        }
+    modify $ \ s -> closeModalIf (== ModalDraftCenter)
+        $ modifyWorkspace
+            (\ w -> w
+                { draftCenter = w.draftCenter
+                    { confirmDiscardAllDrafts = False
+                    }
+                }
+            )
+            s
 
 -- | 'DraftCenterDiscardDraft' アクションを処理する: ドラフトセンターから指定文書の未保存ローカルドラフトを破棄する (M68 Phase 2)
 handleDraftCenterDiscardDraft :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
-handleDraftCenterDiscardDraft env docId = do
-    st <- get
-    when (isNothing st.savingDocument && not st.isLoggingOut && not (isSwrPending st)) $ do
-        case st.selectedDocument of
-            Just doc | doc.id == docId -> do
-                let serverDraft :: EditorDraft
-                    serverDraft = draftFromDocument doc
-                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne $ clearDirtyFlags s
-                    { draft                   = serverDraft
-                    , storedDrafts            = Map.delete docId s.storedDrafts
-                    , draftSyncState          = DraftSyncIdle
-                    , restoredDraftDocId      = Nothing
-                    , staleDraftPrompt        = Nothing
-                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
-                    , editorSyncVersion       = s.editorSyncVersion + 1
-                    , editorStats             = computeTextStats (toText serverDraft.body)
-                    , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
-                    , splitFallbackSuppressed = s.splitFallbackSuppressed
-                    , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
-                    , canUndo                 = False
-                    , canRedo                 = False
-                    }
-                syncEditorFromCurrentState env True
-            _ ->
-                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne s
-                    { storedDrafts            = Map.delete docId s.storedDrafts
-                    , restoredDraftDocId      = if s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
-                    , staleDraftPrompt        = case s.staleDraftPrompt of
-                        Just sd | sd.docId == docId -> Nothing
-                        other                       -> other
-                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
-                    }
-        for_ (currentUserId st) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid docId))
+handleDraftCenterDiscardDraft env docId =
+    withWorkspaceWithModeM $ \ mode ws ->
+        when (isNothing ws.activeSave && not ws.isLoggingOut && not (authModeIsSwrPending mode)) $ do
+            case ws.activeEditor of
+                Just ed | ed.selectedDoc.id == docId -> do
+                    let doc :: Document
+                        doc = ed.selectedDoc
+                    modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne
+                        $ modifyWorkspaceWithDevice
+                            (\ d w ->
+                                ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                , w
+                                    { activeEditor            = Just (mkCleanActiveEditor doc)
+                                    , storedDrafts            = Map.delete docId w.storedDrafts
+                                    , draftSyncState          = DraftSyncIdle
+                                    , restoredDraftDocId      = Nothing
+                                    , staleDraftPrompt        = Nothing
+                                    , draftCenter             = w.draftCenter { confirmDiscardAllDrafts = False }
+                                    , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
+                                    , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                    }
+                                )
+                            )
+                            s
+                        & closeDiffBeforeSaveModal
+                    syncEditorFromCurrentState env True
+                _ ->
+                    modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftDiscardedOne
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { storedDrafts       = Map.delete docId w.storedDrafts
+                                , restoredDraftDocId = if w.restoredDraftDocId == Just docId then Nothing else w.restoredDraftDocId
+                                , staleDraftPrompt   = case w.staleDraftPrompt of
+                                    Just sd | sd.docId == docId -> Nothing
+                                    other                       -> other
+                                , draftCenter        = w.draftCenter { confirmDiscardAllDrafts = False }
+                                }
+                            )
+                            s
+            io_ (env.draftStorage.deleteStoredDraft (authModeUserId mode) docId)
 
 -- | 'DraftCenterRequestDiscardAllDrafts' アクションを処理する: 未保存ドラフト全件破棄の 2 段階確認を開始する (M68 Phase 2)
 handleDraftCenterRequestDiscardAllDrafts :: Effect () () ClientState ClientAction
 handleDraftCenterRequestDiscardAllDrafts = do
     st <- get
-    when (isNothing st.savingDocument && not (null (collectDraftCenterStoredDrafts st))) $
-        modify (\ s -> s { draftCenter = s.draftCenter { confirmDiscardAllDrafts = True } })
+    for_ (workspaceMaybe st) $ \ ws ->
+        when (isNothing ws.activeSave && not (null (collectDraftCenterStoredDrafts st))) $
+            modifyWorkspaceM (\ w -> w { draftCenter = w.draftCenter { confirmDiscardAllDrafts = True } })
 
 -- | 'DraftCenterCancelDiscardAllDrafts' アクションを処理する: 未保存ドラフト全件破棄の 2 段階確認をキャンセルする (M68 Phase 2)
 handleDraftCenterCancelDiscardAllDrafts :: Effect () () ClientState ClientAction
 handleDraftCenterCancelDiscardAllDrafts =
-    modify (\ s -> s { draftCenter = s.draftCenter { confirmDiscardAllDrafts = False } })
+    modifyWorkspaceM (\ w -> w { draftCenter = w.draftCenter { confirmDiscardAllDrafts = False } })
 
 -- | 'DraftCenterConfirmDiscardAllDrafts' アクションを処理する: 孤立ドラフトを除く全未保存ローカルドラフトを一括破棄する (M68 Phase 2)
 handleDraftCenterConfirmDiscardAllDrafts :: ClientEnv -> Effect () () ClientState ClientAction
 handleDraftCenterConfirmDiscardAllDrafts env = do
     st <- get
-    when (isNothing st.savingDocument && not st.isLoggingOut && not (isSwrPending st)) $ do
-        let targetIds :: [DocumentId]
-            targetIds = map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts st)
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
+        when (isNothing ws.activeSave && not ws.isLoggingOut && not (authModeIsSwrPending mode)) $ do
+            let targetIds :: [DocumentId]
+                targetIds = map (\ (did, _, _) -> did) (collectDraftCenterStoredDrafts st)
 
-            targetIdSet :: Set DocumentId
-            targetIdSet = Set.fromList targetIds
+                targetIdSet :: Set DocumentId
+                targetIdSet = Set.fromList targetIds
 
-            shouldRevertSelected :: Bool
-            shouldRevertSelected = case st.selectedDocument of
-                Just doc -> not (isTrashed doc) && (isCurrentDocumentDirty st || Set.member doc.id targetIdSet)
-                Nothing  -> False
-        if shouldRevertSelected
-            then for_ st.selectedDocument $ \ doc -> do
-                let serverDraft :: EditorDraft
-                    serverDraft = draftFromDocument doc
-                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded $ clearDirtyFlags s
-                    { draft                   = serverDraft
-                    , storedDrafts            = Map.withoutKeys s.storedDrafts targetIdSet
-                    , draftSyncState          = DraftSyncIdle
-                    , restoredDraftDocId      = Nothing
-                    , staleDraftPrompt        = Nothing
-                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
-                    , editorSyncVersion       = s.editorSyncVersion + 1
-                    , editorStats             = computeTextStats (toText serverDraft.body)
-                    , editorViewMode          = normalizeViewMode serverDraft.format s.editorViewMode
-                    , splitFallbackSuppressed = s.splitFallbackSuppressed
-                    , diffBeforeSave          = closeDiffBeforeSaveState s.diffBeforeSave
-                    , canUndo                 = False
-                    , canRedo                 = False
-                    }
-                syncEditorFromCurrentState env True
-            else
-                modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded s
-                    { storedDrafts            = Map.withoutKeys s.storedDrafts targetIdSet
-                    , restoredDraftDocId      = case s.restoredDraftDocId of
-                        Just rid | Set.member rid targetIdSet -> Nothing
-                        other                                 -> other
-                    , staleDraftPrompt        = case s.staleDraftPrompt of
-                        Just sd | Set.member sd.docId targetIdSet -> Nothing
-                        other                                     -> other
-                    , draftCenter = s.draftCenter { confirmDiscardAllDrafts = False }
-                    }
-        for_ (currentUserId st) $ \ uid ->
+                shouldRevertSelected :: Bool
+                shouldRevertSelected = case ws.activeEditor of
+                    Just ed -> not (isTrashed ed.selectedDoc) && (isCurrentDocumentDirty st || Set.member ed.selectedDoc.id targetIdSet)
+                    Nothing -> False
+            if shouldRevertSelected
+                then for_ ws.activeEditor $ \ ed -> do
+                    let doc :: Document
+                        doc = ed.selectedDoc
+                    modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded
+                        $ modifyWorkspaceWithDevice
+                            (\ d w ->
+                                ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                , w
+                                    { activeEditor            = Just (mkCleanActiveEditor doc)
+                                    , storedDrafts            = Map.withoutKeys w.storedDrafts targetIdSet
+                                    , draftSyncState          = DraftSyncIdle
+                                    , restoredDraftDocId      = Nothing
+                                    , staleDraftPrompt        = Nothing
+                                    , draftCenter             = w.draftCenter { confirmDiscardAllDrafts = False }
+                                    , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
+                                    , splitFallbackSuppressed = w.splitFallbackSuppressed
+                                    }
+                                )
+                            )
+                            s
+                        & closeDiffBeforeSaveModal
+                    syncEditorFromCurrentState env True
+                else
+                    modify $ \ s -> setAutoDismissNotice env.messages.diffUi.noticeDraftsAllDiscarded
+                        $ modifyWorkspace
+                            (\ w -> w
+                                { storedDrafts       = Map.withoutKeys w.storedDrafts targetIdSet
+                                , restoredDraftDocId = case w.restoredDraftDocId of
+                                    Just rid | Set.member rid targetIdSet -> Nothing
+                                    other                                 -> other
+                                , staleDraftPrompt   = case w.staleDraftPrompt of
+                                    Just sd | Set.member sd.docId targetIdSet -> Nothing
+                                    other                                     -> other
+                                , draftCenter        = w.draftCenter { confirmDiscardAllDrafts = False }
+                                }
+                            )
+                            s
+            let uid :: UserId
+                uid = authModeUserId mode
             for_ targetIds (io_ . env.draftStorage.deleteStoredDraft uid)
 
 -- | 'DraftCenterSyncNow' アクションを処理する: ドラフトセンターから未同期保存キューの一括同期を開始する (M68 Phase 2)
@@ -2638,61 +2841,48 @@ handleDraftCenterDiscardConflict = handleDismissSyncConflict
 -- | 'SetMergeViewTab' アクションを処理する: 3-way マージモーダルの表示タブ（解決 / 結果プレビュー）を切り替える (M68 Phase 2)
 handleSetMergeViewTab :: MergeViewTab -> Effect () () ClientState ClientAction
 handleSetMergeViewTab tab =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) -> s { conflictMerge = Just (MergeReady ms { mergeViewTab = tab }) }
-        _                    -> s
+    modify $ mapConflictMergeModal $ mapMergeReady (\ ms -> ms { mergeViewTab = tab })
 
 -- | 'SetMergeCompareBaseline' アクションを処理する: 3-way マージ競合カードの比較基準を切り替える (M68 Phase 2)
 handleSetMergeCompareBaseline :: MergeCompareBaseline -> Effect () () ClientState ClientAction
 handleSetMergeCompareBaseline baseline =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) -> s { conflictMerge = Just (MergeReady ms { compareBaseline = baseline }) }
-        _                    -> s
+    modify $ mapConflictMergeModal $ mapMergeReady (\ ms -> ms { compareBaseline = baseline })
 
 -- | 'SetMergePreviewBaseline' アクションを処理する: 3-way マージ結果プレビューの差分比較基準を切り替える (M68 Phase 2)
 handleSetMergePreviewBaseline :: MergePreviewBaseline -> Effect () () ClientState ClientAction
 handleSetMergePreviewBaseline baseline =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) ->
-            s
-                { conflictMerge = Just (MergeReady ms
-                    { previewBaseline      = baseline
-                    , previewDiffLineLimit = defaultDiffLineLimit
-                    })
-                }
-        _ -> s
+    modify $ mapConflictMergeModal $ mapMergeReady $ \ ms -> ms
+        { previewBaseline      = baseline
+        , previewDiffLineLimit = defaultDiffLineLimit
+        }
 
 -- | 'ExpandMergePreviewDiff' アクションを処理する: 3-way マージ結果プレビュー差分の表示行数上限を拡張する (M68 Phase 2)
 handleExpandMergePreviewDiff :: Bool -> Effect () () ClientState ClientAction
 handleExpandMergePreviewDiff showAll =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) ->
-            let nextLimit :: Int
-                nextLimit
-                    | showAll = maxBound
-                    | ms.previewDiffLineLimit > maxBound - defaultDiffLineLimit = maxBound
-                    | otherwise = ms.previewDiffLineLimit + defaultDiffLineLimit
-            in  s { conflictMerge = Just (MergeReady ms { previewDiffLineLimit = nextLimit }) }
-        _ -> s
+    modify $ mapConflictMergeModal $ mapMergeReady $ \ ms ->
+        let nextLimit :: Int
+            nextLimit
+                | showAll = maxBound
+                | ms.previewDiffLineLimit > maxBound - defaultDiffLineLimit = maxBound
+                | otherwise = ms.previewDiffLineLimit + defaultDiffLineLimit
+        in  ms { previewDiffLineLimit = nextLimit }
 
 -- | 'FocusMergeConflict' アクションを処理する: 3-way マージ内の指定競合ブロックをアクティブ化する (M68 Phase 2)
 handleFocusMergeConflict :: ConflictIndex -> Effect () () ClientState ClientAction
 handleFocusMergeConflict idx =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | conflictIndexValue idx < ms.mergeOutcome.conflictCount ->
-            s
-                { conflictMerge = Just (MergeReady ms
-                    { activeConflictIdx = Just idx
-                    , mergeViewTab      = MergeTabResolve
-                    })
+    modify $ mapConflictMergeModal $ mapMergeReady $ \ ms ->
+        if conflictIndexValue idx < ms.mergeOutcome.conflictCount
+            then ms
+                { activeConflictIdx = Just idx
+                , mergeViewTab      = MergeTabResolve
                 }
-        _ -> s
+            else ms
 
 -- | 'JumpToMergeConflictStep' アクションを処理する: 3-way マージ内で次 (+1) / 前 (-1) の競合カードへ循環移動しスクロールする (M68 Phase 2)
 handleJumpToMergeConflictStep :: ClientEnv -> Int -> Effect () () ClientState ClientAction
 handleJumpToMergeConflictStep env delta = do
     st <- get
-    case st.conflictMerge of
+    case conflictMergeMaybe st of
         Just (MergeReady ms) ->
             let conflictIndices :: [ConflictIndex]
                 conflictIndices = [ cb.conflictIndex | MergeConflict cb <- ms.mergeOutcome.regions ]
@@ -2711,11 +2901,11 @@ handleJumpToMergeConflictStep env delta = do
                             nextIdx = case drop curPos conflictIndices of
                                 (x : _) -> x
                                 []      -> firstIdx
-                        modify $ \ s -> s
-                            { conflictMerge = Just (MergeReady ms
+                        modifyWorkspaceM $ \ w -> w
+                            { activeModal = Just (ModalConflictMerge (MergeReady ms
                                 { activeConflictIdx = Just nextIdx
                                 , mergeViewTab      = MergeTabResolve
-                                })
+                                }))
                             }
                         io_ (env.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
@@ -2723,59 +2913,64 @@ handleJumpToMergeConflictStep env delta = do
 -- | 'InsertConflictCustomTemplate' アクションを処理する: カスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける (M68 Phase 2)
 handleInsertConflictCustomTemplate :: ConflictIndex -> ConflictChoice -> Effect () () ClientState ClientAction
 handleInsertConflictCustomTemplate idx templateChoice =
-    modify $ \ s -> case s.conflictMerge of
-        Just (MergeReady ms) | not ms.isSavingMerge && not ms.isSavingAsNew ->
+    modifyWorkspaceWithDeviceM $ \ d w -> case w.activeModal of
+        Just (ModalConflictMerge (MergeReady ms)) | not ms.isSavingMerge && not ms.isSavingAsNew ->
             case [ cb | MergeConflict cb <- ms.mergeOutcome.regions, cb.conflictIndex == idx ] of
                 (cb : _) ->
                     let tplText :: Text
                         tplText = resolveConflictBlock templateChoice cb
-                    in  s
-                            { conflictMerge = Just (MergeReady ms
+                    in  ( d { lastError = Nothing }
+                        , w
+                            { activeModal = Just (ModalConflictMerge (MergeReady ms
                                 { choices           = Map.insert idx (ChooseCustom tplText) ms.choices
                                 , activeConflictIdx = Just idx
-                                })
-                            , lastError     = Nothing
+                                }))
                             }
-                [] -> s
-        _ -> s
+                        )
+                [] -> (d, w)
+        _ -> (d, w)
 
 -- | 'SaveMergedAsNewDocument' アクションを処理する: 解決済み 3-way マージ結果を別名の新規文書として保存する (M68 Phase 2)。
 -- 他文書または同一文書の追加編集が未保存のまま開かれている場合は確認モーダル ('NavSaveMergedAsNew') を挟んで消失を防ぐ。
 handleSaveMergedAsNewDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleSaveMergedAsNewDocument env = do
     st <- get
-    case (currentAuthSession st, st.conflictMerge) of
-        (Just _, Just (MergeReady ms))
-            | st.networkStatus == NetworkOnline
-                && not ms.isSavingMerge
-                && not ms.isSavingAsNew
-                && not st.isCreatingDocument
-                && not st.isImportingDocument ->
-                case buildMergeSaveAsNewRequest
-                        env.messages.untitledDocument
-                        env.messages.diffUi.mergeSaveAsNewTitleSuffix
-                        env.messages.diffUi.mergeSaveAsNewNoteSuffix
-                        ms of
-                    Left (Left _) ->
-                        modify (\ s -> s { lastError = Just env.messages.errMergeUnresolved })
-                    Left (Right vErr) ->
-                        modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
-                    Right _ ->
-                        let isUnmodifiedSameConflictDraft :: Bool
-                            isUnmodifiedSameConflictDraft =
-                                fmap (.id) st.selectedDocument == Just ms.docId
-                                    && not st.hasPendingEditorBody
-                                    && case validateEditorDraft st.draft of
-                                        Right req ->
-                                            req.title == ms.localSave.title
-                                                && req.body == ms.localSave.body
-                                                && req.format == ms.localSave.format
-                                                && req.folder == ms.localSave.folder
-                                                && req.tags == ms.localSave.tags
-                                        Left _ -> False
-                        in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
-                                then modify (\ s -> s { pendingNavigation = Just NavSaveMergedAsNew })
-                                else executeSaveMergedAsNew env
+    case st.session of
+        SessionWorkspace mode ws -> case (authModeSession mode, ws.activeModal) of
+            (Just _, Just (ModalConflictMerge (MergeReady ms)))
+                | st.device.networkStatus == NetworkOnline
+                    && not ms.isSavingMerge
+                    && not ms.isSavingAsNew
+                    && not ws.isCreatingDocument
+                    && not ws.isImportingDocument ->
+                    case buildMergeSaveAsNewRequest
+                            env.messages.untitledDocument
+                            env.messages.diffUi.mergeSaveAsNewTitleSuffix
+                            env.messages.diffUi.mergeSaveAsNewNoteSuffix
+                            ms of
+                        Left (Left _) ->
+                            modifyDeviceM (\ d -> d { lastError = Just env.messages.errMergeUnresolved })
+                        Left (Right vErr) ->
+                            modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
+                        Right _ ->
+                            let isUnmodifiedSameConflictDraft :: Bool
+                                isUnmodifiedSameConflictDraft = case ws.activeEditor of
+                                    Just ed
+                                        | ed.selectedDoc.id == ms.docId
+                                            && not ed.hasPendingEditorBody ->
+                                            case validateEditorDraft ed.draft of
+                                                Right req ->
+                                                    req.title == ms.localSave.title
+                                                        && req.body == ms.localSave.body
+                                                        && req.format == ms.localSave.format
+                                                        && req.folder == ms.localSave.folder
+                                                        && req.tags == ms.localSave.tags
+                                                Left _ -> False
+                                    _ -> False
+                            in  if isCurrentDocumentDirty st && not isUnmodifiedSameConflictDraft
+                                    then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavSaveMergedAsNew) })
+                                    else executeSaveMergedAsNew env
+            _ -> pure ()
         _ -> pure ()
 
 -- | 'MergedSavedAsNew' アクションを処理する: 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答処理 (M68 Phase 2)
@@ -2789,27 +2984,32 @@ handleMergedSavedAsNew env seqNo origDocId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
         let shouldReloadList :: Bool
-            shouldReloadList = stBefore.pendingListReloadAfterCreate
+            shouldReloadList = withWorkspaceOr False (.pendingListReloadAfterCreate) stBefore
         case eDoc of
             Right newDoc -> do
                 modify $ \ s ->
                     let base :: ClientState
-                        base = (applyDocumentCreated env.messages (Right newDoc) s)
-                            { pendingListReloadAfterCreate = False
-                            }
-                    in  setAutoDismissNotice env.messages.diffUi.noticeMergeSavedAsNew base
-                            { conflictMerge            = Nothing
-                            , syncConflicts            = Map.delete origDocId base.syncConflicts
-                            , pendingSaves             = Map.delete origDocId base.pendingSaves
-                            , storedDrafts             = Map.delete origDocId base.storedDrafts
-                            , failedOfflineWriteDocIds = Set.delete origDocId base.failedOfflineWriteDocIds
-                            , pendingSaveRollbacks     = Map.delete origDocId base.pendingSaveRollbacks
-                            , conflictWriteRollbacks   = Map.delete origDocId base.conflictWriteRollbacks
-                            , filterState              = if shouldReloadList then defaultFilterState else base.filterState
-                            , lastError                = Nothing
-                            }
+                        base = applyDocumentCreated env.messages (Right newDoc) s
+                    in  closeModalIf isConflictMergeModal
+                            $ setAutoDismissNotice env.messages.diffUi.noticeMergeSavedAsNew
+                            $ modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    ( d { lastError = Nothing }
+                                    , w
+                                        { pendingListReloadAfterCreate = False
+                                        , syncConflicts                = Map.delete origDocId w.syncConflicts
+                                        , pendingSaves                 = Map.delete origDocId w.pendingSaves
+                                        , storedDrafts                 = Map.delete origDocId w.storedDrafts
+                                        , failedOfflineWriteDocIds     = Set.delete origDocId w.failedOfflineWriteDocIds
+                                        , pendingSaveRollbacks         = Map.delete origDocId w.pendingSaveRollbacks
+                                        , conflictWriteRollbacks       = Map.delete origDocId w.conflictWriteRollbacks
+                                        , filterState                  = if shouldReloadList then defaultFilterState else w.filterState
+                                        }
+                                    )
+                                )
+                                base
                 syncEditorFromCurrentState env False
-                modify (\ s -> s { routing = s.routing { pendingDeepLinkDocId = Nothing } })
+                modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                 cacheDocumentLocally env newDoc
                 syncBrowserUrl env HistoryPush (RouteDocument newDoc.id)
                 for_ (currentUserId stBefore) $ \ uid ->
@@ -2824,14 +3024,20 @@ handleMergedSavedAsNew env seqNo origDocId eDoc =
                 when (shouldAutoFocusModalInput stBefore) $
                     io_ (env.sendEditorCmd CmdFocusFromModal)
             Left apiErr ->
-                modify $ \ s -> s
-                    { isCreatingDocument           = False
-                    , pendingListReloadAfterCreate = False
-                    , conflictMerge                = case s.conflictMerge of
-                        Just (MergeReady ms) | ms.docId == origDocId -> Just (MergeReady ms { isSavingAsNew = False })
-                        other                                        -> other
-                    , lastError                    = Just (formatApiClientError env.messages apiErr)
-                    }
+                modify $ \ s ->
+                    mapConflictMergeModal
+                        (mapMergeReady (\ ms -> if ms.docId == origDocId then ms { isSavingAsNew = False } else ms))
+                        (modifyWorkspaceWithDevice
+                            (\ d w ->
+                                ( d { lastError = Just (formatApiClientError env.messages apiErr) }
+                                , w
+                                    { isCreatingDocument           = False
+                                    , pendingListReloadAfterCreate = False
+                                    }
+                                )
+                            )
+                            s
+                        )
 
 -- | ドラフトセンターおよび 3-way 競合マージモーダルのサブアクションを処理する。
 handleDraftCenterMergeAction :: ClientEnv -> DraftCenterMergeAction -> Effect () () ClientState ClientAction
@@ -2970,3 +3176,12 @@ handleOfflineSyncAction env action = case action of
         handleOrphanDraftRecovered env a1 a2 a3
     DiscardOrphanedDraft a1 ->
         handleDiscardOrphanedDraft env a1
+
+isConflictModalForDoc :: DocumentId -> ActiveModal -> Bool
+isConflictModalForDoc docId (ModalConflictMerge (MergeLoading _ mid)) = mid == docId
+isConflictModalForDoc docId (ModalConflictMerge (MergeReady ms))      = ms.docId == docId
+isConflictModalForDoc _     _                                         = False
+
+mapMergeReady :: (MergeSession -> MergeSession) -> ConflictMergeState -> ConflictMergeState
+mapMergeReady f (MergeReady ms) = MergeReady (f ms)
+mapMergeReady _ other           = other

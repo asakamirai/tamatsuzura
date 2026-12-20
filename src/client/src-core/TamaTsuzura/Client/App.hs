@@ -33,15 +33,48 @@ module TamaTsuzura.Client.App
     , InspectorTab(..)
     , computeQuotaPercent
     , computeTrashRemainingDays
-    , AuthState(..)
+    , PriorSessionAuth(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserProfile
+    , authModeUserId
+    , authModeIsSwrPending
+    , authModeIsSwrUnconfirmed
+    , authModeSwrDocId
     , currentAuthSession
     , currentUserProfile
     , currentUserId
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
+    , modifyWorkspaceMode
+    , publicShareViewMaybe
+    , authFormMaybe
+    , isBootingSession
+    , isUnauthenticatedSession
+    , isWorkspaceSession
+    , isPublicShareSession
+    , toPriorSessionAuth
+    , advanceResetCountersFrom
+    , freshWorkspaceState
+    , openSettingsModalTab
+    , toggleHeaderMenuState
     , MobilePane(..)
     , EditorViewMode(..)
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , filterSelectedTags
+    , filterTagFilterMode
+    , filterUntaggedOnly
+    , mkTagFilterFromList
     , selectedFirstTag
     , filterStateToTagFilter
     , filterStateToOfflineFilter
@@ -50,6 +83,63 @@ module TamaTsuzura.Client.App
     , filterStateToSavedSearch
     , applySavedSearchToFilterState
     , doesFilterMatchSavedSearch
+    , ActiveSaveOp(..)
+    , mkActiveSaveOp
+    , isSavingDocId
+    , ActiveMenu(..)
+    , isMenuOpen
+    , openDocRowMenuMaybe
+    , isStatsPopoverOpen
+    , isOverflowMenuOpen
+    , closeOverflowMenusOnly
+    , closeAllMenus
+    , ConfirmDialog(..)
+    , pendingNavigationMaybe
+    , confirmSoftDeleteMaybe
+    , confirmPermanentDeleteMaybe
+    , confirmRestoreRevMaybe
+    , isConfirmEmptyTrashOpen
+    , isConfirmBulkPermanentDeleteOpen
+    , isConfirmRestoreRevision
+    , isConfirmPendingNav
+    , clearConfirmIf
+    , clearConfirmForDocIds
+    , clearBulkConfirmIfEmpty
+    , ActiveModal(..)
+    , settingsModalTabMaybe
+    , conflictMergeMaybe
+    , extParamPromptMaybe
+    , isBackupModalOpen
+    , isDiffModalOpen
+    , isMacroManagerModalOpen
+    , isCommandPaletteOpen
+    , isExportModalOpen
+    , isTemplateModalOpen
+    , isShareModalOpen
+    , isDraftCenterOpen
+    , isBlockingActiveModal
+    , isSettingsModal
+    , isConflictMergeModal
+    , isExtParamPromptModal
+    , closeModalIf
+    , closeDiffBeforeSaveModal
+    , closeDocumentShareModal
+    , mapConflictMergeModal
+    , mapExtParamPromptModal
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , mkCleanActiveEditor
+    , selectedDocumentMaybe
+    , selectedDocId
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , isActiveBodyDirty
+    , isActiveMetaDirty
+    , hasPendingBody
+    , canEditorUndo
+    , canEditorRedo
+    , mapActiveEditor
+    , setActiveDraft
     , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
@@ -118,6 +208,7 @@ module TamaTsuzura.Client.App
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
+    , BacklinksData(..)
     , BacklinksState(..)
     , emptyBacklinksState
     , resetBacklinksState
@@ -125,15 +216,57 @@ module TamaTsuzura.Client.App
     , DocumentShareModalState(..)
     , emptyDocumentShareModalState
     , resetDocumentShareModalState
+    , PublicPasscodeGate(..)
+    , emptyPublicPasscodeGate
+    , PublicSharePhase(..)
     , PublicShareViewState(..)
     , initialPublicShareViewState
     , notFoundPublicShareViewState
+    , publicShareDocumentMaybe
     , ShareAction(..)
     , PreviewCacheState(..)
     , emptyPreviewCacheState
     , resetPreviewCacheState
+    , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
+    , SecretText(..)
+    , mkSecretText
+    , emptySecretText
+    , isSecretEmpty
+    , AsyncData(..)
+    , isAsyncLoading
+    , asyncReadyMaybe
+    , asyncFreshMaybe
+    , asyncErrorMaybe
+    , hasAsyncLoadedOnce
+    , startAsyncLoad
+    , failAsyncLoad
+    , clearAsyncError
+    , finishAsyncMutation
+    , mapAsyncReady
+    , LruCache(..)
+    , emptyLruCache
+    , lruLookup
+    , lruMember
+    , lruSize
+    , lruNull
+    , lruKeys
+    , lruElems
+    , lruToList
+    , lruInsert
+    , lruInsertWithTieBreaker
+    , lruTouch
+    , lruAdjust
+    , lruDelete
+    , lruWithoutKeys
+    , lruFilter
+    , lruUnionMissing
+    , lruFromMap
+    , SyncLockState(..)
+    , isSyncLockHeld
+    , isSyncLockAcquiring
+    , shouldRetrySyncAfterLockFail
     , BridgeSyncState(..)
     , emptyBridgeSyncState
     , BulkExportState(..)
@@ -168,7 +301,8 @@ module TamaTsuzura.Client.App
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
-    , SwrStatus(..)
+    , SessionResetCounters(..)
+    , initialSessionResetCounters
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -403,6 +537,11 @@ module TamaTsuzura.Client.App
     , nextEditorViewModeForToggle
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
+    , EscapeResolution(..)
+    , resolveEscapeModalAction
+    , resolveEscapeAction
+    , resolveMergeShortcutAction
+    , buildUiKeyContext
       -- * Miso MVU 更新ロジック
     , updateClient
     , mkClientComponent
@@ -440,6 +579,7 @@ import           TamaTsuzura.Client.EditorBridge
     ( DocLinkCandidate
     , EditorCommand(..)
     , EditorEvent(..)
+    , UiKeyContext(..)
     , editorEventsSub
     )
 import qualified TamaTsuzura.Client.Ffi                 as Ffi
@@ -528,6 +668,11 @@ import           TamaTsuzura.Client.Action
     , shouldCloseOverflowMenus
     , mayChangeSelectedDocument
     , mayAffectDocLinkCandidates
+    , EscapeResolution(..)
+    , resolveEscapeModalAction
+    , resolveEscapeAction
+    , resolveMergeShortcutAction
+    , buildUiKeyContext
     )
 import           TamaTsuzura.Client.Ids
     ( SessionSeq(..)
@@ -637,15 +782,48 @@ import           TamaTsuzura.Client.State
     , VersionInfoModalState(..)
     , emptyVersionInfoModalState
     , compareClientAndServerVersion
-    , AuthState(..)
+    , PriorSessionAuth(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeSession
+    , authModeUserProfile
+    , authModeUserId
+    , authModeIsSwrPending
+    , authModeIsSwrUnconfirmed
+    , authModeSwrDocId
     , currentAuthSession
     , currentUserProfile
     , currentUserId
+    , workspaceMaybe
+    , workspaceModeMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceWithDevice
+    , modifyWorkspaceMode
+    , publicShareViewMaybe
+    , authFormMaybe
+    , isBootingSession
+    , isUnauthenticatedSession
+    , isWorkspaceSession
+    , isPublicShareSession
+    , toPriorSessionAuth
+    , advanceResetCountersFrom
+    , freshWorkspaceState
+    , openSettingsModalTab
+    , toggleHeaderMenuState
     , MobilePane(..)
     , EditorViewMode(..)
     , PendingNavigation(..)
     , FilterState(..)
     , defaultFilterState
+    , filterSelectedTags
+    , filterTagFilterMode
+    , filterUntaggedOnly
+    , mkTagFilterFromList
     , selectedFirstTag
     , filterStateToTagFilter
     , filterStateToOfflineFilter
@@ -654,6 +832,62 @@ import           TamaTsuzura.Client.State
     , filterStateToSavedSearch
     , applySavedSearchToFilterState
     , doesFilterMatchSavedSearch
+    , ActiveSaveOp(..)
+    , mkActiveSaveOp
+    , isSavingDocId
+    , ActiveMenu(..)
+    , isMenuOpen
+    , openDocRowMenuMaybe
+    , isStatsPopoverOpen
+    , isOverflowMenuOpen
+    , closeOverflowMenusOnly
+    , closeAllMenus
+    , ConfirmDialog(..)
+    , pendingNavigationMaybe
+    , confirmSoftDeleteMaybe
+    , confirmPermanentDeleteMaybe
+    , confirmRestoreRevMaybe
+    , isConfirmEmptyTrashOpen
+    , isConfirmBulkPermanentDeleteOpen
+    , isConfirmRestoreRevision
+    , isConfirmPendingNav
+    , clearConfirmIf
+    , clearConfirmForDocIds
+    , clearBulkConfirmIfEmpty
+    , ActiveModal(..)
+    , settingsModalTabMaybe
+    , conflictMergeMaybe
+    , extParamPromptMaybe
+    , isBackupModalOpen
+    , isDiffModalOpen
+    , isMacroManagerModalOpen
+    , isCommandPaletteOpen
+    , isExportModalOpen
+    , isTemplateModalOpen
+    , isShareModalOpen
+    , isDraftCenterOpen
+    , isBlockingActiveModal
+    , isSettingsModal
+    , isConflictMergeModal
+    , isExtParamPromptModal
+    , closeModalIf
+    , closeDiffBeforeSaveModal
+    , closeDocumentShareModal
+    , mapConflictMergeModal
+    , mapExtParamPromptModal
+    , ActiveEditor(..)
+    , mkActiveEditor
+    , selectedDocumentMaybe
+    , selectedDocId
+    , activeDraftOrEmpty
+    , activeEditorStatsOrEmpty
+    , isActiveBodyDirty
+    , isActiveMetaDirty
+    , hasPendingBody
+    , canEditorUndo
+    , canEditorRedo
+    , mapActiveEditor
+    , setActiveDraft
     , PendingSearchJump(..)
     , EditorDraft(..)
     , emptyEditorDraft
@@ -706,6 +940,7 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
+    , BacklinksData(..)
     , BacklinksState(..)
     , emptyBacklinksState
     , resetBacklinksState
@@ -713,14 +948,56 @@ import           TamaTsuzura.Client.State
     , DocumentShareModalState(..)
     , emptyDocumentShareModalState
     , resetDocumentShareModalState
+    , PublicPasscodeGate(..)
+    , emptyPublicPasscodeGate
+    , PublicSharePhase(..)
     , PublicShareViewState(..)
     , initialPublicShareViewState
     , notFoundPublicShareViewState
+    , publicShareDocumentMaybe
     , PreviewCacheState(..)
     , emptyPreviewCacheState
     , resetPreviewCacheState
+    , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
+    , SecretText(..)
+    , mkSecretText
+    , emptySecretText
+    , isSecretEmpty
+    , AsyncData(..)
+    , isAsyncLoading
+    , asyncReadyMaybe
+    , asyncFreshMaybe
+    , asyncErrorMaybe
+    , hasAsyncLoadedOnce
+    , startAsyncLoad
+    , failAsyncLoad
+    , clearAsyncError
+    , finishAsyncMutation
+    , mapAsyncReady
+    , LruCache(..)
+    , emptyLruCache
+    , lruLookup
+    , lruMember
+    , lruSize
+    , lruNull
+    , lruKeys
+    , lruElems
+    , lruToList
+    , lruInsert
+    , lruInsertWithTieBreaker
+    , lruTouch
+    , lruAdjust
+    , lruDelete
+    , lruWithoutKeys
+    , lruFilter
+    , lruUnionMissing
+    , lruFromMap
+    , SyncLockState(..)
+    , isSyncLockHeld
+    , isSyncLockAcquiring
+    , shouldRetrySyncAfterLockFail
     , BridgeSyncState(..)
     , emptyBridgeSyncState
     , BulkExportState(..)
@@ -755,7 +1032,8 @@ import           TamaTsuzura.Client.State
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
-    , SwrStatus(..)
+    , SessionResetCounters(..)
+    , initialSessionResetCounters
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -820,6 +1098,7 @@ import           TamaTsuzura.Client.State.Helpers
     , mergeDraftAfterSave
     , isDraftDirty
     , isCurrentDocumentDirty
+    , mkCleanActiveEditor
     , shouldGuardUnload
     , computeBrowserTitle
     , applyPendingSavesToBulkDocs
@@ -880,7 +1159,6 @@ import           TamaTsuzura.Client.State.Helpers
     , isInspectorTabOpen
     , isSettingsModalBusy
     , availableSettingsTabs
-    , hasBlockingModalOpen
     , sameSelectedDocumentLightweight
     , diffContextCode
     , mkRevDetailDiffKey
@@ -923,87 +1201,96 @@ import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 updateClient :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClient rawEnv action = do
     st0 <- get
+    case action of
+        EditorAct (EditorEventReceived (EvtEscapePressed toastFocused inSearchContext plainEscape)) ->
+            case resolveEscapeAction toastFocused inSearchContext plainEscape st0 of
+                Just (EscapeDispatch delegated) -> updateClient rawEnv delegated
+                _                               -> runUpdateClient rawEnv st0 action
+        EditorAct (EditorEventReceived (EvtMergeShortcut key)) ->
+            for_ (resolveMergeShortcutAction key st0) (updateClient rawEnv)
+        _ ->
+            runUpdateClient rawEnv st0 action
+
+runUpdateClient :: ClientEnv -> ClientState -> ClientAction -> Effect () () ClientState ClientAction
+runUpdateClient rawEnv st0 action = do
     let env :: ClientEnv
         env = rawEnv { messages = resolveStateMessages st0 }
 
         prevLocale :: ResolvedLocale
         prevLocale = resolveStateLocale st0
-
-        prevGuard :: Bool
-        prevGuard = st0.bridgeSync.lastBeforeUnloadGuard
-    if st0.hasPendingEditorBody && requiresPendingBodyFlush action
+    if hasPendingBody st0 && requiresPendingBodyFlush action
         then io (PendingBodySynced action <$> env.consumePendingBody)
         else do
             updateClientCore env action
             when (shouldCloseOverflowMenus action) $
-                modify (\ s -> s { headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
+                modify closeOverflowMenusOnly
             stAfterDocCheck <- get
             let docChangedOrLeft :: Bool
                 docChangedOrLeft =
-                    fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument
-                        || maybe False isTrashed stAfterDocCheck.selectedDocument
+                    selectedDocId stAfterDocCheck /= selectedDocId st0
+                        || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)
                         || (isEditorPaneVisible st0 && not (isEditorPaneVisible stAfterDocCheck))
                 enteredPreview :: Bool
                 enteredPreview =
-                    st0.editorViewMode /= ModePreview && stAfterDocCheck.editorViewMode == ModePreview
+                    fmap (.editorViewMode) (workspaceMaybe st0) /= Just ModePreview
+                        && fmap (.editorViewMode) (workspaceMaybe stAfterDocCheck) == Just ModePreview
                 sameAuthSession :: Bool
-                sameAuthSession = st0.authSessionSeq == stAfterDocCheck.authSessionSeq
-            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument
-                    || maybe False isTrashed stAfterDocCheck.selectedDocument) $ do
+                sameAuthSession = st0.device.authSessionSeq == stAfterDocCheck.device.authSessionSeq
+            when (selectedDocId stAfterDocCheck /= selectedDocId st0
+                    || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)) $ do
                 modify $ \ s ->
-                    if s.shareModal.shareModalOpen
-                        then s { shareModal = resetDocumentShareModalState s.shareModal }
+                    if isShareModalOpen s
+                        then closeDocumentShareModal s
                         else s
-            when (fmap (.id) stAfterDocCheck.selectedDocument /= fmap (.id) st0.selectedDocument) $ do
-                when (isNothing stAfterDocCheck.publicShareView && not (isSwrPending stAfterDocCheck)) $
+            when (selectedDocId stAfterDocCheck /= selectedDocId st0) $ do
+                when (isNothing (publicShareViewMaybe stAfterDocCheck) && not (isSwrPending stAfterDocCheck)) $
                     for_ (currentUserId stAfterDocCheck) $ \ uid ->
-                        for_ stAfterDocCheck.selectedDocument $ \ selDoc ->
+                        for_ (selectedDocumentMaybe stAfterDocCheck) $ \ selDoc ->
                             unless (isTrashed selDoc) $
-                                io_ (env.offlineStore.savePwaLastOpenedDoc (toText stAfterDocCheck.routing.appBasePath) uid selDoc.id)
+                                io_ (env.offlineStore.savePwaLastOpenedDoc (toText stAfterDocCheck.device.routing.appBasePath) uid selDoc.id)
                 modify $ \ s ->
                     let nextGoalTxt :: Text
                         nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
-                    in  syncPreviewSearchStatus Nothing s
-                            { previewCache = s.previewCache
-                                { previewRenderLimit      = defaultPreviewRenderLimit
-                                , previewDebounceSeq      = nextReqSeq s.previewCache.previewDebounceSeq
-                                }
-                            , writingStats = s.writingStats
-                                { writingStatsDebounceSeq = nextReqSeq s.writingStats.writingStatsDebounceSeq
-                                , statsPopoverOpen        = False
-                                , goalInput               = nextGoalTxt
-                                , goalInputError          = Nothing
-                                }
-                            , backlinksState          = resetBacklinksState s.backlinksState
-                            }
-                when (stAfterDocCheck.inspectorTab == Just InspectorOrganize) $
-                    for_ stAfterDocCheck.selectedDocument (UpdateCore.requestDocumentBacklinks env)
+                    in  syncPreviewSearchStatus Nothing $
+                            modifyWorkspace
+                                (\ ws -> ws
+                                    { previewCache = ws.previewCache
+                                        { previewRenderLimit      = defaultPreviewRenderLimit
+                                        , previewDebounceSeq      = nextReqSeq ws.previewCache.previewDebounceSeq
+                                        }
+                                    , writingStats = ws.writingStats
+                                        { writingStatsDebounceSeq = nextReqSeq ws.writingStats.writingStatsDebounceSeq
+                                        , goalInput               = nextGoalTxt
+                                        , goalInputError          = Nothing
+                                        }
+                                    , activeMenu     = if ws.activeMenu == Just MenuWritingStats then Nothing else ws.activeMenu
+                                    , backlinksState = resetBacklinksState ws.backlinksState
+                                    }
+                                )
+                                s
+                when (isInspectorTabOpen InspectorOrganize stAfterDocCheck) $
+                    for_ (selectedDocumentMaybe stAfterDocCheck) (UpdateCore.requestDocumentBacklinks env)
             when ( ( not (isEditorPaneVisible stAfterDocCheck)
-                        || hasBlockingModalOpen stAfterDocCheck
-                        || stAfterDocCheck.quickPalette.commandPaletteOpen
-                        || stAfterDocCheck.exportModalOpen
-                        || stAfterDocCheck.headerMenuOpen
-                        || stAfterDocCheck.listBottomMenuOpen
-                        || stAfterDocCheck.toolbarMenuOpen
-                        || isJust stAfterDocCheck.openDocRowMenuId
+                        || withWorkspaceOr False (\ ws -> isJust ws.activeModal || isJust ws.activeConfirm) stAfterDocCheck
                    )
-                   && stAfterDocCheck.writingStats.statsPopoverOpen
+                   && isStatsPopoverOpen stAfterDocCheck
                  ) $
-                modify (\ s -> s { writingStats = s.writingStats { statsPopoverOpen = False, goalInputError = Nothing } })
-            when (sameAuthSession && (docChangedOrLeft || enteredPreview)) $ do
-                when stAfterDocCheck.macroUiState.macroRecording $ do
-                    modify (\ s -> s { macroUiState = s.macroUiState { macroRecording = False, macroStepCount = 0 } })
-                    io_ (env.sendEditorCmd CmdMacroStopRecording)
-                when (isJust stAfterDocCheck.macroUiState.macroActiveReplayId) $ do
-                    modify (\ s -> s { macroUiState = s.macroUiState { macroActiveReplayId = Nothing } })
-                    io_ (env.sendEditorCmd CmdMacroCancelReplay)
+                modify closeAllMenus
+            when (sameAuthSession && (docChangedOrLeft || enteredPreview)) $
+                for_ (workspaceMaybe stAfterDocCheck) $ \ wsAfter -> do
+                    when wsAfter.macroUiState.macroRecording $ do
+                        UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { macroRecording = False, macroStepCount = 0 } })
+                        io_ (env.sendEditorCmd CmdMacroStopRecording)
+                    when (isJust wsAfter.macroUiState.macroActiveReplayId) $ do
+                        UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { macroActiveReplayId = Nothing } })
+                        io_ (env.sendEditorCmd CmdMacroCancelReplay)
             let docMetaChanged :: Bool
                 docMetaChanged =
-                    not (sameSelectedDocumentLightweight stAfterDocCheck.selectedDocument st0.selectedDocument)
+                    not (sameSelectedDocumentLightweight (selectedDocumentMaybe stAfterDocCheck) (selectedDocumentMaybe st0))
 
                 hasActiveDoc :: Bool
                 hasActiveDoc =
-                    isJust st0.selectedDocument || isJust stAfterDocCheck.selectedDocument
+                    isJust (selectedDocumentMaybe st0) || isJust (selectedDocumentMaybe stAfterDocCheck)
 
                 isDraftDiffRefreshAction :: ClientAction -> Bool
                 isDraftDiffRefreshAction (RevisionDiffAct RefreshRevisionDraftDiff) = True
@@ -1014,10 +1301,10 @@ updateClient rawEnv action = do
                 isNoOpAuthOrRefreshAction (AuthAct RefreshAll)     = True
                 isNoOpAuthOrRefreshAction _                        = False
             when (mayChangeSelectedDocument action && docMetaChanged) $
-                modify (\ s -> s { selectedRefreshSeq = nextReqSeq s.selectedRefreshSeq })
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { selectedRefreshSeq = nextReqSeq ws.selectedRefreshSeq })
             when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
                     && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
-                modify (\ s -> s { viewCache = s.viewCache { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1 } })
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { viewCache = ws.viewCache { vcDraftBodySeq = ws.viewCache.vcDraftBodySeq + 1 } })
             let isUserLocalOrPrefsLoadAction :: Bool
                 isUserLocalOrPrefsLoadAction = case action of
                     PrefsSyncAct UserExtensionPrefsLoaded{} -> True
@@ -1026,30 +1313,30 @@ updateClient rawEnv action = do
                     _                                       -> False
             when (sameAuthSession
                     && not isUserLocalOrPrefsLoadAction
-                    && stAfterDocCheck.quickPalette.recentDocIds /= st0.quickPalette.recentDocIds
-                    && stAfterDocCheck.quickPalette.localRecentLoaded) $
+                    && fmap (.quickPalette.recentDocIds) (workspaceMaybe stAfterDocCheck) /= fmap (.quickPalette.recentDocIds) (workspaceMaybe st0)
+                    && withWorkspaceOr False (.quickPalette.localRecentLoaded) stAfterDocCheck) $
                 UpdatePrefs.persistLocalRecentDocIds env
             stAfter <- get
-            case action of
-                EditorAct (EditorEventReceived EvtBodyChanged{})
-                    | (stAfter.editorViewMode == ModeSplit || (isJust stAfter.inspectorTab && stAfter.draft.format == FormatMarkdown))
-                        && isJust stAfter.selectedDocument -> do
+            case (action, workspaceMaybe stAfter) of
+                (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
+                    | Just edAfter <- wsAfter.activeEditor
+                    , wsAfter.editorViewMode == ModeSplit || (isJust wsAfter.inspectorTab && edAfter.draft.format == FormatMarkdown) -> do
                         let nextSeq :: ReqSeq PreviewDebounceTag
-                            nextSeq = nextReqSeq stAfter.previewCache.previewDebounceSeq
-                        modify (\ s -> s { previewCache = s.previewCache { previewDebounceSeq = nextSeq } })
+                            nextSeq = nextReqSeq wsAfter.previewCache.previewDebounceSeq
+                        UpdateCore.modifyWorkspaceM (\ ws -> ws { previewCache = ws.previewCache { previewDebounceSeq = nextSeq } })
                         io $ do
                             env.delayMs splitPreviewDebounceMs
                             pure (EditorAct (FlushSplitPreview nextSeq))
                 _ ->
                     when (mayAffectPreview action) (modify (syncPreviewSearchStatus Nothing . syncPreviewCache))
-            case action of
-                EditorAct (EditorEventReceived EvtBodyChanged{})
-                    | not stAfter.writingStats.statsPopoverOpen
+            case (action, workspaceMaybe stAfter) of
+                (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
+                    | not (isStatsPopoverOpen stAfter)
                         && isJust (currentDocWritingGoal stAfter)
-                        && isJust stAfter.selectedDocument -> do
+                        && isJust wsAfter.activeEditor -> do
                         let nextStatsSeq :: ReqSeq WritingStatsDebounceTag
-                            nextStatsSeq = nextReqSeq stAfter.writingStats.writingStatsDebounceSeq
-                        modify (\ s -> s { writingStats = s.writingStats { writingStatsDebounceSeq = nextStatsSeq } })
+                            nextStatsSeq = nextReqSeq wsAfter.writingStats.writingStatsDebounceSeq
+                        UpdateCore.modifyWorkspaceM (\ ws -> ws { writingStats = ws.writingStats { writingStatsDebounceSeq = nextStatsSeq } })
                         io $ do
                             env.delayMs writingStatsDebounceMs
                             pure (EditorAct (FlushWritingStats nextStatsSeq))
@@ -1057,59 +1344,57 @@ updateClient rawEnv action = do
                     when (mayAffectWritingStats action) (modify syncWritingStatsCache)
             stAfterIdle <- get
             if isIdleAutoSaveResetAction action
-                then do
+                then for_ (workspaceMaybe stAfterIdle) $ \ wsIdle -> do
                     let nextIdleSeq :: ReqSeq IdleAutoSaveTag
-                        nextIdleSeq = nextReqSeq stAfterIdle.draftCenter.idleAutoSaveSeq
-                    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
-                    case (idleAutoSaveIntervalMs stAfterIdle.displaySettings.device.idleAutoSaveInterval, stAfterIdle.selectedDocument) of
+                        nextIdleSeq = nextReqSeq wsIdle.draftCenter.idleAutoSaveSeq
+                    UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
+                    case (idleAutoSaveIntervalMs stAfterIdle.device.displaySettings.device.idleAutoSaveInterval, selectedDocumentMaybe stAfterIdle) of
                         (Just delayVal, Just doc)
                             | isJust (currentUserProfile stAfterIdle)
-                                && not stAfterIdle.isLoggingOut
+                                && not wsIdle.isLoggingOut
                                 && not (isTrashed doc)
                                 && isCurrentDocumentDirty stAfterIdle ->
                                 io $ do
                                     env.delayMs delayVal
-                                    pure (DisplayAct (IdleAutoSaveTimerFired stAfterIdle.authSessionSeq nextIdleSeq doc.id))
+                                    pure (DisplayAct (IdleAutoSaveTimerFired stAfterIdle.device.authSessionSeq nextIdleSeq doc.id))
                         _ -> pure ()
-                else when (fmap (.id) stAfterIdle.selectedDocument /= fmap (.id) st0.selectedDocument
+                else when (selectedDocId stAfterIdle /= selectedDocId st0
                             || (isCurrentDocumentDirty st0 && not (isCurrentDocumentDirty stAfterIdle))) $
-                    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextReqSeq s.draftCenter.idleAutoSaveSeq } })
+                    UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextReqSeq ws.draftCenter.idleAutoSaveSeq } })
     stFinal0 <- get
-    when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
-        modify (\ s -> s { zenModeActive = False })
+    when (withWorkspaceOr False (.zenModeActive) stFinal0 && not (canToggleZenMode stFinal0)) $
+        UpdateCore.modifyWorkspaceM (\ ws -> ws { zenModeActive = False })
     stAfterAutoZen <- get
-    when (not (shouldRenderListPane st0)
-            && shouldRenderListPane stAfterAutoZen
-            && not stAfterAutoZen.routing.initialRoutePending
-            && isNothing stAfterAutoZen.openingDocumentId
-            && stAfterAutoZen.workspaceLoad.isDocumentFirstBoot
-            && (not stAfterAutoZen.workspaceLoad.listDataRequested || not stAfterAutoZen.workspaceLoad.tagsFoldersRequested)) $
-        UpdateCore.ensureSidebarWorkspaceLoaded env
-    when (isJust stFinal0.openDocRowMenuId) $ do
-        let keepDocRowMenu :: Bool
-            keepDocRowMenu = case stFinal0.openDocRowMenuId of
-                Nothing     -> False
-                Just openId ->
-                    stFinal0.filterState.status /= StatusTrashed
-                        && not (hasBlockingModalOpen stFinal0)
-                        && not stFinal0.quickPalette.commandPaletteOpen
-                        && not stFinal0.exportModalOpen
-                        && not stFinal0.headerMenuOpen
-                        && not stFinal0.listBottomMenuOpen
-                        && not stFinal0.toolbarMenuOpen
-                        && not stFinal0.zenModeActive
-                        && not (stFinal0.isNarrowViewport && stFinal0.mobilePane == PaneEditor)
-                        && not (not stFinal0.isNarrowViewport && stFinal0.displaySettings.device.sidebarCollapsed)
-                        && any (\ sm -> sm.id == openId && not (isSummaryTrashed sm)) stFinal0.documentSummaries
-        unless keepDocRowMenu $
-            modify (\ s -> s { openDocRowMenuId = Nothing })
-    when (stFinal0.diffBeforeSave.diffModalOpen
-            && (isNothing stFinal0.selectedDocument
-                || maybe False isTrashed stFinal0.selectedDocument
-                || fmap (.id) stFinal0.selectedDocument /= fmap (.id) st0.selectedDocument
-                || fmap (.revision) stFinal0.selectedDocument /= fmap (.revision) st0.selectedDocument
-                || fmap (.updatedAt) stFinal0.selectedDocument /= fmap (.updatedAt) st0.selectedDocument)) $
-        modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
+    for_ (workspaceMaybe stAfterAutoZen) $ \ wsAutoZen ->
+        when (not (shouldRenderListPane st0)
+                && shouldRenderListPane stAfterAutoZen
+                && not stAfterAutoZen.device.routing.initialRoutePending
+                && isNothing wsAutoZen.openingDocumentId
+                && wsAutoZen.workspaceLoad.isDocumentFirstBoot
+                && (not wsAutoZen.workspaceLoad.listDataRequested || not wsAutoZen.workspaceLoad.tagsFoldersRequested)) $
+            UpdateCore.ensureSidebarWorkspaceLoaded env
+    for_ (openDocRowMenuMaybe stFinal0) $ \ openId ->
+        for_ (workspaceMaybe stFinal0) $ \ wsFinal0 -> do
+            let keepDocRowMenu :: Bool
+                keepDocRowMenu =
+                    wsFinal0.filterState.status /= StatusTrashed
+                        && isNothing wsFinal0.activeModal
+                        && isNothing wsFinal0.activeConfirm
+                        && not wsFinal0.zenModeActive
+                        && not (stFinal0.device.isNarrowViewport && wsFinal0.mobilePane == PaneEditor)
+                        && not (not stFinal0.device.isNarrowViewport && stFinal0.device.displaySettings.device.sidebarCollapsed)
+                        && any (\ sm -> sm.id == openId && not (isSummaryTrashed sm)) wsFinal0.documentSummaries
+            unless keepDocRowMenu $
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { activeMenu = Nothing })
+    when (isNothing (selectedDocumentMaybe stFinal0)) $
+        modify (closeModalIf (\ m -> m == ModalExport || isExtParamPromptModal m))
+    when (isDiffModalOpen stFinal0
+            && (isNothing (selectedDocumentMaybe stFinal0)
+                || maybe False isTrashed (selectedDocumentMaybe stFinal0)
+                || selectedDocId stFinal0 /= selectedDocId st0
+                || fmap (.revision) (selectedDocumentMaybe stFinal0) /= fmap (.revision) (selectedDocumentMaybe st0)
+                || fmap (.updatedAt) (selectedDocumentMaybe stFinal0) /= fmap (.updatedAt) (selectedDocumentMaybe st0))) $
+        modify closeDiffBeforeSaveModal
     stFinal <- get
     let closedShortcutsModal :: Bool
         closedShortcutsModal =
@@ -1119,18 +1404,21 @@ updateClient rawEnv action = do
         lostCustomizeCapability :: Bool
         lostCustomizeCapability =
             not (canCustomizeShortcuts stFinal)
-                && (stFinal.shortcutEditor.isEditMode
-                        || isJust stFinal.shortcutEditor.recordingTarget
-                        || stFinal.shortcutEditor.reverseLookupActive
-                        || isJust stFinal.shortcutEditor.pendingConflict
-                        || isJust stFinal.shortcutEditor.validationError
-                        || stFinal.shortcutEditor.confirmingResetAll)
+                && withWorkspaceOr False
+                    (\ ws -> ws.shortcutEditor.isEditMode
+                        || isJust ws.shortcutEditor.recordingTarget
+                        || ws.shortcutEditor.reverseLookupActive
+                        || isJust ws.shortcutEditor.pendingConflict
+                        || isJust ws.shortcutEditor.validationError
+                        || ws.shortcutEditor.confirmingResetAll
+                    )
+                    stFinal
     when closedShortcutsModal $ do
-        modify (\ s -> s { shortcutEditor = emptyShortcutEditorState })
+        UpdateCore.modifyWorkspaceM (\ ws -> ws { shortcutEditor = emptyShortcutEditorState })
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     when (not closedShortcutsModal && lostCustomizeCapability) $ do
-        modify $ \ s -> s
-            { shortcutEditor = s.shortcutEditor
+        UpdateCore.modifyWorkspaceM $ \ ws -> ws
+            { shortcutEditor = ws.shortcutEditor
                 { isEditMode          = False
                 , recordingTarget     = Nothing
                 , reverseLookupActive = False
@@ -1140,29 +1428,30 @@ updateClient rawEnv action = do
                 }
             }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-    when (not (isSettingsTabOpen SettingsTabShortcuts stFinal) && isJust stFinal.shortcutsTransferError) $
-        modify (\ s -> s { shortcutsTransferError = Nothing })
+    when (not (isSettingsTabOpen SettingsTabShortcuts stFinal)
+            && withWorkspaceOr False (isJust . (.shortcutsTransferError)) stFinal) $
+        UpdateCore.modifyWorkspaceM (\ ws -> ws { shortcutsTransferError = Nothing })
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
-    when (prevGuard /= nextGuard) $ do
-        modify (\ s -> s { bridgeSync = s.bridgeSync { lastBeforeUnloadGuard = nextGuard } })
+    when (stFinal.device.bridgeSync.lastBeforeUnloadGuard /= nextGuard) $ do
+        UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastBeforeUnloadGuard = nextGuard } })
         io_ (env.offlineStore.setBeforeUnloadGuard nextGuard)
-    syncNoticeTimerForTransition env.noticeTimer st0.statusNotice stFinal.statusNotice
+    syncNoticeTimerForTransition env.noticeTimer st0.device.statusNotice stFinal.device.statusNotice
     let nextDraftCtxKey :: Maybe (DocumentId, UserId, Text, DocumentFormat, Text, Text, UTCTime)
-        nextDraftCtxKey = case (currentUserId stFinal, stFinal.selectedDocument) of
-            (Just uid, Just doc) | not (isTrashed doc) ->
+        nextDraftCtxKey = case (currentUserId stFinal, workspaceMaybe stFinal >>= (.activeEditor)) of
+            (Just uid, Just ed) | not (isTrashed ed.selectedDoc) ->
                 Just
-                    ( doc.id
+                    ( ed.selectedDoc.id
                     , uid
-                    , stFinal.draft.titleInput
-                    , stFinal.draft.format
-                    , stFinal.draft.folderInput
-                    , stFinal.draft.tagsInput
-                    , doc.updatedAt
+                    , ed.draft.titleInput
+                    , ed.draft.format
+                    , ed.draft.folderInput
+                    , ed.draft.tagsInput
+                    , ed.selectedDoc.updatedAt
                     )
             _ -> Nothing
-    when (stFinal.bridgeSync.lastSyncedDraftContextKey /= nextDraftCtxKey) $ do
-        modify (\ s -> s { bridgeSync = s.bridgeSync { lastSyncedDraftContextKey = nextDraftCtxKey } })
+    when (stFinal.device.bridgeSync.lastSyncedDraftContextKey /= nextDraftCtxKey) $ do
+        UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedDraftContextKey = nextDraftCtxKey } })
         let mLightDraft :: Maybe StoredDraft
             mLightDraft = fmap
                 (\ (docId, uid, titleIn, fmt, folderIn, tagsIn, baseUpd) -> StoredDraft
@@ -1180,9 +1469,9 @@ updateClient rawEnv action = do
                 nextDraftCtxKey
         io_ (env.draftStorage.setActiveDraftContext mLightDraft)
     let nextCursorCtxKey :: Maybe (UserId, DocumentId)
-        nextCursorCtxKey = (,) <$> currentUserId stFinal <*> fmap (.id) stFinal.selectedDocument
-    when (stFinal.bridgeSync.lastSyncedCursorContextKey /= nextCursorCtxKey) $ do
-        modify (\ s -> s { bridgeSync = s.bridgeSync { lastSyncedCursorContextKey = nextCursorCtxKey } })
+        nextCursorCtxKey = (,) <$> currentUserId stFinal <*> selectedDocId stFinal
+    when (stFinal.device.bridgeSync.lastSyncedCursorContextKey /= nextCursorCtxKey) $ do
+        UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedCursorContextKey = nextCursorCtxKey } })
         io_ (env.offlineStore.setActiveCursorContext nextCursorCtxKey)
     let nextLocale :: ResolvedLocale
         nextLocale = resolveStateLocale stFinal
@@ -1192,38 +1481,45 @@ updateClient rawEnv action = do
 
         nextBrowserTitle :: Text
         nextBrowserTitle = computeBrowserTitle nextMsgs stFinal
-    when (stFinal.bridgeSync.lastSyncedDocumentTitle /= Just nextBrowserTitle) $ do
-        modify (\ s -> s { bridgeSync = s.bridgeSync { lastSyncedDocumentTitle = Just nextBrowserTitle } })
+    when (stFinal.device.bridgeSync.lastSyncedDocumentTitle /= Just nextBrowserTitle) $ do
+        UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedDocumentTitle = Just nextBrowserTitle } })
         io_ (env.setDocumentTitle nextBrowserTitle)
     when (prevLocale /= nextLocale) $ do
         let nextEnv :: ClientEnv
             nextEnv = rawEnv { messages = nextMsgs }
         UpdateCore.syncEditorShortcuts nextEnv
-        unless (null stFinal.extRuntime.lintDiagnostics) $
-            io_ (nextEnv.sendEditorCmd (CmdSetDiagnostics nextLocale stFinal.extRuntime.lintDiagnostics))
+        for_ (workspaceMaybe stFinal) $ \ ws ->
+            unless (null ws.extRuntime.lintDiagnostics) $
+                io_ (nextEnv.sendEditorCmd (CmdSetDiagnostics nextLocale ws.extRuntime.lintDiagnostics))
     when (mayAffectDocLinkCandidates action) $ do
         let nextDocLinkCandidates :: [DocLinkCandidate]
             nextDocLinkCandidates = buildDocLinkCandidatesForState stFinal
-        when (stFinal.bridgeSync.lastSyncedDocLinkCandidates /= nextDocLinkCandidates) $ do
-            modify (\ s -> s { bridgeSync = s.bridgeSync { lastSyncedDocLinkCandidates = nextDocLinkCandidates } })
+        when (stFinal.device.bridgeSync.lastSyncedDocLinkCandidates /= nextDocLinkCandidates) $ do
+            UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedDocLinkCandidates = nextDocLinkCandidates } })
             io_ (env.sendEditorCmd (CmdSyncDocLinkCandidates nextDocLinkCandidates))
+    let nextKeyCtx :: UiKeyContext
+        nextKeyCtx = buildUiKeyContext stFinal
+    when (stFinal.device.bridgeSync.lastSyncedKeyContext /= Just nextKeyCtx) $ do
+        UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedKeyContext = Just nextKeyCtx } })
+        io_ (env.syncKeyContext nextKeyCtx)
     stBeforeViewCache <- get
     let preservePaletteCache :: Bool
         preservePaletteCache =
-            st0.quickPalette.commandPaletteOpen
-                && stBeforeViewCache.quickPalette.commandPaletteOpen
-                && st0.quickPalette.paletteMode == stBeforeViewCache.quickPalette.paletteMode
-                && st0.quickPalette.commandPaletteQuery == stBeforeViewCache.quickPalette.commandPaletteQuery
+            isCommandPaletteOpen st0
+                && isCommandPaletteOpen stBeforeViewCache
+                && fmap (.quickPalette.paletteMode) (workspaceMaybe st0) == fmap (.quickPalette.paletteMode) (workspaceMaybe stBeforeViewCache)
+                && fmap (.quickPalette.commandPaletteQuery) (workspaceMaybe st0) == fmap (.quickPalette.commandPaletteQuery) (workspaceMaybe stBeforeViewCache)
                 && prevLocale == nextLocale
                 && isPaletteCandidateInvariantAction action
 
         shouldSyncTimestamps :: Bool
         shouldSyncTimestamps =
             mayAffectDocTimestamps action
-                || st0.tzOffsetMinutes /= stBeforeViewCache.tzOffsetMinutes
+                || st0.device.tzOffsetMinutes /= stBeforeViewCache.device.tzOffsetMinutes
                 || prevLocale /= nextLocale
-                || (Map.null stBeforeViewCache.viewCache.vcDocTimestamps.dtcEntries
-                        && not (null stBeforeViewCache.documentSummaries))
+                || withWorkspaceOr False
+                    (\ ws -> Map.null ws.viewCache.vcDocTimestamps.dtcEntries && not (null ws.documentSummaries))
+                    stBeforeViewCache
     modify $ \ s ->
         let s1 :: ClientState
             s1 = syncExportModalCache s
@@ -1364,7 +1660,7 @@ handleWorkspaceBootstrapLoaded ::
     -> Effect () () ClientState ClientAction
 handleWorkspaceBootstrapLoaded env authSeq listSeq tplSeq uid statusFilter requestedSections now eRes = do
     st <- get
-    when (st.authSessionSeq == authSeq && isJust (currentAuthSession st)) $
+    when (st.device.authSessionSeq == authSeq && isJust (currentAuthSession st)) $
         case eRes of
             Left err
                 | isAuthMismatchError err ->

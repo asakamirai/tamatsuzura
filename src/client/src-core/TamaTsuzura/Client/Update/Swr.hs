@@ -19,7 +19,6 @@ module TamaTsuzura.Client.Update.Swr
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Foldable                   (for_)
-import           Data.Function                   ((&))
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
@@ -37,7 +36,6 @@ import           TamaTsuzura.Client.DraftStorage
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , PendingEditorBody(..)
-    , computeTextStats
     )
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
@@ -93,12 +91,30 @@ import           TamaTsuzura.Client.Ids
     ( ReqSeq
     , SessionSeq
     , UserPrefsMutationTag
+    , initialReqSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
     )
 import           TamaTsuzura.Client.State
-    ( AuthState(..)
+    ( ActiveEditor(..)
+    , WorkspaceAuthMode(..)
+    , DeviceState(..)
+    , WorkspaceState(..)
+    , SessionState(..)
+    , authModeUserId
+    , workspaceMaybe
+    , workspaceWithMode
+    , withWorkspaceOr
+    , modifyDevice
+    , modifyWorkspace
+    , modifyWorkspaceMode
+    , modifyWorkspaceWithDevice
+    , isBootingSession
+    , isPublicShareSession
+    , freshWorkspaceState
+    , hasPendingBody
+    , selectedDocumentMaybe
     , ClientEnv(..)
     , ClientState(..)
     , ConnectionStatus(..)
@@ -110,16 +126,15 @@ import           TamaTsuzura.Client.State
     , QuickPaletteState(..)
     , setRecentDocIds
     , RoutingState(..)
-    , SwrStatus(..)
     , WorkspaceLoadState(..)
-    , currentUserId
+    , lruDelete
     , emptyAuthFormState
     )
 import           TamaTsuzura.Client.State.Helpers
     ( applyPendingSaveToDocument
     , clearSelectedDocumentState
     , documentFromPendingSave
-    , draftFromDocument
+    , mkCleanActiveEditor
     , insertCachedDocWithLru
     , isCurrentDocumentDirty
     , isDraftDirty
@@ -137,6 +152,9 @@ import           TamaTsuzura.Client.Update.Core
     , ensureSidebarWorkspaceLoaded
     , guardAuthResponse
     , loadDocLocalBootstrapWithFallback
+    , modifyDeviceM
+    , modifyWorkspaceM
+    , modifyWorkspaceWithDeviceM
     , releaseSyncLockIfHeld
     , resetEditorForDocumentLeave
     , schedulePostOpenIdleHydration
@@ -164,17 +182,17 @@ triggerSwrBootProbe :: ClientEnv -> Effect () () ClientState ClientAction
 triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
     st <- get
     let authSeq :: SessionSeq
-        authSeq = st.authSessionSeq
+        authSeq = st.device.authSessionSeq
 
         mutSeq :: ReqSeq UserPrefsMutationTag
-        mutSeq = st.prefsSync.userPrefsMutationSeq
+        mutSeq = withWorkspaceOr initialReqSeq (\ ws -> ws.prefsSync.userPrefsMutationSeq) st
 
         appBase :: Text
-        appBase = toText st.routing.appBasePath
+        appBase = toText st.device.routing.appBasePath
     io $ do
         rawPath    <- env.router.readPathname
         standalone <- env.offlineStore.isPwaStandalone
-        case parseAppRoute st.routing.appBasePath rawPath of
+        case parseAppRoute st.device.routing.appBasePath rawPath of
             ParsedRoute (RouteDocument docId) ->
                 probeForTarget authSeq mutSeq docId False
             ParsedRoute RouteHome
@@ -244,17 +262,14 @@ handleSwrBootProbeLoaded ::
     -> Effect () () ClientState ClientAction
 handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
     st <- get
-    when (seqNo == st.authSessionSeq && isNothing st.publicShareView) $ do
+    when (seqNo == st.device.authSessionSeq && not (isPublicShareSession st)) $ do
         for_ mPwaRestoreDoc $ \ pwaDocId ->
-            when (st.workspaceLoad.pwaStandaloneMode
-                    && isNothing st.routing.pendingDeepLinkDocId
-                    && not st.routing.suppressInitialDraftAutoOpen) $
-                modify (\ s -> s { workspaceLoad = s.workspaceLoad { pwaRestoreDocId = Just pwaDocId } })
+            when (st.device.pwaStandaloneMode
+                    && isNothing st.device.routing.pendingDeepLinkDocId
+                    && not st.device.routing.suppressInitialDraftAutoOpen) $
+                modifyDeviceM (\ d -> d { pwaRestoreDocId = Just pwaDocId })
         stNow <- get
-        when (swrCacheFirstEnabled
-                && stNow.authState == AuthChecking
-                && isNothing stNow.selectedDocument
-                && stNow.workspaceLoad.swrStatus == SwrInactive) $
+        when (swrCacheFirstEnabled && isBootingSession stNow) $
             for_ mPayload $ \ payload -> do
                 let uid :: UserId
                     uid = payload.cachedProfile.user.id
@@ -302,73 +317,83 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                         (Nothing, Nothing) -> Nothing
                 for_ mEffectiveDoc $ \ effectiveDoc -> do
                     modify $ \ s ->
-                        let withCached :: ClientState
-                            withCached = case mCached of
-                                Just c -> (insertCachedDocWithLru c s)
-                                    { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) s.cachedDocSummaries
-                                    }
-                                Nothing -> s
+                        let baseWs :: WorkspaceState
+                            baseWs = freshWorkspaceState s.device.extensionCatalog s.device.resetCounters True False
 
-                            nextDrafts :: Map DocumentId StoredDraft
-                            nextDrafts = case mDraft of
-                                Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd withCached.storedDrafts
-                                Nothing -> withCached.storedDrafts
-
-                            nextPending :: Map DocumentId PendingSyncSave
-                            nextPending = case mPending of
-                                Just ps -> mergeLoadedPendingSaves withCached.pendingSaves (Map.singleton ps.docId ps)
-                                Nothing -> withCached.pendingSaves
-
-                            nextConflicts :: Map DocumentId SyncConflict
-                            nextConflicts = case mConflict of
-                                Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc withCached.syncConflicts
-                                Nothing -> withCached.syncConflicts
-
-                            nextCursors :: Map DocumentId DocumentCursorPosition
-                            nextCursors = case mCursor of
-                                Just cp -> mergeLoadedCursorPositions withCached.dirtyCursorDocIds withCached.cursorPositions (Map.singleton cp.docId cp)
-                                Nothing -> withCached.cursorPositions
-
-                            nextViewModes :: Map DocumentId EditorViewMode
-                            nextViewModes = case mViewMode of
-                                Just vm -> mergeLoadedDocViewModes withCached.docViewModes (Map.singleton vm.docId vm.viewMode)
-                                Nothing -> withCached.docViewModes
-
-                            prepared :: ClientState
-                            prepared = (touchCachedDoc docId withCached)
-                                { authState             = AuthOfflineCached payload.cachedProfile.user
-                                , connectionStatus      = ConnChecking
-                                , isServingOfflineCache = False
-                                , storedDrafts          = nextDrafts
-                                , pendingSaves          = nextPending
-                                , syncConflicts         = nextConflicts
-                                , cursorPositions       = nextCursors
-                                , docViewModes          = nextViewModes
-                                , openingDocumentId     = Just docId
-                                , autoOpeningDraftId    = Nothing
-                                , mobilePane            = PaneEditor
-                                , routing               = withCached.routing
-                                    { pendingDeepLinkDocId = Nothing
-                                    , openingHistoryMode   = Just HistoryReplace
-                                    , openingFromDeepLink  = True
-                                    }
-                                , prefsSync             =
-                                    if withCached.prefsSync.prefsLocalLoaded
-                                        then withCached.prefsSync
-                                        else withCached.prefsSync { prefsLocalLoading = True }
-                                , workspaceLoad         = withCached.workspaceLoad
-                                    { workspaceBootstrapped   = True
-                                    , isDocumentFirstBoot     = True
-                                    , swrStatus               = SwrActive payload.cachedProfile.user docId
-                                    , swrPendingSave          = False
-                                    , swrRevalidateDocPending = False
-                                    , pwaRestoreDocId         =
+                            entered :: ClientState
+                            entered = ClientState
+                                { device = s.device
+                                    { connectionStatus = ConnChecking
+                                    , routing          = s.device.routing
+                                        { pendingDeepLinkDocId = Nothing
+                                        , openingHistoryMode   = Just HistoryReplace
+                                        , openingFromDeepLink  = True
+                                        }
+                                    , pwaRestoreDocId  =
                                         if payload.fromPwaRestore
                                             then Just docId
-                                            else withCached.workspaceLoad.pwaRestoreDocId
+                                            else s.device.pwaRestoreDocId
+                                    , lastError        = Nothing
                                     }
-                                , lastError             = Nothing
+                                , session = SessionWorkspace (ModeSwrPending payload.cachedProfile.user docId) baseWs
                                 }
+
+                            withCached :: ClientState
+                            withCached = case mCached of
+                                Just c -> modifyWorkspace
+                                    (\ w -> w { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) w.cachedDocSummaries })
+                                    (insertCachedDocWithLru c entered)
+                                Nothing -> entered
+
+                            prepared :: ClientState
+                            prepared = modifyWorkspace
+                                (\ w ->
+                                    let nextDrafts :: Map DocumentId StoredDraft
+                                        nextDrafts = case mDraft of
+                                            Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd w.storedDrafts
+                                            Nothing -> w.storedDrafts
+
+                                        nextPending :: Map DocumentId PendingSyncSave
+                                        nextPending = case mPending of
+                                            Just ps -> mergeLoadedPendingSaves w.pendingSaves (Map.singleton ps.docId ps)
+                                            Nothing -> w.pendingSaves
+
+                                        nextConflicts :: Map DocumentId SyncConflict
+                                        nextConflicts = case mConflict of
+                                            Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc w.syncConflicts
+                                            Nothing -> w.syncConflicts
+
+                                        nextCursors :: Map DocumentId DocumentCursorPosition
+                                        nextCursors = case mCursor of
+                                            Just cp -> mergeLoadedCursorPositions w.dirtyCursorDocIds w.cursorPositions (Map.singleton cp.docId cp)
+                                            Nothing -> w.cursorPositions
+
+                                        nextViewModes :: Map DocumentId EditorViewMode
+                                        nextViewModes = case mViewMode of
+                                            Just vm -> mergeLoadedDocViewModes w.docViewModes (Map.singleton vm.docId vm.viewMode)
+                                            Nothing -> w.docViewModes
+                                    in  w
+                                            { isServingOfflineCache = False
+                                            , storedDrafts          = nextDrafts
+                                            , pendingSaves          = nextPending
+                                            , syncConflicts         = nextConflicts
+                                            , cursorPositions       = nextCursors
+                                            , docViewModes          = nextViewModes
+                                            , openingDocumentId     = Just docId
+                                            , autoOpeningDraftId    = Nothing
+                                            , mobilePane            = PaneEditor
+                                            , prefsSync             =
+                                                if w.prefsSync.prefsLocalLoaded
+                                                    then w.prefsSync
+                                                    else w.prefsSync { prefsLocalLoading = True }
+                                            , workspaceLoad         = w.workspaceLoad
+                                                { workspaceBootstrapped = True
+                                                , isDocumentFirstBoot   = True
+                                                , swrPendingSave        = False
+                                                }
+                                            }
+                                )
+                                (touchCachedDoc docId withCached)
                         in  applyDocumentLoaded env.messages docId (Right effectiveDoc) prepared
                     let shouldCleanRedundant :: Bool
                         shouldCleanRedundant =
@@ -382,7 +407,7 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                     syncEditorForOpen env False
 
 -- | SWR 先行表示中に @GET /api/auth/me@ が同一ユーザーで成功した際の非破壊昇格。
--- 'selectedDocument'・'draft'・'canUndo'・CodeMirror 状態を一切破壊せずに 'AuthAuthenticated' へ昇格し、
+-- 'ActiveEditor'・CodeMirror 状態を一切破壊せずにオンラインモードへ昇格し、
 -- 対象文書がローカル仮 ID でなければ裏で @GET /api/documents/\<id\>@（JS 先行プリフェッチ引継ぎ含む）を再検証する。
 promoteSwrToAuthenticated ::
        ClientEnv
@@ -393,21 +418,30 @@ promoteSwrToAuthenticated ::
 promoteSwrToAuthenticated env seqNo session swrDocId = do
     let shouldRevalidateRemote :: Bool
         shouldRevalidateRemote = not (isLocalDocumentId swrDocId)
-    modify $ \ s -> s
-        { authState        = AuthAuthenticated session
-        , connectionStatus = ConnOnline
-        , networkStatus    = NetworkOnline
-        , workspaceLoad    = s.workspaceLoad
-            { workspaceBootstrapped   = True
-            , isDocumentFirstBoot     = True
-            , bootAuthScrubPending    = False
-            , swrStatus               =
-                if shouldRevalidateRemote
-                    then s.workspaceLoad.swrStatus
-                    else SwrInactive
-            , swrRevalidateDocPending = shouldRevalidateRemote
-            }
-        }
+
+        nextMode :: WorkspaceAuthMode
+        nextMode =
+            if shouldRevalidateRemote
+                then ModeOnlineRevalidating session swrDocId
+                else ModeOnline session
+    modify $ \ s ->
+        modifyWorkspaceMode (const nextMode)
+            $ modifyWorkspaceWithDevice
+                (\ d w ->
+                    ( d
+                        { connectionStatus = ConnOnline
+                        , networkStatus    = NetworkOnline
+                        }
+                    , w
+                        { workspaceLoad = w.workspaceLoad
+                            { workspaceBootstrapped = True
+                            , isDocumentFirstBoot   = True
+                            , bootAuthScrubPending  = False
+                            }
+                        }
+                    )
+                )
+                s
     stPromoted <- get
     io_ $ do
         now <- env.getCurrentUtcTime
@@ -417,20 +451,20 @@ promoteSwrToAuthenticated env seqNo session swrDocId = do
             , sessionExpiresAt = session.sessionExpiresAt
             }
         unless shouldRevalidateRemote $
-            for_ stPromoted.selectedDocument $ \ selDoc ->
+            for_ (selectedDocumentMaybe stPromoted) $ \ selDoc ->
                 unless (isTrashed selDoc) $
-                    env.offlineStore.savePwaLastOpenedDoc (toText stPromoted.routing.appBasePath) session.user.id selDoc.id
+                    env.offlineStore.savePwaLastOpenedDoc (toText stPromoted.device.routing.appBasePath) session.user.id selDoc.id
     if shouldRevalidateRemote
         then withAuthedApi env (\ api -> LifecycleAct . SwrDocumentRevalidated seqNo swrDocId <$> getDocument api swrDocId)
         else do
             stAfter <- get
-            when stAfter.workspaceLoad.swrPendingSave $ do
-                modify (\ s -> s { workspaceLoad = s.workspaceLoad { swrPendingSave = False } })
+            when (withWorkspaceOr False (\ w -> w.workspaceLoad.swrPendingSave) stAfter) $ do
+                modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { swrPendingSave = False } })
                 triggerSaveCurrentDocument env
             schedulePostOpenIdleHydration env
 
 -- | SWR 先行表示中に通信不能でオフラインキャッシュ認証へ確定した際の非破壊降格。
--- 'selectedDocument'・'draft'・'canUndo'・CodeMirror 状態を維持したまま 'AuthOfflineCached' へ確定する。
+-- 'ActiveEditor'・CodeMirror 状態を維持したまま 'ModeOffline' へ確定する。
 demoteSwrToOfflineCached ::
        ClientEnv
     -> UserProfile
@@ -438,24 +472,26 @@ demoteSwrToOfflineCached ::
 demoteSwrToOfflineCached env cachedUser = do
     stBefore <- get
     let hadPendingSave :: Bool
-        hadPendingSave = stBefore.workspaceLoad.swrPendingSave
-    modify $ \ s -> s
-        { authState             = AuthOfflineCached cachedUser
-        , isServingOfflineCache = False
-        , workspaceLoad         = s.workspaceLoad
-            { swrStatus               = SwrInactive
-            , swrPendingSave          = False
-            , swrRevalidateDocPending = False
-            , isDocumentFirstBoot     = True
-            , workspaceBootstrapped   = True
-            }
-        }
-        & setStickyNotice env.messages.noticeOfflineAuthRestored
+        hadPendingSave = withWorkspaceOr False (\ w -> w.workspaceLoad.swrPendingSave) stBefore
+    modify $ \ s ->
+        setStickyNotice env.messages.noticeOfflineAuthRestored
+            $ modifyWorkspaceMode (const (ModeOffline cachedUser))
+            $ modifyWorkspace
+                (\ w -> w
+                    { isServingOfflineCache = False
+                    , workspaceLoad         = w.workspaceLoad
+                        { swrPendingSave        = False
+                        , isDocumentFirstBoot   = True
+                        , workspaceBootstrapped = True
+                        }
+                    }
+                )
+                s
     io_ $ do
         env.sendEditorCmd (CmdSetShortcutRecording False)
-        for_ stBefore.selectedDocument $ \ selDoc ->
+        for_ (selectedDocumentMaybe stBefore) $ \ selDoc ->
             unless (isTrashed selDoc) $
-                env.offlineStore.savePwaLastOpenedDoc (toText stBefore.routing.appBasePath) cachedUser.id selDoc.id
+                env.offlineStore.savePwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) cachedUser.id selDoc.id
     syncEditorShortcuts env
     when hadPendingSave (triggerSaveCurrentDocument env)
     schedulePostOpenIdleHydration env
@@ -478,32 +514,34 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
         clearApiClientEtagCache env.apiClient
         env.offlineStore.cancelPendingLocalWrites swrUser.id
         -- 編集開始済みだった場合は 401 失効と同じく未フラッシュ入力を回収して IndexedDB ドラフトへ退避保護する。
-        for_ st.selectedDocument $ \ doc ->
-            unless (isTrashed doc) $ do
-                mPending <- env.consumePendingBody
-                let finalDraft :: EditorDraft
-                    finalDraft = case mPending of
-                        Just p
-                            | p.docId == Just (toText doc.id)
-                                && p.syncVersion == Just st.editorSyncVersion ->
-                                EditorDraft
-                                    { titleInput  = st.draft.titleInput
-                                    , body        = DocumentBody p.body
-                                    , format      = st.draft.format
-                                    , folderInput = st.draft.folderInput
-                                    , tagsInput   = st.draft.tagsInput
-                                    }
-                        _ -> st.draft
-                when (isCurrentDocumentDirty st || isDraftDirty doc finalDraft) $ do
-                    now <- env.getCurrentUtcTime
-                    env.draftStorage.saveDraftImmediately (toStoredDraft swrUser.id doc finalDraft now)
+        for_ (workspaceMaybe st >>= (.activeEditor)) $ \ ed ->
+            let doc :: Document
+                doc = ed.selectedDoc
+            in  unless (isTrashed doc) $ do
+                    mPending <- env.consumePendingBody
+                    let finalDraft :: EditorDraft
+                        finalDraft = case mPending of
+                            Just p
+                                | p.docId == Just (toText doc.id)
+                                    && p.syncVersion == Just st.device.editorSyncVersion ->
+                                    EditorDraft
+                                        { titleInput  = ed.draft.titleInput
+                                        , body        = DocumentBody p.body
+                                        , format      = ed.draft.format
+                                        , folderInput = ed.draft.folderInput
+                                        , tagsInput   = ed.draft.tagsInput
+                                        }
+                            _ -> ed.draft
+                    when (isCurrentDocumentDirty st || isDraftDirty doc finalDraft) $ do
+                        now <- env.getCurrentUtcTime
+                        env.draftStorage.saveDraftImmediately (toStoredDraft swrUser.id doc finalDraft now)
         env.draftStorage.setActiveDraftContext Nothing
         env.offlineStore.setActiveCursorContext Nothing
         env.offlineStore.clearUserCachedDocs swrUser.id
         -- 別ユーザー遷移 (transitionToUnauth = False) では直後の runStandardAuthenticatedSession が
         -- putCachedAuthProfile で単一キー "current" を原子的に上書きするため、非同期 delete との競合を避ける。
         when transitionToUnauth env.offlineStore.deleteCachedAuthProfile
-        env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
+        env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) Nothing Nothing
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
     if transitionToUnauth
@@ -511,26 +549,30 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
             modify $ \ s ->
                 let resetSt :: ClientState
                     resetSt = resetWorkspaceForUnauthenticated emptyAuthFormState mErrMsg Nothing s
-                in  resetSt
-                        { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings resetSt.displaySettings
-                        , routing         = resetSt.routing { pendingDeepLinkDocId = Nothing }
-                        }
+                in  modifyDevice
+                        (\ d -> d
+                            { displaySettings = resetSyncedDisplayToBaseline s.device.guestDisplaySettings d.displaySettings
+                            , routing         = d.routing { pendingDeepLinkDocId = Nothing }
+                            }
+                        )
+                        resetSt
             syncDisplaySettingsToDomAndEditor env
             syncEditorShortcuts env
-            when (isNothing st.publicShareView) $
+            unless (isPublicShareSession st) $
                 syncBrowserUrl env HistoryReplace RouteHome
             ensureHealthFetchedForUnauth env
         else do
-            modify $ \ s -> s
-                { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings
-                , workspaceLoad   = s.workspaceLoad
-                    { swrStatus               = SwrInactive
-                    , swrPendingSave          = False
-                    , swrRevalidateDocPending = False
-                    }
-                }
+            modify $ \ s ->
+                modifyWorkspaceMode (const (ModeOffline swrUser))
+                    $ modifyWorkspaceWithDevice
+                        (\ d w ->
+                            ( d { displaySettings = resetSyncedDisplayToBaseline d.guestDisplaySettings d.displaySettings }
+                            , w { workspaceLoad = w.workspaceLoad { swrPendingSave = False } }
+                            )
+                        )
+                        s
             syncDisplaySettingsToDomAndEditor env
-            when (isNothing st.publicShareView) $
+            unless (isPublicShareSession st) $
                 syncBrowserUrl env HistoryReplace RouteHome
 
 -- | 'SwrDocumentRevalidated' アクションを処理する: SWR 同一ユーザー昇格後の裏 @GET /api/documents/\<id\>@ 応答。
@@ -545,52 +587,51 @@ handleSwrDocumentRevalidated ::
 handleSwrDocumentRevalidated env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
-        if stBefore.hasPendingEditorBody
+        if hasPendingBody stBefore
             then io (PendingBodySynced (LifecycleAct (SwrDocumentRevalidated seqNo docId eDoc)) <$> env.consumePendingBody)
             else do
                 let hadPendingSave :: Bool
-                    hadPendingSave = stBefore.workspaceLoad.swrPendingSave
-                modify $ \ s -> s
-                    { workspaceLoad = s.workspaceLoad
-                        { swrStatus               = SwrInactive
-                        , swrPendingSave          = False
-                        , swrRevalidateDocPending = False
-                        }
-                    }
+                    hadPendingSave = withWorkspaceOr False (\ w -> w.workspaceLoad.swrPendingSave) stBefore
+                let clearRevalidatingMode :: WorkspaceAuthMode -> WorkspaceAuthMode
+                    clearRevalidatingMode (ModeOnlineRevalidating sess _) = ModeOnline sess
+                    clearRevalidatingMode other                           = other
+                modify $ \ s ->
+                    modifyWorkspaceMode clearRevalidatingMode
+                        $ modifyWorkspace (\ w -> w { workspaceLoad = w.workspaceLoad { swrPendingSave = False } }) s
                 st <- get
-                case st.selectedDocument of
-                    Just curDoc | curDoc.id == docId ->
-                        let hasLocalPending :: Bool
-                            hasLocalPending = Map.member docId st.pendingSaves
+                case workspaceWithMode st of
+                    Just (mode, ws) | Just ed <- ws.activeEditor, ed.selectedDoc.id == docId ->
+                        let uid :: UserId
+                            uid = authModeUserId mode
+
+                            curDoc :: Document
+                            curDoc = ed.selectedDoc
+
+                            hasLocalPending :: Bool
+                            hasLocalPending = Map.member docId ws.pendingSaves
 
                             isDirty :: Bool
                             isDirty =
                                 isCurrentDocumentDirty st
-                                    || isDraftDirty curDoc st.draft
-                                    || st.hasPendingEditorBody
+                                    || isDraftDirty curDoc ed.draft
+                                    || ed.hasPendingEditorBody
 
                             appBase :: Text
-                            appBase = toText st.routing.appBasePath
+                            appBase = toText st.device.routing.appBasePath
 
                             persistPwaActive :: Effect () () ClientState ClientAction
                             persistPwaActive =
-                                for_ (currentUserId st) $ \ uid ->
-                                    io_ (env.offlineStore.savePwaLastOpenedDoc appBase uid docId)
+                                io_ (env.offlineStore.savePwaLastOpenedDoc appBase uid docId)
                         in  case eDoc of
                                 Right serverDoc
                                     | isTrashed serverDoc -> do
-                                        for_ (currentUserId st) $ \ uid ->
-                                            io_ (env.offlineStore.clearPwaLastOpenedDoc appBase (Just uid) (Just docId))
+                                        io_ (env.offlineStore.clearPwaLastOpenedDoc appBase (Just uid) (Just docId))
                                         if not isDirty && not hasLocalPending
                                             then do
-                                                modify $ \ s -> s
-                                                    { selectedDocument  = Just serverDoc
-                                                    , draft             = draftFromDocument serverDoc
-                                                    , editorSyncVersion = s.editorSyncVersion + 1
-                                                    , editorStats       = computeTextStats (toText serverDoc.body)
-                                                    , canUndo           = False
-                                                    , canRedo           = False
-                                                    }
+                                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                                    ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                                    , w { activeEditor = Just (mkCleanActiveEditor serverDoc) }
+                                                    )
                                                 cacheDocumentLocally env serverDoc
                                                 syncEditorFromCurrentState env False
                                             else do
@@ -608,14 +649,10 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                         schedulePostOpenIdleHydration env
                                     | not isDirty -> do
                                         persistPwaActive
-                                        modify $ \ s -> s
-                                            { selectedDocument  = Just serverDoc
-                                            , draft             = draftFromDocument serverDoc
-                                            , editorSyncVersion = s.editorSyncVersion + 1
-                                            , editorStats       = computeTextStats (toText serverDoc.body)
-                                            , canUndo           = False
-                                            , canRedo           = False
-                                            }
+                                        modifyWorkspaceWithDeviceM $ \ d w ->
+                                            ( d { editorSyncVersion = d.editorSyncVersion + 1 }
+                                            , w { activeEditor = Just (mkCleanActiveEditor serverDoc) }
+                                            )
                                         cacheDocumentLocally env serverDoc
                                         syncEditorFromCurrentState env False
                                         schedulePostOpenIdleHydration env
@@ -627,93 +664,92 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                         schedulePostOpenIdleHydration env
                                 Left err
                                     | isNotFoundError err -> do
-                                        for_ (currentUserId st) $ \ uid ->
-                                            io_ $ do
-                                                env.offlineStore.clearPwaLastOpenedDoc appBase (Just uid) (Just docId)
-                                                env.offlineStore.deleteCachedDocument uid docId
+                                        io_ $ do
+                                            env.offlineStore.clearPwaLastOpenedDoc appBase (Just uid) (Just docId)
+                                            env.offlineStore.deleteCachedDocument uid docId
                                         if hasLocalPending
                                             then schedulePostOpenIdleHydration env
-                                            else if isDirty || Map.member docId st.storedDrafts
+                                            else if isDirty || Map.member docId ws.storedDrafts
                                                 then do
-                                                    let mOrphan :: Maybe StoredDraft
-                                                        mOrphan = case Map.lookup docId st.storedDrafts of
-                                                            Just existingSd | not isDirty -> Just existingSd
-                                                            _ ->
-                                                                fmap (\ uid -> toStoredDraft uid curDoc st.draft curDoc.updatedAt) (currentUserId st)
+                                                    let orphanDraft :: StoredDraft
+                                                        orphanDraft = case Map.lookup docId ws.storedDrafts of
+                                                            Just existingSd | not isDirty -> existingSd
+                                                            _                             -> toStoredDraft uid curDoc ed.draft curDoc.updatedAt
 
                                                         wasRecording :: Bool
-                                                        wasRecording = st.macroUiState.macroRecording
+                                                        wasRecording = ws.macroUiState.macroRecording
 
                                                         wasReplaying :: Bool
-                                                        wasReplaying = isJust st.macroUiState.macroActiveReplayId
+                                                        wasReplaying = isJust ws.macroUiState.macroActiveReplayId
                                                     -- 未フラッシュ入力回収 → 孤立ドラフト即時永続化 → エディタリセットを単一 io_ で直列化し、
                                                     -- 非同期の CmdResetEditor による直前キー入力の破棄レースを確実に防ぐ。
                                                     io_ $ do
                                                         mPending <- env.consumePendingBody
-                                                        for_ (currentUserId st) $ \ uid -> do
-                                                            now <- env.getCurrentUtcTime
-                                                            let finalDraft :: EditorDraft
-                                                                finalDraft = case mPending of
-                                                                    Just p
-                                                                        | p.docId == Just (toText curDoc.id)
-                                                                            && p.syncVersion == Just st.editorSyncVersion ->
-                                                                            EditorDraft
-                                                                                { titleInput  = st.draft.titleInput
-                                                                                , body        = DocumentBody p.body
-                                                                                , format      = st.draft.format
-                                                                                , folderInput = st.draft.folderInput
-                                                                                , tagsInput   = st.draft.tagsInput
-                                                                                }
-                                                                    _ -> st.draft
+                                                        now <- env.getCurrentUtcTime
+                                                        let finalDraft :: EditorDraft
+                                                            finalDraft = case mPending of
+                                                                Just p
+                                                                    | p.docId == Just (toText curDoc.id)
+                                                                        && p.syncVersion == Just st.device.editorSyncVersion ->
+                                                                        EditorDraft
+                                                                            { titleInput  = ed.draft.titleInput
+                                                                            , body        = DocumentBody p.body
+                                                                            , format      = ed.draft.format
+                                                                            , folderInput = ed.draft.folderInput
+                                                                            , tagsInput   = ed.draft.tagsInput
+                                                                            }
+                                                                _ -> ed.draft
 
-                                                                hasLateBody :: Bool
-                                                                hasLateBody = finalDraft /= st.draft
+                                                            hasLateBody :: Bool
+                                                            hasLateBody = finalDraft /= ed.draft
 
-                                                                sdToSave :: StoredDraft
-                                                                sdToSave = case Map.lookup docId st.storedDrafts of
-                                                                    Just existingSd | not isDirty && not hasLateBody -> existingSd
-                                                                    _                                                -> toStoredDraft uid curDoc finalDraft now
-                                                            env.draftStorage.saveDraftImmediately sdToSave
+                                                            sdToSave :: StoredDraft
+                                                            sdToSave = case Map.lookup docId ws.storedDrafts of
+                                                                Just existingSd | not isDirty && not hasLateBody -> existingSd
+                                                                _                                                -> toStoredDraft uid curDoc finalDraft now
+                                                        env.draftStorage.saveDraftImmediately sdToSave
                                                         env.draftStorage.setActiveDraftContext Nothing
                                                         env.offlineStore.setActiveCursorContext Nothing
                                                         when wasRecording (env.sendEditorCmd CmdMacroStopRecording)
                                                         when wasReplaying (env.sendEditorCmd CmdMacroCancelReplay)
                                                         env.sendEditorCmd CmdResetEditor
                                                     modify $ \ s ->
-                                                        let cleared :: ClientState
-                                                            cleared = clearSelectedDocumentState s
-                                                        in  cleared
-                                                                { cachedDocuments    = Map.delete docId cleared.cachedDocuments
-                                                                , cachedDocSummaries = Map.delete docId cleared.cachedDocSummaries
-                                                                , quickPalette       = setRecentDocIds (removeMruItem docId cleared.quickPalette.recentDocIds) cleared.quickPalette
-                                                                , storedDrafts       = case mOrphan of
-                                                                    Just sd -> Map.insert docId sd cleared.storedDrafts
-                                                                    Nothing -> cleared.storedDrafts
-                                                                , orphanedDrafts     = case mOrphan of
-                                                                    Just sd -> Map.insert docId sd cleared.orphanedDrafts
-                                                                    Nothing -> cleared.orphanedDrafts
-                                                                , macroUiState       = cleared.macroUiState
-                                                                    { macroRecording      = False
-                                                                    , macroStepCount      = 0
-                                                                    , macroActiveReplayId = Nothing
+                                                        modifyWorkspaceWithDevice
+                                                            (\ d w ->
+                                                                ( d { lastError = Just env.messages.errDeepLinkUnavailable }
+                                                                , w
+                                                                    { cachedDocLru       = lruDelete docId w.cachedDocLru
+                                                                    , cachedDocSummaries = Map.delete docId w.cachedDocSummaries
+                                                                    , quickPalette       = setRecentDocIds (removeMruItem docId w.quickPalette.recentDocIds) w.quickPalette
+                                                                    , storedDrafts       = Map.insert docId orphanDraft w.storedDrafts
+                                                                    , orphanedDrafts     = Map.insert docId orphanDraft w.orphanedDrafts
+                                                                    , macroUiState       = w.macroUiState
+                                                                        { macroRecording      = False
+                                                                        , macroStepCount      = 0
+                                                                        , macroActiveReplayId = Nothing
+                                                                        }
+                                                                    , mobilePane         = PaneList
                                                                     }
-                                                                , mobilePane         = PaneList
-                                                                , lastError          = Just env.messages.errDeepLinkUnavailable
-                                                                }
+                                                                )
+                                                            )
+                                                            (clearSelectedDocumentState s)
                                                     syncBrowserUrl env HistoryReplace RouteHome
                                                     ensureSidebarWorkspaceLoaded env
                                                     schedulePostOpenIdleHydration env
                                                 else do
                                                     modify $ \ s ->
-                                                        let cleared :: ClientState
-                                                            cleared = clearSelectedDocumentState s
-                                                        in  cleared
-                                                                { cachedDocuments    = Map.delete docId cleared.cachedDocuments
-                                                                , cachedDocSummaries = Map.delete docId cleared.cachedDocSummaries
-                                                                , quickPalette       = setRecentDocIds (removeMruItem docId cleared.quickPalette.recentDocIds) cleared.quickPalette
-                                                                , mobilePane         = PaneList
-                                                                , lastError          = Just env.messages.errDeepLinkUnavailable
-                                                                }
+                                                        modifyWorkspaceWithDevice
+                                                            (\ d w ->
+                                                                ( d { lastError = Just env.messages.errDeepLinkUnavailable }
+                                                                , w
+                                                                    { cachedDocLru       = lruDelete docId w.cachedDocLru
+                                                                    , cachedDocSummaries = Map.delete docId w.cachedDocSummaries
+                                                                    , quickPalette       = setRecentDocIds (removeMruItem docId w.quickPalette.recentDocIds) w.quickPalette
+                                                                    , mobilePane         = PaneList
+                                                                    }
+                                                                )
+                                                            )
+                                                            (clearSelectedDocumentState s)
                                                     resetEditorForDocumentLeave env
                                                     syncBrowserUrl env HistoryReplace RouteHome
                                                     ensureSidebarWorkspaceLoaded env
@@ -723,7 +759,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                         when hadPendingSave (triggerSaveCurrentDocument env)
                                         schedulePostOpenIdleHydration env
                                     | otherwise -> do
-                                        modify (\ s -> s { lastError = Just (formatApiClientError env.messages err) })
+                                        modifyDeviceM (\ d -> d { lastError = Just (formatApiClientError env.messages err) })
                                         schedulePostOpenIdleHydration env
                     _ ->
                         schedulePostOpenIdleHydration env

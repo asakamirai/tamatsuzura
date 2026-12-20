@@ -235,6 +235,21 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
         activeSearch: null,
         isRecordingShortcut: false,
         currentReadOnly: false,
+        keyContext: {
+          isAuthenticated: true,
+          hasActiveModal: false,
+          hasShortcutsModal: false,
+          hasCommandPalette: false,
+          hasMergeModal: false,
+          hasVisibleEditorShell: true,
+          hasSidePanelOpen: false,
+          hasSearchPanel: true,
+          hasActiveMenu: false,
+          hasDismissibleModal: false,
+          hasDismissibleToast: false,
+          isZenModeActive: false,
+          isPreviewOnlyMode: true,
+        },
         shortcutDispatchMap: buildDispatchMap([
           { target: "builtin:find", chord: "Mod+F" },
           { target: "builtin:find_next", chord: "F3" },
@@ -306,12 +321,14 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       assert.deepEqual(emitted.at(-1), { type: "previewFindStep", forward: false });
 
       hasSearchPanel = false;
+      mgr.keyContext.hasSearchPanel = false;
       const beforeClosedCount = emitted.length;
       const evF3Closed = mkKeyEvent({ key: "F3", code: "F3" });
       mgr.handleGlobalKeyDown(evF3Closed);
       assert.equal(evF3Closed._prevented, false);
       assert.equal(emitted.length, beforeClosedCount);
       hasSearchPanel = true;
+      mgr.keyContext.hasSearchPanel = true;
 
       // 3. Ctrl+F seeds from .tt-preview-pane window.getSelection() (not hidden CodeMirror selection)
       const evFind = mkKeyEvent({ key: "f", code: "KeyF", ctrlKey: true });
@@ -344,7 +361,12 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       const evEscPreview = mkKeyEvent({ key: "Escape", code: "Escape" });
       mgr.handleGlobalKeyDown(evEscPreview);
       assert.equal(evEscPreview._prevented, true);
-      assert.deepEqual(emitted.at(-1), { type: "closeSearch" });
+      assert.deepEqual(emitted.at(-1), {
+        type: "escapePressed",
+        toastFocused: false,
+        inSearchContext: true,
+        plainEscape: true,
+      });
       assert.equal(focusCalled, false);
     } finally {
       if (prevDoc) {
@@ -507,29 +529,58 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       flushRafs();
       assert.equal(editorFocused, 1);
 
-      // 5. M78 Phase 3: focusCommandPaletteInput cancels stale rAF via sequence counter and
-      //    never steals focus while document.activeElement is inside .tt-palette-tabs
+      // 5. M79 RF-WEB-03: focusCommandPaletteInput cancels stale rAF via sequence counter and
+      //    never steals focus while document.activeElement is inside .tt-palette-tabs (without double-rAF flag)
       setBridge("modalFocus", {
         isTouchTextFocusSuppressed: () => false,
         isLastInteractionTouch: () => false,
       });
       focused = false;
-      const uiBridge = getBridge("ui");
-      // Queue a first focus request, then suppress on the next call (simulating ArrowLeft tab switch)
+      // Queue a first focus request, then move focus into .tt-palette-tabs before the second call
       ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
-      uiBridge.suppressNextPaletteInputFocus = true;
-      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
-      flushRafs();
-      assert.equal(focused, false);
-
-      // Even without suppressNextPaletteInputFocus, if focus is already inside .tt-palette-tabs, keep it there
       globalThis.document.activeElement = {
         closest: (sel) => (sel === ".tt-palette-tabs" ? {} : null),
       };
       ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
       flushRafs();
       assert.equal(focused, false);
+
+      // 6. M79 RF-WEB-03: syncKeyContext updates keyContext bridge and restoreMenuTriggerFocus focuses targets cleanly
+      let restoredTarget = null;
       globalThis.document.activeElement = null;
+      globalThis.document.querySelector = (sel) => {
+        if (sel === ".tt-stats-trigger-btn") {
+          return { isConnected: true, focus() { restoredTarget = "stats"; } };
+        }
+        if (sel === ".tt-toolbar-more-btn") {
+          return { isConnected: true, focus() { restoredTarget = "toolbar"; } };
+        }
+        return null;
+      };
+      globalThis.document.getElementById = (id) => {
+        if (id === "tt-header-menu-trigger") {
+          return { isConnected: true, focus() { restoredTarget = "header"; } };
+        }
+        if (id === "tt-doc-row-menu-trigger-doc-42") {
+          return { isConnected: true, focus() { restoredTarget = "docRow:doc-42"; } };
+        }
+        return origGetById(id);
+      };
+      ctx.dispatchCommand(JSON.stringify({ type: "syncKeyContext", isAuthenticated: true, hasActiveModal: true }));
+      assert.equal(getBridge("keyContext").isAuthenticated, true);
+      assert.equal(getBridge("keyContext").hasActiveModal, true);
+      ctx.dispatchCommand(JSON.stringify({ type: "restoreMenuTriggerFocus", target: "stats" }));
+      flushRafs();
+      assert.equal(restoredTarget, "stats");
+      ctx.dispatchCommand(JSON.stringify({ type: "restoreMenuTriggerFocus", target: "header" }));
+      flushRafs();
+      assert.equal(restoredTarget, "header");
+      ctx.dispatchCommand(JSON.stringify({ type: "restoreMenuTriggerFocus", target: "toolbar" }));
+      flushRafs();
+      assert.equal(restoredTarget, "toolbar");
+      ctx.dispatchCommand(JSON.stringify({ type: "restoreMenuTriggerFocus", target: "docRow", docId: "doc-42" }));
+      flushRafs();
+      assert.equal(restoredTarget, "docRow:doc-42");
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);
@@ -560,10 +611,9 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       Object.defineProperty(globalThis, "document", {
         configurable: true,
         value: {
-          querySelector: (sel) => {
-            if (sel === ".tt-editor-shell") return { offsetParent: {} };
-            if (sel === ".tt-app:not(.tt-app-auth)") return {};
-            return null;
+          activeElement: null,
+          querySelector: () => {
+            throw new Error("handleGlobalKeyDown must not scrape DOM for shortcut state (M79 RF-WEB-03)");
           },
         },
       });
@@ -574,6 +624,21 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
         activeSearch: null,
         isRecordingShortcut: false,
         currentReadOnly: false,
+        keyContext: {
+          isAuthenticated: true,
+          hasActiveModal: false,
+          hasShortcutsModal: false,
+          hasCommandPalette: false,
+          hasMergeModal: false,
+          hasVisibleEditorShell: true,
+          hasSidePanelOpen: false,
+          hasSearchPanel: false,
+          hasActiveMenu: false,
+          hasDismissibleModal: false,
+          hasDismissibleToast: false,
+          isZenModeActive: false,
+          isPreviewOnlyMode: true,
+        },
         shortcutDispatchMap: buildDispatchMap([
           { target: "builtin:save", chord: "Mod+S" },
           { target: "builtin:command_palette", chord: "Mod+Shift+P" },
@@ -617,6 +682,42 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
 
       mgr.handleGlobalKeyDown(mkEvt({ key: "Z", code: "KeyZ", altKey: true, shiftKey: true }));
       assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "toggle_zen_mode" });
+
+      // M79 RF-WEB-03: Merge modal shortcuts & unified Escape priority work strictly from keyContext (0 querySelector calls)
+      mgr.keyContext.isPreviewOnlyMode = false;
+      mgr.keyContext.hasActiveModal = true;
+      mgr.keyContext.hasDismissibleModal = true;
+      mgr.keyContext.hasMergeModal = true;
+      mgr.handleGlobalKeyDown(mkEvt({ key: "n", code: "KeyN" }));
+      assert.deepEqual(emitted.at(-1), { type: "mergeShortcut", shortcut: "next" });
+      mgr.handleGlobalKeyDown(mkEvt({ key: "ArrowUp", code: "ArrowUp", altKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "mergeShortcut", shortcut: "prev" });
+      mgr.handleGlobalKeyDown(mkEvt({ key: "3", code: "Digit3" }));
+      assert.deepEqual(emitted.at(-1), { type: "mergeShortcut", shortcut: "both-ours" });
+      mgr.handleGlobalKeyDown(mkEvt({ key: "e", code: "KeyE" }));
+      assert.deepEqual(emitted.at(-1), { type: "mergeShortcut", shortcut: "custom" });
+      const countBeforeTextarea = emitted.length;
+      mgr.handleGlobalKeyDown(mkEvt({ key: "1", target: { id: "", tagName: "TEXTAREA", closest: () => null } }));
+      assert.equal(emitted.length, countBeforeTextarea);
+
+      // Escape with non-dismissible busy modal does NOT fall through to toast/zen
+      mgr.keyContext.hasDismissibleModal = false;
+      mgr.keyContext.hasDismissibleToast = true;
+      mgr.keyContext.isZenModeActive = true;
+      const countBeforeBusyEsc = emitted.length;
+      mgr.handleGlobalKeyDown(mkEvt({ key: "Escape" }));
+      assert.equal(emitted.length, countBeforeBusyEsc);
+
+      // Escape with focus inside toast takes top priority even over busy modal
+      globalThis.document.activeElement = { closest: (sel) => (sel === ".tt-toast" ? {} : null) };
+      mgr.handleGlobalKeyDown(mkEvt({ key: "Escape" }));
+      assert.deepEqual(emitted.at(-1), {
+        type: "escapePressed",
+        toastFocused: true,
+        inSearchContext: false,
+        plainEscape: true,
+      });
+      globalThis.document.activeElement = null;
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);
@@ -641,6 +742,66 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       assert.equal(cancelCalls, 1);
     } finally {
       setBridge("ui", prevUi || null);
+    }
+  });
+
+  it("evaluates isEditorVisibleForSearch and isPreviewVisibleForSearch from UiKeyContext without querying DOM (M79 RF-WEB-03)", () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    const editorMgr = getBridge("editor");
+    const prevView = editorMgr.view;
+    const prevKeyContext = editorMgr.keyContext;
+    const prevBridgeCtx = getBridge("keyContext");
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          querySelector: () => {
+            throw new Error("isEditorVisibleForSearch / isPreviewVisibleForSearch must not scrape DOM");
+          },
+        },
+      });
+      editorMgr.view = { dom: { offsetParent: {} } };
+
+      editorMgr.keyContext = {
+        hasActiveModal: false,
+        hasSidePanelOpen: false,
+        isPreviewOnlyMode: false,
+      };
+      assert.equal(editorMgr.isEditorVisibleForSearch(), true);
+      assert.equal(editorMgr.isPreviewVisibleForSearch(), false);
+
+      editorMgr.keyContext = {
+        hasActiveModal: false,
+        hasSidePanelOpen: false,
+        isPreviewOnlyMode: true,
+      };
+      assert.equal(editorMgr.isEditorVisibleForSearch(), false);
+      assert.equal(editorMgr.isPreviewVisibleForSearch(), true);
+
+      editorMgr.keyContext = {
+        hasActiveModal: true,
+        hasSidePanelOpen: false,
+        isPreviewOnlyMode: true,
+      };
+      assert.equal(editorMgr.isEditorVisibleForSearch(), false);
+      assert.equal(editorMgr.isPreviewVisibleForSearch(), false);
+
+      editorMgr.keyContext = {
+        hasActiveModal: false,
+        hasSidePanelOpen: true,
+        isPreviewOnlyMode: false,
+      };
+      assert.equal(editorMgr.isEditorVisibleForSearch(), false);
+      assert.equal(editorMgr.isPreviewVisibleForSearch(), false);
+    } finally {
+      editorMgr.view = prevView;
+      editorMgr.keyContext = prevKeyContext;
+      setBridge("keyContext", prevBridgeCtx || null);
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
     }
   });
 });

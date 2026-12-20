@@ -15,6 +15,7 @@ module TamaTsuzura.Client.State.SubStates
     , PreviewCacheState(..)
     , emptyPreviewCacheState
     , resetPreviewCacheState
+    , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
       -- * ブラウザブリッジ同期・一括操作・ドラフトセンター
@@ -55,7 +56,8 @@ module TamaTsuzura.Client.State.SubStates
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
-    , SwrStatus(..)
+    , SessionResetCounters(..)
+    , initialSessionResetCounters
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -100,6 +102,7 @@ import           TamaTsuzura.Client.CodeHighlight
     )
 import           TamaTsuzura.Client.EditorBridge
     ( DocLinkCandidate(..)
+    , UiKeyContext
     , WritingStats(..)
     , defaultReadingSpeedCpm
     , emptyWritingStats
@@ -114,6 +117,7 @@ import           TamaTsuzura.Client.Ids
     , JsHandle
     , MultiImportTag
     , PreviewDebounceTag
+    , PublicShareFetchTag
     , QuickSwitcherDebTag
     , QuickSwitcherReqTag
     , ReqSeq
@@ -143,7 +147,6 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Common.Auth
     ( UserId
-    , UserProfile
     )
 import           TamaTsuzura.Common.Document
     ( Document
@@ -218,25 +221,31 @@ resetPreviewCacheState pc = emptyPreviewCacheState
     { previewDebounceSeq = nextReqSeq pc.previewDebounceSeq
     }
 
--- | ライブアウトライン見出しのメモ化キャッシュ状態。開閉自体は 'ClientState.inspectorTab' が管理する (M78 RF-UI-03)。
+-- | ライブアウトラインの見出しとセクション配下文字数を対で保持する単一エントリ (M79 RF-CLH-04)。
+-- 従来の並列リスト (@cachedOutlineHeadings@ / @cachedOutlineCharCounts@) の長さ不一致を型で排除する。
+data OutlineEntry = OutlineEntry
+    { heading   :: !OutlineHeading
+      -- ^ 見出し情報
+    , charCount :: !Int
+      -- ^ 見出しセクション配下の実本文文字数 (M67 Phase 3)
+    } deriving (Eq)
+
+-- | ライブアウトライン見出しのメモ化キャッシュ状態。開閉自体は 'WorkspaceState.inspectorTab' が管理する (M78 RF-UI-03)。
 data OutlineState = OutlineState
-    { hasCachedOutline        :: !Bool
+    { hasCachedOutline     :: !Bool
       -- ^ ライブアウトライン見出しキャッシュが現在文書で 1 回以上同期済みか
-    , cachedOutlineSource     :: !Text
+    , cachedOutlineSource  :: !Text
       -- ^ メモ化済みライブアウトラインの元本文テキスト
-    , cachedOutlineHeadings   :: ![OutlineHeading]
-      -- ^ メモ化済みライブアウトライン見出し一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
-    , cachedOutlineCharCounts :: ![Int]
-      -- ^ メモ化済みライブアウトラインの各見出しセクション配下の実本文文字数 (M67 Phase 3)
+    , cachedOutlineEntries :: ![OutlineEntry]
+      -- ^ メモ化済みライブアウトラインエントリ一覧 (アウトライン表示中かつ本文変更時のみ再抽出)
     } deriving (Eq)
 
 -- | 初期状態の 'OutlineState'。
 emptyOutlineState :: OutlineState
 emptyOutlineState = OutlineState
-    { hasCachedOutline        = False
-    , cachedOutlineSource     = ""
-    , cachedOutlineHeadings   = []
-    , cachedOutlineCharCounts = []
+    { hasCachedOutline     = False
+    , cachedOutlineSource  = ""
+    , cachedOutlineEntries = []
     }
 
 -- | ブラウザ側 JSFFI ブリッジとの重複送信抑止用直近同期スナップショット群。
@@ -251,6 +260,8 @@ data BridgeSyncState = BridgeSyncState
       -- ^ 直近ブラウザ側へ同期したタブタイトル (@document.title@、変化時のみ更新して毎打鍵の DOM 書き換えを抑止)
     , lastSyncedDocLinkCandidates :: ![DocLinkCandidate]
       -- ^ 直近 CodeMirror 補完ブリッジへ同期した @[[文書タイトル]]@ 候補一覧 (M67 Phase 3)
+    , lastSyncedKeyContext        :: !(Maybe UiKeyContext)
+      -- ^ 直近 JS キーハンドラへ同期した UI 文脈スナップショット (M79 RF-WEB-03)
     } deriving (Eq)
 
 -- | 初期状態の 'BridgeSyncState'。
@@ -261,6 +272,7 @@ emptyBridgeSyncState = BridgeSyncState
     , lastSyncedCursorContextKey  = Nothing
     , lastSyncedDocumentTitle     = Nothing
     , lastSyncedDocLinkCandidates = []
+    , lastSyncedKeyContext        = Nothing
     }
 
 -- | 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態。
@@ -296,7 +308,7 @@ resetBulkExportState be = emptyBulkExportState
     { bulkExportSeq = nextReqSeq be.bulkExportSeq
     }
 
--- | ゴミ箱一括操作（一括復元／一括完全削除）および削除確認モーダルの状態。
+-- | ゴミ箱一括操作（一括復元／一括完全削除）の進行状態。
 data BulkTrashState = BulkTrashState
     { isBulkTrashMutating :: !Bool
       -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
@@ -304,10 +316,6 @@ data BulkTrashState = BulkTrashState
       -- ^ ゴミ箱一括操作のキャンセル・世代管理番号
     , bulkTrashProgress   :: !(Maybe (Int, Int))
       -- ^ ゴミ箱一括操作の進捗 (完了件数, 総件数)
-    , confirmEmptyTrash   :: !Bool
-      -- ^ 「ゴミ箱を空にする」二段階確認ダイアログ表示中か
-    , confirmSoftDelete   :: !(Maybe DocumentId)
-      -- ^ 未保存変更付き文書のゴミ箱移動確認ダイアログ対象文書 ID
     } deriving (Eq)
 
 -- | 初期状態の 'BulkTrashState'。
@@ -316,8 +324,6 @@ emptyBulkTrashState = BulkTrashState
     { isBulkTrashMutating = False
     , bulkTrashSeq        = initialReqSeq
     , bulkTrashProgress   = Nothing
-    , confirmEmptyTrash   = False
-    , confirmSoftDelete   = Nothing
     }
 
 -- | 進行中のゴミ箱一括操作世代番号を進めて安全初期化する。
@@ -504,10 +510,9 @@ data ActiveBatchJob
     deriving (Eq)
 
 -- | ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)。
+-- モーダル開閉自体は 'WorkspaceState.activeModal' ('ModalDraftCenter') が管理する。
 data DraftCenterState = DraftCenterState
-    { draftCenterOpen         :: !Bool
-      -- ^ 全フォルダ横断ドラフトセンターモーダルを開いているか
-    , confirmDiscardAllDrafts :: !Bool
+    { confirmDiscardAllDrafts :: !Bool
       -- ^ ドラフトセンター内の「未保存ドラフトをすべて破棄」2 段階確認フラグ
     , idleAutoSaveSeq         :: !(ReqSeq IdleAutoSaveTag)
       -- ^ オプトインのアイドル自動保存タイマー世代番号 (再入力・保存・切替で無効化)
@@ -516,8 +521,7 @@ data DraftCenterState = DraftCenterState
 -- | 初期状態の 'DraftCenterState'。
 emptyDraftCenterState :: DraftCenterState
 emptyDraftCenterState = DraftCenterState
-    { draftCenterOpen         = False
-    , confirmDiscardAllDrafts = False
+    { confirmDiscardAllDrafts = False
     , idleAutoSaveSeq         = initialReqSeq
     }
 
@@ -531,8 +535,6 @@ resetDraftCenterState dc = emptyDraftCenterState
 data WritingStatsState = WritingStatsState
     { writingGoals             :: !(Map DocumentId Int)
       -- ^ 文書別の目標文字数マップ (IndexedDB @user_ext_prefs@ へユーザー別永続化)
-    , statsPopoverOpen         :: !Bool
-      -- ^ ステータスバーの執筆統計詳細ポップオーバーが開いているか
     , goalInput                :: !Text
       -- ^ 執筆統計ポップオーバー内の目標文字数入力欄の文字列
     , goalInputError           :: !(Maybe Text)
@@ -553,7 +555,6 @@ data WritingStatsState = WritingStatsState
 emptyWritingStatsState :: WritingStatsState
 emptyWritingStatsState = WritingStatsState
     { writingGoals             = Map.empty
-    , statsPopoverOpen         = False
     , goalInput                = ""
     , goalInputError           = Nothing
     , cachedWritingStatsSource = ""
@@ -690,36 +691,39 @@ resetRoutingTransientState rt = rt
     , pendingRouteError   = Nothing
     }
 
--- | キャッシュ先行表示 (Stale-While-Revalidate: SWR) の稼働状態 (M73 Phase 2)。
--- 将来的な SWR 無効化や設定切替へ移行しやすいよう、通常の認証状態から疎結合な独立値として管理する。
-data SwrStatus
-    = SwrInactive
-      -- ^ SWR キャッシュ先行表示は非稼働
-    | SwrActive !UserProfile !DocumentId
-      -- ^ 有効期限内 @CachedAuthProfile@ の所有者および対象文書で先行表示中 (裏で認証・最新版を再検証中)
-    deriving (Eq)
+-- | セッション横断で単調増加を維持する非 @authSessionSeq@ ガード世代カウンタ群 (M79 RF-CLH-02)。
+-- 'WorkspaceState' 破棄時や公開共有遷移時にカウンタを進捗・退避し、高速ログアウト→再ログイン直後の
+-- 遅延デバウンス／マクロ／公開共有応答の誤衝突を構造的に防ぐ。
+data SessionResetCounters = SessionResetCounters
+    { rcPreviewDebounceSeq      :: !(ReqSeq PreviewDebounceTag)
+      -- ^ 分割プレビュー更新デバウンス世代の次回シード値
+    , rcWritingStatsDebounceSeq :: !(ReqSeq WritingStatsDebounceTag)
+      -- ^ 執筆統計デバウンス世代の次回シード値
+    , rcMacroRecordSeq          :: !Int
+      -- ^ キーボードマクロ録画世代の次回シード値
+    , rcMacroReplaySeq          :: !Int
+      -- ^ キーボードマクロ再生世代の次回シード値
+    , rcPublicShareFetchSeq     :: !(ReqSeq PublicShareFetchTag)
+      -- ^ 公開共有ルート取得・解除世代の直近値
+    } deriving (Eq)
 
--- | 文書ダイレクト起動時のオンデマンド遅延ロードおよび初期化確定状態 (M73 Phase 1 / Phase 2)。
--- モバイル表示・PC サイドバー折りたたみ時の不要な一覧取得・VDOM 構築を抑止しつつ、
--- 必要な導線でのオンデマンド読込・未読込ログアウト保護・未認証時の @registrationEnabled@ 反映・
--- SWR キャッシュ先行表示・PWA スタンドアロン限定復帰を制御する。
+-- | 初期状態の 'SessionResetCounters'。
+initialSessionResetCounters :: SessionResetCounters
+initialSessionResetCounters = SessionResetCounters
+    { rcPreviewDebounceSeq      = initialReqSeq
+    , rcWritingStatsDebounceSeq = initialReqSeq
+    , rcMacroRecordSeq          = 0
+    , rcMacroReplaySeq          = 0
+    , rcPublicShareFetchSeq     = initialReqSeq
+    }
+
+-- | 文書ダイレクト起動時のオンデマンド遅延ロードおよびセッション固有初期化状態 (M73 / M79 RF-CLH-02)。
+-- 端末単位の確定フラグ (@viewportNarrowResolved@ / @displaySettingsResolved@ / @healthFetched@ /
+-- @pwaStandaloneMode@ / @pwaRestoreDocId@) は 'DeviceState' 側へ分離し、
+-- SWR 稼働状態は 'WorkspaceAuthMode' へ統合している。
 data WorkspaceLoadState = WorkspaceLoadState
-    { viewportNarrowResolved   :: !Bool
-      -- ^ 初回の 'ViewportNarrowChanged' が到着済みか ('Initialize' 時のみ @False@ とし、純粋ビューテスト互換を維持)
-    , displaySettingsResolved  :: !Bool
-      -- ^ 初回の 'ClientPreferencesLoaded' が到着済みか (PC サイドバー折りたたみ状態の確定待ち)
-    , healthFetched            :: !Bool
-      -- ^ アプリ実行中に @GET /api/health@ の成功応答を 1 回以上受信済みか (未認証遷移時の @registrationEnabled@ 取得制御用)
-    , pwaStandaloneMode        :: !Bool
-      -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動しているか (M73 Phase 2)
-    , pwaRestoreDocId          :: !(Maybe DocumentId)
-      -- ^ PWA スタンドアロンモードでルート (@/@) 起動した際に復元対象として読み取った前回閲覧文書 ID
-    , swrStatus                :: !SwrStatus
-      -- ^ キャッシュ先行表示 (SWR) の稼働状態および先行表示中の所有者／対象文書 ID
-    , swrPendingSave           :: !Bool
-      -- ^ SWR 認証確認完了前 (@AuthAuthenticated@ 未確定) に押下された保存要求を認証確定後に自動実行するための待機フラグ
-    , swrRevalidateDocPending  :: !Bool
-      -- ^ SWR 同一ユーザー昇格後の裏 @GET /api/documents/\<id\>@ 最新版再検証が進行中か
+    { swrPendingSave           :: !Bool
+      -- ^ SWR 認証確認完了前 (@ModeSwrPending@) に押下された保存要求を認証確定後に自動実行するための待機フラグ
     , bootAuthScrubPending     :: !Bool
       -- ^ 起動時 @GET /api/auth/me@ 成功後の別ユーザーキャッシュ・表示設定スクラブ ('BootCachedAuthScrubChecked') 待ち中か
     , workspaceBootstrapped    :: !Bool
@@ -757,17 +761,9 @@ data WorkspaceLoadState = WorkspaceLoadState
     } deriving (Eq)
 
 -- | 既定の初期 'WorkspaceLoadState'。
--- ビューポート・表示設定確定フラグは純粋ビュー単体テスト互換のため @True@ とし、'Initialize' 開始時のみ @False@ へ倒す。
 initialWorkspaceLoadState :: WorkspaceLoadState
 initialWorkspaceLoadState = WorkspaceLoadState
-    { viewportNarrowResolved   = True
-    , displaySettingsResolved  = True
-    , healthFetched            = False
-    , pwaStandaloneMode        = False
-    , pwaRestoreDocId          = Nothing
-    , swrStatus                = SwrInactive
-    , swrPendingSave           = False
-    , swrRevalidateDocPending  = False
+    { swrPendingSave           = False
     , bootAuthScrubPending     = False
     , workspaceBootstrapped    = False
     , isDocumentFirstBoot      = False
@@ -787,15 +783,10 @@ initialWorkspaceLoadState = WorkspaceLoadState
     , wikiLinkLookupSeq        = initialReqSeq
     }
 
--- | 認証セッション切替・ログアウト時に、端末／アプリ単位の確定フラグ ('viewportNarrowResolved' /
--- 'displaySettingsResolved' / 'healthFetched') を保持したままセッション固有の遅延ロード状態を初期化する。
+-- | 世代番号を進めてセッション固有の遅延ロード状態を初期化する。
 resetWorkspaceLoadForSession :: WorkspaceLoadState -> WorkspaceLoadState
 resetWorkspaceLoadForSession wl = initialWorkspaceLoadState
-    { viewportNarrowResolved  = wl.viewportNarrowResolved
-    , displaySettingsResolved = wl.displaySettingsResolved
-    , healthFetched           = wl.healthFetched
-    , pwaStandaloneMode       = wl.pwaStandaloneMode
-    , wikiLinkLookupSeq       = nextReqSeq wl.wikiLinkLookupSeq
+    { wikiLinkLookupSeq = nextReqSeq wl.wikiLinkLookupSeq
     }
 
 -- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
@@ -837,10 +828,9 @@ setSavedSearches :: [SavedSearch] -> SavedSearchState -> SavedSearchState
 setSavedSearches nextSearches ss = ss { savedSearches = nextSearches }
 
 -- | 統合コマンドパレット・文書クイックスイッチャーおよび MRU 履歴状態 (M50 / M65)。
+-- モーダル開閉自体は 'WorkspaceState.activeModal' ('ModalCommandPalette') が管理する。
 data QuickPaletteState = QuickPaletteState
-    { commandPaletteOpen       :: !Bool
-      -- ^ 統合コマンドパレット／文書クイックスイッチャーモーダルを開いているか
-    , commandPaletteQuery      :: !Text
+    { commandPaletteQuery      :: !Text
       -- ^ パレットの絞り込みクエリ
     , paletteMode              :: !PaletteMode
       -- ^ パレットの表示モード (コマンドパレット / 文書クイックスイッチャー)
@@ -867,8 +857,7 @@ data QuickPaletteState = QuickPaletteState
 -- | 初期状態の 'QuickPaletteState'。
 emptyQuickPaletteState :: QuickPaletteState
 emptyQuickPaletteState = QuickPaletteState
-    { commandPaletteOpen       = False
-    , commandPaletteQuery      = ""
+    { commandPaletteQuery      = ""
     , paletteMode              = PaletteModeCommands
     , paletteActiveIndex       = 0
     , recentDocIds             = []
@@ -920,8 +909,9 @@ defaultEnabledExtensions entries =
         , entry.metadata.defaultEnabled
         ]
 
--- | 拡張機能の有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69 / M78)。
--- 拡張管理 UI の開閉は 'ClientState.settingsModalTab'、校正パネルの開閉は 'ClientState.inspectorTab' が管理する。
+-- | 拡張機能の有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69 / M78 / M79 RF-CLH-02)。
+-- 不変の拡張カタログ ('extensionCatalog') は 'DeviceState' 側へ分離し、
+-- 拡張管理 UI および対話パラメータ入力の開閉は 'WorkspaceState.activeModal'、校正パネルの開閉は 'WorkspaceState.inspectorTab' が管理する。
 data ExtensionRuntimeState = ExtensionRuntimeState
     { enabledExtensions   :: !(Set ExtensionId)
       -- ^ 現在有効化されている拡張機能 ID の集合
@@ -935,10 +925,6 @@ data ExtensionRuntimeState = ExtensionRuntimeState
       -- ^ 直近の校正・診断コマンドが返した診断結果一覧 (M69 Phase 2)
     , lastLintCommand     :: !(Maybe (ExtensionId, CommandId))
       -- ^ Quick Fix 後や再チェック時に再実行する直近の診断コマンド (M69 Phase 2)
-    , extParamPrompt      :: !(Maybe ExtensionParamPromptState)
-      -- ^ 実行時対話パラメータ入力モーダルの状態 (M69 Phase 2)
-    , extensionCatalog    :: ![ExtensionCatalogEntry]
-      -- ^ 結線層から登録された拡張機能のカタログ (メタデータ＋コマンド一覧)
     } deriving (Eq)
 
 -- | 拡張カタログから初期の 'ExtensionRuntimeState' を構築する。
@@ -950,13 +936,11 @@ initialExtensionRuntimeState catalog = ExtensionRuntimeState
     , extensionParams     = Map.empty
     , lintDiagnostics     = []
     , lastLintCommand     = Nothing
-    , extParamPrompt      = Nothing
-    , extensionCatalog    = catalog
     }
 
--- | 認証切替・ログアウト時にカタログを保持したまま拡張ランタイム状態を初期化する。
-resetExtensionRuntimeState :: ExtensionRuntimeState -> ExtensionRuntimeState
-resetExtensionRuntimeState er = initialExtensionRuntimeState er.extensionCatalog
+-- | 拡張カタログを用いて 'ExtensionRuntimeState' を初期化する。
+resetExtensionRuntimeState :: [ExtensionCatalogEntry] -> ExtensionRuntimeState -> ExtensionRuntimeState
+resetExtensionRuntimeState catalog _ = initialExtensionRuntimeState catalog
 
 -- | 有効化済み拡張 ID 集合のみを型安全に差し替える（同名フィールド曖昧性回避用）。
 setEnabledExtensions :: Set ExtensionId -> ExtensionRuntimeState -> ExtensionRuntimeState
@@ -976,6 +960,7 @@ setSaveHookCommands nextHooks er = er { saveHookCommands = nextHooks }
 
 #ifndef WASM
 deriving instance Show PreviewCacheState
+deriving instance Show OutlineEntry
 deriving instance Show OutlineState
 deriving instance Show BridgeSyncState
 deriving instance Show BulkExportState
@@ -998,7 +983,7 @@ deriving instance Show WritingStatsState
 deriving instance Show PrefsSyncStatus
 deriving instance Show PrefsSyncState
 deriving instance Show RoutingState
-deriving instance Show SwrStatus
+deriving instance Show SessionResetCounters
 deriving instance Show WorkspaceLoadState
 deriving instance Show PendingSearchJump
 deriving instance Show SavedSearchState

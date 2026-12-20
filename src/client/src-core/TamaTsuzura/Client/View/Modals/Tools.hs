@@ -33,12 +33,15 @@ import           TamaTsuzura.Client.Action
     )
 import           TamaTsuzura.Client.State
     ( ClientState(..)
+    , DeviceState(..)
     , ExtensionCatalogEntry(..)
     , ExtensionRuntimeState(..)
     , MacroUiState(..)
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
+    , WorkspaceState(..)
     , currentUserProfile
+    , workspaceMaybe
     )
 import           TamaTsuzura.Client.State.Helpers
     ( canCustomizeShortcuts
@@ -94,7 +97,16 @@ viewShortcutsTabContent ::
        UiMessages
     -> ClientState
     -> View () () ClientState ClientAction
-viewShortcutsTabContent msgs state =
+viewShortcutsTabContent msgs state = case workspaceMaybe state of
+    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Just ws -> viewShortcutsTabContentWs msgs state ws
+
+viewShortcutsTabContentWs ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> View () () ClientState ClientAction
+viewShortcutsTabContentWs msgs state ws =
     H.div_ [ HP.class_ (ms contentClass) ]
         ( [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
                 [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms msgs.shortcutsModalTitle) ]
@@ -105,7 +117,7 @@ viewShortcutsTabContent msgs state =
                             , HE.onClick (ShortcutEditorAct OpRequestResetAll)
                             ]
                             [ text (ms scUi.shortcutsResetAll) ]
-                      | canCustomize && not (Map.null state.customShortcuts)
+                      | canCustomize && not (Map.null ws.customShortcuts)
                       ]
                         <> [ H.button_
                                 [ HP.type_ "button"
@@ -129,14 +141,14 @@ viewShortcutsTabContent msgs state =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-export-btn"
                           , HE.onClick (ShortcutEditorAct OpExportShortcutsJson)
-                          ] <> disabledAttr state.isLoggingOut
+                          ] <> disabledAttr ws.isLoggingOut
                         )
                         [ text (ms pUi.actionExportShortcutsJson) ]
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-import-btn"
                           , HE.onClick (ShortcutEditorAct OpImportShortcutsJson)
-                          ] <> disabledAttr state.isLoggingOut
+                          ] <> disabledAttr ws.isLoggingOut
                         )
                         [ text (ms pUi.actionImportShortcutsJson) ]
                     ]
@@ -154,11 +166,11 @@ viewShortcutsTabContent msgs state =
                | not canCustomize
                ]
             <> [ renderFilterToolbar ]
-            <> maybe [] renderReverseLookupBanner state.shortcutEditor.reverseLookupChord
-            <> maybe [] renderTransferError state.shortcutsTransferError
-            <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
-            <> (if canCustomize && state.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
-            <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
+            <> maybe [] renderReverseLookupBanner ws.shortcutEditor.reverseLookupChord
+            <> maybe [] renderTransferError ws.shortcutsTransferError
+            <> (if canCustomize then maybe [] renderValidationError ws.shortcutEditor.validationError else [])
+            <> (if canCustomize && ws.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
+            <> (if canCustomize then maybe [] renderConflictBanner ws.shortcutEditor.pendingConflict else [])
             <> [ if null gridItems && hasAnyFilter
                     then H.p_ [ HP.class_ "tt-shortcuts-empty-filter", HP.role_ "status" ]
                         [ text (ms scUi.shortcutsFilterEmpty) ]
@@ -175,37 +187,37 @@ viewShortcutsTabContent msgs state =
     pUi = msgs.prefsSyncUi
 
     platform :: ShortcutPlatform
-    platform = state.shortcutPlatform
+    platform = state.device.shortcutPlatform
 
     canCustomize :: Bool
     canCustomize = canCustomizeShortcuts state
 
     isEditMode :: Bool
-    isEditMode = canCustomize && state.shortcutEditor.isEditMode
+    isEditMode = canCustomize && ws.shortcutEditor.isEditMode
 
     searchNeedle :: Text
-    searchNeedle = Txt.toCaseFold (Txt.strip state.shortcutEditor.searchQuery)
+    searchNeedle = Txt.toCaseFold (Txt.strip ws.shortcutEditor.searchQuery)
 
     hasSearch :: Bool
     hasSearch = not (Txt.null searchNeedle)
 
     onlyModified :: Bool
-    onlyModified = state.shortcutEditor.modifiedOnly
+    onlyModified = ws.shortcutEditor.modifiedOnly
 
     knownExtCmds :: Set (ExtensionId, CommandId)
     knownExtCmds = Set.fromList
         [ (entry.metadata.extensionId, cmd.commandId)
-        | entry <- state.extRuntime.extensionCatalog
+        | entry <- state.device.extensionCatalog
         , cmd <- entry.commands
         ]
 
     allMacroSlotIds :: [MacroSlotId]
-    allMacroSlotIds = map (.slotId) state.macroStore.slots
+    allMacroSlotIds = map (.slotId) ws.macroStore.slots
 
     mRevTargets :: Maybe (Set ShortcutTarget)
     mRevTargets = fmap
-        (Set.fromList . findTargetsByChord platform state.customShortcuts knownExtCmds allMacroSlotIds)
-        state.shortcutEditor.reverseLookupChord
+        (Set.fromList . findTargetsByChord platform ws.customShortcuts knownExtCmds allMacroSlotIds)
+        ws.shortcutEditor.reverseLookupChord
 
     hasAnyFilter :: Bool
     hasAnyFilter = hasSearch || onlyModified || isJust mRevTargets
@@ -218,7 +230,7 @@ viewShortcutsTabContent msgs state =
     matchesRev target = maybe True (Set.member target) mRevTargets
 
     filteredSections :: [ShortcutSection]
-    filteredSections = mapMaybe filterSection (shortcutCatalogWithCustom msgs platform state.customShortcuts)
+    filteredSections = mapMaybe filterSection (shortcutCatalogWithCustom msgs platform ws.customShortcuts)
       where
         filterSection :: ShortcutSection -> Maybe ShortcutSection
         filterSection sec =
@@ -249,7 +261,7 @@ viewShortcutsTabContent msgs state =
     renderFilterToolbar :: View () () ClientState ClientAction
     renderFilterToolbar =
         let revActive :: Bool
-            revActive = state.shortcutEditor.reverseLookupActive
+            revActive = ws.shortcutEditor.reverseLookupActive
 
             revBtnClass :: Text
             revBtnClass =
@@ -269,7 +281,7 @@ viewShortcutsTabContent msgs state =
                         , HP.class_ "tt-input tt-input-compact tt-shortcuts-search-input"
                         , HP.placeholder_ (ms scUi.shortcutsSearchPlaceholder)
                         , HP.aria_ "label" (ms scUi.shortcutsSearchPlaceholder)
-                        , HP.value_ (ms state.shortcutEditor.searchQuery)
+                        , HP.value_ (ms ws.shortcutEditor.searchQuery)
                         , HE.onInput (ShortcutEditorAct . OpUpdateSearchQuery . toTextFromMiso)
                         ]
                   ]
@@ -336,14 +348,14 @@ viewShortcutsTabContent msgs state =
 
     describeTarget :: ShortcutTarget -> Text
     describeTarget (TargetBuiltin scId) = shortcutLabel msgs scId
-    describeTarget (TargetMacroSlot sid) = case findMacroSlot sid state.macroStore of
+    describeTarget (TargetMacroSlot sid) = case findMacroSlot sid ws.macroStore of
         Just slot -> scUi.shortcutsSectionMacros <> ": " <> macroSlotDisplayName msgs.macroUi slot
         Nothing   -> scUi.shortcutsSectionMacros <> ": " <> toText sid
     describeTarget (TargetExtension extId cmdId) =
         let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
             found = case
                 [ (entry, cmd)
-                | entry <- state.extRuntime.extensionCatalog
+                | entry <- state.device.extensionCatalog
                 , entry.metadata.extensionId == extId
                 , cmd <- entry.commands
                 , cmd.commandId == cmdId
@@ -361,7 +373,7 @@ viewShortcutsTabContent msgs state =
 
             inactiveSuffix :: Text
             inactiveSuffix =
-                if Set.member extId state.extRuntime.enabledExtensions
+                if Set.member extId ws.extRuntime.enabledExtensions
                     then ""
                     else " [" <> scUi.shortcutsBadgeExtInactive <> "]"
         in  baseName <> inactiveSuffix
@@ -450,7 +462,7 @@ viewShortcutsTabContent msgs state =
             target = TargetBuiltin entry.shortcutId
 
             isRecording :: Bool
-            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+            isRecording = isEditMode && ws.shortcutEditor.recordingTarget == Just target
 
             rowAttrs :: [Attribute ClientState ClientAction]
             rowAttrs =
@@ -560,7 +572,7 @@ viewShortcutsTabContent msgs state =
         let allExtCommands :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
             allExtCommands =
                 [ (entry, cmd)
-                | entry <- state.extRuntime.extensionCatalog
+                | entry <- state.device.extensionCatalog
                 , cmd <- entry.commands
                 ]
 
@@ -576,7 +588,7 @@ viewShortcutsTabContent msgs state =
                     target = TargetExtension extId cmdId
 
                     chords :: [Text]
-                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform ws.customShortcuts target)
 
                     hasBinding :: Bool
                     hasBinding = not (null chords)
@@ -609,9 +621,9 @@ viewShortcutsTabContent msgs state =
                 filter
                     (\ slot ->
                         not (null slot.steps)
-                            || not (null (effectiveKeyChords platform state.customShortcuts (TargetMacroSlot slot.slotId)))
+                            || not (null (effectiveKeyChords platform ws.customShortcuts (TargetMacroSlot slot.slotId)))
                     )
-                    state.macroStore.slots
+                    ws.macroStore.slots
 
             matchesMacro :: MacroSlot -> Bool
             matchesMacro slot =
@@ -619,7 +631,7 @@ viewShortcutsTabContent msgs state =
                     target = TargetMacroSlot slot.slotId
 
                     chords :: [Text]
-                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+                    chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform ws.customShortcuts target)
 
                     hasBinding :: Bool
                     hasBinding = not (null chords)
@@ -648,13 +660,13 @@ viewShortcutsTabContent msgs state =
             target = TargetMacroSlot slot.slotId
 
             chords :: [Text]
-            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform ws.customShortcuts target)
 
             hasBinding :: Bool
             hasBinding = not (null chords)
 
             isRecording :: Bool
-            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+            isRecording = isEditMode && ws.shortcutEditor.recordingTarget == Just target
 
             rowAttrs :: [Attribute ClientState ClientAction]
             rowAttrs =
@@ -740,16 +752,16 @@ viewShortcutsTabContent msgs state =
             target = TargetExtension extId cmdId
 
             chords :: [Text]
-            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform state.customShortcuts target)
+            chords = map (formatKeyChordDisplay platform) (effectiveKeyChords platform ws.customShortcuts target)
 
             hasBinding :: Bool
             hasBinding = not (null chords)
 
             isEnabled :: Bool
-            isEnabled = Set.member extId state.extRuntime.enabledExtensions
+            isEnabled = Set.member extId ws.extRuntime.enabledExtensions
 
             isRecording :: Bool
-            isRecording = isEditMode && state.shortcutEditor.recordingTarget == Just target
+            isRecording = isEditMode && ws.shortcutEditor.recordingTarget == Just target
 
             rowAttrs :: [Attribute ClientState ClientAction]
             rowAttrs =
@@ -850,7 +862,16 @@ viewMacroManagerModal ::
        UiMessages
     -> ClientState
     -> View () () ClientState ClientAction
-viewMacroManagerModal msgs state =
+viewMacroManagerModal msgs state = case workspaceMaybe state of
+    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Just ws -> viewMacroManagerModalWs msgs state ws
+
+viewMacroManagerModalWs ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> View () () ClientState ClientAction
+viewMacroManagerModalWs msgs state ws =
     let ui :: MacroUiMessages
         ui = msgs.macroUi
 
@@ -858,19 +879,19 @@ viewMacroManagerModal msgs state =
         pUi = msgs.prefsSyncUi
 
         msUi :: MacroUiState
-        msUi = state.macroUiState
+        msUi = ws.macroUiState
 
         slots :: [MacroSlot]
-        slots = state.macroStore.slots
+        slots = ws.macroStore.slots
 
         canEditEditor :: Bool
         canEditEditor = isEditorEditableForMacro state
 
         hasActiveSteps :: Bool
-        hasActiveSteps = maybe False (not . null . (.steps)) (getActiveMacroSlot state.macroStore)
+        hasActiveSteps = maybe False (not . null . (.steps)) (getActiveMacroSlot ws.macroStore)
 
         effectiveRepeatSlotId :: MacroSlotId
-        effectiveRepeatSlotId = resolveEffectiveRepeatSlotId msUi.macroRepeatSlotId state.macroStore
+        effectiveRepeatSlotId = resolveEffectiveRepeatSlotId msUi.macroRepeatSlotId ws.macroStore
 
         hasRepeatSteps :: Bool
         hasRepeatSteps = any (\ s -> s.slotId == effectiveRepeatSlotId && not (null s.steps)) slots
@@ -898,7 +919,7 @@ viewMacroManagerModal msgs state =
 
         repeatPlaybackSection :: [View () () ClientState ClientAction]
         repeatPlaybackSection
-            | isNothing state.selectedDocument = []
+            | isNothing ws.activeEditor = []
             | otherwise =
                 [ H.section_
                     [ HP.class_ "tt-macro-repeat-section"
@@ -969,7 +990,7 @@ viewMacroManagerModal msgs state =
             let found :: Maybe (ExtensionCatalogEntry, ExtensionCommandInfo)
                 found = case
                     [ (entry, cmd)
-                    | entry <- state.extRuntime.extensionCatalog
+                    | entry <- state.device.extensionCatalog
                     , entry.metadata.extensionId == extId
                     , cmd <- entry.commands
                     , cmd.commandId == cmdId
@@ -1040,7 +1061,7 @@ viewMacroManagerModal msgs state =
         renderSlotCard :: MacroSlot -> View () () ClientState ClientAction
         renderSlotCard slot =
             let isActive :: Bool
-                isActive = slot.slotId == state.macroStore.activeSlotId
+                isActive = slot.slotId == ws.macroStore.activeSlotId
                 isRenaming :: Bool
                 isRenaming = msUi.macroRenamingSlotId == Just slot.slotId
                 isConfirmingDelete :: Bool
@@ -1054,8 +1075,8 @@ viewMacroManagerModal msgs state =
                 stepBadgeTxt = formatRecStepsCount msgs (length slot.steps)
                 shortcutKeys :: [Text]
                 shortcutKeys = map
-                    (formatKeyChordDisplay state.shortcutPlatform)
-                    (effectiveKeyChords state.shortcutPlatform state.customShortcuts (TargetMacroSlot slot.slotId))
+                    (formatKeyChordDisplay state.device.shortcutPlatform)
+                    (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetMacroSlot slot.slotId))
             in  H.li_
                     [ HP.class_ (ms cardClass)
                     , textProp "data-macro-slot-id" (ms (toText slot.slotId))
@@ -1197,14 +1218,14 @@ viewMacroManagerModal msgs state =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-export-btn"
                                   , HE.onClick (MacroAct ExportMacrosJson)
-                                  ] <> disabledAttr (null slots || state.isLoggingOut)
+                                  ] <> disabledAttr (null slots || ws.isLoggingOut)
                                 )
                                 [ text (ms pUi.actionExportMacrosJson) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-import-btn"
                                   , HE.onClick (MacroAct RequestImportMacrosJson)
-                                  ] <> disabledAttr (isJust msUi.macroActiveReplayId || state.isLoggingOut)
+                                  ] <> disabledAttr (isJust msUi.macroActiveReplayId || ws.isLoggingOut)
                                 )
                                 [ text (ms pUi.actionImportMacrosJson) ]
                             ]
