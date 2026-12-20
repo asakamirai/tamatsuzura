@@ -1,5 +1,5 @@
 // TamaTsuzura CodeMirror 6 Editor Manager Entrypoint
-// Bundled by esbuild into editor-bridge.<hash>.js and exposed on globalThis.__tamatsuzuraEditor.
+// Bundled by esbuild into editor-bridge.<hash>.js and exposed on globalThis.__tamatsuzura.editor.
 
 import { Compartment, EditorState } from "@codemirror/state";
 import {
@@ -77,6 +77,8 @@ import {
   setLintDiagnosticsEffect,
   suppressNativeHistoryKeymap,
 } from "./editor/extensions.js";
+import { getLifecycleCoordinator } from "./bridge/lifecycle.js";
+import { getBridge, setBridge } from "./bridge/namespace.js";
 import { scrollCursorMethods } from "./editor/scroll-cursor.js";
 import { shortcutMethods } from "./editor/shortcuts.js";
 import { macroRunnerMethods } from "./editor/macro-runner.js";
@@ -96,8 +98,6 @@ class TamaTsuzuraEditorManager {
     this.pendingSync = null;
     this.pendingFocus = false;
     this.pendingJumpLine = null;
-    this.previewScrollRafOuter = 0;
-    this.previewScrollRafInner = 0;
     this.preservedMountState = null;
     this.activeSearch = null;
     this.isApplyingRemote = false;
@@ -181,12 +181,13 @@ class TamaTsuzuraEditorManager {
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.handleGlobalKeyDown, { capture: true });
       window.addEventListener("mousedown", this.handleGlobalMouseDown, { capture: true });
-      window.addEventListener("pagehide", this.handleLifecycleFlush);
-      window.addEventListener("beforeunload", this.handleLifecycleFlush);
     }
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", this.handleVisibilityChange);
-    }
+    const lifecycle = getLifecycleCoordinator();
+    this._lifecycleUnsubs = [
+      lifecycle.onPageHide(this.handleLifecycleFlush, 10),
+      lifecycle.onBeforeUnload(this.handleLifecycleFlush, 10),
+      lifecycle.onHidden(this.handleVisibilityChange, 10),
+    ];
   }
   // Debounce full-document serialization across JS <-> Wasm during continuous typing.
   // Immediately emit a lightweight bodyDirty signal on the first keystroke so dirty badges
@@ -1218,16 +1219,10 @@ class TamaTsuzuraEditorManager {
     this.pendingSync = null;
     this.pendingFocus = false;
     this.pendingJumpLine = null;
-    if (typeof cancelAnimationFrame === "function") {
-      if (this.previewScrollRafOuter) {
-        cancelAnimationFrame(this.previewScrollRafOuter);
-      }
-      if (this.previewScrollRafInner) {
-        cancelAnimationFrame(this.previewScrollRafInner);
-      }
+    const uiBridge = getBridge("ui");
+    if (uiBridge && typeof uiBridge.cancelPendingPreviewScroll === "function") {
+      uiBridge.cancelPendingPreviewScroll();
     }
-    this.previewScrollRafOuter = 0;
-    this.previewScrollRafInner = 0;
     this.preservedMountState = null;
     this.pendingCompositionSync = false;
     this.resetImeAutoCloseState();
@@ -1574,7 +1569,7 @@ Object.assign(
 );
 
 const manager = new TamaTsuzuraEditorManager();
-globalThis.__tamatsuzuraEditor = manager;
+setBridge("editor", manager);
 
 if (typeof customElements !== "undefined" && !customElements.get("tt-codemirror-editor")) {
   class TamaTsuzuraCodeMirrorElement extends HTMLElement {

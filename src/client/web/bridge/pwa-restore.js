@@ -3,9 +3,13 @@
 // or iOS navigator.standalone) keyed by normalized appBasePath and ownerId so normal browser
 // multi-tab sessions never interfere with one another.
 
-export const PWA_LAST_DOC_STORAGE_PREFIX = "tamatsuzura_pwa_last_doc:";
+import {
+  PWA_DOC_ID_PATTERN,
+  PWA_LAST_DOC_STORAGE_PREFIX,
+} from "./constants.js";
 
-const PWA_DOC_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+export { PWA_LAST_DOC_STORAGE_PREFIX };
+
 const MAX_OWNER_ID_LEN = 128;
 
 function isSafeNonEmptyString(val, maxLen) {

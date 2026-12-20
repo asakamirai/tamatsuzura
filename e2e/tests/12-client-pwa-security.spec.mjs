@@ -26,6 +26,8 @@ const ALL_USER_STORES = [
   'doc_cursor_positions',
   'doc_view_modes',
   'user_ext_prefs',
+  'cached_templates',
+  'user_local_state',
   'auth_profile',
 ];
 
@@ -204,7 +206,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await api.login(auth.creds.username, auth.creds.password);
 
       const migrated = await dumpIndexedDbSnapshot(page);
-      expect(migrated.version).toBe(8);
+      expect(migrated.version).toBe(9);
       for (const store of ['drafts', 'cached_docs', 'cached_doc_bodies', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes']) {
         expect(migrated.keyPaths[store]).toEqual(['ownerId', 'docId']);
       }
@@ -231,7 +233,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await page.evaluate(
         () =>
           new Promise((resolve, reject) => {
-            const req = indexedDB.open('tamatsuzura', 8);
+            const req = indexedDB.open('tamatsuzura', 9);
             req.onerror = () => reject(req.error);
             req.onsuccess = () => {
               const db = req.result;
@@ -461,7 +463,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         await page.evaluate(
           () =>
             new Promise((resolve, reject) => {
-              const req = indexedDB.open('tamatsuzura', 8);
+              const req = indexedDB.open('tamatsuzura', 9);
               req.onerror = () => reject(req.error);
               req.onsuccess = () => {
                 const db = req.result;

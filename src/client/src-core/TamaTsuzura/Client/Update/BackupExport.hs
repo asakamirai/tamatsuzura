@@ -168,6 +168,7 @@ import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
+    , DeviceLayoutPrefs(..)
     , NetworkStatus(..)
     , OfflineDocumentFilter(..)
     , DisplaySettings(..)
@@ -2452,7 +2453,7 @@ updateExportOptionsAndPersist env f = do
         nextOpts = f st.exportOptions
 
         nextDs :: DisplaySettings
-        nextDs = st.displaySettings { lastExportOptions = nextOpts }
+        nextDs = st.displaySettings { device = st.displaySettings.device { lastExportOptions = nextOpts } }
     modify $ \ s -> s
         { exportOptions   = nextOpts
         , displaySettings = nextDs
@@ -2492,7 +2493,7 @@ handleExecuteConvertedExport env = do
         Nothing -> pure ()
         Just _  -> do
             let spec :: ExportSpec
-                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.device.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
             modify (\ s -> s { exportModalOpen = False })
             io (ExportModalAct . ExportFinished spec.fileName <$> env.fileTransfer.exportFile spec)
 
@@ -2504,7 +2505,7 @@ handleCopyConvertedExport env = do
         Nothing -> pure ()
         Just _  -> do
             let spec :: ExportSpec
-                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
+                spec = buildConvertedExportSpecWithGfmBreaks st.displaySettings.device.markdownGfmBreaks st.draft.titleInput st.draft.body st.draft.format st.exportOptions
             modify (\ s -> s { exportModalOpen = False })
             io (ExportModalAct . ConvertedExportCopied st.authSessionSeq <$> env.fileTransfer.copyText spec.content)
 
@@ -2528,7 +2529,7 @@ handleCopyConvertedRichHtml env = do
         Nothing -> pure ()
         Just _  -> do
             let (htmlFrag, plainFallback) =
-                    buildConvertedRichHtmlPayload st.displaySettings.markdownGfmBreaks st.draft.body st.draft.format st.exportOptions
+                    buildConvertedRichHtmlPayload st.displaySettings.device.markdownGfmBreaks st.draft.body st.draft.format st.exportOptions
             modify (\ s -> s { exportModalOpen = False })
             io (ExportModalAct . ConvertedRichHtmlCopied st.authSessionSeq <$> env.fileTransfer.copyRichHtml htmlFrag plainFallback)
 

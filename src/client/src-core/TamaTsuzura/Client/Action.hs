@@ -658,7 +658,11 @@ data ClientAction
     | ExecutePaletteMacroSlot !MacroSlotId
       -- ^ コマンドパレットから個別マクロスロットを直接 1 回再生し MRU へ記録する
     | UserExtensionPrefsLoaded !Int !Int !UserId !(Either Text (Maybe UserExtensionPrefs))
-      -- ^ IndexedDB からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
+      -- ^ IndexedDB (@user_ext_prefs@) からユーザー別の拡張機能・ショートカット設定を読み込んだ結果 (認証世代, ローカル変更世代, 所有者, 結果)
+    | CachedTemplatesLoaded !Int !UserId !(Either Text [DocumentTemplate])
+      -- ^ IndexedDB (@cached_templates@) からユーザー別のテンプレートキャッシュを読み込んだ結果 (認証世代, 所有者, 結果)
+    | RecentDocIdsLoaded !Int !UserId !(Either Text [DocumentId])
+      -- ^ IndexedDB (@user_local_state@) からユーザー別の最近開いた文書 ID 履歴を読み込んだ結果 (認証世代, 所有者, 結果)
     | MultiImportFinished !Int !(Either ApiClientError ([Document], Int, Maybe Text))
       -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
     | MultiImportFileRead !Int !Int !Int !Int !Int !(Maybe FolderPath) !TagSet !Bool !FilePickResult
@@ -1665,12 +1669,18 @@ requiresPendingBodyFlush action = case action of
     DocumentSaved{}                                -> False
     EditorUndoClicked                              -> False
     EditorRedoClicked                              -> False
-    EditorEventReceived EvtSaveShortcut            -> True
-    EditorEventReceived EvtTogglePreview           -> True
-    EditorEventReceived EvtToggleOutline           -> True
     EditorEventReceived EvtRunExtensionShortcut{}  -> True
     EditorEventReceived EvtMacroPlaySlotShortcut{} -> True
-    EditorEventReceived EvtBuiltinShortcut{}       -> True
+    EditorEventReceived (EvtBuiltinShortcut scId)  -> case scId of
+        ScCommandPalette    -> False
+        ScQuickSwitcher     -> False
+        ScShortcutsHelp     -> False
+        ScToggleZenMode     -> False
+        ScMacroToggleRecord -> False
+        ScMacroPlayOnce     -> False
+        ScMacroPlayRepeat   -> False
+        ScMacroManager      -> False
+        _                   -> True
     EditorEventReceived{}                          -> False
     PendingBodySynced{}                            -> False
     FlushSplitPreview{}                            -> False
@@ -1731,6 +1741,8 @@ requiresPendingBodyFlush action = case action of
     ExecutePaletteMacroBasic{}                     -> False
     ExecutePaletteMacroSlot{}                      -> False
     UserExtensionPrefsLoaded{}                     -> False
+    CachedTemplatesLoaded{}                        -> False
+    RecentDocIdsLoaded{}                           -> False
     MultiImportFinished{}                          -> False
     MultiImportFileRead{}                          -> False
     MultiImportItemCompleted{}                     -> False
@@ -2000,26 +2012,27 @@ mayAffectPreview action = case action of
     EditorEventReceived EvtOpenSearch{}                 -> False
     EditorEventReceived EvtCloseSearch                  -> False
     EditorEventReceived EvtPreviewFindStep{}            -> False
-    EditorEventReceived EvtSaveShortcut                 -> True
-    EditorEventReceived EvtOpenCommandPalette           -> False
-    EditorEventReceived EvtOpenQuickSwitcher            -> False
     EditorEventReceived EvtPaletteKeyNav{}              -> False
-    EditorEventReceived EvtOpenShortcutsHelp            -> False
     EditorEventReceived EvtShortcutKeyRecorded{}        -> False
     EditorEventReceived EvtShortcutRecordCancelled      -> False
     EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
-    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
-    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
-    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
-    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
     EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
     EditorEventReceived EvtHardwareKeyboardDetected     -> False
     EditorEventReceived EvtMacroRecordingStateChanged{} -> False
     EditorEventReceived EvtMacroRecorded{}              -> False
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
-    EditorEventReceived EvtToggleZenMode                -> False
     EditorEventReceived EvtSplitRatioChanged{}          -> False
+    EditorEventReceived (EvtBuiltinShortcut scId)       -> case scId of
+        ScCommandPalette    -> False
+        ScQuickSwitcher     -> False
+        ScShortcutsHelp     -> False
+        ScMacroToggleRecord -> False
+        ScMacroPlayOnce     -> False
+        ScMacroPlayRepeat   -> False
+        ScMacroManager      -> False
+        ScToggleZenMode     -> False
+        _                   -> True
     EditorEventReceived{}                               -> True
     PendingBodySynced{}                                 -> True
     FlushSplitPreview{}                                 -> False
@@ -2080,6 +2093,8 @@ mayAffectPreview action = case action of
     ExecutePaletteMacroBasic{}                          -> True
     ExecutePaletteMacroSlot{}                           -> True
     UserExtensionPrefsLoaded{}                          -> True
+    CachedTemplatesLoaded{}                             -> False
+    RecentDocIdsLoaded{}                                -> False
     MultiImportFinished{}                               -> True
     MultiImportFileRead{}                               -> True
     MultiImportItemCompleted{}                          -> True
@@ -2348,10 +2363,12 @@ mayAffectWritingStats action = case action of
     EditorEventReceived EvtSearchStatus{}           -> False
     EditorEventReceived EvtOpenSearch{}             -> False
     EditorEventReceived EvtCloseSearch              -> False
-    EditorEventReceived EvtToggleOutline            -> False
-    EditorEventReceived EvtToggleZenMode            -> False
-    EditorEventReceived EvtOpenCommandPalette       -> False
-    EditorEventReceived EvtOpenQuickSwitcher        -> False
+    EditorEventReceived (EvtBuiltinShortcut scId)   -> case scId of
+        ScToggleOutline  -> False
+        ScToggleZenMode  -> False
+        ScCommandPalette -> False
+        ScQuickSwitcher  -> False
+        _                -> True
     EditorEventReceived EvtPaletteKeyNav{}          -> False
     EditorEventReceived EvtSplitRatioChanged{}      -> False
     EditorEventReceived EvtHardwareKeyboardDetected -> False
@@ -2415,6 +2432,8 @@ mayAffectWritingStats action = case action of
     ExecutePaletteMacroBasic{}                      -> True
     ExecutePaletteMacroSlot{}                       -> True
     UserExtensionPrefsLoaded{}                      -> True
+    CachedTemplatesLoaded{}                         -> False
+    RecentDocIdsLoaded{}                            -> False
     MultiImportFinished{}                           -> True
     MultiImportFileRead{}                           -> True
     MultiImportItemCompleted{}                      -> True
@@ -2674,15 +2693,11 @@ shouldCloseOverflowMenus action = case action of
     DocumentSaved{}                                 -> False
     EditorUndoClicked                               -> True
     EditorRedoClicked                               -> True
-    EditorEventReceived EvtToggleOutline            -> True
-    EditorEventReceived EvtToggleZenMode            -> True
-    EditorEventReceived EvtOpenCommandPalette       -> True
-    EditorEventReceived EvtOpenQuickSwitcher        -> True
-    EditorEventReceived EvtTogglePreview            -> True
-    EditorEventReceived EvtOpenShortcutsHelp        -> True
-    EditorEventReceived EvtMacroOpenManagerShortcut -> True
-    EditorEventReceived EvtMacroPlayRepeatShortcut  -> True
-    EditorEventReceived EvtBuiltinShortcut{}        -> True
+    EditorEventReceived (EvtBuiltinShortcut scId)   -> case scId of
+        ScSave              -> False
+        ScMacroToggleRecord -> False
+        ScMacroPlayOnce     -> False
+        _                   -> True
     EditorEventReceived{}                           -> False
     PendingBodySynced{}                             -> False
     FlushSplitPreview{}                             -> False
@@ -2743,6 +2758,8 @@ shouldCloseOverflowMenus action = case action of
     ExecutePaletteMacroBasic{}                      -> False
     ExecutePaletteMacroSlot{}                       -> False
     UserExtensionPrefsLoaded{}                      -> False
+    CachedTemplatesLoaded{}                         -> False
+    RecentDocIdsLoaded{}                            -> False
     MultiImportFinished{}                           -> False
     MultiImportFileRead{}                           -> False
     MultiImportItemCompleted{}                      -> False
@@ -3011,21 +3028,11 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtSearchStatus{}               -> False
     EditorEventReceived EvtOpenSearch{}                 -> False
     EditorEventReceived EvtCloseSearch                  -> False
-    EditorEventReceived EvtOpenCommandPalette           -> False
-    EditorEventReceived EvtOpenQuickSwitcher            -> False
     EditorEventReceived EvtPaletteKeyNav{}              -> False
-    EditorEventReceived EvtTogglePreview                -> False
-    EditorEventReceived EvtToggleOutline                -> False
-    EditorEventReceived EvtToggleZenMode                -> False
     EditorEventReceived EvtSplitRatioChanged{}          -> False
-    EditorEventReceived EvtOpenShortcutsHelp            -> False
     EditorEventReceived EvtShortcutKeyRecorded{}        -> False
     EditorEventReceived EvtShortcutRecordCancelled      -> False
     EditorEventReceived EvtShortcutRecordUnsupported{}  -> False
-    EditorEventReceived EvtMacroToggleRecordShortcut    -> False
-    EditorEventReceived EvtMacroPlayOnceShortcut        -> False
-    EditorEventReceived EvtMacroPlayRepeatShortcut      -> False
-    EditorEventReceived EvtMacroOpenManagerShortcut     -> False
     EditorEventReceived EvtMacroPlaySlotShortcut{}      -> False
     EditorEventReceived EvtHardwareKeyboardDetected     -> False
     EditorEventReceived EvtMacroRecordingStateChanged{} -> False
@@ -3033,6 +3040,18 @@ mayChangeSelectedDocument action = case action of
     EditorEventReceived EvtMacroReplayNeedExtension{}   -> False
     EditorEventReceived EvtMacroReplayFinished{}        -> False
     EditorEventReceived EvtPreviewFindStep{}            -> False
+    EditorEventReceived (EvtBuiltinShortcut scId)       -> case scId of
+        ScCommandPalette    -> False
+        ScQuickSwitcher     -> False
+        ScTogglePreview     -> False
+        ScToggleOutline     -> False
+        ScToggleZenMode     -> False
+        ScShortcutsHelp     -> False
+        ScMacroToggleRecord -> False
+        ScMacroPlayOnce     -> False
+        ScMacroPlayRepeat   -> False
+        ScMacroManager      -> False
+        _                   -> True
     EditorEventReceived{}                               -> True
     PendingBodySynced next _                            -> mayChangeSelectedDocument next
     FlushSplitPreview{}                                 -> False
@@ -3093,6 +3112,8 @@ mayChangeSelectedDocument action = case action of
     ExecutePaletteMacroBasic{}                          -> True
     ExecutePaletteMacroSlot{}                           -> True
     UserExtensionPrefsLoaded{}                          -> True
+    CachedTemplatesLoaded{}                             -> False
+    RecentDocIdsLoaded{}                                -> False
     MultiImportFinished{}                               -> True
     MultiImportFileRead{}                               -> True
     MultiImportItemCompleted{}                          -> True
@@ -3415,6 +3436,8 @@ mayAffectDocLinkCandidates action = case action of
     ExecutePaletteMacroBasic{}          -> False
     ExecutePaletteMacroSlot{}           -> False
     UserExtensionPrefsLoaded{}          -> False
+    CachedTemplatesLoaded{}             -> False
+    RecentDocIdsLoaded{}                -> False
     MultiImportFinished{}               -> True
     MultiImportFileRead{}               -> False
     MultiImportItemCompleted{}          -> True

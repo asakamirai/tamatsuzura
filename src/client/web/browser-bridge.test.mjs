@@ -10,29 +10,36 @@ import {
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
+  CACHED_TEMPLATES_STORE,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   DB_NAME,
   DB_VERSION,
   DEFAULT_SPLIT_RATIO_PERCENT,
+  DEVICE_LAYOUT_PREFS_STORAGE_KEY,
   DISPLAY_SETTINGS_STORAGE_KEY,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   PWA_LAST_DOC_STORAGE_PREFIX,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraFileTransferBridge,
+  TamaTsuzuraLifecycleCoordinator,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
+  TamaTsuzuraUiBridge,
   USER_EXT_PREFS_STORE,
+  USER_LOCAL_STATE_STORE,
   applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
@@ -55,7 +62,9 @@ import {
   estimateCachedDocBytes,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
+  getBridge,
   getCachedPreviewSourceBlocks,
+  getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   invalidatePreviewBlockCache,
@@ -81,6 +90,7 @@ import {
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
   resetEffectiveDensityListenerForTest,
+  resetLifecycleCoordinatorForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
   resolveBootPrefetchTarget,
@@ -91,6 +101,7 @@ import {
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
+  setBridge,
   shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
@@ -523,21 +534,23 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     globalThis.indexedDB = prevIndexedDb;
   });
 
-  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 8 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
-    assert.equal(DB_VERSION, 8);
+  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 9 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
+    assert.equal(DB_VERSION, 9);
     const db = seedV5Database(fakeIdb);
 
     const draftsRes = JSON.parse(await draftBridge.listDrafts());
     assert.equal(draftsRes.ok, true);
-    assert.equal(db.version, 8);
+    assert.equal(db.version, 9);
 
     for (const storeName of COMPOSITE_DOC_STORES) {
       assert.deepEqual(db._stores.get(storeName).keyPath, ["ownerId", "docId"]);
     }
     assert.deepEqual(db._stores.get(CACHED_DOC_BODIES_STORE).keyPath, ["ownerId", "docId"]);
     assert.deepEqual(db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
+    assert.equal(db._stores.get(CACHED_TEMPLATES_STORE).keyPath, "ownerId");
+    assert.equal(db._stores.get(USER_LOCAL_STATE_STORE).keyPath, "ownerId");
 
-    // v5 -> v8 splits cached_docs into lightweight metadata + cached_doc_bodies
+    // v5 -> v9 splits cached_docs into lightweight metadata + cached_doc_bodies
     const rawMetaRows = Array.from(db._stores.get(CACHED_DOCS_STORE).records.values()).map((e) => e.value);
     assert.equal(rawMetaRows.length, 1);
     assert.equal(rawMetaRows[0].document, undefined);
@@ -549,24 +562,24 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     assert.equal(rawBodyRows[0].docId, "doc-a");
     assert.equal(rawBodyRows[0].body, "Alice body");
 
-    assert.equal(draftsRes.drafts.length, 1);
-    assert.equal(draftsRes.drafts[0].ownerId, "user-alice");
-    assert.equal(draftsRes.drafts[0].docId, "doc-a");
+    assert.equal(draftsRes.data.length, 1);
+    assert.equal(draftsRes.data[0].ownerId, "user-alice");
+    assert.equal(draftsRes.data[0].docId, "doc-a");
 
     const cachedRes = JSON.parse(await offlineBridge.listCachedDocuments());
     assert.equal(cachedRes.ok, true);
-    assert.equal(cachedRes.items.length, 1);
-    assert.equal(cachedRes.items[0].ownerId, "user-alice");
+    assert.equal(cachedRes.data.length, 1);
+    assert.equal(cachedRes.data[0].ownerId, "user-alice");
 
     const pendingRes = JSON.parse(await offlineBridge.listPendingSaves());
     assert.equal(pendingRes.ok, true);
-    assert.equal(pendingRes.items.length, 1);
-    assert.equal(pendingRes.items[0].ownerId, "user-bob");
+    assert.equal(pendingRes.data.length, 1);
+    assert.equal(pendingRes.data[0].ownerId, "user-bob");
 
     const conflictsRes = JSON.parse(await offlineBridge.listSyncConflicts());
     assert.equal(conflictsRes.ok, true);
-    assert.equal(conflictsRes.items.length, 1);
-    assert.equal(conflictsRes.items[0].ownerId, "user-alice");
+    assert.equal(conflictsRes.data.length, 1);
+    assert.equal(conflictsRes.data[0].ownerId, "user-alice");
   });
 
   it("isolates identical docId across two users using [ownerId, docId] composite keys for reads, writes, and deletes", async () => {
@@ -615,8 +628,8 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
 
     const gotAlice = JSON.parse(await offlineBridge.getCachedDocument("user-alice", sharedDocId));
     const gotBob = JSON.parse(await offlineBridge.getCachedDocument("user-bob", sharedDocId));
-    assert.equal(gotAlice.item.document.title, "Alice Secret");
-    assert.equal(gotBob.item.document.title, "Bob Secret");
+    assert.equal(gotAlice.data.document.title, "Alice Secret");
+    assert.equal(gotBob.data.document.title, "Bob Secret");
 
     // Deleting Alice's entries never deletes Bob's entries with the same docId
     await offlineBridge.deleteCachedDocument("user-alice", sharedDocId);
@@ -624,18 +637,18 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     await offlineBridge.deleteSyncConflict("user-alice", sharedDocId);
     await draftBridge.deleteDraft("user-alice", sharedDocId);
 
-    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", sharedDocId)).item, null);
-    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-bob", sharedDocId)).item.document.title, "Bob Secret");
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", sharedDocId)).data, null);
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-bob", sharedDocId)).data.document.title, "Bob Secret");
 
-    const remPending = JSON.parse(await offlineBridge.listPendingSaves()).items;
+    const remPending = JSON.parse(await offlineBridge.listPendingSaves()).data;
     assert.equal(remPending.length, 1);
     assert.equal(remPending[0].ownerId, "user-bob");
 
-    const remConflicts = JSON.parse(await offlineBridge.listSyncConflicts()).items;
+    const remConflicts = JSON.parse(await offlineBridge.listSyncConflicts()).data;
     assert.equal(remConflicts.length, 1);
     assert.equal(remConflicts[0].ownerId, "user-bob");
 
-    const remDrafts = JSON.parse(await draftBridge.listDrafts()).drafts;
+    const remDrafts = JSON.parse(await draftBridge.listDrafts()).data;
     assert.equal(remDrafts.length, 1);
     assert.equal(remDrafts[0].ownerId, "user-bob");
   });
@@ -696,26 +709,26 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     await new Promise((r) => setTimeout(r, 400));
 
     assert.deepEqual(
-      JSON.parse(await draftBridge.listDrafts()).drafts.map((d) => d.ownerId),
+      JSON.parse(await draftBridge.listDrafts()).data.map((d) => d.ownerId),
       ["user-bob"]
     );
     assert.deepEqual(
-      JSON.parse(await offlineBridge.listCachedDocuments()).items.map((d) => d.ownerId),
+      JSON.parse(await offlineBridge.listCachedDocuments()).data.map((d) => d.ownerId),
       ["user-bob"]
     );
     assert.deepEqual(
-      JSON.parse(await offlineBridge.listPendingSaves()).items.map((d) => d.ownerId),
+      JSON.parse(await offlineBridge.listPendingSaves()).data.map((d) => d.ownerId),
       ["user-bob"]
     );
     assert.deepEqual(
-      JSON.parse(await offlineBridge.listSyncConflicts()).items.map((d) => d.ownerId),
+      JSON.parse(await offlineBridge.listSyncConflicts()).data.map((d) => d.ownerId),
       ["user-bob"]
     );
-    assert.deepEqual(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).items, []);
-    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-bob")).items.length, 1);
-    assert.equal(JSON.parse(await offlineBridge.loadUserExtPrefs("user-alice")).prefs, null);
-    assert.notEqual(JSON.parse(await offlineBridge.loadUserExtPrefs("user-bob")).prefs, null);
-    assert.equal(JSON.parse(await offlineBridge.loadAuthProfile()).profile, null);
+    assert.deepEqual(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).data, []);
+    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-bob")).data.length, 1);
+    assert.equal(JSON.parse(await offlineBridge.loadUserExtPrefs("user-alice")).data, null);
+    assert.notEqual(JSON.parse(await offlineBridge.loadUserExtPrefs("user-bob")).data, null);
+    assert.equal(JSON.parse(await offlineBridge.loadAuthProfile()).data, null);
   });
 
   it("preserves another user's auth_profile during clearUserOfflineData when rec.user.id does not match", async () => {
@@ -726,7 +739,7 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
 
     const loaded = JSON.parse(await offlineBridge.loadAuthProfile());
     assert.equal(loaded.ok, true);
-    assert.equal(loaded.profile.user.id, "user-bob");
+    assert.equal(loaded.data.user.id, "user-bob");
   });
 
   it("clearUserCachedDocs wipes only target owner's cached_docs while preserving drafts, pending_saves, and other users", async () => {
@@ -750,20 +763,20 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     const res = JSON.parse(await offlineBridge.clearUserCachedDocs("user-alice"));
     assert.equal(res.ok, true);
 
-    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-1")).item, null);
-    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-bob", "doc-1")).item, null);
-    assert.equal(JSON.parse(await draftBridge.listDrafts()).drafts.length, 1);
-    assert.equal(JSON.parse(await offlineBridge.listPendingSaves()).items.length, 2);
+    assert.equal(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-1")).data, null);
+    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-bob", "doc-1")).data, null);
+    assert.equal(JSON.parse(await draftBridge.listDrafts()).data.length, 1);
+    assert.equal(JSON.parse(await offlineBridge.listPendingSaves()).data.length, 2);
   });
 
   it("resolveBodyForMetaSave refuses to read live editor body when activeDraftContext is null or belongs to another owner", () => {
-    const prevEditor = globalThis.__tamatsuzuraEditor;
+    const prevEditor = getBridge("editor");
     try {
-      globalThis.__tamatsuzuraEditor = {
+      setBridge("editor", {
         currentDocId: "doc-meta-1",
         view: { state: { doc: { toString: () => "LIVE_SECRET_BODY" } } },
         pendingSync: { docId: "doc-meta-1", body: "PENDING_SECRET_BODY" },
-      };
+      });
 
       // activeDraftContext is null (e.g. post-logout before CmdResetEditor): must NOT read editor body
       draftBridge.setActiveDraftContext("");
@@ -781,7 +794,7 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
       );
       assert.equal(draftBridge.resolveBodyForMetaSave("user-alice", "doc-meta-1"), "LIVE_SECRET_BODY");
     } finally {
-      globalThis.__tamatsuzuraEditor = prevEditor;
+      setBridge("editor", prevEditor);
     }
   });
 
@@ -823,10 +836,10 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     assert.equal(offlineBridge.activeCursorContext, null);
 
     await new Promise((r) => setTimeout(r, 400));
-    assert.equal(JSON.parse(await draftBridge.listDrafts()).drafts.length, 0);
-    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).items.length, 0);
+    assert.equal(JSON.parse(await draftBridge.listDrafts()).data.length, 0);
+    assert.equal(JSON.parse(await offlineBridge.listCursorPositions("user-alice")).data.length, 0);
     // Existing IndexedDB cached_docs untouched by cancelPendingLocalWrites
-    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-keep")).item, null);
+    assert.notEqual(JSON.parse(await offlineBridge.getCachedDocument("user-alice", "doc-keep")).data, null);
   });
 });
 
@@ -1490,7 +1503,7 @@ describe("M38: client diagnostics and Service Worker update check bridge", () =>
       assert.equal(draftPersistedAtReloadTime, true);
       const listRes = JSON.parse(await storage.listDrafts());
       assert.equal(listRes.ok, true);
-      const savedDraft = listRes.drafts.find(
+      const savedDraft = listRes.data.find(
         (d) => d.ownerId === "user-m55" && d.docId === "doc-m55-unsaved"
       );
       assert.ok(savedDraft, "Flushed draft must be persisted in IndexedDB");
@@ -1559,7 +1572,7 @@ describe("M38: client diagnostics and Service Worker update check bridge", () =>
       assert.equal(retryFlushed, true);
       assert.equal(openCount, 2, "flushPending must reopen DB after synchronous transaction() throw");
       const retryList = JSON.parse(await retryStorage.listDrafts());
-      const retriedDraft = retryList.drafts.find(
+      const retriedDraft = retryList.data.find(
         (d) => d.ownerId === "user-m55" && d.docId === "doc-m55-stale-retry"
       );
       assert.ok(retriedDraft, "Draft must persist after stale resolvedDb retry");
@@ -1611,19 +1624,19 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     assert.equal(putRes.ok, true);
     const byFolder = JSON.parse(await offline.searchCachedDocumentIds("u1", "arc-one"));
     assert.equal(byFolder.ok, true);
-    assert.deepEqual(byFolder.items, ["doc-folder-tag"]);
+    assert.deepEqual(byFolder.data.items, ["doc-folder-tag"]);
 
     const byTag = JSON.parse(await offline.searchCachedDocumentIds("u1", "drafttag"));
     assert.equal(byTag.ok, true);
-    assert.deepEqual(byTag.items, ["doc-folder-tag"]);
+    assert.deepEqual(byTag.data.items, ["doc-folder-tag"]);
 
     const byJpTag = JSON.parse(await offline.searchCachedDocumentIds("u1", "設定資料"));
     assert.equal(byJpTag.ok, true);
-    assert.deepEqual(byJpTag.items, ["doc-folder-tag"]);
+    assert.deepEqual(byJpTag.data.items, ["doc-folder-tag"]);
 
     const noMatch = JSON.parse(await offline.searchCachedDocumentIds("u1", "nonexistent"));
     assert.equal(noMatch.ok, true);
-    assert.deepEqual(noMatch.items, []);
+    assert.deepEqual(noMatch.data.items, []);
   });
 
   it("searchCachedDocumentIds supports M65 multi-term AND, fullwidth space, quoted phrases, exclusions, and ASCII-only normalization", async () => {
@@ -1678,41 +1691,41 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     // Multi-term AND with fullwidth space across title + body + tag
     const multiAnd = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "alpha　旅立つ 設定資料"));
     assert.equal(multiAnd.ok, true);
-    assert.deepEqual(multiAnd.items.sort(), ["doc-m65-1", "doc-m65-2"]);
+    assert.deepEqual(multiAnd.data.items.sort(), ["doc-m65-1", "doc-m65-2"]);
 
     // Exclusion matching tag metadata and exclusion matching body-only content
     const withExcl = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "alpha -draft -secret-word"));
     assert.equal(withExcl.ok, true);
-    assert.deepEqual(withExcl.items, ["doc-m65-1"]);
+    assert.deepEqual(withExcl.data.items, ["doc-m65-1"]);
 
     // Quoted phrase match & negated quoted phrase
     const phrase = JSON.parse(await offline.searchCachedDocumentIds("u-m65", '"scene one" -"没"'));
     assert.equal(phrase.ok, true);
-    assert.deepEqual(phrase.items, ["doc-m65-1"]);
+    assert.deepEqual(phrase.data.items, ["doc-m65-1"]);
 
     // Pure exclusion query returns docs that do NOT contain excluded term in metadata or body
     const onlyExcl = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "-draft -secret-word"));
     assert.equal(onlyExcl.ok, true);
-    assert.deepEqual(onlyExcl.items, ["doc-m65-1"]);
+    assert.deepEqual(onlyExcl.data.items, ["doc-m65-1"]);
 
     // ASCII-only case folding (fullwidth Ａ != ａ, matching SQLite lower())
     const fullwidthUpper = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "第Ａ章"));
-    assert.deepEqual(fullwidthUpper.items, ["doc-m65-1"]);
+    assert.deepEqual(fullwidthUpper.data.items, ["doc-m65-1"]);
     const fullwidthLower = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "第ａ章"));
-    assert.deepEqual(fullwidthLower.items, []);
+    assert.deepEqual(fullwidthLower.data.items, []);
 
     // Unclosed quotes (include & exclude) and 16-term cap (17th unmatched term is ignored)
     const unclosedInc = JSON.parse(await offline.searchCachedDocumentIds("u-m65", '"scene one'));
-    assert.deepEqual(unclosedInc.items, ["doc-m65-1"]);
+    assert.deepEqual(unclosedInc.data.items, ["doc-m65-1"]);
     const unclosedExc = JSON.parse(await offline.searchCachedDocumentIds("u-m65", 'alpha -"secret-word'));
-    assert.deepEqual(unclosedExc.items.sort(), ["doc-m65-1", "doc-m65-2"]);
+    assert.deepEqual(unclosedExc.data.items.sort(), ["doc-m65-1", "doc-m65-2"]);
     const sixteenMatchingPlusSeventeenthMiss = [
       "alpha", "第Ａ章", "主人公", "旅立つ", "scene", "one", "本文", "novel",
       "part1", "設定資料", "公開", "第", "章", "主", "旅", "設",
       "this-17th-term-must-be-capped-out",
     ].join(" ");
     const cappedRes = JSON.parse(await offline.searchCachedDocumentIds("u-m65", sixteenMatchingPlusSeventeenthMiss));
-    assert.deepEqual(cappedRes.items, ["doc-m65-1"]);
+    assert.deepEqual(cappedRes.data.items, ["doc-m65-1"]);
 
     // M65 Phase 2: snippets, match_count, first_hit_line (CRLF & surrogate-pair safe, pure exclusion omits snippets)
     const snippetDocRes = JSON.parse(
@@ -1740,26 +1753,26 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
     assert.equal(snippetDocRes.ok, true);
 
     const bodyHit = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "targetterm"));
-    assert.deepEqual(bodyHit.items, ["doc-m65-snip"]);
-    assert.ok(bodyHit.snippets && bodyHit.snippets["doc-m65-snip"]);
-    assert.equal(bodyHit.snippets["doc-m65-snip"].first_hit_line, 3);
-    assert.equal(bodyHit.snippets["doc-m65-snip"].match_count, 2);
-    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.startsWith("…"));
-    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.endsWith("…"));
-    assert.ok(bodyHit.snippets["doc-m65-snip"].snippet.includes("TargetTerm"));
+    assert.deepEqual(bodyHit.data.items, ["doc-m65-snip"]);
+    assert.ok(bodyHit.data.snippets && bodyHit.data.snippets["doc-m65-snip"]);
+    assert.equal(bodyHit.data.snippets["doc-m65-snip"].first_hit_line, 3);
+    assert.equal(bodyHit.data.snippets["doc-m65-snip"].match_count, 2);
+    assert.ok(bodyHit.data.snippets["doc-m65-snip"].snippet.startsWith("…"));
+    assert.ok(bodyHit.data.snippets["doc-m65-snip"].snippet.endsWith("…"));
+    assert.ok(bodyHit.data.snippets["doc-m65-snip"].snippet.includes("TargetTerm"));
     // Verify no lone surrogate was created when slicing around emoji prefix
-    assert.equal(bodyHit.snippets["doc-m65-snip"].snippet.includes("\uFFFD"), false);
-    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bodyHit.snippets["doc-m65-snip"].snippet), false);
+    assert.equal(bodyHit.data.snippets["doc-m65-snip"].snippet.includes("\uFFFD"), false);
+    assert.equal(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(bodyHit.data.snippets["doc-m65-snip"].snippet), false);
 
     // Metadata-only hit has match_count >= 1, empty snippet, no first_hit_line
     const metaHit = JSON.parse(await offline.searchCachedDocumentIds("u-m65", "metaonlytag"));
-    assert.deepEqual(metaHit.items, ["doc-m65-snip"]);
-    assert.equal(metaHit.snippets["doc-m65-snip"].match_count, 1);
-    assert.equal(metaHit.snippets["doc-m65-snip"].snippet, "");
-    assert.equal(metaHit.snippets["doc-m65-snip"].first_hit_line, undefined);
+    assert.deepEqual(metaHit.data.items, ["doc-m65-snip"]);
+    assert.equal(metaHit.data.snippets["doc-m65-snip"].match_count, 1);
+    assert.equal(metaHit.data.snippets["doc-m65-snip"].snippet, "");
+    assert.equal(metaHit.data.snippets["doc-m65-snip"].first_hit_line, undefined);
 
     // Pure exclusion query produces empty snippets map
-    assert.deepEqual(onlyExcl.snippets, {});
+    assert.deepEqual(onlyExcl.data.snippets, {});
   });
 
   it("TamaTsuzuraFileTransferBridge.copyText uses navigator.clipboard, textarea fallback, and handles errors gracefully", async () => {
@@ -1794,7 +1807,8 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       });
       const failRes = JSON.parse(await files.copyText("fail"));
       assert.equal(failRes.ok, false);
-      assert.match(failRes.error, /Permission denied/);
+      assert.equal(failRes.code, "clipboard_failed");
+      assert.match(failRes.message, /Permission denied/);
 
       // Textarea + execCommand("copy") fallback (success & failure)
       let appended = null;
@@ -1854,7 +1868,8 @@ describe("M45 Phase 2: offline folder/tag search, clipboard copy, overflow Escap
       execResult = false;
       const fallbackFail = JSON.parse(await files.copyText("fallback-fail"));
       assert.equal(fallbackFail.ok, false);
-      assert.equal(fallbackFail.error, "Clipboard copy failed");
+      assert.equal(fallbackFail.code, "clipboard_failed");
+      assert.equal(fallbackFail.message, "Clipboard copy failed");
     } finally {
       if (prevNav) {
         Object.defineProperty(globalThis, "navigator", prevNav);
@@ -2793,26 +2808,24 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       assert.equal(scrubbed.markdownGfmBreaks, true);
       assert.equal(scrubbed.verticalParagraphIndent, true);
 
-      const persisted = JSON.parse(mockStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY));
-      assert.equal(persisted.theme, "light");
-      assert.equal(persisted.mobileToolbarPosition, "bottom-right");
+      const persistedSynced = JSON.parse(mockStorage.getItem(SYNCED_DISPLAY_PREFS_STORAGE_KEY));
+      const persistedDevice = JSON.parse(mockStorage.getItem(DEVICE_LAYOUT_PREFS_STORAGE_KEY));
+      assert.equal(persistedSynced.theme, "light");
+      assert.equal(persistedDevice.mobileToolbarPosition, "bottom-right");
       const guestLoaded = JSON.parse(bridge.loadGuestDisplaySettings());
-      assert.equal(guestLoaded.theme, "light");
-      assert.equal(storageMap.has(GUEST_DISPLAY_SETTINGS_STORAGE_KEY), true);
+      assert.equal(guestLoaded.synced.theme, "light");
+      assert.equal(storageMap.has(GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY), true);
 
       // subscribeTabHidden fires on visibilityState === "hidden" and pagehide,
       // flushes dirty live editor cursor before notifying listeners, and dispose() clears listeners
       let hiddenCount = 0;
       const callOrder = [];
-      const prevEditor = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraEditor");
-      Object.defineProperty(globalThis, "__tamatsuzuraEditor", {
-        configurable: true,
-        value: {
-          currentDocId: "doc-live-hide",
-          hasUserPositionDirty: true,
-          emitLiveCursorPosition: (imm) => {
-            callOrder.push(`emitLiveCursor:${imm}`);
-          },
+      const prevEditor = getBridge("editor");
+      setBridge("editor", {
+        currentDocId: "doc-live-hide",
+        hasUserPositionDirty: true,
+        emitLiveCursorPosition: (imm) => {
+          callOrder.push(`emitLiveCursor:${imm}`);
         },
       });
       try {
@@ -2824,7 +2837,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         bridge.handleVisibilityChange();
         assert.equal(hiddenCount, 1);
         assert.deepEqual(callOrder, ["emitLiveCursor:true", "tabHidden:1"]);
-        assert.equal(globalThis.__tamatsuzuraEditor.hasUserPositionDirty, false);
+        assert.equal(getBridge("editor").hasUserPositionDirty, false);
         bridge.handlePageHide();
         assert.equal(hiddenCount, 2);
         assert.deepEqual(callOrder, ["emitLiveCursor:true", "tabHidden:1", "tabHidden:2"]);
@@ -2897,11 +2910,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         bridge.emitTabHidden();
         assert.equal(afterDisposeCount, 0);
       } finally {
-        if (prevEditor) {
-          Object.defineProperty(globalThis, "__tamatsuzuraEditor", prevEditor);
-        } else {
-          delete globalThis.__tamatsuzuraEditor;
-        }
+        setBridge("editor", prevEditor);
       }
     } finally {
       if (prevLs) {
@@ -2959,13 +2968,13 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
 
       const initialList = JSON.parse(await bridge.listDocViewModes("user-alice"));
       assert.equal(initialList.ok, true);
-      assert.deepEqual(initialList.items, []);
-      assert.equal(v6Db.version, 8);
+      assert.deepEqual(initialList.data, []);
+      assert.equal(v6Db.version, 9);
       assert.deepEqual(v6Db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
       const existingCursors = JSON.parse(await bridge.listCursorPositions("user-alice"));
       assert.equal(existingCursors.ok, true);
-      assert.equal(existingCursors.items.length, 1);
-      assert.equal(existingCursors.items[0].docId, "doc-existing");
+      assert.equal(existingCursors.data.length, 1);
+      assert.equal(existingCursors.data[0].docId, "doc-existing");
 
       // 2. Put / list with strict owner isolation and invalid viewMode rejection
       assert.equal(
@@ -2989,13 +2998,13 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
 
       const aliceList = JSON.parse(await bridge.listDocViewModes("user-alice"));
       assert.equal(aliceList.ok, true);
-      assert.equal(aliceList.items.length, 1);
-      assert.equal(aliceList.items[0].viewMode, "split");
+      assert.equal(aliceList.data.length, 1);
+      assert.equal(aliceList.data[0].viewMode, "split");
 
       const bobList = JSON.parse(await bridge.listDocViewModes("user-bob"));
       assert.equal(bobList.ok, true);
-      assert.equal(bobList.items.length, 1);
-      assert.equal(bobList.items[0].viewMode, "preview");
+      assert.equal(bobList.data.length, 1);
+      assert.equal(bobList.data[0].viewMode, "preview");
 
       // 3. renameDocViewMode: migrates local-* -> server id, and preserves newer target if already set
       assert.equal(
@@ -3006,7 +3015,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       );
       assert.equal(JSON.parse(await bridge.renameDocViewMode("user-alice", "local-1", "server-1")).ok, true);
       const afterRename = JSON.parse(await bridge.listDocViewModes("user-alice"));
-      const aliceMap = new Map(afterRename.items.map((x) => [x.docId, x.viewMode]));
+      const aliceMap = new Map(afterRename.data.map((x) => [x.docId, x.viewMode]));
       assert.equal(aliceMap.has("local-1"), false);
       assert.equal(aliceMap.get("server-1"), "preview");
 
@@ -3019,14 +3028,14 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       );
       assert.equal(JSON.parse(await bridge.renameDocViewMode("user-alice", "local-2", "server-1")).ok, true);
       const afterConflictRename = JSON.parse(await bridge.listDocViewModes("user-alice"));
-      const aliceMap2 = new Map(afterConflictRename.items.map((x) => [x.docId, x.viewMode]));
+      const aliceMap2 = new Map(afterConflictRename.data.map((x) => [x.docId, x.viewMode]));
       assert.equal(aliceMap2.has("local-2"), false);
       assert.equal(aliceMap2.get("server-1"), "preview");
 
       // 4. deleteDocViewMode removes only target owner+doc
       assert.equal(JSON.parse(await bridge.deleteDocViewMode("user-alice", "shared-doc")).ok, true);
-      assert.equal(JSON.parse(await bridge.listDocViewModes("user-alice")).items.some((x) => x.docId === "shared-doc"), false);
-      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.some((x) => x.docId === "shared-doc"), true);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-alice")).data.some((x) => x.docId === "shared-doc"), false);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).data.some((x) => x.docId === "shared-doc"), true);
 
       // 5. LRU eviction enforces per-owner MAX_DOC_VIEW_MODES_COUNT (500) without touching other users
       const vmStore = v6Db._stores.get(DOC_VIEW_MODES_STORE);
@@ -3057,18 +3066,18 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         true
       );
       const aliceAfterLru = JSON.parse(await bridge.listDocViewModes("user-alice"));
-      assert.equal(aliceAfterLru.items.length, MAX_DOC_VIEW_MODES_COUNT);
-      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-0000"), false);
-      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-0001"), true);
-      assert.equal(aliceAfterLru.items.some((x) => x.docId === "doc-newest"), true);
+      assert.equal(aliceAfterLru.data.length, MAX_DOC_VIEW_MODES_COUNT);
+      assert.equal(aliceAfterLru.data.some((x) => x.docId === "doc-0000"), false);
+      assert.equal(aliceAfterLru.data.some((x) => x.docId === "doc-0001"), true);
+      assert.equal(aliceAfterLru.data.some((x) => x.docId === "doc-newest"), true);
       const bobAfterLru = JSON.parse(await bridge.listDocViewModes("user-bob"));
-      assert.equal(bobAfterLru.items.length, 1);
-      assert.equal(bobAfterLru.items[0].docId, "bob-keep");
+      assert.equal(bobAfterLru.data.length, 1);
+      assert.equal(bobAfterLru.data[0].docId, "bob-keep");
 
       // 6. clearUserOfflineData erases target user's doc_view_modes while preserving other users
       assert.equal(JSON.parse(await bridge.clearUserOfflineData("user-alice")).ok, true);
-      assert.deepEqual(JSON.parse(await bridge.listDocViewModes("user-alice")).items, []);
-      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.length, 1);
+      assert.deepEqual(JSON.parse(await bridge.listDocViewModes("user-alice")).data, []);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).data.length, 1);
 
       // 7. In-flight putDocViewMode and renameDocViewMode started before openTamatsuzuraDb resolves
       //    are suppressed when cancelPendingLocalWrites / clearUserOfflineData bumps ownerViewModeClearGen.
@@ -3112,9 +3121,9 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       await Promise.all([inflightPut, inflightRename]);
       globalThis.indexedDB = fakeIdb;
       const aliceAfterCancel = JSON.parse(await bridge.listDocViewModes("user-alice"));
-      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "doc-stale-put"), false);
-      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "server-stale-rename"), false);
-      assert.equal(aliceAfterCancel.items.some((x) => x.docId === "local-inflight"), true);
+      assert.equal(aliceAfterCancel.data.some((x) => x.docId === "doc-stale-put"), false);
+      assert.equal(aliceAfterCancel.data.some((x) => x.docId === "server-stale-rename"), false);
+      assert.equal(aliceAfterCancel.data.some((x) => x.docId === "local-inflight"), true);
     } finally {
       bridge.dispose();
       resetSharedDbStateForTest();
@@ -3224,12 +3233,12 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       // Owner-scoped IDBKeyRange never visited user-bob and preserved Bob's ancient record
       assert.deepEqual(Array.from(visitedCursorOwners), ["user-alice"]);
       const aliceCursors = JSON.parse(await bridge.listCursorPositions("user-alice"));
-      assert.equal(aliceCursors.items.length, MAX_CURSOR_POSITIONS_COUNT);
-      assert.equal(aliceCursors.items.some((x) => x.docId === "a-cur-0000"), false);
-      assert.equal(aliceCursors.items.some((x) => x.docId === "a-cur-newest"), true);
+      assert.equal(aliceCursors.data.length, MAX_CURSOR_POSITIONS_COUNT);
+      assert.equal(aliceCursors.data.some((x) => x.docId === "a-cur-0000"), false);
+      assert.equal(aliceCursors.data.some((x) => x.docId === "a-cur-newest"), true);
       const bobCursors = JSON.parse(await bridge.listCursorPositions("user-bob"));
-      assert.equal(bobCursors.items.length, 1);
-      assert.equal(bobCursors.items[0].docId, "bob-ancient-doc");
+      assert.equal(bobCursors.data.length, 1);
+      assert.equal(bobCursors.data[0].docId, "bob-ancient-doc");
 
       // 2. Even without IDBKeyRange (legacy/mock fallback), cursor eviction stays isolated to Alice
       globalThis.IDBKeyRange = undefined;
@@ -3243,8 +3252,8 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
         },
       ], true);
       const bobCursorsAfterFallback = JSON.parse(await bridge.listCursorPositions("user-bob"));
-      assert.equal(bobCursorsAfterFallback.items.length, 1);
-      assert.equal(bobCursorsAfterFallback.items[0].docId, "bob-ancient-doc");
+      assert.equal(bobCursorsAfterFallback.data.length, 1);
+      assert.equal(bobCursorsAfterFallback.data[0].docId, "bob-ancient-doc");
       globalThis.IDBKeyRange = fakeIdbKeyRange;
 
       // 3. putDocViewMode uses owner-scoped IDBKeyRange so Bob's records are not visited during Alice's eviction
@@ -3274,7 +3283,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       }));
       vmStore.onCursorVisit = null;
       assert.deepEqual(Array.from(visitedVmOwners), ["user-alice"]);
-      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).items.length, 1);
+      assert.equal(JSON.parse(await bridge.listDocViewModes("user-bob")).data.length, 1);
 
       // 4. localStorage fallback sync lock heartbeat renews expiresAt while held and stops after release
       const acquired = await bridge.acquireSyncLock("user-alice");
@@ -3625,10 +3634,10 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       try {
         const summaries = JSON.parse(await bridge.listCachedDocumentSummaries("user-alice"));
         assert.equal(summaries.ok, true);
-        assert.equal(v7Db.version, 8);
-        assert.equal(summaries.items.length, 1);
-        assert.equal(summaries.items[0].summary.title, "Alice Title");
-        assert.deepEqual(summaries.items[0].summary.tags, ["novel"]);
+        assert.equal(v7Db.version, 9);
+        assert.equal(summaries.data.length, 1);
+        assert.equal(summaries.data[0].summary.title, "Alice Title");
+        assert.deepEqual(summaries.data[0].summary.tags, ["novel"]);
 
         // Raw cached_docs records carry lightweight metadata only (no document / body)
         const metaStore = v7Db._stores.get(CACHED_DOCS_STORE);
@@ -3644,11 +3653,11 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
         // Full body is losslessly reconstructed on demand
         const gotAlice = JSON.parse(await bridge.getCachedDocument("user-alice", "doc-1"));
         assert.equal(gotAlice.ok, true);
-        assert.equal(gotAlice.item.document.body, "Alice long body content");
+        assert.equal(gotAlice.data.document.body, "Alice long body content");
         const gotBob = JSON.parse(await bridge.getCachedDocument("user-bob", "doc-2"));
         assert.equal(gotBob.ok, true);
-        assert.equal(gotBob.item.document.body, "Bob secret body content");
-        assert.equal(gotBob.item.document.folder, "Work");
+        assert.equal(gotBob.data.document.body, "Bob secret body content");
+        assert.equal(gotBob.data.document.folder, "Work");
       } finally {
         bridge.dispose();
       }
@@ -3696,8 +3705,8 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
 
       const aliceSummaries = JSON.parse(await bridge.listCachedDocumentSummaries("user-alice"));
       assert.equal(aliceSummaries.ok, true);
-      assert.equal(aliceSummaries.items.length, 1);
-      assert.equal(aliceSummaries.items[0].summary.id, "doc-a1");
+      assert.equal(aliceSummaries.data.length, 1);
+      assert.equal(aliceSummaries.data[0].summary.id, "doc-a1");
       assert.equal(bodyReads, 0, "summary listing must never read cached_doc_bodies");
       assert.equal(bodyCursorVisits, 0, "summary listing must never cursor-scan cached_doc_bodies");
       assert.deepEqual(Array.from(metaVisitedOwners), ["user-alice"]);
@@ -3707,7 +3716,7 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       metaStore.onPut = () => { metaPuts += 1; };
       const got = JSON.parse(await bridge.getCachedDocument("user-alice", "doc-a1"));
       assert.equal(got.ok, true);
-      assert.equal(got.item.document.body.length, 120_000);
+      assert.equal(got.data.document.body.length, 120_000);
       assert.equal(bodyReads, 1);
       assert.equal(bodyPuts, 0, "LRU lastAccessedAt touch must never rewrite cached_doc_bodies");
       assert.equal(metaPuts, 1, "LRU lastAccessedAt touch updates lightweight cached_docs only");
@@ -3716,7 +3725,7 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       bodyStore.records.delete(serializeIdbKey(["user-alice", "doc-a1"]));
       const missingBody = JSON.parse(await bridge.getCachedDocument("user-alice", "doc-a1"));
       assert.equal(missingBody.ok, true);
-      assert.equal(missingBody.item, null);
+      assert.equal(missingBody.data, null);
 
       // Restore body and verify readExistingDraftBody + flushPending(__needsBodyLookup) read from cached_doc_bodies
       assert.equal(
@@ -3740,9 +3749,9 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       await draftBridge.flushPending();
       const flushedDrafts = JSON.parse(await draftBridge.listDrafts("user-alice"));
       assert.equal(flushedDrafts.ok, true);
-      assert.equal(flushedDrafts.drafts.length, 1);
-      assert.equal(flushedDrafts.drafts[0].body, "SplitCachedBody");
-      assert.equal(flushedDrafts.drafts[0].titleInput, "Alpha Renamed");
+      assert.equal(flushedDrafts.data.length, 1);
+      assert.equal(flushedDrafts.data[0].body, "SplitCachedBody");
+      assert.equal(flushedDrafts.data[0].titleInput, "Alpha Renamed");
 
       // 4. Eviction via MAX_CACHED_DOCS_BYTES reads ONLY metadata (0 reads on cached_doc_bodies) and deletes victims from BOTH stores
       bodyReads = 0;
@@ -3846,43 +3855,43 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
 
       const draftsA = JSON.parse(await draftBridge.listDrafts("user-alice"));
       assert.equal(draftsA.ok, true);
-      assert.equal(draftsA.drafts.length, 1);
+      assert.equal(draftsA.data.length, 1);
       assert.deepEqual(Array.from(visitedByStore[DRAFTS_STORE]), ["user-alice"]);
 
       const pendingA = JSON.parse(await bridge.listPendingSaves("user-alice"));
       assert.equal(pendingA.ok, true);
-      assert.equal(pendingA.items.length, 1);
+      assert.equal(pendingA.data.length, 1);
       assert.deepEqual(Array.from(visitedByStore[PENDING_SAVES_STORE]), ["user-alice"]);
 
       const conflictsA = JSON.parse(await bridge.listSyncConflicts("user-alice"));
       assert.equal(conflictsA.ok, true);
-      assert.equal(conflictsA.items.length, 1);
+      assert.equal(conflictsA.data.length, 1);
       assert.deepEqual(Array.from(visitedByStore[SYNC_CONFLICTS_STORE]), ["user-alice"]);
 
       const cursorsA = JSON.parse(await bridge.listCursorPositions("user-alice"));
       assert.equal(cursorsA.ok, true);
-      assert.equal(cursorsA.items.length, 1);
+      assert.equal(cursorsA.data.length, 1);
       assert.deepEqual(Array.from(visitedByStore[CURSOR_POSITIONS_STORE]), ["user-alice"]);
 
       const vmsA = JSON.parse(await bridge.listDocViewModes("user-alice"));
       assert.equal(vmsA.ok, true);
-      assert.equal(vmsA.items.length, 1);
+      assert.equal(vmsA.data.length, 1);
       assert.deepEqual(Array.from(visitedByStore[DOC_VIEW_MODES_STORE]), ["user-alice"]);
 
       // searchCachedDocumentIds finds body match for Alice only and never visits Bob's metadata or body
       const bodySearch = JSON.parse(await bridge.searchCachedDocumentIds("user-alice", "needle-in-body"));
       assert.equal(bodySearch.ok, true);
-      assert.deepEqual(bodySearch.items, ["a-body"]);
+      assert.deepEqual(bodySearch.data.items, ["a-body"]);
       assert.deepEqual(Array.from(visitedByStore[CACHED_DOCS_STORE]), ["user-alice"]);
       assert.deepEqual(Array.from(visitedByStore[CACHED_DOC_BODIES_STORE]), ["user-alice"]);
 
       // Explicit empty/non-string ownerId fails closed to empty list instead of falling back to unscoped scan
       for (const badOwner of ["", null, 123]) {
-        assert.deepEqual(JSON.parse(await draftBridge.listDrafts(badOwner)), { ok: true, drafts: [] });
-        assert.deepEqual(JSON.parse(await bridge.listPendingSaves(badOwner)), { ok: true, items: [] });
-        assert.deepEqual(JSON.parse(await bridge.listSyncConflicts(badOwner)), { ok: true, items: [] });
-        assert.deepEqual(JSON.parse(await bridge.listCachedDocuments(badOwner)), { ok: true, items: [] });
-        assert.deepEqual(JSON.parse(await bridge.listCachedDocumentSummaries(badOwner)), { ok: true, items: [] });
+        assert.deepEqual(JSON.parse(await draftBridge.listDrafts(badOwner)), { ok: true, data: [] });
+        assert.deepEqual(JSON.parse(await bridge.listPendingSaves(badOwner)), { ok: true, data: [] });
+        assert.deepEqual(JSON.parse(await bridge.listSyncConflicts(badOwner)), { ok: true, data: [] });
+        assert.deepEqual(JSON.parse(await bridge.listCachedDocuments(badOwner)), { ok: true, data: [] });
+        assert.deepEqual(JSON.parse(await bridge.listCachedDocumentSummaries(badOwner)), { ok: true, data: [] });
       }
 
       // Helper sanity checks
@@ -4615,27 +4624,27 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
 
       const usageBefore = JSON.parse(await bridge.readLocalCacheUsage("user-alice"));
       assert.equal(usageBefore.ok, true);
-      assert.equal(usageBefore.cachedDocCount, 1);
-      assert.ok(usageBefore.cachedBytes > 0);
-      assert.equal(usageBefore.draftCount, 1);
-      assert.equal(usageBefore.pendingSaveCount, 1);
-      assert.equal(usageBefore.conflictCount, 1);
+      assert.equal(usageBefore.data.cachedDocCount, 1);
+      assert.ok(usageBefore.data.cachedBytes > 0);
+      assert.equal(usageBefore.data.draftCount, 1);
+      assert.equal(usageBefore.data.pendingSaveCount, 1);
+      assert.equal(usageBefore.data.conflictCount, 1);
 
       // Clearing Alice's cached docs wipes only cached_docs / cached_doc_bodies for Alice
       // while preserving drafts, pending_saves, sync_conflicts, and Bob's cached docs.
       assert.equal(JSON.parse(await bridge.clearUserCachedDocs("user-alice")).ok, true);
       const usageAfter = JSON.parse(await bridge.readLocalCacheUsage("user-alice"));
       assert.equal(usageAfter.ok, true);
-      assert.equal(usageAfter.cachedDocCount, 0);
-      assert.equal(usageAfter.cachedBytes, 0);
-      assert.equal(usageAfter.draftCount, 1);
-      assert.equal(usageAfter.pendingSaveCount, 1);
-      assert.equal(usageAfter.conflictCount, 1);
+      assert.equal(usageAfter.data.cachedDocCount, 0);
+      assert.equal(usageAfter.data.cachedBytes, 0);
+      assert.equal(usageAfter.data.draftCount, 1);
+      assert.equal(usageAfter.data.pendingSaveCount, 1);
+      assert.equal(usageAfter.data.conflictCount, 1);
 
       const bobUsage = JSON.parse(await bridge.readLocalCacheUsage("user-bob"));
       assert.equal(bobUsage.ok, true);
-      assert.equal(bobUsage.cachedDocCount, 1);
-      assert.ok(bobUsage.cachedBytes > 0);
+      assert.equal(bobUsage.data.cachedDocCount, 1);
+      assert.ok(bobUsage.data.cachedBytes > 0);
     } finally {
       bridge.dispose();
       resetSharedDbStateForTest();
@@ -4813,76 +4822,77 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
       // DraftStorage single-key lookup isolates owner
       const aliceDraft = JSON.parse(await draftBridge.getDraft("user-alice", "doc-target"));
       assert.equal(aliceDraft.ok, true);
-      assert.equal(aliceDraft.draft.titleInput, "Draft Title");
+      assert.equal(aliceDraft.data.titleInput, "Draft Title");
       const missingDraft = JSON.parse(await draftBridge.getDraft("user-alice", "doc-other"));
       assert.equal(missingDraft.ok, true);
-      assert.equal(missingDraft.draft, null);
+      assert.equal(missingDraft.data, null);
       const invalidDraft = JSON.parse(await draftBridge.getDraft("", "doc-target"));
       assert.equal(invalidDraft.ok, true);
-      assert.equal(invalidDraft.draft, null);
+      assert.equal(invalidDraft.data, null);
 
-      // Single-transaction document bootstrap returns all 8-store records for (ownerId, docId) only
+      // Single-transaction document bootstrap returns all 10-store records for (ownerId, docId) only
       const bootAlice = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-target"));
       assert.equal(bootAlice.ok, true);
-      assert.equal(bootAlice.cachedDocument.document.body, "Alice target body");
-      assert.equal(bootAlice.storedDraft.body, "Draft Body");
-      assert.equal(bootAlice.pendingSave.title, "Pending Title");
-      assert.equal(bootAlice.syncConflict.kind, "revision_conflict");
-      assert.equal(bootAlice.cursorPosition.cursorOffset, 42);
-      assert.equal(bootAlice.cursorPosition.scrollTop, 120);
-      assert.equal(bootAlice.docViewMode.viewMode, "preview");
-      assert.deepEqual(bootAlice.userExtPrefs.enabledExtensions, ["sample-ext"]);
+      assert.equal(bootAlice.data.cachedDocument.document.body, "Alice target body");
+      assert.equal(bootAlice.data.storedDraft.body, "Draft Body");
+      assert.equal(bootAlice.data.pendingSave.title, "Pending Title");
+      assert.equal(bootAlice.data.syncConflict.kind, "revision_conflict");
+      assert.equal(bootAlice.data.cursorPosition.cursorOffset, 42);
+      assert.equal(bootAlice.data.cursorPosition.scrollTop, 120);
+      assert.equal(bootAlice.data.docViewMode.viewMode, "preview");
+      assert.deepEqual(bootAlice.data.userExtPrefs.enabledExtensions, ["sample-ext"]);
 
       // Non-target document returns only its own records (no cross-doc leakage)
       const bootOther = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-other"));
       assert.equal(bootOther.ok, true);
-      assert.equal(bootOther.cachedDocument.document.body, "Alice other body");
-      assert.equal(bootOther.storedDraft, null);
-      assert.equal(bootOther.pendingSave, null);
-      assert.equal(bootOther.syncConflict, null);
-      assert.equal(bootOther.cursorPosition, null);
-      assert.equal(bootOther.docViewMode, null);
-      assert.deepEqual(bootOther.userExtPrefs.enabledExtensions, ["sample-ext"]);
+      assert.equal(bootOther.data.cachedDocument.document.body, "Alice other body");
+      assert.equal(bootOther.data.storedDraft, null);
+      assert.equal(bootOther.data.pendingSave, null);
+      assert.equal(bootOther.data.syncConflict, null);
+      assert.equal(bootOther.data.cursorPosition, null);
+      assert.equal(bootOther.data.docViewMode, null);
+      assert.deepEqual(bootOther.data.userExtPrefs.enabledExtensions, ["sample-ext"]);
 
       // Foreign owner never sees Alice's pending/conflict/cursor/viewMode/prefs
       const bootBob = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-bob", "doc-target"));
       assert.equal(bootBob.ok, true);
-      assert.equal(bootBob.cachedDocument.document.body, "Bob secret body");
-      assert.equal(bootBob.storedDraft.titleInput, "Bob Draft");
-      assert.equal(bootBob.pendingSave, null);
-      assert.equal(bootBob.syncConflict, null);
-      assert.equal(bootBob.cursorPosition, null);
-      assert.equal(bootBob.docViewMode, null);
-      assert.equal(bootBob.userExtPrefs, null);
+      assert.equal(bootBob.data.cachedDocument.document.body, "Bob secret body");
+      assert.equal(bootBob.data.storedDraft.titleInput, "Bob Draft");
+      assert.equal(bootBob.data.pendingSave, null);
+      assert.equal(bootBob.data.syncConflict, null);
+      assert.equal(bootBob.data.cursorPosition, null);
+      assert.equal(bootBob.data.docViewMode, null);
+      assert.equal(bootBob.data.userExtPrefs, null);
 
       // Fail-closed on invalid owner/docId
       const bootInvalid = JSON.parse(await bridge.loadDocumentLocalBootstrap("", "doc-target"));
       assert.equal(bootInvalid.ok, true);
-      assert.equal(bootInvalid.cachedDocument, null);
+      assert.equal(bootInvalid.data.cachedDocument, null);
 
       // Fast protected-data count check per owner
       const protAlice = JSON.parse(await bridge.hasAnyProtectedLocalData("user-alice"));
       assert.equal(protAlice.ok, true);
-      assert.equal(protAlice.draftCount, 1);
-      assert.equal(protAlice.pendingSaveCount, 1);
-      assert.equal(protAlice.conflictCount, 1);
+      assert.equal(protAlice.data.draftCount, 1);
+      assert.equal(protAlice.data.pendingSaveCount, 1);
+      assert.equal(protAlice.data.conflictCount, 1);
 
       const protBob = JSON.parse(await bridge.hasAnyProtectedLocalData("user-bob"));
       assert.equal(protBob.ok, true);
-      assert.equal(protBob.draftCount, 1);
-      assert.equal(protBob.pendingSaveCount, 0);
-      assert.equal(protBob.conflictCount, 0);
+      assert.equal(protBob.data.draftCount, 1);
+      assert.equal(protBob.data.pendingSaveCount, 0);
+      assert.equal(protBob.data.conflictCount, 0);
 
       const protEmpty = JSON.parse(await bridge.hasAnyProtectedLocalData("user-carol"));
       assert.equal(protEmpty.ok, true);
-      assert.equal(protEmpty.draftCount, 0);
-      assert.equal(protEmpty.pendingSaveCount, 0);
-      assert.equal(protEmpty.conflictCount, 0);
+      assert.equal(protEmpty.data.draftCount, 0);
+      assert.equal(protEmpty.data.pendingSaveCount, 0);
+      assert.equal(protEmpty.data.conflictCount, 0);
 
       // Fail-closed on invalid ownerId for security-sensitive logout check
       const protInvalid = JSON.parse(await bridge.hasAnyProtectedLocalData(""));
       assert.equal(protInvalid.ok, false);
-      assert.equal(typeof protInvalid.error, "string");
+      assert.equal(typeof protInvalid.code, "string");
+      assert.equal(typeof protInvalid.message, "string");
     } finally {
       bridge.dispose();
       resetSharedDbStateForTest();
@@ -5182,9 +5192,9 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       fetchImpl: async () => ({ status: 200, headers: new Headers(), text: async () => "{}" }),
     });
     assert.equal(started.started, true);
-    assert.ok(fakeGlobal.__tamatsuzuraBootPrefetch);
-    fakeGlobal.__tamatsuzuraBootPrefetch.discardAll();
-    assert.equal(await fakeGlobal.__tamatsuzuraBootPrefetch.consume("/api/documents/doc-start", "GET", {}), null);
+    assert.ok(fakeGlobal.__tamatsuzura && fakeGlobal.__tamatsuzura.bootPrefetch);
+    fakeGlobal.__tamatsuzura.bootPrefetch.discardAll();
+    assert.equal(await fakeGlobal.__tamatsuzura.bootPrefetch.consume("/api/documents/doc-start", "GET", {}), null);
   });
 });
 
@@ -5373,5 +5383,303 @@ describe("M78 Phase 1 (RF-WEB-01 / RF-WEB-02): effective density, CSS @layer, br
     const printCss = fs.readFileSync(path.join(stylesDir, "print.css"), "utf8");
     const printImportantCount = (printCss.match(/!important/g) || []).length;
     assert.ok(printImportantCount <= 10, `Expected <= 10 !important in print.css, got ${printImportantCount}`);
+  });
+});
+
+describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged migration, lifecycle coordinator, ui-bridge, and separated display keys", () => {
+  it("upgrades DB_VERSION 8 -> 9 without scanning cached_docs, splits cachedTemplates and recentDocIds out of user_ext_prefs, and isolates logout erasure", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+
+    try {
+      const v8Db = new FakeIDBDatabase(DB_NAME);
+      v8Db.version = 8;
+      const syncTx = { _schedule: (fn) => fn() };
+      v8Db._activeUpgradeTx = syncTx;
+      for (const storeName of COMPOSITE_DOC_STORES) {
+        v8Db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
+      }
+      v8Db.createObjectStore(CACHED_DOC_BODIES_STORE, { keyPath: ["ownerId", "docId"] });
+      v8Db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
+      const prefsStore = v8Db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
+      v8Db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
+      v8Db.createObjectStore(DOC_VIEW_MODES_STORE, { keyPath: ["ownerId", "docId"] });
+
+      // Seed v8 cached_docs + user_ext_prefs containing legacy cachedTemplates & recentDocIds
+      const cachedDocsStore = v8Db._stores.get(CACHED_DOCS_STORE);
+      cachedDocsStore._bindTx(syncTx).put({
+        ownerId: "user-alice",
+        docId: "doc-1",
+        summary: { id: "doc-1", title: "Already Split", format: "markdown", tags: [] },
+        bodyBytes: 10,
+        cachedAt: "2026-12-20T00:00:00Z",
+      });
+      let cachedDocsCursorVisits = 0;
+      cachedDocsStore.onCursorVisit = () => {
+        cachedDocsCursorVisits += 1;
+      };
+
+      const tplAlice = {
+        id: "tpl-a1",
+        name: "Daily Note",
+        description: null,
+        title_template: "Daily",
+        body_template: "# Today",
+        format: "markdown",
+        folder: null,
+        tags: ["daily"],
+        created_at: "2026-12-20T00:00:00Z",
+        updated_at: "2026-12-20T00:00:00Z",
+      };
+      prefsStore.put({
+        ownerId: "user-alice",
+        enabledExtensions: ["markdown-formatter"],
+        cachedTemplates: [tplAlice],
+        recentDocIds: ["doc-1", "doc-2"],
+      });
+      prefsStore.put({
+        ownerId: "user-bob",
+        enabledExtensions: ["char-count"],
+        cachedTemplates: [{ ...tplAlice, id: "tpl-b1", name: "Bob Note" }],
+        recentDocIds: ["bob-doc"],
+      });
+      v8Db._activeUpgradeTx = null;
+      fakeIdb.databases.set(DB_NAME, v8Db);
+
+      const bridge = new TamaTsuzuraOfflineStoreBridge();
+      try {
+        const aliceTpls = JSON.parse(await bridge.loadCachedTemplates("user-alice"));
+        assert.equal(aliceTpls.ok, true);
+        assert.equal(v8Db.version, 9);
+        assert.equal(cachedDocsCursorVisits, 0, "v8 -> v9 upgrade must skip v8 cached_docs cursor scan");
+        assert.equal(aliceTpls.data.length, 1);
+        assert.equal(aliceTpls.data[0].id, "tpl-a1");
+
+        const aliceLocal = JSON.parse(await bridge.loadUserLocalState("user-alice"));
+        assert.equal(aliceLocal.ok, true);
+        assert.deepEqual(aliceLocal.data.recentDocIds, ["doc-1", "doc-2"]);
+
+        // Legacy fields must have been stripped from user_ext_prefs
+        const alicePrefs = JSON.parse(await bridge.loadUserExtPrefs("user-alice"));
+        assert.equal(alicePrefs.ok, true);
+        assert.deepEqual(alicePrefs.data.enabledExtensions, ["markdown-formatter"]);
+        assert.equal(alicePrefs.data.cachedTemplates, undefined);
+        assert.equal(alicePrefs.data.recentDocIds, undefined);
+
+        // Single-transaction document bootstrap includes cachedTemplates & recentDocIds
+        const bootAlice = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-1"));
+        assert.equal(bootAlice.ok, true);
+        assert.equal(bootAlice.data.cachedTemplates.length, 1);
+        assert.equal(bootAlice.data.cachedTemplates[0].id, "tpl-a1");
+        assert.deepEqual(bootAlice.data.recentDocIds, ["doc-1", "doc-2"]);
+
+        // Updating recentDocIds writes ONLY user_local_state (never user_ext_prefs)
+        assert.equal(
+          JSON.parse(await bridge.putUserLocalState(JSON.stringify({ ownerId: "user-alice", recentDocIds: ["doc-9", "doc-1"] }))).ok,
+          true
+        );
+        const aliceLocalUpdated = JSON.parse(await bridge.loadUserLocalState("user-alice"));
+        assert.deepEqual(aliceLocalUpdated.data.recentDocIds, ["doc-9", "doc-1"]);
+
+        // Logout wipe removes Alice's cached_templates and user_local_state while preserving Bob's
+        assert.equal(JSON.parse(await bridge.clearUserOfflineData("user-alice")).ok, true);
+        assert.deepEqual(JSON.parse(await bridge.loadCachedTemplates("user-alice")).data, []);
+        assert.deepEqual(JSON.parse(await bridge.loadUserLocalState("user-alice")).data, { recentDocIds: [] });
+        assert.equal(JSON.parse(await bridge.loadCachedTemplates("user-bob")).data.length, 1);
+        assert.deepEqual(JSON.parse(await bridge.loadUserLocalState("user-bob")).data.recentDocIds, ["bob-doc"]);
+      } finally {
+        bridge.dispose();
+      }
+    } finally {
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+    }
+  });
+
+  it("executes TamaTsuzuraLifecycleCoordinator handlers in deterministic priority order with a single global listener", () => {
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const winListeners = new Map();
+    const docListeners = new Map();
+    globalThis.window = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = winListeners.get(type) || [];
+        winListeners.set(type, arr.filter((x) => x !== fn));
+      },
+    };
+    globalThis.document = {
+      visibilityState: "hidden",
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = docListeners.get(type) || [];
+        docListeners.set(type, arr.filter((x) => x !== fn));
+      },
+    };
+    resetLifecycleCoordinatorForTest();
+    try {
+      const coord = getLifecycleCoordinator();
+      assert.ok(coord instanceof TamaTsuzuraLifecycleCoordinator);
+      const order = [];
+      const u30 = coord.onPageHide(() => order.push("offline:30"), 30);
+      const u10 = coord.onPageHide(() => order.push("editor:10"), 10);
+      const u20 = coord.onPageHide(() => order.push("draft:20"), 20);
+      const u40 = coord.onPageHide(() => order.push("sw:40"), 40);
+
+      // Single listener registered on window for pagehide despite 4 registered consumers
+      assert.equal((winListeners.get("pagehide") || []).length, 1);
+      winListeners.get("pagehide")[0]({ persisted: false });
+      assert.deepEqual(order, ["editor:10", "draft:20", "offline:30", "sw:40"]);
+
+      u20();
+      order.length = 0;
+      winListeners.get("pagehide")[0]({ persisted: false });
+      assert.deepEqual(order, ["editor:10", "offline:30", "sw:40"]);
+
+      u10();
+      u30();
+      u40();
+    } finally {
+      resetLifecycleCoordinatorForTest();
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+    }
+  });
+
+  it("provides UI/DOM helpers in TamaTsuzuraUiBridge independent of CodeMirror", () => {
+    const prevDoc = globalThis.document;
+    const scrolled = [];
+    globalThis.document = {
+      getElementById(id) {
+        if (id === "tt-rev-item-42") {
+          return {
+            scrollIntoView(opts) {
+              scrolled.push({ id, opts });
+            },
+          };
+        }
+        return null;
+      },
+    };
+    try {
+      const ui = new TamaTsuzuraUiBridge();
+      ui.scrollElementIntoViewById("tt-rev-item-42");
+      assert.equal(scrolled.length, 1);
+      assert.equal(scrolled[0].id, "tt-rev-item-42");
+      ui.scrollElementIntoViewById("missing-id");
+      assert.equal(scrolled.length, 1);
+    } finally {
+      globalThis.document = prevDoc;
+    }
+  });
+
+  it("separates synced and device display preferences in localStorage and scrubs without a device-local whitelist", () => {
+    const prevStorage = globalThis.localStorage;
+    const prevDoc = globalThis.document;
+    const map = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+    globalThis.document = {
+      documentElement: { dataset: {}, lang: "", style: { setProperty() {} } },
+      querySelector: () => null,
+    };
+    try {
+      const bridge = new TamaTsuzuraOfflineStoreBridge();
+      bridge.saveGuestDisplaySettings(JSON.stringify({ synced: { theme: "sepia", fontSize: "large", locale: "ja" }, device: {} }));
+      bridge.saveDisplaySettings(
+        JSON.stringify({
+          synced: { theme: "dark", fontSize: "small", locale: "en" },
+          device: { sidebarCollapsed: true, splitRatioPercent: 64, idleAutoSaveInterval: "120s" },
+        })
+      );
+      assert.equal(map.has(SYNCED_DISPLAY_PREFS_STORAGE_KEY), true);
+      assert.equal(map.has(DEVICE_LAYOUT_PREFS_STORAGE_KEY), true);
+      assert.equal(map.has(GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY), true);
+      assert.equal(map.has(DISPLAY_SETTINGS_STORAGE_KEY), false);
+
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.theme, "sepia");
+      assert.equal(scrubbed.fontSize, "large");
+      assert.equal(scrubbed.locale, "ja");
+      assert.equal(scrubbed.sidebarCollapsed, true);
+      assert.equal(scrubbed.splitRatioPercent, 64);
+      assert.equal(scrubbed.idleAutoSaveInterval, "120s");
+      bridge.dispose();
+    } finally {
+      globalThis.localStorage = prevStorage;
+      globalThis.document = prevDoc;
+    }
+  });
+
+  it("falls back transparently to legacy display keys, cleans them on save, and fails closed on scrub quota error", () => {
+    const prevStorage = globalThis.localStorage;
+    const prevDoc = globalThis.document;
+    const map = new Map();
+    let failSetItem = false;
+    globalThis.localStorage = {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => {
+        if (failSetItem) {
+          throw new Error("QuotaExceededError");
+        }
+        map.set(k, String(v));
+      },
+      removeItem: (k) => map.delete(k),
+    };
+    globalThis.document = {
+      documentElement: { dataset: {}, lang: "", style: { setProperty() {} } },
+      querySelector: () => null,
+    };
+    try {
+      // Seed legacy single-key snapshots (pre-M78 format)
+      map.set(
+        DISPLAY_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ theme: "dark", fontSize: "large", sidebarCollapsed: true, splitRatioPercent: 58 })
+      );
+      map.set(
+        GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+        JSON.stringify({ theme: "light", fontSize: "small", locale: "en" })
+      );
+
+      const bridge = new TamaTsuzuraOfflineStoreBridge();
+      const loaded = JSON.parse(bridge.loadDisplaySettings());
+      assert.equal(loaded.synced.theme, "dark");
+      assert.equal(loaded.synced.fontSize, "large");
+      assert.equal(loaded.device.sidebarCollapsed, true);
+      assert.equal(loaded.device.splitRatioPercent, 58);
+
+      // Saving removes the legacy keys and populates separated keys
+      bridge.saveDisplaySettings(JSON.stringify(loaded));
+      assert.equal(map.has(DISPLAY_SETTINGS_STORAGE_KEY), false);
+      assert.equal(map.has(SYNCED_DISPLAY_PREFS_STORAGE_KEY), true);
+      assert.equal(map.has(DEVICE_LAYOUT_PREFS_STORAGE_KEY), true);
+
+      // Simulate quota failure during logout scrub: synced and legacy keys must be removed (fail-closed)
+      map.set(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify({ theme: "dark" }));
+      failSetItem = true;
+      const scrubbed = scrubSyncedDisplaySettingsToGuest();
+      assert.equal(scrubbed.theme, "light");
+      assert.equal(scrubbed.fontSize, "small");
+      assert.equal(scrubbed.locale, "en");
+      assert.equal(scrubbed.sidebarCollapsed, true);
+      assert.equal(map.has(SYNCED_DISPLAY_PREFS_STORAGE_KEY), false);
+      assert.equal(map.has(DISPLAY_SETTINGS_STORAGE_KEY), false);
+      assert.equal(map.has(DEVICE_LAYOUT_PREFS_STORAGE_KEY), true);
+      bridge.dispose();
+    } finally {
+      globalThis.localStorage = prevStorage;
+      globalThis.document = prevDoc;
+    }
   });
 });

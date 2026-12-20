@@ -128,13 +128,18 @@ describe("M55 build-assets pipeline helpers", () => {
         path.join(webSrcDir, "styles", "components", "buttons.css"),
         "@layer components { .tt-btn { min-height: var(--tt-ctrl-h); } }\n".repeat(4)
       );
+      await fs.mkdir(path.join(webSrcDir, "bridge"), { recursive: true });
       await fs.writeFile(path.join(webSrcDir, "editor-entry.js"), "export const editorReady = true;\n");
       await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter {}\n".repeat(4));
+      await fs.writeFile(
+        path.join(webSrcDir, "bridge", "zip-reader.js"),
+        'import { StreamingZipWriter } from "./zip-writer.js";\nexport class ZipImportReader { static used = StreamingZipWriter; }\n'.repeat(2)
+      );
       await fs.writeFile(path.join(webSrcDir, "wasi-shim.js"), "export class BrowserWasiShim {}\n".repeat(4));
       await fs.writeFile(path.join(webSrcDir, "messages.js"), "export function getBootMessages() { return {}; }\n".repeat(4));
       await fs.writeFile(
         path.join(webSrcDir, "browser-bridge.js"),
-        'import { StreamingZipWriter } from "./zip-writer.js";\nexport const ok = Boolean(StreamingZipWriter);\n'
+        'export const loadZipWriter = () => import("./zip-writer.js");\nexport const loadZipReader = () => import("./zip-reader.js");\n'
       );
       await fs.writeFile(
         path.join(webSrcDir, "index.js"),
@@ -207,20 +212,26 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(bridgeBuildCall, "browser-bridge.js must be bundled via esbuild.build()");
       assert.equal(bridgeBuildCall.bundle, true);
       assert.ok(Array.isArray(bridgeBuildCall.plugins) && bridgeBuildCall.plugins.length > 0);
-      // Verify the external-zip-writer plugin externalizes both ./zip-writer.js and ../zip-writer.js
-      let capturedResolver = null;
+      // Verify the external-zip-chunks plugin externalizes both zip-writer.js and zip-reader.js
+      const capturedResolvers = [];
       bridgeBuildCall.plugins[0].setup({
         onResolve(opts, cb) {
-          capturedResolver = { opts, cb };
+          capturedResolvers.push({ opts, cb });
         },
       });
-      assert.ok(capturedResolver, "external-zip-writer plugin must register onResolve");
-      assert.ok(capturedResolver.opts.filter.test("./zip-writer.js"));
-      assert.ok(capturedResolver.opts.filter.test("../zip-writer.js"));
-      assert.equal(capturedResolver.opts.filter.test("./not-zip-writer.js"), false);
-      assert.equal(capturedResolver.opts.filter.test("./bridge/boot-prefetch.js"), false);
-      assert.equal(capturedResolver.opts.filter.test("./bridge/pwa-restore.js"), false);
-      assert.deepEqual(capturedResolver.cb(), { path: "./zip-writer.js", external: true });
+      assert.equal(capturedResolvers.length, 2, "external-zip-chunks plugin must register two onResolve hooks");
+      assert.ok(capturedResolvers[0].opts.filter.test("./zip-writer.js"));
+      assert.ok(capturedResolvers[0].opts.filter.test("../zip-writer.js"));
+      assert.equal(capturedResolvers[0].opts.filter.test("./not-zip-writer.js"), false);
+      assert.deepEqual(capturedResolvers[0].cb(), { path: "./zip-writer.js", external: true });
+      assert.ok(capturedResolvers[1].opts.filter.test("./zip-reader.js"));
+      assert.ok(capturedResolvers[1].opts.filter.test("./bridge/zip-reader.js"));
+      assert.equal(capturedResolvers[1].opts.filter.test("./not-zip-reader.js"), false);
+      assert.equal(capturedResolvers[1].opts.filter.test("./bridge/boot-prefetch.js"), false);
+      assert.deepEqual(capturedResolvers[1].cb(), { path: "./zip-reader.js", external: true });
+
+      const zipReaderBuildCall = buildCalls.find((c) => c.entryPoints[0].endsWith(path.join("bridge", "zip-reader.js")));
+      assert.ok(zipReaderBuildCall, "bridge/zip-reader.js must be bundled as an independent lazy chunk");
 
       // Stale files, symlinks, and obsolete subdirectories purged
       await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css")));
@@ -234,13 +245,17 @@ describe("M55 build-assets pipeline helpers", () => {
       const hashedIndex = res.assetMap["index.js"];
       const hashedBridge = res.assetMap["browser-bridge.js"];
       const hashedZip = res.assetMap["zip-writer.js"];
+      const hashedZipReader = res.assetMap["zip-reader.js"];
       assert.match(hashedWasm, /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/);
       assert.match(hashedStyles, /^styles\.[0-9a-f]{12}\.css$/);
       assert.match(hashedIndex, /^index\.[0-9a-f]{12}\.js$/);
+      assert.match(hashedZipReader, /^zip-reader\.[0-9a-f]{12}\.js$/);
       await fs.access(path.join(distDir, `${hashedWasm}.br`));
       await fs.access(path.join(distDir, `${hashedWasm}.gz`));
       await fs.access(path.join(distDir, `${hashedStyles}.br`));
       await fs.access(path.join(distDir, `${hashedStyles}.gz`));
+      await fs.access(path.join(distDir, `${hashedZipReader}.br`));
+      await fs.access(path.join(distDir, `${hashedZipReader}.gz`));
 
       // index.html and sw.js are NOT pre-compressed and preserve setup.sh markers + M64 preload/modulepreload hints
       await assert.rejects(() => fs.access(path.join(distDir, "index.html.br")));
@@ -257,7 +272,6 @@ describe("M55 build-assets pipeline helpers", () => {
       for (const logicalModule of [
         "index.js",
         "browser-bridge.js",
-        "zip-writer.js",
         "wasi-shim.js",
         "ghc_wasm_jsffi.js",
         "messages.js",
@@ -269,6 +283,17 @@ describe("M55 build-assets pipeline helpers", () => {
           `index.html must include modulepreload for ${logicalModule} (${hashedMod})`
         );
       }
+      // M78 RF-WEB-06: lazy ZIP chunks must NOT be modulepreloaded in initial HTML
+      assert.equal(
+        builtHtml.includes(`<link rel="modulepreload" href="/${hashedZip}">`),
+        false,
+        "zip-writer must be lazy-loaded rather than modulepreloaded"
+      );
+      assert.equal(
+        builtHtml.includes(`<link rel="modulepreload" href="/${hashedZipReader}">`),
+        false,
+        "zip-reader must be lazy-loaded rather than modulepreloaded"
+      );
       assert.ok(builtHtml.includes('<meta name="tamatsuzura-api-base" content="">'));
       assert.ok(builtHtml.includes('<meta name="tamatsuzura-deployed-at" content="">'));
       assert.ok(builtHtml.includes(`<meta name="tamatsuzura-cache-version" content="${res.version}">`));
@@ -278,24 +303,29 @@ describe("M55 build-assets pipeline helpers", () => {
         hashedWasm,
         hashedIndexJs: hashedIndex,
         hashedBrowserBridge: hashedBridge,
-        hashedZipWriter: hashedZip,
         hashedWasiShim: res.assetMap["wasi-shim.js"],
         hashedJsffi: res.assetMap["ghc_wasm_jsffi.js"],
         hashedMessages: res.assetMap["messages.js"],
         hashedEditorBridge: res.assetMap["editor-bridge.js"],
       });
-      assert.equal(preloadSnippet.split("\n").length, 8);
+      assert.equal(preloadSnippet.split("\n").length, 7);
 
+      // Both lazy ZIP chunks MUST remain in SW precache for offline use
       const builtSw = await fs.readFile(path.join(distDir, "sw.js"), "utf8");
       assert.ok(builtSw.includes(`const CACHE_VERSION = "${res.version}";`));
       assert.ok(builtSw.includes('const DEPLOY_BASE_PATH = "";'));
       assert.ok(builtSw.includes('const DEPLOY_TIMESTAMP = "";'));
       assert.ok(builtSw.includes(`./${hashedWasm}`));
       assert.ok(builtSw.includes(`./${hashedIndex}`));
+      assert.ok(builtSw.includes(`./${hashedZip}`), "sw.js must precache lazy zip-writer chunk for offline export");
+      assert.ok(builtSw.includes(`./${hashedZipReader}`), "sw.js must precache lazy zip-reader chunk for offline import");
 
-      // Rewritten imports inside browser-bridge and index.js (including dynamic import for editor-bridge)
+      // Rewritten imports inside browser-bridge, zip-reader, and index.js
       const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");
       assert.ok(builtBridge.includes(`./${hashedZip}`));
+      assert.ok(builtBridge.includes(`./${hashedZipReader}`));
+      const builtZipReader = await fs.readFile(path.join(distDir, hashedZipReader), "utf8");
+      assert.ok(builtZipReader.includes(`./${hashedZip}`));
       const builtIndex = await fs.readFile(path.join(distDir, hashedIndex), "utf8");
       assert.ok(builtIndex.includes(`import { startBootPrefetch } from "./${hashedBridge}";`));
       assert.ok(builtIndex.includes(`./${hashedWasm}`));
@@ -319,7 +349,7 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.deepEqual(await fs.readFile(path.join(distDir, hashedIndex)), firstIndexBytes);
       assert.deepEqual(await fs.readFile(path.join(distDir, `${hashedIndex}.br`)), firstIndexBr);
 
-      // Topological cascade 1: mutating zip-writer cascades zip-writer -> browser-bridge -> index.js -> version
+      // Topological cascade 1: mutating zip-writer cascades zip-writer -> zip-reader -> browser-bridge -> index.js -> version
       // while leaving unrelated assets (styles, wasm, wasi-shim, messages, editor-bridge) unchanged.
       await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter { v = 2; }\n".repeat(4));
       const resZipMut = await buildWebAssets({
@@ -333,6 +363,7 @@ describe("M55 build-assets pipeline helpers", () => {
         esbuild: stubEsbuild,
       });
       assert.notEqual(resZipMut.assetMap["zip-writer.js"], res.assetMap["zip-writer.js"]);
+      assert.notEqual(resZipMut.assetMap["zip-reader.js"], res.assetMap["zip-reader.js"]);
       assert.notEqual(resZipMut.assetMap["browser-bridge.js"], res.assetMap["browser-bridge.js"]);
       assert.notEqual(resZipMut.assetMap["index.js"], res.assetMap["index.js"]);
       assert.notEqual(resZipMut.version, res.version);
@@ -341,8 +372,9 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.equal(resZipMut.assetMap["wasi-shim.js"], res.assetMap["wasi-shim.js"]);
       assert.equal(resZipMut.assetMap["messages.js"], res.assetMap["messages.js"]);
       assert.equal(resZipMut.assetMap["editor-bridge.js"], res.assetMap["editor-bridge.js"]);
-      // Old hashed zip-writer / browser-bridge / index files must have been purged
+      // Old hashed zip-writer / zip-reader / browser-bridge / index files must have been purged
       await assert.rejects(() => fs.access(path.join(distDir, hashedZip)));
+      await assert.rejects(() => fs.access(path.join(distDir, hashedZipReader)));
       await assert.rejects(() => fs.access(path.join(distDir, hashedBridge)));
 
       // Topological cascade 2: mutating wasm updates wasm -> index.js -> version without changing browser-bridge or styles

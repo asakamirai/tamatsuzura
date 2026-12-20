@@ -1,128 +1,43 @@
-// Display settings normalization/FOUC application, split-pane ratio, and bidirectional preview scroll sync.
+// Split-pane ratio math, bidirectional preview scroll sync, vertical wheel bridge, and link click guards.
+// Display preference normalization & DOM attribute sync are delegated to ./display-dom.js.
 
 import {
+  DEFAULT_SPLIT_RATIO_PERCENT,
+  DEVICE_LAYOUT_PREFS_STORAGE_KEY,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
-} from "./db.js";
-
-const LIGHT_THEME_COLOR = "#1f5f99";
-const DARK_THEME_COLOR = "#181f29";
-const SEPIA_THEME_COLOR = "#7a4419";
-const HIGH_CONTRAST_THEME_COLOR = "#000000";
-const VALID_THEMES = new Set(["system", "light", "dark", "sepia", "high-contrast"]);
-const VALID_FONT_SIZES = new Set(["small", "medium", "large", "xlarge"]);
-const VALID_LOCALES = new Set(["auto", "ja", "en"]);
-const MIN_SPLIT_RATIO_PERCENT = 20;
-const MAX_SPLIT_RATIO_PERCENT = 80;
-const DEFAULT_SPLIT_RATIO_PERCENT = 50;
-const EFFECTIVE_DENSITY_MEDIA_QUERY = "(max-width: 600px)";
-let lastAppliedThemeSetting = "system";
-let lastAppliedLayoutDensity = "auto";
-let effectiveDensityBoundWindow = null;
-let effectiveDensityMediaQueryList = null;
-let effectiveDensityChangeHandler = null;
-
-function resolveEffectiveDensity(layoutDensity, isCompactViewport) {
-  if (layoutDensity === "compact") {
-    return "compact";
-  }
-  if (layoutDensity === "standard") {
-    return "standard";
-  }
-  return isCompactViewport ? "compact" : "standard";
-}
-
-function isCompactDensityViewport() {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  try {
-    return Boolean(window.matchMedia(EFFECTIVE_DENSITY_MEDIA_QUERY).matches);
-  } catch (_err) {
-    return false;
-  }
-}
-
-function syncEffectiveDensityAttribute(layoutDensity, isCompactOverride) {
-  const isCompact =
-    typeof isCompactOverride === "boolean" ? isCompactOverride : isCompactDensityViewport();
-  const effective = resolveEffectiveDensity(layoutDensity, isCompact);
-  if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset) {
-    document.documentElement.dataset.effectiveDensity = effective;
-  }
-  return effective;
-}
-
-function detachEffectiveDensityMediaListener() {
-  const prevMq = effectiveDensityMediaQueryList;
-  const prevHandler = effectiveDensityChangeHandler;
-  effectiveDensityBoundWindow = null;
-  effectiveDensityMediaQueryList = null;
-  effectiveDensityChangeHandler = null;
-  if (prevMq && prevHandler) {
-    try {
-      if (typeof prevMq.removeEventListener === "function") {
-        prevMq.removeEventListener("change", prevHandler);
-      } else if (typeof prevMq.removeListener === "function") {
-        prevMq.removeListener(prevHandler);
-      }
-    } catch (_err) {
-      // Ignore detach errors on stale or mocked MediaQueryList instances
-    }
-  }
-}
-
-function ensureEffectiveDensityMediaListener() {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  if (effectiveDensityBoundWindow === window && effectiveDensityChangeHandler) {
-    return true;
-  }
-  detachEffectiveDensityMediaListener();
-  try {
-    const mq = window.matchMedia(EFFECTIVE_DENSITY_MEDIA_QUERY);
-    if (!mq) {
-      return false;
-    }
-    const handler = (ev) => {
-      const matches = ev && typeof ev.matches === "boolean" ? ev.matches : Boolean(mq.matches);
-      syncEffectiveDensityAttribute(lastAppliedLayoutDensity, matches);
-    };
-    if (typeof mq.addEventListener === "function") {
-      mq.addEventListener("change", handler);
-    } else if (typeof mq.addListener === "function") {
-      mq.addListener(handler);
-    } else {
-      return false;
-    }
-    effectiveDensityBoundWindow = window;
-    effectiveDensityMediaQueryList = mq;
-    effectiveDensityChangeHandler = handler;
-    return true;
-  } catch (_err) {
-    return false;
-  }
-}
-
-function resetEffectiveDensityListenerForTest() {
-  detachEffectiveDensityMediaListener();
-  lastAppliedLayoutDensity = "auto";
-}
-
-function clampSplitRatioPercent(raw) {
-  if (typeof raw === "boolean" || raw === null || raw === undefined) {
-    return DEFAULT_SPLIT_RATIO_PERCENT;
-  }
-  if (typeof raw === "string" && raw.trim() === "") {
-    return DEFAULT_SPLIT_RATIO_PERCENT;
-  }
-  const num = Number(raw);
-  if (!Number.isFinite(num)) {
-    return DEFAULT_SPLIT_RATIO_PERCENT;
-  }
-  return Math.min(MAX_SPLIT_RATIO_PERCENT, Math.max(MIN_SPLIT_RATIO_PERCENT, Math.round(num)));
-}
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  MAX_SPLIT_RATIO_PERCENT,
+  MIN_SPLIT_RATIO_PERCENT,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  applyDisplaySettingsToDom,
+  clampSplitRatioPercent,
+  ensureEffectiveDensityMediaListener,
+  getLastAppliedThemeSetting,
+  normalizeDeviceLayoutPrefs,
+  normalizeDisplaySettings,
+  normalizeDisplaySettingsSections,
+  normalizeSyncedDisplayPrefs,
+  readBrowserLocale,
+  readDeviceLayoutPrefsFromStorage,
+  readDisplaySettingsFromStorage,
+  readDisplaySettingsSectionsFromStorage,
+  readGuestDisplaySettingsFromStorage,
+  readGuestDisplaySettingsSectionsFromStorage,
+  readGuestSyncedDisplayPrefsFromStorage,
+  readSyncedDisplayPrefsFromStorage,
+  resetEffectiveDensityListenerForTest,
+  resolveEffectiveDensity,
+  resolveEffectiveLocale,
+  saveDisplaySettingsSectionsToStorage,
+  saveGuestDisplaySettingsToStorage,
+  scrubSyncedDisplaySettingsToGuest,
+  setOnDisplayDomAppliedCallback,
+  syncEffectiveDensityAttribute,
+  updateThemeColorMeta,
+} from "./display-dom.js";
+import { getBridge } from "./namespace.js";
 
 function computeSplitRatioFromPointer(clientX, leftPx, rightPx) {
   if (!Number.isFinite(clientX) || !Number.isFinite(leftPx) || !Number.isFinite(rightPx)) {
@@ -509,223 +424,10 @@ function resetVerticalWheelListenerForTest() {
   verticalWheelListenerAttached = false;
 }
 
-function updateThemeColorMeta(theme) {
-  if (typeof document === "undefined") {
-    return;
-  }
-  let prefersDark = false;
-  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
-    try {
-      prefersDark = Boolean(window.matchMedia("(prefers-color-scheme: dark)").matches);
-    } catch (_err) {
-      prefersDark = false;
-    }
-  }
-  let color = LIGHT_THEME_COLOR;
-  if (theme === "sepia") {
-    color = SEPIA_THEME_COLOR;
-  } else if (theme === "high-contrast") {
-    color = HIGH_CONTRAST_THEME_COLOR;
-  } else if (theme === "dark" || (theme === "system" && prefersDark)) {
-    color = DARK_THEME_COLOR;
-  }
-  let meta = document.querySelector('meta[name="theme-color"]');
-  if (!meta && document.head) {
-    meta = document.createElement("meta");
-    meta.setAttribute("name", "theme-color");
-    document.head.appendChild(meta);
-  }
-  if (meta) {
-    meta.setAttribute("content", color);
-  }
-}
-
-function resolveEffectiveLocale(rawLocale, navigatorLanguages) {
-  if (rawLocale === "en") {
-    return "en";
-  }
-  if (rawLocale === "ja") {
-    return "ja";
-  }
-  let candidates = null;
-  if (Array.isArray(navigatorLanguages)) {
-    candidates = navigatorLanguages;
-  } else if (typeof navigatorLanguages === "string") {
-    candidates = [navigatorLanguages];
-  } else if (
-    typeof navigator !== "undefined" &&
-    (typeof window !== "undefined" || typeof document !== "undefined")
-  ) {
-    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
-      candidates = navigator.languages;
-    } else if (typeof navigator.language === "string" && navigator.language) {
-      candidates = [navigator.language];
-    }
-  }
-  if (candidates) {
-    for (const entry of candidates) {
-      if (typeof entry !== "string") {
-        continue;
-      }
-      const norm = entry.trim().toLowerCase().replace(/_/g, "-");
-      if (norm === "ja" || norm.startsWith("ja-")) {
-        return "ja";
-      }
-      if (norm === "en" || norm.startsWith("en-")) {
-        return "en";
-      }
-    }
-  }
-  return "ja";
-}
-
-function readBrowserLocale(navOverride) {
-  if (navOverride && typeof navOverride === "object") {
-    const langs =
-      Array.isArray(navOverride.languages) && navOverride.languages.length > 0
-        ? navOverride.languages
-        : typeof navOverride.language === "string"
-          ? [navOverride.language]
-          : [];
-    return resolveEffectiveLocale("auto", langs);
-  }
-  return resolveEffectiveLocale("auto");
-}
-
-function normalizeDisplaySettings(raw) {
-  const theme = raw && VALID_THEMES.has(raw.theme)
-    ? raw.theme
-    : "system";
-  const fontSize = raw && VALID_FONT_SIZES.has(raw.fontSize)
-    ? raw.fontSize
-    : "medium";
-  const locale = raw && VALID_LOCALES.has(raw.locale)
-    ? raw.locale
-    : "auto";
-  const fontFamily = raw && (raw.fontFamily === "mono" || raw.fontFamily === "sans" || raw.fontFamily === "serif")
-    ? raw.fontFamily
-    : "mono";
-  const lineHeight = raw && (raw.lineHeight === "tight" || raw.lineHeight === "normal" || raw.lineHeight === "relaxed")
-    ? raw.lineHeight
-    : "normal";
-  const contentWidth = raw && (raw.contentWidth === "full" || raw.contentWidth === "readable")
-    ? raw.contentWidth
-    : "full";
-  const showLineNumbers = !(raw && raw.showLineNumbers === false);
-  const lineWrapping = !(raw && raw.lineWrapping === false);
-  const typewriterScroll = Boolean(raw && raw.typewriterScroll === true);
-  const layoutDensity = raw && (raw.layoutDensity === "auto" || raw.layoutDensity === "standard" || raw.layoutDensity === "compact")
-    ? raw.layoutDensity
-    : "auto";
-  const mdHelperCollapsed = Boolean(raw && raw.mdHelperCollapsed === true);
-  const extQuickBarMode = raw && (raw.extQuickBarMode === "auto" || raw.extQuickBarMode === "expanded" || raw.extQuickBarMode === "collapsed")
-    ? raw.extQuickBarMode
-    : "auto";
-  const mobileToolbarPosition = raw && (raw.mobileToolbarPosition === "top" || raw.mobileToolbarPosition === "bottom-right" || raw.mobileToolbarPosition === "bottom-left")
-    ? raw.mobileToolbarPosition
-    : "top";
-  const showInvisibles = Boolean(raw && raw.showInvisibles === true);
-  const sidebarCollapsed = Boolean(raw && raw.sidebarCollapsed === true);
-  const splitRatioPercent = clampSplitRatioPercent(raw && raw.splitRatioPercent);
-  const scrollSyncEnabled = !(raw && raw.scrollSyncEnabled === false);
-  const previewWritingDirection =
-    raw && (raw.previewWritingDirection === "horizontal" || raw.previewWritingDirection === "vertical")
-      ? raw.previewWritingDirection
-      : "horizontal";
-  const syncDisplaySettings = !(raw && raw.syncDisplaySettings === false);
-  const rememberDocViewMode = !(raw && raw.rememberDocViewMode === false);
-  const markdownGfmBreaks = Boolean(raw && raw.markdownGfmBreaks === true);
-  const verticalParagraphIndent = Boolean(raw && raw.verticalParagraphIndent === true);
-  const rawReadingSpeed = raw && typeof raw.readingSpeedCpm === "number" && Number.isFinite(raw.readingSpeedCpm)
-    ? Math.round(raw.readingSpeedCpm)
-    : 500;
-  const readingSpeedCpm = Math.min(1200, Math.max(200, rawReadingSpeed));
-  const rawExport = raw && typeof raw.lastExportOptions === "object" && raw.lastExportOptions !== null
-    ? raw.lastExportOptions
-    : null;
-  const validExportTargets = new Set(["original", "html", "narou", "kakuyomu", "aozora", "plain_no_bouten"]);
-  const validBoutenOpts = new Set(["preset", "kakuyomu", "ruby_dots", "aozora_note", "strip"]);
-  const validHtmlBouten = new Set(["css", "ruby_dots", "strip"]);
-  const lastExportOptions = {
-    target: rawExport && validExportTargets.has(rawExport.target) ? rawExport.target : "html",
-    boutenOption: rawExport && validBoutenOpts.has(rawExport.boutenOption) ? rawExport.boutenOption : "preset",
-    htmlBoutenStyle: rawExport && validHtmlBouten.has(rawExport.htmlBoutenStyle) ? rawExport.htmlBoutenStyle : "css",
-    htmlWritingDirection: rawExport && rawExport.htmlWritingDirection === "vertical" ? "vertical" : "horizontal",
-    stripMarkdown: Boolean(rawExport && rawExport.stripMarkdown === true),
-  };
-  const validIdleAutoSave = new Set(["off", "30s", "60s", "120s"]);
-  const idleAutoSaveInterval =
-    raw && validIdleAutoSave.has(raw.idleAutoSaveInterval)
-      ? raw.idleAutoSaveInterval
-      : "off";
-  return {
-    theme,
-    fontSize,
-    fontFamily,
-    lineHeight,
-    contentWidth,
-    showLineNumbers,
-    lineWrapping,
-    typewriterScroll,
-    layoutDensity,
-    mdHelperCollapsed,
-    extQuickBarMode,
-    mobileToolbarPosition,
-    showInvisibles,
-    sidebarCollapsed,
-    splitRatioPercent,
-    scrollSyncEnabled,
-    previewWritingDirection,
-    syncDisplaySettings,
-    rememberDocViewMode,
-    markdownGfmBreaks,
-    verticalParagraphIndent,
-    readingSpeedCpm,
-    lastExportOptions,
-    idleAutoSaveInterval,
-    locale,
-  };
-}
-
-function applyDisplaySettingsToDom(settings) {
-  if (typeof document === "undefined" || !document.documentElement) {
-    return;
-  }
-  const normalized = normalizeDisplaySettings(settings);
-  lastAppliedThemeSetting = normalized.theme;
-  document.documentElement.dataset.theme = normalized.theme;
-  document.documentElement.dataset.fontSize = normalized.fontSize;
-  document.documentElement.dataset.locale = normalized.locale;
-  document.documentElement.lang = resolveEffectiveLocale(normalized.locale);
-  document.documentElement.dataset.fontFamily = normalized.fontFamily;
-  document.documentElement.dataset.lineHeight = normalized.lineHeight;
-  document.documentElement.dataset.contentWidth = normalized.contentWidth;
-  document.documentElement.dataset.lineNumbers = normalized.showLineNumbers ? "true" : "false";
-  document.documentElement.dataset.lineWrap = normalized.lineWrapping ? "true" : "false";
-  document.documentElement.dataset.typewriterScroll = normalized.typewriterScroll ? "true" : "false";
-  lastAppliedLayoutDensity = normalized.layoutDensity;
-  document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
-  syncEffectiveDensityAttribute(normalized.layoutDensity);
-  ensureEffectiveDensityMediaListener();
-  document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
-  document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
-  document.documentElement.dataset.sidebarCollapsed = normalized.sidebarCollapsed ? "true" : "false";
-  document.documentElement.dataset.scrollSync = normalized.scrollSyncEnabled ? "true" : "false";
-  document.documentElement.dataset.previewWriting = normalized.previewWritingDirection;
-  document.documentElement.dataset.verticalIndent = normalized.verticalParagraphIndent ? "true" : "false";
-  if (document.documentElement.style && typeof document.documentElement.style.setProperty === "function") {
-    document.documentElement.style.setProperty("--tt-split-ratio", String(normalized.splitRatioPercent));
-  }
-  syncVerticalWheelListener(normalized.previewWritingDirection === "vertical");
-  invalidatePreviewBlockCache();
-  updateThemeColorMeta(normalized.theme);
-}
-
 // Classify a click on an internal SPA document anchor (`a.tt-doc-select-btn[href]`,
 // `a.tt-md-internal-link[href]`, or `a.tt-md-wikilink-resolved[href]`):
 // - "spa": unmodified primary click -> prevent full-page navigation so Miso handles SPA open
 // - "native": modified or non-primary click -> let browser open new tab/window and stop propagation
-//   so Miso's body delegator does not fire RequestOpenDocument / OpenInternalDocumentLink in the source tab
 // - "ignore": already prevented or explicit target/download link -> do not interfere
 function classifyDocumentLinkClick(event, anchor) {
   if (!event || !anchor || event.defaultPrevented) {
@@ -902,7 +604,6 @@ function handlePreviewAnchorClick(event) {
   }
   const targetId = extractPreviewAnchorTargetId(anchor.getAttribute("href"));
   if (!targetId || typeof document === "undefined") {
-    // Prevent empty "#" fragment clicks from mutating window.location.hash / History.
     if (typeof event.preventDefault === "function") {
       event.preventDefault();
     }
@@ -919,12 +620,9 @@ function handlePreviewAnchorClick(event) {
         previewScope.contains(existingNode))
   );
   if (existsInPreview) {
-    // Target heading is already rendered: bump seq to cancel any pending delayed jump and
-    // allow native browser fragment scroll + #tt-md-h-... hash update (M25 behavior).
     previewAnchorJumpSeq += 1;
     return;
   }
-  // Target heading is not currently in preview DOM: prevent native broken-hash navigation.
   if (typeof event.preventDefault === "function") {
     event.preventDefault();
   }
@@ -954,7 +652,7 @@ function handlePreviewBlockClick(event) {
   if (lineNo === null) {
     return;
   }
-  const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+  const editor = getBridge("editor");
   if (editor && typeof editor.jumpToSourceLine === "function") {
     editor.jumpToSourceLine(lineNo, true);
   }
@@ -976,6 +674,11 @@ function invalidatePreviewBlockCache(previewPane = null) {
   }
   previewBlockCacheEpoch += 1;
 }
+
+setOnDisplayDomAppliedCallback((sections) => {
+  syncVerticalWheelListener(sections.synced.previewWritingDirection === "vertical");
+  invalidatePreviewBlockCache();
+});
 
 function isSplitScrollSyncActive() {
   if (typeof document === "undefined" || typeof window === "undefined") {
@@ -1100,7 +803,7 @@ function scheduleEditorToPreviewScrollSync() {
     if (!isSplitScrollSyncActive()) {
       return;
     }
-    const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    const editor = getBridge("editor");
     if (!editor || typeof editor.getTopVisibleLineInfo !== "function") {
       return;
     }
@@ -1150,7 +853,7 @@ function schedulePreviewToEditorScrollSync(previewPane) {
     if (!previewScrollSyncGuard.shouldAccept("preview", previewPane.scrollTop)) {
       return;
     }
-    const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    const editor = getBridge("editor");
     if (
       !editor ||
       typeof editor.getTopVisibleLineInfo !== "function" ||
@@ -1205,7 +908,7 @@ function applySplitRatioVisual(resizerEl, ratio) {
 
 function emitSplitRatioChanged(ratio) {
   const clamped = clampSplitRatioPercent(ratio);
-  const editor = typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+  const editor = getBridge("editor");
   if (editor && typeof editor.emit === "function") {
     editor.emit({ type: "splitRatioChanged", ratio: clamped });
   }
@@ -1228,80 +931,16 @@ function handleDocumentListLinkClick(event) {
   }
 }
 
-
-function readDisplaySettingsFromStorage() {
-  const fallback = normalizeDisplaySettings(null);
-  try {
-    if (typeof localStorage === "undefined") {
-      return fallback;
-    }
-    const raw = localStorage.getItem(DISPLAY_SETTINGS_STORAGE_KEY);
-    if (!raw) {
-      return fallback;
-    }
-    return normalizeDisplaySettings(JSON.parse(raw));
-  } catch (_err) {
-    return fallback;
-  }
-}
-
-function readGuestDisplaySettingsFromStorage() {
-  const fallback = normalizeDisplaySettings(null);
-  try {
-    if (typeof localStorage === "undefined") {
-      return fallback;
-    }
-    const raw = localStorage.getItem(GUEST_DISPLAY_SETTINGS_STORAGE_KEY);
-    if (!raw) {
-      return fallback;
-    }
-    return normalizeDisplaySettings(JSON.parse(raw));
-  } catch (_err) {
-    return fallback;
-  }
-}
-
-function scrubSyncedDisplaySettingsToGuest() {
-  const current = readDisplaySettingsFromStorage();
-  const guest = readGuestDisplaySettingsFromStorage();
-  // Preserve the device-local layout/behavior settings while restoring the 12 synced fields
-  // to the unauthenticated guest baseline so User A's display overrides never leak after logout.
-  const scrubbed = normalizeDisplaySettings({
-    ...guest,
-    layoutDensity: current.layoutDensity,
-    mdHelperCollapsed: current.mdHelperCollapsed,
-    extQuickBarMode: current.extQuickBarMode,
-    mobileToolbarPosition: current.mobileToolbarPosition,
-    sidebarCollapsed: current.sidebarCollapsed,
-    splitRatioPercent: current.splitRatioPercent,
-    syncDisplaySettings: current.syncDisplaySettings,
-    rememberDocViewMode: current.rememberDocViewMode,
-    markdownGfmBreaks: current.markdownGfmBreaks,
-    verticalParagraphIndent: current.verticalParagraphIndent,
-    readingSpeedCpm: current.readingSpeedCpm,
-    lastExportOptions: current.lastExportOptions,
-    idleAutoSaveInterval: current.idleAutoSaveInterval,
-  });
-  applyDisplaySettingsToDom(scrubbed);
-  try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(DISPLAY_SETTINGS_STORAGE_KEY, JSON.stringify(scrubbed));
-    }
-  } catch (_err) {
-    // Ignore storage write errors during logout cleanup
-  }
-  return scrubbed;
-}
-
-function getLastAppliedThemeSetting() {
-  return lastAppliedThemeSetting;
-}
-
 export {
   DEFAULT_SPLIT_RATIO_PERCENT,
+  DEVICE_LAYOUT_PREFS_STORAGE_KEY,
+  DISPLAY_SETTINGS_STORAGE_KEY,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
+  GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   applyDisplaySettingsToDom,
   applySplitRatioVisual,
   clampSplitRatioPercent,
@@ -1326,15 +965,25 @@ export {
   isInsideScrollableHorizontalIsland,
   isSplitScrollSyncActive,
   isVerticalWheelListenerAttached,
+  normalizeDeviceLayoutPrefs,
   normalizeDisplaySettings,
+  normalizeDisplaySettingsSections,
+  normalizeSyncedDisplayPrefs,
   previewScrollSyncGuard,
   readBrowserLocale,
+  readDeviceLayoutPrefsFromStorage,
   readDisplaySettingsFromStorage,
+  readDisplaySettingsSectionsFromStorage,
   readGuestDisplaySettingsFromStorage,
+  readGuestDisplaySettingsSectionsFromStorage,
+  readGuestSyncedDisplayPrefsFromStorage,
+  readSyncedDisplayPrefsFromStorage,
   resetEffectiveDensityListenerForTest,
   resetVerticalWheelListenerForTest,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
+  saveDisplaySettingsSectionsToStorage,
+  saveGuestDisplaySettingsToStorage,
   scheduleEditorToPreviewScrollSync,
   schedulePreviewToEditorScrollSync,
   scrollPreviewToAnchorById,

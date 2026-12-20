@@ -379,7 +379,8 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , OfflineStore(..)
     , coarsePointerSub
     , idleAutoSaveIntervalMs
@@ -879,15 +880,16 @@ updateClient rawEnv action = do
             when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
                     && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
                 modify (\ s -> s { viewCache = s.viewCache { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1 } })
-            let isUserPrefsLoadAction :: Bool
-                isUserPrefsLoadAction = case action of
+            let isUserLocalOrPrefsLoadAction :: Bool
+                isUserLocalOrPrefsLoadAction = case action of
                     UserExtensionPrefsLoaded{} -> True
+                    RecentDocIdsLoaded{}       -> True
+                    CachedTemplatesLoaded{}    -> True
                     _                          -> False
             when (sameAuthSession
-                    && not isUserPrefsLoadAction
+                    && not isUserLocalOrPrefsLoadAction
                     && stAfterDocCheck.quickPalette.recentDocIds /= st0.quickPalette.recentDocIds
-                    && stAfterDocCheck.prefsSync.prefsLocalLoaded
-                    && not stAfterDocCheck.prefsSync.prefsLocalLoading) $
+                    && stAfterDocCheck.quickPalette.localRecentLoaded) $
                 UpdatePrefs.persistLocalRecentDocIds env
             stAfter <- get
             case action of
@@ -921,7 +923,7 @@ updateClient rawEnv action = do
                     let nextIdleSeq :: Int
                         nextIdleSeq = stAfterIdle.draftCenter.idleAutoSaveSeq + 1
                     modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
-                    case (idleAutoSaveIntervalMs stAfterIdle.displaySettings.idleAutoSaveInterval, stAfterIdle.selectedDocument) of
+                    case (idleAutoSaveIntervalMs stAfterIdle.displaySettings.device.idleAutoSaveInterval, stAfterIdle.selectedDocument) of
                         (Just delayVal, Just doc)
                             | isJust (currentUserProfile stAfterIdle)
                                 && not stAfterIdle.isLoggingOut
@@ -960,7 +962,7 @@ updateClient rawEnv action = do
                         && not stFinal0.toolbarMenuOpen
                         && not stFinal0.zenModeActive
                         && not (stFinal0.isNarrowViewport && stFinal0.mobilePane == PaneEditor)
-                        && not (not stFinal0.isNarrowViewport && stFinal0.displaySettings.sidebarCollapsed)
+                        && not (not stFinal0.isNarrowViewport && stFinal0.displaySettings.device.sidebarCollapsed)
                         && any (\ sm -> sm.id == openId && not (isSummaryTrashed sm)) stFinal0.documentSummaries
         unless keepDocRowMenu $
             modify (\ s -> s { openDocRowMenuId = Nothing })
@@ -1516,6 +1518,10 @@ updateClientCore env action = case action of
         UpdateEditor.handleExecutePaletteMacroSlot dispatch a1
     UserExtensionPrefsLoaded a1 a2 a3 a4 ->
         UpdateEditor.handleUserExtensionPrefsLoaded env a1 a2 a3 a4
+    CachedTemplatesLoaded a1 a2 a3 ->
+        UpdateEditor.handleCachedTemplatesLoaded env a1 a2 a3
+    RecentDocIdsLoaded a1 a2 a3 ->
+        UpdateEditor.handleRecentDocIdsLoaded env a1 a2 a3
     BackupZipAct sub ->
         UpdateBackup.handleBackupZipAction env sub
     MultiImportFinished a1 a2 ->

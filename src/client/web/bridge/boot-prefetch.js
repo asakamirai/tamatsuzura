@@ -4,16 +4,18 @@
 // one-shot consumption with immediate discard on 401, user mismatch, or stale session.
 
 import {
+  DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
+  DEFAULT_BOOT_PREFETCH_TTL_MS,
+  SHARE_TOKEN_PATTERN,
+} from "./constants.js";
+import {
   isPwaStandaloneMode,
   isValidPwaDocId,
   normalizePwaAppBasePath,
   readPwaLastOpenedDocRecordForPrefetch,
 } from "./pwa-restore.js";
 
-export const DEFAULT_BOOT_PREFETCH_TIMEOUT_MS = 30000;
-export const DEFAULT_BOOT_PREFETCH_TTL_MS = 15000;
-
-const SHARE_TOKEN_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
+export { DEFAULT_BOOT_PREFETCH_TIMEOUT_MS, DEFAULT_BOOT_PREFETCH_TTL_MS };
 
 function isDisallowedPathChar(ch) {
   const code = ch.charCodeAt(0);
@@ -517,9 +519,21 @@ export function startBootPrefetch(options = {}) {
   const nav = options.nav !== undefined ? options.nav : typeof navigator !== "undefined" ? navigator : null;
   const g = options.globalObj !== undefined ? options.globalObj : typeof globalThis !== "undefined" ? globalThis : null;
 
-  if (g && g.__tamatsuzuraBootPrefetch && typeof g.__tamatsuzuraBootPrefetch.discardAll === "function") {
-    g.__tamatsuzuraBootPrefetch.discardAll();
-    g.__tamatsuzuraBootPrefetch = null;
+  const getNs = (obj) => {
+    if (!obj || typeof obj !== "object") {
+      return null;
+    }
+    if (!obj.__tamatsuzura || typeof obj.__tamatsuzura !== "object" || Array.isArray(obj.__tamatsuzura)) {
+      obj.__tamatsuzura = { config: {} };
+    } else if (!obj.__tamatsuzura.config || typeof obj.__tamatsuzura.config !== "object") {
+      obj.__tamatsuzura.config = {};
+    }
+    return obj.__tamatsuzura;
+  };
+  const existingPrefetch = g && g.__tamatsuzura ? g.__tamatsuzura.bootPrefetch : null;
+  if (existingPrefetch && typeof existingPrefetch.discardAll === "function") {
+    existingPrefetch.discardAll();
+    g.__tamatsuzura.bootPrefetch = null;
   }
 
   const locationPathname =
@@ -534,24 +548,31 @@ export function startBootPrefetch(options = {}) {
       : win && win.location && typeof win.location.origin === "string"
         ? win.location.origin
         : "";
+  const cfg = g && g.__tamatsuzura && g.__tamatsuzura.config ? g.__tamatsuzura.config : null;
   const configuredAppBase =
     typeof options.configuredAppBase === "string"
       ? options.configuredAppBase
-      : g && typeof g.__TAMATSUZURA_APP_BASE__ === "string"
-        ? g.__TAMATSUZURA_APP_BASE__
-        : readMetaContent(doc, "tamatsuzura-app-base");
+      : cfg && typeof cfg.appBase === "string"
+        ? cfg.appBase
+        : g && typeof g.__TAMATSUZURA_APP_BASE__ === "string"
+          ? g.__TAMATSUZURA_APP_BASE__
+          : readMetaContent(doc, "tamatsuzura-app-base");
   const derivedAppBase =
     typeof options.derivedAppBase === "string"
       ? options.derivedAppBase
-      : g && typeof g.__TAMATSUZURA_DERIVED_APP_BASE__ === "string"
-        ? g.__TAMATSUZURA_DERIVED_APP_BASE__
-        : "";
+      : cfg && typeof cfg.derivedAppBase === "string"
+        ? cfg.derivedAppBase
+        : g && typeof g.__TAMATSUZURA_DERIVED_APP_BASE__ === "string"
+          ? g.__TAMATSUZURA_DERIVED_APP_BASE__
+          : "";
   const configuredApiBase =
     typeof options.configuredApiBase === "string"
       ? options.configuredApiBase
-      : g && typeof g.__TAMATSUZURA_API_BASE__ === "string"
-        ? g.__TAMATSUZURA_API_BASE__
-        : readMetaContent(doc, "tamatsuzura-api-base");
+      : cfg && typeof cfg.apiBase === "string"
+        ? cfg.apiBase
+        : g && typeof g.__TAMATSUZURA_API_BASE__ === "string"
+          ? g.__TAMATSUZURA_API_BASE__
+          : readMetaContent(doc, "tamatsuzura-api-base");
   const isOnline =
     typeof options.isOnline === "boolean"
       ? options.isOnline
@@ -600,7 +621,10 @@ export function startBootPrefetch(options = {}) {
   });
 
   if (g) {
-    g.__tamatsuzuraBootPrefetch = controller;
+    const ns = getNs(g);
+    if (ns) {
+      ns.bootPrefetch = controller;
+    }
   }
   return { started: true, skipReason: null, target, controller };
 }

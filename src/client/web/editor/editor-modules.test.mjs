@@ -6,6 +6,9 @@ import { fileURLToPath } from "node:url";
 import { commandDispatchMethods } from "./commands.js";
 import { shortcutMethods } from "./shortcuts.js";
 import { buildDispatchMap } from "../shortcut-keymap.js";
+import { TamaTsuzuraUiBridge } from "../bridge/ui-bridge.js";
+import { getBridge, setBridge } from "../bridge/namespace.js";
+import "../editor-entry.js";
 
 const EDITOR_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.dirname(EDITOR_DIR);
@@ -153,13 +156,19 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       "flushPendingBeforeShortcutEmit must flush pending throttled cursorMoved"
     );
 
-    // M65 Phase 2: pending jump line before mount, scrollActivePreviewMatch, and ModePreview search shortcuts
+    // M65 Phase 2 + M78 RF-WEB-04: pending jump line before mount, scrollActivePreviewMatch (delegated to ui-bridge), and ModePreview search shortcuts
     assert.ok(entrySrc.includes("this.pendingJumpLine"), "editor-entry must handle pendingJumpLine on mount");
     assert.ok(entrySrc.includes("isPreviewVisibleForSearch"), "editor-entry must detect visible preview pane for search");
     const commandsSrc = fs.readFileSync(path.join(EDITOR_DIR, "commands.js"), "utf8");
-    assert.ok(commandsSrc.includes("scrollActivePreviewMatch"), "commands.js must implement scrollActivePreviewMatch");
-    assert.ok(commandsSrc.includes('[data-preview-match-active="true"]'), "scrollActivePreviewMatch must target active mark");
+    const uiBridgeSrc = fs.readFileSync(path.join(WEB_DIR, "bridge", "ui-bridge.js"), "utf8");
+    assert.ok(commandsSrc.includes("scrollActivePreviewMatch"), "commands.js must delegate scrollActivePreviewMatch");
+    assert.ok(uiBridgeSrc.includes("scrollActivePreviewMatch"), "bridge/ui-bridge.js must implement scrollActivePreviewMatch");
+    assert.ok(uiBridgeSrc.includes('[data-preview-match-active="true"]'), "ui-bridge scrollActivePreviewMatch must target active mark");
     assert.ok(shortcutsSrc.includes("previewFindStep"), "shortcuts.js must emit previewFindStep in ModePreview");
+    // M78 RF-WEB-06: builtin shortcuts use unified builtinShortcut protocol and fold_all/unfold_all execute directly in CM6
+    assert.ok(shortcutsSrc.includes('type: "builtinShortcut"'), "shortcuts.js must emit unified builtinShortcut events");
+    assert.ok(shortcutsSrc.includes("foldAll(this.view)"), "shortcuts.js must execute fold_all directly in CodeMirror");
+    assert.ok(shortcutsSrc.includes("unfoldAll(this.view)"), "shortcuts.js must execute unfold_all directly in CodeMirror");
   });
 
   it("dispatches ModePreview search Enter, F3/Shift+F3, Escape, and Ctrl+F selection even when CodeMirror view stays mounted (M65 Phase 2)", () => {
@@ -355,7 +364,7 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
     const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
     const prevRaf = Object.getOwnPropertyDescriptor(globalThis, "requestAnimationFrame");
     const prevCaf = Object.getOwnPropertyDescriptor(globalThis, "cancelAnimationFrame");
-    const prevBridge = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraPreviewBridge");
+    const prevNs = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzura");
     try {
       let focused = false;
       let selRange = null;
@@ -413,15 +422,13 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
           rafQueue.delete(id);
         },
       });
-      Object.defineProperty(globalThis, "__tamatsuzuraPreviewBridge", {
-        configurable: true,
-        value: {
-          suppressScrollSync() {
-            suppressCalls += 1;
-          },
-          scrollToAnchor(anchorId) {
-            anchorCalls.push(anchorId);
-          },
+      setBridge("ui", new TamaTsuzuraUiBridge());
+      setBridge("preview", {
+        suppressScrollSync() {
+          suppressCalls += 1;
+        },
+        scrollToAnchor(anchorId) {
+          anchorCalls.push(anchorId);
         },
       });
 
@@ -438,8 +445,6 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       const ctx = Object.assign(Object.create(commandDispatchMethods), {
         view: null,
         pendingJumpLine: null,
-        previewScrollRafOuter: 0,
-        previewScrollRafInner: 0,
       });
 
       // 1. focusCommandPaletteInput focuses and puts caret at end of ":" (index 1, 1)
@@ -465,54 +470,42 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
 
       // 4. M70 Phase 1: focusCommandPaletteInput, focusMacroRepeatInput & fromModal focus yield on touch guard,
       //    while standard editor focus (e.g. New Document / Import) still runs!
-      const prevModalFocus = Object.getOwnPropertyDescriptor(globalThis, "__tamatsuzuraModalFocus");
-      try {
-        focused = false;
-        let macroFocused = false;
-        let editorFocused = 0;
-        const origGetById = globalThis.document.getElementById;
-        globalThis.document.getElementById = (id) => {
-          if (id === "tt-macro-repeat-count-input") {
-            return { disabled: false, focus() { macroFocused = true; }, select() {} };
-          }
-          return origGetById(id);
-        };
-        globalThis.document.querySelector = () => null;
-        ctx.view = {
-          dom: { offsetParent: {} },
-          focus() {
-            editorFocused += 1;
-          },
-        };
-        ctx.currentDocId = "doc-1";
-        ctx.currentReadOnly = false;
-        ctx.cancelPendingFocusRetry = () => {};
-        Object.defineProperty(globalThis, "__tamatsuzuraModalFocus", {
-          configurable: true,
-          value: {
-            isTouchTextFocusSuppressed: () => true,
-            isLastInteractionTouch: () => true,
-          },
-        });
-        ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
-        ctx.dispatchCommand(JSON.stringify({ type: "focusMacroRepeatInput" }));
-        ctx.dispatchCommand(JSON.stringify({ type: "focus", fromModal: true }));
-        flushRafs();
-        assert.equal(focused, false);
-        assert.equal(macroFocused, false);
-        assert.equal(editorFocused, 0);
-
-        // Non-modal explicit CmdFocus still focuses editor even after touch tap (e.g. New Document)
-        ctx.dispatchCommand(JSON.stringify({ type: "focus" }));
-        flushRafs();
-        assert.equal(editorFocused, 1);
-      } finally {
-        if (prevModalFocus) {
-          Object.defineProperty(globalThis, "__tamatsuzuraModalFocus", prevModalFocus);
-        } else {
-          delete globalThis.__tamatsuzuraModalFocus;
+      focused = false;
+      let macroFocused = false;
+      let editorFocused = 0;
+      const origGetById = globalThis.document.getElementById;
+      globalThis.document.getElementById = (id) => {
+        if (id === "tt-macro-repeat-count-input") {
+          return { disabled: false, focus() { macroFocused = true; }, select() {} };
         }
-      }
+        return origGetById(id);
+      };
+      globalThis.document.querySelector = () => null;
+      ctx.view = {
+        dom: { offsetParent: {} },
+        focus() {
+          editorFocused += 1;
+        },
+      };
+      ctx.currentDocId = "doc-1";
+      ctx.currentReadOnly = false;
+      ctx.cancelPendingFocusRetry = () => {};
+      setBridge("modalFocus", {
+        isTouchTextFocusSuppressed: () => true,
+        isLastInteractionTouch: () => true,
+      });
+      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+      ctx.dispatchCommand(JSON.stringify({ type: "focusMacroRepeatInput" }));
+      ctx.dispatchCommand(JSON.stringify({ type: "focus", fromModal: true }));
+      flushRafs();
+      assert.equal(focused, false);
+      assert.equal(macroFocused, false);
+      assert.equal(editorFocused, 0);
+
+      // Non-modal explicit CmdFocus still focuses editor even after touch tap (e.g. New Document)
+      ctx.dispatchCommand(JSON.stringify({ type: "focus" }));
+      flushRafs();
+      assert.equal(editorFocused, 1);
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);
@@ -529,11 +522,101 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       } else {
         delete globalThis.cancelAnimationFrame;
       }
-      if (prevBridge) {
-        Object.defineProperty(globalThis, "__tamatsuzuraPreviewBridge", prevBridge);
+      if (prevNs) {
+        Object.defineProperty(globalThis, "__tamatsuzura", prevNs);
       } else {
-        delete globalThis.__tamatsuzuraPreviewBridge;
+        delete globalThis.__tamatsuzura;
       }
+    }
+  });
+
+  it("emits unified builtinShortcut events for standard shortcuts and executes fold_all/unfold_all directly without Wasm round-trip (M78 RF-WEB-06)", () => {
+    const prevDoc = Object.getOwnPropertyDescriptor(globalThis, "document");
+    try {
+      Object.defineProperty(globalThis, "document", {
+        configurable: true,
+        value: {
+          querySelector: (sel) => {
+            if (sel === ".tt-editor-shell") return { offsetParent: {} };
+            if (sel === ".tt-app:not(.tt-app-auth)") return {};
+            return null;
+          },
+        },
+      });
+      const emitted = [];
+      let flushed = 0;
+      const mgr = Object.assign(Object.create(shortcutMethods), {
+        view: null,
+        activeSearch: null,
+        isRecordingShortcut: false,
+        currentReadOnly: false,
+        shortcutDispatchMap: buildDispatchMap([
+          { target: "builtin:save", chord: "Mod+S" },
+          { target: "builtin:command_palette", chord: "Mod+Shift+P" },
+          { target: "builtin:quick_switcher", chord: "Mod+K" },
+          { target: "builtin:macro_toggle_record", chord: "Alt+Shift+R" },
+          { target: "builtin:toggle_zen_mode", chord: "Alt+Shift+Z" },
+        ]),
+        isEditorVisibleForSearch: () => true,
+        isPreviewVisibleForSearch: () => false,
+        isEditorEditableForShortcuts: () => true,
+        flushPendingBeforeShortcutEmit: () => { flushed += 1; },
+        emit: (ev) => emitted.push(ev),
+      });
+      const mkEvt = (props) => ({
+        key: "",
+        code: "",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 0,
+        target: { id: "", tagName: "DIV", closest: () => null },
+        preventDefault() {},
+        stopPropagation() {},
+        ...props,
+      });
+
+      mgr.handleGlobalKeyDown(mkEvt({ key: "s", code: "KeyS", ctrlKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "save" });
+      assert.equal(flushed, 1);
+
+      mgr.handleGlobalKeyDown(mkEvt({ key: "P", code: "KeyP", ctrlKey: true, shiftKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "command_palette" });
+
+      mgr.handleGlobalKeyDown(mkEvt({ key: "k", code: "KeyK", ctrlKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "quick_switcher" });
+
+      mgr.handleGlobalKeyDown(mkEvt({ key: "R", code: "KeyR", altKey: true, shiftKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "macro_toggle_record" });
+
+      mgr.handleGlobalKeyDown(mkEvt({ key: "Z", code: "KeyZ", altKey: true, shiftKey: true }));
+      assert.deepEqual(emitted.at(-1), { type: "builtinShortcut", shortcutId: "toggle_zen_mode" });
+    } finally {
+      if (prevDoc) {
+        Object.defineProperty(globalThis, "document", prevDoc);
+      } else {
+        delete globalThis.document;
+      }
+    }
+  });
+
+  it("resetEditor cancels pending preview scroll on the UI bridge", () => {
+    const prevUi = getBridge("ui");
+    let cancelCalls = 0;
+    setBridge("ui", {
+      cancelPendingPreviewScroll() {
+        cancelCalls += 1;
+      },
+    });
+    try {
+      const editorMgr = getBridge("editor");
+      assert.ok(editorMgr && typeof editorMgr.resetEditor === "function");
+      editorMgr.resetEditor();
+      assert.equal(cancelCalls, 1);
+    } finally {
+      setBridge("ui", prevUi || null);
     }
   });
 });

@@ -91,6 +91,8 @@ import           TamaTsuzura.Client.App
     , DraftCenterState(..)
     , WritingStatsState(..)
     , PrefsSyncState(..)
+    , QuickPaletteState(..)
+    , WorkspaceLoadState(..)
     , ExtensionRuntimeState(..)
     , ExportModalAction(..)
     , MacroAction(..)
@@ -141,7 +143,9 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -173,7 +177,9 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeStoreWriteJson
     , decodeSyncConflictListJson
     , decodeTabSyncEventJson
+    , defaultDeviceLayoutPrefs
     , defaultDisplaySettings
+    , defaultSyncedDisplayPrefs
     , defaultUserExtensionPrefs
     , encodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -2355,18 +2361,22 @@ spec = do
             putCursorsReq.url `shouldBe` "/api/auth/preferences/cursors"
             lookup csrfHeaderName putCursorsReq.headers `shouldBe` Just (toText csrf)
 
-            -- 2. DisplaySettings 11-synced vs 7-device-local separation
+            -- 2. DisplaySettings 12-synced vs 13-device-local separation
             let customDeviceLocal :: DisplaySettings
                 customDeviceLocal = defaultDisplaySettings
-                    { theme                 = ThemeLight
-                    , fontFamily            = FontFamilyMono
-                    , layoutDensity         = DensityCompact
-                    , mdHelperCollapsed     = True
-                    , extQuickBarMode       = ExtQuickBarCollapsed
-                    , mobileToolbarPosition = ToolbarBottomLeft
-                    , sidebarCollapsed      = True
-                    , splitRatioPercent     = 64
-                    , syncDisplaySettings   = False
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme      = ThemeLight
+                        , fontFamily = FontFamilyMono
+                        }
+                    , device = defaultDeviceLayoutPrefs
+                        { layoutDensity         = DensityCompact
+                        , mdHelperCollapsed     = True
+                        , extQuickBarMode       = ExtQuickBarCollapsed
+                        , mobileToolbarPosition = ToolbarBottomLeft
+                        , sidebarCollapsed      = True
+                        , splitRatioPercent     = 64
+                        , syncDisplaySettings   = False
+                        }
                     }
                 remoteSynced :: Prefs.SyncedDisplaySettings
                 remoteSynced = Prefs.defaultSyncedDisplaySettings
@@ -2376,25 +2386,25 @@ spec = do
                 applied :: DisplaySettings
                 applied = applySyncedDisplaySettings remoteSynced customDeviceLocal
             extractSyncedDisplaySettings applied `shouldBe` remoteSynced
-            applied.theme `shouldBe` ThemeDark
-            applied.fontFamily `shouldBe` FontFamilySerif
-            applied.layoutDensity `shouldBe` DensityCompact
-            applied.mdHelperCollapsed `shouldBe` True
-            applied.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
-            applied.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
-            applied.sidebarCollapsed `shouldBe` True
-            applied.splitRatioPercent `shouldBe` 64
-            applied.syncDisplaySettings `shouldBe` False
+            applied.synced.theme `shouldBe` ThemeDark
+            applied.synced.fontFamily `shouldBe` FontFamilySerif
+            applied.device.layoutDensity `shouldBe` DensityCompact
+            applied.device.mdHelperCollapsed `shouldBe` True
+            applied.device.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            applied.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            applied.device.sidebarCollapsed `shouldBe` True
+            applied.device.splitRatioPercent `shouldBe` 64
+            applied.device.syncDisplaySettings `shouldBe` False
 
             let guestBaseline :: DisplaySettings
-                guestBaseline = defaultDisplaySettings { theme = ThemeLight, fontFamily = FontFamilySans }
+                guestBaseline = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeLight, fontFamily = FontFamilySans } }
                 scrubbed :: DisplaySettings
                 scrubbed = resetSyncedDisplayToBaseline guestBaseline applied
-            scrubbed.theme `shouldBe` ThemeLight
-            scrubbed.fontFamily `shouldBe` FontFamilySans
-            scrubbed.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
-            scrubbed.splitRatioPercent `shouldBe` 64
-            scrubbed.syncDisplaySettings `shouldBe` False
+            scrubbed.synced.theme `shouldBe` ThemeLight
+            scrubbed.synced.fontFamily `shouldBe` FontFamilySans
+            scrubbed.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            scrubbed.device.splitRatioPercent `shouldBe` 64
+            scrubbed.device.syncDisplaySettings `shouldBe` False
 
             -- 3. UserExtensionPrefs <-> UserPreferencesPayload keeps local-* writingGoals local-only
             let localPrefs :: UserExtensionPrefs
@@ -2407,8 +2417,6 @@ spec = do
                     , savedSearches     = []
                     , pinnedQuickCommands = Nothing
                     , saveHookCommands    = []
-                    , savedRecentDocIds = []
-                    , cachedTemplates   = []
                     , syncedDisplay     = Just remoteSynced
                     , prefsVersion      = 2
                     , prefsDirty        = True
@@ -2498,7 +2506,7 @@ spec = do
                 [ ServerUserPreferencesLoaded 1 uidAlice (Right remoteRespV2) ]
                 authBase
             stBuffered.prefsSync.prefsPendingServerResp `shouldBe` Just remoteRespV2
-            stBuffered.displaySettings.theme `shouldBe` ThemeSystem
+            stBuffered.displaySettings.synced.theme `shouldBe` ThemeSystem
 
             (stReconciled, _) <- runActionQueue env
                 [ UserExtensionPrefsLoaded 1 stBuffered.prefsSync.userPrefsMutationSeq uidAlice (Right Nothing) ]
@@ -2508,8 +2516,8 @@ spec = do
             stReconciled.prefsSync.prefsServerLoaded `shouldBe` True
             stReconciled.prefsSync.prefsVersion `shouldBe` 2
             stReconciled.prefsSync.prefsDirty `shouldBe` False
-            stReconciled.displaySettings.theme `shouldBe` ThemeDark
-            stReconciled.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stReconciled.displaySettings.synced.theme `shouldBe` ThemeDark
+            stReconciled.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             Map.lookup doc1.id stReconciled.writingStats.writingGoals `shouldBe` Just 4000
             Map.member (TargetBuiltin ScBold) stReconciled.customShortcuts `shouldBe` True
             stReconciled.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 2 (Just sampleLaterUtcTime)
@@ -2597,8 +2605,8 @@ spec = do
             stMerged.prefsSync.prefsVersion `shouldBe` 3
             stMerged.prefsSync.prefsDirty `shouldBe` False
             -- Both local fontFamily=Sans AND remote theme=Dark + shortcut preserved!
-            stMerged.displaySettings.fontFamily `shouldBe` FontFamilySans
-            stMerged.displaySettings.theme `shouldBe` ThemeDark
+            stMerged.displaySettings.synced.fontFamily `shouldBe` FontFamilySans
+            stMerged.displaySettings.synced.theme `shouldBe` ThemeDark
             Map.member (TargetBuiltin ScItalic) stMerged.customShortcuts `shouldBe` True
 
             -- D. 409 Conflict auto-pull -> 3-way merge -> retry succeeds, and retry cap stops infinite loop
@@ -2632,8 +2640,8 @@ spec = do
                 stReadyV1
             stAfter409Retry.prefsSync.prefsVersion `shouldBe` 3
             stAfter409Retry.prefsSync.prefsDirty `shouldBe` False
-            stAfter409Retry.displaySettings.fontFamily `shouldBe` FontFamilySerif
-            stAfter409Retry.displaySettings.theme `shouldBe` ThemeDark
+            stAfter409Retry.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stAfter409Retry.displaySettings.synced.theme `shouldBe` ThemeDark
             Map.member (TargetBuiltin ScItalic) stAfter409Retry.customShortcuts `shouldBe` True
             cReqs <- readIORef conflictReqRef
             length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") cReqs) `shouldBe` 2
@@ -2709,7 +2717,7 @@ spec = do
                         { Prefs.display = Just (Prefs.defaultSyncedDisplaySettings { Prefs.theme = ThemeDark })
                         }
                         }
-                    , displaySettings        = defaultDisplaySettings { theme = ThemeDark }
+                    , displaySettings        = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } }
                     }
             (stLocalOnly, _) <- runActionQueue env
                 [ SetMobileToolbarPosition ToolbarBottomRight
@@ -2721,8 +2729,8 @@ spec = do
                 ]
                 stReady
             stLocalOnly.prefsSync.prefsDirty `shouldBe` False
-            stLocalOnly.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stLocalOnly.displaySettings.splitRatioPercent `shouldBe` 65
+            stLocalOnly.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLocalOnly.displaySettings.device.splitRatioPercent `shouldBe` 65
             reqsLocal <- readIORef reqRef
             any (\ r -> r.url == "/api/auth/preferences") reqsLocal `shouldBe` False
 
@@ -2739,14 +2747,17 @@ spec = do
             stSettled.prefsSync.prefsPushInFlight `shouldBe` False
             stSettled.prefsSync.prefsDirty `shouldBe` False
             stSettled.prefsSync.prefsVersion `shouldBe` 3
-            stSettled.displaySettings.showInvisibles `shouldBe` True
-            stSettled.displaySettings.fontSize `shouldBe` FontLarge
+            stSettled.displaySettings.synced.showInvisibles `shouldBe` True
+            stSettled.displaySettings.synced.fontSize `shouldBe` FontLarge
 
             -- 3. syncDisplaySettings == False opt-out keeps local display isolated AND preserves server's display on push
             writeIORef reqRef []
             let stOptOut :: ClientState
                 stOptOut = stSettled
-                    { displaySettings = stSettled.displaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    { displaySettings = stSettled.displaySettings
+                        { synced = stSettled.displaySettings.synced { theme = ThemeLight }
+                        , device = stSettled.displaySettings.device { syncDisplaySettings = False }
+                        }
                     }
             (stOptOutPulled, _) <- runActionQueue env
                 [ ServerUserPreferencesLoaded 1 uidAlice (Right (Prefs.UserPreferencesResponse (clampNonNegativeInt 4) (Just sampleLaterUtcTime)
@@ -2754,7 +2765,7 @@ spec = do
                 ]
                 stOptOut
             -- Local theme remains Light despite remote Dark
-            stOptOutPulled.displaySettings.theme `shouldBe` ThemeLight
+            stOptOutPulled.displaySettings.synced.theme `shouldBe` ThemeLight
             -- Editing an extension while opted out preserves server's Dark display in the PUT payload!
             (stOptOutPushed, _) <- runActionQueue env [ToggleExtensionEnabled (ExtensionId "text-transform")] stOptOutPulled
             stOptOutPushed.prefsSync.prefsVersion `shouldBe` 5
@@ -2767,25 +2778,27 @@ spec = do
                         Nothing -> expectationFailure "Expected valid UpdateUserPreferencesRequest body"
                 other -> expectationFailure ("Expected 1 preferences PUT, got " <> show (length other))
 
-            -- 4. Guest display baseline & logout scrubbing (preserves device-local 7 fields, restores 11 synced fields)
+            -- 4. Guest display baseline & logout scrubbing (preserves device-local 13 fields, restores 12 synced fields)
             let stGuest :: ClientState
                 stGuest = (initialClientState bundledExtensions) { authState = AuthUnauthenticated emptyAuthFormState }
             (stGuestDark, _) <- runActionQueue env [SetThemeMode ThemeDark] stGuest
-            stGuestDark.guestDisplaySettings.theme `shouldBe` ThemeDark
+            stGuestDark.guestDisplaySettings.synced.theme `shouldBe` ThemeDark
             guestSaves <- readIORef savedGuestRef
-            map (.theme) guestSaves `shouldBe` [ThemeDark]
+            map (\ ds -> ds.synced.theme) guestSaves `shouldBe` [ThemeDark]
 
             let stUserA :: ClientState
                 stUserA = stLocalOnly
                     { guestDisplaySettings = stGuestDark.guestDisplaySettings
-                    , displaySettings      = stLocalOnly.displaySettings { theme = ThemeLight, fontFamily = FontFamilySerif }
+                    , displaySettings      = stLocalOnly.displaySettings
+                        { synced = stLocalOnly.displaySettings.synced { theme = ThemeLight, fontFamily = FontFamilySerif }
+                        }
                     }
             (stLoggedOut, _) <- runActionQueue env [LoggedOut 1 (Right ())] stUserA
             -- Synced fields scrubbed back to guest baseline (Dark / Mono), device-local preserved (BottomRight / 65%)
-            stLoggedOut.displaySettings.theme `shouldBe` ThemeDark
-            stLoggedOut.displaySettings.fontFamily `shouldBe` FontFamilyMono
-            stLoggedOut.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stLoggedOut.displaySettings.splitRatioPercent `shouldBe` 65
+            stLoggedOut.displaySettings.synced.theme `shouldBe` ThemeDark
+            stLoggedOut.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stLoggedOut.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stLoggedOut.displaySettings.device.splitRatioPercent `shouldBe` 65
 
             -- 5. Cursor sync batching, local-* exclusion, TabBecameHidden flush, and LWW restore guard
             writeIORef reqRef []
@@ -2937,13 +2950,17 @@ spec = do
                     }
                 userADisplay :: DisplaySettings
                 userADisplay = defaultDisplaySettings
-                    { theme                 = ThemeDark
-                    , fontFamily            = FontFamilySerif
-                    , mobileToolbarPosition = ToolbarBottomRight
-                    , splitRatioPercent     = 70
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme      = ThemeDark
+                        , fontFamily = FontFamilySerif
+                        }
+                    , device = defaultDeviceLayoutPrefs
+                        { mobileToolbarPosition = ToolbarBottomRight
+                        , splitRatioPercent     = 70
+                        }
                     }
                 guestBaselineDs :: DisplaySettings
-                guestBaselineDs = defaultDisplaySettings { theme = ThemeLight, fontFamily = FontFamilyMono }
+                guestBaselineDs = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeLight, fontFamily = FontFamilyMono } }
                 bootCheckingWithUserA :: ClientState
                 bootCheckingWithUserA = (initialClientState bundledExtensions)
                     { authState            = AuthChecking
@@ -2954,16 +2971,16 @@ spec = do
             (stBoot401, _) <- runActionQueue env
                 [ AuthSessionChecked 1 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing))) ]
                 bootCheckingWithUserA
-            stBoot401.displaySettings.theme `shouldBe` ThemeLight
-            stBoot401.displaySettings.fontFamily `shouldBe` FontFamilyMono
-            stBoot401.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
-            stBoot401.displaySettings.splitRatioPercent `shouldBe` 70
+            stBoot401.displaySettings.synced.theme `shouldBe` ThemeLight
+            stBoot401.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stBoot401.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stBoot401.displaySettings.device.splitRatioPercent `shouldBe` 70
 
             -- 3. Guest with no cached profile retains guest display on 401 AND does NOT auto-upload guest theme to brand-new v0 User B
             writeIORef cachedProfileRef Nothing
             writeIORef reqRef []
             let guestDarkDs :: DisplaySettings
-                guestDarkDs = defaultDisplaySettings { theme = ThemeDark }
+                guestDarkDs = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } }
                 bootGuest :: ClientState
                 bootGuest = (initialClientState bundledExtensions)
                     { authState            = AuthChecking
@@ -2974,7 +2991,7 @@ spec = do
             (stGuest401, _) <- runActionQueue env
                 [ AuthSessionChecked 1 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Unauth" Nothing))) ]
                 bootGuest
-            stGuest401.displaySettings.theme `shouldBe` ThemeDark
+            stGuest401.displaySettings.synced.theme `shouldBe` ThemeDark
             let stUserBFromGuest :: ClientState
                 stUserBFromGuest = (mkAuthenticatedStateFor sessionBob)
                     { displaySettings      = guestDarkDs
@@ -2996,9 +3013,9 @@ spec = do
             (stBootSwap, _) <- runActionQueue env
                 [ AuthSessionChecked 1 (Right sessionBob) ]
                 bootCheckingWithUserA
-            stBootSwap.displaySettings.theme `shouldBe` ThemeLight
-            stBootSwap.displaySettings.fontFamily `shouldBe` FontFamilyMono
-            stBootSwap.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stBootSwap.displaySettings.synced.theme `shouldBe` ThemeLight
+            stBootSwap.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            stBootSwap.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             swapReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") swapReqs `shouldBe` False
             writeIORef serverPrefsRespRef defaultServerPrefsV5
@@ -3012,22 +3029,22 @@ spec = do
             (stMid401, _) <- runActionQueue env
                 [ DocumentsLoaded 1 0 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing))) ]
                 stAuthUserA
-            stMid401.displaySettings.theme `shouldBe` ThemeLight
-            stMid401.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stMid401.displaySettings.synced.theme `shouldBe` ThemeLight
+            stMid401.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             (stMismatch, _) <- runActionQueue env
                 [ TabEventReceived (TabAuthStateChanged (Just uidBob)) ]
                 stAuthUserA
-            stMismatch.displaySettings.theme `shouldBe` ThemeLight
-            stMismatch.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stMismatch.displaySettings.synced.theme `shouldBe` ThemeLight
+            stMismatch.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             let expiredCap :: CachedAuthProfile
                 expiredCap = CachedAuthProfile sessionAlice.user sampleUtcTime (Just sampleUtcTime)
             (stExpiredOff, _) <- runActionQueue env
                 [ OfflineAuthProfileLoaded 1 sampleLaterUtcTime (Right (Just expiredCap)) ]
                 bootCheckingWithUserA
-            stExpiredOff.displaySettings.theme `shouldBe` ThemeLight
-            stExpiredOff.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stExpiredOff.displaySettings.synced.theme `shouldBe` ThemeLight
+            stExpiredOff.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
 
             -- 6. Pre-local-load mutation (prefsLocalLoading == True) does NOT wipe IndexedDB; merges on UserExtensionPrefsLoaded
             writeIORef savedPrefsRef []
@@ -3055,8 +3072,6 @@ spec = do
                     , savedSearches     = []
                     , pinnedQuickCommands = Nothing
                     , saveHookCommands    = []
-                    , savedRecentDocIds = []
-                    , cachedTemplates   = []
                     , syncedDisplay     = Just (Prefs.defaultSyncedDisplaySettings { Prefs.fontFamily = FontFamilySerif })
                     , prefsVersion      = 3
                     , prefsDirty        = False
@@ -3069,8 +3084,8 @@ spec = do
             stAfterBootMerge.prefsSync.prefsLocalLoading `shouldBe` False
             stAfterBootMerge.prefsSync.prefsVersion `shouldBe` 3
             -- User's Dark toggle AND all existing IndexedDB shortcuts/macros/goals/local-goals/fontFamily preserved!
-            stAfterBootMerge.displaySettings.theme `shouldBe` ThemeDark
-            stAfterBootMerge.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stAfterBootMerge.displaySettings.synced.theme `shouldBe` ThemeDark
+            stAfterBootMerge.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             Map.member (TargetBuiltin ScBold) stAfterBootMerge.customShortcuts `shouldBe` True
             Map.lookup docA.id stAfterBootMerge.writingStats.writingGoals `shouldBe` Just 3500
             Map.lookup localDoc.id stAfterBootMerge.writingStats.writingGoals `shouldBe` Just 999
@@ -3118,8 +3133,8 @@ spec = do
                 (stPreSrvLoaded { networkStatus = NetworkOnline })
             stPreSrvMerged.prefsSync.prefsVersion `shouldBe` 6
             -- Local edits win (theme=Light, goal=2000) while untouched server fields survive (fontFamily=Serif, enabledExtensions=[], lastRepeatCount=7)
-            stPreSrvMerged.displaySettings.theme `shouldBe` ThemeLight
-            stPreSrvMerged.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stPreSrvMerged.displaySettings.synced.theme `shouldBe` ThemeLight
+            stPreSrvMerged.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             stPreSrvMerged.extRuntime.enabledExtensions `shouldBe` Set.empty
             stPreSrvMerged.macroStore.lastRepeatCount `shouldBe` 7
             Map.lookup docA.id stPreSrvMerged.writingStats.writingGoals `shouldBe` Just 2000
@@ -3127,13 +3142,13 @@ spec = do
             -- 8. Late ClientPreferencesLoaded preserves already-loaded synced display while adopting device-local fields
             let lateLocalDs :: DisplaySettings
                 lateLocalDs = defaultDisplaySettings
-                    { theme                 = ThemeSystem
-                    , mobileToolbarPosition = ToolbarBottomLeft
+                    { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem }
+                    , device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomLeft }
                     }
             (stAfterLateCli, _) <- runActionQueue env [ClientPreferencesLoaded 540 lateLocalDs] stPreSrvMerged
-            stAfterLateCli.displaySettings.theme `shouldBe` ThemeLight
-            stAfterLateCli.displaySettings.fontFamily `shouldBe` FontFamilySerif
-            stAfterLateCli.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            stAfterLateCli.displaySettings.synced.theme `shouldBe` ThemeLight
+            stAfterLateCli.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stAfterLateCli.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
 
             -- 9. Multi-tab TabUserPrefsUpdated converges PrefsSyncPending -> PrefsSyncSynced and ignores reload during in-flight push
             let tab2Synced :: UserExtensionPrefs
@@ -3172,11 +3187,14 @@ spec = do
                         , prefsDirty             = True
                         , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
                         }
-                    , displaySettings        = defaultDisplaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    , displaySettings        = defaultDisplaySettings
+                        { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
+                        , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
+                        }
                     }
             (stOptInDirtyDone, _) <- runActionQueue env [SetSyncDisplaySettings True] stOptOutDirtyIdle
-            stOptInDirtyDone.displaySettings.theme `shouldBe` ThemeDark
-            stOptInDirtyDone.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stOptInDirtyDone.displaySettings.synced.theme `shouldBe` ThemeDark
+            stOptInDirtyDone.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
 
             writeIORef reqRef []
             let stOptOutInFlight :: ClientState
@@ -3189,7 +3207,10 @@ spec = do
                         , prefsPushInFlight      = True
                         , prefsLastSyncedPayload = Just defaultServerPrefsV5.preferences
                         }
-                    , displaySettings        = defaultDisplaySettings { syncDisplaySettings = False, theme = ThemeLight }
+                    , displaySettings        = defaultDisplaySettings
+                        { synced = defaultSyncedDisplayPrefs { theme = ThemeLight }
+                        , device = defaultDeviceLayoutPrefs { syncDisplaySettings = False }
+                        }
                     }
                 sentMutSeq1 :: Int
                 sentMutSeq1 = stOptOutInFlight.prefsSync.userPrefsMutationSeq
@@ -3207,8 +3228,8 @@ spec = do
                 ]
                 stOptInCoalesced
             stOptInDone.prefsSync.prefsNeedPullAfterPush `shouldBe` False
-            stOptInDone.displaySettings.theme `shouldBe` ThemeDark
-            stOptInDone.displaySettings.fontFamily `shouldBe` FontFamilySerif
+            stOptInDone.displaySettings.synced.theme `shouldBe` ThemeDark
+            stOptInDone.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             optInPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
             length optInPutReqs `shouldBe` 1
             case optInPutReqs of
@@ -3814,7 +3835,7 @@ spec = do
             let stLoggingOut :: ClientState
                 stLoggingOut = stAuth { isLoggingOut = True }
             (stAfterLogoutToggle, _) <- runActionQueue env [SetSyncDisplaySettings False] stLoggingOut
-            stAfterLogoutToggle.displaySettings.syncDisplaySettings `shouldBe` True
+            stAfterLogoutToggle.displaySettings.device.syncDisplaySettings `shouldBe` True
 
         it "renders sync status, device display separation, and JSON transfer controls across all 4 views while keeping unauthenticated display bar clean" $ do
             sessionAlice <- mkSampleAuthSession "user-v3" "alicev3" (Just "アリス")
@@ -3870,7 +3891,7 @@ spec = do
             let stAccount :: ClientState
                 stAccount = (mkAuthenticatedStateFor sessionAlice)
                     { accountSettings = emptyAccountSettingsState { accountModalOpen = True }
-                    , displaySettings = defaultDisplaySettings { syncDisplaySettings = False }
+                    , displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { syncDisplaySettings = False } }
                     , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncError "同期競合エラー詳細" }
                     }
                 htmlAccount :: Text
@@ -4153,7 +4174,7 @@ spec = do
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) postReqs `shouldBe` True
 
         it "enforces opt-in IdleAutoSaveInterval defaults, JSON roundtrip, sequence guards, and revision note tagging" $ do
-            defaultDisplaySettings.idleAutoSaveInterval `shouldBe` IdleAutoSaveOff
+            defaultDisplaySettings.device.idleAutoSaveInterval `shouldBe` IdleAutoSaveOff
             idleAutoSaveIntervalMs IdleAutoSaveOff `shouldBe` Nothing
             idleAutoSaveIntervalMs IdleAutoSave30s `shouldBe` Just 30000
             idleAutoSaveIntervalMs IdleAutoSave60s `shouldBe` Just 60000
@@ -4161,9 +4182,9 @@ spec = do
             decodeIdleAutoSaveInterval (encodeIdleAutoSaveInterval IdleAutoSave60s) `shouldBe` IdleAutoSave60s
             decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
             let ds30 :: DisplaySettings
-                ds30 = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                ds30 = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson ds30) `shouldBe` ds30
-            (applySyncedDisplaySettings (extractSyncedDisplaySettings defaultDisplaySettings) ds30).idleAutoSaveInterval `shouldBe` IdleAutoSave30s
+            (applySyncedDisplaySettings (extractSyncedDisplaySettings defaultDisplaySettings) ds30).device.idleAutoSaveInterval `shouldBe` IdleAutoSave30s
 
             authBase <- mkAuthenticatedState
             doc0 <- mkSampleDocument "doc-m68-idle" "自動保存テスト"
@@ -4190,7 +4211,7 @@ spec = do
 
             let stEnabledModal :: ClientState
                 stEnabledModal = stDirty
-                    { displaySettings = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
                     , draftCenter = stDirty.draftCenter
                         { idleAutoSaveSeq = 5
                         , draftCenterOpen = True
@@ -4460,7 +4481,7 @@ spec = do
                     { selectedDocument = Just docDirtyOther
                     , draft            = withDraftTitle (Txt.replicate 300 "長") (draftFromDocument docDirtyOther)
                     , draftMetaDirty   = True
-                    , displaySettings  = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
                     , draftCenter = authBase.draftCenter { idleAutoSaveSeq  = 7 }
                     }
             (stStillInvalid, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stInvalidTitle.authSessionSeq 7 docDirtyOther.id] stInvalidTitle
@@ -4473,7 +4494,7 @@ spec = do
                     , selectedDocument = Just docDirtyOther
                     , draft            = withDraftBody (DocumentBody "オフライン自動保存") (draftFromDocument docDirtyOther)
                     , draftBodyDirty   = True
-                    , displaySettings  = defaultDisplaySettings { idleAutoSaveInterval = IdleAutoSave30s }
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { idleAutoSaveInterval = IdleAutoSave30s } }
                     , draftCenter = authBase.draftCenter { idleAutoSaveSeq  = 8 }
                     }
             (stOffQueued, _) <- runActionQueue baseEnv [IdleAutoSaveTimerFired stOfflineDirty.authSessionSeq 8 docDirtyOther.id] stOfflineDirty
@@ -4532,4 +4553,52 @@ spec = do
             stAfterRevErr.bulkExport.isBulkExporting `shouldBe` False
             stAfterRevErr.lastError `shouldSatisfy` isJust
             readIORef abortedHandlesRef `shouldReturn` [42]
+
+        it "does not resurrect deleted recentDocIds on duplicate RecentDocIdsLoaded and unlocks persistence on bootstrap IDB error" $ do
+            authBase <- mkAuthenticatedState
+            docKeep <- mkSampleDocument "doc-recent-keep" "残存文書"
+            docGone <- mkSampleDocument "doc-recent-gone" "削除済み文書"
+            uid <- case currentUserId authBase of
+                Just u  -> pure u
+                Nothing -> fail "expected authenticated user"
+            savedRecentRef <- newIORef ([] :: [[DocumentId]])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unused"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { putRecentDocIds = \ _ ids -> modifyIORef' savedRecentRef (<> [ids])
+                        }
+                    }
+
+            -- 1. Once localRecentLoaded is True, a late/duplicate RecentDocIdsLoaded must not resurrect deleted IDs
+            let stLoaded :: ClientState
+                stLoaded = authBase
+                    { quickPalette = authBase.quickPalette
+                        { recentDocIds      = [docKeep.id]
+                        , localRecentLoaded = True
+                        }
+                    }
+            (stAfterDup, _) <- runActionQueue env
+                [RecentDocIdsLoaded authBase.authSessionSeq uid (Right [docGone.id, docKeep.id])]
+                stLoaded
+            stAfterDup.quickPalette.recentDocIds `shouldBe` [docKeep.id]
+            readIORef savedRecentRef `shouldReturn` []
+
+            -- 2. Bootstrap IDB failure must finalize localRecentLoaded = True via RecentDocIdsLoaded (Left err)
+            let stBootFail :: ClientState
+                stBootFail = authBase
+                    { openingDocumentId = Just docKeep.id
+                    , quickPalette      = authBase.quickPalette
+                        { recentDocIds      = [docKeep.id]
+                        , localRecentLoaded = False
+                        }
+                    , workspaceLoad     = authBase.workspaceLoad
+                        { pendingDocBootstrapId = Just docKeep.id
+                        }
+                    }
+            (stAfterBootFail, _) <- runActionQueue env
+                [DocumentLocalBootstrapLoaded authBase.authSessionSeq authBase.prefsSync.userPrefsMutationSeq docKeep.id (Left "idb error")]
+                stBootFail
+            stAfterBootFail.quickPalette.localRecentLoaded `shouldBe` True
+            readIORef savedRecentRef `shouldReturn` [[docKeep.id]]
 

@@ -162,6 +162,7 @@ import           TamaTsuzura.Client.Markdown
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
     , LocalCacheUsage(..)
     , NetworkStatus(..)
@@ -387,7 +388,7 @@ viewModals msgs state =
                     state.draft.titleInput
                     state.draft.body
                     state.draft.format
-                    state.displaySettings.markdownGfmBreaks
+                    state.displaySettings.device.markdownGfmBreaks
                     state.exportOptions
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.backupZip.backupModalOpen && isJust (currentUserProfile state)
@@ -1919,12 +1920,12 @@ viewAccountSettingsModal msgs state userProf acc =
                                 , HP.aria_ "label" (ms pUi.syncDisplayAccountLabel)
                                 ]
                                 [ H.span_ [ HP.class_ "tt-prefs-sync-display-label" ] [ text (ms pUi.syncDisplayAccountLabel) ]
-                                , viewSyncDisplaySegmented pUi state.displaySettings.syncDisplaySettings (busy || state.isLoggingOut)
+                                , viewSyncDisplaySegmented pUi state.displaySettings.device.syncDisplaySettings (busy || state.isLoggingOut)
                                 ]
                            , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncDisplayHint) ]
                            ]
                         <> [ H.p_ [ HP.class_ "tt-auth-hint tt-prefs-sync-local-note" ] [ text (ms pUi.syncDisplayLocalOnlyNote) ]
-                           | not state.displaySettings.syncDisplaySettings
+                           | not state.displaySettings.device.syncDisplaySettings
                            ]
                     )
                 , H.section_ [ HP.class_ "tt-account-section tt-account-sessions-section" ]

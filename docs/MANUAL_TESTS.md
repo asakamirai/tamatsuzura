@@ -158,7 +158,7 @@
    ```bash
    scripts/build.sh
    ```
-   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `icons/icon.svg`, `icons/icon-192.png`, `icons/icon-512.png` が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
+   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `icons/icon.svg`, `icons/icon-192.png`, `icons/icon-512.png`（ハッシュ付き）が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
 2. 一時 SQLite DB を指定して開発用 Warp サーバを起動する（`dist/web/index.html` が存在するため静的アセット配信が自動で有効になる。Docker 経由で実行する場合は `USE_DOCKER=1` を付与）:
    ```bash
    TAMATSUZURA_DB_PATH=./tmp-mt3.sqlite3 PORT=18080 scripts/run-server.sh
@@ -354,11 +354,11 @@
    scripts/build.sh
    TAMATSUZURA_DB_PATH=./tmp-mt8.sqlite3 PORT=18080 scripts/run-server.sh
    ```
-   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 15 precached entries).` が表示されること。
+   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 16 precached entries).` が表示されること。
 2. ブラウザ（Chromium 系推奨）で `http://127.0.0.1:18080/` を開き、開発者ツール → **Application** タブを開く。
    - 確認項目: **Manifest** セクションに `TamaTsuzura`（`display: standalone`、`theme_color: #1f5f99`、`icons` 3 種: SVG / 192x192 PNG / 512x512 PNG）がエラーなく読み込まれていること。
    - 確認項目: **Service Workers** セクションに `./sw.js` が `activated and is running` として登録されていること。
-   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
+   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
 3. 開発者ツール → **Network** タブで **Offline** にチェックを入れる（または Warp サーバを停止する）状態で、ページを再読み込み (F5) する。
    - 確認項目: ブラウザのオフラインエラー画面にならず、Service Worker キャッシュから HTML / JS / CSS / Wasm が読み込まれて Miso アプリシェルが起動すること（オフラインのため API 接続エラー表示または認証確認失敗となっても Wasm 起動自体は成功すること）。
 4. ネットワークをオンラインへ戻し、`src/client/web/styles.css` の末尾に一時的なテストコメント（例: `/* sw-update-test */`）を追記して `scripts/build-wasm.sh` で再ビルドし、ページを再読み込みする（確認後に追記コメントは元へ戻す）。
@@ -1403,18 +1403,18 @@
 
 ### MT-47: IndexedDB 複合主キー移行・ログアウト／401 消去・オフライン認証期限とローカルログアウト（M33 Phase 1）
 
-**目的**: IndexedDB `DB_VERSION = 8` の複合主キー (`["ownerId", "docId"]`) 無損失移行（v5→v8 / v6→v8 / v7→v8、`cached_docs` と `cached_doc_bodies` の分離含む）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
+**目的**: IndexedDB `DB_VERSION = 9` の複合主キー (`["ownerId", "docId"]`) および独立ストア（`cached_templates`・`user_local_state`）への無損失移行（v5/v6/v7/v8→v9、`cached_docs` と `cached_doc_bodies` の分離含む）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
 
 **前提条件**:
 - Wasm クライアントとサーバが起動しており、DevTools の Application > IndexedDB を確認できること。
 
 **手順と確認項目**:
-1. **IndexedDB `DB_VERSION = 8` 複合主キー構造確認**:
+1. **IndexedDB `DB_VERSION = 9` 複合主キー・独立ストア構造確認**:
    - ログインして文書を閲覧・編集後、DevTools の Application > IndexedDB > `tamatsuzura` を開く。
-   - 確認項目: DB バージョンが `8` であり、`drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes` の主キーがいずれも `["ownerId", "docId"]` であること。
+   - 確認項目: DB バージョンが `9` であり、`drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes` の主キーがいずれも `["ownerId", "docId"]`、かつ `user_ext_prefs`・`cached_templates`・`user_local_state` が `ownerId` 主キーで分離されていること。
 2. **明示的ログアウト／全端末ログアウト後の平文データ全量消去と再書き戻しなし**:
    - 文書を開いて本文編集・プレビュー切替およびカーソル移動を行い、デバウンス中または保存完了直後に「ログアウト」（またはアカウント設定の「全端末からログアウト」→「本当に全端末からログアウトする」）を実行し、1 秒以上待機する。
-   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`user_ext_prefs`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
+   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`user_ext_prefs`・`cached_templates`・`user_local_state`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
 3. **HTTP 401 セッション失効時のキャッシュ消去と未保存ドラフト保護**:
    - 文書を開いて未保存の本文変更がある状態で、別タブまたは管理 CLI 等から当該セッションを失効させ（またはセッション Cookie を削除し）、再読込・タグ取得など認証 API を発火させて HTTP 401 を受信させる。
    - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs`・`cached_doc_bodies` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
@@ -2101,7 +2101,7 @@
    - さらにマクロ管理モーダルへショートカット用 JSON（種別不一致）および構文破損 JSON、ショートカットモーダルへマクロ用 JSON をそれぞれ読み込ませる。
    - 確認項目: 正常 JSON ではマクロ名／操作手順およびカスタムショートカット割り当てが完全復元されサーバへ再同期されること。種別不一致・不正 JSON・256 KiB 超過ファイルはモーダル内エラーアラートで拒否され既存定義が破壊されないこと（モバイルタッチ環境でもインポート／エクスポートバーが利用でき、エラー表示後にモーダルを閉じるとクリアされること）。
 5. **M33 ログアウト全消去とゲスト基準への復帰・360px/320px コンパクト＆標準 44px**:
-   - ブラウザ A でログアウトし、ログイン画面の `html[data-theme]`・`data-font-size`・`data-content-width` および DevTools Application の IndexedDB（`user_ext_prefs`, `doc_cursor_positions`, `doc_view_modes`, `cached_docs`）を確認する。
+   - ブラウザ A でログアウトし、ログイン画面の `html[data-theme]`・`data-font-size`・`data-content-width` および DevTools Application の IndexedDB（`user_ext_prefs`, `cached_templates`, `user_local_state`, `doc_cursor_positions`, `doc_view_modes`, `cached_docs`, `cached_doc_bodies`）と `localStorage`（`tamatsuzura_synced_display_prefs` / `tamatsuzura_device_layout_prefs`）を確認する。
    - 確認項目: ログアウト直後に認証済みユーザーの共通表示設定（文字サイズ大・読書幅等）が未ログインゲスト基準へ自動復帰し、IndexedDB から対象ユーザーのデータが完全消去されること。
    - モバイル幅（360×640 および 320×568、タッチ有効）の **自動** モードおよび **標準** モードで、詳細表示設定の同期行・アカウント設定の同期セクション・マクロ管理およびショートカットの JSON 入出力バーを確認する。
    - 確認項目: 360px・320px ともに画面・モーダル内の横溢れゼロ（`scrollWidth <= clientWidth`）、同期バッジが折り返して崩れないこと、**標準** モードで各ボタンが 44px 以上のタッチターゲットを維持し、ダークモードでもバッジ／エラー表示のコントラストが保たれること。
@@ -2256,7 +2256,7 @@
 1. **文書ごとの編集／分割／閲覧記憶・未記憶既定編集・リロード／URL 直接アクセス／戻る進む・サーバ非保存**:
    - PC ブラウザ（1280×860）でログインし、Markdown 文書 3 件（文書 A・B・C）およびプレーンテキスト文書 1 件（文書 P）を作成・保存する。
    - 文書 A を **分割**、文書 B を **プレビュー（閲覧）** へ切り替え、文書 C は切り替えず開くだけにする。
-   - 確認項目: DevTools Application > IndexedDB > `tamatsuzura`（バージョン `7`）> `doc_view_modes` に文書 A（`split`）と文書 B（`preview`）のみが保存され、文書 C は書き込まれていないこと。
+   - 確認項目: DevTools Application > IndexedDB > `tamatsuzura`（現行バージョン `9`、v7 で導入）> `doc_view_modes` に文書 A（`split`）と文書 B（`preview`）のみが保存され、文書 C は書き込まれていないこと。
    - 文書 A ↔ 文書 B ↔ 文書 C を切り替え、文書 A 上でリロード、文書 B の URL（`/documents/<idB>`）へ直接移動、ブラウザの **戻る**・**進む** を実行する。
    - 確認項目: 文書 A は **分割**、文書 B は **プレビュー**、文書 C は **編集** で一貫して開くこと。
    - 別のブラウザプロファイル／シークレットウィンドウで同一アカウントにログインし、文書 A の URL を開く。
@@ -2279,7 +2279,7 @@
    - オンライン復帰後、記憶済みの文書 B（`preview`）を **ゴミ箱へ** 移動して DevTools の IndexedDB `doc_view_modes` を確認し、**ゴミ箱** タブから文書 B を開いたあと **完全削除** を実行する。
    - 確認項目: ゴミ箱移動（論理削除）直後は `doc_view_modes` に文書 B のレコードが保持されておりゴミ箱内でも **プレビュー** で開くこと。完全削除後は `doc_view_modes` から文書 B のレコードが掃除されていること。
    - **表示モード記憶** を **常に編集** にした状態で **ログアウト** を実行し、DevTools の IndexedDB と `localStorage` を確認する。
-   - 確認項目: IndexedDB `doc_view_modes` から該当ユーザーのレコードが 0 件へ完全消去される一方、`localStorage("tamatsuzura_display_settings").rememberDocViewMode` の `false` は端末設定として保持されること。
+   - 確認項目: IndexedDB `doc_view_modes` から該当ユーザーのレコードが 0 件へ完全消去される一方、`localStorage("tamatsuzura_device_layout_prefs").rememberDocViewMode` の `false` は端末設定として保持されること。
 
 **再実施が必要になる変更**: `src/client/web/bridge/{db,layout-scroll,offline-store}.js`、`src/client/web/browser-bridge.js`、`src/client/web/browser-bridge.test.mjs`、`src/client/src-core/TamaTsuzura/Client/{OfflineSync,State,Action,I18n,Logic,App,State/Helpers,Update/Auth,Update/Core,Update/Display,Update/Documents,Update/Editor,Update/Nav,Update/OfflineSync,View/Chrome}.hs`、`src/client/test/Spec.hs`、`e2e/tests/{12-client-pwa-security,27-m49-vertical-preview-and-html-export,32-m54-preferences-and-cursor-sync,38-m62-doc-preview-mode-persistence}.spec.mjs` の変更時。
 
@@ -2399,17 +2399,17 @@
 
 ### MT-79: IndexedDB `cached_docs` メタ／本文分離・`IDBKeyRange` 走査・Wasm 並列起動と `preload`/`modulepreload` 配信（M64 Phase 2）
 
-**確認したいこと**: （1）既存ブラウザ（IndexedDB v5 / v7）から最新版（v8）へ初回アクセスした際に既存のキャッシュ文書が自動かつ無損失で `cached_docs`（軽量メタデータ＋`bodyBytes`、本文なし）と `cached_doc_bodies`（`["ownerId", "docId"]`＋本文）へ分離移行されること、（2）オフライン起動・一覧表示・文書オープン・オフライン本文検索・ログアウト／セッション失効消去がいずれも複数ユーザー分離を維持したまま正常動作すること、（3）初回ロード時に `<link rel="preload" as="fetch" type="application/wasm" crossorigin="anonymous">` およびコア JS / `editor-bridge` の `<link rel="modulepreload">` が出力され、Wasm ダウンロードと `editor-bridge` 動的 `import()` が並列実行されて CSP / Trusted Types / プリロード不一致警告ゼロで起動すること、（4）Apache CGI サブディレクトリ配置（`PUBLIC_URL_PATH="/editor"`）で `setup.sh` 展開後の `index.html` のすべての `preload` / `modulepreload` の `href` が `/editor/...` へ展開されること。
+**確認したいこと**: （1）既存ブラウザ（IndexedDB v5 / v7 / v8）から最新版（v9）へ初回アクセスした際に既存のキャッシュ文書が自動かつ無損失で `cached_docs`（軽量メタデータ＋`bodyBytes`、本文なし）と `cached_doc_bodies`（`["ownerId", "docId"]`＋本文）へ分離移行されること、（2）オフライン起動・一覧表示・文書オープン・オフライン本文検索・ログアウト／セッション失効消去がいずれも複数ユーザー分離を維持したまま正常動作すること、（3）初回ロード時に `<link rel="preload" as="fetch" type="application/wasm" crossorigin="anonymous">` およびコア JS / `editor-bridge` の `<link rel="modulepreload">` が出力され（ZIP 出力／入力チャンク `zip-writer`・`zip-reader` は遅延ロードのため除外）、Wasm ダウンロードと `editor-bridge` 動的 `import()` が並列実行されて CSP / Trusted Types / プリロード不一致警告ゼロで起動すること、（4）Apache CGI サブディレクトリ配置（`PUBLIC_URL_PATH="/editor"`）で `setup.sh` 展開後の `index.html` のすべての `preload` / `modulepreload` の `href` が `/editor/...` へ展開されること。
 
 **手順**:
-1. **IndexedDB v8 分離構造とオフライン操作・消去確認**:
-   - ブラウザでログインし、複数文書を作成・閲覧してキャッシュさせたあと、DevTools の Application → IndexedDB → `tamatsuzura`（version `8`）を確認する。
+1. **IndexedDB v9 分離構造とオフライン操作・消去確認**:
+   - ブラウザでログインし、複数文書を作成・閲覧してキャッシュさせたあと、DevTools の Application → IndexedDB → `tamatsuzura`（version `9`）を確認する。
    - 確認項目: `cached_docs` と `cached_doc_bodies` の両オブジェクトストアが複合主キー `["ownerId", "docId"]` で存在し、`cached_docs` の各レコードには `ownerId`・`docId`・`cachedAt`・`lastAccessedAt`・`bodyBytes`・`summary` の軽量メタデータのみが格納され本文（`document.body`）が含まれないこと、対応する本文が `cached_doc_bodies` に格納されていること。
    - DevTools の Network で Offline にしてページを再読み込みし、文書一覧表示・キャッシュ済み文書オープン・タイトル外本文キーワード検索がいずれも成功することを確認する。
    - オンラインへ戻してログアウトし、IndexedDB の `cached_docs`・`cached_doc_bodies` を含む当該ユーザーの全ストアからレコードが完全に消去されることを確認する。
 2. **並列起動・プリロードヒント・サブディレクトリ配置確認**:
    - キャッシュ無効（Disable cache）の状態でアプリを開き、DevTools の Console および Network パネルを確認する。
-   - 確認項目: `<head>` 内に `tamatsuzura-client.<hash>.wasm` の `rel="preload"` と `index` / `browser-bridge` / `zip-writer` / `wasi-shim` / `ghc_wasm_jsffi` / `messages` / `editor-bridge` の `rel="modulepreload"` が存在すること。Network ウォーターフォール上で `.wasm` と `editor-bridge.<hash>.js` が並列に取得され、Console に CSP・Trusted Types・`preload ... was not used` 警告が一切出ないこと。
+   - 確認項目: `<head>` 内に `tamatsuzura-client.<hash>.wasm` の `rel="preload"` と `index` / `browser-bridge` / `wasi-shim` / `ghc_wasm_jsffi` / `messages` / `editor-bridge` の `rel="modulepreload"` が存在し、`zip-writer` / `zip-reader` は `modulepreload` へ含まれないこと。Network ウォーターフォール上で `.wasm` と `editor-bridge.<hash>.js` が並列に取得され、Console に CSP・Trusted Types・`preload ... was not used` 警告が一切出ないこと。
    - サブディレクトリ CGI 配置（`PUBLIC_URL_PATH="/editor"`）で `./setup.sh` を実行し、配置先 `index.html` 内の全 `preload` / `modulepreload` タグの `href` が `/editor/...` になっていること、および実ブラウザで 404 なく起動することを確認する。
 
 **再実施が必要になる変更**: `src/client/web/bridge/{db,offline-store,draft-storage}.js`、`src/client/web/{browser-bridge,index}.js`、`src/client/web/build-assets.mjs`、`deploy_assets/setup.sh`、`src/client/src-core/TamaTsuzura/Client/{DraftStorage,OfflineSync,Update/Nav,Update/OfflineSync,Update/BackupExport}.hs` の変更時。
@@ -2480,7 +2480,7 @@
 
 ### MT-83: クイックスイッチャー全件カバレッジ・一致ハイライト・MRU 永続化・`@` 見出し／`:` 行ジャンプ（M65 Phase 3）
 
-**確認したいこと**: （1）サイドバーが別フォルダ・タグ・検索語で絞り込み中であっても、クイックスイッチャー（`Ctrl+Alt+K` / `Cmd+Option+K` または **クイック切替** ボタン）を開くと稼働中全件（最大 200 件＋入力時 200ms デバウンス FTS5 検索）から文書を検索でき、一致文字が `<mark class="tt-palette-match-mark">` でハイライトされること、（2）文書を切り替えた後にページを再読み込みしても MRU 履歴（`user_ext_prefs.recentDocIds`、端末ローカル・サーバ設定未同期）が復元され「最近」バッジ付きで上位表示されること、（3）パレット入力欄の先頭 `@`（全角 `＠` 可）で現在 Markdown 文書の見出しジャンプ、`>`（全角 `＞` 可）でコマンドパレット切替、`:`（全角 `：` 可）で行番号ジャンプ（250 ブロック超の `ModePreview` 自動展開スクロールおよび範囲外行数の最終行クランプ含む）が動作すること、（4）ステータスバーの行・列表示ボタン（`.tt-status-cursor-btn`）をクリックすると `:` 入力済み・末尾キャレット位置で行ジャンプパレットが開き、そのまま数字を打鍵して `Enter` でジャンプでき、360px モバイル画面でも横溢れしないこと。
+**確認したいこと**: （1）サイドバーが別フォルダ・タグ・検索語で絞り込み中であっても、クイックスイッチャー（`Ctrl+Alt+K` / `Cmd+Option+K` または **クイック切替** ボタン）を開くと稼働中全件（最大 200 件＋入力時 200ms デバウンス FTS5 検索）から文書を検索でき、一致文字が `<mark class="tt-palette-match-mark">` でハイライトされること、（2）文書を切り替えた後にページを再読み込みしても MRU 履歴（`user_local_state.recentDocIds`、端末ローカル・サーバ設定未同期）が復元され「最近」バッジ付きで上位表示されること、（3）パレット入力欄の先頭 `@`（全角 `＠` 可）で現在 Markdown 文書の見出しジャンプ、`>`（全角 `＞` 可）でコマンドパレット切替、`:`（全角 `：` 可）で行番号ジャンプ（250 ブロック超の `ModePreview` 自動展開スクロールおよび範囲外行数の最終行クランプ含む）が動作すること、（4）ステータスバーの行・列表示ボタン（`.tt-status-cursor-btn`）をクリックすると `:` 入力済み・末尾キャレット位置で行ジャンプパレットが開き、そのまま数字を打鍵して `Enter` でジャンプでき、360px モバイル画面でも横溢れしないこと。
 
 **手順**:
 1. **クイックスイッチャー全件検索・一致ハイライト・MRU リロード永続化**:
@@ -2552,7 +2552,7 @@
 
 ### MT-86: 文書テンプレート機能（SQLite 永続化・変数展開・コマンドパレット・オフラインキャッシュ）（M66 Phase 3）
 
-**確認したいこと**: （1）ヘッダ（狭幅時は `≡` メニュー内）の **テンプレート** ボタンまたはコマンドパレット（`テンプレートから新規作成・管理`）から文書テンプレートモーダルを開き、新規テンプレートの登録・編集・二段階確認付き削除・現在開いている文書からの取り込み（タイトル・本文・形式・フォルダ・タグ）が SQLite（`document_templates`、ユーザーあたり上限 100 件・本文 64 KiB 上限）へ永続化されリロード後も維持されること、（2）新規作成タイトル入力欄と展開プレビュー、および **この雛形で作成**／コマンドパレットからの個別テンプレート直接実行で、`{{date}}`・`{{datetime}}`・`{{time}}`・`{{year}}`・`{{month}}`・`{{day}}`・`{{title}}` がブラウザのローカルタイムゾーンで 1 パス展開され（展開結果中の `{{...}}` は二重展開されない）、未保存編集中は確認モーダルで保護されること、（3）オンライン取得済みテンプレートが IndexedDB（`user_ext_prefs.cachedTemplates`、端末ローカルキャッシュ・M54 設定同期対象外・ログアウト時全消去）へ自動保存され、オフライン時はテンプレート登録／編集／削除が読み取り専用バナー付きで安全抑止されつつキャッシュ済みテンプレートからの新規作成（`local-*` 作成→オンライン復帰同期）が動作すること、（4）別ユーザーから他人のテンプレートへ更新・削除できない所有者分離、および 360×640 モバイル画面・ダークモード・`forced-colors: active` で横溢れゼロ・ボタン操作可能であること。
+**確認したいこと**: （1）ヘッダ（狭幅時は `≡` メニュー内）の **テンプレート** ボタンまたはコマンドパレット（`テンプレートから新規作成・管理`）から文書テンプレートモーダルを開き、新規テンプレートの登録・編集・二段階確認付き削除・現在開いている文書からの取り込み（タイトル・本文・形式・フォルダ・タグ）が SQLite（`document_templates`、ユーザーあたり上限 100 件・本文 64 KiB 上限）へ永続化されリロード後も維持されること、（2）新規作成タイトル入力欄と展開プレビュー、および **この雛形で作成**／コマンドパレットからの個別テンプレート直接実行で、`{{date}}`・`{{datetime}}`・`{{time}}`・`{{year}}`・`{{month}}`・`{{day}}`・`{{title}}` がブラウザのローカルタイムゾーンで 1 パス展開され（展開結果中の `{{...}}` は二重展開されない）、未保存編集中は確認モーダルで保護されること、（3）オンライン取得済みテンプレートが IndexedDB（`cached_templates` ストア、端末ローカルキャッシュ・M54 設定同期対象外・ログアウト時全消去）へ自動保存され、オフライン時はテンプレート登録／編集／削除が読み取り専用バナー付きで安全抑止されつつキャッシュ済みテンプレートからの新規作成（`local-*` 作成→オンライン復帰同期）が動作すること、（4）別ユーザーから他人のテンプレートへ更新・削除できない所有者分離、および 360×640 モバイル画面・ダークモード・`forced-colors: active` で横溢れゼロ・ボタン操作可能であること。
 
 **手順**:
 1. **テンプレート登録・現在文書取り込み・ライブ変数展開プレビュー・新規作成**:
@@ -3032,6 +3032,32 @@
    - 実 Apache CGI 環境（または `scripts/verify-cgi-apache.sh` / `scripts/test-live-api.sh`）で `If-None-Match` が `304 Not Modified` を返し、`DELETE /api/documents/<activeId>/permanent` の `409` が `reason: "document_not_trashed"`、CSRF 欠落の `403` が `reason: "csrf_invalid"` を返すことを確認する。
 
 **再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Api/{Error,Raw,Workspace}.hs`、`src/server/src/TamaTsuzura/Server/{Api,Api/{ETag,Params},Handler/Workspace,Storage/Workspace,Middleware/AuthContext}.hs`、`src/client/src-core/TamaTsuzura/Client/{Api,App,Ffi,I18n,OfflineSync,State,Update/{BackupExport,Core,Nav,Share}}.hs`、`src/client/web/bridge/boot-prefetch.js`、`docs/api/openapi.yaml`、`scripts/{verify-cgi-apache.sh,test-live-api.py}` の変更時。
+
+---
+
+### MT-106: IndexedDB v9 独立ストア移行・ZIP 遅延ロード（SW オフライン含む）・`localStorage` 物理分離とログアウトスクラブ（M78 Phase 2）
+
+**確認したいこと**: （1）既存ブラウザ（IndexedDB v8、`user_ext_prefs` に `cachedTemplates` と `recentDocIds` が同居）から最新版（v9）へアクセスした際、`cached_templates`・`user_local_state` ストアへ無損失で自動分離移行され、`user_ext_prefs` から両フィールドが除去されること（`cached_docs` 全件再走査なし）、（2）初回ページ読み込み時には `zip-writer.<hash>.js` / `zip-reader.<hash>.js` がネットワーク取得・`modulepreload` されず、ZIP 出力／インポート実行時に動的 `import()` で遅延取得され、さらにオフライン時でも Service Worker のプリキャッシュ（`APP_SHELL_ASSETS` 16 エントリ）から正常に動的ロードされて ZIP 出力／インポートが動作すること、（3）表示設定が `localStorage` の `tamatsuzura_synced_display_prefs`（共通 12 項目）・`tamatsuzura_device_layout_prefs`（端末固有 13 項目）・`tamatsuzura_guest_synced_display_prefs`（ゲスト共通基準）へ物理分離され、旧単一キー（`tamatsuzura_display_settings`）しか持たない既存ブラウザからの初回読込で設定が透過引き継ぎされ、保存後に旧キーが掃除され、ログアウト時に同期キーのみゲスト基準へスクラブされて端末固有設定が一切破壊されないこと。
+
+**手順**:
+1. **IndexedDB v8→v9 移行と独立ストア動作**:
+   - ログイン後にテンプレートを 1 件以上取得し、複数文書を切り替えて MRU 履歴を生成したあと、DevTools の Application → IndexedDB → `tamatsuzura` を確認する。
+   - 確認項目: バージョンが `9` であり、`cached_templates` にテンプレート配列、`user_local_state` に `recentDocIds` がそれぞれ独立保存され、`user_ext_prefs` のレコードには `cachedTemplates`・`recentDocIds` が残っていないこと。リロード後にクイックスイッチャーの「最近」バッジおよびオフライン時のテンプレート一覧が維持されること。
+2. **ZIP チャンク遅延 `import()`（初回未読込・実行時ロード・オフライン SW 動作）**:
+   - キャッシュ無効（Disable cache）でアプリを開き、DevTools の Network タブ（JS フィルタ）および Elements タブの `<head>` を確認する。
+   - 確認項目: 初期ロード完了時点で `zip-writer.*.js`・`zip-reader.*.js` が `<link rel="modulepreload">` にも Network 取得一覧にも含まれていないこと。
+   - サイドバー **復元・ZIP** → **ZIP を出力**（および ZIP ファイル選択インポート）を実行する。
+   - 確認項目: 出力実行時に初めて `zip-writer.*.js` が、ZIP 選択時に初めて `zip-reader.*.js` が動的ロードされて正常完了すること。
+   - 一度リロードして Service Worker が有効な状態で DevTools の Network を **Offline** にし、ページ再読み込み後に **ZIP を出力** を実行する。
+   - 確認項目: オフラインでも Service Worker の Cache Storage から `zip-writer.*.js` が供給されて ZIP 出力が完了すること。
+3. **`localStorage` 物理分離・旧キー透過移行・ログアウトスクラブ**:
+   - DevTools Application → Local Storage で、ログイン後に `tamatsuzura_synced_display_prefs` と `tamatsuzura_device_layout_prefs` が別キーで保存され、旧キー `tamatsuzura_display_settings` が存在しないことを確認する。
+   - （互換確認）DevTools Console で両新キーを削除し、旧キー `tamatsuzura_display_settings` へ `{"theme":"dark","sidebarCollapsed":true}` を書き込んでリロードする。
+   - 確認項目: ダークテーマおよびサイドバー折りたたみが引き継がれ、表示設定を 1 回変更すると新キーへ移行されて旧キーが消去されること。
+   - ログアウトを実行する。
+   - 確認項目: `tamatsuzura_synced_display_prefs` がゲスト基準（`tamatsuzura_guest_synced_display_prefs`）へスクラブされる一方、`tamatsuzura_device_layout_prefs`（サイドバー折りたたみ・分割比率・自動保存間隔等）がそのまま保持され、IndexedDB の `cached_templates`・`user_local_state` を含むユーザー向け全 10 ストアおよび `auth_profile`（計 11 ストア）からユーザーデータが完全消去されること。
+
+**再実施が必要になる変更**: `src/client/web/bridge/{constants,namespace,lifecycle,display-dom,browser-env,tab-sync,offline-search,idb-repo,ui-bridge,db,offline-store,file-transfer}.js`、`src/client/web/{browser-bridge,editor-entry,index,build-assets}.js/.mjs`、`scripts/build-wasm.sh`、`src/client/src-core/TamaTsuzura/Client/{Ffi,OfflineSync,Update/Core,Update/Editor,Update/Nav,Update/PrefsSync}.hs` の変更時。
 
 ---
 

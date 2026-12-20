@@ -11,7 +11,7 @@ import {
 async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
   await page.evaluate(
     ({ bodyText, selAnchor, selHead }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -100,7 +100,7 @@ test.describe('MT-60: Writing Statistics Popover, Per-Doc Goals & Export Convers
 
       // 1. Create document with surrogate pairs (𠀋😀), ruby, bouten, and fullwidth space
       await createNewDocumentViaUi(page);
-      const docId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      const docId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       expect(docId).toBeTruthy();
       createdDocIds.push(docId);
       await page.locator('.tt-title-input').fill('M46 執筆統計＆コピー検証');

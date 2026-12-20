@@ -122,6 +122,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
     , DocumentViewMode(..)
@@ -630,7 +631,7 @@ handleDocViewModesLoaded env seqNo uid eModes = do
             mDelayedMode :: Maybe (EditorViewMode, Bool)
             mDelayedMode = case st.selectedDocument of
                 Just doc
-                    | st.displaySettings.rememberDocViewMode
+                    | st.displaySettings.device.rememberDocViewMode
                         && not (Set.member doc.id st.viewModeTouchedDocIds)
                         && Map.member doc.id mergedMap ->
                         Just (resolveDocumentViewMode st.displaySettings isNarrow mergedMap doc.id st.draft.format)

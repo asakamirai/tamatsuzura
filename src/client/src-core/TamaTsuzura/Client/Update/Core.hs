@@ -153,7 +153,9 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedAuthProfile(..)
     , CachedDocument(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
@@ -723,8 +725,8 @@ syncDisplaySettingsToDomAndEditor env = do
         ds = stNow.displaySettings
     io_ $ do
         env.offlineStore.saveDisplaySettings ds
-        env.sendEditorCmd (CmdSetShowInvisibles ds.showInvisibles)
-        env.sendEditorCmd (CmdSetEditorOptions ds.showLineNumbers ds.lineWrapping ds.typewriterScroll)
+        env.sendEditorCmd (CmdSetShowInvisibles ds.synced.showInvisibles)
+        env.sendEditorCmd (CmdSetEditorOptions ds.synced.showLineNumbers ds.synced.lineWrapping ds.synced.typewriterScroll)
 
 -- | 文書を閉じる／一覧へ戻る際に CodeMirror エディタ表示と検索・アウトライン状態をリセットする。
 resetEditorForDocumentLeave :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1896,7 +1898,7 @@ persistExplicitDocViewMode ::
     -> Effect () () ClientState ClientAction
 persistExplicitDocViewMode env docId mode = do
     st <- get
-    when st.displaySettings.rememberDocViewMode $ do
+    when st.displaySettings.device.rememberDocViewMode $ do
         modify $ \ s -> s
             { docViewModes          = Map.insert docId mode s.docViewModes
             , viewModeTouchedDocIds = Set.insert docId s.viewModeTouchedDocIds
@@ -1992,7 +1994,7 @@ enterPublicShareRoute env token = do
         nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
 
         initDir :: PreviewWritingDirection
-        initDir = maybe st.displaySettings.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
+        initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
     modify $ \ s -> (clearSelectedDocumentState s)
         { publicShareView              = Just (initialPublicShareViewState nextSeq initDir token)
         , openingDocumentId            = Nothing
@@ -2028,7 +2030,7 @@ enterInvalidPublicShareRoute = do
         nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
 
         initDir :: PreviewWritingDirection
-        initDir = maybe st.displaySettings.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
+        initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
     modify $ \ s -> (clearSelectedDocumentState s)
         { publicShareView              = Just (notFoundPublicShareViewState nextSeq initDir)
         , openingDocumentId            = Nothing
@@ -2102,6 +2104,10 @@ ensureFullOfflineStoreLoaded env = do
             io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             when needPrefs $
                 io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            when (needPrefs && not st.templateModal.tplServerLoaded && null st.templates) $
+                io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+            unless st.quickPalette.localRecentLoaded $
+                io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
 -- | 文書一覧 ('documentSummaries') が未要求であればオンデマンドで取得を開始する。
 ensureDocumentsListLoaded :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2228,6 +2234,8 @@ loadDocLocalBootstrapWithFallback env uid docId =
             eCursors   <- env.offlineStore.listCursorPositions uid
             eModes     <- env.offlineStore.listDocViewModes uid
             ePrefs     <- env.offlineStore.loadUserExtensionPrefs uid
+            eTemplates <- env.offlineStore.loadCachedTemplates uid
+            eRecent    <- env.offlineStore.loadRecentDocIds uid
             let mCached :: Maybe CachedDocument
                 mCached = case eCached of
                     Right (Just c) | c.ownerId == uid -> Just c
@@ -2250,16 +2258,24 @@ loadDocLocalBootstrapWithFallback env uid docId =
 
                 mPrefs :: Maybe UserExtensionPrefs
                 mPrefs = fromRight Nothing ePrefs
+
+                loadedTemplates :: [DocumentTemplate]
+                loadedTemplates = fromRight [] eTemplates
+
+                loadedRecent :: [DocumentId]
+                loadedRecent = fromRight [] eRecent
             case eCached of
                 Left errMsg -> pure (Left errMsg)
                 Right _ -> pure $ Right emptyDocumentLocalBootstrap
-                    { cachedDocument = mCached
-                    , storedDraft    = mDraft
-                    , pendingSave    = mPending
-                    , syncConflict   = mConflict
-                    , cursorPosition = mCursor
-                    , docViewMode    = mMode
-                    , userExtPrefs   = mPrefs
+                    { cachedDocument  = mCached
+                    , storedDraft     = mDraft
+                    , pendingSave     = mPending
+                    , syncConflict    = mConflict
+                    , cursorPosition  = mCursor
+                    , docViewMode     = mMode
+                    , userExtPrefs    = mPrefs
+                    , cachedTemplates = loadedTemplates
+                    , recentDocIds    = loadedRecent
                     }
 
 -- | ユーザー所有の保護対象ローカルデータ件数 (ドラフト・未同期保存・競合) を軽量取得する。

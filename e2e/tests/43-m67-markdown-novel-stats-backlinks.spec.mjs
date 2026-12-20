@@ -55,7 +55,7 @@ async function openExportModal(page) {
 async function setEditorBodyAndSelection(page, bodyText, anchor, head = anchor) {
   await page.evaluate(
     ({ text, a, h }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -158,7 +158,7 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       // 2. Phase 1: Extended Markdown (frontmatter, callout, footnote, [TOC], code highlight, direct task toggle)
       // ------------------------------------------------------------------
       await createNewDocumentViaUi(page);
-      const mdDocId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      const mdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       expect(mdDocId).toBeTruthy();
       createdDocIds.push(mdDocId);
       const mdTitle = `M67総合Markdown ${runTag}`;
@@ -214,7 +214,7 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await expect(taskCheckbox).not.toBeChecked();
       await taskCheckbox.click();
       await expect(taskCheckbox).toBeChecked({ timeout: 10_000 });
-      const bodyAfterCheck = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.view?.state.doc.toString() || '');
+      const bodyAfterCheck = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.doc.toString() || '');
       expect(bodyAfterCheck).toContain('- [x] プレビュー直接チェック項目');
 
       // ------------------------------------------------------------------
@@ -228,7 +228,7 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await setEditorBodyAndSelection(page, editToolsSample, 2, 2);
       await page.keyboard.press('Control+Alt+Digit9');
       await expect
-        .poll(() => page.evaluate(() => globalThis.__tamatsuzuraEditor?.view?.state.doc.toString() || ''))
+        .poll(() => page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.doc.toString() || ''))
         .toContain('- [x] タスクA');
 
       // Renumber ordered list via helper/command palette or editor command
@@ -238,7 +238,7 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await page.locator('#tt-command-palette-input').fill('番号付きリストを連番');
       await page.keyboard.press('Enter');
       await expect
-        .poll(() => page.evaluate(() => globalThis.__tamatsuzuraEditor?.view?.state.doc.toString() || ''))
+        .poll(() => page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.doc.toString() || ''))
         .toContain('1. 五番\n2. 九番');
 
       // Restore richMd and test [[ wiki-link autocomplete insertion at end of document (outside code fences)
@@ -251,7 +251,7 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await page.keyboard.press('Enter');
       await expect(wikiMenu).toBeHidden();
       await expect
-        .poll(() => page.evaluate(() => globalThis.__tamatsuzuraEditor?.view?.state.doc.toString() || ''))
+        .poll(() => page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.doc.toString() || ''))
         .toContain(`[[${targetTitle}]]`);
 
       await saveDocumentViaUi(page);

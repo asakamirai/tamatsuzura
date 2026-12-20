@@ -11,12 +11,14 @@ import {
 } from "./zip-writer.js";
 import {
   TamaTsuzuraFileTransferBridge,
-  ZipImportReader,
   classifyDroppedFiles,
+} from "./browser-bridge.js";
+import {
+  ZipImportReader,
   extractFrontmatterSnippet,
   fromDosDateTime,
   validateZipImportPath,
-} from "./browser-bridge.js";
+} from "./bridge/zip-reader.js";
 
 const enc = new TextEncoder();
 
@@ -450,22 +452,22 @@ test("TamaTsuzuraFileTransferBridge handles sequential file import session and Z
 
   const handle = dropRes.payload.handle;
   const r0 = JSON.parse(await bridge.readImportSessionFile(handle, 0, 30));
-  assert.deepEqual(r0, { status: "selected", fileName: "one.md", content: "# One" });
+  assert.deepEqual(r0, { ok: true, data: { status: "selected", fileName: "one.md", content: "# One" } });
 
   // Re-reading already consumed index fails safely because File reference was released
   const r0Again = JSON.parse(await bridge.readImportSessionFile(handle, 0, 30));
-  assert.equal(r0Again.status, "error");
+  assert.equal(r0Again.ok, false);
 
   const r1 = JSON.parse(await bridge.readImportSessionFile(handle, 1, 30));
-  assert.deepEqual(r1, { status: "selected", fileName: "two.txt", content: "Two body" });
+  assert.deepEqual(r1, { ok: true, data: { status: "selected", fileName: "two.txt", content: "Two body" } });
 
   const r2 = JSON.parse(await bridge.readImportSessionFile(handle, 2, 30));
-  assert.equal(r2.status, "error");
+  assert.equal(r2.ok, false);
   assert.equal(r2.code, "too_large");
 
   bridge.abortImportSession(handle);
   const rAfterAbort = JSON.parse(await bridge.readImportSessionFile(handle, 1, 30));
-  assert.equal(rAfterAbort.status, "error");
+  assert.equal(rAfterAbort.ok, false);
 
   // Backup / ZIP drop session
   const writer = new StreamingZipWriter({ compress: false });
@@ -479,13 +481,47 @@ test("TamaTsuzuraFileTransferBridge handles sequential file import session and Z
 
   const entryRes = JSON.parse(await bridge.readZipImportEntry(zHandle, 1));
   assert.equal(entryRes.ok, true);
-  assert.equal(entryRes.entryPath, "notes/sample.md");
-  assert.equal(entryRes.content, "---\ntitle: \"Sample\"\n---\n\nHello");
+  assert.equal(entryRes.data.entryPath, "notes/sample.md");
+  assert.equal(entryRes.data.content, "---\ntitle: \"Sample\"\n---\n\nHello");
 
   bridge.abortZipImport(zHandle);
   const afterClose = JSON.parse(await bridge.readZipImportEntry(zHandle, 1));
   assert.equal(afterClose.ok, false);
   assert.equal(afterClose.code, "session_not_found");
+
+  // Lazy dynamic import for beginZipExport (M78 RF-WEB-06)
+  const prevUrl = globalThis.URL;
+  const prevDocForExport = globalThis.document;
+  try {
+    let createdBlob = null;
+    globalThis.URL = Object.assign(function FakeURL(...args) { return new prevUrl(...args); }, {
+      createObjectURL(blob) {
+        createdBlob = blob;
+        return "blob:test-zip";
+      },
+      revokeObjectURL() {},
+    });
+    globalThis.document = {
+      body: {
+        appendChild() {},
+        removeChild() {},
+      },
+      createElement() {
+        return { style: {}, click() {}, remove() {} };
+      },
+    };
+    const beginRes = JSON.parse(await bridge.beginZipExport("lazy-test.zip", false));
+    assert.equal(beginRes.ok, true);
+    const expHandle = beginRes.data.handle;
+    const appendRes = JSON.parse(await bridge.appendZipExportEntry(expHandle, "hello.md", "# Hi", Date.UTC(2026, 0, 1)));
+    assert.equal(appendRes.ok, true);
+    const finishRes = JSON.parse(await bridge.finishZipExport(expHandle));
+    assert.equal(finishRes.ok, true);
+    assert.ok(createdBlob && createdBlob.size > 0);
+  } finally {
+    globalThis.URL = prevUrl;
+    globalThis.document = prevDocForExport;
+  }
 
   // JSON drop through backup_or_zip
   const jsonFile = makeFakeFile("backup.json", '{"version":1,"documents":[]}');

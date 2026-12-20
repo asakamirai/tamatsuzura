@@ -76,7 +76,7 @@ import           TamaTsuzura.Client.Update.Core
     , withAuthedApi
     )
 import           TamaTsuzura.Client.Update.Nav        (executeNavigation)
-import           TamaTsuzura.Client.Update.PrefsSync  (persistLocalRecentDocIds)
+import           TamaTsuzura.Client.Update.PrefsSync  (persistCachedTemplates)
 import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DocumentStatusFilter(..)
@@ -360,7 +360,7 @@ handleTemplatesLoaded env authSeq reqSeq eRes =
                         , tplLoading      = False
                         }
                     }
-                persistLocalRecentDocIds env
+                persistCachedTemplates env
             Left err ->
                 modify $ \ s -> s
                     { templateModal = s.templateModal
@@ -398,7 +398,7 @@ handleTemplateSaved env authSeq isUpdate eTpl =
                                 , tplServerLoaded = True
                                 }
                             }
-                persistLocalRecentDocIds env
+                persistCachedTemplates env
             Left err ->
                 modify $ \ s -> s
                     { templateModal = s.templateModal
@@ -440,7 +440,7 @@ handleTemplateDeleted env authSeq deletedId eRes =
                                 , tplServerLoaded    = True
                                 }
                             }
-                persistLocalRecentDocIds env
+                persistCachedTemplates env
             Left err ->
                 modify $ \ s -> s
                     { templateModal = s.templateModal

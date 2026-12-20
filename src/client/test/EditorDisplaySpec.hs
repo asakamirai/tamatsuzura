@@ -178,7 +178,9 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , DocumentViewMode(..)
     , EditorContentWidth(..)
@@ -204,8 +206,10 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeDocumentViewModeListJson
     , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
+    , defaultDeviceLayoutPrefs
     , defaultDisplaySettings
     , defaultSplitRatioPercent
+    , defaultSyncedDisplayPrefs
     , defaultUserExtensionPrefs
     , encodeDisplaySettingsJson
     , encodeDocumentCursorPositionJson
@@ -419,7 +423,7 @@ spec = do
             encodeEditorCommandJson CmdRedo `shouldBe` "{\"type\":\"redo\"}"
 
         it "decodes all CodeMirror editor events and rejects malformed JSON" $ do
-            decodeEditorEventJson "{\"type\":\"saveShortcut\"}" `shouldBe` Right EvtSaveShortcut
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"save\"}" `shouldBe` Right (EvtBuiltinShortcut ScSave)
             decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":true}" `shouldBe` Right (EvtOpenSearch True Nothing)
             decodeEditorEventJson "{\"type\":\"openSearch\",\"showReplace\":false,\"initialQuery\":\"hello\"}" `shouldBe` Right (EvtOpenSearch False (Just "hello"))
             decodeEditorEventJson "{\"type\":\"closeSearch\"}" `shouldBe` Right EvtCloseSearch
@@ -432,7 +436,7 @@ spec = do
             decodeEditorEventJson
                 "{\"type\":\"bodyChanged\",\"body\":\"abc\",\"stats\":{\"lineCount\":1,\"charCount\":3,\"cursorLine\":1,\"cursorCol\":4}}"
                 `shouldBe` Right (EvtBodyChanged "abc" (EditorStats 1 3 1 4 0 0 3 0 1) Nothing Nothing)
-            decodeEditorEventJson "{\"type\":\"openCommandPalette\"}" `shouldBe` Right EvtOpenCommandPalette
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"command_palette\"}" `shouldBe` Right (EvtBuiltinShortcut ScCommandPalette)
             decodeEditorEventJson "{\"type\":\"unknownEvent\"}" `shouldSatisfy` isLeftEither
             decodeEditorEventJson "{broken" `shouldSatisfy` isLeftEither
 
@@ -1626,9 +1630,9 @@ spec = do
         it "roundtrips showInvisibles in DisplaySettings, encodes fold/invisibles commands, persists toggle, guards fold commands, and renders UI controls" $ do
             -- 1. DisplaySettings showInvisibles backward-compatible JSON codec
             decodeDisplaySettingsJson "{}" `shouldBe` defaultDisplaySettings
-            defaultDisplaySettings.showInvisibles `shouldBe` False
+            defaultDisplaySettings.synced.showInvisibles `shouldBe` False
             let dsInvOn :: DisplaySettings
-                dsInvOn = defaultDisplaySettings { showInvisibles = True }
+                dsInvOn = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { showInvisibles = True } }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson dsInvOn) `shouldBe` dsInvOn
             encodeDisplaySettingsJson dsInvOn `shouldSatisfy` Txt.isInfixOf "\"showInvisibles\":true"
             decodeDisplaySettingsJson "{\"showInvisibles\":\"not-a-bool\"}" `shouldBe` defaultDisplaySettings
@@ -1660,7 +1664,7 @@ spec = do
 
             -- ClientPreferencesLoaded syncs showInvisibles and editor options to editor bridge immediately
             (stLoaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 dsInvOn] authBase
-            stLoaded.displaySettings.showInvisibles `shouldBe` True
+            stLoaded.displaySettings.synced.showInvisibles `shouldBe` True
             readIORef cmdsRef `shouldReturn`
                 [ CmdSetShowInvisibles True
                 , CmdSetEditorOptions True True False
@@ -1675,9 +1679,9 @@ spec = do
                     , toolbarMenuOpen     = True
                     }
             (stInvOff, _) <- runActionQueue env [SetShowInvisibles False] stMdOpen
-            stInvOff.displaySettings.showInvisibles `shouldBe` False
+            stInvOff.displaySettings.synced.showInvisibles `shouldBe` False
             savedDs1 <- readIORef savedDsRef
-            map (.showInvisibles) savedDs1 `shouldBe` [False]
+            map (\ ds -> ds.synced.showInvisibles) savedDs1 `shouldBe` [False]
             readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles False]
 
             -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split and close overflow menu
@@ -1887,7 +1891,7 @@ spec = do
             anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"type\":\"scrollPreviewToAnchor\""
             anchorCmdJson `shouldSatisfy` Txt.isInfixOf "\"anchorId\":\"tt-md-h-intro\""
 
-            decodeEditorEventJson "{\"type\":\"toggleOutline\"}" `shouldBe` Right EvtToggleOutline
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"toggle_outline\"}" `shouldBe` Right (EvtBuiltinShortcut ScToggleOutline)
 
         it "toggles live outline, jumps across Edit/Split/Preview (including >250-block expansion), respects guards, and renders outline UI" $ do
             (env, _, cmdsRef, _, _, _) <- mkFullMockClientEnv
@@ -1980,10 +1984,10 @@ spec = do
             (_, _) <- runActionQueue env [JumpToOutlineHeading 4 "tt-md-h-第一節"] stMobile
             readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 False]
 
-            -- 7. Shortcut EvtToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
-            (stClosedByShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stOpen
+            -- 7. Shortcut EvtBuiltinShortcut ScToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
+            (stClosedByShortcut, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleOutline)] stOpen
             stClosedByShortcut.outline.outlinePanelOpen `shouldBe` False
-            (stReopened, _) <- runActionQueue env [EditorEventReceived EvtToggleOutline] stClosedByShortcut
+            (stReopened, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleOutline)] stClosedByShortcut
             stReopened.outline.outlinePanelOpen `shouldBe` True
             (stClosed, _) <- runActionQueue env [CloseOutlinePanel] stReopened
             stClosed.outline.outlinePanelOpen `shouldBe` False
@@ -2022,22 +2026,24 @@ spec = do
     describe "M48 Phase 1: Writing typography settings, editor options, and Zen mode" $ do
         it "roundtrips M48 DisplaySettings fields with backward-compatible defaults and integrates ScToggleZenMode with zero conflicts" $ do
             -- 1. DisplaySettings M48 typography & editor option JSON codecs
-            defaultDisplaySettings.fontFamily `shouldBe` FontFamilyMono
-            defaultDisplaySettings.lineHeight `shouldBe` LineHeightNormal
-            defaultDisplaySettings.contentWidth `shouldBe` ContentWidthFull
-            defaultDisplaySettings.showLineNumbers `shouldBe` True
-            defaultDisplaySettings.lineWrapping `shouldBe` True
-            defaultDisplaySettings.typewriterScroll `shouldBe` False
+            defaultDisplaySettings.synced.fontFamily `shouldBe` FontFamilyMono
+            defaultDisplaySettings.synced.lineHeight `shouldBe` LineHeightNormal
+            defaultDisplaySettings.synced.contentWidth `shouldBe` ContentWidthFull
+            defaultDisplaySettings.synced.showLineNumbers `shouldBe` True
+            defaultDisplaySettings.synced.lineWrapping `shouldBe` True
+            defaultDisplaySettings.synced.typewriterScroll `shouldBe` False
 
             let m48Combinations :: [DisplaySettings]
                 m48Combinations =
                     [ defaultDisplaySettings
-                        { fontFamily       = fam
-                        , lineHeight       = lh
-                        , contentWidth     = cw
-                        , showLineNumbers  = ln
-                        , lineWrapping     = wr
-                        , typewriterScroll = tw
+                        { synced = defaultSyncedDisplayPrefs
+                            { fontFamily       = fam
+                            , lineHeight       = lh
+                            , contentWidth     = cw
+                            , showLineNumbers  = ln
+                            , lineWrapping     = wr
+                            , typewriterScroll = tw
+                            }
                         }
                     | fam <- [minBound .. maxBound]
                     , lh  <- [minBound .. maxBound]
@@ -2054,16 +2060,18 @@ spec = do
                 `shouldBe` defaultDisplaySettings
             -- Lenient enum fallback preserves valid sibling fields while rejecting wrong JSON types
             (Aeson.decode "{\"theme\":\"neon\",\"fontSize\":\"large\"}" :: Maybe DisplaySettings)
-                `shouldBe` Just (defaultDisplaySettings { fontSize = FontLarge })
+                `shouldBe` Just (defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { fontSize = FontLarge } })
             (Aeson.decode "{\"theme\":123,\"fontSize\":\"large\"}" :: Maybe DisplaySettings)
                 `shouldBe` Nothing
             Aeson.decode (Aeson.encode defaultDisplaySettings)
                 `shouldBe` Just (Aeson.toJSON defaultDisplaySettings)
             decodeDisplaySettingsJson "{\"showLineNumbers\":false,\"lineWrapping\":false,\"typewriterScroll\":true}"
                 `shouldBe` defaultDisplaySettings
-                    { showLineNumbers  = False
-                    , lineWrapping     = False
-                    , typewriterScroll = True
+                    { synced = defaultSyncedDisplayPrefs
+                        { showLineNumbers  = False
+                        , lineWrapping     = False
+                        , typewriterScroll = True
+                        }
                     }
 
             -- 2. ScToggleZenMode shortcut catalog, default chord, and EditorBridge codecs
@@ -2086,7 +2094,7 @@ spec = do
             optsJson `shouldSatisfy` Txt.isInfixOf "\"showLineNumbers\":false"
             optsJson `shouldSatisfy` Txt.isInfixOf "\"lineWrapping\":false"
             optsJson `shouldSatisfy` Txt.isInfixOf "\"typewriterScroll\":true"
-            decodeEditorEventJson "{\"type\":\"toggleZenMode\"}" `shouldBe` Right EvtToggleZenMode
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"toggle_zen_mode\"}" `shouldBe` Right (EvtBuiltinShortcut ScToggleZenMode)
 
         it "persists M48 display settings, toggles advanced display bar, manages Zen mode on Markdown/PlainText, and enforces auto-exit invariants" $ do
             savedDsRef <- newIORef ([] :: [DisplaySettings])
@@ -2148,12 +2156,12 @@ spec = do
                 , SetTypewriterScroll True
                 ]
                 stAdvOpen
-            stCustomized.displaySettings.fontFamily `shouldBe` FontFamilySerif
-            stCustomized.displaySettings.lineHeight `shouldBe` LineHeightRelaxed
-            stCustomized.displaySettings.contentWidth `shouldBe` ContentWidthReadable
-            stCustomized.displaySettings.showLineNumbers `shouldBe` False
-            stCustomized.displaySettings.lineWrapping `shouldBe` False
-            stCustomized.displaySettings.typewriterScroll `shouldBe` True
+            stCustomized.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
+            stCustomized.displaySettings.synced.lineHeight `shouldBe` LineHeightRelaxed
+            stCustomized.displaySettings.synced.contentWidth `shouldBe` ContentWidthReadable
+            stCustomized.displaySettings.synced.showLineNumbers `shouldBe` False
+            stCustomized.displaySettings.synced.lineWrapping `shouldBe` False
+            stCustomized.displaySettings.synced.typewriterScroll `shouldBe` True
             savedList <- readIORef savedDsRef
             length savedList `shouldBe` 6
             readIORef cmdsRef `shouldReturn`
@@ -2175,12 +2183,12 @@ spec = do
             zenHtml `shouldSatisfy` Txt.isInfixOf "tt-app-zen"
             zenHtml `shouldSatisfy` Txt.isInfixOf "data-zen-exit=\"true\""
 
-            -- 4. ExitZenMode and EvtToggleZenMode toggle cleanly; Zen mode also works on PlainText
+            -- 4. ExitZenMode and EvtBuiltinShortcut ScToggleZenMode toggle cleanly; Zen mode also works on PlainText
             (stExited, _) <- runActionQueue env [ExitZenMode] stZen
             stExited.zenModeActive `shouldBe` False
-            (stViaShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stExited
+            (stViaShortcut, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleZenMode)] stExited
             stViaShortcut.zenModeActive `shouldBe` True
-            (stOffShortcut, _) <- runActionQueue env [EditorEventReceived EvtToggleZenMode] stViaShortcut
+            (stOffShortcut, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleZenMode)] stViaShortcut
             stOffShortcut.zenModeActive `shouldBe` False
 
             let stPlain :: ClientState
@@ -2200,28 +2208,32 @@ spec = do
     describe "M48 Phase 2: Split pane resize, desktop sidebar collapse, AST source-line attributes, and scroll sync" $ do
         it "roundtrips M48 Phase 2 DisplaySettings with split ratio clamping and attaches data-source-line to every top-level Markdown block" $ do
             -- 1. DisplaySettings Phase 2 defaults, clamping, and backward-compatible JSON codecs
-            defaultDisplaySettings.sidebarCollapsed `shouldBe` False
-            defaultDisplaySettings.splitRatioPercent `shouldBe` defaultSplitRatioPercent
-            defaultDisplaySettings.scrollSyncEnabled `shouldBe` True
+            defaultDisplaySettings.device.sidebarCollapsed `shouldBe` False
+            defaultDisplaySettings.device.splitRatioPercent `shouldBe` defaultSplitRatioPercent
+            defaultDisplaySettings.synced.scrollSyncEnabled `shouldBe` True
             clampSplitRatioPercent 5 `shouldBe` 20
             clampSplitRatioPercent 50 `shouldBe` 50
             clampSplitRatioPercent 95 `shouldBe` 80
 
             let customDs :: DisplaySettings
                 customDs = defaultDisplaySettings
-                    { sidebarCollapsed  = True
-                    , splitRatioPercent = 65
-                    , scrollSyncEnabled = False
+                    { synced = defaultSyncedDisplayPrefs { scrollSyncEnabled = False }
+                    , device = defaultDeviceLayoutPrefs
+                        { sidebarCollapsed  = True
+                        , splitRatioPercent = 65
+                        }
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson customDs) `shouldBe` customDs
             decodeDisplaySettingsJson "{\"sidebarCollapsed\":true,\"splitRatioPercent\":5,\"scrollSyncEnabled\":false}"
                 `shouldBe` defaultDisplaySettings
-                    { sidebarCollapsed  = True
-                    , splitRatioPercent = 20
-                    , scrollSyncEnabled = False
+                    { synced = defaultSyncedDisplayPrefs { scrollSyncEnabled = False }
+                    , device = defaultDeviceLayoutPrefs
+                        { sidebarCollapsed  = True
+                        , splitRatioPercent = 20
+                        }
                     }
             decodeDisplaySettingsJson "{\"splitRatioPercent\":99}"
-                `shouldBe` defaultDisplaySettings { splitRatioPercent = 80 }
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { splitRatioPercent = 80 } }
             decodeEditorEventJson "{\"type\":\"splitRatioChanged\",\"ratio\":62}"
                 `shouldBe` Right (EvtSplitRatioChanged 62)
 
@@ -2312,7 +2324,7 @@ spec = do
 
             -- 1. ToggleDesktopSidebar persists collapsed/expanded state and renders accessible header button + sidebar id
             (stCollapsed, _) <- runActionQueue env [ToggleDesktopSidebar] stBase
-            stCollapsed.displaySettings.sidebarCollapsed `shouldBe` True
+            stCollapsed.displaySettings.device.sidebarCollapsed `shouldBe` True
             let collapsedHtml :: Text
                 collapsedHtml = TxtEnc.decodeUtf8Lenient
                     (LazyBS.toStrict (toHtmlWith () () stCollapsed (viewClient jaMessages stCollapsed)))
@@ -2333,16 +2345,16 @@ spec = do
                 , SetScrollSyncEnabled False
                 ]
                 stCollapsed
-            stSplit.displaySettings.splitRatioPercent `shouldBe` 35
-            stSplit.displaySettings.scrollSyncEnabled `shouldBe` False
+            stSplit.displaySettings.device.splitRatioPercent `shouldBe` 35
+            stSplit.displaySettings.synced.scrollSyncEnabled `shouldBe` False
             savedSteps <- readIORef savedDsRef
-            map (.splitRatioPercent) savedSteps `shouldBe` [80, 35, 35]
-            map (.scrollSyncEnabled) savedSteps `shouldBe` [True, True, False]
+            map (\ ds -> ds.device.splitRatioPercent) savedSteps `shouldBe` [80, 35, 35]
+            map (\ ds -> ds.synced.scrollSyncEnabled) savedSteps `shouldBe` [True, True, False]
 
             -- Duplicate EvtSplitRatioChanged with identical ratio does not trigger redundant storage write
             writeIORef savedDsRef []
             (stSameRatio, _) <- runActionQueue env [EditorEventReceived (EvtSplitRatioChanged 35)] stSplit
-            stSameRatio.displaySettings.splitRatioPercent `shouldBe` 35
+            stSameRatio.displaySettings.device.splitRatioPercent `shouldBe` 35
             readIORef savedDsRef `shouldReturn` []
 
             -- ModeSplit renders split resizer with ARIA range, scroll-sync toggle button, and data-source-line preview blocks
@@ -2358,7 +2370,7 @@ spec = do
 
             -- 3. ResetSplitRatio restores 50%; PlainText also renders split resizer and scroll-sync toggle (M67 Phase 1)
             (stReset, _) <- runActionQueue env [ResetSplitRatio] stSplit
-            stReset.displaySettings.splitRatioPercent `shouldBe` 50
+            stReset.displaySettings.device.splitRatioPercent `shouldBe` 50
             let stPlainSplit :: ClientState
                 stPlainSplit = stReset { draft = withDraftFormat FormatPlainText stReset.draft }
                 plainSplitHtml :: Text
@@ -2371,14 +2383,14 @@ spec = do
     describe "M62 per-document local Markdown preview mode persistence" $ do
         it "roundtrips rememberDocViewMode as device-local DisplaySettings and validates DocumentViewMode / TabDocViewModeUpdated / resolveDocumentViewMode" $ do
             -- 1. rememberDocViewMode defaults True, roundtrips JSON, and stays device-local across synced display updates & logout scrub
-            defaultDisplaySettings.rememberDocViewMode `shouldBe` True
-            (decodeDisplaySettingsJson "{}").rememberDocViewMode `shouldBe` True
+            defaultDisplaySettings.device.rememberDocViewMode `shouldBe` True
+            (decodeDisplaySettingsJson "{}").device.rememberDocViewMode `shouldBe` True
             let dsOff :: DisplaySettings
-                dsOff = defaultDisplaySettings { rememberDocViewMode = False }
-            (decodeDisplaySettingsJson (encodeDisplaySettingsJson dsOff)).rememberDocViewMode `shouldBe` False
-            let syncedFromServer = extractSyncedDisplaySettings (defaultDisplaySettings { theme = ThemeDark })
-            (applySyncedDisplaySettings syncedFromServer dsOff).rememberDocViewMode `shouldBe` False
-            (resetSyncedDisplayToBaseline defaultDisplaySettings dsOff).rememberDocViewMode `shouldBe` False
+                dsOff = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { rememberDocViewMode = False } }
+            (decodeDisplaySettingsJson (encodeDisplaySettingsJson dsOff)).device.rememberDocViewMode `shouldBe` False
+            let syncedFromServer = extractSyncedDisplaySettings (defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } })
+            (applySyncedDisplaySettings syncedFromServer dsOff).device.rememberDocViewMode `shouldBe` False
+            (resetSyncedDisplayToBaseline defaultDisplaySettings dsOff).device.rememberDocViewMode `shouldBe` False
 
             -- 2. DocumentViewMode JSON & owner-isolated filtering / rename / merge helpers
             maxStoredDocViewModes `shouldBe` 500
@@ -2482,8 +2494,8 @@ spec = do
             stB0.editorViewMode `shouldBe` ModeEdit
             readIORef savedVmRef `shouldReturn` []
             (stBPrev, _) <- runActionQueue env
-                [ EditorEventReceived EvtTogglePreview
-                , EditorEventReceived EvtTogglePreview
+                [ EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)
+                , EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)
                 ]
                 stB0
             stBPrev.editorViewMode `shouldBe` ModePreview
@@ -2595,10 +2607,10 @@ spec = do
 
             -- Turning OFF saves DisplaySettings locally without marking server prefs dirty
             (stOff, _) <- runActionQueue env [SetRememberDocViewMode False] st0
-            stOff.displaySettings.rememberDocViewMode `shouldBe` False
+            stOff.displaySettings.device.rememberDocViewMode `shouldBe` False
             stOff.prefsSync.prefsDirty `shouldBe` False
             savedDs <- readIORef savedDsRef
-            map (.rememberDocViewMode) savedDs `shouldBe` [False]
+            map (\ ds -> ds.device.rememberDocViewMode) savedDs `shouldBe` [False]
 
             -- While OFF, opening Doc A opens in ModeEdit, and manual switches do NOT overwrite stored ModeSplit
             (stOffOpened, _) <- runActionQueue env [RequestOpenDocument docA.id] stOff
@@ -2730,7 +2742,7 @@ spec = do
                     , draft            = draftFromDocument localDoc
                     , editorViewMode   = ModeSplit
                     , docViewModes     = Map.fromList [(localId, ModeSplit), (trashedDoc.id, ModePreview)]
-                    , displaySettings  = defaultDisplaySettings { rememberDocViewMode = False }
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { rememberDocViewMode = False } }
                     }
 
             -- 1. local-* -> server id promotion renames docViewModes in state and IndexedDB
@@ -2743,7 +2755,7 @@ spec = do
 
             -- 2. Soft-deleted (trashed) Markdown document retains and restores its remembered ModePreview when enabled
             let stForTrash :: ClientState
-                stForTrash = stPromoted { displaySettings = defaultDisplaySettings { rememberDocViewMode = True } }
+                stForTrash = stPromoted { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { rememberDocViewMode = True } } }
             (stTrashedOpened, _) <- runActionQueue env [RequestOpenDocument trashedDoc.id] stForTrash
             stTrashedOpened.editorViewMode `shouldBe` ModePreview
 
@@ -2763,10 +2775,10 @@ spec = do
 
             -- 5. Logout clears in-memory docViewModes, invokes clearUserOfflineData, and preserves device-local rememberDocViewMode
             let stBeforeLogout :: ClientState
-                stBeforeLogout = stAfterPermDel { displaySettings = defaultDisplaySettings { rememberDocViewMode = False } }
+                stBeforeLogout = stAfterPermDel { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { rememberDocViewMode = False } } }
             (stLoggedOut, _) <- runActionQueue env [RequestLogout] stBeforeLogout
             stLoggedOut.docViewModes `shouldBe` Map.empty
-            stLoggedOut.displaySettings.rememberDocViewMode `shouldBe` False
+            stLoggedOut.displaySettings.device.rememberDocViewMode `shouldBe` False
             readIORef clearedRef `shouldReturn` [sessionAlice.user.id]
 
         it "guards InitialRouteLoaded and offline sync until DocViewModesLoaded, handles palette vertical toggle, conflict apply/merge, bulk trash, local discard, TabDocSaved/TabDocDeleted, and 401 expiry" $ do
@@ -3003,13 +3015,13 @@ spec = do
                 st401Base = (mkAuthenticatedStateFor sessionAlice)
                     { openingDocumentId = Just docA.id
                     , docViewModes      = Map.singleton docA.id ModeSplit
-                    , displaySettings   = defaultDisplaySettings { rememberDocViewMode = False }
+                    , displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { rememberDocViewMode = False } }
                     }
             (st401After, _) <- runActionQueue env
                 [ DocumentLoaded 1 docA.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) ]
                 st401Base
             st401After.docViewModes `shouldBe` Map.empty
-            st401After.displaySettings.rememberDocViewMode `shouldBe` False
+            st401After.displaySettings.device.rememberDocViewMode `shouldBe` False
             readIORef clearedRef `shouldReturn` []
 
 
@@ -3784,7 +3796,7 @@ spec = do
                 mkListSt isNarrow pos = authBase
                     { isNarrowViewport = isNarrow
                     , mobilePane       = PaneList
-                    , displaySettings  = defaultDisplaySettings { mobileToolbarPosition = pos }
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = pos } }
                     , filterState      = defaultFilterState { onlyPinned = True }
                     }
 
@@ -3859,7 +3871,7 @@ spec = do
                     , toolbarMenuOpen     = True
                     , displaySettingsOpen = True
                     , displayAdvancedOpen = True
-                    , displaySettings     = defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                    , displaySettings     = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomRight } }
                     }
                 htmlEditable :: Text
                 htmlEditable = renderHtml stEditableBottom
@@ -3905,13 +3917,15 @@ spec = do
                 htmlCollapsedBottom :: Text
                 htmlCollapsedBottom = renderHtml stEditableBottom
                     { displaySettings = defaultDisplaySettings
-                        { mobileToolbarPosition = ToolbarBottomRight
-                        , mdHelperCollapsed     = True
+                        { device = defaultDeviceLayoutPrefs
+                            { mobileToolbarPosition = ToolbarBottomRight
+                            , mdHelperCollapsed     = True
+                            }
                         }
                     }
                 htmlTopMode :: Text
                 htmlTopMode = renderHtml stEditableBottom
-                    { displaySettings = defaultDisplaySettings { mobileToolbarPosition = ToolbarTop }
+                    { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarTop } }
                     }
             Txt.isInfixOf "tt-kb-quick-actions" htmlPlainBottom `shouldBe` True
             Txt.isInfixOf "tt-kb-search-btn" htmlPlainBottom `shouldBe` True
@@ -4000,13 +4014,17 @@ spec = do
             -- 1. Local DisplaySettings JSON wire format & M54 SyncedDisplaySettings conversion
             let sepiaXl :: DisplaySettings
                 sepiaXl = defaultDisplaySettings
-                    { theme    = ThemeSepia
-                    , fontSize = FontXLarge
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeSepia
+                        , fontSize = FontXLarge
+                        }
                     }
                 hcXl :: DisplaySettings
                 hcXl = defaultDisplaySettings
-                    { theme    = ThemeHighContrast
-                    , fontSize = FontXLarge
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeHighContrast
+                        , fontSize = FontXLarge
+                        }
                     }
                 sepiaJson :: Text
                 sepiaJson = encodeDisplaySettingsJson sepiaXl
@@ -4036,15 +4054,15 @@ spec = do
                 (pure (Right []))
                 (pure FilePickCancelled)
             (st1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] authBase
-            st1.displaySettings.theme `shouldBe` ThemeLight
+            st1.displaySettings.synced.theme `shouldBe` ThemeLight
             (st2, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st1
-            st2.displaySettings.theme `shouldBe` ThemeDark
+            st2.displaySettings.synced.theme `shouldBe` ThemeDark
             (st3, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st2
-            st3.displaySettings.theme `shouldBe` ThemeSepia
+            st3.displaySettings.synced.theme `shouldBe` ThemeSepia
             (st4, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st3
-            st4.displaySettings.theme `shouldBe` ThemeHighContrast
+            st4.displaySettings.synced.theme `shouldBe` ThemeHighContrast
             (st5, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] st4
-            st5.displaySettings.theme `shouldBe` ThemeSystem
+            st5.displaySettings.synced.theme `shouldBe` ThemeSystem
 
             -- 3. Display settings bar renders Sepia, High-Contrast, XL buttons with wrapping group and active aria-pressed
             let renderHtml :: ClientState -> Text
@@ -4085,14 +4103,14 @@ spec = do
 
             -- 2. DisplaySettings JSON & M54 SyncedDisplaySettings round-trip
             let enSettings :: DisplaySettings
-                enSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                enSettings = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem, locale = LocaleEn } }
                 jaSettings :: DisplaySettings
-                jaSettings = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleJa }
+                jaSettings = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem, locale = LocaleJa } }
                 enJson :: Text
                 enJson = encodeDisplaySettingsJson enSettings
             enJson `shouldSatisfy` Txt.isInfixOf "\"locale\":\"en\""
             decodeDisplaySettingsJson enJson `shouldBe` enSettings
-            decodeDisplaySettingsJson "{\"theme\":\"light\"}" `shouldBe` defaultDisplaySettings { theme = ThemeLight, locale = LocaleAuto }
+            decodeDisplaySettingsJson "{\"theme\":\"light\"}" `shouldBe` defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeLight, locale = LocaleAuto } }
             (extractSyncedDisplaySettings enSettings).locale `shouldBe` LocaleEn
             (extractSyncedDisplaySettings jaSettings).locale `shouldBe` LocaleJa
             (extractSyncedDisplaySettings defaultDisplaySettings).locale `shouldBe` LocaleAuto
@@ -4130,13 +4148,13 @@ spec = do
 
             -- AppCmdCycleLocale cycles Auto -> Ja -> En -> Auto
             (stJa, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stAutoEn
-            stJa.displaySettings.locale `shouldBe` LocaleJa
+            stJa.displaySettings.synced.locale `shouldBe` LocaleJa
             resolveStateLocale stJa `shouldBe` ResolvedLocaleJa
             (stEn, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stJa
-            stEn.displaySettings.locale `shouldBe` LocaleEn
+            stEn.displaySettings.synced.locale `shouldBe` LocaleEn
             resolveStateLocale stEn `shouldBe` ResolvedLocaleEn
             (stBackAuto, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLocale] stEn
-            stBackAuto.displaySettings.locale `shouldBe` LocaleAuto
+            stBackAuto.displaySettings.synced.locale `shouldBe` LocaleAuto
             resolveStateLocale stBackAuto `shouldBe` ResolvedLocaleEn
 
             -- Explicit SetUiLocale LocaleJa while in ModePreview updates placeholder via CmdSyncShortcuts
@@ -4233,7 +4251,7 @@ spec = do
                 enState = (applyDocumentCreated enMessages (Right docWithFeatures) authBase)
                     { displaySettingsOpen = True
                     , editorViewMode      = ModeSplit
-                    , displaySettings     = defaultDisplaySettings { theme = ThemeSystem, locale = LocaleEn }
+                    , displaySettings     = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem, locale = LocaleEn } }
                     }
                 enHtml :: Text
                 enHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () enState (viewClient enMessages enState)))

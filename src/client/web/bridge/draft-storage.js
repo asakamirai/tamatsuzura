@@ -1,5 +1,6 @@
 // Debounced local IndexedDB draft storage bridge with synchronous unload/pagehide flush.
 
+import { ffiError, ffiOk } from "./constants.js";
 import {
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
@@ -11,9 +12,11 @@ import {
   openTamatsuzuraDb,
   ownerDocKeyRange,
 } from "./db.js";
+import { getLifecycleCoordinator } from "./lifecycle.js";
+import { getBridge } from "./namespace.js";
 
 class TamaTsuzuraDraftStorageBridge {
-  constructor() {
+  constructor(options) {
     this.listeners = new Set();
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
@@ -26,13 +29,20 @@ class TamaTsuzuraDraftStorageBridge {
     this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
 
-    if (typeof window !== "undefined") {
-      window.addEventListener("pagehide", this.handleLifecycleFlush);
-      window.addEventListener("beforeunload", this.handleBeforeUnload);
+    const lifecycle =
+      options && options.lifecycle ? options.lifecycle : getLifecycleCoordinator();
+    this._lifecycleUnsubs = [
+      lifecycle.onPageHide(this.handleLifecycleFlush, 20),
+      lifecycle.onBeforeUnload(this.handleBeforeUnload, 20),
+      lifecycle.onHidden(this.handleLifecycleFlush, 20),
+    ];
+  }
+
+  dispose() {
+    for (const unsub of this._lifecycleUnsubs) {
+      unsub();
     }
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", this.handleVisibilityChange);
-    }
+    this._lifecycleUnsubs = [];
   }
 
   getOwnerClearGen(ownerId) {
@@ -70,8 +80,7 @@ class TamaTsuzuraDraftStorageBridge {
   // directly into pendingRecords so pagehide/beforeunload/visibilitychange can flush it to
   // IndexedDB in the same synchronous turn without waiting for an async JS -> Wasm -> JS roundtrip.
   capturePendingEditorBody() {
-    const editor =
-      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    const editor = getBridge("editor");
     if (
       !editor ||
       !(editor.hasPendingBodySync || editor.pendingCompositionSync) ||
@@ -223,8 +232,7 @@ class TamaTsuzuraDraftStorageBridge {
     if (pending && !pending.__needsBodyLookup && typeof pending.body === "string") {
       return pending.body;
     }
-    const editor =
-      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraEditor : null;
+    const editor = getBridge("editor");
     const ownerMatchesActiveContext = Boolean(
       this.activeDraftContext &&
         this.activeDraftContext.ownerId === ownerId &&
@@ -692,7 +700,7 @@ class TamaTsuzuraDraftStorageBridge {
 
   async getDraft(ownerId, docId) {
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
-      return JSON.stringify({ ok: true, draft: null });
+      return ffiOk(null);
     }
     try {
       const db = await this.openDb();
@@ -710,16 +718,16 @@ class TamaTsuzuraDraftStorageBridge {
         };
         req.onerror = () => reject(req.error || new Error("IndexedDB read failed (drafts)"));
       });
-      return JSON.stringify({ ok: true, draft });
+      return ffiOk(draft);
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("idb_read_failed", msg);
     }
   }
 
   async listDrafts(ownerId) {
     if (ownerId !== undefined && !isNonEmptyString(ownerId)) {
-      return JSON.stringify({ ok: true, drafts: [] });
+      return ffiOk([]);
     }
     try {
       const db = await this.openDb();
@@ -738,10 +746,10 @@ class TamaTsuzuraDraftStorageBridge {
         };
         req.onerror = () => reject(req.error || new Error("IndexedDB read failed"));
       });
-      return JSON.stringify({ ok: true, drafts });
+      return ffiOk(drafts);
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("idb_read_failed", msg);
     }
   }
 }

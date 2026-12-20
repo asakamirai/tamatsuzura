@@ -100,7 +100,9 @@ import           TamaTsuzura.Client.I18n              (DiffUiMessages(..), UiMes
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , defaultDeviceLayoutPrefs
     , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineStore(..)
@@ -1535,14 +1537,14 @@ spec = do
                     , draftMetaDirty   = True
                     , diffViewMode     = DiffModeSideBySide
                     , isNarrowViewport = False
-                    , displaySettings  = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityAuto } }
                     }
             canUseSideBySideDiff stWide `shouldBe` True
             effectiveDiffDisplayMode stWide `shouldBe` DiffModeSideBySide
             canUseSideBySideDiff (stWide { isNarrowViewport = True }) `shouldBe` False
             effectiveDiffDisplayMode (stWide { isNarrowViewport = True }) `shouldBe` DiffModeUnified
-            canUseSideBySideDiff (stWide { displaySettings = defaultDisplaySettings { layoutDensity = DensityCompact } }) `shouldBe` False
-            effectiveDiffDisplayMode (stWide { displaySettings = defaultDisplaySettings { layoutDensity = DensityCompact } }) `shouldBe` DiffModeUnified
+            canUseSideBySideDiff (stWide { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } } }) `shouldBe` False
+            effectiveDiffDisplayMode (stWide { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } } }) `shouldBe` DiffModeUnified
 
             -- 2. Pending CodeMirror body is flushed before computing Diff-before-Save modal
             let renderClientHtml :: ClientState -> Text

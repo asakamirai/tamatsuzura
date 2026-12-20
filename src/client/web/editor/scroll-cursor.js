@@ -3,26 +3,24 @@
 import { EditorView } from "@codemirror/view";
 import { foldedRanges, unfoldEffect } from "@codemirror/language";
 import { computeTypewriterScrollTop } from "../editor-extensions.js";
+import { getBridge } from "../bridge/namespace.js";
 import { CURSOR_POS_EMIT_DEBOUNCE_MS } from "./extensions.js";
 
 export const scrollCursorMethods = {
   handleLifecycleFlush(event) {
-    if (
-      typeof globalThis !== "undefined" &&
-      globalThis.__tamatsuzuraStorage &&
-      typeof globalThis.__tamatsuzuraStorage.capturePendingEditorBody === "function"
-    ) {
-      globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
+    const storage = getBridge("storage");
+    if (storage && typeof storage.capturePendingEditorBody === "function") {
+      storage.capturePendingEditorBody();
     }
     this.flushPendingBodySync();
     // On beforeunload, let TamaTsuzuraOfflineStoreBridge.handleBeforeUnload persist the live cursor
     // synchronously without invoking Wasm re-entrantly; on pagehide, defer to the offline bridge's
     // ordered flushPendingCursorPositions -> emitLiveEditorCursorBeforeHide -> emitTabHidden sequence
     // when available so the fast no-eviction IndexedDB put always enters the queue first.
-    const hasOfflineCursorFlush =
-      typeof globalThis !== "undefined" &&
-      globalThis.__tamatsuzuraOffline &&
-      typeof globalThis.__tamatsuzuraOffline.emitLiveEditorCursorBeforeHide === "function";
+    const offline = getBridge("offline");
+    const hasOfflineCursorFlush = Boolean(
+      offline && typeof offline.emitLiveEditorCursorBeforeHide === "function"
+    );
     if (
       (!event || event.type !== "beforeunload") &&
       !hasOfflineCursorFlush &&
@@ -36,18 +34,15 @@ export const scrollCursorMethods = {
 
   handleVisibilityChange() {
     if (typeof document !== "undefined" && document.visibilityState === "hidden") {
-      if (
-        typeof globalThis !== "undefined" &&
-        globalThis.__tamatsuzuraStorage &&
-        typeof globalThis.__tamatsuzuraStorage.capturePendingEditorBody === "function"
-      ) {
-        globalThis.__tamatsuzuraStorage.capturePendingEditorBody();
+      const storage = getBridge("storage");
+      if (storage && typeof storage.capturePendingEditorBody === "function") {
+        storage.capturePendingEditorBody();
       }
       this.flushPendingBodySync();
-      const hasOfflineCursorFlush =
-        typeof globalThis !== "undefined" &&
-        globalThis.__tamatsuzuraOffline &&
-        typeof globalThis.__tamatsuzuraOffline.emitLiveEditorCursorBeforeHide === "function";
+      const offline = getBridge("offline");
+      const hasOfflineCursorFlush = Boolean(
+        offline && typeof offline.emitLiveEditorCursorBeforeHide === "function"
+      );
       if (!hasOfflineCursorFlush && this.currentDocId && this.hasUserPositionDirty) {
         this.emitLiveCursorPosition(true);
         this.hasUserPositionDirty = false;
@@ -284,11 +279,9 @@ export const scrollCursorMethods = {
     if (!Number.isFinite(numLine)) {
       return false;
     }
-    if (
-      globalThis.__tamatsuzuraPreviewBridge &&
-      typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function"
-    ) {
-      globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
+    const previewBridge = getBridge("preview");
+    if (previewBridge && typeof previewBridge.suppressScrollSync === "function") {
+      previewBridge.suppressScrollSync(250);
     }
     const doc = this.view.state.doc;
     const clampedLine = Math.max(1, Math.min(doc.lines, Math.trunc(numLine)));
@@ -340,11 +333,9 @@ export const scrollCursorMethods = {
       if (this.isRestoringPosition) {
         this.cancelPendingRestore();
       }
-      if (
-        globalThis.__tamatsuzuraPreviewBridge &&
-        typeof globalThis.__tamatsuzuraPreviewBridge.onEditorUserInteract === "function"
-      ) {
-        globalThis.__tamatsuzuraPreviewBridge.onEditorUserInteract();
+      const preview = getBridge("preview");
+      if (preview && typeof preview.onEditorUserInteract === "function") {
+        preview.onEditorUserInteract();
       }
     };
     const onScroll = () => {
@@ -353,11 +344,9 @@ export const scrollCursorMethods = {
       }
       this.hasUserPositionDirty = true;
       this.scheduleCursorPositionEmit();
-      if (
-        globalThis.__tamatsuzuraPreviewBridge &&
-        typeof globalThis.__tamatsuzuraPreviewBridge.onEditorScroll === "function"
-      ) {
-        globalThis.__tamatsuzuraPreviewBridge.onEditorScroll();
+      const preview = getBridge("preview");
+      if (preview && typeof preview.onEditorScroll === "function") {
+        preview.onEditorScroll();
       }
     };
     scroller.addEventListener("scroll", onScroll, { passive: true });

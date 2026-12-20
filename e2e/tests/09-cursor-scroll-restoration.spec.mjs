@@ -36,7 +36,7 @@ function buildLongDocumentBody(prefix, lineCount) {
 async function moveCursorToLineCol(page, lineNumber, colOffset = 0) {
   return await page.evaluate(
     ({ ln, col }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -60,7 +60,7 @@ async function moveCursorToLineCol(page, lineNumber, colOffset = 0) {
 
 async function getEditorCursorAndFocusState(page) {
   return await page.evaluate(() => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) {
       return null;
     }

@@ -114,7 +114,9 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.I18n.En           (enMessages)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocumentSummary(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
     , NetworkStatus(..)
@@ -127,6 +129,7 @@ import           TamaTsuzura.Client.OfflineSync
     , UserExtensionPrefs(..)
     , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
+    , defaultDeviceLayoutPrefs
     , defaultDisplaySettings
     , defaultUserExtensionPrefs
     , encodeTabSyncEventJson
@@ -854,8 +857,8 @@ spec = do
             encodeEditorCommandJson CmdInsertLink
                 `shouldSatisfy` Txt.isInfixOf "\"insertLink\""
 
-            decodeEditorEventJson "{\"type\":\"togglePreview\"}" `shouldBe` Right EvtTogglePreview
-            decodeEditorEventJson "{\"type\":\"openShortcutsHelp\"}" `shouldBe` Right EvtOpenShortcutsHelp
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"toggle_preview\"}" `shouldBe` Right (EvtBuiltinShortcut ScTogglePreview)
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"shortcuts_help\"}" `shouldBe` Right (EvtBuiltinShortcut ScShortcutsHelp)
 
         it "detects macOS platform via OfflineStore on Initialize" $ do
             (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
@@ -895,16 +898,16 @@ spec = do
                     , searchPanel      = mkTestSearchPanel "test" 1 1 Nothing
                     }
             -- Wide viewport: Edit -> Split -> Preview (keeps search open for preview search) -> Edit
-            (s1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) baseSt
+            (s1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) baseSt
             s1.editorViewMode `shouldBe` ModeSplit
             s1.searchPanel.isOpen `shouldBe` True
-            (s2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s1
+            (s2, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) s1
             s2.editorViewMode `shouldBe` ModePreview
             s2.searchPanel.isOpen `shouldBe` True
             s2.searchPanel.showReplace `shouldBe` False
             cmdsAfterPreview <- readIORef cmdRef
             cmdsAfterPreview `shouldSatisfy` elem CmdClearSearch
-            (s3, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) s2
+            (s3, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) s2
             s3.editorViewMode `shouldBe` ModeEdit
             s3.searchPanel.isOpen `shouldBe` True
             -- Returning from ModePreview -> ModeEdit on desktop sends CmdFocus for keyboard continuity
@@ -913,40 +916,40 @@ spec = do
 
             -- Narrow viewport: Edit <-> Preview directly without CmdFocus (no unwanted soft keyboard)
             writeIORef cmdRef []
-            (sn1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { isNarrowViewport = True, mobilePane = PaneEditor })
+            (sn1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) (baseSt { isNarrowViewport = True, mobilePane = PaneEditor })
             sn1.editorViewMode `shouldBe` ModePreview
-            (sn2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) sn1
+            (sn2, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) sn1
             sn2.editorViewMode `shouldBe` ModeEdit
             narrowCmds <- readIORef cmdRef
             narrowCmds `shouldNotSatisfy` elem CmdFocus
 
-            -- Narrow PaneList (hidden editor shell) keeps EvtTogglePreview guarded,
-            -- while M50 allows EvtOpenCommandPalette on any authenticated screen including mobile PaneList
-            (sListPrev, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
+            -- Narrow PaneList (hidden editor shell) keeps ScTogglePreview guarded,
+            -- while M50 allows ScCommandPalette on any authenticated screen including mobile PaneList
+            (sListPrev, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
             sListPrev.editorViewMode `shouldBe` ModeEdit
-            (sListPal, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
+            (sListPal, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScCommandPalette)) (baseSt { isNarrowViewport = True, mobilePane = PaneList })
             sListPal.quickPalette.commandPaletteOpen `shouldBe` True
             sListPal.quickPalette.paletteMode `shouldBe` PaletteModeCommands
 
             -- Trashed (read-only) Markdown document can still toggle preview (and does not CmdFocus on return)
             let trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleUtcTime) docMd
-            (sr1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { selectedDocument = Just trashedDoc })
+            (sr1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) (baseSt { selectedDocument = Just trashedDoc })
             sr1.editorViewMode `shouldBe` ModeSplit
 
-            -- Plain text cycles preview too (M67 Phase 1), while history panel and extensions panel ignore EvtTogglePreview
+            -- Plain text cycles preview too (M67 Phase 1), while history panel and extensions panel ignore ScTogglePreview
             let plainSt :: ClientState
                 plainSt = baseSt { draft = withDraftFormat FormatPlainText baseSt.draft }
-            (sp1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) plainSt
+            (sp1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) plainSt
             sp1.editorViewMode `shouldBe` ModeSplit
-            (sp2, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) sp1
+            (sp2, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) sp1
             sp2.editorViewMode `shouldBe` ModePreview
-            (sh1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { revisionHistory = baseSt.revisionHistory { isHistoryOpen = True } })
+            (sh1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) (baseSt { revisionHistory = baseSt.revisionHistory { isHistoryOpen = True } })
             sh1.editorViewMode `shouldBe` ModeEdit
-            (se1, _) <- runUpdateStep env (EditorEventReceived EvtTogglePreview) (baseSt { extRuntime = baseSt.extRuntime { extensionsPanelOpen = True } })
+            (se1, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) (baseSt { extRuntime = baseSt.extRuntime { extensionsPanelOpen = True } })
             se1.editorViewMode `shouldBe` ModeEdit
 
-            -- Pending debounced editor body is flushed before EvtTogglePreview updates preview cache
+            -- Pending debounced editor body is flushed before ScTogglePreview updates preview cache
             let pendingBody :: PendingEditorBody
                 pendingBody = PendingEditorBody
                     { body        = "# Flushed Heading"
@@ -957,7 +960,7 @@ spec = do
                 flushEnv :: ClientEnv
                 flushEnv = env { consumePendingBody = pure (Just pendingBody) }
             (sFlushed, _) <- runActionQueue flushEnv
-                [ EditorEventReceived EvtTogglePreview ]
+                [ EditorEventReceived (EvtBuiltinShortcut ScTogglePreview) ]
                 (baseSt { hasPendingEditorBody = True, editorViewMode = ModeSplit })
             sFlushed.editorViewMode `shouldBe` ModePreview
             toText sFlushed.draft.body `shouldBe` "# Flushed Heading"
@@ -1033,14 +1036,14 @@ spec = do
             -- Unauthenticated ignores shortcut help toggle
             let unauthSt :: ClientState
                 unauthSt = initialClientState bundledExtensions
-            (su, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) unauthSt
+            (su, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScShortcutsHelp)) unauthSt
             su.shortcutsModalOpen `shouldBe` False
 
             -- Authenticated with no document selected can open and close via Mod+/ and CloseShortcutsModal
             authSt <- mkAuthenticatedState
-            (sOpen, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) authSt
+            (sOpen, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScShortcutsHelp)) authSt
             sOpen.shortcutsModalOpen `shouldBe` True
-            (sClosed, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) sOpen
+            (sClosed, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScShortcutsHelp)) sOpen
             sClosed.shortcutsModalOpen `shouldBe` False
             (sBtnOpen, _) <- runUpdateStep env ToggleShortcutsModal sClosed
             sBtnOpen.shortcutsModalOpen `shouldBe` True
@@ -1066,7 +1069,7 @@ spec = do
             (sPal, _) <- runUpdateStep env ToggleCommandPalette sExcl
             sPal.quickPalette.commandPaletteOpen `shouldBe` True
             sPal.shortcutsModalOpen `shouldBe` False
-            (sEvtPal, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) sExcl
+            (sEvtPal, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScCommandPalette)) sExcl
             sEvtPal.quickPalette.commandPaletteOpen `shouldBe` True
             sEvtPal.shortcutsModalOpen `shouldBe` False
             (sExp, _) <- runUpdateStep env (ExportModalAct OpenExportModal) sExcl
@@ -1083,7 +1086,7 @@ spec = do
             -- Blocking modals (e.g. account settings / confirm empty trash) suppress opening shortcuts help
             let blockingSt :: ClientState
                 blockingSt = docSt { bulkTrash = docSt.bulkTrash { confirmEmptyTrash = True } }
-            (sBlocked, _) <- runUpdateStep env (EditorEventReceived EvtOpenShortcutsHelp) blockingSt
+            (sBlocked, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScShortcutsHelp)) blockingSt
             sBlocked.shortcutsModalOpen `shouldBe` False
 
             -- Logout / unauthenticated reset clears shortcutsModalOpen
@@ -1978,10 +1981,10 @@ spec = do
                 `shouldSatisfy` (\ s -> Txt.isInfixOf "\"macroReplayExtResult\"" s && Txt.isInfixOf "\"next\"" s)
             encodeEditorCommandJson CmdMacroCancelReplay `shouldSatisfy` Txt.isInfixOf "\"macroCancelReplay\""
 
-            decodeEditorEventJson "{\"type\":\"macroToggleRecordShortcut\"}" `shouldBe` Right EvtMacroToggleRecordShortcut
-            decodeEditorEventJson "{\"type\":\"macroPlayOnceShortcut\"}" `shouldBe` Right EvtMacroPlayOnceShortcut
-            decodeEditorEventJson "{\"type\":\"macroPlayRepeatShortcut\"}" `shouldBe` Right EvtMacroPlayRepeatShortcut
-            decodeEditorEventJson "{\"type\":\"macroOpenManagerShortcut\"}" `shouldBe` Right EvtMacroOpenManagerShortcut
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"macro_toggle_record\"}" `shouldBe` Right (EvtBuiltinShortcut ScMacroToggleRecord)
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"macro_play_once\"}" `shouldBe` Right (EvtBuiltinShortcut ScMacroPlayOnce)
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"macro_play_repeat\"}" `shouldBe` Right (EvtBuiltinShortcut ScMacroPlayRepeat)
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"macro_manager\"}" `shouldBe` Right (EvtBuiltinShortcut ScMacroManager)
             decodeEditorEventJson "{\"type\":\"macroRecordingState\",\"recordId\":2,\"recording\":true,\"stepCount\":3}"
                 `shouldBe` Right (EvtMacroRecordingStateChanged 2 True 3)
             decodeEditorEventJson "{\"type\":\"macroRecorded\",\"recordId\":2,\"slotId\":\"quick\",\"steps\":[{\"type\":\"insertText\",\"text\":\"hi\"},{\"type\":\"editorCmd\",\"command\":\"badCmd\"}],\"truncated\":false}"
@@ -2577,7 +2580,7 @@ spec = do
             shortcutIdFromKey "quick_switcher" `shouldBe` Just ScQuickSwitcher
             encodeShortcutTarget (TargetBuiltin ScQuickSwitcher) `shouldBe` "builtin:quick_switcher"
             parseShortcutTarget "builtin:quick_switcher" `shouldBe` Just (TargetBuiltin ScQuickSwitcher)
-            decodeEditorEventJson "{\"type\":\"openQuickSwitcher\"}" `shouldBe` Right EvtOpenQuickSwitcher
+            decodeEditorEventJson "{\"type\":\"builtinShortcut\",\"shortcutId\":\"quick_switcher\"}" `shouldBe` Right (EvtBuiltinShortcut ScQuickSwitcher)
             shortcutPrimaryKey PlatformStandard ScQuickSwitcher `shouldBe` "Ctrl+Alt+K"
             shortcutPrimaryKey PlatformMac ScQuickSwitcher `shouldBe` "⌘⌥K"
             forM_ [PlatformStandard, PlatformMac] $ \ plat -> do
@@ -2603,7 +2606,7 @@ spec = do
             authBase <- mkAuthenticatedState
             let stWithMenus :: ClientState
                 stWithMenus = authBase { headerMenuOpen = True, toolbarMenuOpen = True }
-            (stAfterEvt, _) <- runActionQueue env [EditorEventReceived EvtOpenQuickSwitcher] stWithMenus
+            (stAfterEvt, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScQuickSwitcher)] stWithMenus
             stAfterEvt.headerMenuOpen `shouldBe` False
             stAfterEvt.toolbarMenuOpen `shouldBe` False
 
@@ -2633,7 +2636,7 @@ spec = do
                     }
 
             -- 1. Unselected document + mobile PaneList can launch Quick Switcher and Command Palette
-            (stQuick, _) <- runActionQueue env [EditorEventReceived EvtOpenQuickSwitcher] stNoDoc
+            (stQuick, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScQuickSwitcher)] stNoDoc
             stQuick.quickPalette.commandPaletteOpen `shouldBe` True
             stQuick.quickPalette.paletteMode `shouldBe` PaletteModeQuickSwitcher
             stQuick.quickPalette.paletteActiveIndex `shouldBe` 0
@@ -2837,15 +2840,15 @@ spec = do
 
             -- Executing AppCmdCycleTheme & AppCmdCycleLayoutDensity cycle cleanly
             (stTheme1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] stReady
-            stTheme1.displaySettings.theme `shouldBe` ThemeLight
+            stTheme1.displaySettings.synced.theme `shouldBe` ThemeLight
             (stTheme2, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleTheme] stTheme1
-            stTheme2.displaySettings.theme `shouldBe` ThemeDark
+            stTheme2.displaySettings.synced.theme `shouldBe` ThemeDark
             (stDensity1, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdCycleLayoutDensity] stReady
-            stDensity1.displaySettings.layoutDensity `shouldBe` DensityStandard
+            stDensity1.displaySettings.device.layoutDensity `shouldBe` DensityStandard
 
             -- Executing AppCmdToggleVerticalPreview switches horizontal -> vertical and ModeEdit -> ModePreview
             (stVert, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdToggleVerticalPreview] stReady
-            stVert.displaySettings.previewWritingDirection `shouldBe` WritingVertical
+            stVert.displaySettings.synced.previewWritingDirection `shouldBe` WritingVertical
             stVert.editorViewMode `shouldBe` ModePreview
 
             -- Executing ExecutePaletteMacroSlot starts replay for that specific slot and boosts it in MRU
@@ -2910,7 +2913,7 @@ spec = do
                     }
             (stConfirmedTheme, _) <- runActionQueue env [EditorEventReceived (EvtPaletteKeyNav "confirm")] stConfirmEnabled
             stConfirmedTheme.quickPalette.commandPaletteOpen `shouldBe` False
-            stConfirmedTheme.displaySettings.theme `shouldBe` ThemeLight
+            stConfirmedTheme.displaySettings.synced.theme `shouldBe` ThemeLight
             take 1 stConfirmedTheme.quickPalette.recentCmdKeys `shouldBe` [PalKeyApp AppCmdCycleTheme]
 
             writeIORef cmdRef []
@@ -3109,7 +3112,7 @@ spec = do
                     { selectedDocument    = Just doc
                     , draft               = draftFromDocument doc
                     , extRuntime = authInit.extRuntime { extensionsPanelOpen = True }
-                    , displaySettings     = defaultDisplaySettings { extQuickBarMode = ExtQuickBarExpanded }
+                    , displaySettings     = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { extQuickBarMode = ExtQuickBarExpanded } }
                     }
                 extTrim = ExtensionId "trim-trailing-spaces"
                 extMd   = ExtensionId "markdown-formatter"
@@ -3313,8 +3316,6 @@ spec = do
                     , savedSearches       = defaultUserExtensionPrefs.savedSearches
                     , pinnedQuickCommands = defaultUserExtensionPrefs.pinnedQuickCommands
                     , saveHookCommands    = [(extTrim, cmdTrim)]
-                    , savedRecentDocIds   = defaultUserExtensionPrefs.savedRecentDocIds
-                    , cachedTemplates     = defaultUserExtensionPrefs.cachedTemplates
                     , syncedDisplay       = defaultUserExtensionPrefs.syncedDisplay
                     , prefsVersion        = defaultUserExtensionPrefs.prefsVersion
                     , prefsDirty          = defaultUserExtensionPrefs.prefsDirty
@@ -3766,11 +3767,11 @@ spec = do
             let stEditor :: ClientState
                 stEditor = stModal { shortcutsModalOpen = False }
             (stSide, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleSidebar)] stEditor
-            stSide.displaySettings.sidebarCollapsed `shouldBe` True
+            stSide.displaySettings.device.sidebarCollapsed `shouldBe` True
             (stMeta, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleMetadata)] stEditor
             stMeta.metadataPanelOpen `shouldBe` True
             (stVert, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleVerticalPreview)] stEditor
-            stVert.displaySettings.previewWritingDirection `shouldBe` WritingVertical
+            stVert.displaySettings.synced.previewWritingDirection `shouldBe` WritingVertical
             writeIORef cmdRef []
             (_, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScFoldAll), EditorEventReceived (EvtBuiltinShortcut ScUnfoldAll)] stEditor
             cmdsFold <- readIORef cmdRef

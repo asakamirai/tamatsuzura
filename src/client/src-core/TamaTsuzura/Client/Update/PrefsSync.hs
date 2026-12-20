@@ -6,6 +6,7 @@
 module TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
     , persistLocalRecentDocIds
+    , persistCachedTemplates
     , applySyncedDisplayUpdate
     , applyDeviceLocalDisplayUpdate
     , currentUserExtensionPrefs
@@ -62,10 +63,12 @@ import           TamaTsuzura.Client.Macro
     , sanitizeMacroStore
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , DocumentCursorPosition(..)
     , NetworkStatus(..)
     , OfflineStore(..)
+    , SyncedDisplayPrefs
     , TabSyncEvent(..)
     , UserExtensionPrefs(..)
     , applySyncedDisplaySettings
@@ -185,25 +188,36 @@ persistCurrentUserPrefs env = do
                 then pushUserPreferencesToServer env
                 else withAuthedApi env (fmap (ServerUserPreferencesLoaded stNow.authSessionSeq uid) . fetchUserPreferences)
 
--- | 端末ローカル専用の最近開いた文書履歴 (@recentDocIds@) のみを IndexedDB (@user_ext_prefs@) へ保存する。
--- サーバ同期対象外のため 'prefsDirty' や @PUT /api/auth/preferences@ は発火しない。
+-- | 端末ローカル専用の最近開いた文書履歴 (@recentDocIds@) のみを独立ストア (@user_local_state@) へ軽量保存する (M78 RF-WEB-05)。
+-- @user_ext_prefs@・@cached_templates@ の再シリアライズやサーバ同期 (@PUT /api/auth/preferences@) を一切発火しない。
 persistLocalRecentDocIds :: ClientEnv -> Effect () () ClientState ClientAction
 persistLocalRecentDocIds env = do
     stNow <- get
-    when (stNow.prefsSync.prefsLocalLoaded && not stNow.prefsSync.prefsLocalLoading && not stNow.isLoggingOut) $
+    when (stNow.quickPalette.localRecentLoaded && not stNow.isLoggingOut) $
         for_ (currentUserId stNow) $ \ uid ->
-            io_ (env.offlineStore.putUserExtensionPrefs uid (currentUserExtensionPrefs stNow))
+            io_ (env.offlineStore.putRecentDocIds uid (sanitizeRecentDocIds stNow.quickPalette.recentDocIds))
 
--- | マルチ端末同期対象の表示設定フィールドを更新し、DOM／CodeMirror 反映およびローカル／サーバ永続化を行う。
+-- | 端末ローカル専用のテンプレートキャッシュのみを独立ストア (@cached_templates@) へ保存する (M78 RF-WEB-05)。
+persistCachedTemplates :: ClientEnv -> Effect () () ClientState ClientAction
+persistCachedTemplates env = do
+    stNow <- get
+    unless stNow.isLoggingOut $
+        for_ (currentUserId stNow) $ \ uid ->
+            io_ (env.offlineStore.putCachedTemplates uid stNow.templates)
+
+-- | マルチ端末同期対象の表示設定フィールド ('SyncedDisplayPrefs') を型安全に更新し、DOM／CodeMirror 反映およびローカル／サーバ永続化を行う。
 applySyncedDisplayUpdate ::
        ClientEnv
-    -> (DisplaySettings -> DisplaySettings)
-    -> Maybe (DisplaySettings -> EditorCommand)
+    -> (SyncedDisplayPrefs -> SyncedDisplayPrefs)
+    -> Maybe (SyncedDisplayPrefs -> EditorCommand)
     -> Effect () () ClientState ClientAction
 applySyncedDisplayUpdate env updateFn mEditorCmd = do
     st <- get
-    let nextDs :: DisplaySettings
-        nextDs = updateFn st.displaySettings
+    let nextSynced :: SyncedDisplayPrefs
+        nextSynced = updateFn st.displaySettings.synced
+
+        nextDs :: DisplaySettings
+        nextDs = st.displaySettings { synced = nextSynced }
 
         isAuthed :: Bool
         isAuthed = isJust (currentUserId st)
@@ -212,22 +226,22 @@ applySyncedDisplayUpdate env updateFn mEditorCmd = do
             let preEditSnap :: Maybe SyncedDisplaySettings
                 preEditSnap = case st.prefsSync.prefsPreEditDisplay of
                     Just existing -> Just existing
-                    Nothing       -> Just (extractSyncedDisplaySettings st.displaySettings)
+                    Nothing       -> Just st.displaySettings.synced
             modify $ \ s -> s
                 { displaySettings                = nextDs
                 , prefsSync = s.prefsSync
                     { prefsPreEditDisplay            =
-                    if nextDs.syncDisplaySettings
+                    if nextDs.device.syncDisplaySettings
                         then preEditSnap
                         else s.prefsSync.prefsPreEditDisplay
                     , prefsUserDisplayLoadedOrEdited =
-                    s.prefsSync.prefsUserDisplayLoadedOrEdited || nextDs.syncDisplaySettings
+                    s.prefsSync.prefsUserDisplayLoadedOrEdited || nextDs.device.syncDisplaySettings
                     }
                 }
             io_ $ do
                 env.offlineStore.saveDisplaySettings nextDs
-                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextDs))
-            when nextDs.syncDisplaySettings $ do
+                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextSynced))
+            when nextDs.device.syncDisplaySettings $ do
                 modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
                 persistCurrentUserPrefs env
         else do
@@ -235,17 +249,17 @@ applySyncedDisplayUpdate env updateFn mEditorCmd = do
             io_ $ do
                 env.offlineStore.saveDisplaySettings nextDs
                 env.offlineStore.saveGuestDisplaySettings nextDs
-                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextDs))
+                for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextSynced))
 
--- | 端末ローカル専用の表示設定（サイドバー開閉・分割比率等）のみを更新してローカル保存・DOM 反映する。
+-- | 端末ローカル専用の表示設定 ('DeviceLayoutPrefs': サイドバー開閉・分割比率等) のみを型安全に更新してローカル保存・DOM 反映する。
 applyDeviceLocalDisplayUpdate ::
        ClientEnv
-    -> (DisplaySettings -> DisplaySettings)
+    -> (DeviceLayoutPrefs -> DeviceLayoutPrefs)
     -> Effect () () ClientState ClientAction
 applyDeviceLocalDisplayUpdate env updateFn = do
     st <- get
     let nextDs :: DisplaySettings
-        nextDs = updateFn st.displaySettings
+        nextDs = st.displaySettings { device = updateFn st.displaySettings.device }
 
         isAuthed :: Bool
         isAuthed = isJust (currentUserId st)
@@ -259,12 +273,12 @@ applyDeviceLocalDisplayUpdate env updateFn = do
                 env.offlineStore.saveDisplaySettings nextDs
                 env.offlineStore.saveGuestDisplaySettings nextDs
 
--- | 現在のクライアント状態から IndexedDB 保存用の 'UserExtensionPrefs' スナップショットを組み立てる。
+-- | 現在のクライアント状態から IndexedDB (@user_ext_prefs@) 保存用の 'UserExtensionPrefs' スナップショットを組み立てる。
 currentUserExtensionPrefs :: ClientState -> UserExtensionPrefs
 currentUserExtensionPrefs stNow =
     let syncedDisp :: Maybe SyncedDisplaySettings
         syncedDisp
-            | stNow.displaySettings.syncDisplaySettings && stNow.prefsSync.prefsUserDisplayLoadedOrEdited =
+            | stNow.displaySettings.device.syncDisplaySettings && stNow.prefsSync.prefsUserDisplayLoadedOrEdited =
                 Just (extractSyncedDisplaySettings stNow.displaySettings)
             | otherwise =
                 stNow.prefsSync.prefsLastSyncedPayload >>= (.display)
@@ -277,8 +291,6 @@ currentUserExtensionPrefs stNow =
             , savedSearches     = sanitizeSavedSearches stNow.savedSearch.savedSearches
             , pinnedQuickCommands = stNow.extRuntime.pinnedQuickCommands
             , saveHookCommands    = stNow.extRuntime.saveHookCommands
-            , savedRecentDocIds = sanitizeRecentDocIds stNow.quickPalette.recentDocIds
-            , cachedTemplates   = stNow.templates
             , syncedDisplay     = syncedDisp
             , prefsVersion      = max 0 stNow.prefsSync.prefsVersion
             , prefsDirty        = stNow.prefsSync.prefsDirty
@@ -304,8 +316,6 @@ defaultSessionBaselinePayload stNow =
             , savedSearches     = []
             , pinnedQuickCommands = Nothing
             , saveHookCommands    = []
-            , savedRecentDocIds = []
-            , cachedTemplates   = []
             , syncedDisplay     = baseDisplay
             , prefsVersion      = 0
             , prefsDirty        = False
@@ -323,7 +333,7 @@ hasLocalPrefCustomizations stNow =
         || not (null stNow.savedSearch.savedSearches)
         || isJust stNow.extRuntime.pinnedQuickCommands
         || not (null stNow.extRuntime.saveHookCommands)
-        || (stNow.displaySettings.syncDisplaySettings
+        || (stNow.displaySettings.device.syncDisplaySettings
                 && extractSyncedDisplaySettings stNow.displaySettings /= extractSyncedDisplaySettings stNow.guestDisplaySettings)
 
 -- | サーバ上の最新ユーザー設定 (@GET /api/me/preferences@) のみをプル取得する。
@@ -384,7 +394,7 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
 
         nextDisplay :: DisplaySettings
         nextDisplay = case converted.syncedDisplay of
-            Just sd | s.displaySettings.syncDisplaySettings ->
+            Just sd | s.displaySettings.device.syncDisplaySettings ->
                 applySyncedDisplaySettings sd s.displaySettings
             _ -> s.displaySettings
     in  s
@@ -441,7 +451,7 @@ reconcileServerUserPreferences env uid srvResp = do
             then do
                 let hasCustomDisplay :: Bool
                     hasCustomDisplay =
-                        st.displaySettings.syncDisplaySettings
+                        st.displaySettings.device.syncDisplaySettings
                             && extractSyncedDisplaySettings st.displaySettings /= extractSyncedDisplaySettings st.guestDisplaySettings
                 modify $ \ s -> s
                     { prefsSync = s.prefsSync

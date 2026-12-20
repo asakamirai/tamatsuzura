@@ -69,6 +69,7 @@ module TamaTsuzura.Client.FileTransfer
     , fileDropSub
     ) where
 
+import           Control.Applicative           ((<|>))
 import           Data.Aeson                    (FromJSON(..), ToJSON(..), (.!=), (.:?), (.=))
 import qualified Data.Aeson                    as Aeson
 import qualified Data.Aeson.KeyMap             as KeyMap
@@ -95,6 +96,7 @@ import           TamaTsuzura.Client.BackupZip
     , maxBackupFileBytes
     , parseYamlFrontmatter
     )
+import           TamaTsuzura.Client.Ffi        (decodeFfiUnit)
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
     , HtmlWritingDirection(..)
@@ -980,33 +982,14 @@ prepareImportedDocumentRequestWithFrontmatter parseFrontmatter imported mFolder 
     mapValidation (Left err)  = Left (ImportValidationFailed err)
     mapValidation (Right val) = Right val
 
-data ExportJsPayload = ExportJsPayload
-    { ok     :: !Bool
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON ExportJsPayload where
-    parseJSON = Aeson.withObject "ExportJsPayload" $ \ obj ->
-        ExportJsPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "error"
-
 -- | JSFFI の @exportTextFile()@ 応答 JSON をデコードする。
 decodeExportResultJson :: Text -> Either Text ()
 decodeExportResultJson = decodeOkResultJson "export" "File export failed"
 
--- | JSFFI の @{ ok, error }@ 応答 JSON を汎用デコードする。
+-- | JSFFI の統一結果エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@)
+-- およびレガシー @{ ok, error }@ 応答 JSON を汎用デコードする。
 decodeOkResultJson :: Text -> Text -> Text -> Either Text ()
-decodeOkResultJson label defaultErr rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok -> Right ()
-            | otherwise  -> Left (fromMaybe defaultErr payload.errMsg)
-  where
-    ePayload :: Either String ExportJsPayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeOkResultJson = decodeFfiUnit
 
 instance FromJSON ImportedFile where
     parseJSON = Aeson.withObject "ImportedFile" $ \ obj ->
@@ -1040,30 +1023,45 @@ parseImportErrorObject obj = do
 instance FromJSON FileImportError where
     parseJSON = Aeson.withObject "FileImportError" parseImportErrorObject
 
+parseFilePickBodyObject :: Aeson.Object -> Parser FilePickResult
+parseFilePickBodyObject obj = do
+    statusText <- obj Aeson..: "status" :: Parser Text
+    case statusText of
+        "cancelled" -> pure FilePickCancelled
+        "selected"  -> do
+            name <- obj Aeson..: "fileName"
+            body <- obj Aeson..: "content"
+            pure $ FilePickSelected ImportedFile
+                { fileName = name
+                , content  = body
+                }
+        "selected_many" -> do
+            files  <- obj Aeson..:? "files"  Aeson..!= []
+            errors <- obj Aeson..:? "errors" Aeson..!= []
+            pure (FilePickSelectedMany files errors)
+        "session" -> do
+            handle    <- obj Aeson..:  "handle"
+            fileNames <- obj Aeson..:? "fileNames" Aeson..!= []
+            pure (FilePickSession handle fileNames)
+        "error" ->
+            FilePickError <$> parseImportErrorObject obj
+        other ->
+            fail ("Unknown file pick status: " <> Txt.unpack other)
+
 instance FromJSON FilePickResult where
     parseJSON = Aeson.withObject "FilePickResult" $ \ obj -> do
-        statusText <- obj Aeson..: "status" :: Parser Text
-        case statusText of
-            "cancelled" -> pure FilePickCancelled
-            "selected"  -> do
-                name <- obj Aeson..: "fileName"
-                body <- obj Aeson..: "content"
-                pure $ FilePickSelected ImportedFile
-                    { fileName = name
-                    , content  = body
-                    }
-            "selected_many" -> do
-                files  <- obj Aeson..:? "files"  Aeson..!= []
-                errors <- obj Aeson..:? "errors" Aeson..!= []
-                pure (FilePickSelectedMany files errors)
-            "session" -> do
-                handle    <- obj Aeson..:  "handle"
-                fileNames <- obj Aeson..:? "fileNames" Aeson..!= []
-                pure (FilePickSession handle fileNames)
-            "error" ->
-                FilePickError <$> parseImportErrorObject obj
-            other ->
-                fail ("Unknown file pick status: " <> Txt.unpack other)
+        mOk <- obj Aeson..:? "ok" :: Parser (Maybe Bool)
+        case mOk of
+            Just True -> do
+                inner <- obj Aeson..: "data"
+                Aeson.withObject "FilePickResultData" parseFilePickBodyObject inner
+            Just False -> do
+                mInner <- obj Aeson..:? "data"
+                case mInner of
+                    Just (Aeson.Object errObj) -> FilePickError <$> parseImportErrorObject errObj
+                    _                          -> FilePickError <$> parseImportErrorObject obj
+            Nothing ->
+                parseFilePickBodyObject obj
 
 -- | JSFFI の @pickTextFile()@ 応答 JSON を 'FilePickResult' へ純粋にデコードする。
 decodeFilePickResultJson :: Text -> FilePickResult
@@ -1079,55 +1077,72 @@ clampNonNegIntFromInteger n
     | n > toInteger (maxBound :: Int) = maxBound :: Int
     | otherwise                       = fromInteger n
 
+parseBackupOrZipBodyObject :: Aeson.Object -> Parser BackupOrZipPickResult
+parseBackupOrZipBodyObject obj = do
+    kindText <- obj Aeson..: "kind" :: Parser Text
+    case kindText of
+        "cancelled" -> pure BackupPickCancelled
+        "json" -> do
+            name <- obj Aeson..: "fileName"
+            body <- obj Aeson..: "content"
+            pure $ BackupPickJson ImportedFile
+                { fileName = name
+                , content  = body
+                }
+        "zip" -> do
+            name     <- obj Aeson..:  "fileName"
+            handle   <- obj Aeson..:  "handle"
+            totalCnt <- obj Aeson..:  "totalEntryCount"
+            entries  <- obj Aeson..:? "entries" Aeson..!= []
+            issues   <- obj Aeson..:? "issues"  Aeson..!= []
+            pure (BackupPickZip name handle totalCnt entries issues)
+        "zip_error" -> do
+            name   <- obj Aeson..:? "fileName" Aeson..!= ""
+            code   <- obj Aeson..:? "code"     Aeson..!= ("zip_malformed" :: Text)
+            detail <- obj Aeson..:? "message"  Aeson..!= ("Malformed ZIP archive" :: Text)
+            parseErr <- case code of
+                "too_large" -> do
+                    actualRaw <- obj Aeson..:? "actualBytes" Aeson..!= toInteger (maxBackupFileBytes + 1)
+                    limitRaw  <- obj Aeson..:? "maxBytes"    Aeson..!= toInteger maxBackupFileBytes
+                    pure (BackupFileTooLarge (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
+                "zip_encrypted" ->
+                    pure BackupZipEncrypted
+                "zip_unsupported_method" ->
+                    pure (BackupZipUnsupportedMethod detail)
+                "zip_bomb" ->
+                    pure (BackupZipBomb detail)
+                "zip_path_traversal" ->
+                    pure (BackupZipPathTraversal detail)
+                "zip_empty" ->
+                    pure BackupZipEmpty
+                "zip_too_many_entries" -> do
+                    actualRaw <- obj Aeson..:? "actualCount" Aeson..!= toInteger (maxBackupDocumentCount + 1)
+                    limitRaw  <- obj Aeson..:? "maxCount"    Aeson..!= toInteger maxBackupDocumentCount
+                    pure (BackupZipTooManyEntries (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
+                _ ->
+                    pure (BackupZipMalformed detail)
+            pure (BackupPickZipError name parseErr)
+        "error" ->
+            BackupPickError <$> parseImportErrorObject obj
+        other ->
+            fail ("Unknown backup/zip pick kind: " <> Txt.unpack other)
+
 instance FromJSON BackupOrZipPickResult where
     parseJSON = Aeson.withObject "BackupOrZipPickResult" $ \ obj -> do
-        kindText <- obj Aeson..: "kind" :: Parser Text
-        case kindText of
-            "cancelled" -> pure BackupPickCancelled
-            "json" -> do
-                name <- obj Aeson..: "fileName"
-                body <- obj Aeson..: "content"
-                pure $ BackupPickJson ImportedFile
-                    { fileName = name
-                    , content  = body
-                    }
-            "zip" -> do
-                name     <- obj Aeson..:  "fileName"
-                handle   <- obj Aeson..:  "handle"
-                totalCnt <- obj Aeson..:  "totalEntryCount"
-                entries  <- obj Aeson..:? "entries" Aeson..!= []
-                issues   <- obj Aeson..:? "issues"  Aeson..!= []
-                pure (BackupPickZip name handle totalCnt entries issues)
-            "zip_error" -> do
-                name   <- obj Aeson..:? "fileName" Aeson..!= ""
-                code   <- obj Aeson..:? "code"     Aeson..!= ("zip_malformed" :: Text)
-                detail <- obj Aeson..:? "message"  Aeson..!= ("Malformed ZIP archive" :: Text)
-                parseErr <- case code of
-                    "too_large" -> do
-                        actualRaw <- obj Aeson..:? "actualBytes" Aeson..!= toInteger (maxBackupFileBytes + 1)
-                        limitRaw  <- obj Aeson..:? "maxBytes"    Aeson..!= toInteger maxBackupFileBytes
-                        pure (BackupFileTooLarge (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
-                    "zip_encrypted" ->
-                        pure BackupZipEncrypted
-                    "zip_unsupported_method" ->
-                        pure (BackupZipUnsupportedMethod detail)
-                    "zip_bomb" ->
-                        pure (BackupZipBomb detail)
-                    "zip_path_traversal" ->
-                        pure (BackupZipPathTraversal detail)
-                    "zip_empty" ->
-                        pure BackupZipEmpty
-                    "zip_too_many_entries" -> do
-                        actualRaw <- obj Aeson..:? "actualCount" Aeson..!= toInteger (maxBackupDocumentCount + 1)
-                        limitRaw  <- obj Aeson..:? "maxCount"    Aeson..!= toInteger maxBackupDocumentCount
-                        pure (BackupZipTooManyEntries (clampNonNegIntFromInteger actualRaw) (clampNonNegIntFromInteger limitRaw))
+        mOk <- obj Aeson..:? "ok" :: Parser (Maybe Bool)
+        case mOk of
+            Just True -> do
+                inner <- obj Aeson..: "data"
+                Aeson.withObject "BackupOrZipPickResultData" parseBackupOrZipBodyObject inner
+            Just False -> do
+                mInner <- obj Aeson..:? "data"
+                case mInner of
+                    Just (Aeson.Object errObj) ->
+                        parseBackupOrZipBodyObject errObj
                     _ ->
-                        pure (BackupZipMalformed detail)
-                pure (BackupPickZipError name parseErr)
-            "error" ->
-                BackupPickError <$> parseImportErrorObject obj
-            other ->
-                fail ("Unknown backup/zip pick kind: " <> Txt.unpack other)
+                        BackupPickError <$> parseImportErrorObject obj
+            Nothing ->
+                parseBackupOrZipBodyObject obj
 
 -- | JSFFI の @pickBackupOrZipFile()@ 応答 JSON を 'BackupOrZipPickResult' へ純粋にデコードする。
 decodeBackupOrZipPickResultJson :: Text -> BackupOrZipPickResult
@@ -1141,9 +1156,17 @@ instance FromJSON ZipEntryReadResult where
     parseJSON = Aeson.withObject "ZipEntryReadResult" $ \ obj -> do
         isOk <- obj Aeson..: "ok"
         if isOk
-            then ZipEntryReadOk
-                <$> obj Aeson..: "entryPath"
-                <*> obj Aeson..: "content"
+            then do
+                mData <- obj Aeson..:? "data"
+                case mData of
+                    Just (Aeson.Object dObj) ->
+                        ZipEntryReadOk
+                            <$> dObj Aeson..: "entryPath"
+                            <*> dObj Aeson..: "content"
+                    _ ->
+                        ZipEntryReadOk
+                            <$> obj Aeson..: "entryPath"
+                            <*> obj Aeson..: "content"
             else ZipEntryReadError
                 <$> obj Aeson..:? "code"    Aeson..!= ("corrupt_entry" :: Text)
                 <*> obj Aeson..:? "message" Aeson..!= ("Failed to read ZIP entry" :: Text)
@@ -1200,79 +1223,79 @@ knownImportExtensions =
 
 #ifdef WASM
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.exportTextFile === 'function') { return globalThis.__tamatsuzuraFiles.exportTextFile($1, $2, $3); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.exportTextFile === 'function') { return f.exportTextFile($1, $2, $3); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsExportTextFile :: JSVal -> JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickTextFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickTextFile($1, $2); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.pickTextFile === 'function') { return await f.pickTextFile($1, $2); } return JSON.stringify({ ok: false, code: 'read_failed', message: 'File transfer bridge is unavailable', data: { code: 'read_failed', message: 'File transfer bridge is unavailable' } }); })()"
     jsPickTextFile :: JSVal -> Int -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.beginBulkExport === 'function') { return globalThis.__tamatsuzuraFiles.beginBulkExport($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.beginBulkExport === 'function') { return f.beginBulkExport($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsBeginBulkExport :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.appendBulkExportChunk === 'function') { return globalThis.__tamatsuzuraFiles.appendBulkExportChunk($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.appendBulkExportChunk === 'function') { return f.appendBulkExportChunk($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsAppendBulkExportChunk :: Int -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.finishBulkExport === 'function') { return globalThis.__tamatsuzuraFiles.finishBulkExport($1, $2); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.finishBulkExport === 'function') { return f.finishBulkExport($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsFinishBulkExport :: Int -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortBulkExport === 'function') { globalThis.__tamatsuzuraFiles.abortBulkExport($1); }"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.abortBulkExport === 'function') { f.abortBulkExport($1); } })()"
     jsAbortBulkExport :: Int -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickSingleTextFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickSingleTextFile($1, $2); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.pickSingleTextFile === 'function') { return await f.pickSingleTextFile($1, $2); } return JSON.stringify({ ok: false, code: 'read_failed', message: 'File transfer bridge is unavailable', data: { code: 'read_failed', message: 'File transfer bridge is unavailable' } }); })()"
     jsPickSingleTextFile :: JSVal -> Int -> IO JSVal
 
-foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.beginZipExport === 'function') { return globalThis.__tamatsuzuraFiles.beginZipExport($1); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+foreign import javascript safe
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.beginZipExport === 'function') { return await f.beginZipExport($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsBeginZipExport :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.appendZipExportEntry === 'function') { return await globalThis.__tamatsuzuraFiles.appendZipExportEntry($1, $2, $3, $4); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.appendZipExportEntry === 'function') { return await f.appendZipExportEntry($1, $2, $3, $4); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsAppendZipExportEntry :: Int -> JSVal -> JSVal -> Double -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.finishZipExport === 'function') { return globalThis.__tamatsuzuraFiles.finishZipExport($1); } return JSON.stringify({ ok: false, error: 'File transfer bridge is unavailable' }); })()"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.finishZipExport === 'function') { return f.finishZipExport($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsFinishZipExport :: Int -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortZipExport === 'function') { globalThis.__tamatsuzuraFiles.abortZipExport($1); }"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.abortZipExport === 'function') { f.abortZipExport($1); } })()"
     jsAbortZipExport :: Int -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyText === 'function') { return await globalThis.__tamatsuzuraFiles.copyText($1); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.copyText === 'function') { return await f.copyText($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Clipboard bridge is unavailable' }); })()"
     jsCopyText :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.copyRichHtml === 'function') { return await globalThis.__tamatsuzuraFiles.copyRichHtml($1, $2); } return JSON.stringify({ ok: false, error: 'Clipboard bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.copyRichHtml === 'function') { return await f.copyRichHtml($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Clipboard bridge is unavailable' }); })()"
     jsCopyRichHtml :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.readImportSessionFile === 'function') { return await globalThis.__tamatsuzuraFiles.readImportSessionFile($1, $2, $3); } return JSON.stringify({ status: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.readImportSessionFile === 'function') { return await f.readImportSessionFile($1, $2, $3); } return JSON.stringify({ ok: false, code: 'read_failed', message: 'File transfer bridge is unavailable', data: { code: 'read_failed', message: 'File transfer bridge is unavailable' } }); })()"
     jsReadImportSessionFile :: Int -> Int -> Int -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortImportSession === 'function') { globalThis.__tamatsuzuraFiles.abortImportSession($1); }"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.abortImportSession === 'function') { f.abortImportSession($1); } })()"
     jsAbortImportSession :: Int -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.pickBackupOrZipFile === 'function') { return await globalThis.__tamatsuzuraFiles.pickBackupOrZipFile($1, $2, $3); } return JSON.stringify({ kind: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.pickBackupOrZipFile === 'function') { return await f.pickBackupOrZipFile($1, $2, $3); } return JSON.stringify({ ok: false, code: 'read_failed', message: 'File transfer bridge is unavailable', data: { kind: 'error', code: 'read_failed', message: 'File transfer bridge is unavailable' } }); })()"
     jsPickBackupOrZipFile :: JSVal -> Int -> Int -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.readZipImportEntry === 'function') { return await globalThis.__tamatsuzuraFiles.readZipImportEntry($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
+    "(async () => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.readZipImportEntry === 'function') { return await f.readZipImportEntry($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'File transfer bridge is unavailable' }); })()"
     jsReadZipImportEntry :: Int -> Int -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.abortZipImport === 'function') { globalThis.__tamatsuzuraFiles.abortZipImport($1); }"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.abortZipImport === 'function') { f.abortZipImport($1); } })()"
     jsAbortZipImport :: Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraFiles && typeof globalThis.__tamatsuzuraFiles.registerFileDropListener === 'function') { globalThis.__tamatsuzuraFiles.registerFileDropListener($1, $2, $3, $4); }"
+    "(() => { const f = globalThis.__tamatsuzura && globalThis.__tamatsuzura.files; if (f && typeof f.registerFileDropListener === 'function') { f.registerFileDropListener($1, $2, $3, $4); } })()"
     jsRegisterFileDropListener :: JSVal -> Int -> Int -> Int -> IO ()
 #endif
 
@@ -1309,11 +1332,20 @@ data BulkBeginJsPayload = BulkBeginJsPayload
     } deriving (Eq)
 
 instance FromJSON BulkBeginJsPayload where
-    parseJSON = Aeson.withObject "BulkBeginJsPayload" $ \ obj ->
-        BulkBeginJsPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "handle"
-            <*> obj Aeson..:? "error"
+    parseJSON = Aeson.withObject "BulkBeginJsPayload" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        mHandle <- do
+            mData <- obj Aeson..:? "data"
+            case mData of
+                Just (Aeson.Object dObj) -> dObj Aeson..:? "handle"
+                _                        -> obj Aeson..:? "handle"
+        mMsg <- obj Aeson..:? "message"
+        mErr <- obj Aeson..:? "error"
+        pure BulkBeginJsPayload
+            { ok     = isOk
+            , handle = mHandle
+            , errMsg = mMsg <|> mErr
+            }
 
 -- | JSFFI の @beginBulkExport()@ 応答 JSON をデコードし、ストリーミングハンドル番号を返す。
 decodeBulkBeginJson :: Text -> Either Text Int

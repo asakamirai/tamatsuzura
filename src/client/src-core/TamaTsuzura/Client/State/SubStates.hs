@@ -383,7 +383,7 @@ data PrefsSyncState = PrefsSyncState
     , prefsLocalBasePayload          :: !(Maybe UserPreferencesPayload)
       -- ^ 初回サーバ同期前の 3-way マージ基準となるローカル初期スナップショット
     , prefsPreEditDisplay            :: !(Maybe SyncedDisplaySettings)
-      -- ^ セッション内で初回表示設定編集を行う直前の 11 項目スナップショット (未編集項目のサーバ値保護用)
+      -- ^ セッション内で初回表示設定編集を行う直前の 12 項目スナップショット (未編集項目のサーバ値保護用)
     , prefsUserDisplayLoadedOrEdited :: !Bool
       -- ^ 現認証セッションでユーザー固有表示設定が読込または明示編集済みか (ゲスト設定の誤同期防止)
     , prefsServerLoaded              :: !Bool
@@ -623,6 +623,8 @@ data QuickPaletteState = QuickPaletteState
       -- ^ パレット内のキーボード選択中候補インデックス (0 始まり)
     , recentDocIds             :: ![DocumentId]
       -- ^ 最近開いた文書 ID の MRU リスト (先頭が最新、最大 'maxRecentDocuments' 件)
+    , localRecentLoaded        :: !Bool
+      -- ^ 現認証セッションで IndexedDB @user_local_state@ の読込が完了したか (未読込中の上書き破壊防止)
     , recentCmdKeys            :: ![PaletteCommandKey]
       -- ^ 最近実行したコマンドキーの MRU リスト (先頭が最新、最大 'maxRecentCommands' 件)
     , quickSwitcherDocs        :: ![DocumentSummary]
@@ -645,6 +647,7 @@ emptyQuickPaletteState = QuickPaletteState
     , paletteMode              = PaletteModeCommands
     , paletteActiveIndex       = 0
     , recentDocIds             = []
+    , localRecentLoaded        = False
     , recentCmdKeys            = []
     , quickSwitcherDocs        = []
     , quickSwitcherSearchQuery = ""

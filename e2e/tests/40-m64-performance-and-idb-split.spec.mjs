@@ -169,6 +169,9 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
       expect(preloadMeta.modulePreloads.length).toBeGreaterThanOrEqual(5);
       expect(preloadMeta.modulePreloads.some((h) => /editor-bridge\.[0-9a-f]{12}\.js$/.test(h))).toBe(true);
       expect(preloadMeta.modulePreloads.some((h) => /browser-bridge\.[0-9a-f]{12}\.js$/.test(h))).toBe(true);
+      // M78 RF-WEB-06: lazy ZIP chunks must NOT be modulepreloaded in initial HTML
+      expect(preloadMeta.modulePreloads.some((h) => /zip-writer\.[0-9a-f]{12}\.js$/.test(h))).toBe(false);
+      expect(preloadMeta.modulePreloads.some((h) => /zip-reader\.[0-9a-f]{12}\.js$/.test(h))).toBe(false);
 
       // 3. Trigger DB open via login/check or inspecting DB_VERSION=8 migration result
       const migrated = await page.evaluate(async () => {
@@ -203,9 +206,11 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
         });
       });
 
-      expect(migrated.version).toBe(8);
+      expect(migrated.version).toBe(9);
       expect(migrated.stores).toContain('cached_docs');
       expect(migrated.stores).toContain('cached_doc_bodies');
+      expect(migrated.stores).toContain('cached_templates');
+      expect(migrated.stores).toContain('user_local_state');
       expect(migrated.meta).toBeTruthy();
       expect(migrated.meta.document).toBeUndefined();
       expect(migrated.meta.summary?.title).toBe('V7移行テスト文書');
@@ -297,7 +302,7 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
         .toBe(true);
 
       const snap1 = await readIdbSnapshot(page);
-      expect(snap1.version).toBe(8);
+      expect(snap1.version).toBe(9);
       const mainMeta1 = snap1.cached_docs.find((r) => r.docId === docMain.id);
       const mainBody1 = snap1.cached_doc_bodies.find((r) => r.docId === docMain.id);
       expect(mainMeta1.document).toBeUndefined();
@@ -312,7 +317,7 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
 
       // --- Phase 1a: Rapid cursor navigation (cursor throttle) ---
       await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         if (view) {
           view.focus();
           view.dispatch({ selection: { anchor: 0, head: 0 } });
@@ -442,7 +447,7 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
       await page.locator(`.tt-doc-select-btn[href$="/documents/${docMain.id}"]`).click();
       await expect(page.locator('.tt-title-input')).toHaveValue(`M64 長文検証 ${runTag}`, { timeout: 10_000 });
       await expect
-        .poll(async () => page.evaluate(() => globalThis.__tamatsuzuraEditor?.view?.state.doc.toString() || ''))
+        .poll(async () => page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.doc.toString() || ''))
         .toContain('M64 追加見出し');
 
       await listSearchInput.fill('');

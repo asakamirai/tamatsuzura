@@ -377,13 +377,13 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
 
   try {
     const bridge = new TamaTsuzuraFileTransferBridge();
-    const beginRes = JSON.parse(bridge.beginZipExport("tamatsuzura-archive-2026-11-20.zip"));
+    const beginRes = JSON.parse(await bridge.beginZipExport("tamatsuzura-archive-2026-11-20.zip"));
     assert.equal(beginRes.ok, true);
-    assert.equal(typeof beginRes.handle, "number");
+    assert.equal(typeof beginRes.data.handle, "number");
 
     const appendRes = JSON.parse(
       await bridge.appendZipExportEntry(
-        beginRes.handle,
+        beginRes.data.handle,
         "小説/ch1.md",
         "---\ntitle: \"第一章\"\n---\n\n本文テスト",
         Date.UTC(2026, 10, 20, 9, 30, 0)
@@ -391,7 +391,7 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     );
     assert.equal(appendRes.ok, true);
 
-    const finishRes = JSON.parse(bridge.finishZipExport(beginRes.handle));
+    const finishRes = JSON.parse(bridge.finishZipExport(beginRes.data.handle));
     assert.equal(finishRes.ok, true);
     assert.equal(capturedDownloads.length, 1);
     assert.equal(capturedDownloads[0].download, "tamatsuzura-archive-2026-11-20.zip");
@@ -405,9 +405,9 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     assert.equal(extracted[0].text, "---\ntitle: \"第一章\"\n---\n\n本文テスト");
 
     // Abort releases session handle
-    const begin2 = JSON.parse(bridge.beginZipExport("abort-test.zip"));
-    bridge.abortZipExport(begin2.handle);
-    const afterAbort = JSON.parse(await bridge.appendZipExportEntry(begin2.handle, "x.md", "hi", 0));
+    const begin2 = JSON.parse(await bridge.beginZipExport("abort-test.zip"));
+    bridge.abortZipExport(begin2.data.handle);
+    const afterAbort = JSON.parse(await bridge.appendZipExportEntry(begin2.data.handle, "x.md", "hi", 0));
     assert.equal(afterAbort.ok, false);
 
     // pickSingleTextFile sets input.multiple = false and reads valid UTF-8 JSON
@@ -429,9 +429,10 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     ];
     await fileInput.listeners.get("change")();
     const pickRes = JSON.parse(await pickPromise);
-    assert.equal(pickRes.status, "selected");
-    assert.equal(pickRes.fileName, "backup.json");
-    assert.equal(pickRes.content, '{"version":1,"documents":[]}');
+    assert.equal(pickRes.ok, true);
+    assert.equal(pickRes.data.status, "selected");
+    assert.equal(pickRes.data.fileName, "backup.json");
+    assert.equal(pickRes.data.content, '{"version":1,"documents":[]}');
 
     // pickSingleTextFile rejects oversized file before reading
     const bigPromise = bridge.pickSingleTextFile(".json", 10);
@@ -439,7 +440,7 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     bigInput.files = [{ name: "huge.json", size: 999, async arrayBuffer() { throw new Error("should not read"); } }];
     await bigInput.listeners.get("change")();
     const bigRes = JSON.parse(await bigPromise);
-    assert.equal(bigRes.status, "error");
+    assert.equal(bigRes.ok, false);
     assert.equal(bigRes.code, "too_large");
 
     // pickSingleTextFile rejects invalid UTF-8 bytes
@@ -457,7 +458,7 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     ];
     await badUtf8Input.listeners.get("change")();
     const badUtf8Res = JSON.parse(await badUtf8Promise);
-    assert.equal(badUtf8Res.status, "error");
+    assert.equal(badUtf8Res.ok, false);
     assert.equal(badUtf8Res.code, "invalid_utf8");
 
     // pickSingleTextFile handles cancel event cleanly
@@ -465,7 +466,8 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     const cancelInput = createdInputs[3];
     cancelInput.listeners.get("cancel")();
     const cancelRes = JSON.parse(await cancelPromise);
-    assert.equal(cancelRes.status, "cancelled");
+    assert.equal(cancelRes.ok, true);
+    assert.equal(cancelRes.data.status, "cancelled");
 
     // pickSingleTextFile always returns "selected" (never "selected_many") even if multiple files are injected
     const multiInjectedPromise = bridge.pickSingleTextFile(".json", 1024);
@@ -486,8 +488,9 @@ test("TamaTsuzuraFileTransferBridge streams ZIP export to downloadable Blob and 
     ];
     await multiInput.listeners.get("change")();
     const multiRes = JSON.parse(await multiInjectedPromise);
-    assert.equal(multiRes.status, "selected");
-    assert.equal(multiRes.fileName, "first.json");
+    assert.equal(multiRes.ok, true);
+    assert.equal(multiRes.data.status, "selected");
+    assert.equal(multiRes.data.fileName, "first.json");
   } finally {
     globalThis.document = prevDocument;
     globalThis.URL = prevUrl;

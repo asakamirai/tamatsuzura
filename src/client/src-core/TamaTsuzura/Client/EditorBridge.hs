@@ -1627,8 +1627,6 @@ data EditorEvent
       -- ^ カーソル・選択範囲が移動した
     | EvtCursorPositionChanged !Text !Int !Int !Bool !(Maybe UTCTime)
       -- ^ 文書ごとのカーソル・スクロール位置が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, 即時フラッシュか, 移動発生 UTC 日時)
-    | EvtSaveShortcut
-      -- ^ 明示的保存ショートカット (@Ctrl+S@ / @Cmd+S@) が押された
     | EvtOpenSearch !Bool !(Maybe Text)
       -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ, 選択語からの初期検索語)
     | EvtCloseSearch
@@ -1639,22 +1637,10 @@ data EditorEvent
       -- ^ 検索一致件数や正規表現エラー状態が更新された
     | EvtHistoryState !Bool !Bool
       -- ^ Undo / Redo 可否が更新された (canUndo, canRedo)
-    | EvtOpenCommandPalette
-      -- ^ コマンドパレット起動ショートカット (@Ctrl+Shift+P@ / @Cmd+Shift+P@) が押された
-    | EvtOpenQuickSwitcher
-      -- ^ 文書クイックスイッチャー起動ショートカット (@Ctrl+Alt+K@ / @Cmd+Option+K@) が押された
     | EvtPaletteKeyNav !Text
       -- ^ パレット検索入力欄でのキーボード選択操作 (@"next"@ / @"prev"@ / @"confirm"@)
-    | EvtTogglePreview
-      -- ^ 編集 / プレビュー切替ショートカット (@Ctrl+Alt+P@ / @Cmd+Option+P@) が押された
-    | EvtToggleOutline
-      -- ^ ライブアウトライン開閉ショートカット (@Ctrl+Alt+O@ / @Cmd+Option+O@) が押された
-    | EvtToggleZenMode
-      -- ^ 集中（Zen）モード切替ショートカット (@Ctrl+Alt+Z@ / @Cmd+Option+Z@) が押された
     | EvtSplitRatioChanged !Int
       -- ^ 分割ペイン幅リサイズハンドルで比率 (%) が確定変更された (20〜80 へクランプ)
-    | EvtOpenShortcutsHelp
-      -- ^ ショートカット一覧ヘルプ起動ショートカット (@Ctrl+/@ / @Cmd+/@) が押された
     | EvtRunExtensionShortcut !ExtensionId !CommandId
       -- ^ カスタムショートカットから同梱拡張コマンドの実行が要求された (拡張 ID, コマンド ID)
     | EvtShortcutKeyRecorded !Text
@@ -1663,18 +1649,10 @@ data EditorEvent
       -- ^ キー録音モードが @Escape@ でキャンセルされた
     | EvtShortcutRecordUnsupported !Text
       -- ^ キー録音モードで非サポートキーが押下された (生キー表示文字列)
-    | EvtMacroToggleRecordShortcut
-      -- ^ マクロ録画開始 / 停止ショートカットが押された
-    | EvtMacroPlayOnceShortcut
-      -- ^ マクロ 1 回再生ショートカットが押された
-    | EvtMacroPlayRepeatShortcut
-      -- ^ マクロ回数指定 / 末尾まで再生ショートカットが押された
-    | EvtMacroOpenManagerShortcut
-      -- ^ マクロ管理モーダルを開くショートカットが押された
     | EvtMacroPlaySlotShortcut !MacroSlotId
       -- ^ 保存済みマクロスロットへ直接割り当てたショートカットが押された (M69 Phase 3)
     | EvtBuiltinShortcut !ShortcutId
-      -- ^ 追加割り当て可能なアプリ標準ショートカット（新規作成・縦書き・保存前差分・サイドバー・全折畳／展開・履歴／整理等）が押された (M69 Phase 3)
+      -- ^ 統一されたアプリ標準ショートカットイベント (保存・パレット・プレビュー・アウトライン・Zen・マクロ・ヘルプ・新規作成・縦書き等)
     | EvtHardwareKeyboardDetected
       -- ^ 狭幅タッチ端末等で外付け／物理キーボード入力が検出された (M69 Phase 3)
     | EvtMacroRecordingStateChanged !Int !Bool !Int
@@ -1730,8 +1708,6 @@ instance FromJSON EditorEvent where
                     <*> obj Aeson..:  "scrollTop"
                     <*> obj Aeson..:? "immediate" Aeson..!= False
                     <*> ((>>= parseMaybe parseJSON) <$> obj Aeson..:? "updatedAt")
-            "saveShortcut" ->
-                pure EvtSaveShortcut
             "openSearch" ->
                 EvtOpenSearch
                     <$> obj Aeson..:? "showReplace" Aeson..!= False
@@ -1756,23 +1732,11 @@ instance FromJSON EditorEvent where
                 EvtHistoryState
                     <$> obj Aeson..: "canUndo"
                     <*> obj Aeson..: "canRedo"
-            "openCommandPalette" ->
-                pure EvtOpenCommandPalette
-            "openQuickSwitcher" ->
-                pure EvtOpenQuickSwitcher
             "paletteKeyNav" ->
                 EvtPaletteKeyNav <$> obj Aeson..: "nav"
-            "togglePreview" ->
-                pure EvtTogglePreview
-            "toggleOutline" ->
-                pure EvtToggleOutline
-            "toggleZenMode" ->
-                pure EvtToggleZenMode
             "splitRatioChanged" ->
                 EvtSplitRatioChanged
                     <$> obj Aeson..: "ratio"
-            "openShortcutsHelp" ->
-                pure EvtOpenShortcutsHelp
             "runExtensionShortcut" -> do
                 extRaw <- obj Aeson..: "extensionId"
                 cmdRaw <- obj Aeson..: "commandId"
@@ -1785,14 +1749,6 @@ instance FromJSON EditorEvent where
             "shortcutRecordUnsupported" ->
                 EvtShortcutRecordUnsupported
                     <$> obj Aeson..:? "rawKey" Aeson..!= ""
-            "macroToggleRecordShortcut" ->
-                pure EvtMacroToggleRecordShortcut
-            "macroPlayOnceShortcut" ->
-                pure EvtMacroPlayOnceShortcut
-            "macroPlayRepeatShortcut" ->
-                pure EvtMacroPlayRepeatShortcut
-            "macroOpenManagerShortcut" ->
-                pure EvtMacroOpenManagerShortcut
             "macroPlaySlotShortcut" ->
                 EvtMacroPlaySlotShortcut <$> obj Aeson..: "slotId"
             "builtinShortcut" -> do
@@ -1860,15 +1816,15 @@ decodePendingBodyJson rawJson
 
 #ifdef WASM
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.dispatchCommand === 'function') { globalThis.__tamatsuzuraEditor.dispatchCommand($1); }"
+    "(() => { const e = globalThis.__tamatsuzura && globalThis.__tamatsuzura.editor; if (e && typeof e.dispatchCommand === 'function') { e.dispatchCommand($1); } })()"
     jsDispatchEditorCommand :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(() => { if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.consumePendingBody === 'function') { return globalThis.__tamatsuzuraEditor.consumePendingBody(); } return ''; })()"
+    "(() => { const e = globalThis.__tamatsuzura && globalThis.__tamatsuzura.editor; if (e && typeof e.consumePendingBody === 'function') { return e.consumePendingBody(); } return ''; })()"
     jsConsumePendingEditorBody :: IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraEditor && typeof globalThis.__tamatsuzuraEditor.subscribe === 'function') { globalThis.__tamatsuzuraEditor.subscribe($1); }"
+    "(() => { const e = globalThis.__tamatsuzura && globalThis.__tamatsuzura.editor; if (e && typeof e.subscribe === 'function') { e.subscribe($1); } })()"
     jsSubscribeEditor :: JSVal -> IO ()
 #endif
 

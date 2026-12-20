@@ -159,8 +159,8 @@ bundle_wasm_assets() {
     node --check "${js_file}"
     js_count=$((js_count + 1))
   done
-  if [ "${js_count}" -lt 8 ]; then
-    echo "Error: Expected at least 8 JS files in ${dist_dir}, found ${js_count}" >&2
+  if [ "${js_count}" -lt 9 ]; then
+    echo "Error: Expected at least 9 JS files in ${dist_dir}, found ${js_count}" >&2
     exit 1
   fi
 
@@ -190,6 +190,7 @@ bundle_wasm_assets() {
     findUnique(/^browser-bridge\.[0-9a-f]{12}\.js$/, "hashed browser-bridge.js");
     findUnique(/^messages\.[0-9a-f]{12}\.js$/, "hashed messages.js");
     findUnique(/^zip-writer\.[0-9a-f]{12}\.js$/, "hashed zip-writer.js");
+    findUnique(/^zip-reader\.[0-9a-f]{12}\.js$/, "hashed zip-reader.js");
 
     const { BrowserWasiShim } = await import(pathToFileURL(wasiPath).href);
     const { default: ghcWasmJsffi } = await import(pathToFileURL(jsffiPath).href);

@@ -20,6 +20,8 @@ const ALL_USER_STORES = [
   'doc_cursor_positions',
   'doc_view_modes',
   'user_ext_prefs',
+  'cached_templates',
+  'user_local_state',
   'auth_profile',
 ];
 
@@ -105,7 +107,7 @@ async function clickToolbarMenuAction(page, label) {
 async function moveCursorToLineCol(page, lineNumber, colOffset = 0) {
   return page.evaluate(
     ({ ln, col }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -125,7 +127,7 @@ async function moveCursorToLineCol(page, lineNumber, colOffset = 0) {
 
 async function getEditorCursorLine(page) {
   return page.evaluate(() => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) return null;
     const head = editor.view.state.selection.main.head;
     return editor.view.state.doc.lineAt(head).number;
@@ -239,7 +241,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
           pageA.evaluate(() => ({
             theme: document.documentElement.dataset.theme,
             density: document.documentElement.dataset.layoutDensity,
-            guestRaw: localStorage.getItem('tamatsuzura_guest_display_settings'),
+            guestRaw: localStorage.getItem('tamatsuzura_guest_synced_display_prefs'),
           }))
         )
         .toMatchObject({ theme: 'light', density: 'compact' });
@@ -388,7 +390,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
               lineHeight: document.documentElement.dataset.lineHeight,
               contentWidth: document.documentElement.dataset.contentWidth,
               density: document.documentElement.dataset.layoutDensity,
-              toolbarPos: JSON.parse(localStorage.getItem('tamatsuzura_display_settings') || '{}').mobileToolbarPosition,
+              toolbarPos: JSON.parse(localStorage.getItem('tamatsuzura_device_layout_prefs') || '{}').mobileToolbarPosition,
             })),
           { timeout: 20_000 }
         )
@@ -615,11 +617,12 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await expect
         .poll(async () =>
           pageA.evaluate(() => {
-            const ds = JSON.parse(localStorage.getItem('tamatsuzura_display_settings') || '{}');
+            const synced = JSON.parse(localStorage.getItem('tamatsuzura_synced_display_prefs') || '{}');
+            const device = JSON.parse(localStorage.getItem('tamatsuzura_device_layout_prefs') || '{}');
             return {
               domTheme: document.documentElement.dataset.theme,
-              storedTheme: ds.theme,
-              storedDensity: ds.layoutDensity,
+              storedTheme: synced.theme,
+              storedDensity: device.layoutDensity,
             };
           })
         )

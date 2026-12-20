@@ -1,15 +1,37 @@
-// File export/import, streaming ZIP archive generation/reading, sequential multi-file import,
+// File export/import, on-demand dynamic ZIP archive generation/reading, sequential multi-file import,
 // drag-and-drop import, and clipboard transfer bridge.
 
-import { StreamingZipWriter } from "../zip-writer.js";
 import {
+  DEFAULT_MAX_BACKUP_BYTES,
+  DEFAULT_MAX_DOC_BYTES,
   SUPPORTED_TEXT_EXTENSIONS,
   ZIP_MAX_ARCHIVE_BYTES,
-  ZipImportReader,
-} from "./zip-reader.js";
+  ffiError,
+  ffiOk,
+} from "./constants.js";
 
-const DEFAULT_MAX_DOC_BYTES = 5 * 1024 * 1024;
-const DEFAULT_MAX_BACKUP_BYTES = 50 * 1024 * 1024;
+let cachedZipWriterModulePromise = null;
+let cachedZipReaderModulePromise = null;
+
+function loadZipWriterModule() {
+  if (!cachedZipWriterModulePromise) {
+    cachedZipWriterModulePromise = import("../zip-writer.js").catch((err) => {
+      cachedZipWriterModulePromise = null;
+      throw err;
+    });
+  }
+  return cachedZipWriterModulePromise;
+}
+
+function loadZipReaderModule() {
+  if (!cachedZipReaderModulePromise) {
+    cachedZipReaderModulePromise = import("./zip-reader.js").catch((err) => {
+      cachedZipReaderModulePromise = null;
+      throw err;
+    });
+  }
+  return cachedZipReaderModulePromise;
+}
 
 function hasTextImportExtension(fileName) {
   const lower = String(fileName || "").trim().toLowerCase();
@@ -120,7 +142,7 @@ class TamaTsuzuraFileTransferBridge {
   beginBulkExport(fileName, headerChunk) {
     try {
       if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {
-        return JSON.stringify({ ok: false, error: "Browser download API is unavailable" });
+        return ffiError("download_unavailable", "Browser download API is unavailable");
       }
       const handle = this.nextBulkHandle++;
       this.bulkExports.set(handle, {
@@ -128,10 +150,10 @@ class TamaTsuzuraFileTransferBridge {
         chunks: [typeof headerChunk === "string" ? headerChunk : ""],
         docCount: 0,
       });
-      return JSON.stringify({ ok: true, handle });
+      return ffiOk({ handle });
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("bulk_export_failed", msg);
     }
   }
 
@@ -139,17 +161,17 @@ class TamaTsuzuraFileTransferBridge {
     try {
       const entry = this.bulkExports.get(handle);
       if (!entry) {
-        return JSON.stringify({ ok: false, error: "Bulk export session not found" });
+        return ffiError("session_not_found", "Bulk export session not found");
       }
       if (entry.docCount > 0) {
         entry.chunks.push(",");
       }
       entry.chunks.push(typeof docJson === "string" ? docJson : "null");
       entry.docCount += 1;
-      return JSON.stringify({ ok: true });
+      return ffiOk();
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("bulk_export_failed", msg);
     }
   }
 
@@ -157,7 +179,7 @@ class TamaTsuzuraFileTransferBridge {
     const entry = this.bulkExports.get(handle);
     this.bulkExports.delete(handle);
     if (!entry) {
-      return JSON.stringify({ ok: false, error: "Bulk export session not found" });
+      return ffiError("session_not_found", "Bulk export session not found");
     }
     try {
       entry.chunks.push(typeof footerChunk === "string" ? footerChunk : "]}");
@@ -178,10 +200,10 @@ class TamaTsuzuraFileTransferBridge {
           // Ignore cleanup failure
         }
       }, 1000);
-      return JSON.stringify({ ok: true });
+      return ffiOk();
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("bulk_export_failed", msg);
     }
   }
 
@@ -193,20 +215,21 @@ class TamaTsuzuraFileTransferBridge {
     }
   }
 
-  beginZipExport(fileName) {
+  async beginZipExport(fileName) {
     try {
       if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {
-        return JSON.stringify({ ok: false, error: "Browser download API is unavailable" });
+        return ffiError("download_unavailable", "Browser download API is unavailable");
       }
+      const { StreamingZipWriter } = await loadZipWriterModule();
       const handle = this.nextZipHandle++;
       this.zipExports.set(handle, {
         fileName: typeof fileName === "string" && fileName.length > 0 ? fileName : "tamatsuzura-archive.zip",
         writer: new StreamingZipWriter(),
       });
-      return JSON.stringify({ ok: true, handle });
+      return ffiOk({ handle });
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("zip_export_failed", msg);
     }
   }
 
@@ -214,13 +237,13 @@ class TamaTsuzuraFileTransferBridge {
     try {
       const entry = this.zipExports.get(handle);
       if (!entry) {
-        return JSON.stringify({ ok: false, error: "ZIP export session not found" });
+        return ffiError("session_not_found", "ZIP export session not found");
       }
       await entry.writer.appendEntry(entryPath, content, mtimeMs);
-      return JSON.stringify({ ok: true });
+      return ffiOk();
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("zip_export_failed", msg);
     }
   }
 
@@ -228,7 +251,7 @@ class TamaTsuzuraFileTransferBridge {
     const entry = this.zipExports.get(handle);
     this.zipExports.delete(handle);
     if (!entry) {
-      return JSON.stringify({ ok: false, error: "ZIP export session not found" });
+      return ffiError("session_not_found", "ZIP export session not found");
     }
     try {
       const parts = entry.writer.finishParts();
@@ -249,7 +272,7 @@ class TamaTsuzuraFileTransferBridge {
           // Ignore cleanup failure
         }
       }, 1000);
-      return JSON.stringify({ ok: true });
+      return ffiOk();
     } catch (err) {
       try {
         entry.writer.abort();
@@ -257,7 +280,7 @@ class TamaTsuzuraFileTransferBridge {
         // Ignore cleanup failure
       }
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("zip_export_failed", msg);
     }
   }
 
@@ -272,7 +295,7 @@ class TamaTsuzuraFileTransferBridge {
   exportTextFile(fileName, mimeType, content) {
     try {
       if (typeof Blob === "undefined" || typeof URL === "undefined" || typeof document === "undefined") {
-        return JSON.stringify({ ok: false, error: "Browser download API is unavailable" });
+        return ffiError("download_unavailable", "Browser download API is unavailable");
       }
       const blob = new Blob([content], { type: mimeType || "text/plain;charset=utf-8" });
       const objectUrl = URL.createObjectURL(blob);
@@ -290,10 +313,10 @@ class TamaTsuzuraFileTransferBridge {
           // Ignore cleanup failure
         }
       }, 1000);
-      return JSON.stringify({ ok: true });
+      return ffiOk();
     } catch (err) {
       const msg = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({ ok: false, error: msg });
+      return ffiError("export_failed", msg);
     }
   }
 
@@ -307,7 +330,7 @@ class TamaTsuzuraFileTransferBridge {
     ) {
       try {
         await navigator.clipboard.writeText(value);
-        return JSON.stringify({ ok: true });
+        return ffiOk();
       } catch (err) {
         clipboardErr = err;
       }
@@ -342,7 +365,7 @@ class TamaTsuzuraFileTransferBridge {
         ta.setSelectionRange(0, value.length);
         const copied = Boolean(document.execCommand("copy"));
         if (copied) {
-          return JSON.stringify({ ok: true });
+          return ffiOk();
         }
       } catch (err) {
         clipboardErr = clipboardErr || err;
@@ -364,7 +387,7 @@ class TamaTsuzuraFileTransferBridge {
       : fallbackAttempted
         ? "Clipboard copy failed"
         : "Clipboard API is unavailable";
-    return JSON.stringify({ ok: false, error: detail });
+    return ffiError("clipboard_failed", detail);
   }
 
   async copyRichHtml(htmlContent, plainFallback) {
@@ -384,7 +407,7 @@ class TamaTsuzuraFileTransferBridge {
           "text/plain": new Blob([plain], { type: "text/plain" }),
         });
         await navigator.clipboard.write([item]);
-        return JSON.stringify({ ok: true });
+        return ffiOk();
       } catch (err) {
         richErr = err;
       }
@@ -438,7 +461,7 @@ class TamaTsuzuraFileTransferBridge {
         }
         const copied = Boolean(document.execCommand("copy"));
         if (copied && intercepted) {
-          return JSON.stringify({ ok: true });
+          return ffiOk();
         }
       } catch (err) {
         richErr = richErr || err;
@@ -472,7 +495,7 @@ class TamaTsuzuraFileTransferBridge {
     const detail = richErr && richErr.message
       ? String(richErr.message)
       : "Rich HTML clipboard copy failed";
-    return JSON.stringify({ ok: false, error: detail });
+    return ffiError("clipboard_failed", detail);
   }
 
   async _readSingleTextFile(file, maxBytes) {
@@ -546,34 +569,27 @@ class TamaTsuzuraFileTransferBridge {
   async readImportSessionFile(handle, index, maxBytes) {
     const session = this.fileImportSessions.get(handle);
     if (!session || index < 0 || index >= session.files.length) {
-      return JSON.stringify({
-        status: "error",
-        code: "read_failed",
-        message: "Import session or file index not found",
-      });
+      return ffiError("read_failed", "Import session or file index not found");
     }
     const file = session.files[index];
     // Release File reference immediately so browser memory stays bounded for large batches.
     session.files[index] = null;
     if (!file) {
-      return JSON.stringify({
-        status: "error",
-        code: "read_failed",
-        message: "File entry was already consumed",
-      });
+      return ffiError("read_failed", "File entry was already consumed");
     }
     const singleRes = await this._readSingleTextFile(file, maxBytes);
     if (singleRes.ok) {
-      return JSON.stringify({
+      return ffiOk({
         status: "selected",
         fileName: singleRes.file.fileName,
         content: singleRes.file.content,
       });
     }
-    return JSON.stringify({
-      status: "error",
-      ...singleRes.error,
-    });
+    return ffiError(
+      singleRes.error.code || "read_failed",
+      singleRes.error.message || "Failed to read file",
+      singleRes.error
+    );
   }
 
   abortImportSession(handle) {
@@ -630,6 +646,7 @@ class TamaTsuzuraFileTransferBridge {
         };
       }
       try {
+        const { ZipImportReader } = await loadZipReaderModule();
         const { reader, scanResult } = await ZipImportReader.open(bytes, {
           maxArchiveBytes: effectiveMaxZip,
         });
@@ -701,39 +718,44 @@ class TamaTsuzuraFileTransferBridge {
       false,
       async (fileList) => {
         if (fileList.length === 0) {
-          return { kind: "cancelled" };
+          return { ok: true, data: { kind: "cancelled" } };
         }
-        return this._processBackupOrZipFile(fileList[0], maxJsonBytes, maxZipBytes);
+        const res = await this._processBackupOrZipFile(fileList[0], maxJsonBytes, maxZipBytes);
+        if (res.kind === "error" || res.kind === "zip_error") {
+          return {
+            ok: false,
+            code: res.code || "read_failed",
+            message: res.message || "Failed to read backup or ZIP file",
+            data: res,
+          };
+        }
+        return { ok: true, data: res };
       },
-      { kind: "cancelled" },
-      (msg) => ({ kind: "error", code: "read_failed", message: msg })
+      { ok: true, data: { kind: "cancelled" } },
+      (msg) => ({
+        ok: false,
+        code: "read_failed",
+        message: msg,
+        data: { kind: "error", code: "read_failed", message: msg },
+      })
     );
   }
 
   async readZipImportEntry(handle, entryIndex) {
     const reader = this.zipImports.get(handle);
     if (!reader) {
-      return JSON.stringify({
-        ok: false,
-        code: "session_not_found",
-        message: "ZIP import session not found",
-      });
+      return ffiError("session_not_found", "ZIP import session not found");
     }
     try {
       const res = await reader.readEntryText(entryIndex);
-      return JSON.stringify({
-        ok: true,
+      return ffiOk({
         entryPath: res.entryPath,
         content: res.content,
       });
     } catch (err) {
       const code = err && err.zipCode ? err.zipCode : "corrupt_entry";
       const message = err && err.message ? String(err.message) : String(err);
-      return JSON.stringify({
-        ok: false,
-        code,
-        message,
-      });
+      return ffiError(code, message);
     }
   }
 
@@ -759,31 +781,44 @@ class TamaTsuzuraFileTransferBridge {
       allowMultiple,
       async (fileList) => {
         if (fileList.length === 0) {
-          return { status: "cancelled" };
+          return { ok: true, data: { status: "cancelled" } };
         }
         if (!allowMultiple || fileList.length === 1) {
           const singleRes = await this._readSingleTextFile(fileList[0], maxBytes);
           if (singleRes.ok) {
             return {
-              status: "selected",
-              fileName: singleRes.file.fileName,
-              content: singleRes.file.content,
+              ok: true,
+              data: {
+                status: "selected",
+                fileName: singleRes.file.fileName,
+                content: singleRes.file.content,
+              },
             };
           }
           return {
-            status: "error",
-            ...singleRes.error,
+            ok: false,
+            code: singleRes.error.code || "read_failed",
+            message: singleRes.error.message || "Failed to read file",
+            data: singleRes.error,
           };
         }
         const session = this._createFileImportSession(fileList);
         return {
-          status: "session",
-          handle: session.handle,
-          fileNames: session.fileNames,
+          ok: true,
+          data: {
+            status: "session",
+            handle: session.handle,
+            fileNames: session.fileNames,
+          },
         };
       },
-      { status: "cancelled" },
-      (msg) => ({ status: "error", code: "read_failed", message: msg })
+      { ok: true, data: { status: "cancelled" } },
+      (msg) => ({
+        ok: false,
+        code: "read_failed",
+        message: msg,
+        data: { code: "read_failed", message: msg },
+      })
     );
   }
 

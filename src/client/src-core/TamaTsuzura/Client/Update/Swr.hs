@@ -102,6 +102,7 @@ import           TamaTsuzura.Client.State
     , MobilePane(..)
     , PrefsSyncState(..)
     , QuickPaletteState(..)
+    , setRecentDocIds
     , RoutingState(..)
     , SwrStatus(..)
     , WorkspaceLoadState(..)
@@ -369,6 +370,8 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                     when shouldCleanRedundant $
                         io_ (env.draftStorage.deleteStoredDraft uid docId)
                     io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs)))
+                    io (pure (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates)))
+                    io (pure (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds)))
                     syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
                     syncEditorForOpen env False
 
@@ -676,7 +679,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                                         in  cleared
                                                                 { cachedDocuments    = Map.delete docId cleared.cachedDocuments
                                                                 , cachedDocSummaries = Map.delete docId cleared.cachedDocSummaries
-                                                                , quickPalette       = cleared.quickPalette { recentDocIds = removeMruItem docId cleared.quickPalette.recentDocIds }
+                                                                , quickPalette       = setRecentDocIds (removeMruItem docId cleared.quickPalette.recentDocIds) cleared.quickPalette
                                                                 , storedDrafts       = case mOrphan of
                                                                     Just sd -> Map.insert docId sd cleared.storedDrafts
                                                                     Nothing -> cleared.storedDrafts
@@ -701,7 +704,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                                         in  cleared
                                                                 { cachedDocuments    = Map.delete docId cleared.cachedDocuments
                                                                 , cachedDocSummaries = Map.delete docId cleared.cachedDocSummaries
-                                                                , quickPalette       = cleared.quickPalette { recentDocIds = removeMruItem docId cleared.quickPalette.recentDocIds }
+                                                                , quickPalette       = setRecentDocIds (removeMruItem docId cleared.quickPalette.recentDocIds) cleared.quickPalette
                                                                 , mobilePane         = PaneList
                                                                 , lastError          = Just env.messages.errDeepLinkUnavailable
                                                                 }

@@ -72,7 +72,8 @@ import           TamaTsuzura.Client.I18n
     , formatTrashRemainingBadge
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , isLocalDocumentId
@@ -144,7 +145,7 @@ viewListPane msgs state
     tabsDisabled = state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating
 
     bottomSidebarClass :: Text
-    bottomSidebarClass = case state.displaySettings.mobileToolbarPosition of
+    bottomSidebarClass = case state.displaySettings.device.mobileToolbarPosition of
         ToolbarBottomLeft -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-left"
         _                 -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-right"
 

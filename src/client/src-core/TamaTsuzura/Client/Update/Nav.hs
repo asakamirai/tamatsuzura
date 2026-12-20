@@ -145,6 +145,7 @@ import           TamaTsuzura.Client.State
     , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
+    , setRecentDocIds
     , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -345,6 +346,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
             case eBoot of
                 Left dbErr -> do
                     io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Left dbErr)))
+                    io (pure (RecentDocIdsLoaded seqNo uid (Left dbErr)))
                     stMid <- get
                     let isLocalOnly :: Bool
                         isLocalOnly =
@@ -437,6 +439,8 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                 , docViewModes    = nextViewModes
                                 }
                     io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs)))
+                    io (pure (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates)))
+                    io (pure (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds)))
                     stMid <- get
                     let mEffectivePending :: Maybe PendingSyncSave
                         mEffectivePending = Map.lookup docId stMid.pendingSaves
@@ -583,6 +587,8 @@ loadOfflineWorkspace env = do
         io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
         io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
         io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+        io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+        io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
 probeRemainingStoredDrafts :: ClientEnv -> Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
 probeRemainingStoredDrafts env seqNo mExcludeId = do
@@ -643,17 +649,22 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
         }
     st <- get
     when (fmap (.id) st.selectedDocument /= Just docId) (flushSelectedCursorPosition env)
-    when (isJust (currentUserProfile st)) $
+    when (isJust (currentUserProfile st)) $ do
+        when (st.workspaceLoad.isDocumentFirstBoot
+                && not st.workspaceLoad.fullOfflineStoreLoaded
+                && not st.workspaceLoad.fullOfflineStoreLoading) $
+            ensureFullOfflineStoreLoaded env
+        stNow <- get
         let mPending :: Maybe PendingSyncSave
-            mPending = Map.lookup docId st.pendingSaves
+            mPending = Map.lookup docId stNow.pendingSaves
 
             preferLocal :: Bool
             preferLocal =
-                st.networkStatus == NetworkOffline
+                stNow.networkStatus == NetworkOffline
                     || isLocalDocumentId docId
-                    || isNothing (currentAuthSession st)
+                    || isNothing (currentAuthSession stNow)
                     || isJust mPending
-        in  case (currentUserId st, Map.lookup docId st.cachedDocuments) of
+        case (currentUserId stNow, Map.lookup docId stNow.cachedDocuments) of
                 (Just uid, Just cached) | preferLocal && cached.ownerId == uid -> do
                     let effectiveDoc :: Document
                         effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
@@ -674,7 +685,7 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                         in  setAutoDismissNoticeIfEmpty env.messages.noticeOpenedFromCache opened
                     for_ mHistoryMode (\ mode -> syncBrowserUrl env mode (RouteDocument effectiveDoc.id))
                     syncEditorForOpen env False
-                _ | preferLocal, Just uid <- currentUserId st -> do
+                _ | preferLocal, Just uid <- currentUserId stNow -> do
                     modify $ \ s -> s
                         { openingDocumentId   = Just docId
                         , autoOpeningDraftId  = Nothing
@@ -685,8 +696,8 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
-                    io (CachedDocumentLoaded st.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument uid docId)
-                _ -> when (isJust (currentAuthSession st)) $ do
+                    io (CachedDocumentLoaded stNow.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument uid docId)
+                _ -> when (isJust (currentAuthSession stNow)) $ do
                     modify $ \ s -> s
                         { openingDocumentId   = Just docId
                         , autoOpeningDraftId  = Nothing
@@ -935,7 +946,7 @@ discardLocalUnsyncedDocument env docId = do
                     other                       -> other
                 , mobilePane         = if wasSelected then PaneList else s.mobilePane
                 , writingStats = s.writingStats { writingGoals       = Map.delete docId s.writingStats.writingGoals }
-                , quickPalette = s.quickPalette { recentDocIds       = removeMruItem docId s.quickPalette.recentDocIds }
+                , quickPalette = setRecentDocIds (removeMruItem docId s.quickPalette.recentDocIds) s.quickPalette
                 , lastError          = Nothing
                 }
                 & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
@@ -1016,6 +1027,8 @@ loadAuthenticatedWorkspace env = do
             io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
             io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+            io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
         _ -> pure ()
 
 -- | 未保存変更の確認を経た遷移要求 ('PendingNavigation') を実際の文書切替・作成・複製・ログアウト等へ実行する。

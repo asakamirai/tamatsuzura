@@ -30,7 +30,8 @@ import           TamaTsuzura.Client.Markdown
     , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , PreviewWritingDirection(..)
     )
 import           TamaTsuzura.Client.State
@@ -245,7 +246,7 @@ viewPublicDocumentArticle msgs state pv doc =
         previewOpts = defaultMarkdownPreviewOptions
             { mpoCodeCopy         = Nothing
             , mpoUseTcy           = isVertical
-            , mpoGfmBreaks        = state.displaySettings.markdownGfmBreaks
+            , mpoGfmBreaks        = state.displaySettings.device.markdownGfmBreaks
             , mpoSearchSpec       = Nothing
             , mpoTaskToggle       = Nothing
             , mpoAllHeadings      = if doc.format == FormatMarkdown then Just headings else Nothing
@@ -270,7 +271,7 @@ viewPublicDocumentArticle msgs state pv doc =
                     if doc.format == FormatPlainText
                         then base <> " tt-public-share-preview-plain"
                         else base
-            in  if isVertical && state.displaySettings.verticalParagraphIndent
+            in  if isVertical && state.displaySettings.device.verticalParagraphIndent
                     then withPlain <> " tt-public-share-preview-indent"
                     else withPlain
 

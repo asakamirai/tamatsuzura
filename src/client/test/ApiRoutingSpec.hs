@@ -166,6 +166,7 @@ import           TamaTsuzura.Client.Ffi
     ( CacheRebuildOutcome(..)
     , CacheRebuildResult(..)
     , ClientBuildInfo(..)
+    , FfiError(..)
     , RawFetchResult(..)
     , ServiceWorkerStatus(..)
     , SwUpdateCheckResult(..)
@@ -173,6 +174,9 @@ import           TamaTsuzura.Client.Ffi
     , decodeCacheRebuildResultJson
     , decodeClientBuildInfoJson
     , decodeFetchResultJson
+    , decodeFfiEnvelope
+    , decodeFfiEnvelopeWithLegacy
+    , decodeFfiUnit
     , decodeServiceWorkerStatusJson
     , decodeSwUpdateCheckResultJson
     , emptyClientBuildInfo
@@ -194,7 +198,9 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , defaultDeviceLayoutPrefs
     , DocumentCursorPosition(..)
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
@@ -2277,17 +2283,34 @@ spec = do
     describe "M73 Phase 1: Document-first launch, lazy list loading, single-key IDB bootstrap, and hidden list VDOM omission" $ do
         it "decodes DocumentLocalBootstrap and LocalProtectedDataSummary JSON payloads defensively" $ do
             let emptyBootJson :: Text
-                emptyBootJson = "{\"ok\":true,\"cachedDocument\":null,\"storedDraft\":null,\"pendingSave\":null,\"syncConflict\":null,\"cursorPosition\":null,\"docViewMode\":null,\"userExtPrefs\":null}"
+                emptyBootJson = "{\"ok\":true,\"data\":{\"cachedDocument\":null,\"storedDraft\":null,\"pendingSave\":null,\"syncConflict\":null,\"cursorPosition\":null,\"docViewMode\":null,\"userExtPrefs\":null,\"cachedTemplates\":[],\"recentDocIds\":[]}}"
             decodeDocumentLocalBootstrapJson emptyBootJson `shouldBe` Right emptyDocumentLocalBootstrap
+            decodeDocumentLocalBootstrapJson "{\"ok\":false,\"code\":\"idb_error\",\"message\":\"boom\"}" `shouldBe` Left "boom"
             decodeDocumentLocalBootstrapJson "{\"ok\":false,\"error\":\"boom\"}" `shouldBe` Left "boom"
             isLeftEither (decodeDocumentLocalBootstrapJson "not-json") `shouldBe` True
 
+            decodeLocalProtectedDataSummaryJson "{\"ok\":true,\"data\":{\"draftCount\":2,\"pendingSaveCount\":1,\"conflictCount\":0}}"
+                `shouldBe` Right (LocalProtectedDataSummary 2 1 0)
             decodeLocalProtectedDataSummaryJson "{\"ok\":true,\"draftCount\":2,\"pendingSaveCount\":1,\"conflictCount\":0}"
                 `shouldBe` Right (LocalProtectedDataSummary 2 1 0)
             decodeLocalProtectedDataSummaryJson "{\"ok\":true,\"draftCount\":-3,\"pendingSaveCount\":0,\"conflictCount\":0}"
                 `shouldBe` Right emptyLocalProtectedDataSummary
+            decodeLocalProtectedDataSummaryJson "{\"ok\":false,\"code\":\"invalid_owner\",\"message\":\"idb failed\"}" `shouldBe` Left "idb failed"
             decodeLocalProtectedDataSummaryJson "{\"ok\":false,\"error\":\"idb failed\"}" `shouldBe` Left "idb failed"
             isLeftEither (decodeLocalProtectedDataSummaryJson "{") `shouldBe` True
+
+            -- M78 RF-WEB-06: unified FFI result envelope decoders (including null data under Maybe)
+            (decodeFfiEnvelope "{\"ok\":true,\"data\":42}" :: Either FfiError Int)
+                `shouldBe` Right 42
+            (decodeFfiEnvelope "{\"ok\":true,\"data\":null}" :: Either FfiError (Maybe Int))
+                `shouldBe` Right Nothing
+            (decodeFfiEnvelopeWithLegacy "test" "legacy" "err" "{\"ok\":true,\"data\":null}" :: Either Text (Maybe Int))
+                `shouldBe` Right Nothing
+            (decodeFfiEnvelope "{\"ok\":false,\"code\":\"not_found\",\"message\":\"missing\"}" :: Either FfiError Int)
+                `shouldBe` Left (FfiError "not_found" "missing")
+            decodeFfiUnit "test" "fallback" "{\"ok\":true,\"data\":null}" `shouldBe` Right ()
+            decodeFfiUnit "test" "fallback" "{\"ok\":false,\"code\":\"io_err\",\"message\":\"disk full\"}"
+                `shouldBe` Left "disk full"
 
         it "opens /documents/<id> on mobile without list APIs, full IDB scans, or .tt-sidebar VDOM, then lazily loads on demand" $ do
             session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -2365,7 +2388,7 @@ spec = do
                         , listPendingSaves            = \ _ -> bumpFullScan >> pure (Right [])
                         , listSyncConflicts           = \ _ -> bumpFullScan >> pure (Right [])
                         , listCursorPositions         = \ _ -> bumpFullScan >> pure (Right [])
-                        , listDocViewModes            = \ _ -> bumpFullScan >> pure (Right [])
+                        , listDocViewModes            = \ _ -> bumpFullScan >> pure (Right [DocumentViewMode session.user.id docLinked.id ModePreview sampleUtcTime])
                         , loadUserExtensionPrefs      = \ _ -> bumpFullScan >> pure (Right Nothing)
                         , loadDocumentLocalBootstrap  = Just $ \ reqUid reqDocId -> do
                             modifyIORef' pointLookupCountRef (+ 1)
@@ -2428,9 +2451,12 @@ spec = do
             writeIORef reqRef []
             (stWiki, _) <- runActionQueue mobileEnv [OpenWikiLinkTitle "リンク先文書"] stMobileOpen
             fmap (.id) stWiki.selectedDocument `shouldBe` Just docLinked.id
+            stWiki.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
+            stWiki.editorViewMode `shouldBe` ModePreview
 
             -- Idle hydration with 0 protected local items syncs preferences/cursors in a single bootstrap request without full IDB scan or list APIs
             writeIORef reqRef []
+            writeIORef fullScanCountRef 0
             (stAfterIdleZero, _) <- runActionQueue mobileEnv heldIdleActs stMobileOpen
             idleZeroUrls <- map (.url) <$> readIORef reqRef
             idleZeroUrls `shouldBe` ["/api/workspace/bootstrap?include=preferences%2Ccursors"]
@@ -2493,7 +2519,7 @@ spec = do
                     { router = baseEnv.router { readPathname = pure "/documents/doc-pc-fast" }
                     , offlineStore = noopOfflineStore
                         { isViewportNarrow           = pure False
-                        , loadDisplaySettings        = pure (defaultDisplaySettings { sidebarCollapsed = False })
+                        , loadDisplaySettings        = pure (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { sidebarCollapsed = False } })
                         , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
                         , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
                         }
@@ -2510,7 +2536,7 @@ spec = do
             let desktopCollapsedEnv :: ClientEnv
                 desktopCollapsedEnv = desktopExpandedEnv
                     { offlineStore = desktopExpandedEnv.offlineStore
-                        { loadDisplaySettings = pure (defaultDisplaySettings { sidebarCollapsed = True })
+                        { loadDisplaySettings = pure (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { sidebarCollapsed = True } })
                         }
                     }
             (stPcCol, _) <- runActionQueue desktopCollapsedEnv [Initialize] (initialClientState bundledExtensions)
@@ -3135,7 +3161,7 @@ spec = do
             -- IdleAutoSaveTimerFired does NOT queue swrPendingSave while SWR is pending
             let stSwrIdle :: ClientState
                 stSwrIdle = stSwrActive
-                    { displaySettings = stSwrActive.displaySettings { idleAutoSaveInterval = IdleAutoSave60s }
+                    { displaySettings = stSwrActive.displaySettings { device = stSwrActive.displaySettings.device { idleAutoSaveInterval = IdleAutoSave60s } }
                     , draftBodyDirty  = True
                     }
             (stAfterIdleSwr, _) <- runUpdateStep env1 (IdleAutoSaveTimerFired stSwrIdle.authSessionSeq stSwrIdle.draftCenter.idleAutoSaveSeq docBase.id) stSwrIdle

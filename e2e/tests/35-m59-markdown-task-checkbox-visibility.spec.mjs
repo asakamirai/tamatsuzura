@@ -204,7 +204,7 @@ test.describe('MT-71: Markdown Task Checkbox State Visibility (M59)', () => {
         await openApp(page);
 
         await createNewDocumentViaUi(page);
-        const docId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+        const docId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
         expect(docId).toBeTruthy();
         createdDocIds.push(docId);
 

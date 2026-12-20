@@ -58,6 +58,8 @@ module TamaTsuzura.Client.Update.Editor
     , handleApplyAllDiagnosticQuickFixes
     , handleRerunLastLintCommand
     , handleUserExtensionPrefsLoaded
+    , handleCachedTemplatesLoaded
+    , handleRecentDocIdsLoaded
     , handleRunExtensionCommand
     , handleCopyPreviewCode
     , handlePreviewCodeCopied
@@ -183,7 +185,9 @@ import           TamaTsuzura.Client.Markdown
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , LayoutDensity(..)
     , NetworkStatus(..)
@@ -270,6 +274,9 @@ import           TamaTsuzura.Common.Preferences
     , maxQuickBarCommandsCount
     , maxSaveHookCommandsCount
     , mergeUserPreferencesPayload
+    )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (maxListLimit)
@@ -401,6 +408,7 @@ import           TamaTsuzura.Client.Update.Core
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
+    , persistCachedTemplates
     , persistLocalRecentDocIds
     , currentUserExtensionPrefs
     , defaultSessionBaselinePayload
@@ -435,9 +443,6 @@ handleEditorEventReceived ::
     -> EditorEvent
     -> Effect () () ClientState ClientAction
 handleEditorEventReceived dispatch env evt = case evt of
-    EvtSaveShortcut -> do
-        st <- get
-        when (isEditorPaneVisible st) (triggerSaveCurrentDocument env)
     EvtCursorPositionChanged rawDocId rawOffset rawScroll isImmediate mMovedAt -> do
         st <- get
         -- 選択文書が解放済み (完全削除・ログアウト・別ユーザー切替等) の後に
@@ -517,105 +522,21 @@ handleEditorEventReceived dispatch env evt = case evt of
                                 else env.offlineStore.putCursorPosition persistedPos
                             pure (CursorPositionTimestamped authSeq uid docId clampedOffset clampedScroll now)
             _ -> pure ()
-    EvtOpenCommandPalette ->
-        openOrTogglePalette env PaletteModeCommands
-    EvtOpenQuickSwitcher ->
-        openOrTogglePalette env PaletteModeQuickSwitcher
     EvtPaletteKeyNav navKey -> case navKey of
         "next"    -> dispatch.runAction (PaletteMoveSelection 1)
         "prev"    -> dispatch.runAction (PaletteMoveSelection (-1))
         "confirm" -> dispatch.runAction PaletteConfirmSelection
         _         -> pure ()
-    EvtTogglePreview -> do
-        st <- get
-        when (isJust st.selectedDocument
-                && isEditorPaneVisible st
-                && not st.revisionHistory.isHistoryOpen
-                && not st.extRuntime.extensionsPanelOpen) $ do
-            let isNarrow :: Bool
-                isNarrow = st.isNarrowViewport || st.isCompactViewport
-
-                nextMode :: EditorViewMode
-                nextMode = nextEditorViewModeForToggle isNarrow st.draft.format st.editorViewMode
-                enteredPreviewWithSearch :: Bool
-                enteredPreviewWithSearch = nextMode == ModePreview && st.searchPanel.isOpen
-                leftPreviewWithSearch :: Bool
-                leftPreviewWithSearch = st.editorViewMode == ModePreview && nextMode /= ModePreview && st.searchPanel.isOpen
-                shouldRestoreFocus :: Bool
-                shouldRestoreFocus =
-                    st.editorViewMode == ModePreview
-                        && nextMode /= ModePreview
-                        && not st.isNarrowViewport
-                        && not st.hasCoarsePointer
-                        && maybe False (not . isTrashed) st.selectedDocument
-            modify $ \ s ->
-                let updated :: ClientState
-                    updated = s
-                        { editorViewMode          = nextMode
-                        , splitFallbackSuppressed = False
-                        , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
-                        , searchPanel             = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
-                        , headerMenuOpen          = False
-                        , listBottomMenuOpen      = False
-                        , toolbarMenuOpen         = False
-                        }
-                in  if enteredPreviewWithSearch
-                        then syncPreviewSearchStatus Nothing updated
-                        else updated
-            for_ st.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
-            when enteredPreviewWithSearch $ do
-                io_ (env.sendEditorCmd CmdClearSearch)
-                unless (Txt.null st.searchPanel.query) $
-                    io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
-            when leftPreviewWithSearch (dispatchCurrentSearch env)
-            when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
-    EvtToggleOutline -> do
-        st <- get
-        when (canToggleOutlinePanel st) $
-            let nextOpen :: Bool
-                nextOpen = not st.outline.outlinePanelOpen
-            in  modify (\ s -> s
-                    { outline = s.outline
-                        { outlinePanelOpen        = nextOpen
-                        , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
-                        , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
-                        , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
-                        , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
-                        }
-                    , headerMenuOpen          = False
-                    , listBottomMenuOpen      = False
-                    , toolbarMenuOpen         = False
-                    })
-    EvtToggleZenMode -> do
-        st <- get
-        when (canToggleZenMode st) $
-            modify toggleZenModeState
     EvtSplitRatioChanged rawRatio -> do
         st <- get
         let clampedRatio :: Int
             clampedRatio = clampSplitRatioPercent rawRatio
 
             nextDs :: DisplaySettings
-            nextDs = st.displaySettings { splitRatioPercent = clampedRatio }
-        when (st.displaySettings.splitRatioPercent /= clampedRatio) $ do
+            nextDs = st.displaySettings { device = st.displaySettings.device { splitRatioPercent = clampedRatio } }
+        when (st.displaySettings.device.splitRatioPercent /= clampedRatio) $ do
             modify (\ s -> s { displaySettings = nextDs })
             io_ (env.offlineStore.saveDisplaySettings nextDs)
-    EvtOpenShortcutsHelp -> do
-        st <- get
-        let opening :: Bool
-            opening = not st.shortcutsModalOpen
-        when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
-            modify $ \ s -> s
-                { shortcutsModalOpen  = opening
-                , quickPalette = s.quickPalette
-                    { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
-                    , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
-                    }
-                , exportModalOpen     = not opening && s.exportModalOpen
-                , headerMenuOpen      = False
-                , listBottomMenuOpen  = False
-                , toolbarMenuOpen     = False
-                }
     EvtRunExtensionShortcut extId cmdId -> do
         st <- get
         let isEligible :: Bool
@@ -740,14 +661,6 @@ handleEditorEventReceived dispatch env evt = case evt of
                     }
                 }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-    EvtMacroToggleRecordShortcut ->
-        dispatch.runActionCore (MacroAct ToggleMacroRecording)
-    EvtMacroPlayOnceShortcut ->
-        dispatch.runActionCore (MacroAct PlayActiveMacroOnce)
-    EvtMacroPlayRepeatShortcut ->
-        dispatch.runActionCore (MacroAct (OpenMacroRepeatModal Nothing))
-    EvtMacroOpenManagerShortcut ->
-        dispatch.runActionCore (MacroAct OpenMacroManagerModal)
     EvtMacroPlaySlotShortcut sid ->
         startMacroReplayForSlot env sid (MacroPlayCount 1)
     EvtHardwareKeyboardDetected ->
@@ -755,13 +668,103 @@ handleEditorEventReceived dispatch env evt = case evt of
     EvtBuiltinShortcut scId -> do
         st <- get
         case scId of
+            ScSave ->
+                when (isEditorPaneVisible st) (triggerSaveCurrentDocument env)
+            ScCommandPalette ->
+                openOrTogglePalette env PaletteModeCommands
+            ScQuickSwitcher ->
+                openOrTogglePalette env PaletteModeQuickSwitcher
+            ScTogglePreview ->
+                when (isJust st.selectedDocument
+                        && isEditorPaneVisible st
+                        && not st.revisionHistory.isHistoryOpen
+                        && not st.extRuntime.extensionsPanelOpen) $ do
+                    let isNarrow :: Bool
+                        isNarrow = st.isNarrowViewport || st.isCompactViewport
+
+                        nextMode :: EditorViewMode
+                        nextMode = nextEditorViewModeForToggle isNarrow st.draft.format st.editorViewMode
+                        enteredPreviewWithSearch :: Bool
+                        enteredPreviewWithSearch = nextMode == ModePreview && st.searchPanel.isOpen
+                        leftPreviewWithSearch :: Bool
+                        leftPreviewWithSearch = st.editorViewMode == ModePreview && nextMode /= ModePreview && st.searchPanel.isOpen
+                        shouldRestoreFocus :: Bool
+                        shouldRestoreFocus =
+                            st.editorViewMode == ModePreview
+                                && nextMode /= ModePreview
+                                && not st.isNarrowViewport
+                                && not st.hasCoarsePointer
+                                && maybe False (not . isTrashed) st.selectedDocument
+                    modify $ \ s ->
+                        let updated :: ClientState
+                            updated = s
+                                { editorViewMode          = nextMode
+                                , splitFallbackSuppressed = False
+                                , viewModeTouchedDocIds   = maybe s.viewModeTouchedDocIds (\ doc -> Set.insert doc.id s.viewModeTouchedDocIds) s.selectedDocument
+                                , searchPanel             = if enteredPreviewWithSearch then s.searchPanel { showReplace = False } else s.searchPanel
+                                , headerMenuOpen          = False
+                                , listBottomMenuOpen      = False
+                                , toolbarMenuOpen         = False
+                                }
+                        in  if enteredPreviewWithSearch
+                                then syncPreviewSearchStatus Nothing updated
+                                else updated
+                    for_ st.selectedDocument (\ doc -> persistExplicitDocViewMode env doc.id nextMode)
+                    when enteredPreviewWithSearch $ do
+                        io_ (env.sendEditorCmd CmdClearSearch)
+                        unless (Txt.null st.searchPanel.query) $
+                            io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+                    when leftPreviewWithSearch (dispatchCurrentSearch env)
+                    when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
+            ScToggleOutline ->
+                when (canToggleOutlinePanel st) $
+                    let nextOpen :: Bool
+                        nextOpen = not st.outline.outlinePanelOpen
+                    in  modify (\ s -> s
+                            { outline = s.outline
+                                { outlinePanelOpen        = nextOpen
+                                , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
+                                , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
+                                , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
+                                , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
+                                }
+                            , headerMenuOpen          = False
+                            , listBottomMenuOpen      = False
+                            , toolbarMenuOpen         = False
+                            })
+            ScToggleZenMode ->
+                when (canToggleZenMode st) $
+                    modify toggleZenModeState
+            ScShortcutsHelp ->
+                let opening :: Bool
+                    opening = not st.shortcutsModalOpen
+                in  when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $
+                        modify $ \ s -> s
+                            { shortcutsModalOpen  = opening
+                            , quickPalette = s.quickPalette
+                                { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
+                                , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
+                                }
+                            , exportModalOpen     = not opening && s.exportModalOpen
+                            , headerMenuOpen      = False
+                            , listBottomMenuOpen  = False
+                            , toolbarMenuOpen     = False
+                            }
+            ScMacroToggleRecord ->
+                dispatch.runActionCore (MacroAct ToggleMacroRecording)
+            ScMacroPlayOnce ->
+                dispatch.runActionCore (MacroAct PlayActiveMacroOnce)
+            ScMacroPlayRepeat ->
+                dispatch.runActionCore (MacroAct (OpenMacroRepeatModal Nothing))
+            ScMacroManager ->
+                dispatch.runActionCore (MacroAct OpenMacroManagerModal)
             ScNewDocument ->
                 dispatch.runAction RequestCreateDocument
             ScDiffBeforeSave ->
                 dispatch.runAction (RevisionDiffAct OpenDiffBeforeSaveModal)
             ScToggleVerticalPreview ->
                 let nextDir :: PreviewWritingDirection
-                    nextDir = case st.displaySettings.previewWritingDirection of
+                    nextDir = case st.displaySettings.synced.previewWritingDirection of
                         WritingHorizontal -> WritingVertical
                         WritingVertical   -> WritingHorizontal
                 in  dispatch.runAction (SetPreviewWritingDirection nextDir)
@@ -1448,7 +1451,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction (SetEditorViewMode ModePreview)
                     AppCmdToggleVerticalPreview -> do
                         let nextDir :: PreviewWritingDirection
-                            nextDir = case st.displaySettings.previewWritingDirection of
+                            nextDir = case st.displaySettings.synced.previewWritingDirection of
                                 WritingHorizontal -> WritingVertical
                                 WritingVertical   -> WritingHorizontal
                         modify (\ s -> s { mobilePane = PaneEditor })
@@ -1462,7 +1465,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         dispatch.runAction ToggleDesktopSidebar
                     AppCmdCycleTheme ->
                         let nextTheme :: ThemeMode
-                            nextTheme = case st.displaySettings.theme of
+                            nextTheme = case st.displaySettings.synced.theme of
                                 ThemeSystem       -> ThemeLight
                                 ThemeLight        -> ThemeDark
                                 ThemeDark         -> ThemeSepia
@@ -1471,14 +1474,14 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         in  dispatch.runAction (SetThemeMode nextTheme)
                     AppCmdCycleLocale ->
                         let nextLocale :: UiLocale
-                            nextLocale = case st.displaySettings.locale of
+                            nextLocale = case st.displaySettings.synced.locale of
                                 LocaleAuto -> LocaleJa
                                 LocaleJa   -> LocaleEn
                                 LocaleEn   -> LocaleAuto
                         in  dispatch.runAction (SetUiLocale nextLocale)
                     AppCmdCycleLayoutDensity ->
                         let nextDensity :: LayoutDensity
-                            nextDensity = case st.displaySettings.layoutDensity of
+                            nextDensity = case st.displaySettings.device.layoutDensity of
                                 DensityAuto     -> DensityStandard
                                 DensityStandard -> DensityCompact
                                 DensityCompact  -> DensityAuto
@@ -2042,12 +2045,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             withLocalGoals :: ClientState
                             withLocalGoals = s
                                 { writingStats = setWritingGoals (Map.union s.writingStats.writingGoals localOnlyLoadedGoals) s.writingStats
-                                , quickPalette = s.quickPalette { recentDocIds      = sanitizeRecentDocIds (s.quickPalette.recentDocIds <> loadedPrefs.savedRecentDocIds) }
-                                , templates         =
-                                    if s.templateModal.tplServerLoaded
-                                        then s.templates
-                                        else loadedPrefs.cachedTemplates
-                                , prefsSync = s.prefsSync { prefsLocalLoading = False }
+                                , prefsSync    = s.prefsSync { prefsLocalLoading = False }
                                 }
                         in  (applyServerPayloadToState
                                 loadedPrefs.prefsVersion
@@ -2113,7 +2111,7 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
 
                             nextDisplay :: DisplaySettings
                             nextDisplay = case loadedPrefs.syncedDisplay of
-                                Just sd | s.displaySettings.syncDisplaySettings ->
+                                Just sd | s.displaySettings.device.syncDisplaySettings ->
                                     applySyncedDisplaySettings sd s.displaySettings
                                 _ -> s.displaySettings
 
@@ -2145,11 +2143,6 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                         else maybe "" (Txt.pack . show) (s.selectedDocument >>= (\ doc -> Map.lookup doc.id sanitizedGoals))
                                     }
                                 , savedSearch = setSavedSearches (sanitizeSavedSearches loadedPrefs.savedSearches) s.savedSearch
-                                , quickPalette = s.quickPalette { recentDocIds                   = sanitizeRecentDocIds (s.quickPalette.recentDocIds <> loadedPrefs.savedRecentDocIds) }
-                                , templates                      =
-                                    if s.templateModal.tplServerLoaded
-                                        then s.templates
-                                        else loadedPrefs.cachedTemplates
                                 , displaySettings                = nextDisplay
                                 , prefsSync = s.prefsSync
                                     { prefsVersion                   = loadedPrefs.prefsVersion
@@ -2163,19 +2156,12 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                 , shortcutEditor                 = s.shortcutEditor { pendingConflict = Nothing }
                                 }
                     stAfterLocalApply <- get
-                    when
-                        ( (not (null stBefore.quickPalette.recentDocIds) && stAfterLocalApply.quickPalette.recentDocIds /= loadedPrefs.savedRecentDocIds)
-                            || (stAfterLocalApply.templateModal.tplServerLoaded && stAfterLocalApply.templates /= loadedPrefs.cachedTemplates)
-                        )
-                        (persistLocalRecentDocIds env)
                     when (stAfterLocalApply.displaySettings /= prevDisplay) $
                         syncDisplaySettingsToDomAndEditor env
                     syncEditorShortcuts env
                 Right Nothing -> do
                     when wasInitialBootLoad $
                         modify (\ s -> s { prefsSync = s.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
-                    unless (null stBefore.quickPalette.recentDocIds && not stBefore.templateModal.tplServerLoaded) $
-                        persistLocalRecentDocIds env
                     syncEditorShortcuts env
                 Left _ -> do
                     when wasInitialBootLoad $
@@ -2188,6 +2174,58 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                         modify (\ s -> s { prefsSync = s.prefsSync { prefsPendingServerResp = Nothing } })
                         reconcileServerUserPreferences env uid srvResp
                     Nothing -> pure ()
+
+-- | 'CachedTemplatesLoaded' アクションを処理する: 独立ストア (@cached_templates@) から
+-- 読み込んだユーザー別テンプレートキャッシュを反映する (M78 RF-WEB-05)。
+handleCachedTemplatesLoaded ::
+       ClientEnv
+    -> Int
+    -> UserId
+    -> Either Text [DocumentTemplate]
+    -> Effect () () ClientState ClientAction
+handleCachedTemplatesLoaded env authSeq uid eTemplates = do
+    stBefore <- get
+    let sameSession :: Bool
+        sameSession =
+            stBefore.authSessionSeq == authSeq
+                && currentUserId stBefore == Just uid
+    when sameSession $ case eTemplates of
+        Right loadedTpls ->
+            if stBefore.templateModal.tplServerLoaded
+                then when (stBefore.templates /= loadedTpls) (persistCachedTemplates env)
+                else modify (\ s -> s { templates = loadedTpls })
+        Left _ -> pure ()
+
+-- | 'RecentDocIdsLoaded' アクションを処理する: 独立ストア (@user_local_state@) から
+-- 読み込んだ最近開いた文書 ID 履歴をマージ反映し、以後の変更を軽量保存可能にする (M78 RF-WEB-05)。
+handleRecentDocIdsLoaded ::
+       ClientEnv
+    -> Int
+    -> UserId
+    -> Either Text [DocumentId]
+    -> Effect () () ClientState ClientAction
+handleRecentDocIdsLoaded env authSeq uid eRecent = do
+    stBefore <- get
+    let sameSession :: Bool
+        sameSession =
+            stBefore.authSessionSeq == authSeq
+                && currentUserId stBefore == Just uid
+    when (sameSession && not stBefore.quickPalette.localRecentLoaded) $ case eRecent of
+        Right loadedIds -> do
+            let merged :: [DocumentId]
+                merged = sanitizeRecentDocIds (stBefore.quickPalette.recentDocIds <> loadedIds)
+            modify $ \ s -> s
+                { quickPalette = s.quickPalette
+                    { recentDocIds      = merged
+                    , localRecentLoaded = True
+                    }
+                }
+            when (merged /= loadedIds) (persistLocalRecentDocIds env)
+        Left _ -> do
+            modify $ \ s -> s
+                { quickPalette = s.quickPalette { localRecentLoaded = True }
+                }
+            unless (null stBefore.quickPalette.recentDocIds) (persistLocalRecentDocIds env)
 
 -- | 'RunExtensionCommand' アクションを処理する: 有効化済み拡張の指定コマンドを現在文書へ実行する。
 -- 'promptOnRun == True' かつパラメータ定義を持つコマンドは対話パラメータ入力モーダルを開く。

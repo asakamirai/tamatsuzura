@@ -1,6 +1,7 @@
 // Build metadata diagnostics, Service Worker status/update check, and scoped App Shell cache rebuild.
 
-const SHELL_CACHE_PREFIX = "tamatsuzura-shell-";
+import { SHELL_CACHE_PREFIX } from "./constants.js";
+import { getBridge, getConfigValue } from "./namespace.js";
 
 function readMetaContent(doc, name) {
   if (!doc || typeof doc.querySelector !== "function") {
@@ -89,13 +90,11 @@ async function readServiceWorkerStatusObject(env = {}) {
   const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
   const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
   const cachesObj = env.cachesObj !== undefined ? env.cachesObj : typeof caches !== "undefined" ? caches : null;
-  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const swHook = env.swHook !== undefined ? env.swHook : getBridge("sw");
   const derivedAppBase =
     env.derivedAppBase !== undefined
       ? env.derivedAppBase
-      : typeof globalThis !== "undefined"
-        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
-        : "";
+      : getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") || "";
 
   let isSecure = true;
   try {
@@ -138,13 +137,11 @@ async function readServiceWorkerStatusObject(env = {}) {
 
 async function checkServiceWorkerUpdateObject(env = {}) {
   const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
-  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const swHook = env.swHook !== undefined ? env.swHook : getBridge("sw");
   const derivedAppBase =
     env.derivedAppBase !== undefined
       ? env.derivedAppBase
-      : typeof globalThis !== "undefined"
-        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
-        : "";
+      : getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") || "";
 
   const initialStatus = await readServiceWorkerStatusObject(env);
   if (!initialStatus.supported) {
@@ -272,13 +269,11 @@ async function clearAppShellCacheAndServiceWorkers(env = {}) {
   const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
   const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
   const cachesObj = env.cachesObj !== undefined ? env.cachesObj : typeof caches !== "undefined" ? caches : null;
-  const swHook = env.swHook !== undefined ? env.swHook : typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraSw : null;
+  const swHook = env.swHook !== undefined ? env.swHook : getBridge("sw");
   const derivedAppBase =
     env.derivedAppBase !== undefined
       ? env.derivedAppBase
-      : typeof globalThis !== "undefined"
-        ? globalThis.__TAMATSUZURA_DERIVED_APP_BASE__
-        : "";
+      : getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") || "";
   const target = resolveAppScopeTarget(derivedAppBase, env.baseDirUrl || null, win);
   const errors = [];
   let unregisteredCount = 0;
@@ -385,9 +380,7 @@ async function rebuildAppCacheAndReloadObject(env = {}) {
   const storageBridge =
     env.storageBridge !== undefined
       ? env.storageBridge
-      : typeof globalThis !== "undefined"
-        ? globalThis.__tamatsuzuraStorage
-        : null;
+      : getBridge("storage");
   const reloadFn =
     typeof env.reloadFn === "function"
       ? env.reloadFn

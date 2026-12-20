@@ -11,7 +11,7 @@ import {
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
   await page.evaluate(
     ({ bodyText, pos }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -29,7 +29,7 @@ async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
 
 async function moveCursorToLine(page, lineNumber) {
   await page.evaluate((ln) => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) {
       throw new Error('CodeMirror view is not mounted');
     }
@@ -119,7 +119,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
       // 1. Create a Markdown document with headings, fenced code block with '#', blockquote heading,
       //    and all invisible whitespace types (fullwidth space, ASCII space, tab, trailing spaces).
       await createNewDocumentViaUi(page);
-      const docId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      const docId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       expect(docId).toBeTruthy();
       createdDocIds.push(docId);
       await page.locator('.tt-title-input').fill('M47 アウトライン＆折りたたみ検証');
@@ -195,7 +195,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
       //    remain intact across open/close, and verify Shortcuts Help modal lists it
       await page.locator('.cm-content').click();
       await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         if (!view) throw new Error('CodeMirror view not mounted');
         const end = view.state.doc.length;
         view.dispatch({ changes: { from: end, to: end, insert: '\nUndo確認行' } });
@@ -258,7 +258,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
       await expect(outlinePanel.locator('.tt-outline-item-active')).toContainText('詳細セクション');
       await expect(page.locator('.cm-content')).toContainText('### 詳細セクション');
       const cursorLineAfterJump = await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         return view ? view.state.doc.lineAt(view.state.selection.main.head).number : -1;
       });
       expect(cursorLineAfterJump).toBe(15);

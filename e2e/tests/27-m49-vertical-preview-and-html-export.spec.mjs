@@ -12,7 +12,7 @@ import {
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
   await page.evaluate(
     ({ bodyText, pos }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -124,7 +124,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
 
         // 1. Create a rich Japanese literary Markdown document with ruby, bouten, TCY targets/exclusions, code block, GFM table, blockquote, and long prose
         await createNewDocumentViaUi(page);
-        const docId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+        const docId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
         expect(docId).toBeTruthy();
         createdDocIds.push(docId);
         await page.locator('.tt-title-input').fill('M49 縦書きプレビュー＆縦書きHTML出力検証');
@@ -313,7 +313,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
             () =>
               page.evaluate(() => {
                 try {
-                  return JSON.parse(localStorage.getItem('tamatsuzura_display_settings') || '{}').previewWritingDirection;
+                  return JSON.parse(localStorage.getItem('tamatsuzura_synced_display_prefs') || '{}').previewWritingDirection;
                 } catch (_err) {
                   return null;
                 }
@@ -343,7 +343,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
           .poll(
             () =>
               page.evaluate(() => {
-                const v = globalThis.__tamatsuzuraEditor?.view;
+                const v = globalThis.__tamatsuzura?.editor?.view;
                 return v ? v.state.doc.lineAt(v.state.selection.main.head).number : 0;
               }),
             { timeout: 5_000 }
@@ -354,7 +354,7 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
           .poll(
             () =>
               page.evaluate(() => {
-                const v = globalThis.__tamatsuzuraEditor?.view;
+                const v = globalThis.__tamatsuzura?.editor?.view;
                 return v ? v.state.doc.lineAt(v.state.selection.main.head).number : 0;
               }),
             { timeout: 10_000 }

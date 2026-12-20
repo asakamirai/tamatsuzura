@@ -192,6 +192,7 @@ import           TamaTsuzura.Client.Routing
     , formatAppRoute
     , parseAppRoute
     )
+import           TamaTsuzura.Client.Shortcuts         (ShortcutId(..))
 import           TamaTsuzura.Client.View              (displayUserLabel, viewClient)
 import           TamaTsuzura.Common.Api
     ( ApiErrorCode(..)
@@ -2030,7 +2031,7 @@ spec = do
             -- Update parameter (order = desc) and open command palette (auto-focuses input)
             writeIORef cmdRef []
             (sParam, _) <- runUpdateStep env (UpdateExtensionParam (ExtensionId "text-transform") (CommandId "sort-lines") "order" "desc") sOpen
-            (sPalette, _) <- runUpdateStep env (EditorEventReceived EvtOpenCommandPalette) sParam
+            (sPalette, _) <- runUpdateStep env (EditorEventReceived (EvtBuiltinShortcut ScCommandPalette)) sParam
             sPalette.quickPalette.commandPaletteOpen `shouldBe` True
             readIORef cmdRef >>= (`shouldSatisfy` elem CmdFocusCommandPaletteInput)
             (sFiltered, _) <- runUpdateStep env (UpdateCommandPaletteQuery "ソート") sPalette

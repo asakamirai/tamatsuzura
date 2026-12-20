@@ -242,7 +242,9 @@ import           TamaTsuzura.Client.Markdown
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , CachedDocumentSummary(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
@@ -1320,7 +1322,7 @@ computeBrowserTitle msgs state =
 -- | 現在のレイアウト密度設定とビューポート幅において、狭幅コンパクト表示が有効かを判定する。
 -- @styles.css@ の 3 段階ルール（@compact@ は @<= 899px@、@auto@ は @<= 600px@）と同期させる。
 isNarrowCompactActive :: ClientState -> Bool
-isNarrowCompactActive state = case state.displaySettings.layoutDensity of
+isNarrowCompactActive state = case state.displaySettings.device.layoutDensity of
     DensityStandard -> False
     DensityCompact  -> state.isNarrowViewport || state.isCompactViewport
     DensityAuto     -> state.isCompactViewport
@@ -1330,7 +1332,7 @@ isNarrowCompactActive state = case state.displaySettings.layoutDensity of
 canUseSideBySideDiff :: ClientState -> Bool
 canUseSideBySideDiff state =
     not state.isNarrowViewport
-        && state.displaySettings.layoutDensity /= DensityCompact
+        && state.displaySettings.device.layoutDensity /= DensityCompact
 
 -- | 現在の画面幅・密度設定と希望モードから実効的な差分表示モードを決定する。
 effectiveDiffDisplayMode :: ClientState -> DiffDisplayMode
@@ -1340,7 +1342,7 @@ effectiveDiffDisplayMode state
 
 -- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
 isExtQuickBarExpanded :: ClientState -> Bool
-isExtQuickBarExpanded state = case state.displaySettings.extQuickBarMode of
+isExtQuickBarExpanded state = case state.displaySettings.device.extQuickBarMode of
     ExtQuickBarExpanded  -> True
     ExtQuickBarCollapsed -> False
     ExtQuickBarAuto      -> not (isNarrowCompactActive state)
@@ -1412,7 +1414,7 @@ activeDetailFilterCount flt =
 isMobileBottomToolbarActive :: ClientState -> Bool
 isMobileBottomToolbarActive state =
     (state.isNarrowViewport || state.isCompactViewport)
-        && state.displaySettings.mobileToolbarPosition /= ToolbarTop
+        && state.displaySettings.device.mobileToolbarPosition /= ToolbarTop
 
 -- | 文書一覧サイドバーペイン ('viewListPane') の VDOM を構築すべきか判定する (M73 Phase 1)。
 -- モバイル狭幅のエディタ表示中・PC 広幅のサイドバー折りたたみ中・Zen モード中・公開共有表示中、
@@ -1433,7 +1435,7 @@ shouldRenderListPane st = case st.authState of
         | isJust st.publicShareView           = False
         | st.zenModeActive                    = False
         | isNarrow                            = st.mobilePane == PaneList
-        | st.displaySettings.sidebarCollapsed = False
+        | st.displaySettings.device.sidebarCollapsed = False
         | (not st.workspaceLoad.viewportNarrowResolved || not st.workspaceLoad.displaySettingsResolved)
             && (isJust st.routing.pendingDeepLinkDocId
                 || isJust st.openingDocumentId
@@ -1606,7 +1608,7 @@ shouldAutoFocusModalInput state =
 -- 解決済み UI ロケールを算出する (M70 Phase 3)。
 resolveStateLocale :: ClientState -> ResolvedLocale
 resolveStateLocale state =
-    resolveUiLocale state.displaySettings.locale state.browserLocale
+    resolveUiLocale state.displaySettings.synced.locale state.browserLocale
 
 -- | 現在の 'ClientState' に対応する解決済み 'UiMessages' メッセージカタログを返す (M70 Phase 3)。
 resolveStateMessages :: ClientState -> UiMessages
@@ -1848,7 +1850,7 @@ syncWritingStatsCache state = case state.selectedDocument of
                 curFmt = state.draft.format
 
                 speedCpm :: Int
-                speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm
+                speedCpm = sanitizeReadingSpeedCpm state.displaySettings.device.readingSpeedCpm
             in  if rawBody == state.writingStats.cachedWritingStatsSource
                     && curFmt == state.writingStats.cachedWritingStatsFormat
                     && speedCpm == state.writingStats.cachedWritingStatsSpeed
@@ -2159,7 +2161,7 @@ canToggleZenMode st =
         && not st.extRuntime.extensionsPanelOpen
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
--- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtToggleZenMode') で単一ソース化し、
+-- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtBuiltinShortcut ScToggleZenMode') で単一ソース化し、
 -- 突入時は競合する表示バー・整理パネル・統計ポップオーバー・オーバーフローメニューを閉じる。
 toggleZenModeState :: ClientState -> ClientState
 toggleZenModeState s =
@@ -2731,7 +2733,7 @@ resolveDocumentViewMode ::
     -> DocumentFormat
     -> (EditorViewMode, Bool)
 resolveDocumentViewMode ds isNarrow viewModeMap docId _fmt
-    | not ds.rememberDocViewMode = (ModeEdit, False)
+    | not ds.device.rememberDocViewMode = (ModeEdit, False)
     | otherwise = case Map.lookup docId viewModeMap of
         Just ModeSplit | isNarrow -> (ModeEdit, True)
         Just savedMode            -> (savedMode, False)
@@ -3197,7 +3199,7 @@ syncExportModalCache :: ClientState -> ClientState
 syncExportModalCache state = case (state.exportModalOpen, state.selectedDocument) of
     (True, Just doc) ->
         let gfmBreaks :: Bool
-            gfmBreaks = state.displaySettings.markdownGfmBreaks
+            gfmBreaks = state.displaySettings.device.markdownGfmBreaks
 
             docTitle :: Text
             docTitle = state.draft.titleInput

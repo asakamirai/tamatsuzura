@@ -1,6 +1,6 @@
 // Floating notice toast lifecycle and Escape-key priority helpers.
 
-const MIN_TOAST_RESUME_MS = 1000;
+import { MIN_TOAST_RESUME_MS } from "./constants.js";
 
 function isToastHovered(rootDoc = typeof document !== "undefined" ? document : null) {
   if (!rootDoc || typeof rootDoc.querySelector !== "function") {

@@ -6,8 +6,13 @@
 {-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.Ffi
-    ( -- * Fetch JSFFI 型・純粋エンコード/デコード
-      RawFetchResult(..)
+    ( -- * 統一 JSFFI 結果エンベロープ
+      FfiError(..)
+    , decodeFfiEnvelope
+    , decodeFfiEnvelopeWithLegacy
+    , decodeFfiUnit
+      -- * Fetch JSFFI 型・純粋エンコード/デコード
+    , RawFetchResult(..)
     , defaultFetchTimeoutMs
     , encodeFetchOptionsJson
     , encodeFetchMetaJson
@@ -51,9 +56,11 @@ module TamaTsuzura.Client.Ffi
     , rebuildAppCache
     ) where
 
+import           Control.Applicative   ((<|>))
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson            as Aeson
 import qualified Data.Aeson.Key        as AesonKey
+import qualified Data.Aeson.Types      as AesonTypes
 import           Data.ByteString       (ByteString)
 import qualified Data.ByteString.Lazy  as LazyBS
 import           Data.Maybe            (fromMaybe)
@@ -68,6 +75,100 @@ import           GHC.Wasm.Prim         (JSVal)
 import           Miso.DSL              (fromJSVal, toJSVal)
 import           Miso.FFI              (asyncCallback1)
 #endif
+
+-- | 統一 JSFFI 結果エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@) の失敗詳細。
+data FfiError = FfiError
+    { code    :: !Text
+      -- ^ 機械判読用のエラーコード
+    , message :: !Text
+      -- ^ エラー詳細メッセージ
+    } deriving (Eq)
+
+-- | 統一 JSFFI 結果エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@) を純粋にデコードする。
+decodeFfiEnvelope :: FromJSON a => Text -> Either FfiError a
+decodeFfiEnvelope rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr ->
+            Left FfiError
+                { code    = "malformed_payload"
+                , message = Txt.pack parseErr
+                }
+        Right val ->
+            case AesonTypes.parseEither parseEnvelope val of
+                Left parseErr ->
+                    Left FfiError
+                        { code    = "malformed_payload"
+                        , message = Txt.pack parseErr
+                        }
+                Right res -> res
+  where
+    parseEnvelope :: FromJSON a => Aeson.Value -> AesonTypes.Parser (Either FfiError a)
+    parseEnvelope = Aeson.withObject "FfiEnvelope" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then Right <$> (obj Aeson..: "data")
+            else do
+                errCode <- obj Aeson..:? "code" Aeson..!= "unknown_error"
+                mMsg    <- obj Aeson..:? "message"
+                mLegacy <- obj Aeson..:? "error"
+                let detail :: Text
+                    detail = fromMaybe "Unknown JSFFI error" (mMsg <|> mLegacy)
+                pure (Left FfiError { code = errCode, message = detail })
+
+-- | 統一 JSFFI 結果エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@) を優先してデコードしつつ、
+-- 既存のレガシーキー形式 (@{ ok: true, <legacyKey>: ... }@ / @{ ok: false, error: ... }@) も透過受容する。
+decodeFfiEnvelopeWithLegacy ::
+       FromJSON a
+    => Text
+    -> AesonKey.Key
+    -> Text
+    -> Text
+    -> Either Text a
+decodeFfiEnvelopeWithLegacy label legacyKey defaultErr rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr ->
+            Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
+        Right val ->
+            case AesonTypes.parseEither parseCompat val of
+                Left parseErr ->
+                    Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
+                Right res -> res
+  where
+    parseCompat :: FromJSON a => Aeson.Value -> AesonTypes.Parser (Either Text a)
+    parseCompat = Aeson.withObject "FfiCompatEnvelope" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then do
+                mData <- obj Aeson..:! "data"
+                case mData of
+                    Just dVal -> Right <$> parseJSON dVal
+                    Nothing   -> Right <$> (obj Aeson..: legacyKey)
+            else do
+                mMsg    <- obj Aeson..:? "message"
+                mLegacy <- obj Aeson..:? "error"
+                pure (Left (fromMaybe defaultErr (mMsg <|> mLegacy)))
+
+-- | 戻り値データを持たない統一 JSFFI 結果エンベロープ (@{ ok: true, data: null }@ / @{ ok: false, code, message }@) をデコードする。
+decodeFfiUnit :: Text -> Text -> Text -> Either Text ()
+decodeFfiUnit label defaultErr rawJson =
+    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson) of
+        Left parseErr ->
+            Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
+        Right val ->
+            case AesonTypes.parseEither parseUnit val of
+                Left parseErr ->
+                    Left ("Malformed JSFFI " <> label <> " payload: " <> Txt.pack parseErr)
+                Right res -> res
+  where
+    parseUnit :: Aeson.Value -> AesonTypes.Parser (Either Text ())
+    parseUnit = Aeson.withObject "FfiUnitEnvelope" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then pure (Right ())
+            else do
+                mMsg    <- obj Aeson..:? "message"
+                mLegacy <- obj Aeson..:? "error"
+                pure (Left (fromMaybe defaultErr (mMsg <|> mLegacy)))
 
 -- | ブラウザの Fetch API 呼び出しから返却される低レベル結果。
 -- HTTP 4xx/5xx も含めてサーバが返したレスポンス本文を失わずに上位 API クライアント層へ渡すため、
@@ -249,23 +350,23 @@ normalizeHeaderValue mRaw = case fmap Txt.strip mRaw of
 
 #ifdef WASM
 foreign import javascript safe
-    "(async () => { const meta = JSON.parse($2); if (meta.method === 'GET' && !$3 && globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.consume === 'function') { try { const prefetched = await globalThis.__tamatsuzuraBootPrefetch.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); const etag = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('ETag') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK3\\n' + res.status + '\\n' + authUserId + '\\n' + etag + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
+    "(async () => { const meta = JSON.parse($2); const bp = globalThis.__tamatsuzura && globalThis.__tamatsuzura.bootPrefetch; if (meta.method === 'GET' && !$3 && bp && typeof bp.consume === 'function') { try { const prefetched = await bp.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); const etag = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('ETag') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK3\\n' + res.status + '\\n' + authUserId + '\\n' + etag + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { try { if (globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.discardAll === 'function') { globalThis.__tamatsuzuraBootPrefetch.discardAll(); globalThis.__tamatsuzuraBootPrefetch = null; } } catch (_err) {} })()"
+    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns && ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } } catch (_err) {} })()"
     jsDiscardBootPrefetch :: IO ()
 
 foreign import javascript unsafe
-    "(() => { if (typeof globalThis.__TAMATSUZURA_API_BASE__ === 'string') { return globalThis.__TAMATSUZURA_API_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-api-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
+    "(() => { const cfg = globalThis.__tamatsuzura && globalThis.__tamatsuzura.config; if (cfg && typeof cfg.apiBase === 'string') { return cfg.apiBase; } if (typeof globalThis.__TAMATSUZURA_API_BASE__ === 'string') { return globalThis.__TAMATSUZURA_API_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-api-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
     jsReadApiBaseUrl :: IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (typeof globalThis.__TAMATSUZURA_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_APP_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-app-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
+    "(() => { const cfg = globalThis.__tamatsuzura && globalThis.__tamatsuzura.config; if (cfg && typeof cfg.appBase === 'string') { return cfg.appBase; } if (typeof globalThis.__TAMATSUZURA_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_APP_BASE__; } if (typeof document !== 'undefined' && document.querySelector) { const meta = document.querySelector('meta[name=\"tamatsuzura-app-base\"]'); if (meta && typeof meta.content === 'string') { return meta.content; } } return ''; })()"
     jsReadAppBasePath :: IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (typeof globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_DERIVED_APP_BASE__; } return ''; })()"
+    "(() => { const cfg = globalThis.__tamatsuzura && globalThis.__tamatsuzura.config; if (cfg && typeof cfg.derivedAppBase === 'string') { return cfg.derivedAppBase; } if (typeof globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ === 'string') { return globalThis.__TAMATSUZURA_DERIVED_APP_BASE__; } return ''; })()"
     jsReadDerivedAppBasePath :: IO JSVal
 
 foreign import javascript unsafe
@@ -293,43 +394,43 @@ foreign import javascript safe
     jsDelayMs :: Int -> IO ()
 
 foreign import javascript unsafe
-    "(() => { if (typeof document !== 'undefined' && typeof document.getElementById === 'function') { const el = document.getElementById($1); if (el && typeof el.scrollIntoView === 'function') { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } } })()"
+    "(() => { const ui = globalThis.__tamatsuzura && globalThis.__tamatsuzura.ui; if (ui && typeof ui.scrollElementIntoViewById === 'function') { ui.scrollElementIntoViewById($1); return; } if (typeof document !== 'undefined' && typeof document.getElementById === 'function') { const el = document.getElementById($1); if (el && typeof el.scrollIntoView === 'function') { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); } } })()"
     jsScrollElementIntoViewById :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.start === 'function') { globalThis.__tamatsuzuraToast.start($1, $2); }"
+    "(() => { const t = globalThis.__tamatsuzura && globalThis.__tamatsuzura.toast; if (t && typeof t.start === 'function') { t.start($1, $2); } })()"
     jsStartNoticeTimer :: Int -> Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.pause === 'function') { globalThis.__tamatsuzuraToast.pause($1); }"
+    "(() => { const t = globalThis.__tamatsuzura && globalThis.__tamatsuzura.toast; if (t && typeof t.pause === 'function') { t.pause($1); } })()"
     jsPauseNoticeTimer :: Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.resume === 'function') { globalThis.__tamatsuzuraToast.resume($1); }"
+    "(() => { const t = globalThis.__tamatsuzura && globalThis.__tamatsuzura.toast; if (t && typeof t.resume === 'function') { t.resume($1); } })()"
     jsResumeNoticeTimer :: Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.cancel === 'function') { globalThis.__tamatsuzuraToast.cancel(); }"
+    "(() => { const t = globalThis.__tamatsuzura && globalThis.__tamatsuzura.toast; if (t && typeof t.cancel === 'function') { t.cancel(); } })()"
     jsCancelNoticeTimer :: IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraToast && typeof globalThis.__tamatsuzuraToast.subscribe === 'function') { globalThis.__tamatsuzuraToast.subscribe($1); }"
+    "(() => { const t = globalThis.__tamatsuzura && globalThis.__tamatsuzura.toast; if (t && typeof t.subscribe === 'function') { t.subscribe($1); } })()"
     jsSubscribeNoticeExpired :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(() => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.readClientBuildInfoJson === 'function') { return globalThis.__tamatsuzuraDiagnostics.readClientBuildInfoJson(); } } catch (_err) {} return '{}'; })()"
+    "(() => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.readClientBuildInfoJson === 'function') { return d.readClientBuildInfoJson(); } } catch (_err) {} return '{}'; })()"
     jsReadClientBuildInfoJson :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.readServiceWorkerStatusJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.readServiceWorkerStatusJson(); } } catch (_err) {} return '{}'; })()"
+    "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.readServiceWorkerStatusJson === 'function') { return await d.readServiceWorkerStatusJson(); } } catch (_err) {} return '{}'; })()"
     jsReadServiceWorkerStatusJson :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
+    "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.checkServiceWorkerUpdateJson === 'function') { return await d.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
     jsCheckServiceWorkerUpdateJson :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { try { if (globalThis.__tamatsuzuraDiagnostics && typeof globalThis.__tamatsuzuraDiagnostics.rebuildAppCacheJson === 'function') { return await globalThis.__tamatsuzuraDiagnostics.rebuildAppCacheJson(); } return '{\"outcome\":\"error\",\"unregisteredCount\":0,\"deletedCaches\":[],\"detail\":\"Diagnostics bridge unavailable\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'App cache rebuild failed'); return JSON.stringify({ outcome: 'error', unregisteredCount: 0, deletedCaches: [], detail: msg }); } })()"
+    "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.rebuildAppCacheJson === 'function') { return await d.rebuildAppCacheJson(); } return '{\"outcome\":\"error\",\"unregisteredCount\":0,\"deletedCaches\":[],\"detail\":\"Diagnostics bridge unavailable\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'App cache rebuild failed'); return JSON.stringify({ outcome: 'error', unregisteredCount: 0, deletedCaches: [], detail: msg }); } })()"
     jsRebuildAppCacheJson :: IO JSVal
 #endif
 
@@ -372,7 +473,8 @@ discardBootPrefetch = jsDiscardBootPrefetch
 discardBootPrefetch = pure ()
 #endif
 
--- | HTML の @\<meta name="tamatsuzura-api-base"\>@ または @globalThis.__TAMATSUZURA_API_BASE__@ から
+-- | HTML の @\<meta name="tamatsuzura-api-base"\>@・@globalThis.__tamatsuzura.config.apiBase@
+-- または後方互換の @globalThis.__TAMATSUZURA_API_BASE__@ から
 -- API ベース URL 設定を読み取る。未指定またはネイティブビルド時は空文字 (同一オリジン) を返す。
 readConfiguredApiBaseUrl :: IO Text
 #ifdef WASM
@@ -386,7 +488,8 @@ readConfiguredApiBaseUrl = do
 readConfiguredApiBaseUrl = pure ""
 #endif
 
--- | HTML の @\<meta name="tamatsuzura-app-base"\>@ または @globalThis.__TAMATSUZURA_APP_BASE__@ から
+-- | HTML の @\<meta name="tamatsuzura-app-base"\>@・@globalThis.__tamatsuzura.config.appBase@
+-- または後方互換の @globalThis.__TAMATSUZURA_APP_BASE__@ から
 -- 同一オリジンルーティング用のアプリベースパス設定を読み取る。未指定またはネイティブビルド時は空文字を返す。
 readConfiguredAppBasePath :: IO Text
 #ifdef WASM
@@ -400,7 +503,8 @@ readConfiguredAppBasePath = do
 readConfiguredAppBasePath = pure ""
 #endif
 
--- | @index.js@ が @import.meta.url@ から自動導出して公開した @globalThis.__TAMATSUZURA_DERIVED_APP_BASE__@ を
+-- | @index.js@ が @import.meta.url@ から自動導出して公開した @globalThis.__tamatsuzura.config.derivedAppBase@
+-- （および後方互換の @globalThis.__TAMATSUZURA_DERIVED_APP_BASE__@）を
 -- 読み取る。未設定またはネイティブビルド時は空文字を返す。
 readDerivedAppBasePath :: IO Text
 #ifdef WASM
@@ -826,6 +930,7 @@ rebuildAppCache =
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
+deriving instance Show FfiError
 deriving instance Show RawFetchResult
 deriving instance Show ClientBuildInfo
 deriving instance Show ServiceWorkerStatus

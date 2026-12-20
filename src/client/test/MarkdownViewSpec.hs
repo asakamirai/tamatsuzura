@@ -178,7 +178,11 @@ import           TamaTsuzura.Client.I18n
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , CachedDocumentSummary(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
+    , defaultDeviceLayoutPrefs
+    , defaultSyncedDisplayPrefs
     , EditorFontSize(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
@@ -748,20 +752,26 @@ spec = do
         it "persists DisplaySettings, loads preferences on Initialize, guards Markdown helper commands, and renders local timestamps" $ do
             let darkLarge :: DisplaySettings
                 darkLarge = defaultDisplaySettings
-                    { theme    = ThemeDark
-                    , fontSize = FontLarge
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeDark
+                        , fontSize = FontLarge
+                        }
                     }
                 compactCollapsed :: DisplaySettings
                 compactCollapsed = defaultDisplaySettings
-                    { theme             = ThemeDark
-                    , fontSize          = FontLarge
-                    , layoutDensity     = DensityCompact
-                    , mdHelperCollapsed = True
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeDark
+                        , fontSize = FontLarge
+                        }
+                    , device = defaultDeviceLayoutPrefs
+                        { layoutDensity     = DensityCompact
+                        , mdHelperCollapsed = True
+                        }
                     }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson darkLarge) `shouldBe` darkLarge
             decodeDisplaySettingsJson (encodeDisplaySettingsJson compactCollapsed) `shouldBe` compactCollapsed
             let standardDs :: DisplaySettings
-                standardDs = defaultDisplaySettings { layoutDensity = DensityStandard }
+                standardDs = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityStandard } }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson standardDs) `shouldBe` standardDs
             -- Legacy JSON without layoutDensity / mdHelperCollapsed falls back to defaults
             decodeDisplaySettingsJson "{\"theme\":\"dark\",\"fontSize\":\"large\"}" `shouldBe` darkLarge
@@ -815,9 +825,9 @@ spec = do
             s1.displaySettings `shouldBe` compactCollapsed
             savedList <- readIORef savedDsRef
             savedList `shouldBe`
-                [ defaultDisplaySettings { theme = ThemeDark }
+                [ defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } }
                 , darkLarge
-                , darkLarge { layoutDensity = DensityCompact }
+                , darkLarge { device = darkLarge.device { layoutDensity = DensityCompact } }
                 , compactCollapsed
                 ]
             cmds <- readIORef cmdRef
@@ -843,7 +853,7 @@ spec = do
 
             -- ToggleMdHelperBar toggles back to expanded and persists
             (s2, _) <- runActionQueue env [ToggleMdHelperBar, SetLayoutDensity DensityStandard] s1
-            s2.displaySettings `shouldBe` darkLarge { layoutDensity = DensityStandard, mdHelperCollapsed = False }
+            s2.displaySettings `shouldBe` darkLarge { device = darkLarge.device { layoutDensity = DensityStandard, mdHelperCollapsed = False } }
             let htmlExpanded :: Text
                 htmlExpanded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s2 (viewClient jaMessages s2)))
             htmlExpanded `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
@@ -890,14 +900,18 @@ spec = do
             let allCombinations :: [DisplaySettings]
                 allCombinations =
                     [ defaultDisplaySettings
-                        { theme                 = tm
-                        , fontSize              = fs
-                        , layoutDensity         = ld
-                        , mdHelperCollapsed     = collapsed
-                        , extQuickBarMode       = extMode
-                        , mobileToolbarPosition = tbPos
-                        , showInvisibles        = showInv
-                        , locale                = loc
+                        { synced = defaultSyncedDisplayPrefs
+                            { theme          = tm
+                            , fontSize       = fs
+                            , showInvisibles = showInv
+                            , locale         = loc
+                            }
+                        , device = defaultDeviceLayoutPrefs
+                            { layoutDensity         = ld
+                            , mdHelperCollapsed     = collapsed
+                            , extQuickBarMode       = extMode
+                            , mobileToolbarPosition = tbPos
+                            }
                         }
                     | tm        <- [ThemeSystem, ThemeLight, ThemeDark, ThemeSepia, ThemeHighContrast]
                     , fs        <- [FontSmall, FontMedium, FontLarge, FontXLarge]
@@ -913,8 +927,10 @@ spec = do
                 allCombinations
             decodeDisplaySettingsJson "{\"theme\":\"light\",\"fontSize\":\"small\"}"
                 `shouldBe` defaultDisplaySettings
-                    { theme    = ThemeLight
-                    , fontSize = FontSmall
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeLight
+                        , fontSize = FontSmall
+                        }
                     }
 
             -- 2. Rendered View checks: adaptive labels, aria-label, role="status", helper toggle, and trashed read-only toolbar
@@ -924,8 +940,10 @@ spec = do
                 activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
                     { displaySettingsOpen = True
                     , displaySettings     = defaultDisplaySettings
-                        { layoutDensity     = DensityCompact
-                        , mdHelperCollapsed = False
+                        { device = defaultDeviceLayoutPrefs
+                            { layoutDensity     = DensityCompact
+                            , mdHelperCollapsed = False
+                            }
                         }
                     }
                 activeHtml :: Text
@@ -968,11 +986,15 @@ spec = do
             -- 1. Legacy JSON without extQuickBarMode and invalid extQuickBarMode fall back safely
             let expectedAuto :: DisplaySettings
                 expectedAuto = defaultDisplaySettings
-                    { theme             = ThemeDark
-                    , fontSize          = FontSmall
-                    , layoutDensity     = DensityCompact
-                    , mdHelperCollapsed = True
-                    , extQuickBarMode   = ExtQuickBarAuto
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeDark
+                        , fontSize = FontSmall
+                        }
+                    , device = defaultDeviceLayoutPrefs
+                        { layoutDensity     = DensityCompact
+                        , mdHelperCollapsed = True
+                        , extQuickBarMode   = ExtQuickBarAuto
+                        }
                     }
             decodeDisplaySettingsJson
                 "{\"theme\":\"dark\",\"fontSize\":\"small\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true}"
@@ -982,10 +1004,10 @@ spec = do
                 `shouldBe` expectedAuto
             decodeDisplaySettingsJson
                 "{\"extQuickBarMode\":\"expanded\"}"
-                `shouldBe` defaultDisplaySettings { extQuickBarMode = ExtQuickBarExpanded }
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { extQuickBarMode = ExtQuickBarExpanded } }
             decodeDisplaySettingsJson
                 "{\"extQuickBarMode\":\"collapsed\"}"
-                `shouldBe` defaultDisplaySettings { extQuickBarMode = ExtQuickBarCollapsed }
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { extQuickBarMode = ExtQuickBarCollapsed } }
 
             -- 2. Pure effective narrow-compact & expansion predicates match M26/M27 3-tier breakpoints
             let baseSt :: ClientState
@@ -995,8 +1017,10 @@ spec = do
                     { isNarrowViewport  = narrow
                     , isCompactViewport = compact
                     , displaySettings   = defaultDisplaySettings
-                        { layoutDensity   = density
-                        , extQuickBarMode = extMode
+                        { device = defaultDeviceLayoutPrefs
+                            { layoutDensity   = density
+                            , extQuickBarMode = extMode
+                            }
                         }
                     }
             -- Auto density: compact only when width <= 600px
@@ -1059,27 +1083,27 @@ spec = do
             -- 4. ToggleExtQuickBar flips effective state and persists immediately
             -- On compact viewport (Auto -> collapsed), first toggle expands; second collapses
             (stToggled1, _) <- runActionQueue env [ToggleExtQuickBar] stInit
-            stToggled1.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarExpanded
+            stToggled1.displaySettings.device.extQuickBarMode `shouldBe` ExtQuickBarExpanded
             isExtQuickBarExpanded stToggled1 `shouldBe` True
             (stToggled2, _) <- runActionQueue env [ToggleExtQuickBar] stToggled1
-            stToggled2.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            stToggled2.displaySettings.device.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
             isExtQuickBarExpanded stToggled2 `shouldBe` False
             -- On wide desktop (Auto -> expanded), first toggle collapses
             (stWideCollapsed, _) <- runActionQueue env [ToggleExtQuickBar] stWide
-            stWideCollapsed.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            stWideCollapsed.displaySettings.device.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
             isExtQuickBarExpanded stWideCollapsed `shouldBe` False
             savedDs <- readIORef savedDsRef
-            map (.extQuickBarMode) savedDs `shouldBe` [ExtQuickBarExpanded, ExtQuickBarCollapsed, ExtQuickBarCollapsed]
+            map (\ ds -> ds.device.extQuickBarMode) savedDs `shouldBe` [ExtQuickBarExpanded, ExtQuickBarCollapsed, ExtQuickBarCollapsed]
 
             -- 5. Switching to Standard while ExtQuickBarAuto expands automatically without mutating extQuickBarMode;
             --    resetWorkspaceForUnauthenticated preserves extQuickBarMode and isCompactViewport;
             --    ViewportCompactChanged True alone also falls back ModeSplit -> ModeEdit.
             (stStandardFromAuto, _) <- runActionQueue env [SetLayoutDensity DensityStandard] stInit
-            stStandardFromAuto.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarAuto
+            stStandardFromAuto.displaySettings.device.extQuickBarMode `shouldBe` ExtQuickBarAuto
             isExtQuickBarExpanded stStandardFromAuto `shouldBe` True
             let stReset :: ClientState
                 stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stToggled2
-            stReset.displaySettings.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
+            stReset.displaySettings.device.extQuickBarMode `shouldBe` ExtQuickBarCollapsed
             stReset.isCompactViewport `shouldBe` True
             let stSplitWide :: ClientState
                 stSplitWide = stWide { editorViewMode = ModeSplit }
@@ -1108,8 +1132,10 @@ spec = do
                     { isNarrowViewport  = True
                     , isCompactViewport = True
                     , displaySettings   = defaultDisplaySettings
-                        { layoutDensity   = DensityAuto
-                        , extQuickBarMode = ExtQuickBarAuto
+                        { device = defaultDeviceLayoutPrefs
+                            { layoutDensity   = DensityAuto
+                            , extQuickBarMode = ExtQuickBarAuto
+                            }
                         }
                     }
                 compactAutoFooter :: Text
@@ -1134,7 +1160,9 @@ spec = do
             let compactExpandedSt :: ClientState
                 compactExpandedSt = compactAutoSt
                     { displaySettings = compactAutoSt.displaySettings
-                        { extQuickBarMode = ExtQuickBarExpanded
+                        { device = compactAutoSt.displaySettings.device
+                            { extQuickBarMode = ExtQuickBarExpanded
+                            }
                         }
                     }
                 compactExpandedFooter :: Text
@@ -1157,7 +1185,7 @@ spec = do
             -- 3. Standard density on narrow viewport and wide desktop Auto both default to expanded
             let standardNarrowFooter :: Text
                 standardNarrowFooter = extractStatusBar $ renderHtml compactAutoSt
-                    { displaySettings = compactAutoSt.displaySettings { layoutDensity = DensityStandard }
+                    { displaySettings = compactAutoSt.displaySettings { device = compactAutoSt.displaySettings.device { layoutDensity = DensityStandard } }
                     }
                 wideDesktopFooter :: Text
                 wideDesktopFooter = extractStatusBar $ renderHtml baseActive
@@ -1199,12 +1227,16 @@ spec = do
             -- 1. Legacy JSON without mobileToolbarPosition and invalid value fall back safely to ToolbarTop
             let legacyBase :: DisplaySettings
                 legacyBase = defaultDisplaySettings
-                    { theme                 = ThemeDark
-                    , fontSize              = FontLarge
-                    , layoutDensity         = DensityCompact
-                    , mdHelperCollapsed     = True
-                    , extQuickBarMode       = ExtQuickBarExpanded
-                    , mobileToolbarPosition = ToolbarTop
+                    { synced = defaultSyncedDisplayPrefs
+                        { theme    = ThemeDark
+                        , fontSize = FontLarge
+                        }
+                    , device = defaultDeviceLayoutPrefs
+                        { layoutDensity         = DensityCompact
+                        , mdHelperCollapsed     = True
+                        , extQuickBarMode       = ExtQuickBarExpanded
+                        , mobileToolbarPosition = ToolbarTop
+                        }
                     }
             decodeDisplaySettingsJson
                 "{\"theme\":\"dark\",\"fontSize\":\"large\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true,\"extQuickBarMode\":\"expanded\"}"
@@ -1213,14 +1245,14 @@ spec = do
                 "{\"theme\":\"dark\",\"fontSize\":\"large\",\"layoutDensity\":\"compact\",\"mdHelperCollapsed\":true,\"extQuickBarMode\":\"expanded\",\"mobileToolbarPosition\":\"unknown\"}"
                 `shouldBe` legacyBase
             decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"top\"}"
-                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarTop }
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarTop } }
             decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"bottom-right\"}"
-                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomRight } }
             decodeDisplaySettingsJson "{\"mobileToolbarPosition\":\"bottom-left\"}"
-                `shouldBe` defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomLeft }
-            encodeDisplaySettingsJson (defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomRight })
+                `shouldBe` defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomLeft } }
+            encodeDisplaySettingsJson (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomRight } })
                 `shouldSatisfy` Txt.isInfixOf "\"mobileToolbarPosition\":\"bottom-right\""
-            encodeDisplaySettingsJson (defaultDisplaySettings { mobileToolbarPosition = ToolbarBottomLeft })
+            encodeDisplaySettingsJson (defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomLeft } })
                 `shouldSatisfy` Txt.isInfixOf "\"mobileToolbarPosition\":\"bottom-left\""
 
             -- 2. Pure predicate isMobileBottomToolbarActive is True only on narrow/compact viewports when non-Top
@@ -1230,7 +1262,7 @@ spec = do
                 mkPosSt narrow compact pos = baseSt
                     { isNarrowViewport  = narrow
                     , isCompactViewport = compact
-                    , displaySettings   = defaultDisplaySettings { mobileToolbarPosition = pos }
+                    , displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = pos } }
                     }
             isMobileBottomToolbarActive (mkPosSt False False ToolbarTop)         `shouldBe` False
             isMobileBottomToolbarActive (mkPosSt False False ToolbarBottomRight) `shouldBe` False
@@ -1254,16 +1286,16 @@ spec = do
             let st0 :: ClientState
                 st0 = authBase { isNarrowViewport = True, displaySettingsOpen = True }
             (stRight, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomRight) st0
-            stRight.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight
+            stRight.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             (stLeft, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomLeft) stRight
-            stLeft.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            stLeft.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
             (stTop, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarTop) stLeft
-            stTop.displaySettings.mobileToolbarPosition `shouldBe` ToolbarTop
+            stTop.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarTop
             savedDs <- readIORef savedDsRef
-            map (.mobileToolbarPosition) savedDs `shouldBe` [ToolbarBottomRight, ToolbarBottomLeft, ToolbarTop]
+            map (\ ds -> ds.device.mobileToolbarPosition) savedDs `shouldBe` [ToolbarBottomRight, ToolbarBottomLeft, ToolbarTop]
             let stReset :: ClientState
                 stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stLeft
-            stReset.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
+            stReset.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomLeft
 
             -- 4. Rendered display settings bar exposes mobile-only group, concise labels, full aria-labels, and pressed state
             let renderSettingsHtml :: ClientState -> Text
@@ -1299,8 +1331,10 @@ spec = do
                 bottomRightSt :: ClientState
                 bottomRightSt = narrowBase
                     { displaySettings = defaultDisplaySettings
-                        { mobileToolbarPosition = ToolbarBottomRight
-                        , mdHelperCollapsed     = False
+                        { device = defaultDeviceLayoutPrefs
+                            { mobileToolbarPosition = ToolbarBottomRight
+                            , mdHelperCollapsed     = False
+                            }
                         }
                     }
 
@@ -1330,14 +1364,14 @@ spec = do
             -- 2. Narrow bottom-left sets bottom-left class and keeps accessory-ready
             let bottomLeftHtml :: Text
                 bottomLeftHtml = renderHtml bottomRightSt
-                    { displaySettings = bottomRightSt.displaySettings { mobileToolbarPosition = ToolbarBottomLeft }
+                    { displaySettings = bottomRightSt.displaySettings { device = bottomRightSt.displaySettings.device { mobileToolbarPosition = ToolbarBottomLeft } }
                     }
             bottomLeftHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-shell tt-editor-shell-bottom tt-editor-shell-bottom-left tt-editor-shell-accessory-ready"
 
             -- 3. Collapsed MD helper marks dock as md-collapsed and keeps toggle button inside thumb group for 1-tap re-expansion
             let collapsedHtml :: Text
                 collapsedHtml = renderHtml bottomRightSt
-                    { displaySettings = bottomRightSt.displaySettings { mdHelperCollapsed = True }
+                    { displaySettings = bottomRightSt.displaySettings { device = bottomRightSt.displaySettings.device { mdHelperCollapsed = True } }
                     }
                 (_, collapsedDock) = Txt.breakOn "tt-editor-bottom-dock" collapsedHtml
                 (_, collapsedThumb) = Txt.breakOn "tt-toolbar-group-thumb" collapsedDock
@@ -1513,8 +1547,6 @@ spec = do
                         , savedSearches     = []
                         , pinnedQuickCommands = Nothing
                         , saveHookCommands    = []
-                        , savedRecentDocIds = []
-                        , cachedTemplates   = []
                         , syncedDisplay     = Nothing
                         , prefsVersion      = 0
                         , prefsDirty        = True
@@ -2826,10 +2858,10 @@ spec = do
         it "roundtrips previewWritingDirection in DisplaySettings, updates MVU actions, disables scroll-sync in vertical ModeSplit, and renders export HTML writing direction option" $ do
             -- 1. DisplaySettings JSON roundtrip & backward-compatible default
             let customDs :: DisplaySettings
-                customDs = defaultDisplaySettings { previewWritingDirection = WritingVertical }
+                customDs = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { previewWritingDirection = WritingVertical } }
             decodeDisplaySettingsJson (encodeDisplaySettingsJson customDs) `shouldBe` customDs
-            (decodeDisplaySettingsJson "{\"theme\":\"dark\"}").previewWritingDirection `shouldBe` WritingHorizontal
-            (decodeDisplaySettingsJson "{\"previewWritingDirection\":\"unknown\"}").previewWritingDirection `shouldBe` WritingHorizontal
+            (decodeDisplaySettingsJson "{\"theme\":\"dark\"}").synced.previewWritingDirection `shouldBe` WritingHorizontal
+            (decodeDisplaySettingsJson "{\"previewWritingDirection\":\"unknown\"}").synced.previewWritingDirection `shouldBe` WritingHorizontal
 
             -- 2. MVU SetPreviewWritingDirection & SetExportHtmlWritingDirection + View integration
             savedDsRef <- newIORef ([] :: [DisplaySettings])
@@ -2864,10 +2896,10 @@ spec = do
                 , SetPreviewWritingDirection WritingVertical
                 ]
                 stBase
-            stVertSplit.displaySettings.previewWritingDirection `shouldBe` WritingVertical
-            stVertSplit.displaySettings.scrollSyncEnabled `shouldBe` True
+            stVertSplit.displaySettings.synced.previewWritingDirection `shouldBe` WritingVertical
+            stVertSplit.displaySettings.synced.scrollSyncEnabled `shouldBe` True
             savedDs <- readIORef savedDsRef
-            map (.previewWritingDirection) savedDs `shouldBe` [WritingVertical]
+            map (\ ds -> ds.synced.previewWritingDirection) savedDs `shouldBe` [WritingVertical]
 
             let vertSplitHtml :: Text
                 vertSplitHtml = TxtEnc.decodeUtf8Lenient
@@ -2880,7 +2912,7 @@ spec = do
 
             -- Returning to WritingHorizontal restores active non-disabled scroll-sync button while preserving scrollSyncEnabled
             (stHorizSplit, _) <- runActionQueue env [SetPreviewWritingDirection WritingHorizontal] stVertSplit
-            stHorizSplit.displaySettings.scrollSyncEnabled `shouldBe` True
+            stHorizSplit.displaySettings.synced.scrollSyncEnabled `shouldBe` True
             let horizSplitHtml :: Text
                 horizSplitHtml = TxtEnc.decodeUtf8Lenient
                     (LazyBS.toStrict (toHtmlWith () () stHorizSplit (viewClient jaMessages stHorizSplit)))
@@ -3370,11 +3402,11 @@ spec = do
                         }
                     }
             (stGfmOn, _) <- runActionQueue exportEnv [SetMarkdownGfmBreaks True] stSplitTask
-            stGfmOn.displaySettings.markdownGfmBreaks `shouldBe` True
+            stGfmOn.displaySettings.device.markdownGfmBreaks `shouldBe` True
             savedDs <- readIORef savedDsRef
-            map (.markdownGfmBreaks) savedDs `shouldBe` [True]
+            map (\ ds -> ds.device.markdownGfmBreaks) savedDs `shouldBe` [True]
             decodeDisplaySettingsJson (encodeDisplaySettingsJson stGfmOn.displaySettings) `shouldBe` stGfmOn.displaySettings
-            (decodeDisplaySettingsJson "{}").markdownGfmBreaks `shouldBe` False
+            (decodeDisplaySettingsJson "{}").device.markdownGfmBreaks `shouldBe` False
 
             let stExportGfm :: ClientState
                 stExportGfm = stGfmOn
@@ -3419,7 +3451,7 @@ spec = do
                 authBase
                     { selectedDocument = Just plainDoc
                     , draft            = draftFromDocument plainDoc
-                    , displaySettings  = defaultDisplaySettings { previewWritingDirection = WritingVertical }
+                    , displaySettings  = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { previewWritingDirection = WritingVertical } }
                     }
             let plainVertHtml :: Text
                 plainVertHtml = TxtEnc.decodeUtf8Lenient
@@ -3506,11 +3538,11 @@ spec = do
                     }
             -- 1. SetVerticalParagraphIndent persists device-local setting and roundtrips JSON
             (stIndentOn, _) <- runActionQueue env [SetVerticalParagraphIndent True] stEdit
-            stIndentOn.displaySettings.verticalParagraphIndent `shouldBe` True
+            stIndentOn.displaySettings.device.verticalParagraphIndent `shouldBe` True
             savedDs <- readIORef savedDsRef
-            map (.verticalParagraphIndent) savedDs `shouldBe` [True]
+            map (\ ds -> ds.device.verticalParagraphIndent) savedDs `shouldBe` [True]
             decodeDisplaySettingsJson (encodeDisplaySettingsJson stIndentOn.displaySettings) `shouldBe` stIndentOn.displaySettings
-            (decodeDisplaySettingsJson "{}").verticalParagraphIndent `shouldBe` False
+            (decodeDisplaySettingsJson "{}").device.verticalParagraphIndent `shouldBe` False
 
             -- 2. Helper bar renders Table button and MVU dispatches task/table/list commands
             let editHtml :: Text
@@ -3729,7 +3761,7 @@ spec = do
                     }
             -- 1. Open stats popover and switch reading speed to 800 cpm
             (stStats, _) <- runActionQueue env [ToggleStatsPopover, SetReadingSpeedCpm 800] stInit
-            stStats.displaySettings.readingSpeedCpm `shouldBe` 800
+            stStats.displaySettings.device.readingSpeedCpm `shouldBe` 800
             stStats.writingStats.cachedWritingStatsSpeed `shouldBe` 800
             let statsHtml :: Text
                 statsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStats (viewClient jaMessages stStats)))
@@ -3742,7 +3774,7 @@ spec = do
             -- 2. Export modal persists lastExportOptions, shows preview & site warnings, and supports CopyConvertedRichHtml
             (stExpNarou, _) <- runActionQueue env [ExportModalAct OpenExportModal, ExportModalAct (SetExportTarget ExportNarou), ExportModalAct (SetExportBoutenOption ExportBoutenKakuyomu)] stStats
             stExpNarou.exportOptions.target `shouldBe` ExportNarou
-            stExpNarou.displaySettings.lastExportOptions.target `shouldBe` ExportNarou
+            stExpNarou.displaySettings.device.lastExportOptions.target `shouldBe` ExportNarou
             let expNarouHtml :: Text
                 expNarouHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpNarou (viewClient jaMessages stExpNarou)))
             expNarouHtml `shouldSatisfy` Txt.isInfixOf "tt-export-preview\""
@@ -3753,11 +3785,11 @@ spec = do
             -- Restoring via ClientPreferencesLoaded restores lastExportOptions & readingSpeedCpm
             let persistedDs :: DisplaySettings
                 persistedDs = decodeDisplaySettingsJson (encodeDisplaySettingsJson stExpNarou.displaySettings)
-            persistedDs.readingSpeedCpm `shouldBe` 800
-            persistedDs.lastExportOptions.target `shouldBe` ExportNarou
+            persistedDs.device.readingSpeedCpm `shouldBe` 800
+            persistedDs.device.lastExportOptions.target `shouldBe` ExportNarou
             (stReloaded, _) <- runActionQueue env [ClientPreferencesLoaded 540 persistedDs] stInit
             stReloaded.exportOptions.target `shouldBe` ExportNarou
-            stReloaded.displaySettings.readingSpeedCpm `shouldBe` 800
+            stReloaded.displaySettings.device.readingSpeedCpm `shouldBe` 800
 
             -- HTML target renders Rich HTML copy button and invokes copyRichHtml
             (stExpHtml, _) <- runActionQueue env [ExportModalAct OpenExportModal, ExportModalAct (SetExportTarget ExportHtml)] stStats
@@ -3893,13 +3925,16 @@ spec = do
                 `shouldBe` ("/api/documents/" <> toText docTarget.id <> "/backlinks")
 
     describe "M75 Phase 3: View hot-path memoization, Keyed VDOM, SWR guard, and fallback JSON parity" $ do
-        it "RF-WEB-04: defaultDisplaySettingsFallbackJson includes locale and lastExportOptions and roundtrips defaultDisplaySettings" $ do
+        it "RF-WEB-04 / RF-UI-05: defaultDisplaySettingsFallbackJson separates synced (12) and device (13) sections and roundtrips defaultDisplaySettings" $ do
             decodeDisplaySettingsJson defaultDisplaySettingsFallbackJson `shouldBe` defaultDisplaySettings
             case Aeson.decodeStrict' (TxtEnc.encodeUtf8 defaultDisplaySettingsFallbackJson) of
-                Just (Aeson.Object obj) -> do
-                    AesonKeyMap.member (AesonKey.fromText "locale") obj `shouldBe` True
-                    AesonKeyMap.member (AesonKey.fromText "lastExportOptions") obj `shouldBe` True
-                    AesonKeyMap.size obj `shouldBe` 25
+                Just (Aeson.Object obj) -> case (AesonKeyMap.lookup (AesonKey.fromText "synced") obj, AesonKeyMap.lookup (AesonKey.fromText "device") obj) of
+                    (Just (Aeson.Object syncedObj), Just (Aeson.Object deviceObj)) -> do
+                        AesonKeyMap.member (AesonKey.fromText "locale") syncedObj `shouldBe` True
+                        AesonKeyMap.size syncedObj `shouldBe` 12
+                        AesonKeyMap.member (AesonKey.fromText "lastExportOptions") deviceObj `shouldBe` True
+                        AesonKeyMap.size deviceObj `shouldBe` 13
+                    other -> expectationFailure ("Expected {synced, device} sections, got: " <> show other)
                 other -> expectationFailure ("Expected JSON Object, got: " <> show other)
 
         it "RF-UI-04: viewListBottomDock disables new-document button while isSwrPending is True" $ do
@@ -3912,7 +3947,7 @@ spec = do
                 mkBottomState swr = authBase
                     { isNarrowViewport = True
                     , mobilePane       = PaneList
-                    , displaySettings  = authBase.displaySettings { mobileToolbarPosition = ToolbarBottomRight }
+                    , displaySettings  = authBase.displaySettings { device = authBase.displaySettings.device { mobileToolbarPosition = ToolbarBottomRight } }
                     , workspaceLoad    = authBase.workspaceLoad { swrStatus = swr }
                     }
                 extractCreateBtn :: Text -> Text

@@ -65,7 +65,9 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.OfflineSync
     ( ConflictKind(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -525,7 +527,7 @@ viewDisplaySettingsBar msgs state =
                                         ]
                                         [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms pUi.syncDisplayHint) ]
                                             [ text (ms pUi.syncDisplayToggleLabel) ]
-                                        , viewSyncDisplaySegmented pUi ds.syncDisplaySettings state.isLoggingOut
+                                        , viewSyncDisplaySegmented pUi ds.device.syncDisplaySettings state.isLoggingOut
                                         ]
                                     , H.div_
                                         [ HP.class_ "tt-display-setting-group tt-display-sync-status-group"
@@ -565,7 +567,7 @@ viewDisplaySettingsBar msgs state =
     themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
     themeBtn mode labelTxt =
         let active :: Bool
-            active = ds.theme == mode
+            active = ds.synced.theme == mode
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -579,7 +581,7 @@ viewDisplaySettingsBar msgs state =
     sizeBtn :: EditorFontSize -> Text -> View () () ClientState ClientAction
     sizeBtn sz labelTxt =
         let active :: Bool
-            active = ds.fontSize == sz
+            active = ds.synced.fontSize == sz
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -593,7 +595,7 @@ viewDisplaySettingsBar msgs state =
     localeBtn :: UiLocale -> Text -> View () () ClientState ClientAction
     localeBtn loc labelTxt =
         let active :: Bool
-            active = ds.locale == loc
+            active = ds.synced.locale == loc
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -607,7 +609,7 @@ viewDisplaySettingsBar msgs state =
     densityBtn :: LayoutDensity -> Text -> View () () ClientState ClientAction
     densityBtn density labelTxt =
         let active :: Bool
-            active = ds.layoutDensity == density
+            active = ds.device.layoutDensity == density
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -621,7 +623,7 @@ viewDisplaySettingsBar msgs state =
     toolbarPosBtn :: MobileToolbarPosition -> Text -> Text -> View () () ClientState ClientAction
     toolbarPosBtn pos shortTxt fullTxt =
         let active :: Bool
-            active = ds.mobileToolbarPosition == pos
+            active = ds.device.mobileToolbarPosition == pos
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -637,7 +639,7 @@ viewDisplaySettingsBar msgs state =
     invisiblesBtn :: Bool -> Text -> View () () ClientState ClientAction
     invisiblesBtn enabled labelTxt =
         let active :: Bool
-            active = ds.showInvisibles == enabled
+            active = ds.synced.showInvisibles == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -651,7 +653,7 @@ viewDisplaySettingsBar msgs state =
     fontFamilyBtn :: EditorFontFamily -> Text -> View () () ClientState ClientAction
     fontFamilyBtn fam labelTxt =
         let active :: Bool
-            active = ds.fontFamily == fam
+            active = ds.synced.fontFamily == fam
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -665,7 +667,7 @@ viewDisplaySettingsBar msgs state =
     lineHeightBtn :: EditorLineHeight -> Text -> View () () ClientState ClientAction
     lineHeightBtn lh labelTxt =
         let active :: Bool
-            active = ds.lineHeight == lh
+            active = ds.synced.lineHeight == lh
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -679,7 +681,7 @@ viewDisplaySettingsBar msgs state =
     contentWidthBtn :: EditorContentWidth -> Text -> View () () ClientState ClientAction
     contentWidthBtn widthMode labelTxt =
         let active :: Bool
-            active = ds.contentWidth == widthMode
+            active = ds.synced.contentWidth == widthMode
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -693,7 +695,7 @@ viewDisplaySettingsBar msgs state =
     lineNumbersBtn :: Bool -> Text -> View () () ClientState ClientAction
     lineNumbersBtn enabled labelTxt =
         let active :: Bool
-            active = ds.showLineNumbers == enabled
+            active = ds.synced.showLineNumbers == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -707,7 +709,7 @@ viewDisplaySettingsBar msgs state =
     lineWrapBtn :: Bool -> Text -> View () () ClientState ClientAction
     lineWrapBtn enabled labelTxt =
         let active :: Bool
-            active = ds.lineWrapping == enabled
+            active = ds.synced.lineWrapping == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -721,7 +723,7 @@ viewDisplaySettingsBar msgs state =
     typewriterBtn :: Bool -> Text -> View () () ClientState ClientAction
     typewriterBtn enabled labelTxt =
         let active :: Bool
-            active = ds.typewriterScroll == enabled
+            active = ds.synced.typewriterScroll == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -735,7 +737,7 @@ viewDisplaySettingsBar msgs state =
     scrollSyncBtn :: Bool -> Text -> View () () ClientState ClientAction
     scrollSyncBtn enabled labelTxt =
         let active :: Bool
-            active = ds.scrollSyncEnabled == enabled
+            active = ds.synced.scrollSyncEnabled == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -749,7 +751,7 @@ viewDisplaySettingsBar msgs state =
     previewWritingBtn :: PreviewWritingDirection -> Text -> View () () ClientState ClientAction
     previewWritingBtn dir labelTxt =
         let active :: Bool
-            active = ds.previewWritingDirection == dir
+            active = ds.synced.previewWritingDirection == dir
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -763,7 +765,7 @@ viewDisplaySettingsBar msgs state =
     rememberViewModeBtn :: Bool -> Text -> View () () ClientState ClientAction
     rememberViewModeBtn enabled labelTxt =
         let active :: Bool
-            active = ds.rememberDocViewMode == enabled
+            active = ds.device.rememberDocViewMode == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -778,7 +780,7 @@ viewDisplaySettingsBar msgs state =
     gfmBreaksBtn :: Bool -> Text -> View () () ClientState ClientAction
     gfmBreaksBtn enabled labelTxt =
         let active :: Bool
-            active = ds.markdownGfmBreaks == enabled
+            active = ds.device.markdownGfmBreaks == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -793,7 +795,7 @@ viewDisplaySettingsBar msgs state =
     verticalIndentBtn :: Bool -> Text -> View () () ClientState ClientAction
     verticalIndentBtn enabled labelTxt =
         let active :: Bool
-            active = ds.verticalParagraphIndent == enabled
+            active = ds.device.verticalParagraphIndent == enabled
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -808,7 +810,7 @@ viewDisplaySettingsBar msgs state =
     idleAutoSaveBtn :: IdleAutoSaveInterval -> Text -> View () () ClientState ClientAction
     idleAutoSaveBtn interval labelTxt =
         let active :: Bool
-            active = ds.idleAutoSaveInterval == interval
+            active = ds.device.idleAutoSaveInterval == interval
             cls :: Text
             cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
         in  H.button_
@@ -882,7 +884,7 @@ viewHeader msgs state =
     sidebarToggleButton :: View () () ClientState ClientAction
     sidebarToggleButton =
         let isExpanded :: Bool
-            isExpanded = not state.displaySettings.sidebarCollapsed
+            isExpanded = not state.displaySettings.device.sidebarCollapsed
 
             ariaLabelText :: Text
             ariaLabelText =

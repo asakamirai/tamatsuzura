@@ -27,12 +27,12 @@ import           Data.Aeson                  (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                  as Aeson
 import           Data.Aeson.Types            (Parser)
 import qualified Data.ByteString.Lazy        as LazyBS
-import           Data.Maybe                  (fromMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
 import qualified Data.Text.Encoding          as TxtEnc
 import           Data.Time.Clock             (UTCTime)
 import           Miso.Effect                 (Sub)
+import           TamaTsuzura.Client.Ffi      (decodeFfiEnvelopeWithLegacy)
 import           TamaTsuzura.Common.Auth     (UserId)
 import           TamaTsuzura.Common.Document
     ( DocumentBody
@@ -179,34 +179,11 @@ encodeStoredDraftMetaJson sd =
         , "savedAt"       Aeson..= sd.savedAt
         ]
 
--- | JSFFI から返却されたドラフト一覧 JSON ラッパー。
-data DraftListJsPayload = DraftListJsPayload
-    { ok     :: !Bool
-    , drafts :: !(Maybe [StoredDraft])
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON DraftListJsPayload where
-    parseJSON = Aeson.withObject "DraftListJsPayload" $ \ obj ->
-        DraftListJsPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "drafts"
-            <*> obj Aeson..:? "error"
-
 -- | JSFFI の @listDrafts(ownerId)@ 応答 JSON をデコードする。
+-- 統一エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@) とレガシー形式の双方を受容する。
 decodeStoredDraftListJson :: Text -> Either Text [StoredDraft]
-decodeStoredDraftListJson rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB draft list payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok ->
-                Right (fromMaybe [] payload.drafts)
-            | otherwise ->
-                Left (fromMaybe "Failed to read local drafts" payload.errMsg)
-  where
-    ePayload :: Either String DraftListJsPayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeStoredDraftListJson =
+    decodeFfiEnvelopeWithLegacy "draft list" "drafts" "Failed to read local drafts"
 
 -- | JSFFI のストレージイベント JSON を 'DraftStorageEvent' へ純粋にデコードする。
 decodeDraftStorageEventJson :: Text -> Either Text DraftStorageEvent
@@ -229,27 +206,27 @@ latestStoredDraft (x : xs) = Just (foldl' pickNewer x xs)
 
 #ifdef WASM
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.scheduleSave === 'function') { globalThis.__tamatsuzuraStorage.scheduleSave($1, $2); }"
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.scheduleSave === 'function') { s.scheduleSave($1, $2); } })()"
     jsScheduleSaveDraft :: JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.scheduleSaveMeta === 'function') { globalThis.__tamatsuzuraStorage.scheduleSaveMeta($1, $2); }"
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.scheduleSaveMeta === 'function') { s.scheduleSaveMeta($1, $2); } })()"
     jsScheduleSaveDraftMeta :: JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.setActiveDraftContext === 'function') { globalThis.__tamatsuzuraStorage.setActiveDraftContext($1); }"
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.setActiveDraftContext === 'function') { s.setActiveDraftContext($1); } })()"
     jsSetActiveDraftContext :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.deleteDraft === 'function') { globalThis.__tamatsuzuraStorage.deleteDraft($1, $2); }"
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.deleteDraft === 'function') { s.deleteDraft($1, $2); } })()"
     jsDeleteDraft :: JSVal -> JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.listDrafts === 'function') { return await globalThis.__tamatsuzuraStorage.listDrafts($1); } return JSON.stringify({ ok: false, error: 'IndexedDB storage bridge is unavailable' }); })()"
+    "(async () => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.listDrafts === 'function') { return await s.listDrafts($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'IndexedDB storage bridge is unavailable' }); })()"
     jsListDrafts :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraStorage && typeof globalThis.__tamatsuzuraStorage.subscribe === 'function') { globalThis.__tamatsuzuraStorage.subscribe($1); }"
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.subscribe === 'function') { s.subscribe($1); } })()"
     jsSubscribeDraftStorage :: JSVal -> IO ()
 #endif
 

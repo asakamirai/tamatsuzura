@@ -2,8 +2,15 @@
 // Host deployments or custom locale loaders may override individual keys via
 // globalThis.__TAMATSUZURA_BOOT_MESSAGES__ before index.js executes.
 
-const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
-const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings";
+import {
+  DISPLAY_SETTINGS_STORAGE_KEY,
+  GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  resolveEffectiveLocale,
+} from "./bridge/constants.js";
+
+export { resolveEffectiveLocale };
 
 export const BOOT_MESSAGES = Object.freeze({
   bootPhaseStartingApp: "TamaTsuzura を起動しています...",
@@ -65,58 +72,31 @@ export const BOOT_MESSAGES_EN = Object.freeze({
   swReloadNow: "Reload",
 });
 
-export function resolveEffectiveLocale(rawLocale, navigatorLanguages) {
-  if (rawLocale === "en") {
-    return "en";
-  }
-  if (rawLocale === "ja") {
-    return "ja";
-  }
-  let candidates = null;
-  if (Array.isArray(navigatorLanguages)) {
-    candidates = navigatorLanguages;
-  } else if (typeof navigatorLanguages === "string") {
-    candidates = [navigatorLanguages];
-  } else if (
-    typeof navigator !== "undefined" &&
-    (typeof window !== "undefined" || typeof document !== "undefined")
-  ) {
-    if (Array.isArray(navigator.languages) && navigator.languages.length > 0) {
-      candidates = navigator.languages;
-    } else if (typeof navigator.language === "string" && navigator.language) {
-      candidates = [navigator.language];
-    }
-  }
-  if (candidates) {
-    for (const entry of candidates) {
-      if (typeof entry !== "string") {
-        continue;
-      }
-      const norm = entry.trim().toLowerCase().replace(/_/g, "-");
-      if (norm === "ja" || norm.startsWith("ja-")) {
-        return "ja";
-      }
-      if (norm === "en" || norm.startsWith("en-")) {
-        return "en";
-      }
-    }
-  }
-  return "ja";
-}
-
 function readStoredLocalePreference() {
   try {
     if (typeof localStorage === "undefined") {
       return null;
     }
-    for (const key of [DISPLAY_SETTINGS_STORAGE_KEY, GUEST_DISPLAY_SETTINGS_STORAGE_KEY]) {
+    const keys = [
+      SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+      GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+      DISPLAY_SETTINGS_STORAGE_KEY,
+      GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+    ];
+    for (const key of keys) {
       const raw = localStorage.getItem(key);
       if (!raw) {
         continue;
       }
       const parsed = JSON.parse(raw);
-      if (parsed && (parsed.locale === "auto" || parsed.locale === "ja" || parsed.locale === "en")) {
-        return parsed.locale;
+      const localeVal =
+        parsed && parsed.synced && typeof parsed.synced === "object"
+          ? parsed.synced.locale
+          : parsed
+            ? parsed.locale
+            : null;
+      if (localeVal === "auto" || localeVal === "ja" || localeVal === "en") {
+        return localeVal;
       }
     }
   } catch (_err) {
@@ -147,13 +127,23 @@ export function getBootMessages(localeOverride) {
       ? localeOverride
       : detectActiveUiLocale();
   const base = effective === "en" ? BOOT_MESSAGES_EN : BOOT_MESSAGES;
-  const overrides =
+  const nsOverrides =
     typeof globalThis !== "undefined" &&
+    globalThis.__tamatsuzura &&
+    globalThis.__tamatsuzura.config &&
+    globalThis.__tamatsuzura.config.bootMessages &&
+    typeof globalThis.__tamatsuzura.config.bootMessages === "object" &&
+    !Array.isArray(globalThis.__tamatsuzura.config.bootMessages)
+      ? globalThis.__tamatsuzura.config.bootMessages
+      : null;
+  const overrides =
+    nsOverrides ||
+    (typeof globalThis !== "undefined" &&
     globalThis.__TAMATSUZURA_BOOT_MESSAGES__ &&
     typeof globalThis.__TAMATSUZURA_BOOT_MESSAGES__ === "object" &&
     !Array.isArray(globalThis.__TAMATSUZURA_BOOT_MESSAGES__)
       ? globalThis.__TAMATSUZURA_BOOT_MESSAGES__
-      : null;
+      : null);
   if (!overrides) {
     return base;
   }

@@ -12,7 +12,7 @@ import {
 
 async function getEditorTextAndSelection(page) {
   return await page.evaluate(() => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) {
       return null;
     }
@@ -36,7 +36,7 @@ async function getEditorTextAndSelection(page) {
 async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
   await page.evaluate(
     ({ bodyText, selAnchor, selHead }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -91,7 +91,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
 
       // 2. Create Markdown document and verify OS-aware tooltips without altering aria-label/text
       await createNewDocumentViaUi(page);
-      createdDocId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      createdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       await page.locator('.tt-title-input').fill('M30 ショートカット検証');
       await expect(page.locator('.tt-save-btn')).toHaveAttribute('aria-label', '保存');
       await expect(page.locator('.tt-save-btn')).toHaveAttribute('title', '保存 (Ctrl+S)');
@@ -352,7 +352,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
 
       await createNewDocumentViaUi(page);
-      createdDocId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      createdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       await page.locator('.tt-title-input').fill('M30 狭幅キーボード');
 
       // Collapse Markdown helper bar in narrow compact layout

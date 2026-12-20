@@ -359,12 +359,12 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
 
       // Verify the unsaved draft survived cache clearing in IndexedDB
       const preservedBody = await page.evaluate(async (targetDocId) => {
-        const raw = await globalThis.__tamatsuzuraStorage.listDrafts();
+        const raw = await globalThis.__tamatsuzura?.storage?.listDrafts();
         const parsed = JSON.parse(raw);
-        if (!parsed.ok || !Array.isArray(parsed.drafts)) {
+        if (!parsed.ok || !Array.isArray(parsed.data)) {
           return null;
         }
-        const hit = parsed.drafts.find((d) => d.docId === targetDocId);
+        const hit = parsed.data.find((d) => d.docId === targetDocId);
         return hit ? hit.body : null;
       }, createdDocId);
       expect(preservedBody).toBe(unsavedBody);

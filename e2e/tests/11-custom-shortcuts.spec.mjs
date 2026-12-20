@@ -11,7 +11,7 @@ import {
 
 async function getEditorTextAndSelection(page) {
   return await page.evaluate(() => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) {
       return null;
     }
@@ -28,7 +28,7 @@ async function getEditorTextAndSelection(page) {
 async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
   await page.evaluate(
     ({ bodyText, selAnchor, selHead }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -65,7 +65,7 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
 
       await createNewDocumentViaUi(page);
-      createdDocId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      createdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       await page.locator('.tt-title-input').fill('M31 カスタムショートカット検証');
 
       // 1. Open shortcuts modal in clean view-first mode (no reset-all or extension section initially)

@@ -1,5 +1,7 @@
 // TamaTsuzura Browser Bridge Entrypoint
-// Re-exports all bridge utilities for unit tests and registers global JSFFI bridges.
+// Re-exports bridge utilities for unit tests and registers all bridges under the single
+// `globalThis.__tamatsuzura` namespace. Note: zip-reader.js and zip-writer.js are loaded
+// lazily via dynamic import() inside file-transfer.js (not bundled into browser-bridge.js).
 
 import {
   DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
@@ -10,6 +12,17 @@ import {
   resolveBootPrefetchTarget,
   startBootPrefetch,
 } from "./bridge/boot-prefetch.js";
+import {
+  CACHED_TEMPLATES_STORE,
+  DEVICE_LAYOUT_PREFS_STORAGE_KEY,
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  SUPPORTED_TEXT_EXTENSIONS,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  USER_LOCAL_STATE_STORE,
+  ZIP_MAX_ARCHIVE_BYTES,
+  ffiError,
+  ffiOk,
+} from "./bridge/constants.js";
 import {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
@@ -59,23 +72,6 @@ import {
   hasTextImportExtension,
 } from "./bridge/file-transfer.js";
 import {
-  SUPPORTED_TEXT_EXTENSIONS,
-  ZIP_BOMB_MAX_RATIO,
-  ZIP_BOMB_RATIO_MIN_BYTES,
-  ZIP_FRONTMATTER_SNIPPET_MAX_BYTES,
-  ZIP_MAX_ARCHIVE_BYTES,
-  ZIP_MAX_ENTRIES,
-  ZIP_MAX_ENTRY_UNCOMPRESSED_BYTES,
-  ZIP_MAX_RAW_CD_ENTRIES,
-  ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES,
-  ZipImportReader,
-  extractFrontmatterSnippet,
-  fromDosDateTime,
-  hasSupportedZipTextExtension,
-  isMacOsJunkPath,
-  validateZipImportPath,
-} from "./bridge/zip-reader.js";
-import {
   DEFAULT_SPLIT_RATIO_PERCENT,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
   MAX_SPLIT_RATIO_PERCENT,
@@ -99,20 +95,35 @@ import {
   isInsideScrollableHorizontalIsland,
   isSplitScrollSyncActive,
   isVerticalWheelListenerAttached,
+  normalizeDeviceLayoutPrefs,
   normalizeDisplaySettings,
+  normalizeDisplaySettingsSections,
+  normalizeSyncedDisplayPrefs,
   previewScrollSyncGuard,
   readBrowserLocale,
+  readDeviceLayoutPrefsFromStorage,
   readDisplaySettingsFromStorage,
+  readDisplaySettingsSectionsFromStorage,
+  readGuestDisplaySettingsFromStorage,
+  readGuestSyncedDisplayPrefsFromStorage,
+  readSyncedDisplayPrefsFromStorage,
   resetEffectiveDensityListenerForTest,
   resetVerticalWheelListenerForTest,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
+  saveDisplaySettingsSectionsToStorage,
+  saveGuestDisplaySettingsToStorage,
   scheduleEditorToPreviewScrollSync,
   scrollPreviewToAnchorById,
   scrubSyncedDisplaySettingsToGuest,
   syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
 } from "./bridge/layout-scroll.js";
+import {
+  TamaTsuzuraLifecycleCoordinator,
+  getLifecycleCoordinator,
+  resetLifecycleCoordinatorForTest,
+} from "./bridge/lifecycle.js";
 import {
   computeModalIdentityKey,
   computeModalTabTarget,
@@ -122,6 +133,13 @@ import {
   selectInitialModalFocusTarget,
   shouldSuppressTouchModalTextFocus,
 } from "./bridge/mobile-viewport.js";
+import {
+  ensureTamatsuzuraNamespace,
+  getBridge,
+  getConfigValue,
+  setBridge,
+  setConfigValue,
+} from "./bridge/namespace.js";
 import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
 import {
   PWA_LAST_DOC_STORAGE_PREFIX,
@@ -135,6 +153,7 @@ import {
   readPwaLastOpenedDocRecordForPrefetch,
   savePwaLastOpenedDoc,
 } from "./bridge/pwa-restore.js";
+import { TabSyncCoordinator } from "./bridge/tab-sync.js";
 import {
   MIN_TOAST_RESUME_MS,
   TamaTsuzuraToastBridge,
@@ -146,18 +165,24 @@ import {
   shouldDismissToastOnEscape,
   shouldExitZenModeOnEscape,
 } from "./bridge/toast-escape.js";
+import { TamaTsuzuraUiBridge } from "./bridge/ui-bridge.js";
 
-applyDisplaySettingsToDom(readDisplaySettingsFromStorage());
+ensureTamatsuzuraNamespace();
+applyDisplaySettingsToDom(readDisplaySettingsSectionsFromStorage());
 initMobileViewportAndFocusBridge();
 
-globalThis.__tamatsuzuraStorage = new TamaTsuzuraDraftStorageBridge();
-globalThis.__tamatsuzuraFiles = new TamaTsuzuraFileTransferBridge();
-globalThis.__tamatsuzuraOffline = new TamaTsuzuraOfflineStoreBridge({
-  draftStorageBridge: globalThis.__tamatsuzuraStorage,
-});
-globalThis.__tamatsuzuraToast = new TamaTsuzuraToastBridge();
-globalThis.__tamatsuzuraDiagnostics = new TamaTsuzuraDiagnosticsBridge();
-globalThis.__tamatsuzuraPwa = {
+const storageBridge = setBridge("storage", new TamaTsuzuraDraftStorageBridge());
+setBridge("files", new TamaTsuzuraFileTransferBridge());
+setBridge(
+  "offline",
+  new TamaTsuzuraOfflineStoreBridge({
+    draftStorageBridge: storageBridge,
+  })
+);
+setBridge("toast", new TamaTsuzuraToastBridge());
+setBridge("diagnostics", new TamaTsuzuraDiagnosticsBridge());
+setBridge("ui", new TamaTsuzuraUiBridge());
+setBridge("pwa", {
   isStandalone: () => isPwaStandaloneMode(),
   saveLastOpenedDoc: (appBase, ownerId, docId) => savePwaLastOpenedDoc(appBase, ownerId, docId),
   readLastOpenedDoc: (appBase, ownerId) => readPwaLastOpenedDoc(appBase, ownerId) || "",
@@ -165,8 +190,8 @@ globalThis.__tamatsuzuraPwa = {
     clearPwaLastOpenedDoc(appBase, ownerId || null, docId || null),
   promoteLastOpenedDoc: (appBase, ownerId, oldDocId, newDocId) =>
     promotePwaLastOpenedDoc(appBase, ownerId, oldDocId, newDocId),
-};
-globalThis.__tamatsuzuraPreviewBridge = {
+});
+setBridge("preview", {
   scrollToAnchor: (targetId) =>
     scrollPreviewToAnchorById(targetId, {
       updateHash: false,
@@ -176,13 +201,14 @@ globalThis.__tamatsuzuraPreviewBridge = {
   onEditorScroll: () => scheduleEditorToPreviewScrollSync(),
   onEditorUserInteract: () => previewScrollSyncGuard.notifyUserInteract("editor"),
   suppressScrollSync: (durationMs) => previewScrollSyncGuard.suppress(durationMs),
-};
+});
 
 export {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
+  CACHED_TEMPLATES_STORE,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   DB_NAME,
@@ -190,11 +216,13 @@ export {
   DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
   DEFAULT_BOOT_PREFETCH_TTL_MS,
   DEFAULT_SPLIT_RATIO_PERCENT,
+  DEVICE_LAYOUT_PREFS_STORAGE_KEY,
   DISPLAY_SETTINGS_STORAGE_KEY,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
@@ -203,22 +231,19 @@ export {
   PWA_LAST_DOC_STORAGE_PREFIX,
   SHELL_CACHE_PREFIX,
   SUPPORTED_TEXT_EXTENSIONS,
+  SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   SYNC_CONFLICTS_STORE,
+  TabSyncCoordinator,
   TamaTsuzuraDiagnosticsBridge,
   TamaTsuzuraDraftStorageBridge,
   TamaTsuzuraFileTransferBridge,
+  TamaTsuzuraLifecycleCoordinator,
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
+  TamaTsuzuraUiBridge,
   USER_EXT_PREFS_STORE,
-  ZIP_BOMB_MAX_RATIO,
-  ZIP_BOMB_RATIO_MIN_BYTES,
-  ZIP_FRONTMATTER_SNIPPET_MAX_BYTES,
+  USER_LOCAL_STATE_STORE,
   ZIP_MAX_ARCHIVE_BYTES,
-  ZIP_MAX_ENTRIES,
-  ZIP_MAX_ENTRY_UNCOMPRESSED_BYTES,
-  ZIP_MAX_RAW_CD_ENTRIES,
-  ZIP_MAX_TOTAL_UNCOMPRESSED_BYTES,
-  ZipImportReader,
   applyDisplaySettingsToDom,
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
@@ -236,27 +261,29 @@ export {
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
-  createScrollSyncGuard,
   createBootPrefetchController,
+  createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
   ensureEffectiveDensityMediaListener,
+  ensureTamatsuzuraNamespace,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
   eventHasFiles,
-  extractFrontmatterSnippet,
   extractPreviewAnchorTargetId,
+  ffiError,
+  ffiOk,
   findPreviewClickJumpLine,
   flushPendingDraftsBestEffort,
-  fromDosDateTime,
+  getBridge,
   getCachedPreviewSourceBlocks,
+  getConfigValue,
+  getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
   hasPkZipSignature,
-  hasSupportedZipTextExtension,
   hasTextImportExtension,
   invalidatePreviewBlockCache,
   isInsideScrollableHorizontalIsland,
-  isMacOsJunkPath,
   isOwnedShellCacheName,
   isPwaStandaloneMode,
   isSplitScrollSyncActive,
@@ -264,8 +291,11 @@ export {
   isValidPwaDocId,
   isVerticalWheelListenerAttached,
   normalizeCompositeStoreRecord,
+  normalizeDeviceLayoutPrefs,
   normalizeDisplaySettings,
+  normalizeDisplaySettingsSections,
   normalizePwaAppBasePath,
+  normalizeSyncedDisplayPrefs,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   parseSameOriginAppBase,
@@ -273,22 +303,34 @@ export {
   pwaLastDocStorageKey,
   readBrowserLocale,
   readClientBuildInfoObject,
+  readDeviceLayoutPrefsFromStorage,
+  readDisplaySettingsFromStorage,
+  readDisplaySettingsSectionsFromStorage,
+  readGuestDisplaySettingsFromStorage,
+  readGuestSyncedDisplayPrefsFromStorage,
   readPwaLastOpenedDoc,
   readPwaLastOpenedDocRecordForPrefetch,
   readServiceWorkerStatusObject,
+  readSyncedDisplayPrefsFromStorage,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
   resetEffectiveDensityListenerForTest,
+  resetLifecycleCoordinatorForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
   resolveMergeModalShortcutSelector,
+  saveDisplaySettingsSectionsToStorage,
+  saveGuestDisplaySettingsToStorage,
   savePwaLastOpenedDoc,
-  scrubSyncedDisplaySettingsToGuest,
+  scheduleEditorToPreviewScrollSync,
   scrollPreviewToAnchorById,
+  scrubSyncedDisplaySettingsToGuest,
   selectInitialModalFocusTarget,
+  setBridge,
+  setConfigValue,
   shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
@@ -301,5 +343,4 @@ export {
   syncVerticalWheelListener,
   toCachedDocSummary,
   upgradeTamatsuzuraDb,
-  validateZipImportPath,
 };

@@ -144,7 +144,7 @@ test.describe('MT-102: Cross-Browser Smoke Suite (Firefox / WebKit / Safari Work
         const vvHeight = rootStyle.getPropertyValue('--tt-viewport-height').trim();
         const overflowX = document.documentElement.scrollWidth - window.innerWidth;
         const hasCopyBridge =
-          typeof globalThis.__tamatsuzuraFiles?.copyText === 'function';
+          typeof globalThis.__tamatsuzura?.files?.copyText === 'function';
         return { vvHeight, overflowX, hasCopyBridge };
       });
       expect(mobileChecks.overflowX).toBeLessThanOrEqual(1);

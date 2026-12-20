@@ -77,7 +77,6 @@ export function buildPreloadLinksHtml(
     hashedWasm,
     hashedIndexJs,
     hashedBrowserBridge,
-    hashedZipWriter,
     hashedWasiShim,
     hashedJsffi,
     hashedMessages,
@@ -88,10 +87,11 @@ export function buildPreloadLinksHtml(
   // Keep canonical attribute order (rel="(module)?preload" href="/...") so deploy_assets/setup.sh
   // can expand PUBLIC_URL_PATH cleanly in pure bash without Node.js on shared-hosting targets.
   // crossorigin="anonymous" on as="fetch" matches fetch(url, { credentials: "same-origin" }).
+  // Low-frequency ZIP chunks (zip-writer.js & zip-reader.js) are intentionally omitted from
+  // modulepreload and loaded on demand via dynamic import(), while remaining in SW APP_SHELL_ASSETS.
   const modulePreloads = [
     hashedIndexJs,
     hashedBrowserBridge,
-    hashedZipWriter,
     hashedWasiShim,
     hashedJsffi,
     hashedMessages,
@@ -360,12 +360,41 @@ export async function buildWebAssets({
       Buffer.from(cssBuild.outputFiles[0].contents)
     );
 
-    // 3e. Leaf JS modules
+    // 3e. Leaf & lazy-loaded JS modules
     const rawZipWriter = await fs.readFile(path.join(webSrcDir, "zip-writer.js"), "utf8");
     const hashedZipWriter = await emitHashed(
       "zip-writer.js",
       await minifyJsModule(rawZipWriter, "zip-writer.js")
     );
+
+    const externalZipWriterPlugin = {
+      name: "external-zip-writer",
+      setup(build) {
+        build.onResolve({ filter: /(?:^|\/)zip-writer\.js$/ }, () => ({
+          path: "./zip-writer.js",
+          external: true,
+        }));
+      },
+    };
+    const zipReaderBuild = await esbuild.build({
+      entryPoints: [path.join(webSrcDir, "bridge", "zip-reader.js")],
+      bundle: true,
+      format: "esm",
+      minify: true,
+      target: "es2020",
+      plugins: [externalZipWriterPlugin],
+      write: false,
+    });
+    if (!zipReaderBuild.outputFiles || zipReaderBuild.outputFiles.length === 0) {
+      throw new Error("esbuild produced no output for bridge/zip-reader.js");
+    }
+    const bundledZipReader = Buffer.from(zipReaderBuild.outputFiles[0].contents).toString("utf8");
+    const rewrittenZipReader = rewriteExactReplacements(
+      bundledZipReader,
+      [["./zip-writer.js", `./${hashedZipWriter}`]],
+      "zip-reader.js"
+    );
+    const hashedZipReader = await emitHashed("zip-reader.js", rewrittenZipReader);
 
     const rawWasiShim = await fs.readFile(path.join(webSrcDir, "wasi-shim.js"), "utf8");
     const hashedWasiShim = await emitHashed(
@@ -373,18 +402,32 @@ export async function buildWebAssets({
       await minifyJsModule(rawWasiShim, "wasi-shim.js")
     );
 
-    const rawMessages = await fs.readFile(path.join(webSrcDir, "messages.js"), "utf8");
+    const messagesBuild = await esbuild.build({
+      entryPoints: [path.join(webSrcDir, "messages.js")],
+      bundle: true,
+      format: "esm",
+      minify: true,
+      target: "es2020",
+      write: false,
+    });
+    if (!messagesBuild.outputFiles || messagesBuild.outputFiles.length === 0) {
+      throw new Error("esbuild produced no output for messages.js");
+    }
     const hashedMessages = await emitHashed(
       "messages.js",
-      await minifyJsModule(rawMessages, "messages.js")
+      Buffer.from(messagesBuild.outputFiles[0].contents)
     );
 
-    // 3f. browser-bridge.js (bundles ./bridge/*.js modules while keeping ./zip-writer.js external for hashing)
-    const externalZipWriterPlugin = {
-      name: "external-zip-writer",
+    // 3f. browser-bridge.js (bundles ./bridge/*.js modules while keeping lazy ZIP chunks external for hashing)
+    const externalZipChunksPlugin = {
+      name: "external-zip-chunks",
       setup(build) {
         build.onResolve({ filter: /(?:^|\/)zip-writer\.js$/ }, () => ({
           path: "./zip-writer.js",
+          external: true,
+        }));
+        build.onResolve({ filter: /(?:^|\/)zip-reader\.js$/ }, () => ({
+          path: "./zip-reader.js",
           external: true,
         }));
       },
@@ -395,7 +438,7 @@ export async function buildWebAssets({
       format: "esm",
       minify: true,
       target: "es2020",
-      plugins: [externalZipWriterPlugin],
+      plugins: [externalZipChunksPlugin],
       write: false,
     });
     if (!bridgeBuild.outputFiles || bridgeBuild.outputFiles.length === 0) {
@@ -404,7 +447,10 @@ export async function buildWebAssets({
     const bundledBrowserBridge = Buffer.from(bridgeBuild.outputFiles[0].contents).toString("utf8");
     const rewrittenBrowserBridge = rewriteExactReplacements(
       bundledBrowserBridge,
-      [["./zip-writer.js", `./${hashedZipWriter}`]],
+      [
+        ["./zip-writer.js", `./${hashedZipWriter}`],
+        ["./zip-reader.js", `./${hashedZipReader}`],
+      ],
       "browser-bridge.js"
     );
     const hashedBrowserBridge = await emitHashed("browser-bridge.js", rewrittenBrowserBridge);
@@ -448,7 +494,6 @@ export async function buildWebAssets({
       hashedWasm,
       hashedIndexJs,
       hashedBrowserBridge,
-      hashedZipWriter,
       hashedWasiShim,
       hashedJsffi,
       hashedMessages,
@@ -487,6 +532,7 @@ export async function buildWebAssets({
       hashedEditorBridge,
       hashedBrowserBridge,
       hashedZipWriter,
+      hashedZipReader,
       hashedWasiShim,
       hashedJsffi,
       hashedStyles,

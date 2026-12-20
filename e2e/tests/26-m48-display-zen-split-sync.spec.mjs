@@ -11,7 +11,7 @@ import {
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
   await page.evaluate(
     ({ bodyText, pos }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -42,6 +42,11 @@ async function openDisplaySettingsOnViewport(page) {
 }
 
 async function closeDisplaySettingsOnViewport(page) {
+  const sheetClose = page.locator('.tt-display-advanced-sheet-close');
+  if (await sheetClose.isVisible().catch(() => false)) {
+    await sheetClose.click();
+    await sheetClose.waitFor({ state: 'hidden', timeout: 10_000 });
+  }
   const bar = page.locator('.tt-display-settings-bar');
   if (!(await bar.isVisible().catch(() => false))) {
     return;
@@ -122,7 +127,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
 
       // 1. Create a long Markdown document with headings, long unwrapped lines, paragraphs, and a code block
       await createNewDocumentViaUi(page);
-      const docId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      const docId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       expect(docId).toBeTruthy();
       createdDocIds.push(docId);
       await page.locator('.tt-title-input').fill('M48 表示カスタマイズ＆分割同期検証');
@@ -276,7 +281,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       // 3. Zen (focus) mode: toggle via toolbar & Ctrl+Alt+Z, Undo preservation, Search clearance, Escape priority
       await page.locator('.cm-content').click();
       await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         if (!view) throw new Error('CodeMirror view not mounted');
         view.dispatch({ changes: { from: 0, to: 0, insert: 'ZenUndo確認\n' } });
       });
@@ -419,7 +424,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       await expect
         .poll(() =>
           page.evaluate(() => {
-            const raw = localStorage.getItem('tamatsuzura_display_settings');
+            const raw = localStorage.getItem('tamatsuzura_device_layout_prefs');
             return raw ? JSON.parse(raw).splitRatioPercent : null;
           })
         )
@@ -536,7 +541,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       const expectedSourceLine = Number(await targetHeading.getAttribute('data-source-line'));
       expect(expectedSourceLine).toBeGreaterThan(30);
       const cursorLineBeforeClick = await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         return view ? view.state.doc.lineAt(view.state.selection.main.head).number : -1;
       });
       expect(cursorLineBeforeClick).not.toBe(expectedSourceLine);
@@ -548,7 +553,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       await expect
         .poll(() =>
           page.evaluate(() => {
-            const view = globalThis.__tamatsuzuraEditor?.view;
+            const view = globalThis.__tamatsuzura?.editor?.view;
             return view ? view.state.doc.lineAt(view.state.selection.main.head).number : -1;
           })
         )
@@ -566,7 +571,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       await codeCopyBtn.click();
       await page.waitForTimeout(200);
       const cursorLineAfterCopyClick = await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         return view ? view.state.doc.lineAt(view.state.selection.main.head).number : -1;
       });
       expect(cursorLineAfterCopyClick).toBe(expectedSourceLine);
@@ -596,10 +601,10 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
 
         // Even if desktop sidebarCollapsed was previously stored true, mobile PaneList still displays the document list
         await mobilePage.evaluate(() => {
-          const raw = localStorage.getItem('tamatsuzura_display_settings');
+          const raw = localStorage.getItem('tamatsuzura_device_layout_prefs');
           const parsed = raw ? JSON.parse(raw) : {};
           parsed.sidebarCollapsed = true;
-          localStorage.setItem('tamatsuzura_display_settings', JSON.stringify(parsed));
+          localStorage.setItem('tamatsuzura_device_layout_prefs', JSON.stringify(parsed));
         });
         await mobilePage.reload({ waitUntil: 'domcontentloaded' });
         await mobilePage.locator('.tt-doc-list').waitFor({ state: 'visible', timeout: 20_000 });

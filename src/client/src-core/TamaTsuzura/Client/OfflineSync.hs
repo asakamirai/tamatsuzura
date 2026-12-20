@@ -42,6 +42,11 @@ module TamaTsuzura.Client.OfflineSync
     , idleAutoSaveIntervalMs
     , encodeIdleAutoSaveInterval
     , decodeIdleAutoSaveInterval
+    , SyncedDisplayPrefs
+    , SyncedDisplaySettings(..)
+    , defaultSyncedDisplayPrefs
+    , DeviceLayoutPrefs(..)
+    , defaultDeviceLayoutPrefs
     , DisplaySettings(..)
     , defaultDisplaySettings
     , extractSyncedDisplaySettings
@@ -91,6 +96,10 @@ module TamaTsuzura.Client.OfflineSync
     , defaultDisplaySettingsFallbackJson
     , encodeUserExtensionPrefsJson
     , decodeUserExtensionPrefsJson
+    , encodeCachedTemplatesJson
+    , decodeCachedTemplatesJson
+    , encodeUserLocalStateJson
+    , decodeUserLocalStateJson
     , encodeDocumentCursorPositionJson
     , encodeDocumentCursorPositionListJson
     , decodeDocumentCursorPositionListJson
@@ -193,6 +202,10 @@ import           TamaTsuzura.Client.EditorBridge
     , sanitizeReadingSpeedCpm
     , sanitizeWritingGoal
     )
+import           TamaTsuzura.Client.Ffi
+    ( decodeFfiEnvelopeWithLegacy
+    , decodeFfiUnit
+    )
 import           TamaTsuzura.Client.FileTransfer
     ( ExportConversionOptions
     , defaultExportConversionOptions
@@ -294,6 +307,7 @@ import           TamaTsuzura.Common.Preferences
     , SyncedCursorPosition(..)
     , SyncedDisplaySettings(..)
     , UserPreferencesPayload(..)
+    , defaultSyncedDisplaySettings
     , maxCursorOffsetValue
     , maxExtensionParamValueLength
     , maxQuickBarCommandsCount
@@ -888,25 +902,17 @@ defaultSplitRatioPercent = 50
 clampSplitRatioPercent :: Int -> Int
 clampSplitRatioPercent = min maxSplitRatioPercent . max minSplitRatioPercent
 
--- | ブラウザ単位で永続化する表示設定 (テーマ・文字サイズ・書体・行間・本文幅・行番号・折り返し・タイプライタースクロール・レイアウト密度・補助バー開閉・拡張クイックバー表示・スマホ操作バー配置・不可視文字可視化・PC サイドバー折りたたみ・分割ペイン比率・スクロール同期・プレビュー書字方向)。
-data DisplaySettings = DisplaySettings
-    { theme                   :: !ThemeMode
-      -- ^ 配色テーマ
-    , fontSize                :: !EditorFontSize
-      -- ^ エディタ・プレビュー連動文字サイズ
-    , fontFamily              :: !EditorFontFamily
-      -- ^ 書体 (等幅 / ゴシック / 明朝)
-    , lineHeight              :: !EditorLineHeight
-      -- ^ 行間 (狭め / 標準 / 広め)
-    , contentWidth            :: !EditorContentWidth
-      -- ^ 本文最大幅 (全幅 / 中央寄せ読書幅)
-    , showLineNumbers         :: !Bool
-      -- ^ エディタ行番号ガターを表示するか (既定 'True')
-    , lineWrapping            :: !Bool
-      -- ^ エディタ長行を折り返すか (既定 'True')
-    , typewriterScroll        :: !Bool
-      -- ^ タイプライタースクロール (カーソル行を画面中央付近へ追従、任意オプトイン、既定 'False')
-    , layoutDensity           :: !LayoutDensity
+-- | サーバ同期およびログアウト時のゲスト基準復元対象となる端末共通表示設定 (12 項目)。
+type SyncedDisplayPrefs = SyncedDisplaySettings
+
+-- | 既定の端末共通表示設定 ('SyncedDisplayPrefs')。
+defaultSyncedDisplayPrefs :: SyncedDisplayPrefs
+defaultSyncedDisplayPrefs = defaultSyncedDisplaySettings
+
+-- | 端末固有のレイアウト・一時 UI 開閉・ローカル動作設定 (13 項目)。
+-- サーバ同期およびログアウト時のゲスト基準スクラブの対象外とし、型構造レベルで同期設定と明確に分離する (M78 RF-UI-05)。
+data DeviceLayoutPrefs = DeviceLayoutPrefs
+    { layoutDensity           :: !LayoutDensity
       -- ^ UI レイアウト密度 (小型画面向けコンパクト化)
     , mdHelperCollapsed       :: !Bool
       -- ^ Markdown 入力補助バーを折りたたんでいるか
@@ -914,18 +920,12 @@ data DisplaySettings = DisplaySettings
       -- ^ エディタ下段の拡張クイックバー表示モード (自動／展開／折りたたみ)
     , mobileToolbarPosition   :: !MobileToolbarPosition
       -- ^ スマートフォン狭幅向けエディタ操作バーの配置 (上部／下部・右手／下部・左手)
-    , showInvisibles          :: !Bool
-      -- ^ エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）を可視化するか
     , sidebarCollapsed        :: !Bool
       -- ^ デスクトップ広幅 (@>= 900px@) で文書一覧サイドバーを折りたたんでいるか (既定 'False')
     , splitRatioPercent       :: !Int
       -- ^ 分割表示時のエディタペイン幅比率 (@20..80@、既定 @50@)
-    , scrollSyncEnabled       :: !Bool
-      -- ^ 分割表示時のエディタ↔プレビュー双方向スクロール同期を有効にするか (既定 'True')
-    , previewWritingDirection :: !PreviewWritingDirection
-      -- ^ Markdown プレビューの書字方向 (横書き / 縦書き、既定 'WritingHorizontal')
     , syncDisplaySettings     :: !Bool
-      -- ^ 端末共通の表示設定 (11 項目) をマルチ端末間でサーバ同期するか (端末固有オプトアウト設定、既定 'True')
+      -- ^ 端末共通の表示設定 (12 項目) をマルチ端末間でサーバ同期するか (端末固有オプトアウト設定、既定 'True')
     , rememberDocViewMode     :: !Bool
       -- ^ 文書ごとのプレビュー状態 (編集・分割・閲覧) を端末ローカルに記憶するか (端末固有設定、既定 'True')
     , markdownGfmBreaks       :: !Bool
@@ -937,9 +937,15 @@ data DisplaySettings = DisplaySettings
     , lastExportOptions       :: !ExportConversionOptions
       -- ^ 形式変換エクスポートモーダルで前回選択したオプション (端末ローカル設定)
     , idleAutoSaveInterval    :: !IdleAutoSaveInterval
-      -- ^ オプトインのアイドル自動保存間隔 (端末ローカル設定、既定 'IdleAutoSaveOff' で明示的保存モデルを維持; M68 Phase 2)
-    , locale                  :: !UiLocale
-      -- ^ UI 表示言語 (自動 / 日本語 / 英語、端末共通同期対象かつ起動画面連動のためゲスト localStorage にも保持; M70 Phase 3)
+      -- ^ オプトインのアイドル自動保存間隔 (端末ローカル設定、既定 'IdleAutoSaveOff' で明示的保存モデルを維持)
+    } deriving (Eq)
+
+-- | ブラウザ単位で永続化する表示設定全体 ('SyncedDisplayPrefs' 12 項目と 'DeviceLayoutPrefs' 13 項目の合成)。
+data DisplaySettings = DisplaySettings
+    { synced :: !SyncedDisplayPrefs
+      -- ^ サーバ同期・ログアウト時ゲスト復元対象の端末共通表示設定 (12 項目)
+    , device :: !DeviceLayoutPrefs
+      -- ^ 端末固有のレイアウト・挙動設定 (13 項目、ログアウト時も保持)
     } deriving (Eq)
 
 -- | オプトインのアイドル自動保存間隔 (M68 Phase 2)。
@@ -982,26 +988,15 @@ instance ToJSON IdleAutoSaveInterval where
 instance FromJSON IdleAutoSaveInterval where
     parseJSON = Aeson.withText "IdleAutoSaveInterval" (pure . decodeIdleAutoSaveInterval)
 
--- | 既定の表示設定 (システム追従・標準文字サイズ・等幅・標準行間・全幅・行番号表示・折り返しON・タイプライターOFF・自動レイアウト密度・補助バー展開・拡張クイックバー自動・操作バー上部・不可視文字非表示・サイドバー展開・分割比率 50%・スクロール同期ON・横書きプレビュー・表示設定同期ON・文書別表示モード記憶ON)。
-defaultDisplaySettings :: DisplaySettings
-defaultDisplaySettings = DisplaySettings
-    { theme                   = ThemeSystem
-    , fontSize                = FontMedium
-    , fontFamily              = FontFamilyMono
-    , lineHeight              = LineHeightNormal
-    , contentWidth            = ContentWidthFull
-    , showLineNumbers         = True
-    , lineWrapping            = True
-    , typewriterScroll        = False
-    , layoutDensity           = DensityAuto
+-- | 既定の端末固有レイアウト・挙動設定 ('DeviceLayoutPrefs')。
+defaultDeviceLayoutPrefs :: DeviceLayoutPrefs
+defaultDeviceLayoutPrefs = DeviceLayoutPrefs
+    { layoutDensity           = DensityAuto
     , mdHelperCollapsed       = False
     , extQuickBarMode         = ExtQuickBarAuto
     , mobileToolbarPosition   = ToolbarTop
-    , showInvisibles          = False
     , sidebarCollapsed        = False
     , splitRatioPercent       = defaultSplitRatioPercent
-    , scrollSyncEnabled       = True
-    , previewWritingDirection = WritingHorizontal
     , syncDisplaySettings     = True
     , rememberDocViewMode     = True
     , markdownGfmBreaks       = False
@@ -1009,141 +1004,108 @@ defaultDisplaySettings = DisplaySettings
     , readingSpeedCpm         = defaultReadingSpeedCpm
     , lastExportOptions       = defaultExportConversionOptions
     , idleAutoSaveInterval    = IdleAutoSaveOff
-    , locale                  = LocaleAuto
     }
 
--- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 12 項目を抽出する。
--- モバイル下部バー配置・レイアウト密度・サイドバー開閉・分割比率・文書別表示モード記憶・読了速度・エクスポート設定等の端末固有項目は含めない。
-extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
-extractSyncedDisplaySettings ds = SyncedDisplaySettings
-    { theme                   = ds.theme
-    , fontSize                = ds.fontSize
-    , fontFamily              = ds.fontFamily
-    , lineHeight              = ds.lineHeight
-    , contentWidth            = ds.contentWidth
-    , showLineNumbers         = ds.showLineNumbers
-    , lineWrapping            = ds.lineWrapping
-    , typewriterScroll        = ds.typewriterScroll
-    , showInvisibles          = ds.showInvisibles
-    , scrollSyncEnabled       = ds.scrollSyncEnabled
-    , previewWritingDirection = ds.previewWritingDirection
-    , locale                  = ds.locale
+-- | 既定の表示設定 ('defaultSyncedDisplayPrefs' + 'defaultDeviceLayoutPrefs')。
+defaultDisplaySettings :: DisplaySettings
+defaultDisplaySettings = DisplaySettings
+    { synced = defaultSyncedDisplayPrefs
+    , device = defaultDeviceLayoutPrefs
     }
+
+-- | 'DisplaySettings' からマルチ端末同期対象となる端末共通 12 項目 ('SyncedDisplayPrefs') を抽出する。
+extractSyncedDisplaySettings :: DisplaySettings -> SyncedDisplaySettings
+extractSyncedDisplaySettings ds = ds.synced
 
 -- | サーバまたはユーザー別 IndexedDB の端末共通 12 項目 ('SyncedDisplaySettings') を
--- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動項目は一切変更しない。
+-- 現在の 'DisplaySettings' へ適用する。端末固有レイアウト・挙動項目 ('device') は一切変更しない。
 applySyncedDisplaySettings :: SyncedDisplaySettings -> DisplaySettings -> DisplaySettings
-applySyncedDisplaySettings sd ds = DisplaySettings
-    { theme                   = sd.theme
-    , fontSize                = sd.fontSize
-    , fontFamily              = sd.fontFamily
-    , lineHeight              = sd.lineHeight
-    , contentWidth            = sd.contentWidth
-    , showLineNumbers         = sd.showLineNumbers
-    , lineWrapping            = sd.lineWrapping
-    , typewriterScroll        = sd.typewriterScroll
-    , layoutDensity           = ds.layoutDensity
-    , mdHelperCollapsed       = ds.mdHelperCollapsed
-    , extQuickBarMode         = ds.extQuickBarMode
-    , mobileToolbarPosition   = ds.mobileToolbarPosition
-    , showInvisibles          = sd.showInvisibles
-    , sidebarCollapsed        = ds.sidebarCollapsed
-    , splitRatioPercent       = ds.splitRatioPercent
-    , scrollSyncEnabled       = sd.scrollSyncEnabled
-    , previewWritingDirection = sd.previewWritingDirection
-    , syncDisplaySettings     = ds.syncDisplaySettings
-    , rememberDocViewMode     = ds.rememberDocViewMode
-    , markdownGfmBreaks       = ds.markdownGfmBreaks
-    , verticalParagraphIndent = ds.verticalParagraphIndent
-    , readingSpeedCpm         = ds.readingSpeedCpm
-    , lastExportOptions       = ds.lastExportOptions
-    , idleAutoSaveInterval    = ds.idleAutoSaveInterval
-    , locale                  = sd.locale
-    }
+applySyncedDisplaySettings sd ds = ds { synced = sd }
 
--- | ログアウト・アカウント切替・401 失効時に、端末固有項目を保持したまま
--- ユーザー固有の同期済み 11 項目だけを未ログイン時ゲスト基準設定へ安全に復元する。
+-- | ログアウト・アカウント切替・401 失効時に、端末固有項目 ('device') を保持したまま
+-- ユーザー固有の同期済み 12 項目 ('synced') だけを未ログイン時ゲスト基準設定へ安全に復元する。
 resetSyncedDisplayToBaseline :: DisplaySettings -> DisplaySettings -> DisplaySettings
-resetSyncedDisplayToBaseline guestBaseline =
-    applySyncedDisplaySettings (extractSyncedDisplaySettings guestBaseline)
+resetSyncedDisplayToBaseline guestBaseline ds = ds { synced = guestBaseline.synced }
 
-instance ToJSON DisplaySettings where
-    toJSON ds = Aeson.object
-        [ "theme"                   Aeson..= ds.theme
-        , "fontSize"                Aeson..= ds.fontSize
-        , "fontFamily"              Aeson..= ds.fontFamily
-        , "lineHeight"              Aeson..= ds.lineHeight
-        , "contentWidth"            Aeson..= ds.contentWidth
-        , "showLineNumbers"         Aeson..= ds.showLineNumbers
-        , "lineWrapping"            Aeson..= ds.lineWrapping
-        , "typewriterScroll"        Aeson..= ds.typewriterScroll
-        , "layoutDensity"           Aeson..= ds.layoutDensity
-        , "mdHelperCollapsed"       Aeson..= ds.mdHelperCollapsed
-        , "extQuickBarMode"         Aeson..= ds.extQuickBarMode
-        , "mobileToolbarPosition"   Aeson..= ds.mobileToolbarPosition
-        , "showInvisibles"          Aeson..= ds.showInvisibles
-        , "sidebarCollapsed"        Aeson..= ds.sidebarCollapsed
-        , "splitRatioPercent"       Aeson..= clampSplitRatioPercent ds.splitRatioPercent
-        , "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
-        , "previewWritingDirection" Aeson..= ds.previewWritingDirection
-        , "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
-        , "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
-        , "markdownGfmBreaks"       Aeson..= ds.markdownGfmBreaks
-        , "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
-        , "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
-        , "lastExportOptions"       Aeson..= ds.lastExportOptions
-        , "idleAutoSaveInterval"    Aeson..= ds.idleAutoSaveInterval
-        , "locale"                  Aeson..= ds.locale
+encodeSyncedDisplayPrefsValue :: SyncedDisplayPrefs -> Aeson.Value
+encodeSyncedDisplayPrefsValue sd = Aeson.object
+    [ "theme"                   Aeson..= sd.theme
+    , "fontSize"                Aeson..= sd.fontSize
+    , "fontFamily"              Aeson..= sd.fontFamily
+    , "lineHeight"              Aeson..= sd.lineHeight
+    , "contentWidth"            Aeson..= sd.contentWidth
+    , "showLineNumbers"         Aeson..= sd.showLineNumbers
+    , "lineWrapping"            Aeson..= sd.lineWrapping
+    , "typewriterScroll"        Aeson..= sd.typewriterScroll
+    , "showInvisibles"          Aeson..= sd.showInvisibles
+    , "scrollSyncEnabled"       Aeson..= sd.scrollSyncEnabled
+    , "previewWritingDirection" Aeson..= sd.previewWritingDirection
+    , "locale"                  Aeson..= sd.locale
+    ]
+
+parseSyncedDisplayPrefsObject :: Aeson.Object -> AesonTypes.Parser SyncedDisplayPrefs
+parseSyncedDisplayPrefsObject obj =
+    SyncedDisplaySettings
+        <$> parseEnumField obj "theme"                   parseThemeMode               ThemeSystem
+        <*> parseEnumField obj "fontSize"                parseEditorFontSize          FontMedium
+        <*> parseEnumField obj "fontFamily"              parseEditorFontFamily        FontFamilyMono
+        <*> parseEnumField obj "lineHeight"              parseEditorLineHeight        LineHeightNormal
+        <*> parseEnumField obj "contentWidth"            parseEditorContentWidth      ContentWidthFull
+        <*> obj Aeson..:? "showLineNumbers"         Aeson..!= True
+        <*> obj Aeson..:? "lineWrapping"            Aeson..!= True
+        <*> obj Aeson..:? "typewriterScroll"        Aeson..!= False
+        <*> obj Aeson..:? "showInvisibles"          Aeson..!= False
+        <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
+        <*> parseEnumField obj "previewWritingDirection" parsePreviewWritingDirection WritingHorizontal
+        <*> parseEnumField obj "locale"                  parseUiLocale                LocaleAuto
+  where
+    parseEnumField :: Aeson.Object -> AesonKey.Key -> (Text -> Maybe a) -> a -> AesonTypes.Parser a
+    parseEnumField o key parser defVal = do
+        mRaw <- o Aeson..:? key
+        pure (maybe defVal (fromMaybe defVal . parser) mRaw)
+
+instance ToJSON DeviceLayoutPrefs where
+    toJSON dev = Aeson.object
+        [ "layoutDensity"           Aeson..= dev.layoutDensity
+        , "mdHelperCollapsed"       Aeson..= dev.mdHelperCollapsed
+        , "extQuickBarMode"         Aeson..= dev.extQuickBarMode
+        , "mobileToolbarPosition"   Aeson..= dev.mobileToolbarPosition
+        , "sidebarCollapsed"        Aeson..= dev.sidebarCollapsed
+        , "splitRatioPercent"       Aeson..= clampSplitRatioPercent dev.splitRatioPercent
+        , "syncDisplaySettings"     Aeson..= dev.syncDisplaySettings
+        , "rememberDocViewMode"     Aeson..= dev.rememberDocViewMode
+        , "markdownGfmBreaks"       Aeson..= dev.markdownGfmBreaks
+        , "verticalParagraphIndent" Aeson..= dev.verticalParagraphIndent
+        , "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm dev.readingSpeedCpm
+        , "lastExportOptions"       Aeson..= dev.lastExportOptions
+        , "idleAutoSaveInterval"    Aeson..= dev.idleAutoSaveInterval
         ]
 
-    toEncoding ds = Aeson.pairs
-        (  "theme"                   Aeson..= ds.theme
-        <> "fontSize"                Aeson..= ds.fontSize
-        <> "fontFamily"              Aeson..= ds.fontFamily
-        <> "lineHeight"              Aeson..= ds.lineHeight
-        <> "contentWidth"            Aeson..= ds.contentWidth
-        <> "showLineNumbers"         Aeson..= ds.showLineNumbers
-        <> "lineWrapping"            Aeson..= ds.lineWrapping
-        <> "typewriterScroll"        Aeson..= ds.typewriterScroll
-        <> "layoutDensity"           Aeson..= ds.layoutDensity
-        <> "mdHelperCollapsed"       Aeson..= ds.mdHelperCollapsed
-        <> "extQuickBarMode"         Aeson..= ds.extQuickBarMode
-        <> "mobileToolbarPosition"   Aeson..= ds.mobileToolbarPosition
-        <> "showInvisibles"          Aeson..= ds.showInvisibles
-        <> "sidebarCollapsed"        Aeson..= ds.sidebarCollapsed
-        <> "splitRatioPercent"       Aeson..= clampSplitRatioPercent ds.splitRatioPercent
-        <> "scrollSyncEnabled"       Aeson..= ds.scrollSyncEnabled
-        <> "previewWritingDirection" Aeson..= ds.previewWritingDirection
-        <> "syncDisplaySettings"     Aeson..= ds.syncDisplaySettings
-        <> "rememberDocViewMode"     Aeson..= ds.rememberDocViewMode
-        <> "markdownGfmBreaks"       Aeson..= ds.markdownGfmBreaks
-        <> "verticalParagraphIndent" Aeson..= ds.verticalParagraphIndent
-        <> "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm ds.readingSpeedCpm
-        <> "lastExportOptions"       Aeson..= ds.lastExportOptions
-        <> "idleAutoSaveInterval"    Aeson..= ds.idleAutoSaveInterval
-        <> "locale"                  Aeson..= ds.locale
+    toEncoding dev = Aeson.pairs
+        (  "layoutDensity"           Aeson..= dev.layoutDensity
+        <> "mdHelperCollapsed"       Aeson..= dev.mdHelperCollapsed
+        <> "extQuickBarMode"         Aeson..= dev.extQuickBarMode
+        <> "mobileToolbarPosition"   Aeson..= dev.mobileToolbarPosition
+        <> "sidebarCollapsed"        Aeson..= dev.sidebarCollapsed
+        <> "splitRatioPercent"       Aeson..= clampSplitRatioPercent dev.splitRatioPercent
+        <> "syncDisplaySettings"     Aeson..= dev.syncDisplaySettings
+        <> "rememberDocViewMode"     Aeson..= dev.rememberDocViewMode
+        <> "markdownGfmBreaks"       Aeson..= dev.markdownGfmBreaks
+        <> "verticalParagraphIndent" Aeson..= dev.verticalParagraphIndent
+        <> "readingSpeedCpm"         Aeson..= sanitizeReadingSpeedCpm dev.readingSpeedCpm
+        <> "lastExportOptions"       Aeson..= dev.lastExportOptions
+        <> "idleAutoSaveInterval"    Aeson..= dev.idleAutoSaveInterval
         )
 
-instance FromJSON DisplaySettings where
-    parseJSON = Aeson.withObject "DisplaySettings" $ \ obj ->
-        DisplaySettings
-            <$> parseEnumField obj "theme"                   parseThemeMode               ThemeSystem
-            <*> parseEnumField obj "fontSize"                parseEditorFontSize          FontMedium
-            <*> parseEnumField obj "fontFamily"              parseEditorFontFamily        FontFamilyMono
-            <*> parseEnumField obj "lineHeight"              parseEditorLineHeight        LineHeightNormal
-            <*> parseEnumField obj "contentWidth"            parseEditorContentWidth      ContentWidthFull
-            <*> obj Aeson..:? "showLineNumbers"         Aeson..!= True
-            <*> obj Aeson..:? "lineWrapping"            Aeson..!= True
-            <*> obj Aeson..:? "typewriterScroll"        Aeson..!= False
-            <*> obj Aeson..:? "layoutDensity"           Aeson..!= DensityAuto
+instance FromJSON DeviceLayoutPrefs where
+    parseJSON = Aeson.withObject "DeviceLayoutPrefs" $ \ obj ->
+        DeviceLayoutPrefs
+            <$> obj Aeson..:? "layoutDensity"           Aeson..!= DensityAuto
             <*> obj Aeson..:? "mdHelperCollapsed"       Aeson..!= False
             <*> obj Aeson..:? "extQuickBarMode"         Aeson..!= ExtQuickBarAuto
             <*> obj Aeson..:? "mobileToolbarPosition"   Aeson..!= ToolbarTop
-            <*> obj Aeson..:? "showInvisibles"          Aeson..!= False
             <*> obj Aeson..:? "sidebarCollapsed"        Aeson..!= False
             <*> (clampSplitRatioPercent <$> (obj Aeson..:? "splitRatioPercent" Aeson..!= defaultSplitRatioPercent))
-            <*> obj Aeson..:? "scrollSyncEnabled"       Aeson..!= True
-            <*> parseEnumField obj "previewWritingDirection" parsePreviewWritingDirection WritingHorizontal
             <*> obj Aeson..:? "syncDisplaySettings"     Aeson..!= True
             <*> obj Aeson..:? "rememberDocViewMode"     Aeson..!= True
             <*> obj Aeson..:? "markdownGfmBreaks"       Aeson..!= False
@@ -1151,12 +1113,32 @@ instance FromJSON DisplaySettings where
             <*> (sanitizeReadingSpeedCpm <$> (obj Aeson..:? "readingSpeedCpm" Aeson..!= defaultReadingSpeedCpm))
             <*> obj Aeson..:? "lastExportOptions"       Aeson..!= defaultExportConversionOptions
             <*> obj Aeson..:? "idleAutoSaveInterval"    Aeson..!= IdleAutoSaveOff
-            <*> parseEnumField obj "locale"                  parseUiLocale                LocaleAuto
-      where
-        parseEnumField :: Aeson.Object -> AesonKey.Key -> (Text -> Maybe a) -> a -> AesonTypes.Parser a
-        parseEnumField obj key parser defVal = do
-            mRaw <- obj Aeson..:? key
-            pure (maybe defVal (fromMaybe defVal . parser) mRaw)
+
+instance ToJSON DisplaySettings where
+    toJSON ds = Aeson.object
+        [ "synced" Aeson..= encodeSyncedDisplayPrefsValue ds.synced
+        , "device" Aeson..= ds.device
+        ]
+
+    toEncoding ds = Aeson.pairs
+        (  "synced" Aeson..= encodeSyncedDisplayPrefsValue ds.synced
+        <> "device" Aeson..= ds.device
+        )
+
+instance FromJSON DisplaySettings where
+    parseJSON = Aeson.withObject "DisplaySettings" $ \ obj -> do
+        mSyncedVal <- obj Aeson..:? "synced"
+        mDeviceVal <- obj Aeson..:? "device"
+        parsedSynced <- case mSyncedVal of
+            Just (Aeson.Object sObj) -> parseSyncedDisplayPrefsObject sObj
+            _                        -> parseSyncedDisplayPrefsObject obj
+        parsedDevice <- case mDeviceVal of
+            Just dVal@(Aeson.Object _) -> parseJSON dVal
+            _                          -> parseJSON (Aeson.Object obj)
+        pure DisplaySettings
+            { synced = parsedSynced
+            , device = parsedDevice
+            }
 
 -- | 'DisplaySettings' を JSON 文字列へエンコードする。
 encodeDisplaySettingsJson :: DisplaySettings -> Text
@@ -1174,6 +1156,8 @@ decodeDisplaySettingsJson rawJson =
 
 -- | ユーザー別に永続化する拡張機能・ショートカット・キーボードマクロ・文書別目標文字数・
 -- 端末共通表示設定およびマルチ端末同期メタデータ ('prefsVersion', 'prefsDirty', 'lastSyncedPayload')。
+-- 端末ローカル専用の最近開いた文書履歴 (@user_local_state@) およびテンプレートキャッシュ (@cached_templates@)
+-- は IndexedDB v9 で別ストアへ分離した (M78 RF-WEB-05)。
 data UserExtensionPrefs = UserExtensionPrefs
     { enabledIds        :: !(Set ExtensionId)
       -- ^ 有効化された拡張機能 ID 集合
@@ -1191,12 +1175,8 @@ data UserExtensionPrefs = UserExtensionPrefs
       -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
     , saveHookCommands    :: ![(ExtensionId, CommandId)]
       -- ^ オプトインの保存前自動整形 (Format on Save) コマンド順 (最大 'maxSaveHookCommandsCount' 件)
-    , savedRecentDocIds :: ![DocumentId]
-      -- ^ 端末ローカルの最近開いた文書 ID 履歴 (MRU、最大 'maxRecentDocuments' 件、サーバ同期対象外)
-    , cachedTemplates   :: ![DocumentTemplate]
-      -- ^ オフライン新規作成用のローカルキャッシュ済み文書テンプレート一覧 (サーバ @/api/templates@ が正本、M54 設定同期対象外)
     , syncedDisplay     :: !(Maybe SyncedDisplaySettings)
-      -- ^ ユーザー別の端末共通表示設定 (11 項目、M54 以前の旧レコードは 'Nothing')
+      -- ^ ユーザー別の端末共通表示設定 (12 項目、M54 以前の旧レコードは 'Nothing')
     , prefsVersion      :: !Int
       -- ^ サーバ側設定同期の最終確定バージョン (0 は未同期)
     , prefsDirty        :: !Bool
@@ -1216,8 +1196,6 @@ defaultUserExtensionPrefs = UserExtensionPrefs
     , savedSearches     = []
     , pinnedQuickCommands = Nothing
     , saveHookCommands    = []
-    , savedRecentDocIds = []
-    , cachedTemplates   = []
     , syncedDisplay     = Nothing
     , prefsVersion      = 0
     , prefsDirty        = False
@@ -1287,8 +1265,6 @@ serverPayloadToUserExtensionPrefs ver payload existingLocalGoals =
             , savedSearches     = sanitizeSavedSearches payload.savedSearches
             , pinnedQuickCommands = fmap decodeQuickBarKeys payload.quickBarCommands
             , saveHookCommands    = decodeSaveHookKeys payload.saveHookCommands
-            , savedRecentDocIds = []
-            , cachedTemplates   = []
             , syncedDisplay     = payload.display
             , prefsVersion      = max 0 ver
             , prefsDirty        = False
@@ -1439,7 +1415,8 @@ renameWritingGoalInMap oldId newId goalsMap
                 withoutOld = Map.delete oldId goalsMap
             in  Map.insertWith (\ _ existing -> existing) newId g withoutOld
 
--- | ユーザー別の拡張機能・ショートカット・キーボードマクロ・目標文字数・同期メタデータ設定を IndexedDB 保存用 JSON へエンコードする。
+-- | ユーザー別の拡張機能・ショートカット・キーボードマクロ・目標文字数・同期メタデータ設定を IndexedDB (@user_ext_prefs@) 保存用 JSON へエンコードする。
+-- @recentDocIds@ (@user_local_state@) および @cachedTemplates@ (@cached_templates@) は別ストアへ分離したため含めない。
 encodeUserExtensionPrefsJson :: UserId -> UserExtensionPrefs -> Text
 encodeUserExtensionPrefsJson uid prefs =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object $
@@ -1450,8 +1427,6 @@ encodeUserExtensionPrefsJson uid prefs =
         , "keyboardMacros"    Aeson..= encodeMacroStoreValue prefs.keyboardMacros
         , "writingGoals"      Aeson..= sanitizeWritingGoalsMap prefs.writingGoals
         , "savedSearches"     Aeson..= sanitizeSavedSearches prefs.savedSearches
-        , "recentDocIds"      Aeson..= map toText (sanitizeRecentDocIds prefs.savedRecentDocIds)
-        , "cachedTemplates"   Aeson..= take maxTemplatesPerUser prefs.cachedTemplates
         , "prefsVersion"      Aeson..= max 0 prefs.prefsVersion
         , "prefsDirty"        Aeson..= prefs.prefsDirty
         ]
@@ -1491,8 +1466,6 @@ data UserExtPrefsRecord = UserExtPrefsRecord
     , savedSearchesRaw  :: !(Maybe Aeson.Value)
     , pinnedQuickRaw    :: !(Maybe Aeson.Value)
     , saveHooksRaw      :: !(Maybe Aeson.Value)
-    , recentDocIdsRaw   :: !(Maybe Aeson.Value)
-    , templatesRaw      :: !(Maybe Aeson.Value)
     , syncedDisplayRaw  :: !(Maybe SyncedDisplaySettings)
     , prefsVersionRaw   :: !Int
     , prefsDirtyRaw     :: !Bool
@@ -1510,42 +1483,68 @@ instance FromJSON UserExtPrefsRecord where
             <*> obj Aeson..:? "savedSearches"
             <*> obj Aeson..:? "pinnedQuickCommands"
             <*> obj Aeson..:? "saveHookCommands"
-            <*> obj Aeson..:? "recentDocIds"
-            <*> obj Aeson..:? "cachedTemplates"
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "syncedDisplay")
             <*> (max 0 <$> obj Aeson..:? "prefsVersion" Aeson..!= 0)
             <*> obj Aeson..:? "prefsDirty"        Aeson..!= False
             <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "lastSyncedPayload")
 
-data UserExtPrefsPayload = UserExtPrefsPayload
-    { ok     :: !Bool
-    , prefs  :: !(Maybe UserExtPrefsRecord)
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON UserExtPrefsPayload where
-    parseJSON = Aeson.withObject "UserExtPrefsPayload" $ \ obj ->
-        UserExtPrefsPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "prefs"
-            <*> obj Aeson..:? "error"
-
 -- | JSFFI の @loadUserExtPrefs()@ 応答 JSON をデコードする。
--- 旧形式（@extensionParams@ や @customShortcuts@ フィールド無し）も空マップとして後方互換デコードし、
--- @customShortcuts@ 内の不正エントリは個別に破棄して既存拡張設定の巻き込み損失を防止する。
+-- 統一エンベロープ (@{ ok: true, data }@ / @{ ok: false, code, message }@) とレガシー形式の双方を受容する。
 decodeUserExtensionPrefsJson :: Text -> Either Text (Maybe UserExtensionPrefs)
 decodeUserExtensionPrefsJson rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB user_ext_prefs payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok ->
-                Right (fmap userExtPrefsRecordToPrefs payload.prefs)
-            | otherwise ->
-                Left (fromMaybe "Failed to read user_ext_prefs" payload.errMsg)
-  where
-    ePayload :: Either String UserExtPrefsPayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+    fmap (fmap userExtPrefsRecordToPrefs)
+        (decodeFfiEnvelopeWithLegacy "user_ext_prefs" "prefs" "Failed to read user_ext_prefs" rawJson)
+
+-- | ユーザー別テンプレートキャッシュ (@cached_templates@) 保存用 JSON へエンコードする。
+encodeCachedTemplatesJson :: UserId -> [DocumentTemplate] -> Text
+encodeCachedTemplatesJson uid tpls =
+    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+        [ "ownerId"   Aeson..= uid
+        , "templates" Aeson..= take maxTemplatesPerUser tpls
+        ]
+
+-- | JSFFI の @loadCachedTemplates()@ 応答 JSON をデコードする。
+-- 個別に破損したテンプレート要素は破棄し、正常な他テンプレートを保全する。
+decodeCachedTemplatesJson :: Text -> Either Text [DocumentTemplate]
+decodeCachedTemplatesJson rawJson =
+    maybe [] decodeCachedTemplatesValue
+        <$> decodeFfiEnvelopeWithLegacy "cached_templates" "templates" "Failed to read cached_templates" rawJson
+
+-- | ユーザー別の端末ローカル状態 (@user_local_state@: 最近開いた文書 ID 履歴) 保存用 JSON へエンコードする。
+encodeUserLocalStateJson :: UserId -> [DocumentId] -> Text
+encodeUserLocalStateJson uid docIds =
+    TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+        [ "ownerId"      Aeson..= uid
+        , "recentDocIds" Aeson..= map toText (sanitizeRecentDocIds docIds)
+        ]
+
+newtype UserLocalStateRecord = UserLocalStateRecord
+    { recentDocIdsRaw :: Maybe Aeson.Value
+    } deriving (Eq)
+
+instance FromJSON UserLocalStateRecord where
+    parseJSON = Aeson.withObject "UserLocalStateRecord" $ \ obj ->
+        UserLocalStateRecord <$> obj Aeson..:? "recentDocIds"
+
+-- | JSFFI の @loadUserLocalState()@ 応答 JSON から最近開いた文書 ID 一覧をデコードする。
+decodeUserLocalStateJson :: Text -> Either Text [DocumentId]
+decodeUserLocalStateJson rawJson =
+    maybe [] (\ (rec :: UserLocalStateRecord) -> decodeRecentDocIdsValue rec.recentDocIdsRaw)
+        <$> decodeFfiEnvelopeWithLegacy "user_local_state" "state" "Failed to read user_local_state" rawJson
+
+decodeRecentDocIdsValue :: Maybe Aeson.Value -> [DocumentId]
+decodeRecentDocIdsValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Text] of
+    Just rawIds -> sanitizeRecentDocIds [ did | rawId <- rawIds, Right did <- [mkDocumentId rawId] ]
+    Nothing     -> []
+decodeRecentDocIdsValue Nothing = []
+
+decodeCachedTemplatesValue :: [Aeson.Value] -> [DocumentTemplate]
+decodeCachedTemplatesValue xs =
+    take maxTemplatesPerUser
+        [ tpl
+        | rawItem <- xs
+        , Just tpl <- [AesonTypes.parseMaybe parseJSON rawItem]
+        ]
 
 userExtPrefsRecordToPrefs :: UserExtPrefsRecord -> UserExtensionPrefs
 userExtPrefsRecordToPrefs rec = UserExtensionPrefs
@@ -1565,8 +1564,6 @@ userExtPrefsRecordToPrefs rec = UserExtensionPrefs
     , savedSearches       = decodeSavedSearchesValue rec.savedSearchesRaw
     , pinnedQuickCommands = decodePinnedQuickValue rec.pinnedQuickRaw
     , saveHookCommands    = decodeSaveHooksValue rec.saveHooksRaw
-    , savedRecentDocIds   = decodeRecentDocIdsValue rec.recentDocIdsRaw
-    , cachedTemplates     = decodeCachedTemplatesValue rec.templatesRaw
     , syncedDisplay       = rec.syncedDisplayRaw
     , prefsVersion        = rec.prefsVersionRaw
     , prefsDirty          = rec.prefsDirtyRaw
@@ -1594,12 +1591,6 @@ userExtPrefsRecordToPrefs rec = UserExtensionPrefs
         Nothing -> []
     decodeSavedSearchesValue Nothing = []
 
-    decodeRecentDocIdsValue :: Maybe Aeson.Value -> [DocumentId]
-    decodeRecentDocIdsValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Text] of
-        Just rawIds -> sanitizeRecentDocIds [ did | rawId <- rawIds, Right did <- [mkDocumentId rawId] ]
-        Nothing     -> []
-    decodeRecentDocIdsValue Nothing = []
-
     decodePinnedQuickValue :: Maybe Aeson.Value -> Maybe [(ExtensionId, CommandId)]
     decodePinnedQuickValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
         Just xs -> Just (decodeQuickBarKeys [ s | Aeson.String s <- xs ])
@@ -1611,16 +1602,6 @@ userExtPrefsRecordToPrefs rec = UserExtensionPrefs
         Just xs -> decodeSaveHookKeys [ s | Aeson.String s <- xs ]
         Nothing -> []
     decodeSaveHooksValue Nothing = []
-
-    decodeCachedTemplatesValue :: Maybe Aeson.Value -> [DocumentTemplate]
-    decodeCachedTemplatesValue (Just val) = case AesonTypes.parseMaybe parseJSON val :: Maybe [Aeson.Value] of
-        Just xs -> take maxTemplatesPerUser
-            [ tpl
-            | rawItem <- xs
-            , Just tpl <- [AesonTypes.parseMaybe parseJSON rawItem]
-            ]
-        Nothing -> []
-    decodeCachedTemplatesValue Nothing = []
 
     decodeCustomShortcutsValue :: Maybe Aeson.Value -> CustomShortcutMap
     decodeCustomShortcutsValue (Just (Aeson.Object km)) = Map.fromList
@@ -1914,61 +1895,89 @@ encodeDocumentViewModeJson =
 decodeDocumentViewModeListJson :: Text -> Either Text [DocumentViewMode]
 decodeDocumentViewModeListJson = decodeStoreListJson "doc_view_modes"
 
--- | 単一文書のダイレクト起動時に 1 トランザクションの O(log N) ポイント読込で取得するローカル状態 (M73 Phase 1)。
--- 全件走査を行わず、対象文書 1 件分のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モードおよびユーザー設定のみを読み込む。
+-- | 単一文書のダイレクト起動時に 1 トランザクションの O(log N) ポイント読込で取得するローカル状態 (M73 Phase 1 / M78 v9)。
+-- 全件走査を行わず、対象文書 1 件分のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モードおよび
+-- ユーザー設定・テンプレートキャッシュ・最近開いた文書履歴を読み込む。
 data DocumentLocalBootstrap = DocumentLocalBootstrap
-    { cachedDocument :: !(Maybe CachedDocument)
+    { cachedDocument  :: !(Maybe CachedDocument)
       -- ^ 対象文書のキャッシュ済み本体 (本文含む)
-    , storedDraft    :: !(Maybe StoredDraft)
+    , storedDraft     :: !(Maybe StoredDraft)
       -- ^ 対象文書の未保存ローカルドラフト
-    , pendingSave    :: !(Maybe PendingSyncSave)
+    , pendingSave     :: !(Maybe PendingSyncSave)
       -- ^ 対象文書の未同期保存キュー項目
-    , syncConflict   :: !(Maybe SyncConflict)
+    , syncConflict    :: !(Maybe SyncConflict)
       -- ^ 対象文書の競合退避レコード
-    , cursorPosition :: !(Maybe DocumentCursorPosition)
+    , cursorPosition  :: !(Maybe DocumentCursorPosition)
       -- ^ 対象文書のカーソル・スクロール位置
-    , docViewMode    :: !(Maybe DocumentViewMode)
+    , docViewMode     :: !(Maybe DocumentViewMode)
       -- ^ 対象文書の表示モード記憶
-    , userExtPrefs   :: !(Maybe UserExtensionPrefs)
+    , userExtPrefs    :: !(Maybe UserExtensionPrefs)
       -- ^ 当該ユーザーのローカル拡張・表示・ショートカット設定
+    , cachedTemplates :: ![DocumentTemplate]
+      -- ^ 当該ユーザーのオフライン用キャッシュ済みテンプレート一覧 (@cached_templates@)
+    , recentDocIds    :: ![DocumentId]
+      -- ^ 当該ユーザーの端末ローカル最近開いた文書 ID 履歴 (@user_local_state@)
     } deriving (Eq)
 
 -- | 空の 'DocumentLocalBootstrap'。
 emptyDocumentLocalBootstrap :: DocumentLocalBootstrap
 emptyDocumentLocalBootstrap = DocumentLocalBootstrap
-    { cachedDocument = Nothing
-    , storedDraft    = Nothing
-    , pendingSave    = Nothing
-    , syncConflict   = Nothing
-    , cursorPosition = Nothing
-    , docViewMode    = Nothing
-    , userExtPrefs   = Nothing
+    { cachedDocument  = Nothing
+    , storedDraft     = Nothing
+    , pendingSave     = Nothing
+    , syncConflict    = Nothing
+    , cursorPosition  = Nothing
+    , docViewMode     = Nothing
+    , userExtPrefs    = Nothing
+    , cachedTemplates = []
+    , recentDocIds    = []
     }
 
+data DocumentLocalBootstrapBody = DocumentLocalBootstrapBody
+    { cachedDocument  :: !(Maybe CachedDocument)
+    , storedDraft     :: !(Maybe StoredDraft)
+    , pendingSave     :: !(Maybe PendingSyncSave)
+    , syncConflict    :: !(Maybe SyncConflict)
+    , cursorPosition  :: !(Maybe DocumentCursorPosition)
+    , docViewMode     :: !(Maybe DocumentViewMode)
+    , userExtPrefs    :: !(Maybe UserExtPrefsRecord)
+    , cachedTemplates :: ![Aeson.Value]
+    , recentDocIds    :: !(Maybe Aeson.Value)
+    } deriving (Eq)
+
+parseDocumentLocalBootstrapBody :: Aeson.Object -> AesonTypes.Parser DocumentLocalBootstrapBody
+parseDocumentLocalBootstrapBody obj =
+    DocumentLocalBootstrapBody
+        <$> obj Aeson..:? "cachedDocument"
+        <*> obj Aeson..:? "storedDraft"
+        <*> obj Aeson..:? "pendingSave"
+        <*> obj Aeson..:? "syncConflict"
+        <*> obj Aeson..:? "cursorPosition"
+        <*> obj Aeson..:? "docViewMode"
+        <*> obj Aeson..:? "userExtPrefs"
+        <*> obj Aeson..:? "cachedTemplates" Aeson..!= []
+        <*> obj Aeson..:? "recentDocIds"
+
 data DocumentLocalBootstrapPayload = DocumentLocalBootstrapPayload
-    { ok             :: !Bool
-    , cachedDocument :: !(Maybe CachedDocument)
-    , storedDraft    :: !(Maybe StoredDraft)
-    , pendingSave    :: !(Maybe PendingSyncSave)
-    , syncConflict   :: !(Maybe SyncConflict)
-    , cursorPosition :: !(Maybe DocumentCursorPosition)
-    , docViewMode    :: !(Maybe DocumentViewMode)
-    , userExtPrefs   :: !(Maybe UserExtPrefsRecord)
-    , errMsg         :: !(Maybe Text)
+    { ok     :: !Bool
+    , body   :: !(Maybe DocumentLocalBootstrapBody)
+    , errMsg :: !(Maybe Text)
     } deriving (Eq)
 
 instance FromJSON DocumentLocalBootstrapPayload where
-    parseJSON = Aeson.withObject "DocumentLocalBootstrapPayload" $ \ obj ->
-        DocumentLocalBootstrapPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "cachedDocument"
-            <*> obj Aeson..:? "storedDraft"
-            <*> obj Aeson..:? "pendingSave"
-            <*> obj Aeson..:? "syncConflict"
-            <*> obj Aeson..:? "cursorPosition"
-            <*> obj Aeson..:? "docViewMode"
-            <*> obj Aeson..:? "userExtPrefs"
-            <*> obj Aeson..:? "error"
+    parseJSON = Aeson.withObject "DocumentLocalBootstrapPayload" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then do
+                mData <- obj Aeson..:? "data"
+                parsedBody <- case mData of
+                    Just (Aeson.Object dObj) -> parseDocumentLocalBootstrapBody dObj
+                    _                        -> parseDocumentLocalBootstrapBody obj
+                pure DocumentLocalBootstrapPayload { ok = True, body = Just parsedBody, errMsg = Nothing }
+            else do
+                mMsg <- obj Aeson..:? "message"
+                mErr <- obj Aeson..:? "error"
+                pure DocumentLocalBootstrapPayload { ok = False, body = Nothing, errMsg = mMsg <|> mErr }
 
 -- | JSFFI の @loadDocumentLocalBootstrap(ownerId, docId)@ 応答 JSON をデコードする。
 decodeDocumentLocalBootstrapJson :: Text -> Either Text DocumentLocalBootstrap
@@ -1977,15 +1986,17 @@ decodeDocumentLocalBootstrapJson rawJson =
         Left parseErr ->
             Left ("Malformed IndexedDB document local bootstrap payload: " <> Txt.pack parseErr)
         Right payload
-            | payload.ok ->
+            | payload.ok, Just b <- payload.body ->
                 Right DocumentLocalBootstrap
-                    { cachedDocument = payload.cachedDocument
-                    , storedDraft    = payload.storedDraft
-                    , pendingSave    = payload.pendingSave
-                    , syncConflict   = payload.syncConflict
-                    , cursorPosition = payload.cursorPosition
-                    , docViewMode    = payload.docViewMode
-                    , userExtPrefs   = fmap userExtPrefsRecordToPrefs payload.userExtPrefs
+                    { cachedDocument  = b.cachedDocument
+                    , storedDraft     = b.storedDraft
+                    , pendingSave     = b.pendingSave
+                    , syncConflict    = b.syncConflict
+                    , cursorPosition  = b.cursorPosition
+                    , docViewMode     = b.docViewMode
+                    , userExtPrefs    = fmap userExtPrefsRecordToPrefs b.userExtPrefs
+                    , cachedTemplates = decodeCachedTemplatesValue b.cachedTemplates
+                    , recentDocIds    = decodeRecentDocIdsValue b.recentDocIds
                     }
             | otherwise ->
                 Left (fromMaybe "Failed to read document local bootstrap" payload.errMsg)
@@ -2025,13 +2036,30 @@ data LocalProtectedDataPayload = LocalProtectedDataPayload
     } deriving (Eq)
 
 instance FromJSON LocalProtectedDataPayload where
-    parseJSON = Aeson.withObject "LocalProtectedDataPayload" $ \ obj ->
-        LocalProtectedDataPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "draftCount"       Aeson..!= 0
-            <*> obj Aeson..:? "pendingSaveCount" Aeson..!= 0
-            <*> obj Aeson..:? "conflictCount"    Aeson..!= 0
-            <*> obj Aeson..:? "error"
+    parseJSON = Aeson.withObject "LocalProtectedDataPayload" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then do
+                mData <- obj Aeson..:? "data"
+                let src :: Aeson.Object
+                    src = case mData of
+                        Just (Aeson.Object dObj) -> dObj
+                        _                        -> obj
+                LocalProtectedDataPayload True
+                    <$> src Aeson..:? "draftCount"       Aeson..!= 0
+                    <*> src Aeson..:? "pendingSaveCount" Aeson..!= 0
+                    <*> src Aeson..:? "conflictCount"    Aeson..!= 0
+                    <*> pure Nothing
+            else do
+                mMsg <- obj Aeson..:? "message"
+                mErr <- obj Aeson..:? "error"
+                pure LocalProtectedDataPayload
+                    { ok               = False
+                    , draftCount       = 0
+                    , pendingSaveCount = 0
+                    , conflictCount    = 0
+                    , errMsg           = mMsg <|> mErr
+                    }
 
 -- | JSFFI の @hasAnyProtectedLocalData(ownerId)@ 応答 JSON をデコードする。
 decodeLocalProtectedDataSummaryJson :: Text -> Either Text LocalProtectedDataSummary
@@ -2113,9 +2141,17 @@ data OfflineStore = OfflineStore
     , saveGuestDisplaySettings    :: !(DisplaySettings -> IO ())
       -- ^ 未ログイン時ゲスト基準表示設定を localStorage へ保存する
     , putUserExtensionPrefs       :: !(UserId -> UserExtensionPrefs -> IO ())
-      -- ^ ユーザー別の拡張機能設定（有効化状態・コマンドパラメータ）を IndexedDB へ永続化する
+      -- ^ ユーザー別の拡張機能設定（有効化状態・コマンドパラメータ・同期設定）を IndexedDB (@user_ext_prefs@) へ永続化する
     , loadUserExtensionPrefs      :: !(UserId -> IO (Either Text (Maybe UserExtensionPrefs)))
-      -- ^ ユーザー別の拡張機能設定を IndexedDB から読み込む
+      -- ^ ユーザー別の拡張機能設定を IndexedDB (@user_ext_prefs@) から読み込む
+    , putCachedTemplates          :: !(UserId -> [DocumentTemplate] -> IO ())
+      -- ^ ユーザー別のオフラインテンプレートキャッシュを独立ストア (@cached_templates@) へ永続化する (M78 RF-WEB-05)
+    , loadCachedTemplates         :: !(UserId -> IO (Either Text [DocumentTemplate]))
+      -- ^ ユーザー別のオフラインテンプレートキャッシュを独立ストア (@cached_templates@) から読み込む (M78 RF-WEB-05)
+    , putRecentDocIds             :: !(UserId -> [DocumentId] -> IO ())
+      -- ^ ユーザー別の最近開いた文書 ID 履歴を軽量ストア (@user_local_state@) へ永続化する (M78 RF-WEB-05)
+    , loadRecentDocIds            :: !(UserId -> IO (Either Text [DocumentId]))
+      -- ^ ユーザー別の最近開いた文書 ID 履歴を軽量ストア (@user_local_state@) から読み込む (M78 RF-WEB-05)
     , acquireSyncLock             :: !(UserId -> IO Bool)
       -- ^ タブ間の排他同期ロック取得を試みる (@True@ なら本タブが同期を実行可能)
     , releaseSyncLock             :: !(IO ())
@@ -2175,31 +2211,10 @@ encodeCachedAuthProfileJson :: CachedAuthProfile -> Text
 encodeCachedAuthProfileJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
 
-data AuthProfilePayload = AuthProfilePayload
-    { ok      :: !Bool
-    , profile :: !(Maybe CachedAuthProfile)
-    , errMsg  :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON AuthProfilePayload where
-    parseJSON = Aeson.withObject "AuthProfilePayload" $ \ obj ->
-        AuthProfilePayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "profile"
-            <*> obj Aeson..:? "error"
-
 -- | JSFFI の @loadAuthProfile()@ 応答 JSON をデコードする。
 decodeCachedAuthProfileJson :: Text -> Either Text (Maybe CachedAuthProfile)
-decodeCachedAuthProfileJson rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB auth_profile payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok -> Right payload.profile
-            | otherwise  -> Left (fromMaybe "Failed to read auth_profile" payload.errMsg)
-  where
-    ePayload :: Either String AuthProfilePayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeCachedAuthProfileJson =
+    decodeFfiEnvelopeWithLegacy "auth_profile" "profile" "Failed to read auth_profile"
 
 -- | 'CachedDocument' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
 encodeCachedDocumentJson :: CachedDocument -> Text
@@ -2216,32 +2231,9 @@ encodeSyncConflictJson :: SyncConflict -> Text
 encodeSyncConflictJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
 
-data StoreListPayload a = StoreListPayload
-    { ok     :: !Bool
-    , items  :: !(Maybe [a])
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON a => FromJSON (StoreListPayload a) where
-    parseJSON = Aeson.withObject "StoreListPayload" $ \ obj ->
-        StoreListPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "items"
-            <*> obj Aeson..:? "error"
-
 decodeStoreListJson :: forall a. FromJSON a => Text -> Text -> Either Text [a]
-decodeStoreListJson storeLabel rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB " <> storeLabel <> " payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok ->
-                Right (fromMaybe [] payload.items)
-            | otherwise ->
-                Left (fromMaybe ("Failed to read " <> storeLabel) payload.errMsg)
-  where
-    ePayload :: Either String (StoreListPayload a)
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeStoreListJson storeLabel =
+    decodeFfiEnvelopeWithLegacy storeLabel "items" ("Failed to read " <> storeLabel)
 
 -- | JSFFI の @listCachedDocuments(ownerId)@ 応答 JSON をデコードする。
 decodeCachedDocumentListJson :: Text -> Either Text [CachedDocument]
@@ -2251,31 +2243,10 @@ decodeCachedDocumentListJson = decodeStoreListJson "cached_docs"
 decodeCachedDocumentSummaryListJson :: Text -> Either Text [CachedDocumentSummary]
 decodeCachedDocumentSummaryListJson = decodeStoreListJson "cached_docs_summaries"
 
-data StoreItemPayload a = StoreItemPayload
-    { ok     :: !Bool
-    , item   :: !(Maybe a)
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON a => FromJSON (StoreItemPayload a) where
-    parseJSON = Aeson.withObject "StoreItemPayload" $ \ obj ->
-        StoreItemPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "item"
-            <*> obj Aeson..:? "error"
-
--- | JSFFI の @getCachedDocument(ownerId, docId)@ 応答 JSON (@{ ok, item, error }@) をデコードする。
+-- | JSFFI の @getCachedDocument(ownerId, docId)@ 応答 JSON をデコードする。
 decodeCachedDocumentMaybeJson :: Text -> Either Text (Maybe CachedDocument)
-decodeCachedDocumentMaybeJson rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB cached_docs item payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok -> Right payload.item
-            | otherwise  -> Left (fromMaybe "Failed to read cached_docs item" payload.errMsg)
-  where
-    ePayload :: Either String (StoreItemPayload CachedDocument)
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeCachedDocumentMaybeJson =
+    decodeFfiEnvelopeWithLegacy "cached_docs item" "item" "Failed to read cached_docs item"
 
 -- | JSFFI の @listPendingSaves(ownerId)@ 応答 JSON をデコードする。
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
@@ -2297,19 +2268,35 @@ data OfflineBodySearchPayload = OfflineBodySearchPayload
     } deriving (Eq)
 
 instance FromJSON OfflineBodySearchPayload where
-    parseJSON = Aeson.withObject "OfflineBodySearchPayload" $ \ obj ->
-        OfflineBodySearchPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "items"
-            <*> obj Aeson..:? "snippets"
-            <*> obj Aeson..:? "error"
+    parseJSON = Aeson.withObject "OfflineBodySearchPayload" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then do
+                mData <- obj Aeson..:? "data"
+                let src :: Aeson.Object
+                    src = case mData of
+                        Just (Aeson.Object dObj) -> dObj
+                        _                        -> obj
+                OfflineBodySearchPayload True
+                    <$> src Aeson..:? "items"
+                    <*> src Aeson..:? "snippets"
+                    <*> pure Nothing
+            else do
+                mMsg <- obj Aeson..:? "message"
+                mErr <- obj Aeson..:? "error"
+                pure OfflineBodySearchPayload
+                    { ok       = False
+                    , items    = Nothing
+                    , snippets = Nothing
+                    , errMsg   = mMsg <|> mErr
+                    }
 
 -- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON をデコードする。
 decodeDocumentIdListJson :: Text -> Either Text [DocumentId]
-decodeDocumentIdListJson = decodeStoreListJson "cached_docs_search"
+decodeDocumentIdListJson = fmap (.obsDocIds) . decodeOfflineBodySearchJson
 
 -- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON から一致文書 ID とスニペットマップをデコードする。
--- 旧形式（@snippets@ 欠落）や個別不正スニペットも安全に許容する。
+-- 統一エンベロープ (@{ ok: true, data: { items, snippets } }@) および旧形式の双方を安全に許容する。
 decodeOfflineBodySearchJson :: Text -> Either Text OfflineBodySearchResult
 decodeOfflineBodySearchJson rawJson =
     case ePayload of
@@ -2344,29 +2331,10 @@ decodeOfflineBodySearchJson rawJson =
 decodeSyncConflictListJson :: Text -> Either Text [SyncConflict]
 decodeSyncConflictListJson = decodeStoreListJson "sync_conflicts"
 
-data StoreWritePayload = StoreWritePayload
-    { ok     :: !Bool
-    , errMsg :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON StoreWritePayload where
-    parseJSON = Aeson.withObject "StoreWritePayload" $ \ obj ->
-        StoreWritePayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "error"
-
--- | JSFFI の IndexedDB 書き込み/削除応答 JSON (@{ ok, error }@) をデコードする。
+-- | JSFFI の IndexedDB 書き込み/削除応答 JSON (統一エンベロープ／レガシー両対応) をデコードする。
 decodeStoreWriteJson :: Text -> Text -> Either Text ()
-decodeStoreWriteJson storeLabel rawJson =
-    case ePayload of
-        Left parseErr ->
-            Left ("Malformed IndexedDB " <> storeLabel <> " write payload: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok -> Right ()
-            | otherwise  -> Left (fromMaybe ("Failed to write " <> storeLabel) payload.errMsg)
-  where
-    ePayload :: Either String StoreWritePayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+decodeStoreWriteJson storeLabel =
+    decodeFfiUnit ("IndexedDB " <> storeLabel <> " write") ("Failed to write " <> storeLabel)
 
 -- | ブラウザ内 IndexedDB ローカルキャッシュ使用量および保護対象ローカルデータの集計サマリ (M71 Phase 1)。
 data LocalCacheUsage = LocalCacheUsage
@@ -2411,17 +2379,38 @@ data LocalCacheUsagePayload = LocalCacheUsagePayload
     } deriving (Eq)
 
 instance FromJSON LocalCacheUsagePayload where
-    parseJSON = Aeson.withObject "LocalCacheUsagePayload" $ \ obj ->
-        LocalCacheUsagePayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "cachedDocCount" Aeson..!= 0
-            <*> obj Aeson..:? "cachedBytes" Aeson..!= 0
-            <*> obj Aeson..:? "draftCount" Aeson..!= 0
-            <*> obj Aeson..:? "pendingSaveCount" Aeson..!= 0
-            <*> obj Aeson..:? "conflictCount" Aeson..!= 0
-            <*> obj Aeson..:? "browserUsageBytes"
-            <*> obj Aeson..:? "browserQuotaBytes"
-            <*> obj Aeson..:? "error"
+    parseJSON = Aeson.withObject "LocalCacheUsagePayload" $ \ obj -> do
+        isOk <- obj Aeson..: "ok"
+        if isOk
+            then do
+                mData <- obj Aeson..:? "data"
+                let src :: Aeson.Object
+                    src = case mData of
+                        Just (Aeson.Object dObj) -> dObj
+                        _                        -> obj
+                LocalCacheUsagePayload True
+                    <$> src Aeson..:? "cachedDocCount" Aeson..!= 0
+                    <*> src Aeson..:? "cachedBytes" Aeson..!= 0
+                    <*> src Aeson..:? "draftCount" Aeson..!= 0
+                    <*> src Aeson..:? "pendingSaveCount" Aeson..!= 0
+                    <*> src Aeson..:? "conflictCount" Aeson..!= 0
+                    <*> src Aeson..:? "browserUsageBytes"
+                    <*> src Aeson..:? "browserQuotaBytes"
+                    <*> pure Nothing
+            else do
+                mMsg <- obj Aeson..:? "message"
+                mErr <- obj Aeson..:? "error"
+                pure LocalCacheUsagePayload
+                    { ok                = False
+                    , cachedDocCount    = 0
+                    , cachedBytes       = 0
+                    , draftCount        = 0
+                    , pendingSaveCount  = 0
+                    , conflictCount     = 0
+                    , browserUsageBytes = Nothing
+                    , browserQuotaBytes = Nothing
+                    , errMsg            = mMsg <|> mErr
+                    }
 
 -- | JSFFI の @readLocalCacheUsage()@ 応答 JSON をデコードする。
 decodeLocalCacheUsageJson :: Text -> Either Text LocalCacheUsage
@@ -3062,6 +3051,10 @@ noopOfflineStore = OfflineStore
     , saveGuestDisplaySettings    = \ _ -> pure ()
     , putUserExtensionPrefs       = \ _ _ -> pure ()
     , loadUserExtensionPrefs      = \ _ -> pure (Right Nothing)
+    , putCachedTemplates          = \ _ _ -> pure ()
+    , loadCachedTemplates         = \ _ -> pure (Right [])
+    , putRecentDocIds             = \ _ _ -> pure ()
+    , loadRecentDocIds            = \ _ -> pure (Right [])
     , acquireSyncLock             = \ _ -> pure True
     , releaseSyncLock             = pure ()
     , broadcastTabEvent           = \ _ -> pure ()
@@ -3092,247 +3085,263 @@ noopOfflineStore = OfflineStore
 
 #ifdef WASM
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.putAuthProfile($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putAuthProfile === 'function') { return await o.putAuthProfile($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsPutAuthProfile :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.deleteAuthProfile(); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteAuthProfile === 'function') { return await o.deleteAuthProfile(); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeleteAuthProfile :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadAuthProfile === 'function') { return await globalThis.__tamatsuzuraOffline.loadAuthProfile(); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadAuthProfile === 'function') { return await o.loadAuthProfile(); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsLoadAuthProfile :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.putCachedDocument($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCachedDocument === 'function') { return await o.putCachedDocument($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsPutCachedDocument :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCachedDocument($1, $2); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteCachedDocument === 'function') { return await o.deleteCachedDocument($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeleteCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocuments === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocuments($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listCachedDocuments === 'function') { return await o.listCachedDocuments($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsListCachedDocuments :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries === 'function') { return await globalThis.__tamatsuzuraOffline.listCachedDocumentSummaries($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listCachedDocumentSummaries === 'function') { return await o.listCachedDocumentSummaries($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsListCachedDocumentSummaries :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getCachedDocument === 'function') { return await globalThis.__tamatsuzuraOffline.getCachedDocument($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.getCachedDocument === 'function') { return await o.getCachedDocument($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsGetCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.searchCachedDocumentIds === 'function') { return await globalThis.__tamatsuzuraOffline.searchCachedDocumentIds($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.searchCachedDocumentIds === 'function') { return await o.searchCachedDocumentIds($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsSearchCachedDocumentIds :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putPendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.putPendingSave($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putPendingSave === 'function') { return await o.putPendingSave($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsPutPendingSave :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deletePendingSave === 'function') { return await globalThis.__tamatsuzuraOffline.deletePendingSave($1, $2); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deletePendingSave === 'function') { return await o.deletePendingSave($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeletePendingSave :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listPendingSaves === 'function') { return await globalThis.__tamatsuzuraOffline.listPendingSaves($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listPendingSaves === 'function') { return await o.listPendingSaves($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsListPendingSaves :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.putSyncConflict($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putSyncConflict === 'function') { return await o.putSyncConflict($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsPutSyncConflict :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteSyncConflict === 'function') { return await globalThis.__tamatsuzuraOffline.deleteSyncConflict($1, $2); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteSyncConflict === 'function') { return await o.deleteSyncConflict($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeleteSyncConflict :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listSyncConflicts === 'function') { return await globalThis.__tamatsuzuraOffline.listSyncConflicts($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listSyncConflicts === 'function') { return await o.listSyncConflicts($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsListSyncConflicts :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserOfflineData === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserOfflineData($1); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.clearUserOfflineData === 'function') { return await o.clearUserOfflineData($1); } return JSON.stringify({ ok: true, data: null }); })()"
     jsClearUserOfflineData :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.clearUserCachedDocs === 'function') { return await globalThis.__tamatsuzuraOffline.clearUserCachedDocs($1); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.clearUserCachedDocs === 'function') { return await o.clearUserCachedDocs($1); } return JSON.stringify({ ok: true, data: null }); })()"
     jsClearUserCachedDocs :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.cancelPendingLocalWrites === 'function') { globalThis.__tamatsuzuraOffline.cancelPendingLocalWrites($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.cancelPendingLocalWrites === 'function') { o.cancelPendingLocalWrites($1); } })()"
     jsCancelPendingLocalWrites :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabVisible === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabVisible($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabVisible === 'function') { o.subscribeTabVisible($1); } })()"
     jsSubscribeTabVisible :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabHidden === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabHidden($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabHidden === 'function') { o.subscribeTabHidden($1); } })()"
     jsSubscribeTabHidden :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isOnline === 'function') ? globalThis.__tamatsuzuraOffline.isOnline() : true"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isOnline === 'function') ? o.isOnline() : true; })()"
     jsIsBrowserOnline :: IO Bool
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.setBeforeUnloadGuard === 'function') { globalThis.__tamatsuzuraOffline.setBeforeUnloadGuard($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.setBeforeUnloadGuard === 'function') { o.setBeforeUnloadGuard($1); } })()"
     jsSetBeforeUnloadGuard :: Bool -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeNetwork === 'function') { globalThis.__tamatsuzuraOffline.subscribeNetwork($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeNetwork === 'function') { o.subscribeNetwork($1); } })()"
     jsSubscribeNetwork :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.getTimezoneOffsetMinutes === 'function') ? globalThis.__tamatsuzuraOffline.getTimezoneOffsetMinutes() : 0"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.getTimezoneOffsetMinutes === 'function') ? o.getTimezoneOffsetMinutes() : 0; })()"
     jsGetTimezoneOffsetMinutes :: IO Int
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, lastExportOptions: { target: 'html', boutenOption: 'preset', htmlBoutenStyle: 'css', htmlWritingDirection: 'horizontal', stripMarkdown: false }, idleAutoSaveInterval: 'off', locale: 'auto' })"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.loadDisplaySettings === 'function') ? o.loadDisplaySettings() : '{}'; })()"
     jsLoadDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveDisplaySettings($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.saveDisplaySettings === 'function') { o.saveDisplaySettings($1); } })()"
     jsSaveDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings === 'function') ? globalThis.__tamatsuzuraOffline.loadGuestDisplaySettings() : JSON.stringify({ theme: 'system', fontSize: 'medium', fontFamily: 'mono', lineHeight: 'normal', contentWidth: 'full', showLineNumbers: true, lineWrapping: true, typewriterScroll: false, layoutDensity: 'auto', mdHelperCollapsed: false, extQuickBarMode: 'auto', mobileToolbarPosition: 'top', showInvisibles: false, sidebarCollapsed: false, splitRatioPercent: 50, scrollSyncEnabled: true, previewWritingDirection: 'horizontal', syncDisplaySettings: true, rememberDocViewMode: true, markdownGfmBreaks: false, verticalParagraphIndent: false, readingSpeedCpm: 500, lastExportOptions: { target: 'html', boutenOption: 'preset', htmlBoutenStyle: 'css', htmlWritingDirection: 'horizontal', stripMarkdown: false }, idleAutoSaveInterval: 'off', locale: 'auto' })"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.loadGuestDisplaySettings === 'function') ? o.loadGuestDisplaySettings() : '{}'; })()"
     jsLoadGuestDisplaySettings :: IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.saveGuestDisplaySettings === 'function') { globalThis.__tamatsuzuraOffline.saveGuestDisplaySettings($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.saveGuestDisplaySettings === 'function') { o.saveGuestDisplaySettings($1); } })()"
     jsSaveGuestDisplaySettings :: JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.putUserExtPrefs($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putUserExtPrefs === 'function') { return await o.putUserExtPrefs($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsPutUserExtPrefs :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadUserExtPrefs === 'function') { return await globalThis.__tamatsuzuraOffline.loadUserExtPrefs($1); } return JSON.stringify({ ok: true, prefs: null }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadUserExtPrefs === 'function') { return await o.loadUserExtPrefs($1); } return JSON.stringify({ ok: true, data: null }); })()"
     jsLoadUserExtPrefs :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.acquireSyncLock === 'function') { return Boolean(await globalThis.__tamatsuzuraOffline.acquireSyncLock($1)); } return true; })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCachedTemplates === 'function') { return await o.putCachedTemplates($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    jsPutCachedTemplates :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadCachedTemplates === 'function') { return await o.loadCachedTemplates($1); } return JSON.stringify({ ok: true, data: [] }); })()"
+    jsLoadCachedTemplates :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putUserLocalState === 'function') { return await o.putUserLocalState($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    jsPutUserLocalState :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadUserLocalState === 'function') { return await o.loadUserLocalState($1); } return JSON.stringify({ ok: true, data: { recentDocIds: [] } }); })()"
+    jsLoadUserLocalState :: JSVal -> IO JSVal
+
+foreign import javascript safe
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.acquireSyncLock === 'function') { return Boolean(await o.acquireSyncLock($1)); } return true; })()"
     jsAcquireSyncLock :: JSVal -> IO Bool
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.releaseSyncLock === 'function') { globalThis.__tamatsuzuraOffline.releaseSyncLock(); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.releaseSyncLock === 'function') { o.releaseSyncLock(); } })()"
     jsReleaseSyncLock :: IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.broadcastTabEvent === 'function') { globalThis.__tamatsuzuraOffline.broadcastTabEvent($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.broadcastTabEvent === 'function') { o.broadcastTabEvent($1); } })()"
     jsBroadcastTabEvent :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeTabEvents === 'function') { globalThis.__tamatsuzuraOffline.subscribeTabEvents($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabEvents === 'function') { o.subscribeTabEvents($1); } })()"
     jsSubscribeTabEvents :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isViewportNarrow === 'function') ? globalThis.__tamatsuzuraOffline.isViewportNarrow() : false"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isViewportNarrow === 'function') ? o.isViewportNarrow() : false; })()"
     jsIsViewportNarrow :: IO Bool
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportNarrow === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportNarrow($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeViewportNarrow === 'function') { o.subscribeViewportNarrow($1); } })()"
     jsSubscribeViewportNarrow :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isViewportCompact === 'function') ? globalThis.__tamatsuzuraOffline.isViewportCompact() : false"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isViewportCompact === 'function') ? o.isViewportCompact() : false; })()"
     jsIsViewportCompact :: IO Bool
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeViewportCompact === 'function') { globalThis.__tamatsuzuraOffline.subscribeViewportCompact($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeViewportCompact === 'function') { o.subscribeViewportCompact($1); } })()"
     jsSubscribeViewportCompact :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isCoarsePointer === 'function') ? globalThis.__tamatsuzuraOffline.isCoarsePointer() : false"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isCoarsePointer === 'function') ? o.isCoarsePointer() : false; })()"
     jsIsCoarsePointer :: IO Bool
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.isMacPlatform === 'function') ? globalThis.__tamatsuzuraOffline.isMacPlatform() : false"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isMacPlatform === 'function') ? o.isMacPlatform() : false; })()"
     jsIsMacPlatform :: IO Bool
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.readBrowserLocale === 'function') ? String(globalThis.__tamatsuzuraOffline.readBrowserLocale() || 'ja') : 'ja'"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.readBrowserLocale === 'function') ? String(o.readBrowserLocale() || 'ja') : 'ja'; })()"
     jsReadBrowserLocale :: IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.subscribeCoarsePointer === 'function') { globalThis.__tamatsuzuraOffline.subscribeCoarsePointer($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeCoarsePointer === 'function') { o.subscribeCoarsePointer($1); } })()"
     jsSubscribeCoarsePointer :: JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listCursorPositions === 'function') { return await globalThis.__tamatsuzuraOffline.listCursorPositions($1); } return JSON.stringify({ ok: true, items: [] }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listCursorPositions === 'function') { return await o.listCursorPositions($1); } return JSON.stringify({ ok: true, data: [] }); })()"
     jsListCursorPositions :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCursorPosition === 'function') { globalThis.__tamatsuzuraOffline.putCursorPosition($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCursorPosition === 'function') { o.putCursorPosition($1); } })()"
     jsPutCursorPosition :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putCursorPositions === 'function') { globalThis.__tamatsuzuraOffline.putCursorPositions($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCursorPositions === 'function') { o.putCursorPositions($1); } })()"
     jsPutCursorPositions :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.flushCursorPosition === 'function') { globalThis.__tamatsuzuraOffline.flushCursorPosition($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.flushCursorPosition === 'function') { o.flushCursorPosition($1); } })()"
     jsFlushCursorPosition :: JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteCursorPosition === 'function') { return await globalThis.__tamatsuzuraOffline.deleteCursorPosition($1, $2); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteCursorPosition === 'function') { return await o.deleteCursorPosition($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeleteCursorPosition :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.renameCursorPosition === 'function') { return await globalThis.__tamatsuzuraOffline.renameCursorPosition($1, $2, $3); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.renameCursorPosition === 'function') { return await o.renameCursorPosition($1, $2, $3); } return JSON.stringify({ ok: true, data: null }); })()"
     jsRenameCursorPosition :: JSVal -> JSVal -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.setActiveCursorContext === 'function') { globalThis.__tamatsuzuraOffline.setActiveCursorContext($1, $2); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.setActiveCursorContext === 'function') { o.setActiveCursorContext($1, $2); } })()"
     jsSetActiveCursorContext :: JSVal -> JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.listDocViewModes === 'function') { return await globalThis.__tamatsuzuraOffline.listDocViewModes($1); } return JSON.stringify({ ok: true, items: [] }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.listDocViewModes === 'function') { return await o.listDocViewModes($1); } return JSON.stringify({ ok: true, data: [] }); })()"
     jsListDocViewModes :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.putDocViewMode === 'function') { void globalThis.__tamatsuzuraOffline.putDocViewMode($1); }"
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putDocViewMode === 'function') { void o.putDocViewMode($1); } })()"
     jsPutDocViewMode :: JSVal -> IO ()
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.deleteDocViewMode === 'function') { return await globalThis.__tamatsuzuraOffline.deleteDocViewMode($1, $2); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteDocViewMode === 'function') { return await o.deleteDocViewMode($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
     jsDeleteDocViewMode :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.renameDocViewMode === 'function') { return await globalThis.__tamatsuzuraOffline.renameDocViewMode($1, $2, $3); } return JSON.stringify({ ok: true }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.renameDocViewMode === 'function') { return await o.renameDocViewMode($1, $2, $3); } return JSON.stringify({ ok: true, data: null }); })()"
     jsRenameDocViewMode :: JSVal -> JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.readLocalCacheUsage === 'function') { return await globalThis.__tamatsuzuraOffline.readLocalCacheUsage($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.readLocalCacheUsage === 'function') { return await o.readLocalCacheUsage($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsReadLocalCacheUsage :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.loadDocumentLocalBootstrap === 'function') { return await globalThis.__tamatsuzuraOffline.loadDocumentLocalBootstrap($1, $2); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadDocumentLocalBootstrap === 'function') { return await o.loadDocumentLocalBootstrap($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsLoadDocumentLocalBootstrap :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { if (globalThis.__tamatsuzuraOffline && typeof globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData === 'function') { return await globalThis.__tamatsuzuraOffline.hasAnyProtectedLocalData($1); } return JSON.stringify({ ok: false, error: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.hasAnyProtectedLocalData === 'function') { return await o.hasAnyProtectedLocalData($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
     jsHasAnyProtectedLocalData :: JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.isStandalone === 'function') ? Boolean(globalThis.__tamatsuzuraPwa.isStandalone()) : false"
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; return (p && typeof p.isStandalone === 'function') ? Boolean(p.isStandalone()) : false; })()"
     jsIsPwaStandalone :: IO Bool
 
 foreign import javascript unsafe
-    "(globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.readLastOpenedDoc === 'function') ? String(globalThis.__tamatsuzuraPwa.readLastOpenedDoc($1, $2) || '') : ''"
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; return (p && typeof p.readLastOpenedDoc === 'function') ? String(p.readLastOpenedDoc($1, $2) || '') : ''; })()"
     jsReadPwaLastOpenedDoc :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.saveLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.saveLastOpenedDoc($1, $2, $3); }"
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.saveLastOpenedDoc === 'function') { p.saveLastOpenedDoc($1, $2, $3); } })()"
     jsSavePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.clearLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.clearLastOpenedDoc($1, $2, $3); }"
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.clearLastOpenedDoc === 'function') { p.clearLastOpenedDoc($1, $2, $3); } })()"
     jsClearPwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> IO ()
 
 foreign import javascript unsafe
-    "if (globalThis.__tamatsuzuraPwa && typeof globalThis.__tamatsuzuraPwa.promoteLastOpenedDoc === 'function') { globalThis.__tamatsuzuraPwa.promoteLastOpenedDoc($1, $2, $3, $4); }"
+    "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.promoteLastOpenedDoc === 'function') { p.promoteLastOpenedDoc($1, $2, $3, $4); } })()"
     jsPromotePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> JSVal -> IO ()
 #endif
 
@@ -3371,6 +3380,10 @@ browserOfflineStore = OfflineStore
     , saveGuestDisplaySettings    = saveGuestDisplaySettingsBrowser
     , putUserExtensionPrefs       = putUserExtPrefsBrowser
     , loadUserExtensionPrefs      = loadUserExtPrefsBrowser
+    , putCachedTemplates          = putCachedTemplatesBrowser
+    , loadCachedTemplates         = loadCachedTemplatesBrowser
+    , putRecentDocIds             = putRecentDocIdsBrowser
+    , loadRecentDocIds            = loadRecentDocIdsBrowser
     , acquireSyncLock             = acquireSyncLockBrowser
     , releaseSyncLock             = jsReleaseSyncLock
     , broadcastTabEvent           = broadcastTabEventBrowser
@@ -3529,6 +3542,36 @@ browserOfflineStore = OfflineStore
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI loadUserExtPrefs returned a non-string value"
             Just rawTxt -> decodeUserExtensionPrefsJson rawTxt
+
+    putCachedTemplatesBrowser :: UserId -> [DocumentTemplate] -> IO ()
+    putCachedTemplatesBrowser uid tpls = do
+        val <- toJSVal (encodeCachedTemplatesJson uid tpls)
+        _   <- jsPutCachedTemplates val
+        pure ()
+
+    loadCachedTemplatesBrowser :: UserId -> IO (Either Text [DocumentTemplate])
+    loadCachedTemplatesBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsLoadCachedTemplates uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI loadCachedTemplates returned a non-string value"
+            Just rawTxt -> decodeCachedTemplatesJson rawTxt
+
+    putRecentDocIdsBrowser :: UserId -> [DocumentId] -> IO ()
+    putRecentDocIdsBrowser uid docIds = do
+        val <- toJSVal (encodeUserLocalStateJson uid docIds)
+        _   <- jsPutUserLocalState val
+        pure ()
+
+    loadRecentDocIdsBrowser :: UserId -> IO (Either Text [DocumentId])
+    loadRecentDocIdsBrowser uid = do
+        uidVal  <- toJSVal (toText uid)
+        rawVal  <- jsLoadUserLocalState uidVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Nothing     -> Left "JSFFI loadUserLocalState returned a non-string value"
+            Just rawTxt -> decodeUserLocalStateJson rawTxt
     decodeWriteVal :: Text -> JSVal -> IO (Either Text ())
     decodeWriteVal label rawVal = do
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
@@ -3860,6 +3903,7 @@ deriving instance Show LayoutDensity
 deriving instance Show ExtQuickBarMode
 deriving instance Show MobileToolbarPosition
 deriving instance Show IdleAutoSaveInterval
+deriving instance Show DeviceLayoutPrefs
 deriving instance Show DisplaySettings
 deriving instance Show UserExtensionPrefs
 deriving instance Show DocumentCursorPosition

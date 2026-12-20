@@ -131,7 +131,9 @@ import           TamaTsuzura.Client.Markdown
     , parseMarkdownLocated
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , EditorContentWidth(..)
     , EditorFontFamily(..)
     , EditorFontSize(..)
@@ -271,15 +273,15 @@ handleClientPreferencesLoaded env tzOff ds = do
         in  syncWritingStatsCache st
                 { tzOffsetMinutes = tzOff
                 , displaySettings = effectiveDs
-                , exportOptions   = effectiveDs.lastExportOptions
+                , exportOptions   = effectiveDs.device.lastExportOptions
                 , workspaceLoad   = st.workspaceLoad { displaySettingsResolved = True }
                 }
     stAfter <- get
     let effDs :: DisplaySettings
         effDs = stAfter.displaySettings
     io_ $ do
-        env.sendEditorCmd (CmdSetShowInvisibles effDs.showInvisibles)
-        env.sendEditorCmd (CmdSetEditorOptions effDs.showLineNumbers effDs.lineWrapping effDs.typewriterScroll)
+        env.sendEditorCmd (CmdSetShowInvisibles effDs.synced.showInvisibles)
+        env.sendEditorCmd (CmdSetEditorOptions effDs.synced.showLineNumbers effDs.synced.lineWrapping effDs.synced.typewriterScroll)
     when (isJust stAfter.selectedDocument && shouldRenderListPane stAfter) $
         ensureSidebarWorkspaceLoaded env
 
@@ -288,13 +290,13 @@ handleGuestDisplaySettingsLoaded :: DisplaySettings -> Effect () () ClientState 
 handleGuestDisplaySettingsLoaded guestDs =
     modify (\ st -> st { guestDisplaySettings = guestDs })
 
--- | 'SetSyncDisplaySettings' アクションを処理する: 端末共通表示設定 (11 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
+-- | 'SetSyncDisplaySettings' アクションを処理する: 端末共通表示設定 (12 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
 handleSetSyncDisplaySettings :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleSetSyncDisplaySettings env enabled = do
     st <- get
     when (not st.isLoggingOut && isNothing st.publicShareView) $ do
         let nextDs :: DisplaySettings
-            nextDs = st.displaySettings { syncDisplaySettings = enabled }
+            nextDs = st.displaySettings { device = st.displaySettings.device { syncDisplaySettings = enabled } }
         modify $ \ s -> s
             { displaySettings                = nextDs
             , prefsSync = s.prefsSync
@@ -653,7 +655,7 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
                 || st.quickPalette.commandPaletteOpen
     when (st.authSessionSeq == authSeq
             && st.draftCenter.idleAutoSaveSeq == idleSeq
-            && st.displaySettings.idleAutoSaveInterval /= IdleAutoSaveOff
+            && st.displaySettings.device.idleAutoSaveInterval /= IdleAutoSaveOff
             && isJust (currentUserProfile st)
             && not st.isLoggingOut
             && not (isSwrPending st)

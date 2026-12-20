@@ -1,34 +1,30 @@
-// IndexedDB schema, composite key helpers, and shared connection management.
+// IndexedDB schema (v9), staged oldVersion upgrades, composite key helpers, and shared connection management.
 
-const DB_NAME = "tamatsuzura";
-const DB_VERSION = 8;
-const DRAFTS_STORE = "drafts";
-const CACHED_DOCS_STORE = "cached_docs";
-const CACHED_DOC_BODIES_STORE = "cached_doc_bodies";
-const PENDING_SAVES_STORE = "pending_saves";
-const SYNC_CONFLICTS_STORE = "sync_conflicts";
-const AUTH_PROFILE_STORE = "auth_profile";
-const AUTH_PROFILE_KEY = "current";
-const USER_EXT_PREFS_STORE = "user_ext_prefs";
-const CURSOR_POSITIONS_STORE = "doc_cursor_positions";
-const DOC_VIEW_MODES_STORE = "doc_view_modes";
-const COMPOSITE_DOC_STORES = [
-  DRAFTS_STORE,
+import {
+  AUTH_PROFILE_KEY,
+  AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
+  CACHED_DOC_BODIES_STORE,
+  CACHED_TEMPLATES_STORE,
+  COMPOSITE_DOC_STORES,
+  CURSOR_POSITIONS_STORE,
+  CURSOR_SAVE_DEBOUNCE_MS,
+  DB_NAME,
+  DB_VERSION,
+  DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_VIEW_MODES_STORE,
+  DRAFTS_STORE,
+  GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
+  MAX_CACHED_DOCS_BYTES,
+  MAX_CACHED_DOCS_COUNT,
+  MAX_CURSOR_POSITIONS_COUNT,
+  MAX_DOC_VIEW_MODES_COUNT,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
-];
-const DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_display_settings";
-const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_settings";
-const MAX_CACHED_DOCS_COUNT = 200;
-const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
-const MAX_CURSOR_POSITIONS_COUNT = 500;
-const MAX_DOC_VIEW_MODES_COUNT = 500;
-const CURSOR_SAVE_DEBOUNCE_MS = 350;
-
-function isNonEmptyString(val) {
-  return typeof val === "string" && val.length > 0;
-}
+  USER_EXT_PREFS_STORE,
+  USER_LOCAL_STATE_STORE,
+  isNonEmptyString,
+} from "./constants.js";
 
 function compositeDocKey(ownerId, docId) {
   return String(ownerId) + "\0" + String(docId);
@@ -198,7 +194,17 @@ function normalizeCompositeStoreRecord(storeName, raw) {
   return raw.docId === docId ? raw : { ...raw, docId };
 }
 
-function upgradeTamatsuzuraDb(db, tx) {
+// Staged schema upgrade driven by `event.oldVersion`.
+// - `oldVersion < 8`: migrates legacy non-composite keyPath stores and splits inline `cached_docs` bodies.
+//   Skipped completely when upgrading from v8 -> v9+ so already-migrated databases avoid full cursor scans.
+// - `oldVersion < 9`: creates `cached_templates` & `user_local_state` stores and extracts `cachedTemplates`
+//   and `recentDocIds` out of existing `user_ext_prefs` records losslessly.
+function upgradeTamatsuzuraDb(db, tx, oldVersion = 0) {
+  const prevVersion =
+    typeof oldVersion === "number" && Number.isFinite(oldVersion) && oldVersion >= 0
+      ? oldVersion
+      : 0;
+
   let bodyStore = null;
   if (!db.objectStoreNames.contains(CACHED_DOC_BODIES_STORE)) {
     bodyStore = db.createObjectStore(CACHED_DOC_BODIES_STORE, { keyPath: ["ownerId", "docId"] });
@@ -209,6 +215,9 @@ function upgradeTamatsuzuraDb(db, tx) {
   for (const storeName of COMPOSITE_DOC_STORES) {
     if (!db.objectStoreNames.contains(storeName)) {
       db.createObjectStore(storeName, { keyPath: ["ownerId", "docId"] });
+      continue;
+    }
+    if (prevVersion >= 8) {
       continue;
     }
     const existingStore = tx ? tx.objectStore(storeName) : null;
@@ -265,17 +274,75 @@ function upgradeTamatsuzuraDb(db, tx) {
       };
     }
   }
+
   if (!db.objectStoreNames.contains(AUTH_PROFILE_STORE)) {
     db.createObjectStore(AUTH_PROFILE_STORE, { keyPath: "key" });
   }
-  if (!db.objectStoreNames.contains(USER_EXT_PREFS_STORE)) {
+
+  const hadUserExtPrefs = db.objectStoreNames.contains(USER_EXT_PREFS_STORE);
+  if (!hadUserExtPrefs) {
     db.createObjectStore(USER_EXT_PREFS_STORE, { keyPath: "ownerId" });
   }
+
+  let templatesStore = null;
+  if (!db.objectStoreNames.contains(CACHED_TEMPLATES_STORE)) {
+    templatesStore = db.createObjectStore(CACHED_TEMPLATES_STORE, { keyPath: "ownerId" });
+  } else if (tx) {
+    templatesStore = tx.objectStore(CACHED_TEMPLATES_STORE);
+  }
+
+  let localStateStore = null;
+  if (!db.objectStoreNames.contains(USER_LOCAL_STATE_STORE)) {
+    localStateStore = db.createObjectStore(USER_LOCAL_STATE_STORE, { keyPath: "ownerId" });
+  } else if (tx) {
+    localStateStore = tx.objectStore(USER_LOCAL_STATE_STORE);
+  }
+
   if (!db.objectStoreNames.contains(CURSOR_POSITIONS_STORE)) {
     db.createObjectStore(CURSOR_POSITIONS_STORE, { keyPath: ["ownerId", "docId"] });
   }
   if (!db.objectStoreNames.contains(DOC_VIEW_MODES_STORE)) {
     db.createObjectStore(DOC_VIEW_MODES_STORE, { keyPath: ["ownerId", "docId"] });
+  }
+
+  // Lossless v8 -> v9 migration: move high-churn `recentDocIds` into `user_local_state`
+  // and large `cachedTemplates` into `cached_templates`, stripping both fields from `user_ext_prefs`.
+  if (hadUserExtPrefs && prevVersion < 9 && tx) {
+    const prefsStore = tx.objectStore(USER_EXT_PREFS_STORE);
+    const nowIso = new Date().toISOString();
+    const cursorReq = prefsStore.openCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (!cursor) {
+        return;
+      }
+      const raw = cursor.value;
+      if (raw && typeof raw === "object" && !Array.isArray(raw) && isNonEmptyString(raw.ownerId)) {
+        const hasTemplatesField = Object.prototype.hasOwnProperty.call(raw, "cachedTemplates");
+        const hasRecentField = Object.prototype.hasOwnProperty.call(raw, "recentDocIds");
+        if (hasTemplatesField && Array.isArray(raw.cachedTemplates) && raw.cachedTemplates.length > 0 && templatesStore) {
+          templatesStore.put({
+            ownerId: raw.ownerId,
+            templates: raw.cachedTemplates,
+            updatedAt: nowIso,
+          });
+        }
+        if (hasRecentField && Array.isArray(raw.recentDocIds) && raw.recentDocIds.length > 0 && localStateStore) {
+          localStateStore.put({
+            ownerId: raw.ownerId,
+            recentDocIds: raw.recentDocIds,
+            updatedAt: nowIso,
+          });
+        }
+        if (hasTemplatesField || hasRecentField) {
+          const cleaned = { ...raw };
+          delete cleaned.cachedTemplates;
+          delete cleaned.recentDocIds;
+          prefsStore.put(cleaned);
+        }
+      }
+      cursor.continue();
+    };
   }
 }
 
@@ -308,7 +375,6 @@ function toCachedDocSummary(rec) {
     },
   };
 }
-
 
 let sharedDbPromise = null;
 let resolvedDb = null;
@@ -344,8 +410,12 @@ function openTamatsuzuraDb() {
       return;
     }
 
-    request.onupgradeneeded = () => {
-      upgradeTamatsuzuraDb(request.result, request.transaction);
+    request.onupgradeneeded = (event) => {
+      const oldVersion =
+        event && typeof event.oldVersion === "number" && Number.isFinite(event.oldVersion)
+          ? event.oldVersion
+          : 0;
+      upgradeTamatsuzuraDb(request.result, request.transaction, oldVersion);
     };
 
     request.onsuccess = () => {
@@ -393,6 +463,7 @@ export {
   AUTH_PROFILE_STORE,
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
+  CACHED_TEMPLATES_STORE,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
@@ -409,6 +480,7 @@ export {
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
+  USER_LOCAL_STATE_STORE,
   compositeDocKey,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,

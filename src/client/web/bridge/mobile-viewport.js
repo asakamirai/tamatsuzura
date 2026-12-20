@@ -17,6 +17,7 @@ import {
   syncVerticalWheelListener,
   updateThemeColorMeta,
 } from "./layout-scroll.js";
+import { getBridge, setBridge } from "./namespace.js";
 import {
   computeRovingTabIndex,
   computeTreeKeyboardAction,
@@ -605,10 +606,10 @@ function initMobileViewportAndFocusBridge() {
       });
     };
 
-    globalThis.__tamatsuzuraModalFocus = {
+    setBridge("modalFocus", {
       isTouchTextFocusSuppressed: isTouchModalTextFocusSuppressed,
       isLastInteractionTouch: () => lastInteractionKind === "touch",
-    };
+    });
 
     document.addEventListener(
       "pointerdown",
@@ -785,13 +786,16 @@ function initMobileViewportAndFocusBridge() {
                   if (tablist.classList && tablist.classList.contains("tt-palette-tabs")) {
                     // Keep keyboard focus on the newly activated palette tab instead of letting
                     // CmdFocusCommandPaletteInput pull focus back into the search input.
-                    globalThis.__ttSuppressNextPaletteInputFocus = true;
-                    if (typeof requestAnimationFrame === "function") {
-                      requestAnimationFrame(() =>
-                        requestAnimationFrame(() => {
-                          globalThis.__ttSuppressNextPaletteInputFocus = false;
-                        })
-                      );
+                    const uiBridge = getBridge("ui");
+                    if (uiBridge) {
+                      uiBridge.suppressNextPaletteInputFocus = true;
+                      if (typeof requestAnimationFrame === "function") {
+                        requestAnimationFrame(() =>
+                          requestAnimationFrame(() => {
+                            uiBridge.suppressNextPaletteInputFocus = false;
+                          })
+                        );
+                      }
                     }
                   }
                   targetTab.click();
@@ -1068,8 +1072,9 @@ function initMobileViewportAndFocusBridge() {
       }
       const target = event.target;
       if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
-        if (globalThis.__tamatsuzuraToast) {
-          globalThis.__tamatsuzuraToast.pauseCurrent();
+        const toast = getBridge("toast");
+        if (toast) {
+          toast.pauseCurrent();
         }
       }
     });
@@ -1084,8 +1089,9 @@ function initMobileViewportAndFocusBridge() {
         const stillInside = Boolean(
           related && typeof related.closest === "function" && related.closest(".tt-toast")
         );
-        if (!stillInside && !isToastFocused(document) && globalThis.__tamatsuzuraToast) {
-          globalThis.__tamatsuzuraToast.resumeCurrent();
+        const toast = getBridge("toast");
+        if (!stillInside && !isToastFocused(document) && toast) {
+          toast.resumeCurrent();
         }
       }
     });
@@ -1093,8 +1099,9 @@ function initMobileViewportAndFocusBridge() {
     document.addEventListener("focusin", (event) => {
       const target = event.target;
       if (target && typeof target.closest === "function" && target.closest(".tt-toast")) {
-        if (globalThis.__tamatsuzuraToast) {
-          globalThis.__tamatsuzuraToast.pauseCurrent();
+        const toast = getBridge("toast");
+        if (toast) {
+          toast.pauseCurrent();
         }
       }
     });
@@ -1106,8 +1113,9 @@ function initMobileViewportAndFocusBridge() {
         const stillInside = Boolean(
           related && typeof related.closest === "function" && related.closest(".tt-toast")
         );
-        if (!stillInside && !isToastHovered(document) && globalThis.__tamatsuzuraToast) {
-          globalThis.__tamatsuzuraToast.resumeCurrent();
+        const toast = getBridge("toast");
+        if (!stillInside && !isToastHovered(document) && toast) {
+          toast.resumeCurrent();
         }
       }
     });

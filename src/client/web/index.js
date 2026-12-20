@@ -1,6 +1,11 @@
 import {
   clearAppShellCacheAndServiceWorkers,
   flushPendingDraftsBestEffort,
+  getBridge,
+  getConfigValue,
+  getLifecycleCoordinator,
+  setBridge,
+  setConfigValue,
   startBootPrefetch,
 } from "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
@@ -15,9 +20,7 @@ function loadEditorBridgeModule() {
 // per-document deep-link URLs (/documents/<docId> or /editor/documents/<docId>)
 // always load Wasm and register the Service Worker from the true app root.
 const APP_BASE_URL = new URL("./", import.meta.url);
-if (typeof globalThis !== "undefined") {
-  globalThis.__TAMATSUZURA_DERIVED_APP_BASE__ = APP_BASE_URL.pathname;
-}
+setConfigValue("derivedAppBase", APP_BASE_URL.pathname);
 
 const DEFAULT_BOOT_TIMEOUT_MS = 60000;
 const FATAL_WASM_MESSAGE_PATTERN =
@@ -27,8 +30,9 @@ function resolveBootTimeoutMs(overrideMs) {
   if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) {
     return overrideMs;
   }
-  const globalOverride =
-    typeof globalThis !== "undefined" ? Number(globalThis.__TAMATSUZURA_BOOT_TIMEOUT_MS__) : NaN;
+  const globalOverride = Number(
+    getConfigValue("bootTimeoutMs", "__TAMATSUZURA_BOOT_TIMEOUT_MS__")
+  );
   if (Number.isFinite(globalOverride) && globalOverride > 0) {
     return globalOverride;
   }
@@ -218,13 +222,10 @@ function renderRecoveryUi(error, options = {}) {
       ? options.clearCacheFn
       : () => clearAppShellCacheAndServiceWorkers({ baseDirUrl: APP_BASE_URL });
   const disableUnloadGuard = () => {
-    if (
-      typeof globalThis !== "undefined" &&
-      globalThis.__tamatsuzuraStorage &&
-      typeof globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard === "function"
-    ) {
+    const storageBridge = getBridge("storage");
+    if (storageBridge && typeof storageBridge.setBeforeUnloadGuard === "function") {
       try {
-        globalThis.__tamatsuzuraStorage.setBeforeUnloadGuard(false);
+        storageBridge.setBeforeUnloadGuard(false);
       } catch (_err) {
         // Non-fatal during recovery reload
       }
@@ -258,8 +259,7 @@ function renderRecoveryUi(error, options = {}) {
   statusLine.setAttribute("role", "status");
 
   const flushPendingDraftsBeforeReload = async () => {
-    const storageBridge =
-      typeof globalThis !== "undefined" ? globalThis.__tamatsuzuraStorage : null;
+    const storageBridge = getBridge("storage");
     if (typeof flushPendingDraftsBestEffort === "function") {
       await flushPendingDraftsBestEffort(storageBridge);
     } else if (storageBridge && typeof storageBridge.flushPending === "function") {
@@ -585,11 +585,8 @@ function showSwUpdateBanner(waitingWorker, onRequestUpdate) {
   reloadBtn.className = "tt-btn tt-btn-primary tt-btn-xs";
   reloadBtn.textContent = msgs.swUpdateNow;
   reloadBtn.addEventListener("click", () => {
-    const hasUnsavedWork = Boolean(
-      typeof globalThis !== "undefined" &&
-        globalThis.__tamatsuzuraStorage &&
-        globalThis.__tamatsuzuraStorage.shouldGuardUnload
-    );
+    const storageBridge = getBridge("storage");
+    const hasUnsavedWork = Boolean(storageBridge && storageBridge.shouldGuardUnload);
     if (
       hasUnsavedWork &&
       typeof window !== "undefined" &&
@@ -962,12 +959,10 @@ async function registerServiceWorker() {
       },
     });
 
-    if (typeof globalThis !== "undefined") {
-      globalThis.__tamatsuzuraSw = {
-        getRegistration: () => registration,
-        presentWaitingUpdate: () => presentWaitingUpdate(),
-      };
-    }
+    setBridge("sw", {
+      getRegistration: () => registration,
+      presentWaitingUpdate: () => presentWaitingUpdate(),
+    });
 
     // Periodic & foreground-resume update check so long-lived mobile PWA tabs detect new releases.
     const UPDATE_MIN_INTERVAL_MS = 5 * 60 * 1000;
@@ -985,15 +980,10 @@ async function registerServiceWorker() {
       lastUpdateCheckAt = now;
       registration.update().catch(() => {});
     };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") {
-          checkForSwUpdate();
-        }
-      });
-    }
-    if (typeof window !== "undefined") {
-      window.addEventListener("online", checkForSwUpdate);
+    const lifecycle = getLifecycleCoordinator();
+    lifecycle.onVisible(checkForSwUpdate, 40);
+    lifecycle.onOnline(checkForSwUpdate, 40);
+    if (typeof window !== "undefined" && typeof window.setInterval === "function") {
       window.setInterval(checkForSwUpdate, UPDATE_POLL_INTERVAL_MS);
     }
 

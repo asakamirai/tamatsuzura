@@ -13,6 +13,21 @@ import {
   mapRangesAfterLinePrefixChanges,
 } from "../markdown-edit.js";
 import { buildInvisiblesExt } from "./extensions.js";
+import { getBridge } from "../bridge/namespace.js";
+import { TamaTsuzuraUiBridge } from "../bridge/ui-bridge.js";
+
+let fallbackUiBridge = null;
+
+function resolveUiBridge() {
+  const registered = getBridge("ui");
+  if (registered) {
+    return registered;
+  }
+  if (!fallbackUiBridge) {
+    fallbackUiBridge = new TamaTsuzuraUiBridge();
+  }
+  return fallbackUiBridge;
+}
 
 export const commandDispatchMethods = {
   dispatchCommand(commandJson) {
@@ -113,12 +128,7 @@ export const commandDispatchMethods = {
         break;
       case "focus":
         this.cancelPendingFocusRetry();
-        if (
-          cmd.fromModal &&
-          globalThis.__tamatsuzuraModalFocus &&
-          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
-          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
-        ) {
+        if (cmd.fromModal && resolveUiBridge().isTouchTextFocusSuppressed()) {
           break;
         }
         if (this.view) {
@@ -152,136 +162,19 @@ export const commandDispatchMethods = {
         }
         break;
       case "focusSearchInput":
-        if (typeof document !== "undefined") {
-          const tryFocus = (remainingAttempts) => {
-            const el = document.getElementById("tt-search-query-input");
-            if (el && typeof el.focus === "function") {
-              el.focus();
-              if (typeof el.select === "function") {
-                el.select();
-              }
-              return;
-            }
-            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
-              requestAnimationFrame(() => tryFocus(remainingAttempts - 1));
-            }
-          };
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => tryFocus(2));
-          } else {
-            tryFocus(0);
-          }
-        }
+        resolveUiBridge().focusSearchInput();
         break;
       case "scrollActivePaletteOption":
-        if (typeof document !== "undefined") {
-          const scrollActive = () => {
-            const activeEl = document.querySelector('#tt-command-palette-listbox [role="option"][aria-selected="true"]');
-            if (activeEl && typeof activeEl.scrollIntoView === "function") {
-              activeEl.scrollIntoView({ block: "nearest" });
-            }
-          };
-          // Wait two animation frames so Miso's async VDOM patch lands aria-selected="true" before scrolling.
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => requestAnimationFrame(scrollActive));
-          } else {
-            scrollActive();
-          }
-        }
+        resolveUiBridge().scrollActivePaletteOption();
         break;
       case "printWindow":
-        if (typeof window !== "undefined" && typeof window.print === "function") {
-          const runPrint = () => {
-            try {
-              window.print();
-            } catch (_printErr) {
-              // Ignore print failures in restricted embedded frames
-            }
-          };
-          // Wait two animation frames so Miso paints the closed palette modal before blocking window.print().
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => requestAnimationFrame(runPrint));
-          } else {
-            runPrint();
-          }
-        }
+        resolveUiBridge().printWindow();
         break;
       case "focusCommandPaletteInput":
-        if (globalThis.__ttSuppressNextPaletteInputFocus) {
-          globalThis.__ttSuppressNextPaletteInputFocus = false;
-          break;
-        }
-        if (
-          globalThis.__tamatsuzuraModalFocus &&
-          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
-          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
-        ) {
-          break;
-        }
-        if (typeof document !== "undefined") {
-          const tryFocusPalette = (remainingAttempts) => {
-            const el = document.getElementById("tt-command-palette-input");
-            if (el && typeof el.focus === "function") {
-              el.focus();
-              if (typeof el.setSelectionRange === "function" && typeof el.value === "string") {
-                const endPos = el.value.length;
-                try {
-                  el.setSelectionRange(endPos, endPos);
-                } catch {
-                  // Ignore if browser rejects setSelectionRange on this input type.
-                }
-              }
-              return;
-            }
-            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
-              requestAnimationFrame(() => tryFocusPalette(remainingAttempts - 1));
-            }
-          };
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => tryFocusPalette(2));
-          } else {
-            tryFocusPalette(0);
-          }
-        }
+        resolveUiBridge().focusCommandPaletteInput();
         break;
       case "focusMacroRepeatInput":
-        if (
-          globalThis.__tamatsuzuraModalFocus &&
-          typeof globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed === "function" &&
-          globalThis.__tamatsuzuraModalFocus.isTouchTextFocusSuppressed()
-        ) {
-          break;
-        }
-        if (typeof document !== "undefined") {
-          const tryFocusMacroRepeat = (remainingAttempts) => {
-            const inputEl = document.getElementById("tt-macro-repeat-count-input");
-            if (inputEl && !inputEl.disabled && typeof inputEl.focus === "function") {
-              inputEl.focus();
-              if (typeof inputEl.select === "function") {
-                inputEl.select();
-              }
-              return;
-            }
-            const runBtn = document.getElementById("tt-macro-repeat-run-btn");
-            if (runBtn && !runBtn.disabled && typeof runBtn.focus === "function") {
-              runBtn.focus();
-              return;
-            }
-            const untilEndEl = document.getElementById("tt-macro-repeat-until-end");
-            if (untilEndEl && !untilEndEl.disabled && typeof untilEndEl.focus === "function") {
-              untilEndEl.focus();
-              return;
-            }
-            if (remainingAttempts > 0 && typeof requestAnimationFrame === "function") {
-              requestAnimationFrame(() => tryFocusMacroRepeat(remainingAttempts - 1));
-            }
-          };
-          if (typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => tryFocusMacroRepeat(2));
-          } else {
-            tryFocusMacroRepeat(0);
-          }
-        }
+        resolveUiBridge().focusMacroRepeatInput();
         break;
       case "insertMarkdownSnippet":
         if (this.view && !this.currentReadOnly) {
@@ -522,107 +415,13 @@ export const commandDispatchMethods = {
         } else {
           this.pendingJumpLine = { line: cmd.line, focus: Boolean(cmd.focus) };
         }
-        if (typeof document !== "undefined") {
-          const targetLine = Number.isFinite(cmd.line) ? Math.max(1, Math.floor(cmd.line)) : 1;
-          const scrollPreviewLine = () => {
-            this.previewScrollRafOuter = 0;
-            this.previewScrollRafInner = 0;
-            const blocks = document.querySelectorAll(".tt-preview-pane .tt-md-preview [data-source-line]");
-            if (!blocks || blocks.length === 0) {
-              return;
-            }
-            let bestBlock = blocks[0];
-            for (const el of blocks) {
-              const rawStart = Number.parseInt(el.getAttribute("data-source-line") || "", 10);
-              if (Number.isFinite(rawStart) && rawStart <= targetLine) {
-                bestBlock = el;
-              } else if (Number.isFinite(rawStart) && rawStart > targetLine) {
-                break;
-              }
-            }
-            if (bestBlock && typeof bestBlock.scrollIntoView === "function") {
-              if (
-                globalThis.__tamatsuzuraPreviewBridge &&
-                typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function"
-              ) {
-                globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
-              }
-              bestBlock.scrollIntoView({ block: "center", inline: "nearest" });
-            }
-          };
-          if (typeof cancelAnimationFrame === "function") {
-            if (this.previewScrollRafOuter) {
-              cancelAnimationFrame(this.previewScrollRafOuter);
-              this.previewScrollRafOuter = 0;
-            }
-            if (this.previewScrollRafInner) {
-              cancelAnimationFrame(this.previewScrollRafInner);
-              this.previewScrollRafInner = 0;
-            }
-          }
-          if (typeof requestAnimationFrame === "function") {
-            this.previewScrollRafOuter = requestAnimationFrame(() => {
-              this.previewScrollRafOuter = 0;
-              this.previewScrollRafInner = requestAnimationFrame(scrollPreviewLine);
-            });
-          } else {
-            scrollPreviewLine();
-          }
-        }
+        resolveUiBridge().scrollPreviewToLine(cmd.line);
         break;
-      case "scrollPreviewToAnchor": {
-        if (typeof cancelAnimationFrame === "function") {
-          if (this.previewScrollRafOuter) {
-            cancelAnimationFrame(this.previewScrollRafOuter);
-            this.previewScrollRafOuter = 0;
-          }
-          if (this.previewScrollRafInner) {
-            cancelAnimationFrame(this.previewScrollRafInner);
-            this.previewScrollRafInner = 0;
-          }
-        }
-        if (
-          typeof cmd.anchorId === "string" &&
-          cmd.anchorId.length > 0 &&
-          globalThis.__tamatsuzuraPreviewBridge &&
-          typeof globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor === "function"
-        ) {
-          if (typeof globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync === "function") {
-            globalThis.__tamatsuzuraPreviewBridge.suppressScrollSync(250);
-          }
-          globalThis.__tamatsuzuraPreviewBridge.scrollToAnchor(cmd.anchorId);
-        }
+      case "scrollPreviewToAnchor":
+        resolveUiBridge().scrollPreviewToAnchor(cmd.anchorId);
         break;
-      }
       case "scrollActivePreviewMatch":
-        if (typeof document !== "undefined") {
-          const scrollMatch = () => {
-            this.previewScrollRafOuter = 0;
-            this.previewScrollRafInner = 0;
-            const activeMark = document.querySelector('.tt-preview-pane [data-preview-match-active="true"]');
-            if (activeMark && typeof activeMark.scrollIntoView === "function") {
-              activeMark.scrollIntoView({ block: "center", inline: "center" });
-            }
-          };
-          if (typeof cancelAnimationFrame === "function") {
-            if (this.previewScrollRafOuter) {
-              cancelAnimationFrame(this.previewScrollRafOuter);
-              this.previewScrollRafOuter = 0;
-            }
-            if (this.previewScrollRafInner) {
-              cancelAnimationFrame(this.previewScrollRafInner);
-              this.previewScrollRafInner = 0;
-            }
-          }
-          if (typeof requestAnimationFrame === "function") {
-            this.previewScrollRafOuter = requestAnimationFrame(() => {
-              this.previewScrollRafOuter = 0;
-              this.previewScrollRafInner = requestAnimationFrame(scrollMatch);
-            });
-          } else {
-            scrollMatch();
-          }
-        }
+        resolveUiBridge().scrollActivePreviewMatch();
         break;
       default:
         console.warn("[tamatsuzura] Unknown editor command:", cmd.type);

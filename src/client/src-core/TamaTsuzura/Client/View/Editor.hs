@@ -109,7 +109,9 @@ import           TamaTsuzura.Client.Markdown
     , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( DisplaySettings(..)
+    ( DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
+    , SyncedDisplaySettings(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , PreviewWritingDirection(..)
@@ -275,7 +277,7 @@ viewActiveEditor msgs state doc
     canShowMd = canShowMarkdownHelper state readOnly
 
     showMdHelper :: Bool
-    showMdHelper = canShowMd && not state.displaySettings.mdHelperCollapsed
+    showMdHelper = canShowMd && not state.displaySettings.device.mdHelperCollapsed
 
     shellClass :: Text
     shellClass
@@ -284,7 +286,7 @@ viewActiveEditor msgs state doc
         | otherwise                           = "tt-editor-shell"
 
     bottomSideClass :: Text
-    bottomSideClass = case state.displaySettings.mobileToolbarPosition of
+    bottomSideClass = case state.displaySettings.device.mobileToolbarPosition of
         ToolbarBottomLeft -> "tt-editor-shell-bottom-left"
         _                 -> "tt-editor-shell-bottom-right"
 
@@ -300,7 +302,7 @@ viewActiveEditor msgs state doc
     dockClass = Txt.unwords $
         [ "tt-editor-bottom-dock" ]
             <> [ "tt-editor-bottom-dock-has-md-helper" | showMdHelper ]
-            <> [ "tt-editor-bottom-dock-md-collapsed" | canShowMd && state.displaySettings.mdHelperCollapsed ]
+            <> [ "tt-editor-bottom-dock-md-collapsed" | canShowMd && state.displaySettings.device.mdHelperCollapsed ]
 
     readOnlyBanner :: View () () ClientState ClientAction
     readOnlyBanner
@@ -796,7 +798,7 @@ viewEditorToolbar msgs state doc
     mdHelperToggleButton
         | canShowMarkdownHelper state readOnly =
             let isExpanded :: Bool
-                isExpanded = not state.displaySettings.mdHelperCollapsed
+                isExpanded = not state.displaySettings.device.mdHelperCollapsed
 
                 ariaLabelText :: Text
                 ariaLabelText =
@@ -981,7 +983,7 @@ viewEditorToolbar msgs state doc
                       , HP.title_ (ms scrollSyncLabel)
                       , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
                       , textProp "data-keep-editor-focus" "true"
-                      , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.scrollSyncEnabled))
+                      , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.synced.scrollSyncEnabled))
                       ] <> disabledAttr isVerticalPreview
                     )
                     [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
@@ -990,7 +992,7 @@ viewEditorToolbar msgs state doc
       where
         isVerticalPreview :: Bool
         isVerticalPreview =
-            state.displaySettings.previewWritingDirection == WritingVertical
+            state.displaySettings.synced.previewWritingDirection == WritingVertical
 
         nextWritingDir :: PreviewWritingDirection
         nextWritingDir =
@@ -1004,7 +1006,7 @@ viewEditorToolbar msgs state doc
 
         syncEffectivelyActive :: Bool
         syncEffectivelyActive =
-            state.displaySettings.scrollSyncEnabled && not isVerticalPreview
+            state.displaySettings.synced.scrollSyncEnabled && not isVerticalPreview
 
         scrollSyncLabel :: Text
         scrollSyncLabel =
@@ -1873,7 +1875,7 @@ viewEditorWorkspace msgs state =
     splitResizerSlot
         | state.editorViewMode == ModeSplit =
             let ratioTxt :: Text
-                ratioTxt = Txt.pack (show state.displaySettings.splitRatioPercent)
+                ratioTxt = Txt.pack (show state.displaySettings.device.splitRatioPercent)
             in  H.div_
                     [ HP.class_ "tt-split-resizer tt-desktop-only"
                     , HP.role_ "separator"
@@ -1962,7 +1964,7 @@ viewEditorWorkspace msgs state =
                             }
                         isVerticalPreview :: Bool
                         isVerticalPreview =
-                            state.displaySettings.previewWritingDirection == WritingVertical
+                            state.displaySettings.synced.previewWritingDirection == WritingVertical
                         mPreviewSearch :: Maybe PreviewSearchSpec
                         mPreviewSearch
                             | state.editorViewMode == ModePreview
@@ -2004,7 +2006,7 @@ viewEditorWorkspace msgs state =
                         previewOpts = defaultMarkdownPreviewOptions
                             { mpoCodeCopy         = Just codeCopyCfg
                             , mpoUseTcy           = isVerticalPreview
-                            , mpoGfmBreaks        = state.displaySettings.markdownGfmBreaks
+                            , mpoGfmBreaks        = state.displaySettings.device.markdownGfmBreaks
                             , mpoSearchSpec       = mPreviewSearch
                             , mpoTaskToggle       = if canToggleTask then Just taskToggleCfg else Nothing
                             , mpoAllHeadings      = cachedHeadings
@@ -2474,7 +2476,7 @@ viewWritingStatsPopover msgs state
     wStats = state.writingStats.cachedWritingStats
 
     speedCpm :: Int
-    speedCpm = sanitizeReadingSpeedCpm state.displaySettings.readingSpeedCpm
+    speedCpm = sanitizeReadingSpeedCpm state.displaySettings.device.readingSpeedCpm
 
     mGoal :: Maybe Int
     mGoal = currentDocWritingGoal state

@@ -173,7 +173,9 @@ import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
+    , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , defaultDeviceLayoutPrefs
     , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineBodySearchResult(..)
@@ -186,15 +188,19 @@ import           TamaTsuzura.Client.OfflineSync
     , buildSyncCreateRequest
     , buildSyncUpdateRequest
     , collectCachedTagCountsByStatus
+    , decodeCachedTemplatesJson
     , decodeOfflineBodySearchJson
     , decodePendingSyncSaveListJson
     , decodeTabSyncEventJson
     , decodeUserExtensionPrefsJson
+    , decodeUserLocalStateJson
     , defaultDisplaySettings
     , defaultUserExtensionPrefs
+    , encodeCachedTemplatesJson
     , encodePendingSyncSaveJson
     , encodeTabSyncEventJson
     , encodeUserExtensionPrefsJson
+    , encodeUserLocalStateJson
     , enqueuePendingSave
     , filterCachedDocumentsByFilter
     , filterCachedDocumentsWithFilter
@@ -1236,7 +1242,7 @@ spec = do
             stBase <- mkAuthenticatedState
             let stAutoWide :: ClientState
                 stAutoWide = stBase
-                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    { displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityAuto } }
                     , isNarrowViewport  = False
                     , isCompactViewport = False
                     }
@@ -1252,19 +1258,19 @@ spec = do
                     }
                 stCompactNarrow :: ClientState
                 stCompactNarrow = stAutoWide
-                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityCompact }
+                    { displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } }
                     , isNarrowViewport  = True
                     , isCompactViewport = False
                     }
                 stCompactWide :: ClientState
                 stCompactWide = stAutoWide
-                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityCompact }
+                    { displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityCompact } }
                     , isNarrowViewport  = False
                     , isCompactViewport = False
                     }
                 stStandardCompact :: ClientState
                 stStandardCompact = stAutoCompact
-                    { displaySettings = defaultDisplaySettings { layoutDensity = DensityStandard }
+                    { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityStandard } }
                     }
 
             -- M61: default-collapsed uniformly across all viewports & layout densities
@@ -1348,7 +1354,7 @@ spec = do
             fp     <- expectRight (mkFolderPath "work")
             let stNarrowCompact :: ClientState
                 stNarrowCompact = stBase
-                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    { displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityAuto } }
                     , isNarrowViewport  = True
                     , isCompactViewport = True
                     , documentSummaries = [toDocumentSummary doc]
@@ -1393,7 +1399,7 @@ spec = do
 
             let stStandard :: ClientState
                 stStandard = stNarrowCompact
-                    { displaySettings = defaultDisplaySettings { layoutDensity = DensityStandard }
+                    { displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityStandard } }
                     }
                 htmlStandard :: Text
                 htmlStandard = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStandard (viewClient jaMessages stStandard)))
@@ -2228,7 +2234,7 @@ spec = do
             tg     <- expectRight (mkTag "重要")
             let stDesktopDefault :: ClientState
                 stDesktopDefault = stAuth
-                    { displaySettings   = defaultDisplaySettings { layoutDensity = DensityAuto }
+                    { displaySettings   = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { layoutDensity = DensityAuto } }
                     , isNarrowViewport  = False
                     , isCompactViewport = False
                     , documentSummaries = [toDocumentSummary doc]
@@ -3252,30 +3258,28 @@ spec = do
             stFromCmd.quickPalette.commandPaletteOpen `shouldBe` True
             stFromCmd.quickPalette.commandPaletteQuery `shouldBe` ":"
 
-        it "persists device-local recentDocIds in IndexedDB without marking prefsDirty or pushing to M54 server prefs" $ do
+        it "persists device-local recentDocIds in dedicated user_local_state store without rewriting user_ext_prefs, marking prefsDirty, or pushing to M54 server prefs" $ do
             baseSt <- mkAuthenticatedState
             uidAlice <- mkSampleUserId "user-alice"
             doc1 <- mkSampleDocument "doc-mru-1" "文書1"
             doc2 <- mkSampleDocument "doc-mru-2" "文書2"
             doc3 <- mkSampleDocument "doc-mru-3" "文書3"
-            -- JSON roundtrip & backward-compatible decode without recentDocIds
-            let prefsWithMru :: UserExtensionPrefs
-                prefsWithMru = defaultUserExtensionPrefs { savedRecentDocIds = [doc2.id, doc1.id] }
+            -- JSON roundtrip via unified FFI envelope & empty/null fallback
+            let encodedLocal :: Text
+                encodedLocal = encodeUserLocalStateJson uidAlice [doc2.id, doc1.id]
                 wrappedMru :: Text
-                wrappedMru = "{\"ok\":true,\"prefs\":" <> encodeUserExtensionPrefsJson uidAlice prefsWithMru <> "}"
-            decodeUserExtensionPrefsJson wrappedMru
-                `shouldBe` Right (Just prefsWithMru)
-            -- Old JSON lacking recentDocIds decodes cleanly with []
-            let legacyJson :: Text
-                legacyJson = "{\"ok\":true,\"prefs\":{\"enabledIds\":[],\"commandParams\":{},\"customShortcuts\":{},\"writingGoals\":{},\"prefsVersion\":1,\"prefsDirty\":false}}"
-            fmap (fmap (.savedRecentDocIds)) (decodeUserExtensionPrefsJson legacyJson)
-                `shouldBe` Right (Just [])
+                wrappedMru = "{\"ok\":true,\"data\":" <> encodedLocal <> "}"
+            decodeUserLocalStateJson wrappedMru
+                `shouldBe` Right [doc2.id, doc1.id]
+            decodeUserLocalStateJson "{\"ok\":true,\"data\":null}"
+                `shouldBe` Right []
             -- sanitizeRecentDocIds deduplicates and caps at maxRecentDocuments (32)
             manyIds <- traverse (\ i -> expectRight (mkDocumentId ("doc-cap-" <> Txt.pack (show i)))) [1 .. 40 :: Int]
             length (sanitizeRecentDocIds (doc1.id : doc1.id : manyIds)) `shouldBe` maxRecentDocuments
 
-            -- Live MVU persistence: selecting a doc persists recentDocIds to IndexedDB without prefsDirty or PUT /api/auth/preferences
+            -- Live MVU persistence: selecting a doc writes ONLY putRecentDocIds (zero putUserExtensionPrefs, prefsDirty=False, zero PUT /preferences)
             savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
+            savedRecentRef <- newIORef ([] :: [(UserId, [DocumentId])])
             (envBase, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if "/api/documents/" `Txt.isInfixOf` req.url
                     then pure (Right (mkHttpResponse 200 (encodeStrict doc2)))
@@ -3284,6 +3288,7 @@ spec = do
                 env = envBase
                     { offlineStore = envBase.offlineStore
                         { putUserExtensionPrefs = \ u p -> modifyIORef' savedPrefsRef (<> [(u, p)])
+                        , putRecentDocIds       = \ u ids -> modifyIORef' savedRecentRef (<> [(u, ids)])
                         }
                     }
                 stReady :: ClientState
@@ -3293,36 +3298,36 @@ spec = do
                         , prefsLocalLoading = False
                         , prefsDirty        = False
                         }
-                    , quickPalette = setRecentDocIds [doc1.id] baseSt.quickPalette
+                    , quickPalette = (setRecentDocIds [doc1.id] baseSt.quickPalette) { localRecentLoaded = True }
                     }
             (stAfterOpen, _) <- runActionQueue env [RequestOpenDocument doc2.id] stReady
             stAfterOpen.quickPalette.recentDocIds `shouldBe` [doc2.id, doc1.id]
             stAfterOpen.prefsSync.prefsDirty `shouldBe` False
-            savedPairs <- readIORef savedPrefsRef
-            length savedPairs `shouldSatisfy` (>= 1)
-            take 1 (map (\ (_, p) -> p.savedRecentDocIds) (reverse savedPairs)) `shouldBe` [[doc2.id, doc1.id]]
+            readIORef savedPrefsRef `shouldReturn` []
+            savedRecent <- readIORef savedRecentRef
+            take 1 (map snd (reverse savedRecent)) `shouldBe` [[doc2.id, doc1.id]]
             reqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && "/preferences" `Txt.isInfixOf` r.url) reqs `shouldBe` False
 
-            -- Reload via UserExtensionPrefsLoaded merges early-boot recentDocIds ahead of stored ones
-            writeIORef savedPrefsRef []
+            -- Reload via RecentDocIdsLoaded merges early-boot recentDocIds ahead of stored ones
+            writeIORef savedRecentRef []
             let stBoot :: ClientState
                 stBoot = baseSt
                     { prefsSync = baseSt.prefsSync
                         { prefsLocalLoaded  = False
                         , prefsLocalLoading = True
                         }
-                    , quickPalette = setRecentDocIds [doc3.id] baseSt.quickPalette
+                    , quickPalette = (setRecentDocIds [doc3.id] baseSt.quickPalette) { localRecentLoaded = False }
                     }
-                storedPrefs :: UserExtensionPrefs
-                storedPrefs = defaultUserExtensionPrefs { savedRecentDocIds = [doc2.id, doc1.id] }
             (stReloaded, _) <- runActionQueue env
-                [ UserExtensionPrefsLoaded stBoot.authSessionSeq stBoot.prefsSync.userPrefsMutationSeq uidAlice (Right (Just storedPrefs)) ]
+                [ RecentDocIdsLoaded stBoot.authSessionSeq uidAlice (Right [doc2.id, doc1.id]) ]
                 stBoot
             stReloaded.quickPalette.recentDocIds `shouldBe` [doc3.id, doc2.id, doc1.id]
+            stReloaded.quickPalette.localRecentLoaded `shouldBe` True
             stReloaded.prefsSync.prefsDirty `shouldBe` False
-            bootSaved <- readIORef savedPrefsRef
-            map (\ (_, p) -> p.savedRecentDocIds) bootSaved `shouldBe` [[doc3.id, doc2.id, doc1.id]]
+            readIORef savedPrefsRef `shouldReturn` []
+            bootSaved <- readIORef savedRecentRef
+            map snd bootSaved `shouldBe` [[doc3.id, doc2.id, doc1.id]]
 
         it "guards Quick Switcher in-flight clear/mode-switch, offline/deleted doc resurrection, and mobile @ heading confirmation" $ do
             baseSt <- mkAuthenticatedState
@@ -3804,7 +3809,7 @@ spec = do
 
 
     describe "M66 Phase 3: Document templates CRUD, offline cache, variable expansion, dirty nav guard, and Command Palette" $ do
-        it "builds /api/templates requests and roundtrips cachedTemplates in UserExtensionPrefs JSON safely" $ do
+        it "builds /api/templates requests and roundtrips cached_templates JSON safely" $ do
             csrf <- mkSampleCsrfToken
             uid <- mkSampleUserId "user-tpl-prefs"
             tid <- expectRight (mkTemplateId "tpl-pref-1")
@@ -3843,23 +3848,22 @@ spec = do
             updateHttp.method `shouldBe` MethodPut
             updateHttp.url `shouldBe` "/api/templates/tpl-pref-1"
 
-            let prefsIn :: UserExtensionPrefs
-                prefsIn = defaultUserExtensionPrefs { cachedTemplates = [sampleTpl] }
-                rawJson :: Text
-                rawJson = encodeUserExtensionPrefsJson uid prefsIn
-                wrapped :: Text
-                wrapped = "{\"ok\":true,\"prefs\":" <> rawJson <> "}"
-            decoded <- expectRight (decodeUserExtensionPrefsJson wrapped)
-            fmap (.cachedTemplates) decoded `shouldBe` Just [sampleTpl]
+            let encodedPayload :: Text
+                encodedPayload = encodeCachedTemplatesJson uid [sampleTpl]
+            encodedPayload `shouldSatisfy` Txt.isInfixOf "\"ownerId\":\"user-tpl-prefs\""
+            let wrapped :: Text
+                wrapped = "{\"ok\":true,\"data\":[" <> TxtEnc.decodeUtf8Lenient (encodeStrict sampleTpl) <> "]}"
+            decoded <- expectRight (decodeCachedTemplatesJson wrapped)
+            decoded `shouldBe` [sampleTpl]
 
-            -- Malformed cached template item is skipped without corrupting valid ones or other prefs
+            -- Malformed cached template item is skipped without corrupting valid ones
             let brokenWrapped :: Text
                 brokenWrapped =
-                    "{\"ok\":true,\"prefs\":{\"enabledExtensions\":[\"markdown-formatter\"],\"cachedTemplates\":[{\"bad\":1},"
+                    "{\"ok\":true,\"data\":[{\"bad\":1},"
                         <> TxtEnc.decodeUtf8Lenient (encodeStrict sampleTpl)
-                        <> "]}}"
-            decodedBroken <- expectRight (decodeUserExtensionPrefsJson brokenWrapped)
-            fmap (.cachedTemplates) decodedBroken `shouldBe` Just [sampleTpl]
+                        <> "]}"
+            decodedBroken <- expectRight (decodeCachedTemplatesJson brokenWrapped)
+            decodedBroken `shouldBe` [sampleTpl]
 
         it "handles template CRUD, fill-from-current-doc, offline read-only guard, and IndexedDB cache persistence without prefsDirty" $ do
             authBase <- mkAuthenticatedState
@@ -3899,6 +3903,7 @@ spec = do
                     , tplUpdatedAt = sampleLaterUtcTime
                     }
             savedPrefsRef <- newIORef ([] :: [UserExtensionPrefs])
+            savedTplsRef <- newIORef ([] :: [[DocumentTemplate]])
             (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/templates") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TemplateListResponse []))))
@@ -3914,6 +3919,7 @@ spec = do
                 env = baseEnv
                     { offlineStore = noopOfflineStore
                         { putUserExtensionPrefs = \ _ p -> modifyIORef' savedPrefsRef (<> [p])
+                        , putCachedTemplates    = \ _ tpls -> modifyIORef' savedTplsRef (<> [tpls])
                         }
                     }
 
@@ -3928,10 +3934,11 @@ spec = do
             stCreated.templateModal.tplModalOpen `shouldBe` True
             map (.tplId) stCreated.templates `shouldBe` [tid1]
             stCreated.prefsSync.prefsDirty `shouldBe` False
-            savedPrefs1 <- readIORef savedPrefsRef
-            case reverse savedPrefs1 of
-                (latestPref : _) -> latestPref.cachedTemplates `shouldBe` [createdTpl]
-                []               -> expectationFailure "Expected putUserExtensionPrefs call for cachedTemplates"
+            readIORef savedPrefsRef `shouldReturn` []
+            savedTpls1 <- readIORef savedTplsRef
+            case reverse savedTpls1 of
+                (latestTpls : _) -> latestTpls `shouldBe` [createdTpl]
+                []               -> expectationFailure "Expected putCachedTemplates call for cached_templates"
 
             -- Edit -> Update -> 2-step Delete
             (stUpdated, _) <- runActionQueue env

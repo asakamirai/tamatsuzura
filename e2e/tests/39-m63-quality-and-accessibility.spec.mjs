@@ -261,7 +261,7 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       // 5. Multi-cursor statusbar indicator (M63 Phase 1) & Search highlight WCAG AA contrast (Light & Dark)
       // -----------------------------------------------------------------------
       await page.evaluate(() => {
-        const view = globalThis.__tamatsuzuraEditor?.view;
+        const view = globalThis.__tamatsuzura?.editor?.view;
         if (!view) throw new Error('CodeMirror view missing');
         const text = view.state.doc.toString();
         const idx = text.indexOf('alpha');

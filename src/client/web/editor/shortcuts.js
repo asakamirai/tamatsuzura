@@ -3,6 +3,7 @@
 import { EditorSelection, Prec } from "@codemirror/state";
 import { keymap, placeholder } from "@codemirror/view";
 import { indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
+import { foldAll, unfoldAll } from "@codemirror/language";
 import { findNext, findPrevious, replaceNext } from "@codemirror/search";
 import {
   computeInsertLink,
@@ -645,7 +646,7 @@ export const shortcutMethods = {
       if (isAuthenticatedUi && (!hasActiveModal || hasShortcutsModal)) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({ type: "openShortcutsHelp" });
+        this.emit({ type: "builtinShortcut", shortcutId: "shortcuts_help" });
       }
       return;
     }
@@ -658,7 +659,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "openQuickSwitcher" });
+        this.emit({ type: "builtinShortcut", shortcutId: "quick_switcher" });
       }
       return;
     }
@@ -668,7 +669,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "openCommandPalette" });
+        this.emit({ type: "builtinShortcut", shortcutId: "command_palette" });
       }
       return;
     }
@@ -687,7 +688,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "macroToggleRecordShortcut" });
+        this.emit({ type: "builtinShortcut", shortcutId: "macro_toggle_record" });
       }
       return;
     }
@@ -697,7 +698,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "macroPlayOnceShortcut" });
+        this.emit({ type: "builtinShortcut", shortcutId: "macro_play_once" });
       }
       return;
     }
@@ -707,7 +708,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "macroPlayRepeatShortcut" });
+        this.emit({ type: "builtinShortcut", shortcutId: "macro_play_repeat" });
       }
       return;
     }
@@ -717,7 +718,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "macroOpenManagerShortcut" });
+        this.emit({ type: "builtinShortcut", shortcutId: "macro_manager" });
       }
       return;
     }
@@ -793,14 +794,16 @@ export const shortcutMethods = {
       return;
     }
 
+    // Execute fold_all / unfold_all directly inside CodeMirror 6 without a JS -> Wasm -> JS round-trip.
     if (actionTarget === "builtin:fold_all" || actionTarget === "builtin:unfold_all") {
-      if (hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
+      if (this.view && hasVisibleEditorShell && !hasSidePanelOpen && this.isMarkdownFormatActive()) {
         event.preventDefault();
         event.stopPropagation();
-        this.emit({
-          type: "builtinShortcut",
-          shortcutId: actionTarget === "builtin:fold_all" ? "fold_all" : "unfold_all",
-        });
+        if (actionTarget === "builtin:fold_all") {
+          foldAll(this.view);
+        } else {
+          unfoldAll(this.view);
+        }
       }
       return;
     }
@@ -810,7 +813,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "togglePreview" });
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_preview" });
       }
       return;
     }
@@ -820,7 +823,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "toggleOutline" });
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_outline" });
       }
       return;
     }
@@ -830,7 +833,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "toggleZenMode" });
+        this.emit({ type: "builtinShortcut", shortcutId: "toggle_zen_mode" });
       }
       return;
     }
@@ -840,7 +843,7 @@ export const shortcutMethods = {
         event.preventDefault();
         event.stopPropagation();
         this.flushPendingBeforeShortcutEmit();
-        this.emit({ type: "saveShortcut" });
+        this.emit({ type: "builtinShortcut", shortcutId: "save" });
       }
       return;
     }

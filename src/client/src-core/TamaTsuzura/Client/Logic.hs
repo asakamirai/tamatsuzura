@@ -2170,8 +2170,6 @@ applyEditorEvent evt state = case evt of
         state { editorStats = stats }
     EvtCursorPositionChanged{} ->
         state
-    EvtSaveShortcut ->
-        state
     EvtOpenSearch showRep mInitQuery ->
         let isEditable :: Bool
             isEditable = maybe False (not . isTrashed) state.selectedDocument && state.editorViewMode /= ModePreview
@@ -2201,21 +2199,9 @@ applyEditorEvent evt state = case evt of
             { canUndo = undoable
             , canRedo = redoable
             }
-    EvtOpenCommandPalette ->
-        state
-    EvtOpenQuickSwitcher ->
-        state
     EvtPaletteKeyNav{} ->
         state
-    EvtTogglePreview ->
-        state
-    EvtToggleOutline ->
-        state
-    EvtToggleZenMode ->
-        state
     EvtSplitRatioChanged{} ->
-        state
-    EvtOpenShortcutsHelp ->
         state
     EvtRunExtensionShortcut{} ->
         state
@@ -2224,14 +2210,6 @@ applyEditorEvent evt state = case evt of
     EvtShortcutRecordCancelled ->
         state
     EvtShortcutRecordUnsupported{} ->
-        state
-    EvtMacroToggleRecordShortcut ->
-        state
-    EvtMacroPlayOnceShortcut ->
-        state
-    EvtMacroPlayRepeatShortcut ->
-        state
-    EvtMacroOpenManagerShortcut ->
         state
     EvtMacroPlaySlotShortcut{} ->
         state

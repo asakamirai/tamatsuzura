@@ -236,12 +236,45 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
       initialize() {}
     },
     ghcWasmJsffi: () => ({}),
-    __tamatsuzuraStorage: {
-      setBeforeUnloadGuard: (v) => storageGuardCalls.push(v),
-      flushPending: async () => {
-        flushCalls += 1;
-        return true;
+    __tamatsuzura: {
+      config: {},
+      storage: {
+        setBeforeUnloadGuard: (v) => storageGuardCalls.push(v),
+        flushPending: async () => {
+          flushCalls += 1;
+          return true;
+        },
       },
+    },
+    getBridge(name) {
+      return sandbox.__tamatsuzura[name] ?? null;
+    },
+    setBridge(name, value) {
+      sandbox.__tamatsuzura[name] = value;
+      return value;
+    },
+    getConfigValue(key, externalGlobalName) {
+      if (sandbox.__tamatsuzura.config[key] !== undefined) {
+        return sandbox.__tamatsuzura.config[key];
+      }
+      if (externalGlobalName && sandbox[externalGlobalName] !== undefined) {
+        return sandbox[externalGlobalName];
+      }
+      return undefined;
+    },
+    setConfigValue(key, value) {
+      sandbox.__tamatsuzura.config[key] = value;
+      return value;
+    },
+    getLifecycleCoordinator() {
+      return {
+        onVisible() {
+          return () => {};
+        },
+        onOnline() {
+          return () => {};
+        },
+      };
     },
   };
   sandbox.globalThis = sandbox;

@@ -10,7 +10,7 @@ import {
 
 async function getEditorTextAndSelection(page) {
   return await page.evaluate(() => {
-    const editor = globalThis.__tamatsuzuraEditor;
+    const editor = globalThis.__tamatsuzura?.editor;
     if (!editor || !editor.view) {
       return null;
     }
@@ -27,7 +27,7 @@ async function getEditorTextAndSelection(page) {
 async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
   await page.evaluate(
     ({ bodyText, selAnchor, selHead }) => {
-      const editor = globalThis.__tamatsuzuraEditor;
+      const editor = globalThis.__tamatsuzura?.editor;
       if (!editor || !editor.view) {
         throw new Error('CodeMirror view is not mounted');
       }
@@ -94,7 +94,7 @@ test.describe('MT-59: Editor Core Polish, GFM/Code Highlighting, Copy, PlainText
 
       // 1. GFM & code-block syntax highlighting in CodeMirror + preview code copy button
       await createNewDocumentViaUi(page);
-      const mdDocId = await page.evaluate(() => globalThis.__tamatsuzuraEditor?.currentDocId || null);
+      const mdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       if (mdDocId) createdDocIds.push(mdDocId);
       await page.locator('.tt-title-input').fill('M45 品質＆印刷検証');
 

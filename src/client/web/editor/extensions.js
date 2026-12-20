@@ -44,6 +44,7 @@ import {
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
 import { countCodePointsFromIter } from "../macro-engine.js";
+import { isMacPlatform as detectMacPlatform } from "../bridge/constants.js";
 
 const CODE_LANGUAGES = buildCodeLanguageDescriptions(
   StreamLanguage,
@@ -981,9 +982,7 @@ function isNativeInputTarget(target) {
   return false;
 }
 
-const isMacPlatform =
-  typeof navigator !== "undefined" &&
-  /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || "");
+const isMacPlatform = detectMacPlatform();
 
 function buildAutoCloseBracketsExtension(onRecordStep, isImeBlocked) {
   const computeSingleRangeAutoClose = (state, from, to, text) => {

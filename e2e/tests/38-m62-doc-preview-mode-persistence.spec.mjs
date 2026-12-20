@@ -169,7 +169,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.getByRole('tab', { name: '編集' })).toHaveAttribute('aria-selected', 'true');
       await expect(page.locator('.tt-workspace-edit')).toBeVisible();
 
-      // Verify IndexedDB v8 doc_view_modes contents (only docA=split, docB=preview; docC not written)
+      // Verify IndexedDB v9 doc_view_modes contents (only docA=split, docB=preview; docC not written)
       await expect
         .poll(
           async () => {
@@ -179,7 +179,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
           },
           { timeout: 10_000 }
         )
-        .toEqual({ version: 8, a: 'split', b: 'preview', hasC: false });
+        .toEqual({ version: 9, a: 'split', b: 'preview', hasC: false });
 
       // Explicitly switch Doc C Preview -> Edit to verify explicit 'edit' persistence in IndexedDB
       await page.getByRole('tab', { name: 'プレビュー' }).click();
@@ -307,7 +307,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(rememberGroup.getByRole('button', { name: '記憶する' })).toHaveAttribute('aria-pressed', 'true');
       await rememberGroup.getByRole('button', { name: '常に編集' }).click();
       await expect(rememberGroup.getByRole('button', { name: '常に編集' })).toHaveAttribute('aria-pressed', 'true');
-      const lsOff = await page.evaluate(() => JSON.parse(localStorage.getItem('tamatsuzura_display_settings') || '{}'));
+      const lsOff = await page.evaluate(() => JSON.parse(localStorage.getItem('tamatsuzura_device_layout_prefs') || '{}'));
       expect(lsOff.rememberDocViewMode).toBe(false);
       await closeDisplaySettingsBar(page);
 
@@ -478,7 +478,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect
         .poll(async () => (await readDocViewModesFromIdb(page)).items.length, { timeout: 10_000 })
         .toBe(0);
-      const lsAfterLogout = await page.evaluate(() => JSON.parse(localStorage.getItem('tamatsuzura_display_settings') || '{}'));
+      const lsAfterLogout = await page.evaluate(() => JSON.parse(localStorage.getItem('tamatsuzura_device_layout_prefs') || '{}'));
       expect(lsAfterLogout.rememberDocViewMode).toBe(false);
     } finally {
       if (createdIds.length > 0) {
