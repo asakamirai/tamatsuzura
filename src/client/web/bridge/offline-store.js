@@ -42,6 +42,7 @@ import {
   deleteCachedDocument,
   deleteStoreRecord,
   getCachedDocument,
+  getCachedDocumentEnvelope,
   hasAnyProtectedLocalData,
   listCachedDocumentSummaries,
   listCachedDocuments,
@@ -413,8 +414,8 @@ class TamaTsuzuraOfflineStoreBridge {
     return listStoreRecords(storeName, ownerId);
   }
 
-  putCachedDocument(jsonStr) {
-    return putCachedDocument(jsonStr);
+  putCachedDocument(jsonStr, rawBody) {
+    return putCachedDocument(jsonStr, rawBody);
   }
 
   deleteCachedDocument(ownerId, docId) {
@@ -437,8 +438,12 @@ class TamaTsuzuraOfflineStoreBridge {
     return getCachedDocument(ownerId, docId);
   }
 
-  putPendingSave(jsonStr) {
-    return putStoreRecord(PENDING_SAVES_STORE, jsonStr);
+  getCachedDocumentEnvelope(ownerId, docId) {
+    return getCachedDocumentEnvelope(ownerId, docId);
+  }
+
+  putPendingSave(jsonStr, rawBody) {
+    return putStoreRecord(PENDING_SAVES_STORE, jsonStr, rawBody);
   }
 
   deletePendingSave(ownerId, docId) {

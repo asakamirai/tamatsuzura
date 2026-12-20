@@ -119,6 +119,7 @@ module TamaTsuzura.Client.State.Helpers
     , closeSettingsModalStateIfIdle
     , availableSettingsTabs
     , hasBlockingModalOpen
+    , hasActiveBatchJob
     , setDraftTitle
     , setDraftBody
     , setDraftFormat
@@ -224,6 +225,12 @@ import           TamaTsuzura.Client.I18n
     , formatValidationError
     )
 import           TamaTsuzura.Client.I18n.En      (resolveUiMessages)
+import           TamaTsuzura.Client.Ids
+    ( NoticeTag
+    , ReqSeq
+    , nextReqSeq
+    , nextSessionSeq
+    )
 import           TamaTsuzura.Client.Macro
     ( MacroSlot(..)
     , MacroSlotId
@@ -448,6 +455,7 @@ import           TamaTsuzura.Client.State
     , resetPreviewCacheState
     , OutlineState(..)
     , emptyOutlineState
+    , BulkExportState(..)
     , resetBulkExportState
     , BulkTrashState(..)
     , resetBulkTrashState
@@ -704,7 +712,7 @@ resetWorkspaceForUnauthenticated ::
 resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     setMaybeNotice mNotice state
     { authState                    = AuthUnauthenticated nextForm
-    , authSessionSeq               = state.authSessionSeq + 1
+    , authSessionSeq               = nextSessionSeq state.authSessionSeq
     , displaySettings              =
         if isJust (currentUserId state)
             then resetSyncedDisplayToBaseline state.guestDisplaySettings state.displaySettings
@@ -726,8 +734,8 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
-    , listRequestSeq               = state.listRequestSeq + 1
-    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listRequestSeq               = nextReqSeq state.listRequestSeq
+    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
     , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -735,6 +743,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , isImportingDocument          = False
     , bulkExport                   = resetBulkExportState state.bulkExport
     , bulkTrash                    = resetBulkTrashState state.bulkTrash
+    , activeBatchJob               = Nothing
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -742,7 +751,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
     , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
@@ -774,7 +783,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , syncRetryAttempt             = 0
-    , syncRetrySeq                 = state.syncRetrySeq + 1
+    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -797,7 +806,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingSaveRollbacks         = Map.empty
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
-    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
     , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
@@ -832,7 +841,7 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = mErr <|> state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
     , multiImport                  = resetMultiImportState state.multiImport
@@ -1718,8 +1727,8 @@ resetQuickSwitcherSearchState s = s
         { quickSwitcherDocs        = []
         , quickSwitcherSearchQuery = ""
         , quickSwitcherLoading     = False
-        , quickSwitcherReqSeq      = s.quickPalette.quickSwitcherReqSeq + 1
-        , quickSwitcherDebSeq      = s.quickPalette.quickSwitcherDebSeq + 1
+        , quickSwitcherReqSeq      = nextReqSeq s.quickPalette.quickSwitcherReqSeq
+        , quickSwitcherDebSeq      = nextReqSeq s.quickPalette.quickSwitcherDebSeq
         }
     }
 
@@ -1734,8 +1743,8 @@ dismissNotice state = state { statusNotice = Nothing }
 -- | 指定した持続方式で通知トーストを発行し、単調増加の世代トークンを進める。
 setStatusNotice :: NoticePersistence -> Text -> ClientState -> ClientState
 setStatusNotice persist msg state =
-    let nextSeq :: Int
-        nextSeq = state.noticeSeqCounter + 1
+    let nextSeq :: ReqSeq NoticeTag
+        nextSeq = nextReqSeq state.noticeSeqCounter
     in  state
             { statusNotice     = Just StatusNotice
                 { message     = msg
@@ -1773,7 +1782,7 @@ clearAutoDismissNotice state = case state.statusNotice of
 
 -- | 指定世代の自動消去通知が未停止のまま表示中であれば消去する。
 -- 世代不一致・スティッキー通知・ホバー／フォーカス一時停止中の場合は何もしない。
-expireNoticeIfMatches :: Int -> ClientState -> ClientState
+expireNoticeIfMatches :: ReqSeq NoticeTag -> ClientState -> ClientState
 expireNoticeIfMatches seqNo state = case state.statusNotice of
     Just n
         | n.noticeSeq == seqNo
@@ -2226,13 +2235,13 @@ closeSettingsModalStateIfIdle s
     | otherwise = s
         { settingsModalTab = Nothing
         , accountSettings  = emptyAccountSettingsState
-            { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
+            { sessionsFetchSeq = nextReqSeq s.accountSettings.sessionsFetchSeq
             }
         , versionInfo      = s.versionInfo
             { isCheckingSw           = False
             , confirmingCacheRebuild = False
             , isRebuildingCache      = False
-            , fetchSeq               = s.versionInfo.fetchSeq + 1
+            , fetchSeq               = nextReqSeq s.versionInfo.fetchSeq
             }
         }
 
@@ -2279,6 +2288,17 @@ hasBlockingModalOpen st =
         || isJust st.revisionHistory.confirmRestoreRev
         || isJust st.extRuntime.extParamPrompt
 
+-- | 共有スロット ('activeBatchJob') を使用するバッチ処理（JSON/ZIP エクスポート・バックアップ復元・
+-- 複数ファイルインポート・ゴミ箱一括操作）がいずれか進行中かを判定する (M79 RF-CLH-05)。
+hasActiveBatchJob :: ClientState -> Bool
+hasActiveBatchJob st =
+    isJust st.activeBatchJob
+        || st.bulkExport.isBulkExporting
+        || st.backupZip.isZipExporting
+        || st.backupZip.isRestoring
+        || st.isImportingDocument
+        || st.bulkTrash.isBulkTrashMutating
+
 -- | オフライン起動時にキャッシュ済みユーザープロフィールからローカルワークスペースを初期化する。
 -- CSRF トークンを持たない 'AuthOfflineCached' 状態とし、オフラインキャッシュ一覧表示モードを有効化する。
 resetWorkspaceForOfflineCached ::
@@ -2289,7 +2309,7 @@ resetWorkspaceForOfflineCached ::
 resetWorkspaceForOfflineCached profile mNotice state =
     setMaybeNotice mNotice state
     { authState                    = AuthOfflineCached profile
-    , authSessionSeq               = state.authSessionSeq + 1
+    , authSessionSeq               = nextSessionSeq state.authSessionSeq
     , displaySettings              =
         case currentUserId state of
             Just prevUid | prevUid /= profile.id ->
@@ -2313,8 +2333,8 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
-    , listRequestSeq               = state.listRequestSeq + 1
-    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listRequestSeq               = nextReqSeq state.listRequestSeq
+    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
     , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -2322,6 +2342,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , isImportingDocument          = False
     , bulkExport                   = resetBulkExportState state.bulkExport
     , bulkTrash                    = resetBulkTrashState state.bulkTrash
+    , activeBatchJob               = Nothing
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -2329,7 +2350,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
     , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
@@ -2361,7 +2382,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , syncRetryAttempt             = 0
-    , syncRetrySeq                 = state.syncRetrySeq + 1
+    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -2384,7 +2405,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingSaveRollbacks         = Map.empty
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
-    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
     , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
@@ -2419,7 +2440,7 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
     , multiImport                  = resetMultiImportState state.multiImport
@@ -2440,7 +2461,7 @@ resetWorkspaceForAuthenticated ::
 resetWorkspaceForAuthenticated session mNotice state =
     setMaybeNotice mNotice state
     { authState                    = AuthAuthenticated session
-    , authSessionSeq               = state.authSessionSeq + 1
+    , authSessionSeq               = nextSessionSeq state.authSessionSeq
     , displaySettings              =
         case currentUserId state of
             Just prevUid | prevUid /= session.user.id ->
@@ -2463,8 +2484,8 @@ resetWorkspaceForAuthenticated session mNotice state =
     , documentSummaries            = []
     , totalDocuments               = 0
     , serverListOffset             = 0
-    , listRequestSeq               = state.listRequestSeq + 1
-    , listSearchDebounceSeq        = state.listSearchDebounceSeq + 1
+    , listRequestSeq               = nextReqSeq state.listRequestSeq
+    , listSearchDebounceSeq        = nextReqSeq state.listSearchDebounceSeq
     , savedSearch                  = emptySavedSearchState
     , isLoadingDocuments           = False
     , isLoadingMoreDocuments       = False
@@ -2472,6 +2493,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , isImportingDocument          = False
     , bulkExport                   = resetBulkExportState state.bulkExport
     , bulkTrash                    = resetBulkTrashState state.bulkTrash
+    , activeBatchJob               = Nothing
     , accountSettings              = emptyAccountSettingsState
     , shareModal                   = resetDocumentShareModalState state.shareModal
     , trashRetentionDays           = Nothing
@@ -2479,7 +2501,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingListReloadAfterCreate = False
     , pendingListReloadAfterImport = False
     , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = state.selectedRefreshSeq + 1
+    , selectedRefreshSeq           = nextReqSeq state.selectedRefreshSeq
     , autoOpeningDraftId           = Nothing
     , routing                      = resetRoutingTransientState state.routing
     , workspaceLoad                = resetWorkspaceLoadForSession state.workspaceLoad
@@ -2511,7 +2533,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , syncingItem                  = Nothing
     , syncSkippedDocIds            = Set.empty
     , syncRetryAttempt             = 0
-    , syncRetrySeq                 = state.syncRetrySeq + 1
+    , syncRetrySeq                 = nextReqSeq state.syncRetrySeq
     , syncLockHeld                 = False
     , syncLockRequesting           = False
     , retrySyncAfterLockFail       = False
@@ -2534,7 +2556,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingSaveRollbacks         = Map.empty
     , conflictWriteRollbacks       = Map.empty
     , conflictMerge                = Nothing
-    , mergeRequestSeq              = state.mergeRequestSeq + 1
+    , mergeRequestSeq              = nextReqSeq state.mergeRequestSeq
     , draftCenter                  = resetDraftCenterState state.draftCenter
     , editorSyncVersion            = state.editorSyncVersion + 1
     , editorStats                  = emptyEditorStats
@@ -2569,7 +2591,7 @@ resetWorkspaceForAuthenticated session mNotice state =
     , pendingImportDiscardDocId    = Nothing
     , confirmPermanentDelete       = Nothing
     , lastError                    = state.routing.pendingRouteError
-    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = state.versionInfo.fetchSeq + 1 }
+    , versionInfo                  = emptyVersionInfoModalState { fetchSeq = nextReqSeq state.versionInfo.fetchSeq }
     , backupZip                    = resetBackupZipModalState state.backupZip
     , importParseFrontmatter       = False
     , multiImport                  = resetMultiImportState state.multiImport
@@ -2844,11 +2866,11 @@ clearSelectedDocumentState s = clearDirtyFlags s
         , cachedWritingStatsFormat = FormatMarkdown
         , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
         , cachedWritingStats       = emptyWritingStats
-        , writingStatsDebounceSeq  = s.writingStats.writingStatsDebounceSeq + 1
+        , writingStatsDebounceSeq  = nextReqSeq s.writingStats.writingStatsDebounceSeq
         }
     , backlinksState           = resetBacklinksState s.backlinksState
     , shareModal               = resetDocumentShareModalState s.shareModal
-    , previewCache             = s.previewCache { previewDebounceSeq = s.previewCache.previewDebounceSeq + 1 }
+    , previewCache             = s.previewCache { previewDebounceSeq = nextReqSeq s.previewCache.previewDebounceSeq }
     , viewCache                = s.viewCache
         { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1
         , vcExportModal  = Nothing

@@ -5675,4 +5675,108 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       globalThis.document = prevDoc;
     }
   });
+
+  it("separates large document bodies in IDB cached_docs, pending_saves, and drafts envelopes (RF-CLH-09)", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+    const draftBridge = new TamaTsuzuraDraftStorageBridge();
+    const offlineBridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+    try {
+      const rawBody = 'line 1 "quoted" \\ slash\nline 2 日本語\n\nfinal';
+      const cachedMeta = JSON.stringify({
+        docId: "doc-env-1",
+        ownerId: "user-alice",
+        document: {
+          id: "doc-env-1",
+          title: "Envelope Doc",
+          format: "markdown",
+          tags: ["t1"],
+          revision: 2,
+          is_pinned: false,
+          created_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:01:00Z",
+        },
+        cachedAt: "2026-12-20T00:02:00Z",
+      });
+
+      assert.equal(JSON.parse(await offlineBridge.putCachedDocument(cachedMeta, rawBody)).ok, true);
+      const envResp = await offlineBridge.getCachedDocumentEnvelope("user-alice", "doc-env-1");
+      assert.ok(envResp.startsWith("OK\n"));
+      const firstNl = envResp.indexOf("\n");
+      const secondNl = envResp.indexOf("\n", firstNl + 1);
+      const parsedMeta = JSON.parse(envResp.slice(firstNl + 1, secondNl));
+      assert.equal(parsedMeta.ownerId, "user-alice");
+      assert.equal(parsedMeta.document.id, "doc-env-1");
+      assert.equal("body" in parsedMeta.document, false);
+      assert.equal(envResp.slice(secondNl + 1), rawBody);
+      assert.equal(await offlineBridge.getCachedDocumentEnvelope("user-alice", "missing-doc"), "NONE");
+
+      // Legacy 1-arg putCachedDocument remains compatible
+      const legacyDoc = JSON.stringify({
+        docId: "doc-env-legacy",
+        ownerId: "user-alice",
+        document: {
+          id: "doc-env-legacy",
+          title: "Legacy Doc",
+          body: "legacy body",
+          format: "plain",
+          tags: [],
+          revision: 1,
+          is_pinned: false,
+          created_at: "2026-12-20T00:00:00Z",
+          updated_at: "2026-12-20T00:01:00Z",
+        },
+        cachedAt: "2026-12-20T00:02:00Z",
+      });
+      assert.equal(JSON.parse(await offlineBridge.putCachedDocument(legacyDoc)).ok, true);
+      const legacyEnv = await offlineBridge.getCachedDocumentEnvelope("user-alice", "doc-env-legacy");
+      assert.ok(legacyEnv.endsWith("\nlegacy body"));
+
+      // pending_saves 2-arg (metaJson, rawBody)
+      const pendingMeta = JSON.stringify({
+        docId: "doc-env-1",
+        ownerId: "user-alice",
+        title: "Envelope Doc",
+        format: "markdown",
+        folder: null,
+        tags: ["t1"],
+        baseRevision: 2,
+        baseUpdatedAt: "2026-12-20T00:01:00Z",
+        baseMetadata: null,
+        isLocalCreate: false,
+        queuedAt: "2026-12-20T00:03:00Z",
+      });
+      assert.equal(JSON.parse(await offlineBridge.putPendingSave(pendingMeta, rawBody)).ok, true);
+      const pendingList = JSON.parse(await offlineBridge.listPendingSaves("user-alice"));
+      assert.equal(pendingList.ok, true);
+      assert.equal(pendingList.data.length, 1);
+      assert.equal(pendingList.data[0].body, rawBody);
+
+      // drafts 2-arg scheduleSaveWithBody + setActiveDraftContextWithBody
+      const draftMeta = JSON.stringify({
+        docId: "doc-env-1",
+        ownerId: "user-alice",
+        titleInput: "Envelope Doc",
+        format: "markdown",
+        folderInput: "",
+        tagsInput: "t1",
+        baseUpdatedAt: "2026-12-20T00:01:00Z",
+        savedAt: "2026-12-20T00:04:00Z",
+      });
+      draftBridge.setActiveDraftContextWithBody(draftMeta, rawBody);
+      draftBridge.scheduleSaveWithBody(draftMeta, rawBody, 0);
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      const draftsList = JSON.parse(await draftBridge.listDrafts("user-alice"));
+      assert.equal(draftsList.ok, true);
+      assert.equal(draftsList.data.length, 1);
+      assert.equal(draftsList.data[0].body, rawBody);
+    } finally {
+      offlineBridge.dispose();
+      draftBridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+    }
+  });
 });

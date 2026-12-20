@@ -78,6 +78,7 @@ import qualified Data.Text.Encoding                      as TxtEnc
 import qualified Data.Text.Foreign                       as TxtForeign
 import           Data.Time.Clock                         (UTCTime)
 import           Data.Time.Format                        (defaultTimeLocale, formatTime)
+import           TamaTsuzura.Client.Ids                  (JsHandle, ZipReaderTag)
 import           TamaTsuzura.Common.Api                  (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -1062,7 +1063,7 @@ data ZipImportCandidate = ZipImportCandidate
 
 -- | ZIP アーカイブ全体の事前スキャン結果 (軽量メタデータ一覧 + 除外エントリ一覧 + JS ハンドル)。
 data ParsedZipArchive = ParsedZipArchive
-    { zipHandle          :: !Int
+    { zipHandle          :: !(JsHandle ZipReaderTag)
       -- ^ JS 側 'ZipImportReader' のアクティブハンドル (完了・中断・クリア・ログアウト時に必ず解放する)
     , zipTotalCount      :: !Int
       -- ^ アーカイブ内のファイル総数 (ディレクトリ・macOS メタデータを除く)
@@ -1092,7 +1093,7 @@ backupDuplicateKeyFromZipCandidate cand = BackupDuplicateKey
 
 -- | JS 側 'ZipImportReader' のスキャン結果から 'ParsedZipArchive' を純粋に構築する。
 -- 各エントリの YAML Frontmatter とフォルダ階層パスからタイトル・形式・フォルダ・タグ・ピンを安全クランプ付きで復元する。
-buildParsedZipArchive :: Int -> Int -> [ZipScanEntry] -> [ZipScanIssue] -> ParsedZipArchive
+buildParsedZipArchive :: JsHandle ZipReaderTag -> Int -> [ZipScanEntry] -> [ZipScanIssue] -> ParsedZipArchive
 buildParsedZipArchive handle totalCnt scanEntries scanIssues = ParsedZipArchive
     { zipHandle          = handle
     , zipTotalCount      = totalCnt

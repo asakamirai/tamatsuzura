@@ -85,7 +85,6 @@ module TamaTsuzura.Client.State
     , ExtensionParamPromptState(..)
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
-    , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , emptyShortcutEditorState
     , MacroUiState(..)
@@ -101,10 +100,8 @@ module TamaTsuzura.Client.State
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , BulkPanelMode(..)
-    , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
-    , TemplateAction(..)
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
@@ -118,7 +115,6 @@ module TamaTsuzura.Client.State
     , PublicShareViewState(..)
     , initialPublicShareViewState
     , notFoundPublicShareViewState
-    , ShareAction(..)
     , PreviewCacheState(..)
     , emptyPreviewCacheState
     , resetPreviewCacheState
@@ -132,6 +128,19 @@ module TamaTsuzura.Client.State
     , BulkTrashState(..)
     , emptyBulkTrashState
     , resetBulkTrashState
+    , BulkExportOnlineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOfflineJob(..)
+    , ZipExportOnlineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOfflineJob(..)
+    , RestoreSource(..)
+    , RestoreJobState(..)
+    , MultiImportJobState(..)
+    , BulkTrashJobState(..)
+    , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
     , resetDraftCenterState
@@ -237,6 +246,35 @@ import           TamaTsuzura.Client.I18n
     ( ResolvedLocale(..)
     , UiMessages(..)
     )
+import           TamaTsuzura.Client.Ids
+    ( BacklinksTag
+    , BackupRestoreTag
+    , DocRefreshTag
+    , DocsListTag
+    , ImportSessionTag
+    , JsHandle
+    , ListSearchDebounceTag
+    , MergeTag
+    , MultiImportTag
+    , NoticeTag
+    , PublicShareFetchTag
+    , ReqSeq(..)
+    , RestoreExistingTag
+    , RevisionCompareTag
+    , RevisionDetailTag
+    , RevisionListTag
+    , SessionSeq
+    , SessionsFetchTag
+    , ShareFetchTag
+    , SyncRetryTag
+    , TemplatesFetchTag
+    , VersionFetchTag
+    , ZipExportTag
+    , ZipStreamTag
+    , initialReqSeq
+    , initialSessionSeq
+    , nextReqSeq
+    )
 import           TamaTsuzura.Client.Macro
     ( MacroSlotId(..)
     , MacroStore(..)
@@ -244,24 +282,37 @@ import           TamaTsuzura.Client.Macro
     , quickSlotId
     )
 import           TamaTsuzura.Client.State.SubStates
-    ( BridgeSyncState(..)
+    ( ActiveBatchJob(..)
+    , BridgeSyncState(..)
+    , BulkExportOfflineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOnlineStage(..)
     , BulkExportState(..)
+    , BulkTrashJobState(..)
     , BulkTrashState(..)
     , DraftCenterState(..)
     , ExtensionCatalogEntry(..)
     , ExtensionParamPromptState(..)
     , ExtensionRuntimeState(..)
+    , MultiImportJobState(..)
     , OutlineState(..)
     , PendingSearchJump(..)
     , PrefsSyncState(..)
     , PrefsSyncStatus(..)
     , PreviewCacheState(..)
     , QuickPaletteState(..)
+    , RestoreJobState(..)
+    , RestoreSource(..)
     , RoutingState(..)
     , SavedSearchState(..)
     , SwrStatus(..)
     , WorkspaceLoadState(..)
     , WritingStatsState(..)
+    , ZipExportOfflineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOnlineStage(..)
     , defaultEnabledExtensions
     , defaultPreviewRenderLimit
     , emptyBridgeSyncState
@@ -371,7 +422,6 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Share
     ( DocumentShareStatusResponse(..)
     , PublicSharedDocument(..)
-    , PublicSharedDocumentResponse(..)
     , ShareToken
     )
 import           TamaTsuzura.Common.Diff
@@ -451,7 +501,7 @@ data StatusNotice = StatusNotice
       -- ^ ユーザーへ表示する通知文言
     , persistence :: !NoticePersistence
       -- ^ 自動消去か手動クローズまで維持するか
-    , noticeSeq   :: !Int
+    , noticeSeq   :: !(ReqSeq NoticeTag)
       -- ^ 通知発行ごとに単調増加する世代トークン
     , isPaused    :: !Bool
       -- ^ ホバーまたはフォーカスにより自動消去カウントを一時停止中か
@@ -459,11 +509,11 @@ data StatusNotice = StatusNotice
 
 -- | 自動消去トーストのタイマー制御インターフェース (テスト時はモック注入可)。
 data NoticeTimerClient = NoticeTimerClient
-    { startTimer  :: !(Int -> Int -> IO ())
+    { startTimer  :: !(ReqSeq NoticeTag -> Int -> IO ())
       -- ^ 指定世代の自動消去タイマーを指定ミリ秒で開始 (またはリセット) する
-    , pauseTimer  :: !(Int -> IO ())
+    , pauseTimer  :: !(ReqSeq NoticeTag -> IO ())
       -- ^ 指定世代の自動消去タイマーを一時停止する
-    , resumeTimer :: !(Int -> IO ())
+    , resumeTimer :: !(ReqSeq NoticeTag -> IO ())
       -- ^ 一時停止中の指定世代タイマーを再開する
     , cancelTimer :: !(IO ())
       -- ^ 稼働中の自動消去タイマーを破棄する
@@ -481,9 +531,9 @@ noopNoticeTimerClient = NoticeTimerClient
 -- | ブラウザの JS トーストブリッジを用いる標準 'NoticeTimerClient'。
 browserNoticeTimerClient :: NoticeTimerClient
 browserNoticeTimerClient = NoticeTimerClient
-    { startTimer  = Ffi.startNoticeTimer
-    , pauseTimer  = Ffi.pauseNoticeTimer
-    , resumeTimer = Ffi.resumeNoticeTimer
+    { startTimer  = \ seqNo ms -> Ffi.startNoticeTimer seqNo.unWrap ms
+    , pauseTimer  = \ seqNo -> Ffi.pauseNoticeTimer seqNo.unWrap
+    , resumeTimer = \ seqNo -> Ffi.resumeNoticeTimer seqNo.unWrap
     , cancelTimer = Ffi.cancelNoticeTimer
     }
 
@@ -532,34 +582,40 @@ browserSystemDiagnosticsClient = SystemDiagnosticsClient
 -- ファイル入出力クライアントを 'ClientState' (Model) から切り離すことで、
 -- Model の純粋な同値比較 ('Eq') と単体テスト容易性を両立する。
 data ClientEnv = ClientEnv
-    { apiClient          :: !ApiClient
+    { apiClient                 :: !ApiClient
       -- ^ REST API 通信クライアント
-    , extensions         :: ![Extension]
+    , extensions                :: ![Extension]
       -- ^ 結線層から注入された同梱拡張一覧
-    , messages           :: !UiMessages
+    , messages                  :: !UiMessages
       -- ^ UI 表示文言カタログ
-    , sendEditorCmd      :: !(EditorCommand -> IO ())
+    , sendEditorCmd             :: !(EditorCommand -> IO ())
       -- ^ CodeMirror 6 ブリッジへのコマンド送出関数 (テスト時はモック注入可)
-    , consumePendingBody :: !(IO (Maybe PendingEditorBody))
+    , consumePendingBody        :: !(IO (Maybe PendingEditorBody))
       -- ^ CodeMirror 6 側でデバウンス待ちの未同期本文を同期回収する関数 (テスト時はモック注入可)
-    , delayMs            :: !(Int -> IO ())
+    , delayMs                   :: !(Int -> IO ())
       -- ^ 指定ミリ秒待機するタイマー関数 (分割プレビューデバウンス用、テスト時はモック注入可)
-    , noticeTimer        :: !NoticeTimerClient
+    , noticeTimer               :: !NoticeTimerClient
       -- ^ 自動消去トーストのタイマー制御クライアント (テスト時はモック注入可)
-    , diagnostics        :: !SystemDiagnosticsClient
+    , diagnostics               :: !SystemDiagnosticsClient
       -- ^ ビルド情報・Service Worker 稼働状態・手動更新確認クライアント (テスト時はモック注入可)
-    , draftStorage       :: !DraftStorage
+    , draftStorage              :: !DraftStorage
       -- ^ IndexedDB ドラフト自動退避クライアント (テスト時はインメモリ注入可)
-    , offlineStore       :: !OfflineStore
+    , offlineStore              :: !OfflineStore
       -- ^ IndexedDB オフライン文書キャッシュ・未同期保存キュー・競合退避ストア (テスト時はインメモリ注入可)
-    , fileTransfer       :: !FileTransferClient
+    , fileTransfer              :: !FileTransferClient
       -- ^ ローカルファイルのエクスポート・インポートクライアント (テスト時はモック注入可)
-    , getCurrentUtcTime  :: !(IO UTCTime)
+    , getCurrentUtcTime         :: !(IO UTCTime)
       -- ^ ドラフト退避時刻の取得関数 (テスト時は決定的クロック注入可)
-    , router             :: !BrowserRouter
+    , router                    :: !BrowserRouter
       -- ^ ブラウザ URL 読み取り・History API 更新クライアント (テスト時はモック注入可)
-    , setDocumentTitle   :: !(Text -> IO ())
+    , setDocumentTitle          :: !(Text -> IO ())
       -- ^ ブラウザタブタイトル (@document.title@) の更新関数 (テスト時はモック注入可)
+    , readLocationOrigin        :: !(IO Text)
+      -- ^ ブラウザ @window.location.origin@ の取得関数 (テスト時はモック注入可、M79 RF-CLH-09)
+    , scrollElementIntoViewById :: !(Text -> IO ())
+      -- ^ 指定 DOM ID 要素へのスクロール関数 (テスト時はモック注入可、M79 RF-CLH-09)
+    , discardBootPrefetch       :: !(IO ())
+      -- ^ Wasm 起動並列プリフェッチキャッシュの破棄関数 (テスト時はモック注入可、M79 RF-CLH-09)
     }
 
 -- | 既定のオリジンルート ('defaultAppBasePath') を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
@@ -569,20 +625,23 @@ defaultClientEnv = defaultClientEnvWithBase defaultAppBasePath
 -- | 指定した同一オリジン 'AppBasePath' を用いて標準のブラウザ JSFFI 'ClientEnv' を構築する。
 defaultClientEnvWithBase :: AppBasePath -> ApiClient -> [Extension] -> UiMessages -> ClientEnv
 defaultClientEnvWithBase appBase client exts msgs = ClientEnv
-    { apiClient          = client
-    , extensions         = exts
-    , messages           = msgs
-    , sendEditorCmd      = dispatchEditorCommand
-    , consumePendingBody = consumePendingEditorBody
-    , delayMs            = Ffi.delayMs
-    , noticeTimer        = browserNoticeTimerClient
-    , diagnostics        = browserSystemDiagnosticsClient
-    , draftStorage       = browserDraftStorage
-    , offlineStore       = browserOfflineStore
-    , fileTransfer       = browserFileTransferClient
-    , getCurrentUtcTime  = getCurrentTime
-    , router             = browserRouter appBase
-    , setDocumentTitle   = Ffi.setDocumentTitle
+    { apiClient                 = client
+    , extensions                = exts
+    , messages                  = msgs
+    , sendEditorCmd             = dispatchEditorCommand
+    , consumePendingBody        = consumePendingEditorBody
+    , delayMs                   = Ffi.delayMs
+    , noticeTimer               = browserNoticeTimerClient
+    , diagnostics               = browserSystemDiagnosticsClient
+    , draftStorage              = browserDraftStorage
+    , offlineStore              = browserOfflineStore
+    , fileTransfer              = browserFileTransferClient
+    , getCurrentUtcTime         = getCurrentTime
+    , router                    = browserRouter appBase
+    , setDocumentTitle          = Ffi.setDocumentTitle
+    , readLocationOrigin        = Ffi.readLocationOrigin
+    , scrollElementIntoViewById = Ffi.scrollElementIntoViewById
+    , discardBootPrefetch       = Ffi.discardBootPrefetch
     }
 
 -- | サーバとの接続状態。
@@ -722,7 +781,7 @@ data AccountSettingsState = AccountSettingsState
       -- ^ @PUT /api/auth/trash-retention@ 送信中か
     , isLoadingSessions          :: !Bool
       -- ^ @GET /api/auth/sessions@ 取得中か (M71 Phase 2)
-    , sessionsFetchSeq           :: !Int
+    , sessionsFetchSeq           :: !(ReqSeq SessionsFetchTag)
       -- ^ アクティブセッション取得要求の単調増加世代番号 (古い非同期応答のレース上書きを破棄)
     , activeSessions             :: ![ActiveSessionInfo]
       -- ^ 最後に取得したアクティブセッション一覧
@@ -846,7 +905,7 @@ emptyAccountSettingsState = AccountSettingsState
     , trashRetentionDraft        = Nothing
     , isSavingTrashRetention     = False
     , isLoadingSessions          = False
-    , sessionsFetchSeq           = 0
+    , sessionsFetchSeq           = initialReqSeq
     , activeSessions             = []
     , sessionsLoaded             = False
     , sessionsError              = Nothing
@@ -937,7 +996,7 @@ data VersionInfoModalState = VersionInfoModalState
       -- ^ Service Worker 解除および App Shell キャッシュ再構築を実行中か
     , cacheRebuildOutcome    :: !(Maybe Ffi.CacheRebuildOutcome)
       -- ^ 直近のキャッシュ再構築結果
-    , fetchSeq               :: !Int
+    , fetchSeq               :: !(ReqSeq VersionFetchTag)
       -- ^ 古い非同期応答を破棄するための世代トークン
     } deriving (Eq)
 
@@ -952,7 +1011,7 @@ emptyVersionInfoModalState = VersionInfoModalState
     , confirmingCacheRebuild = False
     , isRebuildingCache      = False
     , cacheRebuildOutcome    = Nothing
-    , fetchSeq               = 0
+    , fetchSeq               = initialReqSeq
     }
 
 -- | アカウント設定モーダル内でいずれかの変更 API・ローカルキャッシュ消去が進行中かを返す。
@@ -1083,7 +1142,7 @@ data PendingNavigation
     deriving (Eq)
 
 -- | 保留中の 'PendingNavigation' に JS 側マルチファイルインポートセッションハンドルが含まれている場合に取り出す。
-extractPendingNavImportHandle :: PendingNavigation -> Maybe Int
+extractPendingNavImportHandle :: PendingNavigation -> Maybe (JsHandle ImportSessionTag)
 extractPendingNavImportHandle (NavDropImport (FilePickSession h _) _) = Just h
 extractPendingNavImportHandle _                                       = Nothing
 
@@ -1348,7 +1407,7 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 履歴パネルを開いているか
     , documentId          :: !(Maybe DocumentId)
       -- ^ 履歴を保持している対象文書 ID
-    , listRequestSeq      :: !Int
+    , listRequestSeq      :: !(ReqSeq RevisionListTag)
       -- ^ 履歴一覧取得の世代番号
     , isLoadingList       :: !Bool
       -- ^ 履歴一覧取得中フラグ
@@ -1366,7 +1425,7 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 現在一覧へ適用済みの履歴検索キーワード (M68 Phase 1)
     , selectedRevision    :: !(Maybe RevisionNumber)
       -- ^ 選択中のリビジョン番号
-    , detailRequestSeq    :: !Int
+    , detailRequestSeq    :: !(ReqSeq RevisionDetailTag)
       -- ^ リビジョン詳細取得の世代番号
     , isLoadingDetail     :: !Bool
       -- ^ リビジョン詳細取得中フラグ
@@ -1390,7 +1449,7 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ 任意 2 版比較の比較先リビジョン番号
     , compareContextLines :: !Int
       -- ^ 任意 2 版比較 API (@context@) のコンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@)
-    , compareRequestSeq   :: !Int
+    , compareRequestSeq   :: !(ReqSeq RevisionCompareTag)
       -- ^ 任意 2 版比較取得の世代番号
     , isLoadingCompare    :: !Bool
       -- ^ 任意 2 版比較取得中フラグ
@@ -1429,7 +1488,7 @@ emptyRevisionHistoryState :: RevisionHistoryState
 emptyRevisionHistoryState = RevisionHistoryState
     { isHistoryOpen       = False
     , documentId          = Nothing
-    , listRequestSeq      = 0
+    , listRequestSeq      = initialReqSeq
     , isLoadingList       = False
     , isLoadingMore       = False
     , revisions           = []
@@ -1438,7 +1497,7 @@ emptyRevisionHistoryState = RevisionHistoryState
     , revSearchInput      = ""
     , appliedSearchQuery  = ""
     , selectedRevision    = Nothing
-    , detailRequestSeq    = 0
+    , detailRequestSeq    = initialReqSeq
     , isLoadingDetail     = False
     , revisionDetail      = Nothing
     , detailContextLines  = defaultContextLines
@@ -1450,7 +1509,7 @@ emptyRevisionHistoryState = RevisionHistoryState
     , compareFromRev      = Nothing
     , compareToRev        = Nothing
     , compareContextLines = defaultContextLines
-    , compareRequestSeq   = 0
+    , compareRequestSeq   = initialReqSeq
     , isLoadingCompare    = False
     , compareResult       = Nothing
     , editingMetaRev      = Nothing
@@ -1467,9 +1526,9 @@ emptyRevisionHistoryState = RevisionHistoryState
 -- | 履歴パネルを閉じ、進行中の非同期応答を無効化するよう世代番号を進めて初期化する。
 resetRevisionHistory :: RevisionHistoryState -> RevisionHistoryState
 resetRevisionHistory rh = emptyRevisionHistoryState
-    { listRequestSeq    = rh.listRequestSeq + 1
-    , detailRequestSeq  = rh.detailRequestSeq + 1
-    , compareRequestSeq = rh.compareRequestSeq + 1
+    { listRequestSeq    = nextReqSeq rh.listRequestSeq
+    , detailRequestSeq  = nextReqSeq rh.detailRequestSeq
+    , compareRequestSeq = nextReqSeq rh.compareRequestSeq
     }
 
 -- | 保存前差分確認モーダルで選択可能なコンテキスト行数オプション (M53)。
@@ -1692,7 +1751,7 @@ resolveMergeMetadata ms =
 
 -- | 競合 3-way マージ解決モーダルのライフサイクル状態。
 data ConflictMergeState
-    = MergeLoading !Int !DocumentId
+    = MergeLoading !(ReqSeq MergeTag) !DocumentId
       -- ^ 共通祖先リビジョンおよびサーバ最新文書を取得中 (リクエスト世代番号, 文書 ID)
     | MergeReady !MergeSession
       -- ^ 3-way マージ結果を表示・手動解決中
@@ -1709,45 +1768,6 @@ data PendingShortcutConflict = PendingShortcutConflict
     , conflictIsReset    :: !Bool
       -- ^ 個別既定値リセット ('OpResetTarget') 由来の競合確認か ('False' なら新規録音の上書き)
     } deriving (Eq)
-
--- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
--- 'ClientAction' のコンストラクタ数増加による Wasm コードサイズ肥大化を抑えるため 1 型へ集約する。
-data ShortcutEditorOp
-    = OpToggleEditMode
-      -- ^ 閲覧モード / カスタマイズ編集モードを切り替える
-    | OpStartRecording !ShortcutTarget
-      -- ^ 指定操作に対するキー録音を開始する
-    | OpCancelRecording
-      -- ^ 進行中のキー録音をキャンセルする
-    | OpConfirmConflict
-      -- ^ 保留中の重複競合について上書きまたは既定復元を確定する
-    | OpCancelConflict
-      -- ^ 保留中の重複競合確認をキャンセルする
-    | OpDisableTarget !ShortcutTarget
-      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
-    | OpResetTarget !ShortcutTarget
-      -- ^ 指定操作のショートカットを既定値へ戻す (他操作と競合する場合は確認バナーを提示)
-    | OpRequestResetAll
-      -- ^ 全カスタムショートカットの一括リセット確認バーを表示する
-    | OpCancelResetAll
-      -- ^ 全カスタムショートカットの一括リセット確認バーを閉じる
-    | OpResetAll
-      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
-    | OpExportShortcutsJson
-      -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
-    | OpImportShortcutsJson
-      -- ^ JSON ファイルからカスタムショートカット定義をインポートする
-    | OpUpdateSearchQuery !Text
-      -- ^ ショートカット一覧の検索クエリを更新する (M69 Phase 3)
-    | OpToggleModifiedOnly
-      -- ^ 変更済みショートカットのみ表示フィルタを切り替える (M69 Phase 3)
-    | OpToggleReverseLookup
-      -- ^ 押下キーによる逆引き検索モードの開始／キャンセルを切り替える (M69 Phase 3)
-    | OpClearReverseLookup
-      -- ^ キー逆引きフィルタを解除する (M69 Phase 3)
-    | OpEnableTouchKeyboardCustomize
-      -- ^ 狭幅タッチ端末で外部キーボード利用時のカスタマイズを明示有効化する (M69 Phase 3)
-    deriving (Eq)
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集状態。
 data ShortcutEditorState = ShortcutEditorState
@@ -1874,11 +1894,11 @@ data BackupZipModalState = BackupZipModalState
       -- ^ ZIP 出力の対象範囲 (稼働中全文書 / 現在絞込条件)
     , isZipExporting     :: !Bool
       -- ^ ZIP ストリーミング出力が実行中か
-    , zipExportSeq       :: !Int
+    , zipExportSeq       :: !(ReqSeq ZipExportTag)
       -- ^ キャンセル・再実行・セッション切替時の古い非同期応答を棄却する世代番号
     , zipExportProgress  :: !(Maybe (Int, Int))
       -- ^ ZIP 出力の進捗 (完了件数, 総件数)
-    , zipExportHandle    :: !(Maybe Int)
+    , zipExportHandle    :: !(Maybe (JsHandle ZipStreamTag))
       -- ^ JS 側 'StreamingZipWriter' のアクティブハンドル
     , zipExportError     :: !(Maybe Text)
       -- ^ ZIP 出力で発生した直近エラー
@@ -1896,11 +1916,11 @@ data BackupZipModalState = BackupZipModalState
       -- ^ 重複判定用に取得した全稼働中文書サマリ一覧
     , isLoadingExisting  :: !Bool
       -- ^ 重複判定用の既存文書サマリを取得中か
-    , restoreExistingSeq :: !Int
+    , restoreExistingSeq :: !(ReqSeq RestoreExistingTag)
       -- ^ 既存文書サマリ取得の世代番号
     , isRestoring        :: !Bool
       -- ^ バックアップ復元直列ループが実行中か
-    , restoreSeq         :: !Int
+    , restoreSeq         :: !(ReqSeq BackupRestoreTag)
       -- ^ 復元キャンセル・セッション切替時の世代番号
     , restoreProgress    :: !(Maybe (Int, Int))
       -- ^ バックアップ復元の進捗 (処理済み件数, 実行予定件数)
@@ -1924,7 +1944,7 @@ initialBackupZipModalState = BackupZipModalState
     { backupModalOpen        = False
     , zipScope               = ZipScopeAllActive
     , isZipExporting         = False
-    , zipExportSeq           = 0
+    , zipExportSeq           = initialReqSeq
     , zipExportProgress      = Nothing
     , zipExportHandle        = Nothing
     , zipExportError         = Nothing
@@ -1935,9 +1955,9 @@ initialBackupZipModalState = BackupZipModalState
     , conflictPolicy         = BackupConflictCreateAll
     , existingSummaries      = Nothing
     , isLoadingExisting      = False
-    , restoreExistingSeq     = 0
+    , restoreExistingSeq     = initialReqSeq
     , isRestoring            = False
-    , restoreSeq             = 0
+    , restoreSeq             = initialReqSeq
     , restoreProgress        = Nothing
     , restoreLiveCounts      = (0, 0, 0)
     , restoreFirstError      = Nothing
@@ -1950,9 +1970,9 @@ initialBackupZipModalState = BackupZipModalState
 -- | 認証状態切替・ログアウト時に進行中の世代番号をインクリメントして状態を安全初期化する。
 resetBackupZipModalState :: BackupZipModalState -> BackupZipModalState
 resetBackupZipModalState bz = initialBackupZipModalState
-    { zipExportSeq       = bz.zipExportSeq + 1
-    , restoreExistingSeq = bz.restoreExistingSeq + 1
-    , restoreSeq         = bz.restoreSeq + 1
+    { zipExportSeq       = nextReqSeq bz.zipExportSeq
+    , restoreExistingSeq = nextReqSeq bz.restoreExistingSeq
+    , restoreSeq         = nextReqSeq bz.restoreSeq
     }
 
 -- | API エラーがサーバ側クォータ (文書数上限・容量上限・ペイロード上限等) 到達かどうかを判定する。
@@ -1979,9 +1999,9 @@ isBackupRestoreQuotaError _ = False
 
 -- | 複数テキストファイルの逐次インポート状態 (32-bit Wasm 省メモリ・進捗・キャンセル・クォータ早期停止用, M66 Phase 2)。
 data MultiImportState = MultiImportState
-    { multiImportSeq        :: !Int
+    { multiImportSeq        :: !(ReqSeq MultiImportTag)
       -- ^ キャンセル・再実行・セッション切替時の古い非同期応答を棄却する世代番号
-    , multiImportHandle     :: !(Maybe Int)
+    , multiImportHandle     :: !(Maybe (JsHandle ImportSessionTag))
       -- ^ JS 側 'fileImportSessions' のアクティブハンドル (完了・中断・ログアウト時に必ず解放する)
     , multiImportProgress   :: !(Maybe (Int, Int))
       -- ^ 進捗 (処理済みファイル数, 総ファイル数)
@@ -1996,7 +2016,7 @@ data MultiImportState = MultiImportState
 -- | 複数ファイル逐次インポート状態の初期値。
 emptyMultiImportState :: MultiImportState
 emptyMultiImportState = MultiImportState
-    { multiImportSeq        = 0
+    { multiImportSeq        = initialReqSeq
     , multiImportHandle     = Nothing
     , multiImportProgress   = Nothing
     , multiImportLiveCounts = (0, 0)
@@ -2007,7 +2027,7 @@ emptyMultiImportState = MultiImportState
 -- | 認証切替・ログアウト時に世代番号を進めて複数ファイル逐次インポート状態を安全初期化する。
 resetMultiImportState :: MultiImportState -> MultiImportState
 resetMultiImportState mi = emptyMultiImportState
-    { multiImportSeq = mi.multiImportSeq + 1
+    { multiImportSeq = nextReqSeq mi.multiImportSeq
     }
 
 -- | クライアントコアの状態モデル (Miso Model)。
@@ -2020,7 +2040,7 @@ data ClientState = ClientState
       -- ^ ブラウザのネットワークオンライン / オフライン状態
     , authState                    :: !AuthState
       -- ^ 認証セッション状態 (確認中 / 未認証フォーム / 認証済み)
-    , authSessionSeq               :: !Int
+    , authSessionSeq               :: !SessionSeq
       -- ^ 認証セッション世代番号 (ログアウト・401 失効・再ログイン時の古い非同期応答を完全に無視する)
     , isLoggingOut                 :: !Bool
       -- ^ ログアウト API 実行中フラグ
@@ -2056,9 +2076,9 @@ data ClientState = ClientState
       -- ^ サーバ側の総一致文書件数
     , serverListOffset             :: !Int
       -- ^ サーバ一覧ページネーションの現在取得済みオフセット (重複・削除ずれによる無限取得防止用)
-    , listRequestSeq               :: !Int
+    , listRequestSeq               :: !(ReqSeq DocsListTag)
       -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
-    , listSearchDebounceSeq        :: !Int
+    , listSearchDebounceSeq        :: !(ReqSeq ListSearchDebounceTag)
       -- ^ サイドバー検索入力デバウンスの世代番号 (古い遅延タイマ発火の破棄に使用)
     , isLoadingDocuments           :: !Bool
       -- ^ 文書一覧読み込み中フラグ
@@ -2072,13 +2092,15 @@ data ClientState = ClientState
       -- ^ 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態
     , bulkTrash                    :: !BulkTrashState
       -- ^ ゴミ箱一括操作および削除確認モーダルの状態
+    , activeBatchJob               :: !(Maybe ActiveBatchJob)
+      -- ^ 進行中の排他非同期バッチジョブ継続状態 (一括出力・ZIP 出力・復元・複数取込・ゴミ箱一括操作, M79 RF-CLH-05)
     , pendingListReloadAfterCreate :: !Bool
       -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
     , pendingListReloadAfterImport :: !Bool
       -- ^ ゴミ箱タブからのインポート完了後に稼働中一覧を再取得するフラグ
     , openingDocumentId            :: !(Maybe DocumentId)
       -- ^ 現在 GET 中の文書 ID (レース時の古い応答を無視するためのガード)
-    , selectedRefreshSeq           :: !Int
+    , selectedRefreshSeq           :: !(ReqSeq DocRefreshTag)
       -- ^ 選択中文書の最新化 GET リクエスト世代番号 (同一文書再オープン・手動更新時の古い応答破棄用)
     , autoOpeningDraftId           :: !(Maybe DocumentId)
       -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
@@ -2140,7 +2162,7 @@ data ClientState = ClientState
       -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
     , syncRetryAttempt             :: !Int
       -- ^ 一時通信エラー／5xx／429 に対する指数バックオフ自動再試行の現在回数 (0 = 未予約)
-    , syncRetrySeq                 :: !Int
+    , syncRetrySeq                 :: !(ReqSeq SyncRetryTag)
       -- ^ 自動再試行タイマーおよび再接続プローブの世代番号 (古い遅延応答の破棄用)
     , syncLockHeld                 :: !Bool
       -- ^ 本タブがクロス・タブ排他同期ロック (@navigator.locks@ / リース) を保持しているか
@@ -2188,7 +2210,7 @@ data ClientState = ClientState
       -- ^ オフライン新規文書作成時のローカル仮 ID 生成用単調増加連番
     , conflictMerge                :: !(Maybe ConflictMergeState)
       -- ^ 競合解決用 3-way マージモーダルの現在状態
-    , mergeRequestSeq              :: !Int
+    , mergeRequestSeq              :: !(ReqSeq MergeTag)
       -- ^ 3-way マージ読み込みリクエストの世代番号
     , draftCenter                  :: !DraftCenterState
       -- ^ ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)
@@ -2226,7 +2248,7 @@ data ClientState = ClientState
       -- ^ 直近発生したユーザー向けエラーメッセージ
     , statusNotice                 :: !(Maybe StatusNotice)
       -- ^ フローティング・トーストとして表示中の通知 (自動消去またはスティッキー)
-    , noticeSeqCounter             :: !Int
+    , noticeSeqCounter             :: !(ReqSeq NoticeTag)
       -- ^ 通知トースト発行ごとに単調増加する世代カウンタ (セッション横断で単調増加し旧タイマー誤消去を防ぐ)
     , tzOffsetMinutes              :: !Int
       -- ^ ブラウザのローカルタイムゾーンの UTC からのオフセット (分、JST は +540)
@@ -2330,7 +2352,7 @@ initialClientStateWithBase initBasePath exts =
             { connectionStatus             = ConnChecking
             , networkStatus                = NetworkOnline
             , authState                    = AuthChecking
-            , authSessionSeq               = 0
+            , authSessionSeq               = initialSessionSeq
             , isLoggingOut                 = False
             , isRevalidatingAuth           = False
             , isCheckingVisibilityAuth     = False
@@ -2348,18 +2370,19 @@ initialClientStateWithBase initBasePath exts =
             , documentSummaries            = []
             , totalDocuments               = 0
             , serverListOffset             = 0
-            , listRequestSeq               = 0
-            , listSearchDebounceSeq        = 0
+            , listRequestSeq               = initialReqSeq
+            , listSearchDebounceSeq        = initialReqSeq
             , isLoadingDocuments           = False
             , isLoadingMoreDocuments       = False
             , isCreatingDocument           = False
             , isImportingDocument          = False
             , bulkExport                   = emptyBulkExportState
             , bulkTrash                    = emptyBulkTrashState
+            , activeBatchJob               = Nothing
             , pendingListReloadAfterCreate = False
             , pendingListReloadAfterImport = False
             , openingDocumentId            = Nothing
-            , selectedRefreshSeq           = 0
+            , selectedRefreshSeq           = initialReqSeq
             , autoOpeningDraftId           = Nothing
             , savingDocument               = Nothing
             , savingBaseDocument           = Nothing
@@ -2390,7 +2413,7 @@ initialClientStateWithBase initBasePath exts =
             , syncingItem                  = Nothing
             , syncSkippedDocIds            = Set.empty
             , syncRetryAttempt             = 0
-            , syncRetrySeq                 = 0
+            , syncRetrySeq                 = initialReqSeq
             , syncLockHeld                 = False
             , syncLockRequesting           = False
             , retrySyncAfterLockFail       = False
@@ -2414,7 +2437,7 @@ initialClientStateWithBase initBasePath exts =
             , conflictWriteRollbacks       = Map.empty
             , localDocSeq                  = 0
             , conflictMerge                = Nothing
-            , mergeRequestSeq              = 0
+            , mergeRequestSeq              = initialReqSeq
             , editorSyncVersion            = 0
             , editorStats                  = emptyEditorStats
             , writingStats                 = emptyWritingStatsState
@@ -2432,7 +2455,7 @@ initialClientStateWithBase initBasePath exts =
             , confirmPermanentDelete       = Nothing
             , lastError                    = Nothing
             , statusNotice                 = Nothing
-            , noticeSeqCounter             = 0
+            , noticeSeqCounter             = initialReqSeq
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , guestDisplaySettings         = defaultDisplaySettings
@@ -2496,73 +2519,6 @@ data BulkPanelMode
     | BulkPanelRemoveTags
       -- ^ 一括タグ削除入力パネル展開中
     deriving (Eq, Ord, Enum, Bounded)
-
--- | 複数選択一括操作・フォルダ管理・タグ管理 UI アクションの集約型 (M66)。
--- 'ClientAction' コンストラクタ肥大化を防ぎ Wasm バイナリサイズを抑える。
-data BulkOrganizeAction
-    = BulkActToggleSelectMode
-      -- ^ 複数選択モードの ON/OFF 切替
-    | BulkActToggleDoc !DocumentId
-      -- ^ 指定文書の選択状態トグル
-    | BulkActSelectAllVisible
-      -- ^ 現在表示中の一覧文書を上限 (200 件) まで全選択
-    | BulkActClearSelection
-      -- ^ 選択中文書をすべて解除
-    | BulkActSetPanel !BulkPanelMode
-      -- ^ 移動／タグ追加／タグ削除インラインパネルの切替
-    | BulkActUpdateFolderInput !Text
-      -- ^ 一括フォルダ移動先の入力値更新
-    | BulkActUpdateTagsInput !Text
-      -- ^ 一括タグ追加／削除の入力値更新
-    | BulkActSubmitMoveFolder
-      -- ^ 入力欄のフォルダへ選択文書を一括移動 (空欄時はルート)
-    | BulkActSubmitMoveToRoot
-      -- ^ 選択文書をルート (未分類) へ一括移動
-    | BulkActSubmitAddTags
-      -- ^ 入力欄のタグ群を選択文書へ一括追加
-    | BulkActSubmitRemoveTags
-      -- ^ 入力欄のタグ群を選択文書から一括削除
-    | BulkActSubmitSetPinned !Bool
-      -- ^ 選択文書のピン留め状態を一括設定
-    | BulkActSubmitSoftDelete
-      -- ^ 選択文書を一括ゴミ箱移動
-    | BulkActSubmitRestore
-      -- ^ 選択したゴミ箱文書を一括復元
-    | BulkActRequestPermanentDelete
-      -- ^ 選択したゴミ箱文書の一括完全削除確認モーダルを開く
-    | BulkActCancelPermanentDelete
-      -- ^ 一括完全削除確認モーダルを閉じる
-    | BulkActConfirmPermanentDelete
-      -- ^ 選択したゴミ箱文書の一括完全削除を確定実行
-    | BulkActOpenFolderManage !FolderPath
-      -- ^ 指定フォルダの管理インラインパネルを開く
-    | BulkActCloseFolderManage
-      -- ^ フォルダ管理インラインパネルを閉じる
-    | BulkActUpdateFolderRenameInput !Text
-      -- ^ フォルダリネーム先の入力値更新
-    | BulkActSubmitRenameFolder
-      -- ^ フォルダの一括リネームを実行
-    | BulkActSubmitDeleteFolderRoot
-      -- ^ フォルダ削除 (ルート退避) を実行
-    | BulkActRequestDeleteFolderTrash
-      -- ^ フォルダ削除 (配下ゴミ箱移動) の確認状態へ遷移
-    | BulkActConfirmDeleteFolderTrash
-      -- ^ フォルダ削除 (配下ゴミ箱移動) を確定実行
-    | BulkActToggleTagManager
-      -- ^ タグ一括管理パネルの開閉
-    | BulkActSelectManageTag !Tag
-      -- ^ 編集・削除対象のタグを選択
-    | BulkActCloseManageTag
-      -- ^ タグ個別編集パネルを閉じる
-    | BulkActUpdateTagRenameInput !Text
-      -- ^ タグリネーム／統合先の入力値更新
-    | BulkActSubmitRenameTag
-      -- ^ タグの一括リネーム／統合を実行
-    | BulkActRequestDeleteTag
-      -- ^ タグ一括削除の確認状態へ遷移
-    | BulkActConfirmDeleteTag
-      -- ^ タグ一括削除を確定実行
-    deriving (Eq)
 
 -- | 複数選択一括操作・フォルダ管理・タグ管理の独立 UI 状態 (M66)。
 data BulkOrganizeState = BulkOrganizeState
@@ -2634,48 +2590,6 @@ data TagSuggestionItem = TagSuggestionItem
       -- ^ 現在の入力値に既に含まれているか
     } deriving (Eq)
 
--- | 文書テンプレートモーダルおよびパレット操作の集約アクション型 (M66 Phase 3)。
-data TemplateAction
-    = TplActOpenModal
-      -- ^ テンプレートモーダルを開く
-    | TplActCloseModal
-      -- ^ テンプレートモーダルを閉じる
-    | TplActReload
-      -- ^ サーバからテンプレート一覧を再取得する
-    | TplActUpdateCreateTitle !Text
-      -- ^ 新規文書作成時の任意タイトル入力 (@{{title}}@ 変数用) を更新する
-    | TplActTogglePreview !TemplateId
-      -- ^ 指定テンプレートの変数展開プレビュー表示を切り替える
-    | TplActRequestCreateDoc !TemplateId
-      -- ^ 指定テンプレートから新規文書作成を要求する (未保存確認対応・オンライン／オフライン両対応)
-    | TplActStartCreate
-      -- ^ テンプレート編集モードを解除し新規登録フォームへ戻す
-    | TplActStartEdit !TemplateId
-      -- ^ 指定テンプレートを編集フォームへ読み込む
-    | TplActFillFromCurrentDoc
-      -- ^ 現在開いている文書のタイトル・本文・形式・フォルダ・タグをフォームへ取り込む
-    | TplActUpdateName !Text
-      -- ^ フォーム: テンプレート名を更新する
-    | TplActUpdateTitlePattern !Text
-      -- ^ フォーム: タイトル雛形を更新する
-    | TplActUpdateBodyPattern !Text
-      -- ^ フォーム: 本文雛形を更新する
-    | TplActUpdateFormat !DocumentFormat
-      -- ^ フォーム: 記法フォーマットを更新する
-    | TplActUpdateFolder !Text
-      -- ^ フォーム: 既定フォルダを更新する
-    | TplActUpdateTags !Text
-      -- ^ フォーム: 既定タグを更新する
-    | TplActSubmitForm
-      -- ^ フォームの内容を検証してテンプレートを登録または更新する
-    | TplActRequestDelete !TemplateId
-      -- ^ 指定テンプレートの削除 2 段階確認を開始する
-    | TplActCancelDelete
-      -- ^ テンプレート削除の確認状態を解除する
-    | TplActConfirmDelete !TemplateId
-      -- ^ 指定テンプレートの削除を確定実行する
-    deriving (Eq)
-
 -- | 文書テンプレートモーダルの UI 状態 (M66 Phase 3)。
 data TemplateModalState = TemplateModalState
     { tplModalOpen        :: !Bool
@@ -2712,7 +2626,7 @@ data TemplateModalState = TemplateModalState
       -- ^ フォーム: 既定タグ (カンマ区切り)
     , tplFormError        :: !(Maybe Text)
       -- ^ フォーム検証または API 失敗エラー文言
-    , tplRequestSeq       :: !Int
+    , tplRequestSeq       :: !(ReqSeq TemplatesFetchTag)
       -- ^ テンプレート一覧取得の世代番号
     , tplPendingCreateReq :: !(Maybe CreateDocumentRequest)
       -- ^ テンプレートからのオンライン作成失敗時オフラインフォールバック用リクエスト保持
@@ -2738,14 +2652,14 @@ emptyTemplateModalState = TemplateModalState
     , tplFolderInput      = ""
     , tplTagsInput        = ""
     , tplFormError        = Nothing
-    , tplRequestSeq       = 0
+    , tplRequestSeq       = initialReqSeq
     , tplPendingCreateReq = Nothing
     }
 
 -- | 認証切替・ログアウト時に世代番号を進めて 'TemplateModalState' を安全初期化する。
 resetTemplateModalState :: TemplateModalState -> TemplateModalState
 resetTemplateModalState tm = emptyTemplateModalState
-    { tplRequestSeq = tm.tplRequestSeq + 1
+    { tplRequestSeq = nextReqSeq tm.tplRequestSeq
     }
 
 -- | 現在選択中ドキュメントを参照している他文書（バックリンク）の取得・表示状態 (M67 Phase 3)。
@@ -2760,7 +2674,7 @@ data BacklinksState = BacklinksState
       -- ^ バックリンク総件数
     , backlinksFromCache :: !Bool
       -- ^ オフラインキャッシュからローカル算出した結果か
-    , backlinksSeq       :: !Int
+    , backlinksSeq       :: !(ReqSeq BacklinksTag)
       -- ^ バックリンク取得リクエスト世代番号 (古い非同期応答の破棄用)
     } deriving (Eq)
 
@@ -2772,13 +2686,13 @@ emptyBacklinksState = BacklinksState
     , backlinksItems     = []
     , backlinksTotal     = 0
     , backlinksFromCache = False
-    , backlinksSeq       = 0
+    , backlinksSeq       = initialReqSeq
     }
 
 -- | 文書切替・認証切替時に世代番号を進めて 'BacklinksState' を安全初期化する。
 resetBacklinksState :: BacklinksState -> BacklinksState
 resetBacklinksState bs = emptyBacklinksState
-    { backlinksSeq = bs.backlinksSeq + 1
+    { backlinksSeq = nextReqSeq bs.backlinksSeq
     }
 
 -- | 公開共有リンク管理モーダルで選択可能な有効期限プリセット (M71 Phase 3)。
@@ -2804,7 +2718,7 @@ data DocumentShareModalState = DocumentShareModalState
       -- ^ 対象文書 ID
     , shareDocTitle       :: !Text
       -- ^ 対象文書タイトル (モーダルヘッダ表示用)
-    , shareFetchSeq       :: !Int
+    , shareFetchSeq       :: !(ReqSeq ShareFetchTag)
       -- ^ 非同期応答レース防止用の単調増加世代番号
     , shareLoading        :: !Bool
       -- ^ @GET /api/documents/{id}/share@ 読み込み中か
@@ -2838,7 +2752,7 @@ emptyDocumentShareModalState = DocumentShareModalState
     { shareModalOpen      = False
     , shareDocId          = Nothing
     , shareDocTitle       = ""
-    , shareFetchSeq       = 0
+    , shareFetchSeq       = initialReqSeq
     , shareLoading        = False
     , shareSubmitting     = False
     , shareStatus         = Nothing
@@ -2856,14 +2770,14 @@ emptyDocumentShareModalState = DocumentShareModalState
 -- | モーダル閉鎖・文書切替・認証切替時に世代番号を進めて 'DocumentShareModalState' を安全初期化する。
 resetDocumentShareModalState :: DocumentShareModalState -> DocumentShareModalState
 resetDocumentShareModalState sm = emptyDocumentShareModalState
-    { shareFetchSeq = sm.shareFetchSeq + 1
+    { shareFetchSeq = nextReqSeq sm.shareFetchSeq
     }
 
 -- | 未認証公開閲覧ルート (@/shared/<token>@) のスタンドアロン読み取り専用ビュー状態 (M71 Phase 3)。
 data PublicShareViewState = PublicShareViewState
     { pubShareToken            :: !(Maybe ShareToken)
       -- ^ URL から解決した公開共有トークン (不正 URL 時は 'Nothing')
-    , pubShareFetchSeq         :: !Int
+    , pubShareFetchSeq         :: !(ReqSeq PublicShareFetchTag)
       -- ^ 非同期取得・解除レース防止用の世代番号
     , pubShareLoading          :: !Bool
       -- ^ @GET /api/public/shared/{token}@ 読み込み中か
@@ -2890,7 +2804,7 @@ data PublicShareViewState = PublicShareViewState
     } deriving (Eq)
 
 -- | 有効な 'ShareToken' で公開閲覧ルートへ遷移した直後の読み込み状態を生成する。
-initialPublicShareViewState :: Int -> PreviewWritingDirection -> ShareToken -> PublicShareViewState
+initialPublicShareViewState :: ReqSeq PublicShareFetchTag -> PreviewWritingDirection -> ShareToken -> PublicShareViewState
 initialPublicShareViewState seqNo initDir tok = PublicShareViewState
     { pubShareToken            = Just tok
     , pubShareFetchSeq         = seqNo
@@ -2908,7 +2822,7 @@ initialPublicShareViewState seqNo initDir tok = PublicShareViewState
     }
 
 -- | 不正な @/shared/...@ URL で公開閲覧ルートへ遷移した際の 404 表示状態を生成する。
-notFoundPublicShareViewState :: Int -> PreviewWritingDirection -> PublicShareViewState
+notFoundPublicShareViewState :: ReqSeq PublicShareFetchTag -> PreviewWritingDirection -> PublicShareViewState
 notFoundPublicShareViewState seqNo initDir = PublicShareViewState
     { pubShareToken            = Nothing
     , pubShareFetchSeq         = seqNo
@@ -2924,64 +2838,6 @@ notFoundPublicShareViewState seqNo initDir = PublicShareViewState
     , pubShareNotFound         = True
     , pubShareUnlockError      = Nothing
     }
-
--- | 公開共有リンク管理モーダルおよび公開閲覧ビューのサブアクション型 (M71 Phase 3)。
-data ShareAction
-    = ShareActOpenModal
-      -- ^ 現在選択中の文書の公開共有リンク管理モーダルを開く
-    | ShareActCloseModal
-      -- ^ 公開共有リンク管理モーダルを閉じる
-    | ShareActOriginLoaded !Int !Text
-      -- ^ ブラウザの @window.location.origin@ 読み取り完了 (モーダル世代番号, オリジン文字列)
-    | ShareActStatusLoaded !Int !Int !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
-      -- ^ @GET /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 対象文書 ID, 結果)
-    | ShareActSelectExpiry !ShareExpiryPreset
-      -- ^ 有効期限プリセットを選択する
-    | ShareActInputPasscode !Text
-      -- ^ 任意パスコード入力欄の値を更新する
-    | ShareActTogglePasscodeVisibility
-      -- ^ パスコード入力欄の表示／非表示を切り替える
-    | ShareActToggleClearPasscode !Bool
-      -- ^ 既存パスコード保護解除チェックボックスを切り替える
-    | ShareActSubmit
-      -- ^ 公開リンクの新規作成または設定更新 (@POST /api/documents/{id}/share@) を送信する
-    | ShareActRequestRotate
-      -- ^ トークン再発行（旧リンク失効）2 段階確認パネルを開く
-    | ShareActCancelRotate
-      -- ^ トークン再発行 2 段階確認をキャンセルする
-    | ShareActConfirmRotate
-      -- ^ トークン再発行を確定送信 (@rotate_token: true@) する
-    | ShareActSaved !Int !Int !DocumentId !Bool !(Either ApiClientError DocumentShareStatusResponse)
-      -- ^ @POST /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 再発行か, 結果)
-    | ShareActRequestStop
-      -- ^ 公開停止 2 段階確認パネルを開く
-    | ShareActCancelStop
-      -- ^ 公開停止 2 段階確認をキャンセルする
-    | ShareActConfirmStop
-      -- ^ 公開停止を確定送信 (@DELETE /api/documents/{id}/share@) する
-    | ShareActDeleted !Int !Int !DocumentId !(Either ApiClientError ())
-      -- ^ @DELETE /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 結果)
-    | ShareActCopyUrl
-      -- ^ 公開共有 URL をクリップボードへコピーする
-    | ShareActUrlCopied !Int !(Either Text ())
-      -- ^ 公開共有 URL コピー結果 (モーダル世代, 結果)
-    | ShareActPublicLoaded !Int !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
-      -- ^ @GET /api/public/shared/{token}@ の応答受信 (ビュー世代, トークン, 結果)
-    | ShareActPublicInputPasscode !Text
-      -- ^ 公開閲覧ページのパスコード入力欄を更新する
-    | ShareActPublicTogglePasscodeVisibility
-      -- ^ 公開閲覧ページのパスコード入力欄表示／非表示を切り替える
-    | ShareActPublicSubmitUnlock
-      -- ^ 公開閲覧ページのパスコード解除 (@POST /api/public/shared/{token}/unlock@) を送信する
-    | ShareActPublicUnlocked !Int !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
-      -- ^ @POST /api/public/shared/{token}/unlock@ の応答受信 (ビュー世代, トークン, 結果)
-    | ShareActPublicToggleWritingDirection
-      -- ^ 公開閲覧ページの横書き／縦書き表示を切り替える
-    | ShareActPublicRetry
-      -- ^ 公開文書読み込みエラー時の再試行
-    | ShareActPublicExit
-      -- ^ 公開閲覧ページからアプリ本体 (@RouteHome@) へ戻る
-    deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
@@ -3013,7 +2869,6 @@ deriving instance Show MergePreviewBaseline
 deriving instance Show MergeSession
 deriving instance Show ConflictMergeState
 deriving instance Show PendingShortcutConflict
-deriving instance Show ShortcutEditorOp
 deriving instance Show ShortcutEditorState
 deriving instance Show MacroUiState
 deriving instance Show BackupRestoreReport
@@ -3023,9 +2878,7 @@ deriving instance Show ClientState
 deriving instance Show FolderSuggestionItem
 deriving instance Show TagSuggestionItem
 deriving instance Show BulkPanelMode
-deriving instance Show BulkOrganizeAction
 deriving instance Show BulkOrganizeState
-deriving instance Show TemplateAction
 deriving instance Show TemplateModalState
 deriving instance Show BacklinksState
 deriving instance Show ShareExpiryPreset
@@ -3066,34 +2919,5 @@ instance Show PublicShareViewState where
             <> ", pubShareNotFound = " <> show st.pubShareNotFound
             <> ", pubShareUnlockError = " <> show st.pubShareUnlockError
             <> "}"
-
-instance Show ShareAction where
-    show ShareActOpenModal                      = "ShareActOpenModal"
-    show ShareActCloseModal                     = "ShareActCloseModal"
-    show (ShareActOriginLoaded sq orig)         = "ShareActOriginLoaded " <> show sq <> " " <> show orig
-    show (ShareActStatusLoaded a b c d)         = "ShareActStatusLoaded " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
-    show (ShareActSelectExpiry p)               = "ShareActSelectExpiry " <> show p
-    show (ShareActInputPasscode _)              = "ShareActInputPasscode \"<redacted>\""
-    show ShareActTogglePasscodeVisibility       = "ShareActTogglePasscodeVisibility"
-    show (ShareActToggleClearPasscode b)        = "ShareActToggleClearPasscode " <> show b
-    show ShareActSubmit                         = "ShareActSubmit"
-    show ShareActRequestRotate                  = "ShareActRequestRotate"
-    show ShareActCancelRotate                   = "ShareActCancelRotate"
-    show ShareActConfirmRotate                  = "ShareActConfirmRotate"
-    show (ShareActSaved a b c d e)              = "ShareActSaved " <> show a <> " " <> show b <> " " <> show c <> " " <> show d <> " " <> show e
-    show ShareActRequestStop                    = "ShareActRequestStop"
-    show ShareActCancelStop                     = "ShareActCancelStop"
-    show ShareActConfirmStop                    = "ShareActConfirmStop"
-    show (ShareActDeleted a b c d)              = "ShareActDeleted " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
-    show ShareActCopyUrl                        = "ShareActCopyUrl"
-    show (ShareActUrlCopied sq r)               = "ShareActUrlCopied " <> show sq <> " " <> show r
-    show (ShareActPublicLoaded sq tok r)        = "ShareActPublicLoaded " <> show sq <> " " <> show tok <> " " <> show r
-    show (ShareActPublicInputPasscode _)        = "ShareActPublicInputPasscode \"<redacted>\""
-    show ShareActPublicTogglePasscodeVisibility = "ShareActPublicTogglePasscodeVisibility"
-    show ShareActPublicSubmitUnlock             = "ShareActPublicSubmitUnlock"
-    show (ShareActPublicUnlocked sq tok r)      = "ShareActPublicUnlocked " <> show sq <> " " <> show tok <> " " <> show r
-    show ShareActPublicToggleWritingDirection   = "ShareActPublicToggleWritingDirection"
-    show ShareActPublicRetry                    = "ShareActPublicRetry"
-    show ShareActPublicExit                     = "ShareActPublicExit"
 #endif
 

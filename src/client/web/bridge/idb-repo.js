@@ -105,7 +105,7 @@ function runStoreWriteTxSyncFirst(storeName, errorLabel, txBuilder) {
   return openTamatsuzuraDb().then((db) => startOnDb(db));
 }
 
-async function putStoreRecord(storeName, jsonStr) {
+async function putStoreRecord(storeName, jsonStr, rawBody) {
   let record;
   try {
     record = JSON.parse(jsonStr);
@@ -113,6 +113,9 @@ async function putStoreRecord(storeName, jsonStr) {
     const msg = err && err.message ? String(err.message) : String(err);
     console.error(`[tamatsuzura] Invalid JSON for ${storeName}:`, err);
     return ffiError("invalid_json", msg);
+  }
+  if (record && typeof rawBody === "string") {
+    record.body = rawBody;
   }
   if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
     return ffiError("invalid_record", `Missing ownerId or docId for ${storeName}`);
@@ -183,7 +186,7 @@ async function listStoreRecords(storeName, ownerId) {
   }
 }
 
-async function putCachedDocument(jsonStr) {
+async function putCachedDocument(jsonStr, rawBody) {
   let record;
   try {
     record = JSON.parse(jsonStr);
@@ -191,6 +194,9 @@ async function putCachedDocument(jsonStr) {
     const msg = err && err.message ? String(err.message) : String(err);
     console.error("[tamatsuzura] Invalid JSON for cached_docs:", err);
     return ffiError("invalid_json", msg);
+  }
+  if (record && record.document && typeof record.document === "object" && typeof rawBody === "string") {
+    record.document.body = rawBody;
   }
   if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
     return ffiError("invalid_record", "Missing ownerId or docId for cached_docs");
@@ -397,62 +403,89 @@ async function listCachedDocumentSummaries(ownerId) {
   }
 }
 
+async function readCachedDocumentRecord(ownerId, docId) {
+  const db = await openTamatsuzuraDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+    const metaStore = tx.objectStore(CACHED_DOCS_STORE);
+    const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
+    const metaReq = metaStore.get([ownerId, docId]);
+    let found = null;
+    const touchMetaOnly = (meta) => {
+      try {
+        const touchReq = metaStore.put({ ...meta, lastAccessedAt: new Date().toISOString() });
+        touchReq.onerror = (ev) => {
+          if (ev && typeof ev.preventDefault === "function") {
+            ev.preventDefault();
+          }
+        };
+      } catch (_touchErr) {
+        // Ignore non-fatal LRU touch error
+      }
+    };
+    metaReq.onsuccess = () => {
+      const meta = metaReq.result || null;
+      if (!meta || meta.ownerId !== ownerId) {
+        return;
+      }
+      if (meta.document && typeof meta.document === "object") {
+        found = meta;
+        touchMetaOnly(meta);
+        return;
+      }
+      const bodyReq = bodyStore.get([ownerId, docId]);
+      bodyReq.onsuccess = () => {
+        const bodyRec = bodyReq.result || null;
+        const reconstructed = reconstructCachedDocument(meta, bodyRec);
+        if (!reconstructed) {
+          return;
+        }
+        found = reconstructed;
+        touchMetaOnly(meta);
+      };
+      bodyReq.onerror = () =>
+        reject(bodyReq.error || new Error("IndexedDB read failed (cached_doc_bodies)"));
+    };
+    metaReq.onerror = () => reject(metaReq.error || new Error("IndexedDB read failed (cached_docs)"));
+    tx.oncomplete = () => resolve(found);
+    tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
+    tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
+  });
+}
+
 async function getCachedDocument(ownerId, docId) {
   if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
     return ffiOk(null);
   }
   try {
-    const db = await openTamatsuzuraDb();
-    const item = await new Promise((resolve, reject) => {
-      const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
-      const metaStore = tx.objectStore(CACHED_DOCS_STORE);
-      const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
-      const metaReq = metaStore.get([ownerId, docId]);
-      let found = null;
-      const touchMetaOnly = (meta) => {
-        try {
-          const touchReq = metaStore.put({ ...meta, lastAccessedAt: new Date().toISOString() });
-          touchReq.onerror = (ev) => {
-            if (ev && typeof ev.preventDefault === "function") {
-              ev.preventDefault();
-            }
-          };
-        } catch (_touchErr) {
-          // Ignore non-fatal LRU touch error
-        }
-      };
-      metaReq.onsuccess = () => {
-        const meta = metaReq.result || null;
-        if (!meta || meta.ownerId !== ownerId) {
-          return;
-        }
-        if (meta.document && typeof meta.document === "object") {
-          found = meta;
-          touchMetaOnly(meta);
-          return;
-        }
-        const bodyReq = bodyStore.get([ownerId, docId]);
-        bodyReq.onsuccess = () => {
-          const bodyRec = bodyReq.result || null;
-          const reconstructed = reconstructCachedDocument(meta, bodyRec);
-          if (!reconstructed) {
-            return;
-          }
-          found = reconstructed;
-          touchMetaOnly(meta);
-        };
-        bodyReq.onerror = () =>
-          reject(bodyReq.error || new Error("IndexedDB read failed (cached_doc_bodies)"));
-      };
-      metaReq.onerror = () => reject(metaReq.error || new Error("IndexedDB read failed (cached_docs)"));
-      tx.oncomplete = () => resolve(found);
-      tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
-      tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
-    });
+    const item = await readCachedDocumentRecord(ownerId, docId);
     return ffiOk(item);
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err);
     return ffiError("idb_read_failed", msg);
+  }
+}
+
+async function getCachedDocumentEnvelope(ownerId, docId) {
+  if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+    return "NONE";
+  }
+  try {
+    const item = await readCachedDocumentRecord(ownerId, docId);
+    if (!item || !item.document || typeof item.document !== "object") {
+      return "NONE";
+    }
+    const { body, ...docMeta } = item.document;
+    const metaJson = JSON.stringify({
+      ownerId: item.ownerId,
+      docId: item.docId,
+      cachedAt: item.cachedAt,
+      document: docMeta,
+    });
+    return `OK\n${metaJson}\n${typeof body === "string" ? body : ""}`;
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    return `ERR\n${msg}`;
   }
 }
 
@@ -1166,6 +1199,7 @@ export {
   deleteCachedDocument,
   deleteStoreRecord,
   getCachedDocument,
+  getCachedDocumentEnvelope,
   hasAnyProtectedLocalData,
   listCachedDocumentSummaries,
   listCachedDocuments,

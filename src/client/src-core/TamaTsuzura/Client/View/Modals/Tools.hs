@@ -26,19 +26,23 @@ import qualified Miso.Html.Element              as H
 import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import           Miso.String                    (ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
     ( ClientAction(..)
-    , ClientState(..)
+    , MacroAction(..)
+    , ShortcutEditorOp(..)
+    )
+import           TamaTsuzura.Client.State
+    ( ClientState(..)
     , ExtensionCatalogEntry(..)
+    , ExtensionRuntimeState(..)
     , MacroUiState(..)
     , PendingShortcutConflict(..)
-    , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
-    , canCustomizeShortcuts
     , currentUserProfile
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( canCustomizeShortcuts
     , isEditorEditableForMacro
-    , ExtensionRuntimeState(..)
-    , MacroAction(..)
     )
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)

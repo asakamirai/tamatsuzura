@@ -83,6 +83,14 @@ import           TamaTsuzura.Client.I18n
     , formatMacroReplayNotice
     , formatRegisterApiError
     )
+import           TamaTsuzura.Client.Ids
+    ( DocsListTag
+    , ReqSeq
+    , RevisionCompareTag
+    , RevisionDetailTag
+    , RevisionListTag
+    , SessionSeq
+    )
 import           TamaTsuzura.Client.Macro
     ( MacroReplayExtResult(..)
     , MacroReplayFinishedPayload(..)
@@ -241,7 +249,7 @@ import           TamaTsuzura.Client.State.Helpers
 -- 通常の未ログイン状態 (HTTP 401) ではエラーバナーを出さずにログイン画面へ遷移する。
 applyAuthSessionChecked ::
        UiMessages
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError AuthSessionResponse
     -> ClientState
     -> ClientState
@@ -269,7 +277,7 @@ applyAuthSessionChecked msgs seqNo result state
 -- | ログインまたは新規登録 API 応答を状態へ純粋に反映する。
 applyAuthSubmitted ::
        UiMessages
-    -> Int
+    -> SessionSeq
     -> AuthFormMode
     -> Either ApiClientError AuthSessionResponse
     -> ClientState
@@ -761,7 +769,7 @@ applyHealthResult msgs (Left err) state =
 -- リクエスト世代番号が最新と一致しない古い応答は無視し、素早いタブ/フィルタ切替での上書きを防ぐ。
 applyDocumentsResult ::
        UiMessages
-    -> Int
+    -> ReqSeq DocsListTag
     -> Either ApiClientError DocumentListResponse
     -> ClientState
     -> ClientState
@@ -895,7 +903,7 @@ applyDocumentsResult msgs reqSeq result state
 -- 重複 ID を除外しつつ既存一覧の末尾へ追記し、総件数を最新値へ更新する。
 applyMoreDocumentsResult ::
        UiMessages
-    -> Int
+    -> ReqSeq DocsListTag
     -> Int
     -> Either ApiClientError DocumentListResponse
     -> ClientState
@@ -1840,7 +1848,7 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
 -- パネルが閉じられている場合・対象文書が変わっていた場合・一覧世代番号が一致しない陳腐応答は無視する。
 applyRevisionListLoaded ::
        UiMessages
-    -> Int
+    -> ReqSeq RevisionListTag
     -> DocumentId
     -> Bool
     -> Either ApiClientError RevisionListResponse
@@ -1905,7 +1913,7 @@ applyRevisionListLoaded msgs reqSeq docId isAppend result state
 -- パネルが閉じられている場合・詳細世代番号・対象文書 ID・選択中リビジョン番号が一致しない陳腐応答は無視する。
 applyRevisionDetailLoaded ::
        UiMessages
-    -> Int
+    -> ReqSeq RevisionDetailTag
     -> DocumentId
     -> RevisionNumber
     -> Either ApiClientError RevisionDetail
@@ -2021,7 +2029,7 @@ applyRevisionMetaSaved msgs docId revNo result state
 -- パネルが閉じられている場合・比較世代番号・対象文書 ID が一致しない陳腐応答は無視する。
 applyRevisionCompareLoaded ::
        UiMessages
-    -> Int
+    -> ReqSeq RevisionCompareTag
     -> DocumentId
     -> Either ApiClientError RevisionCompareResponse
     -> ClientState

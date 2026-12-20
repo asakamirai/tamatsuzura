@@ -63,13 +63,17 @@ import           TamaTsuzura.Client.Api
     )
 import           TamaTsuzura.Client.App
     ( AuthState(..)
+    , BulkStreamTag
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
     , ConnectionStatus(..)
     , EditorDraft(..)
     , FilterState(..)
+    , JsHandle(..)
     , SearchPanelState(..)
+    , mkJsHandle
+    , mkSessionSeq
     , noopNoticeTimerClient
     , noopSystemDiagnosticsClient
     , SystemDiagnosticsClient(..)
@@ -292,22 +296,7 @@ mkTestSearchPanel q cnt act err = SearchPanelState
 
 -- | 'ClientEnv' の診断クライアントを差し替える。
 withEnvDiagnostics :: SystemDiagnosticsClient -> ClientEnv -> ClientEnv
-withEnvDiagnostics nextDiag env = ClientEnv
-    { apiClient          = env.apiClient
-    , extensions         = env.extensions
-    , messages           = env.messages
-    , sendEditorCmd      = env.sendEditorCmd
-    , consumePendingBody = env.consumePendingBody
-    , delayMs            = env.delayMs
-    , noticeTimer        = env.noticeTimer
-    , diagnostics        = nextDiag
-    , draftStorage       = env.draftStorage
-    , offlineStore       = env.offlineStore
-    , fileTransfer       = env.fileTransfer
-    , getCurrentUtcTime  = env.getCurrentUtcTime
-    , router             = env.router
-    , setDocumentTitle   = env.setDocumentTitle
-    }
+withEnvDiagnostics nextDiag env = env { diagnostics = nextDiag }
 
 -- | HTTP ハンドラのみを注入した標準テスト用 'ClientEnv' を構築する。
 mkMockClientEnv ::
@@ -336,7 +325,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
     savedDraftsRef <- newIORef []
     deletedIdsRef <- newIORef []
     exportsRef <- newIORef []
-    bulkStreamRef <- newIORef (1 :: Int, Map.empty :: Map.Map Int (Text, [Text], Int))
+    bulkStreamRef <- newIORef (1 :: Int, Map.empty :: Map.Map (JsHandle BulkStreamTag) (Text, [Text], Int))
     let transport :: HttpTransport
         transport = HttpTransport $ \ req -> do
             modifyIORef' reqRef (\ xs -> xs <> [req])
@@ -374,20 +363,24 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , pickPrefsJsonFile = pure FilePickCancelled
             , beginBulkExport = \ exportedAt -> do
                 (nextH, active) <- readIORef bulkStreamRef
-                let fName :: Text
+                let h :: JsHandle BulkStreamTag
+                    h = mkJsHandle nextH
+                    fName :: Text
                     fName = buildBulkExportFileName exportedAt
                     hdr :: Text
                     hdr = encodeBulkExportHeader exportedAt
-                writeIORef bulkStreamRef (nextH + 1, Map.insert nextH (fName, [hdr], 0) active)
-                pure (Right nextH)
+                writeIORef bulkStreamRef (nextH + 1, Map.insert h (fName, [hdr], 0) active)
+                pure (Right h)
             , beginBulkExportWithOptions = \ exportedAt incTrashed incRevs -> do
                 (nextH, active) <- readIORef bulkStreamRef
-                let fName :: Text
+                let h :: JsHandle BulkStreamTag
+                    h = mkJsHandle nextH
+                    fName :: Text
                     fName = buildBulkExportFileName exportedAt
                     hdr :: Text
                     hdr = encodeBulkExportHeaderWithOptions exportedAt incTrashed incRevs
-                writeIORef bulkStreamRef (nextH + 1, Map.insert nextH (fName, [hdr], 0) active)
-                pure (Right nextH)
+                writeIORef bulkStreamRef (nextH + 1, Map.insert h (fName, [hdr], 0) active)
+                pure (Right h)
             , appendBulkExportDoc = \ h doc -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 case Map.lookup h active of
@@ -423,7 +416,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , abortBulkExport = \ h -> do
                 (nextH, active) <- readIORef bulkStreamRef
                 writeIORef bulkStreamRef (nextH, Map.delete h active)
-            , beginZipExport = \ _ -> pure (Right 1)
+            , beginZipExport = \ _ -> pure (Right (mkJsHandle 1))
             , appendZipExportEntry = \ _ _ -> pure (Right ())
             , finishZipExport = \ _ -> pure (Right ())
             , abortZipExport = \ _ -> pure ()
@@ -446,7 +439,10 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             , fileTransfer       = transfer
             , getCurrentUtcTime  = pure sampleLaterUtcTime
             , router             = noopBrowserRouter defaultAppBasePath
-            , setDocumentTitle   = \ _ -> pure ()
+            , setDocumentTitle          = \ _ -> pure ()
+            , readLocationOrigin        = pure ""
+            , scrollElementIntoViewById = \ _ -> pure ()
+            , discardBootPrefetch       = pure ()
             }
     pure (env, reqRef, cmdRef, savedDraftsRef, deletedIdsRef, exportsRef)
 
@@ -519,5 +515,5 @@ mkAuthenticatedStateFor session =
     (initialClientState bundledExtensions)
         { connectionStatus = ConnOnline
         , authState        = AuthAuthenticated session
-        , authSessionSeq   = 1
+        , authSessionSeq   = mkSessionSeq 1
         }

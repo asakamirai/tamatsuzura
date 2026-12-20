@@ -23,43 +23,53 @@ import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import qualified Miso.Property                   as MP
 import           Miso.String                     (fromMisoString, ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    , ExportModalAction(..)
+    , MacroAction(..)
+    , RevisionDiffAction(..)
+    , ShareAction(..)
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , EditorAction(..)
+    , ExtensionAction(..)
+    , OfflineSyncAction(..)
+    , PaletteAction(..)
+    )
+import           TamaTsuzura.Client.State
     ( BacklinksState(..)
     , BulkOrganizeState(..)
-    , ClientAction(..)
+    , BulkTrashState(..)
     , ClientState(..)
     , DiffBeforeSaveState(..)
     , EditorDraft(..)
     , EditorViewMode(..)
     , ExtensionCatalogEntry(..)
+    , ExtensionRuntimeState(..)
     , FolderSuggestionItem
     , InspectorTab(..)
     , MacroUiState(..)
+    , OutlineState(..)
+    , PreviewCacheState(..)
     , RevisionHistoryState(..)
+    , RoutingState(..)
     , SearchPanelState(..)
-    , ShareAction(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
-    , buildFolderSuggestionItems
-    , buildTagSuggestionItems
+    , WritingStatsState(..)
     , currentAuthSession
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( buildFolderSuggestionItems
+    , buildTagSuggestionItems
     , currentDocWritingGoal
+    , effectiveQuickBarCommands
     , isCurrentDocumentDirty
     , isExtQuickBarExpanded
     , isInspectorTabOpen
-    , isSwrPending
-    , effectiveQuickBarCommands
     , isMobileBottomToolbarActive
+    , isSwrPending
     , resolveWikiLinkTitleInState
-    , PreviewCacheState(..)
-    , OutlineState(..)
-    , BulkTrashState(..)
-    , WritingStatsState(..)
-    , RoutingState(..)
-    , ExtensionRuntimeState(..)
-    , ExportModalAction(..)
-    , MacroAction(..)
-    , RevisionDiffAction(..)
     )
 import           TamaTsuzura.Client.CodeHighlight (CodeTokenKind)
 import           TamaTsuzura.Client.DraftStorage  (DraftSyncState(..), StoredDraft(..))
@@ -168,7 +178,7 @@ viewEditorPane msgs state =
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary"
-                                  , HE.onClick RequestCreateDocument
+                                  , HE.onClick (DocumentsAct RequestCreateDocument)
                                   ] <> disabledAttr (state.isCreatingDocument || state.isImportingDocument)
                                 )
                                 [ text (ms msgs.actionNewDocument) ]
@@ -177,7 +187,7 @@ viewEditorPane msgs state =
                                 , HP.class_ "tt-btn tt-btn-secondary tt-launcher-trigger-btn tt-empty-launcher-btn"
                                 , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
                                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
-                                , HE.onClick OpenQuickSwitcher
+                                , HE.onClick (PaletteAct OpenQuickSwitcher)
                                 ]
                                 [ text (ms msgs.editorToolsUi.actionUnifiedLauncher) ]
                             ]
@@ -289,7 +299,7 @@ viewActiveEditor msgs state doc =
                 )
             , HP.aria_ "label" (ms msgs.editorToolsUi.kbAccessorySearchAria)
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
-            , HE.onClick (ToggleSearchPanel False)
+            , HE.onClick (EditorAct (ToggleSearchPanel False))
             ]
             (viewAdaptiveLabel msgs.actionSearchToggle msgs.editorToolsUi.actionSearchCompact)
         , H.button_
@@ -297,7 +307,7 @@ viewActiveEditor msgs state doc =
             , HP.class_ "tt-btn tt-btn-secondary tt-md-helper-btn tt-kb-accessory-only tt-kb-preview-btn"
             , HP.aria_ "label" (ms msgs.editorToolsUi.kbAccessoryPreviewAria)
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.modePreviewLabel ScTogglePreview))
-            , HE.onClick (SetEditorViewMode ModePreview)
+            , HE.onClick (DocumentsAct (SetEditorViewMode ModePreview))
             ]
             (viewAdaptiveLabel msgs.modePreviewLabel msgs.modePreviewCompact)
         ]
@@ -334,7 +344,7 @@ viewDraftRecoveryBanner msgs state doc readOnly =
                         ( [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                                  , HE.onClick ApplyStaleDraft
+                                  , HE.onClick (OfflineSyncAct ApplyStaleDraft)
                                   ] <> disabledAttr isSaving
                                 )
                                 [ text (ms msgs.actionApplyDraft) ]
@@ -343,7 +353,7 @@ viewDraftRecoveryBanner msgs state doc readOnly =
                             <> [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                      , HE.onClick DiscardCurrentDraft
+                                      , HE.onClick (OfflineSyncAct DiscardCurrentDraft)
                                       ] <> disabledAttr isSaving
                                     )
                                     [ text (ms msgs.actionDiscardDraft) ]
@@ -358,7 +368,7 @@ viewDraftRecoveryBanner msgs state doc readOnly =
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                  , HE.onClick DiscardCurrentDraft
+                                  , HE.onClick (OfflineSyncAct DiscardCurrentDraft)
                                   ] <> disabledAttr isSaving
                                 )
                                 [ text (ms msgs.actionDiscardDraft) ]
@@ -400,7 +410,7 @@ viewEditorToolbar msgs state doc =
             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-mobile-only tt-compact-icon-btn tt-toolbar-back-btn"
             , HP.aria_ "label" (ms msgs.actionBackToList)
             , HP.title_ (ms msgs.actionBackToList)
-            , HE.onClick ReturnToList
+            , HE.onClick (DocumentsAct ReturnToList)
             ]
             (viewAdaptiveLabel msgs.actionBackToList msgs.actionBackToListCompact)
 
@@ -412,7 +422,7 @@ viewEditorToolbar msgs state doc =
               , HP.aria_ "label" (ms msgs.actionUndo)
               , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionUndo ScUndo))
               , textProp "data-keep-editor-focus" "true"
-              , HE.onClick EditorUndoClicked
+              , HE.onClick (EditorAct EditorUndoClicked)
               ] <> disabledAttr (readOnly || not state.canUndo)
             )
             (viewAdaptiveLabel msgs.actionUndo msgs.actionUndoCompact)
@@ -425,7 +435,7 @@ viewEditorToolbar msgs state doc =
               , HP.aria_ "label" (ms msgs.actionRedo)
               , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionRedo ScRedo))
               , textProp "data-keep-editor-focus" "true"
-              , HE.onClick EditorRedoClicked
+              , HE.onClick (EditorAct EditorRedoClicked)
               ] <> disabledAttr (readOnly || not state.canRedo)
             )
             (viewAdaptiveLabel msgs.actionRedo msgs.actionRedoCompact)
@@ -437,7 +447,7 @@ viewEditorToolbar msgs state doc =
             , HP.class_ (ms (searchBtnClass <> " tt-desktop-only tt-toolbar-search-btn"))
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
             , HP.aria_ "pressed" (if state.searchPanel.isOpen then "true" else "false")
-            , HE.onClick (ToggleSearchPanel False)
+            , HE.onClick (EditorAct (ToggleSearchPanel False))
             ]
             [ text (ms msgs.actionSearchToggle) ]
 
@@ -460,7 +470,7 @@ viewEditorToolbar msgs state doc =
                   , HP.aria_ "expanded" (if inspectorOpen then "true" else "false")
                   , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.inspectorToggleLabel ScToggleOutline))
                   , textProp "data-keep-editor-focus" "true"
-                  , HE.onClick ToggleInspector
+                  , HE.onClick (DisplayAct ToggleInspector)
                   ] <> disabledAttr state.revisionHistory.isHistoryOpen
                 )
                 ( H.span_ [] [ text (ms msgs.editorToolsUi.inspectorToggleLabel) ]
@@ -477,7 +487,7 @@ viewEditorToolbar msgs state doc =
               , HP.aria_ "pressed" (if state.zenModeActive then "true" else "false")
               , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
               , textProp "data-keep-editor-focus" "true"
-              , HE.onClick ToggleZenMode
+              , HE.onClick (DisplayAct ToggleZenMode)
               ] <> disabledAttr state.revisionHistory.isHistoryOpen
             )
             [ text (ms msgs.editorToolsUi.actionToggleZenMode) ]
@@ -491,13 +501,13 @@ viewEditorToolbar msgs state doc =
                     , HP.aria_ "label" (ms msgs.actionToolbarMore)
                     , HP.title_ (ms msgs.actionToolbarMore)
                     , HP.aria_ "expanded" (if state.toolbarMenuOpen then "true" else "false")
-                    , HE.onClick ToggleToolbarMenu
+                    , HE.onClick (DisplayAct ToggleToolbarMenu)
                     ]
                     (viewAdaptiveLabel msgs.actionToolbarMore msgs.actionToolbarMoreCompact)
               ]
                 <> [ H.div_
                         [ HP.class_ "tt-overflow-backdrop"
-                        , HE.onClick CloseOverflowMenus
+                        , HE.onClick (DisplayAct CloseOverflowMenus)
                         ]
                         []
                    | state.toolbarMenuOpen
@@ -508,7 +518,7 @@ viewEditorToolbar msgs state doc =
                                 [ HP.type_ "button"
                                 , HP.class_ (ms (searchBtnClass <> " tt-mobile-only"))
                                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionSearchToggle ScFind))
-                                , HE.onClick (ToggleSearchPanel False)
+                                , HE.onClick (EditorAct (ToggleSearchPanel False))
                                 ]
                                 [ text (ms msgs.actionSearchToggle) ]
                           , H.button_
@@ -517,7 +527,7 @@ viewEditorToolbar msgs state doc =
                                   , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOutline state then "true" else "false")
                                   , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleOutline ScToggleOutline))
                                   , textProp "data-keep-editor-focus" "true"
-                                  , HE.onClick (OpenInspectorTab InspectorOutline)
+                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorOutline))
                                   ] <> disabledAttr state.revisionHistory.isHistoryOpen
                                 )
                                 [ text (ms msgs.editorToolsUi.inspectorTabOutline) ]
@@ -525,7 +535,7 @@ viewEditorToolbar msgs state doc =
                                 ( [ HP.type_ "button"
                                   , HP.class_ (ms metaBtnClass)
                                   , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOrganize state then "true" else "false")
-                                  , HE.onClick (OpenInspectorTab InspectorOrganize)
+                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorOrganize))
                                   ] <> disabledAttr state.revisionHistory.isHistoryOpen
                                 )
                                 [ text (ms msgs.editorToolsUi.inspectorTabOrganize) ]
@@ -533,7 +543,7 @@ viewEditorToolbar msgs state doc =
                                 ( [ HP.type_ "button"
                                   , HP.class_ (ms lintBtnClass)
                                   , HP.aria_ "expanded" (if isInspectorTabOpen InspectorDiagnostics state then "true" else "false")
-                                  , HE.onClick (OpenInspectorTab InspectorDiagnostics)
+                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorDiagnostics))
                                   ] <> disabledAttr state.revisionHistory.isHistoryOpen
                                 )
                                 ( H.span_ [] [ text (ms msgs.editorToolsUi.inspectorTabDiagnostics) ]
@@ -547,7 +557,7 @@ viewEditorToolbar msgs state doc =
                                   , HP.aria_ "pressed" (if state.zenModeActive then "true" else "false")
                                   , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
                                   , textProp "data-keep-editor-focus" "true"
-                                  , HE.onClick ToggleZenMode
+                                  , HE.onClick (DisplayAct ToggleZenMode)
                                   ] <> disabledAttr state.revisionHistory.isHistoryOpen
                                 )
                                 [ text (ms msgs.editorToolsUi.actionToggleZenMode) ]
@@ -562,7 +572,7 @@ viewEditorToolbar msgs state doc =
                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-fold-all-btn"
                                              , HP.title_ (ms msgs.editorToolsUi.actionFoldAllTitle)
                                              , textProp "data-keep-editor-focus" "true"
-                                             , HE.onClick FoldAllEditor
+                                             , HE.onClick (EditorAct FoldAllEditor)
                                              ]
                                              [ text (ms msgs.editorToolsUi.actionFoldAll) ]
                                          , H.button_
@@ -570,7 +580,7 @@ viewEditorToolbar msgs state doc =
                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-unfold-all-btn"
                                              , HP.title_ (ms msgs.editorToolsUi.actionUnfoldAllTitle)
                                              , textProp "data-keep-editor-focus" "true"
-                                             , HE.onClick UnfoldAllEditor
+                                             , HE.onClick (EditorAct UnfoldAllEditor)
                                              ]
                                              [ text (ms msgs.editorToolsUi.actionUnfoldAll) ]
                                          ]
@@ -585,14 +595,14 @@ viewEditorToolbar msgs state doc =
                                              [ HP.type_ "button"
                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                              , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.mdHelperRuby ScRuby))
-                                             , HE.onClick (ApplyRubySnippet "｜" "《" "》")
+                                             , HE.onClick (EditorAct (ApplyRubySnippet "｜" "《" "》"))
                                              ]
                                              [ text (ms msgs.mdHelperRuby) ]
                                          , H.button_
                                              [ HP.type_ "button"
                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                                              , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.mdHelperBouten ScBouten))
-                                             , HE.onClick (ToggleInlineFormat InlineFmtBouten)
+                                             , HE.onClick (EditorAct (ToggleInlineFormat InlineFmtBouten))
                                              ]
                                              [ text (ms msgs.mdHelperBouten) ]
                                          ]
@@ -651,7 +661,7 @@ viewEditorToolbar msgs state doc =
                                , H.button_
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                    , HE.onClick PrintCurrentDocument
+                                    , HE.onClick (EditorAct PrintCurrentDocument)
                                     ]
                                     [ text (ms msgs.editorToolsUi.actionPrintDocument) ]
                                , H.button_
@@ -706,7 +716,7 @@ viewEditorToolbar msgs state doc =
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ (ms pinBtnClass)
                                                   , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
-                                                  , HE.onClick (TogglePinDocument doc.id)
+                                                  , HE.onClick (DocumentsAct (TogglePinDocument doc.id))
                                                   ] <> disabledAttr pinDisabled
                                                 )
                                                 [ viewPinIcon doc.isPinned
@@ -715,14 +725,14 @@ viewEditorToolbar msgs state doc =
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"
-                                                  , HE.onClick (DuplicateDocument doc.id)
+                                                  , HE.onClick (DocumentsAct (DuplicateDocument doc.id))
                                                   ] <> disabledAttr dupDisabled
                                                 )
                                                 [ text (ms dupBtnLabel) ]
                                             , H.button_
                                                 ( [ HP.type_ "button"
                                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                                                  , HE.onClick (if isLocalDocumentId doc.id then RequestPermanentDelete doc.id else SoftDeleteDocument doc.id)
+                                                  , HE.onClick (if isLocalDocumentId doc.id then DocumentsAct (RequestPermanentDelete doc.id) else DocumentsAct (SoftDeleteDocument doc.id))
                                                   ] <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
                                                 )
                                                 [ text (ms (if isLocalDocumentId doc.id then msgs.actionDeleteLocalDoc else msgs.actionMoveToTrash)) ]
@@ -776,7 +786,7 @@ viewEditorToolbar msgs state doc =
                     , HP.title_ (ms ariaLabelText)
                     , HP.aria_ "expanded" (if isExpanded then "true" else "false")
                     , textProp "data-keep-editor-focus" "true"
-                    , HE.onClick ToggleMdHelperBar
+                    , HE.onClick (DisplayAct ToggleMdHelperBar)
                     ]
                     (viewAdaptiveLabel msgs.actionToggleMdHelper msgs.actionToggleMdHelperCompact)
                 ]
@@ -858,7 +868,7 @@ viewEditorToolbar msgs state doc =
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-toolbar-action-btn"
                       , HP.aria_ "label" (ms msgs.actionRestore)
                       , HP.title_ (ms msgs.actionRestore)
-                      , HE.onClick (RestoreDocument doc.id)
+                      , HE.onClick (DocumentsAct (RestoreDocument doc.id))
                       ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                     )
                     (viewAdaptiveLabel msgs.actionRestore msgs.actionRestoreCompact)
@@ -867,7 +877,7 @@ viewEditorToolbar msgs state doc =
                       , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-toolbar-action-btn"
                       , HP.aria_ "label" (ms msgs.actionPermanentDelete)
                       , HP.title_ (ms msgs.actionPermanentDelete)
-                      , HE.onClick (RequestPermanentDelete doc.id)
+                      , HE.onClick (DocumentsAct (RequestPermanentDelete doc.id))
                       ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                     )
                     (viewAdaptiveLabel msgs.actionPermanentDelete msgs.actionPermanentDeleteCompact)
@@ -899,7 +909,7 @@ viewEditorToolbar msgs state doc =
                           , HP.aria_ "label" (ms saveLabel)
                           , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts saveLabel ScSave))
                           , textProp "data-keep-editor-focus" "true"
-                          , HE.onClick SaveCurrentDocument
+                          , HE.onClick (DocumentsAct SaveCurrentDocument)
                           ] <> disabledAttr (isSaving || not isDirty)
                         )
                         [ text (ms saveLabel) ]
@@ -931,7 +941,7 @@ viewEditorToolbar msgs state doc =
                     , HP.title_ (ms msgs.editorToolsUi.actionVerticalPreviewAria)
                     , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
                     , textProp "data-keep-editor-focus" "true"
-                    , HE.onClick (SetPreviewWritingDirection nextWritingDir)
+                    , HE.onClick (DisplayAct (SetPreviewWritingDirection nextWritingDir))
                     ]
                     (viewAdaptiveLabel msgs.editorToolsUi.actionVerticalPreview msgs.editorToolsUi.actionVerticalPreviewCompact)
                | state.editorViewMode /= ModeEdit
@@ -943,7 +953,7 @@ viewEditorToolbar msgs state doc =
                       , HP.title_ (ms scrollSyncLabel)
                       , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
                       , textProp "data-keep-editor-focus" "true"
-                      , HE.onClick (SetScrollSyncEnabled (not state.displaySettings.synced.scrollSyncEnabled))
+                      , HE.onClick (DisplayAct (SetScrollSyncEnabled (not state.displaySettings.synced.scrollSyncEnabled)))
                       ] <> disabledAttr isVerticalPreview
                     )
                     [ text (ms msgs.editorToolsUi.actionScrollSyncShort) ]
@@ -997,7 +1007,7 @@ viewEditorToolbar msgs state doc =
                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts labelText ScTogglePreview))
                 , HP.aria_ "selected" (if state.editorViewMode == mode then "true" else "false")
                 , textProp "tabindex" (if state.editorViewMode == mode then "0" else "-1")
-                , HE.onClick (SetEditorViewMode mode)
+                , HE.onClick (DocumentsAct (SetEditorViewMode mode))
                 ]
                 btnContent
 
@@ -1011,7 +1021,7 @@ viewTitleAndMetadata msgs state readOnly =
             , HP.placeholder_ (ms msgs.fieldTitlePlaceholder)
             , HP.aria_ "label" (ms msgs.fieldTitleLabel)
             , HP.readonly_ readOnly
-            , HE.onInput (UpdateDraftTitle . toTextFromMiso)
+            , HE.onInput (DocumentsAct . UpdateDraftTitle . toTextFromMiso)
             ]
         ]
 
@@ -1071,9 +1081,9 @@ viewMetadataPanel msgs state readOnly =
                     , HP.value_ (ms currentDraft.folderInput)
                     , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
                     , HP.readonly_ readOnly
-                    , HE.onInput (UpdateDraftFolder . toTextFromMiso)
+                    , HE.onInput (DocumentsAct . UpdateDraftFolder . toTextFromMiso)
                     ]
-                , viewFolderSuggestionChips msgs.folderSuggestionsAriaLabel folderSuggestions SelectDraftFolderSuggestion
+                , viewFolderSuggestionChips msgs.folderSuggestionsAriaLabel folderSuggestions (DocumentsAct . SelectDraftFolderSuggestion)
                 ]
             , H.div_ [ HP.class_ "tt-field tt-field-wide" ]
                 [ H.label_
@@ -1089,7 +1099,7 @@ viewMetadataPanel msgs state readOnly =
                     , HP.value_ (ms currentDraft.tagsInput)
                     , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
                     , HP.readonly_ readOnly
-                    , HE.onInput (UpdateDraftTags . toTextFromMiso)
+                    , HE.onInput (DocumentsAct . UpdateDraftTags . toTextFromMiso)
                     ]
                 , viewSuggestionGroup
                     "tt-suggestion-list tt-tag-suggestions"
@@ -1101,7 +1111,7 @@ viewMetadataPanel msgs state readOnly =
   where
     onFormatChange :: Text -> ClientAction
     onFormatChange raw =
-        UpdateDraftFormat (fromRight FormatMarkdown (parseDocumentFormat raw))
+        DocumentsAct (UpdateDraftFormat (fromRight FormatMarkdown (parseDocumentFormat raw)))
 
     viewBacklinksSection :: UiMessages -> BacklinksState -> View () () ClientState ClientAction
     viewBacklinksSection m bl =
@@ -1123,7 +1133,7 @@ viewMetadataPanel msgs state readOnly =
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-backlinks-refresh-btn"
-                          , HE.onClick RefreshDocumentBacklinks
+                          , HE.onClick (DocumentsAct RefreshDocumentBacklinks)
                           ] <> disabledAttr bl.backlinksLoading
                         )
                         [ text (ms toolsUi.backlinksRefreshLabel) ]
@@ -1145,7 +1155,7 @@ viewMetadataPanel msgs state readOnly =
                 [ HP.type_ "button"
                 , HP.class_ "tt-backlinks-item-btn"
                 , textProp "data-backlink-doc-id" (ms (toText item.id))
-                , HE.onClick (OpenInternalDocumentLink item.id)
+                , HE.onClick (DocumentsAct (OpenInternalDocumentLink item.id))
                 ]
                 ( [ H.div_ [ HP.class_ "tt-backlinks-item-head" ]
                         ( H.span_ [ HP.class_ "tt-backlinks-item-title" ]
@@ -1184,7 +1194,7 @@ viewMetadataPanel msgs state readOnly =
             [ HP.type_ "button"
             , HP.class_ (ms (suggestionChipClass item.isActive))
             , HP.aria_ "pressed" (if item.isActive then "true" else "false")
-            , HE.onClick (ToggleDraftTagSuggestion item.tag)
+            , HE.onClick (DocumentsAct (ToggleDraftTagSuggestion item.tag))
             ]
             [ text (ms ("#" <> toText item.tag)) ]
 
@@ -1199,27 +1209,27 @@ viewSearchPanel msgs sp readOnly isPreviewMode =
                 , HP.value_ (ms sp.query)
                 , HP.placeholder_ (ms msgs.searchInputPlaceholder)
                 , HP.aria_ "label" (ms msgs.searchInputPlaceholder)
-                , HE.onInput (UpdateSearchQuery . toTextFromMiso)
+                , HE.onInput (EditorAct . UpdateSearchQuery . toTextFromMiso)
                 ]
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms (toggleBtnClass sp.caseSensitive))
                 , HP.aria_ "pressed" (if sp.caseSensitive then "true" else "false")
-                , HE.onClick ToggleSearchCaseSensitive
+                , HE.onClick (EditorAct ToggleSearchCaseSensitive)
                 ]
                 [ text (ms msgs.searchCaseSensitiveLabel) ]
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms (toggleBtnClass sp.wholeWord))
                 , HP.aria_ "pressed" (if sp.wholeWord then "true" else "false")
-                , HE.onClick ToggleSearchWholeWord
+                , HE.onClick (EditorAct ToggleSearchWholeWord)
                 ]
                 [ text (ms msgs.searchWholeWordLabel) ]
             , H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ (ms (toggleBtnClass (not isPreviewMode && sp.useRegex)))
                   , HP.aria_ "pressed" (if not isPreviewMode && sp.useRegex then "true" else "false")
-                  , HE.onClick ToggleSearchRegex
+                  , HE.onClick (EditorAct ToggleSearchRegex)
                   ]
                     <> disabledAttr isPreviewMode
                     <> [ HP.title_ (ms msgs.organizeUi.previewSearchRegexDisabled) | isPreviewMode ]
@@ -1230,27 +1240,27 @@ viewSearchPanel msgs sp readOnly isPreviewMode =
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                , HE.onClick FindPrevMatch
+                , HE.onClick (EditorAct FindPrevMatch)
                 ]
                 [ text (ms msgs.searchPrevLabel) ]
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                , HE.onClick FindNextMatch
+                , HE.onClick (EditorAct FindNextMatch)
                 ]
                 [ text (ms msgs.searchNextLabel) ]
             , if not readOnly && not isPreviewMode
                 then H.button_
                     [ HP.type_ "button"
                     , HP.class_ (ms (toggleBtnClass sp.showReplace))
-                    , HE.onClick ToggleReplaceRow
+                    , HE.onClick (EditorAct ToggleReplaceRow)
                     ]
                     [ text (ms msgs.searchToggleReplaceLabel) ]
                 else H.span_ [] []
             , H.button_
                 [ HP.type_ "button"
                 , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                , HE.onClick CloseSearchPanel
+                , HE.onClick (EditorAct CloseSearchPanel)
                 ]
                 [ text (ms msgs.actionDismissError) ]
             ]
@@ -1263,18 +1273,18 @@ viewSearchPanel msgs sp readOnly isPreviewMode =
                     , HP.value_ (ms sp.replacement)
                     , HP.placeholder_ (ms msgs.replaceInputPlaceholder)
                     , HP.aria_ "label" (ms msgs.replaceInputPlaceholder)
-                    , HE.onInput (UpdateReplaceText . toTextFromMiso)
+                    , HE.onInput (EditorAct . UpdateReplaceText . toTextFromMiso)
                     ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                    , HE.onClick ReplaceCurrentMatch
+                    , HE.onClick (EditorAct ReplaceCurrentMatch)
                     ]
                     [ text (ms msgs.searchReplaceLabel) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                    , HE.onClick ReplaceAllMatches
+                    , HE.onClick (EditorAct ReplaceAllMatches)
                     ]
                     [ text (ms msgs.searchReplaceAllLabel) ]
                 ]
@@ -1314,7 +1324,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                 ( [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-lint-rerun-btn"
-                          , HE.onClick RerunLastLintCommand
+                          , HE.onClick (ExtensionAct RerunLastLintCommand)
                           ] <> disabledAttr (readOnly || isBusy)
                         )
                         [ text (ms eUi.lintPanelRerunLabel) ]
@@ -1323,7 +1333,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                     <> [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-lint-fix-all-btn"
-                              , HE.onClick ApplyAllDiagnosticQuickFixes
+                              , HE.onClick (ExtensionAct ApplyAllDiagnosticQuickFixes)
                               ] <> disabledAttr (readOnly || isBusy)
                             )
                             [ text (ms (eUi.lintPanelFixAllLabel <> " (" <> Txt.pack (show fixableCount) <> ")")) ]
@@ -1332,7 +1342,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                     <> [ H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-lint-clear-btn"
-                            , HE.onClick ClearLintDiagnostics
+                            , HE.onClick (ExtensionAct ClearLintDiagnostics)
                             ]
                             [ text (ms eUi.lintPanelClearLabel) ]
                        ]
@@ -1386,7 +1396,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-lint-loc tt-lint-jump-btn"
                         , HP.aria_ "label" (ms (eUi.lintJumpAriaPrefix <> locTxt))
-                        , HE.onClick (JumpToDiagnostic idx)
+                        , HE.onClick (ExtensionAct (JumpToDiagnostic idx))
                         ]
                         [ text (ms locTxt) ]
                     , H.span_ [ HP.class_ "tt-lint-msg" ] [ text (ms (localizeText msgs diag.message)) ]
@@ -1397,7 +1407,7 @@ viewLintDiagnosticsPanel msgs state readOnly =
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-lint-quickfix-btn"
-                                  , HE.onClick (ApplyDiagnosticQuickFix idx)
+                                  , HE.onClick (ExtensionAct (ApplyDiagnosticQuickFix idx))
                                   ] <> disabledAttr isBusy
                                 )
                                 [ text (ms (localizeText msgs qf.fixTitle)) ]
@@ -1418,20 +1428,20 @@ viewMarkdownHelperBar msgs platform customShortcuts leadingButtons =
         , HP.aria_ "label" (ms msgs.mdHelperBarAriaLabel)
         ]
         ( leadingButtons
-            <> [ helperBtn msgs.mdHelperH1      ScHeading1   (SetHeadingLevel Heading1)
-               , helperBtn msgs.mdHelperH2      ScHeading2   (SetHeadingLevel Heading2)
-               , helperBtn msgs.mdHelperBold    ScBold       (ToggleInlineFormat InlineFmtBold)
-               , helperBtn msgs.mdHelperItalic  ScItalic     (ToggleInlineFormat InlineFmtItalic)
-               , helperBtn msgs.mdHelperBullet  ScBulletList (ToggleListFormat ListBullet)
-               , helperBtn msgs.mdHelperTask    ScChecklist  (ToggleListFormat ListChecklist)
-               , helperBtn msgs.mdHelperCode    ScInlineCode (ToggleInlineFormat InlineFmtCode)
-               , helperBtn msgs.mdHelperQuote   ScBlockquote ToggleBlockquote
-               , helperBtn msgs.mdHelperLink    ScLink       InsertLinkSnippet
-               , plainHelperBtn msgs.mdHelperTable msgs.paletteUi.cmdInsertTable InsertMarkdownTable
-               , helperBtn msgs.mdHelperRuby    ScRuby       (ApplyRubySnippet "｜" "《" "》")
-               , helperBtn msgs.mdHelperBouten  ScBouten     (ToggleInlineFormat InlineFmtBouten)
-               , helperBtn msgs.mdHelperIndent  ScIndentMore EditorIndentMore
-               , helperBtn msgs.mdHelperOutdent ScIndentLess EditorIndentLess
+            <> [ helperBtn msgs.mdHelperH1      ScHeading1   (EditorAct (SetHeadingLevel Heading1))
+               , helperBtn msgs.mdHelperH2      ScHeading2   (EditorAct (SetHeadingLevel Heading2))
+               , helperBtn msgs.mdHelperBold    ScBold       (EditorAct (ToggleInlineFormat InlineFmtBold))
+               , helperBtn msgs.mdHelperItalic  ScItalic     (EditorAct (ToggleInlineFormat InlineFmtItalic))
+               , helperBtn msgs.mdHelperBullet  ScBulletList (EditorAct (ToggleListFormat ListBullet))
+               , helperBtn msgs.mdHelperTask    ScChecklist  (EditorAct (ToggleListFormat ListChecklist))
+               , helperBtn msgs.mdHelperCode    ScInlineCode (EditorAct (ToggleInlineFormat InlineFmtCode))
+               , helperBtn msgs.mdHelperQuote   ScBlockquote (EditorAct ToggleBlockquote)
+               , helperBtn msgs.mdHelperLink    ScLink       (EditorAct InsertLinkSnippet)
+               , plainHelperBtn msgs.mdHelperTable msgs.paletteUi.cmdInsertTable (EditorAct InsertMarkdownTable)
+               , helperBtn msgs.mdHelperRuby    ScRuby       (EditorAct (ApplyRubySnippet "｜" "《" "》"))
+               , helperBtn msgs.mdHelperBouten  ScBouten     (EditorAct (ToggleInlineFormat InlineFmtBouten))
+               , helperBtn msgs.mdHelperIndent  ScIndentMore (EditorAct EditorIndentMore)
+               , helperBtn msgs.mdHelperOutdent ScIndentLess (EditorAct EditorIndentLess)
                ]
         )
   where
@@ -1578,7 +1588,7 @@ viewEditorWorkspace msgs state readOnly =
                         codeCopyCfg = CodeBlockCopyConfig
                             { copyLabel     = msgs.actionCopyCode
                             , copyAriaLabel = msgs.actionCopyCodeAria
-                            , onCopy        = CopyPreviewCode
+                            , onCopy        = EditorAct . CopyPreviewCode
                             }
                         isVerticalPreview :: Bool
                         isVerticalPreview =
@@ -1609,14 +1619,14 @@ viewEditorWorkspace msgs state readOnly =
                                 if isDone
                                     then msgs.editorToolsUi.previewTaskMarkUndoneAria
                                     else msgs.editorToolsUi.previewTaskMarkDoneAria
-                            , onToggleTask = TogglePreviewTaskCheckbox
+                            , onToggleTask = EditorAct . TogglePreviewTaskCheckbox
                             }
                         internalLinkCfg :: InternalLinkConfig ClientAction
                         internalLinkCfg = InternalLinkConfig
                             { appBasePath            = toText state.routing.appBasePath
                             , resolveTitle           = resolveWikiLinkTitleInState state
-                            , onOpenDocId            = OpenInternalDocumentLink
-                            , onMissingLink          = OpenWikiLinkTitle
+                            , onOpenDocId            = DocumentsAct . OpenInternalDocumentLink
+                            , onMissingLink          = DocumentsAct . OpenWikiLinkTitle
                             , missingLinkTitlePrefix = msgs.editorToolsUi.mdBrokenWikiLinkPrefix
                             }
                         previewOpts :: MarkdownPreviewOptions ClientAction
@@ -1642,14 +1652,14 @@ viewEditorWorkspace msgs state readOnly =
                                         [ H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                            , HE.onClick (ExpandPreviewBlocks False)
+                                            , HE.onClick (EditorAct (ExpandPreviewBlocks False))
                                             ]
                                             [ text (ms msgs.actionShowMoreContent) ]
                                         , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                             , textProp "data-preview-expand-all" "true"
-                                            , HE.onClick (ExpandPreviewBlocks True)
+                                            , HE.onClick (EditorAct (ExpandPreviewBlocks True))
                                             ]
                                             [ text (ms msgs.actionShowAllContent) ]
                                         ]
@@ -1686,7 +1696,7 @@ viewDocumentInspector msgs state readOnly activeTab =
                 , HP.aria_ "label" (ms toolsUi.inspectorCloseAria)
                 , HP.title_ (ms toolsUi.inspectorCloseAria)
                 , textProp "data-keep-editor-focus" "true"
-                , HE.onClick CloseInspector
+                , HE.onClick (DisplayAct CloseInspector)
                 ]
                 [ text "×" ]
             ]
@@ -1746,7 +1756,7 @@ viewDocumentInspector msgs state readOnly activeTab =
                 , textProp "tabindex" (if isActive then "0" else "-1")
                 , textProp "data-inspector-tab" (ms (tabKey tab))
                 , textProp "data-keep-editor-focus" "true"
-                , HE.onClick (OpenInspectorTab tab)
+                , HE.onClick (DisplayAct (OpenInspectorTab tab))
                 ]
                 ( H.span_ [] [ text (ms labelTxt) ]
                 : [ H.span_ [ HP.class_ "tt-inspector-tab-badge" ] [ text (ms (Txt.pack (show n))) ]
@@ -1838,7 +1848,7 @@ viewOutlineTabContent msgs state
                       , textProp "data-outline-level" (ms (Txt.pack (show clampedLevel)))
                       , textProp "data-outline-chars" (ms (Txt.pack (show secChars)))
                       , textProp "data-keep-editor-focus" "true"
-                      , HE.onClick (JumpToOutlineHeading heading.sourceLine heading.anchorId)
+                      , HE.onClick (DisplayAct (JumpToOutlineHeading heading.sourceLine heading.anchorId))
                       ] <> [ HP.aria_ "current" "location" | isActive ]
                     )
                     [ H.span_ [ HP.class_ "tt-outline-item-text" ]
@@ -1870,7 +1880,7 @@ viewEditorStatusBar msgs state readOnly =
                         , HP.aria_ "expanded" (if state.writingStats.statsPopoverOpen then "true" else "false")
                         , HP.title_ (ms statsUi.statsDetailButtonAria)
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick ToggleStatsPopover
+                        , HE.onClick (EditorAct ToggleStatsPopover)
                         ]
                         ( [ H.span_ [ HP.class_ "tt-status-metric tt-status-chars" ]
                                 [ text (ms charsMetricText) ]
@@ -1887,7 +1897,7 @@ viewEditorStatusBar msgs state readOnly =
                         , HP.aria_ "label" (ms cursorJumpAria)
                         , HP.title_ (ms cursorJumpAria)
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick OpenGoToLinePalette
+                        , HE.onClick (PaletteAct OpenGoToLinePalette)
                         ]
                         [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms (msgs.statsCursorPrefix <> " ")) ]
                         , text (ms cursorCoordText)
@@ -1901,7 +1911,7 @@ viewEditorStatusBar msgs state readOnly =
                         [ HP.type_ "button"
                         , HP.class_ (if isInspectorTabOpen InspectorDiagnostics state then "tt-btn tt-btn-secondary tt-btn-xs tt-lint-status-btn tt-btn-active" else "tt-btn tt-btn-ghost tt-btn-xs tt-lint-status-btn")
                         , HP.aria_ "expanded" (if isInspectorTabOpen InspectorDiagnostics state then "true" else "false")
-                        , HE.onClick ToggleLintPanel
+                        , HE.onClick (ExtensionAct ToggleLintPanel)
                         ]
                         [ text (ms (msgs.editorToolsUi.lintStatusBarPrefix <> showInt (length state.extRuntime.lintDiagnostics) <> msgs.documentsCountUnit)) ]
                    | not (null state.extRuntime.lintDiagnostics)
@@ -2068,7 +2078,7 @@ viewWritingStatsPopover msgs state
         H.div_ [ HP.class_ "tt-stats-popover-layer" ]
             [ H.div_
                 [ HP.class_ "tt-stats-backdrop"
-                , HE.onClick CloseStatsPopover
+                , HE.onClick (EditorAct CloseStatsPopover)
                 ]
                 []
             , H.section_
@@ -2086,7 +2096,7 @@ viewWritingStatsPopover msgs state
                         , HP.aria_ "label" (ms ui.statsCloseAria)
                         , HP.title_ (ms ui.statsCloseAria)
                         , textProp "data-stats-popover-close" "true"
-                        , HE.onClick CloseStatsPopover
+                        , HE.onClick (EditorAct CloseStatsPopover)
                         ]
                         [ text "×" ]
                     ]
@@ -2114,7 +2124,7 @@ viewWritingStatsPopover msgs state
                         <> goalProgressView
                         <> [ H.form_
                                 [ HP.class_ "tt-stats-goal-form"
-                                , HE.onSubmit ApplyWritingGoal
+                                , HE.onSubmit (EditorAct ApplyWritingGoal)
                                 ]
                                 ( [ H.input_
                                         ( [ HP.id_ "tt-stats-goal-input"
@@ -2123,7 +2133,7 @@ viewWritingStatsPopover msgs state
                                           , HP.class_ "tt-input tt-stats-goal-input"
                                           , HP.placeholder_ (ms ui.statsGoalPlaceholder)
                                           , HP.value_ (ms state.writingStats.goalInput)
-                                          , HE.onInput (UpdateWritingGoalInput . fromMisoString)
+                                          , HE.onInput (EditorAct . UpdateWritingGoalInput . fromMisoString)
                                           ]
                                             <> [ HP.aria_ "invalid" "true"
                                                | isJust state.writingStats.goalInputError
@@ -2141,7 +2151,7 @@ viewWritingStatsPopover msgs state
                                     <> [ H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                            , HE.onClick ClearWritingGoal
+                                            , HE.onClick (EditorAct ClearWritingGoal)
                                             ]
                                             [ text (ms ui.statsGoalClear) ]
                                        | isJust mGoal
@@ -2285,7 +2295,7 @@ viewWritingStatsPopover msgs state
             [ HP.type_ "button"
             , HP.class_ (if mGoal == Just n then "tt-btn tt-btn-primary tt-btn-xs tt-stats-preset-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-stats-preset-btn")
             , HP.aria_ "pressed" (if mGoal == Just n then "true" else "false")
-            , HE.onClick (SetWritingGoalPreset n)
+            , HE.onClick (EditorAct (SetWritingGoalPreset n))
             ]
             [ text (ms (formatCount n)) ]
 
@@ -2364,7 +2374,7 @@ viewExtensionQuickActions msgs state readOnly enabledCommands isExpanded =
             , HP.title_ (ms toggleAriaLabel)
             , HP.aria_ "expanded" (if isExpanded then "true" else "false")
             , textProp "data-keep-editor-focus" "true"
-            , HE.onClick ToggleExtQuickBar
+            , HE.onClick (DisplayAct ToggleExtQuickBar)
             ]
             ( viewAdaptiveLabel msgs.extensionsHeading msgs.extensionsHeadingCompact
                 <> [ H.span_ [ HP.class_ "tt-ext-toggle-icon", HP.aria_ "hidden" "true" ]
@@ -2378,7 +2388,7 @@ viewExtensionQuickActions msgs state readOnly enabledCommands isExpanded =
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-cmd-btn"
               , HP.title_ (ms (localizeText msgs cmd.description))
-              , HE.onClick (RunExtensionCommand entry.metadata.extensionId cmd.commandId)
+              , HE.onClick (ExtensionAct (RunExtensionCommand entry.metadata.extensionId cmd.commandId))
               ] <> disabledAttr (readOnly || isBusy)
             )
             [ text (ms (localizeText msgs cmd.label)) ]

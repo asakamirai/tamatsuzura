@@ -57,15 +57,18 @@ import           Miso.String
     )
 import qualified Miso.Svg.Element               as S
 import qualified Miso.Svg.Property              as SP
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
     ( ClientAction(..)
-    , ClientState(..)
+    , DisplayAction(..)
+    )
+import           TamaTsuzura.Client.State
+    ( ClientState(..)
     , FolderSuggestionItem(..)
+    , PrefsSyncState(..)
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
     , currentAuthSession
     , formatLocalTimestamp
-    , PrefsSyncState(..)
     )
 import           TamaTsuzura.Client.I18n
     ( PrefsSyncUiMessages(..)
@@ -156,7 +159,7 @@ viewSyncDisplaySegmented pUi syncEnabled isDisabled =
                 ( [ HP.type_ "button"
                   , HP.class_ (ms cls)
                   , HP.aria_ "pressed" (if active then "true" else "false")
-                  , HE.onClick (SetSyncDisplaySettings val)
+                  , HE.onClick (DisplayAct (SetSyncDisplaySettings val))
                   ] <> disabledAttr isDisabled
                 )
                 [ text (ms labelTxt) ]
@@ -312,7 +315,7 @@ viewErrorBanner msgs (Just errText) =
         , H.button_
             [ HP.type_ "button"
             , HP.class_ "tt-btn tt-btn-ghost"
-            , HE.onClick DismissError
+            , HE.onClick (DisplayAct DismissError)
             ]
             [ text (ms msgs.actionDismissError) ]
         ]

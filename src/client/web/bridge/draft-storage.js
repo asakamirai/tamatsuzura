@@ -60,13 +60,20 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   setActiveDraftContext(draftJson) {
-    if (typeof draftJson !== "string" || draftJson.length === 0) {
+    this.setActiveDraftContextWithBody(draftJson, undefined);
+  }
+
+  setActiveDraftContextWithBody(draftMetaJson, rawBody) {
+    if (typeof draftMetaJson !== "string" || draftMetaJson.length === 0) {
       this.activeDraftContext = null;
       return;
     }
     try {
-      const record = JSON.parse(draftJson);
+      const record = JSON.parse(draftMetaJson);
       if (record && isNonEmptyString(record.ownerId) && isNonEmptyString(record.docId)) {
+        if (typeof rawBody === "string") {
+          record.body = rawBody;
+        }
         this.activeDraftContext = record;
       } else {
         this.activeDraftContext = null;
@@ -431,7 +438,15 @@ class TamaTsuzuraDraftStorageBridge {
     }
   }
 
+  scheduleSaveWithBody(draftMetaJson, rawBody, debounceMs) {
+    this.scheduleSaveInternal(draftMetaJson, rawBody, debounceMs);
+  }
+
   scheduleSave(draftJson, debounceMs) {
+    this.scheduleSaveInternal(draftJson, undefined, debounceMs);
+  }
+
+  scheduleSaveInternal(draftJson, rawBody, debounceMs) {
     let record;
     try {
       record = JSON.parse(draftJson);
@@ -440,6 +455,9 @@ class TamaTsuzuraDraftStorageBridge {
       console.error("[tamatsuzura] Invalid draft JSON:", err);
       this.emit({ type: "draftSaveFailed", docId: "", error: msg });
       return;
+    }
+    if (record && typeof rawBody === "string") {
+      record.body = rawBody;
     }
 
     if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {

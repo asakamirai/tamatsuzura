@@ -108,12 +108,15 @@ module TamaTsuzura.Client.OfflineSync
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
+    , encodeCachedDocumentMetaJson
     , decodeCachedDocumentListJson
     , decodeCachedDocumentSummaryListJson
     , decodeCachedDocumentMaybeJson
+    , decodeCachedDocumentEnvelope
     , decodeDocumentIdListJson
     , decodeOfflineBodySearchJson
     , encodePendingSyncSaveJson
+    , encodePendingSyncSaveMetaJson
     , decodePendingSyncSaveListJson
     , encodeSyncConflictJson
     , decodeSyncConflictListJson
@@ -270,7 +273,7 @@ import           TamaTsuzura.Common.DocLink
 import           TamaTsuzura.Common.Quantity   (nonNegativeLength)
 import           TamaTsuzura.Common.Document
     ( Document(..)
-    , DocumentBody
+    , DocumentBody(..)
     , DocumentFormat
     , DocumentId
     , DocumentSummary(..)
@@ -2221,10 +2224,41 @@ encodeCachedDocumentJson :: CachedDocument -> Text
 encodeCachedDocumentJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
 
+-- | 'CachedDocument' の本文を除いたメタデータのみを軽量 JSON へエンコードする (M79 RF-CLH-09)。
+-- 最大 5 MiB の本文を JSON エスケープ・再パースせずに 2 引数 JSFFI で渡すために用いる。
+encodeCachedDocumentMetaJson :: CachedDocument -> Text
+encodeCachedDocumentMetaJson cd =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode $ Aeson.object
+        [ "docId"    Aeson..= cd.document.summary.id
+        , "ownerId"  Aeson..= cd.ownerId
+        , "document" Aeson..= toDocumentSummary cd.document
+        , "cachedAt" Aeson..= cd.cachedAt
+        ]
+
 -- | 'PendingSyncSave' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
 encodePendingSyncSaveJson :: PendingSyncSave -> Text
 encodePendingSyncSaveJson =
     TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | 'PendingSyncSave' の本文を除いたメタデータのみを軽量 JSON へエンコードする (M79 RF-CLH-09)。
+encodePendingSyncSaveMetaJson :: PendingSyncSave -> Text
+encodePendingSyncSaveMetaJson ps =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode . Aeson.object $
+        [ "docId"         Aeson..= ps.docId
+        , "ownerId"       Aeson..= ps.ownerId
+        , "title"         Aeson..= ps.title
+        , "format"        Aeson..= ps.format
+        , "folder"        Aeson..= ps.folder
+        , "tags"          Aeson..= ps.tags
+        , "baseRevision"  Aeson..= ps.baseRevision
+        , "baseUpdatedAt" Aeson..= ps.baseUpdatedAt
+        , "baseMetadata"  Aeson..= ps.baseMetadata
+        , "isLocalCreate" Aeson..= ps.isLocalCreate
+        , "queuedAt"      Aeson..= ps.queuedAt
+        ]
+            <> maybe [] (\ p -> ["isPinned" Aeson..= p]) ps.isPinned
+            <> maybe [] (\ n -> ["revisionNote" Aeson..= n]) ps.revisionNote
+            <> maybe [] (\ l -> ["snapshotLabel" Aeson..= l]) ps.snapshotLabel
 
 -- | 'SyncConflict' を JSFFI 送信用の UTF-8 JSON テキストへエンコードする。
 encodeSyncConflictJson :: SyncConflict -> Text
@@ -2247,6 +2281,46 @@ decodeCachedDocumentSummaryListJson = decodeStoreListJson "cached_docs_summaries
 decodeCachedDocumentMaybeJson :: Text -> Either Text (Maybe CachedDocument)
 decodeCachedDocumentMaybeJson =
     decodeFfiEnvelopeWithLegacy "cached_docs item" "item" "Failed to read cached_docs item"
+
+data CachedDocMetaEnvelopePayload = CachedDocMetaEnvelopePayload
+    { ownerId  :: !UserId
+    , document :: !DocumentSummary
+    , cachedAt :: !UTCTime
+    } deriving (Eq)
+
+instance FromJSON CachedDocMetaEnvelopePayload where
+    parseJSON = Aeson.withObject "CachedDocMetaEnvelopePayload" $ \ obj ->
+        CachedDocMetaEnvelopePayload
+            <$> obj Aeson..: "ownerId"
+            <*> obj Aeson..: "document"
+            <*> obj Aeson..: "cachedAt"
+
+-- | JSFFI の @getCachedDocumentEnvelope(ownerId, docId)@ 軽量テキストエンベロープ
+-- (@"NONE"@ / @"ERR\\n<msg>"@ / @"OK\\n<metaJson>\\n<rawBody>"@) を 'Maybe CachedDocument' へデコードする (M79 RF-CLH-09)。
+-- 最大 5 MiB の本文に対する JSON エスケープおよび @JSON.parse@ 往復を排除しつつ、旧 JSON 形式も透過受容する。
+decodeCachedDocumentEnvelope :: Text -> Either Text (Maybe CachedDocument)
+decodeCachedDocumentEnvelope rawText
+    | rawText == "NONE" = Right Nothing
+    | Just errMsg <- Txt.stripPrefix "ERR\n" rawText = Left errMsg
+    | Just rest <- Txt.stripPrefix "OK\n" rawText =
+        let (metaLine, afterMeta) = Txt.breakOn "\n" rest
+        in  case Txt.stripPrefix "\n" afterMeta of
+                Nothing -> Left "Malformed cached_docs envelope: missing body separator"
+                Just rawBody ->
+                    case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 metaLine) of
+                        Left parseErr -> Left ("Malformed cached_docs envelope metadata: " <> Txt.pack parseErr)
+                        Right (metaPayload :: CachedDocMetaEnvelopePayload) -> Right $ Just CachedDocument
+                            { ownerId  = metaPayload.ownerId
+                            , document = Document
+                                { summary = metaPayload.document
+                                , body    = DocumentBody rawBody
+                                }
+                            , cachedAt = metaPayload.cachedAt
+                            }
+    | Just _ <- Txt.stripPrefix "{" (Txt.stripStart rawText) =
+        decodeCachedDocumentMaybeJson rawText
+    | otherwise =
+        Left "Malformed cached_docs envelope"
 
 -- | JSFFI の @listPendingSaves(ownerId)@ 応答 JSON をデコードする。
 decodePendingSyncSaveListJson :: Text -> Either Text [PendingSyncSave]
@@ -3097,8 +3171,8 @@ foreign import javascript safe
     jsLoadAuthProfile :: IO JSVal
 
 foreign import javascript safe
-    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCachedDocument === 'function') { return await o.putCachedDocument($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
-    jsPutCachedDocument :: JSVal -> IO JSVal
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putCachedDocument === 'function') { return await o.putCachedDocument($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    jsPutCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteCachedDocument === 'function') { return await o.deleteCachedDocument($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
@@ -3113,7 +3187,7 @@ foreign import javascript safe
     jsListCachedDocumentSummaries :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.getCachedDocument === 'function') { return await o.getCachedDocument($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.getCachedDocumentEnvelope === 'function') { return await o.getCachedDocumentEnvelope($1, $2); } if (o && typeof o.getCachedDocument === 'function') { return await o.getCachedDocument($1, $2); } return 'ERR\\nOffline store bridge is unavailable'; })()"
     jsGetCachedDocument :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
@@ -3121,8 +3195,8 @@ foreign import javascript safe
     jsSearchCachedDocumentIds :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putPendingSave === 'function') { return await o.putPendingSave($1); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
-    jsPutPendingSave :: JSVal -> IO JSVal
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.putPendingSave === 'function') { return await o.putPendingSave($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    jsPutPendingSave :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
     "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deletePendingSave === 'function') { return await o.deletePendingSave($1, $2); } return JSON.stringify({ ok: true, data: null }); })()"
@@ -3600,8 +3674,9 @@ browserOfflineStore = OfflineStore
 
     putCachedBrowser :: CachedDocument -> IO (Either Text ())
     putCachedBrowser cd = do
-        val    <- toJSVal (encodeCachedDocumentJson cd)
-        rawVal <- jsPutCachedDocument val
+        metaVal <- toJSVal (encodeCachedDocumentMetaJson cd)
+        bodyVal <- toJSVal (toText cd.document.body)
+        rawVal  <- jsPutCachedDocument metaVal bodyVal
         decodeWriteVal "cached_docs" rawVal
 
     deleteCachedBrowser :: UserId -> DocumentId -> IO ()
@@ -3637,7 +3712,7 @@ browserOfflineStore = OfflineStore
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI getCachedDocument returned a non-string value"
-            Just rawTxt -> decodeCachedDocumentMaybeJson rawTxt
+            Just rawTxt -> decodeCachedDocumentEnvelope rawTxt
 
     searchCachedIdsBrowser :: UserId -> Text -> IO (Either Text [DocumentId])
     searchCachedIdsBrowser uid queryText = do
@@ -3661,8 +3736,9 @@ browserOfflineStore = OfflineStore
 
     putPendingBrowser :: PendingSyncSave -> IO (Either Text ())
     putPendingBrowser ps = do
-        val    <- toJSVal (encodePendingSyncSaveJson ps)
-        rawVal <- jsPutPendingSave val
+        metaVal <- toJSVal (encodePendingSyncSaveMetaJson ps)
+        bodyVal <- toJSVal (toText ps.body)
+        rawVal  <- jsPutPendingSave metaVal bodyVal
         decodeWriteVal "pending_saves" rawVal
 
     deletePendingBrowser :: UserId -> DocumentId -> IO ()

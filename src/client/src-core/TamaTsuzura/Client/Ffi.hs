@@ -14,9 +14,7 @@ module TamaTsuzura.Client.Ffi
       -- * Fetch JSFFI 型・純粋エンコード/デコード
     , RawFetchResult(..)
     , defaultFetchTimeoutMs
-    , encodeFetchOptionsJson
     , encodeFetchMetaJson
-    , decodeFetchResultJson
     , decodeFetchEnvelope
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
@@ -179,85 +177,6 @@ data RawFetchResult
     | RawFetchFailed !Text
       -- ^ ネットワーク切断・CORS/TLS 失敗・JS 実行時エラー等によりレスポンスを得られなかった
     deriving (Eq)
-
--- | JSFFI 経由でブラウザ @fetch@ へ渡すシリアライズ済みリクエスト設定。
-data FetchJsOptions = FetchJsOptions
-    { method  :: !Text
-    , headers :: ![(Text, Text)]
-    , body    :: !(Maybe Text)
-    } deriving (Eq)
-
-instance ToJSON FetchJsOptions where
-    toJSON opts = Aeson.object
-        [ "method"  Aeson..= opts.method
-        , "headers" Aeson..= Aeson.object
-            [ AesonKey.fromText k Aeson..= v
-            | (k, v) <- opts.headers
-            ]
-        , "body"    Aeson..= opts.body
-        ]
-
--- | JSFFI 側の @fetch@ 実行結果を安全に Haskell 側へ戻すための JSON ラッパー。
-data FetchJsPayload = FetchJsPayload
-    { ok         :: !Bool
-    , status     :: !(Maybe Int)
-    , authUserId :: !(Maybe Text)
-    , etag       :: !(Maybe Text)
-    , body       :: !(Maybe Text)
-    , errMsg     :: !(Maybe Text)
-    } deriving (Eq)
-
-instance FromJSON FetchJsPayload where
-    parseJSON = Aeson.withObject "FetchJsPayload" $ \ obj ->
-        FetchJsPayload
-            <$> obj Aeson..:  "ok"
-            <*> obj Aeson..:? "status"
-            <*> obj Aeson..:? "authUserId"
-            <*> obj Aeson..:? "etag"
-            <*> obj Aeson..:? "body"
-            <*> obj Aeson..:? "error"
-
--- | HTTP リクエスト設定を JSFFI 受け渡し用の JSON テキストへ純粋にエンコードする。
--- 空文字列ボディ (@Just ""@) とボディなし (@Nothing@) を JSON の @""@ と @null@ で厳密に区別する。
-encodeFetchOptionsJson :: Text -> [(Text, Text)] -> Maybe ByteString -> Text
-encodeFetchOptionsJson methodName reqHeaders mBodyBytes =
-    let mBodyText :: Maybe Text
-        mBodyText = fmap TxtEnc.decodeUtf8Lenient mBodyBytes
-
-        opts :: FetchJsOptions
-        opts = FetchJsOptions
-            { method  = methodName
-            , headers = reqHeaders
-            , body    = mBodyText
-            }
-    in  TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (Aeson.encode opts))
-
--- | JSFFI から返却された JSON テキストを 'RawFetchResult' へ純粋にデコードする。
-decodeFetchResultJson :: Text -> RawFetchResult
-decodeFetchResultJson rawJson =
-    case ePayload of
-        Left parseErr ->
-            RawFetchFailed ("Malformed JSFFI fetch response: " <> Txt.pack parseErr)
-        Right payload
-            | payload.ok -> case payload.status of
-                Nothing -> RawFetchFailed "Missing HTTP status in JSFFI fetch response"
-                Just sc ->
-                    let bodyText :: Text
-                        bodyText = fromMaybe "" payload.body
-
-                        mAuthUid :: Maybe Text
-                        mAuthUid = normalizeHeaderValue payload.authUserId
-
-                        mEtag :: Maybe Text
-                        mEtag = normalizeHeaderValue payload.etag
-                    in  RawFetchOk sc mAuthUid mEtag (TxtEnc.encodeUtf8 bodyText)
-            | otherwise ->
-                let detail :: Text
-                    detail = fromMaybe "Network request failed" payload.errMsg
-                in  RawFetchFailed detail
-  where
-    ePayload :: Either String FetchJsPayload
-    ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
 
 -- | ブラウザ Fetch リクエストの既定タイムアウト時間 (ミリ秒)。
 -- Lie-Fi 環境での起動・保存・同期の永久ハングを防止しつつ、数 MB 文書の送受信に十分な猶予を確保する。

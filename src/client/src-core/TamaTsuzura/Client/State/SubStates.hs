@@ -26,6 +26,19 @@ module TamaTsuzura.Client.State.SubStates
     , BulkTrashState(..)
     , emptyBulkTrashState
     , resetBulkTrashState
+    , BulkExportOnlineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOfflineJob(..)
+    , ZipExportOnlineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOfflineJob(..)
+    , RestoreSource(..)
+    , RestoreJobState(..)
+    , MultiImportJobState(..)
+    , BulkTrashJobState(..)
+    , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
     , resetDraftCenterState
@@ -77,6 +90,11 @@ import           TamaTsuzura.Client.Api
     ( ApiClientError
     , AppBasePath
     )
+import           TamaTsuzura.Client.BackupZip
+    ( BackupDocumentEntry
+    , ZipExportScope
+    , ZipImportCandidate
+    )
 import           TamaTsuzura.Client.CodeHighlight
     ( CodeTokenKind
     )
@@ -86,9 +104,35 @@ import           TamaTsuzura.Client.EditorBridge
     , defaultReadingSpeedCpm
     , emptyWritingStats
     )
+import           TamaTsuzura.Client.Ids
+    ( BackupRestoreTag
+    , BulkExportTag
+    , BulkStreamTag
+    , BulkTrashTag
+    , IdleAutoSaveTag
+    , ImportSessionTag
+    , JsHandle
+    , MultiImportTag
+    , PreviewDebounceTag
+    , QuickSwitcherDebTag
+    , QuickSwitcherReqTag
+    , ReqSeq
+    , SessionSeq
+    , UserPrefsMutationTag
+    , WikiLinkLookupTag
+    , WritingStatsDebounceTag
+    , ZipExportTag
+    , ZipReaderTag
+    , ZipStreamTag
+    , initialReqSeq
+    , nextReqSeq
+    )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
     , OutlineHeading(..)
+    )
+import           TamaTsuzura.Client.OfflineSync
+    ( PendingSyncSave
     )
 import           TamaTsuzura.Client.QuickPalette
     ( PaletteCommandKey(..)
@@ -106,12 +150,19 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , FolderPath
+    , RevisionNumber
+    , TagSet
     )
 import           TamaTsuzura.Common.Preferences
     ( SavedSearch
     , SyncedDisplaySettings
     , UserPreferencesPayload
     , UserPreferencesResponse
+    )
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail
+    , RevisionSummary
     )
 import           TamaTsuzura.Common.Search
     ( SearchMatchInfo
@@ -130,7 +181,7 @@ defaultPreviewRenderLimit = 250
 
 -- | Markdown／プレーンテキストプレビューのデバウンス・メモ化キャッシュ状態。
 data PreviewCacheState = PreviewCacheState
-    { previewDebounceSeq      :: !Int
+    { previewDebounceSeq      :: !(ReqSeq PreviewDebounceTag)
       -- ^ 分割プレビュー更新デバウンスの世代番号 (古いタイマー応答を無視する)
     , hasCachedPreview        :: !Bool
       -- ^ プレビュー AST キャッシュが現在文書で 1 回以上同期済みか (空文書での不要フォールバック防止)
@@ -151,7 +202,7 @@ data PreviewCacheState = PreviewCacheState
 -- | 初期状態の 'PreviewCacheState'。
 emptyPreviewCacheState :: PreviewCacheState
 emptyPreviewCacheState = PreviewCacheState
-    { previewDebounceSeq      = 0
+    { previewDebounceSeq      = initialReqSeq
     , hasCachedPreview        = False
     , cachedPreviewFormat     = FormatMarkdown
     , cachedPreviewSource     = ""
@@ -164,7 +215,7 @@ emptyPreviewCacheState = PreviewCacheState
 -- | 世代番号を進めて古い遅延プレビュータイマーを無効化しつつキャッシュを初期化する。
 resetPreviewCacheState :: PreviewCacheState -> PreviewCacheState
 resetPreviewCacheState pc = emptyPreviewCacheState
-    { previewDebounceSeq = pc.previewDebounceSeq + 1
+    { previewDebounceSeq = nextReqSeq pc.previewDebounceSeq
     }
 
 -- | ライブアウトライン見出しのメモ化キャッシュ状態。開閉自体は 'ClientState.inspectorTab' が管理する (M78 RF-UI-03)。
@@ -216,11 +267,11 @@ emptyBridgeSyncState = BridgeSyncState
 data BulkExportState = BulkExportState
     { isBulkExporting           :: !Bool
       -- ^ 全文書一括エクスポート実行中フラグ
-    , bulkExportSeq             :: !Int
+    , bulkExportSeq             :: !(ReqSeq BulkExportTag)
       -- ^ 一括エクスポートのキャンセル・世代管理用単調増加番号
     , bulkExportProgress        :: !(Maybe (Int, Int))
       -- ^ 一括エクスポートの進捗 (完了件数, 総件数)
-    , bulkExportHandle          :: !(Maybe Int)
+    , bulkExportHandle          :: !(Maybe (JsHandle BulkStreamTag))
       -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
     , bulkExportOptions         :: !(Bool, Bool)
       -- ^ 実行中 JSON 一括エクスポート開始時に確定した @(includeTrashed, includeRevisions)@ オプション (M68 Phase 2)
@@ -232,7 +283,7 @@ data BulkExportState = BulkExportState
 emptyBulkExportState :: BulkExportState
 emptyBulkExportState = BulkExportState
     { isBulkExporting           = False
-    , bulkExportSeq             = 0
+    , bulkExportSeq             = initialReqSeq
     , bulkExportProgress        = Nothing
     , bulkExportHandle          = Nothing
     , bulkExportOptions         = (False, False)
@@ -242,14 +293,14 @@ emptyBulkExportState = BulkExportState
 -- | 進行中の一括エクスポート世代番号を進めて安全初期化する。
 resetBulkExportState :: BulkExportState -> BulkExportState
 resetBulkExportState be = emptyBulkExportState
-    { bulkExportSeq = be.bulkExportSeq + 1
+    { bulkExportSeq = nextReqSeq be.bulkExportSeq
     }
 
 -- | ゴミ箱一括操作（一括復元／一括完全削除）および削除確認モーダルの状態。
 data BulkTrashState = BulkTrashState
     { isBulkTrashMutating :: !Bool
       -- ^ ゴミ箱一括復元・一括完全削除実行中フラグ
-    , bulkTrashSeq        :: !Int
+    , bulkTrashSeq        :: !(ReqSeq BulkTrashTag)
       -- ^ ゴミ箱一括操作のキャンセル・世代管理番号
     , bulkTrashProgress   :: !(Maybe (Int, Int))
       -- ^ ゴミ箱一括操作の進捗 (完了件数, 総件数)
@@ -263,7 +314,7 @@ data BulkTrashState = BulkTrashState
 emptyBulkTrashState :: BulkTrashState
 emptyBulkTrashState = BulkTrashState
     { isBulkTrashMutating = False
-    , bulkTrashSeq        = 0
+    , bulkTrashSeq        = initialReqSeq
     , bulkTrashProgress   = Nothing
     , confirmEmptyTrash   = False
     , confirmSoftDelete   = Nothing
@@ -272,8 +323,185 @@ emptyBulkTrashState = BulkTrashState
 -- | 進行中のゴミ箱一括操作世代番号を進めて安全初期化する。
 resetBulkTrashState :: BulkTrashState -> BulkTrashState
 resetBulkTrashState bt = emptyBulkTrashState
-    { bulkTrashSeq = bt.bulkTrashSeq + 1
+    { bulkTrashSeq = nextReqSeq bt.bulkTrashSeq
     }
+
+-- | オンライン JSON 一括エクスポートの進行フェーズ (M79 RF-CLH-05)。
+data BulkExportOnlineStage
+    = BulkOnlineCollecting ![DocumentSummary]
+      -- ^ 文書一覧ページ収集中 (収集済みサマリ)
+    | BulkOnlineStartingStream ![DocumentSummary] ![PendingSyncSave]
+      -- ^ ストリーム開始要求中 (サーバサマリ, ローカル専用未同期)
+    | BulkOnlineStreaming !(JsHandle BulkStreamTag) ![DocumentSummary] ![PendingSyncSave]
+      -- ^ 単一文書取得またはストリーム追記中 (ハンドル, 残サマリ, ローカル専用未同期)
+    | BulkOnlineBatchFetching !(JsHandle BulkStreamTag) ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave]
+      -- ^ バッチ取得中 (ハンドル, 要求バッチサマリ, 後続サマリ, ローカル専用未同期)
+    | BulkOnlineLoadingRevs !(JsHandle BulkStreamTag) !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionSummary]
+      -- ^ リビジョン一覧ページ取得中 (ハンドル, 対象文書, 残サマリ, ローカル専用未同期, 収集済みリビジョンサマリ)
+    | BulkOnlineLoadingRevDetails !(JsHandle BulkStreamTag) !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionDetail] ![RevisionNumber]
+      -- ^ リビジョン詳細逐次取得中 (ハンドル, 対象文書, 残サマリ, ローカル専用未同期, 収集済み詳細, 残リビジョン番号)
+    deriving (Eq)
+
+-- | オンライン JSON 一括エクスポートの継続コンテキスト (M79 RF-CLH-05)。
+data BulkExportOnlineJob = BulkExportOnlineJob
+    { beoJobSeq     :: !(ReqSeq BulkExportTag)
+      -- ^ 実行中エクスポートの世代番号
+    , beoDoneCount  :: !Int
+      -- ^ 完了済み文書件数
+    , beoTotalCount :: !Int
+      -- ^ 総予定文書件数
+    , beoStage      :: !BulkExportOnlineStage
+      -- ^ 現在の処理フェーズ
+    } deriving (Eq)
+
+-- | オフライン JSON 一括エクスポートの進行フェーズ (M79 RF-CLH-05)。
+data BulkExportOfflineStage
+    = BulkOfflineLoadingSummaries
+      -- ^ キャッシュサマリ一覧読込中
+    | BulkOfflineStartingStream ![DocumentId] ![PendingSyncSave]
+      -- ^ ストリーム開始要求中 (対象文書 ID 一覧, ローカル専用未同期)
+    | BulkOfflineStreaming !(JsHandle BulkStreamTag) !(Maybe DocumentId) ![DocumentId] ![PendingSyncSave]
+      -- ^ キャッシュ読込またはストリーム追記中 (ハンドル, 読込中対象 ID, 残 ID 一覧, ローカル専用未同期)
+    deriving (Eq)
+
+-- | オフライン JSON 一括エクスポートの継続コンテキスト (M79 RF-CLH-05)。
+data BulkExportOfflineJob = BulkExportOfflineJob
+    { befJobSeq     :: !(ReqSeq BulkExportTag)
+      -- ^ 実行中エクスポートの世代番号
+    , befDoneCount  :: !Int
+      -- ^ 完了済み文書件数
+    , befTotalCount :: !Int
+      -- ^ 総予定文書件数
+    , befStage      :: !BulkExportOfflineStage
+      -- ^ 現在の処理フェーズ
+    } deriving (Eq)
+
+-- | オンライン ZIP 一括エクスポートの進行フェーズ (M79 RF-CLH-05)。
+data ZipExportOnlineStage
+    = ZipOnlineCollecting ![DocumentSummary]
+      -- ^ 文書一覧ページ収集中 (収集済みサマリ)
+    | ZipOnlineStartingStream ![DocumentSummary] ![PendingSyncSave] !(Set Text)
+      -- ^ ZIP ストリーム開始要求中 (サーバサマリ, ローカル専用未同期, 予約パス集合)
+    | ZipOnlineStreaming !(JsHandle ZipStreamTag) !(Set Text) ![DocumentSummary] ![PendingSyncSave]
+      -- ^ 単一文書取得またはエントリ追記中 (ハンドル, 予約パス集合, 残サマリ, ローカル専用未同期)
+    | ZipOnlineBatchFetching !(JsHandle ZipStreamTag) !(Set Text) ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave]
+      -- ^ バッチ取得中 (ハンドル, 予約パス集合, 要求バッチサマリ, 後続サマリ, ローカル専用未同期)
+    deriving (Eq)
+
+-- | オンライン ZIP 一括エクスポートの継続コンテキスト (M79 RF-CLH-05)。
+data ZipExportOnlineJob = ZipExportOnlineJob
+    { zeoJobSeq     :: !(ReqSeq ZipExportTag)
+      -- ^ 実行中 ZIP エクスポートの世代番号
+    , zeoScope      :: !ZipExportScope
+      -- ^ 開始時に確定した対象範囲
+    , zeoDoneCount  :: !Int
+      -- ^ 完了済み文書件数
+    , zeoTotalCount :: !Int
+      -- ^ 総予定文書件数
+    , zeoStage      :: !ZipExportOnlineStage
+      -- ^ 現在の処理フェーズ
+    } deriving (Eq)
+
+-- | オフライン ZIP 一括エクスポートの進行フェーズ (M79 RF-CLH-05)。
+data ZipExportOfflineStage
+    = ZipOfflineLoadingSummaries
+      -- ^ キャッシュサマリ一覧読込中
+    | ZipOfflineStartingStream ![DocumentId] ![PendingSyncSave] !(Set Text)
+      -- ^ ZIP ストリーム開始要求中 (対象 ID 一覧, ローカル専用未同期, 予約パス集合)
+    | ZipOfflineStreaming !(JsHandle ZipStreamTag) !(Set Text) !(Maybe DocumentId) ![DocumentId] ![PendingSyncSave]
+      -- ^ キャッシュ読込またはエントリ追記中 (ハンドル, 予約パス集合, 読込中対象 ID, 残 ID 一覧, ローカル専用未同期)
+    deriving (Eq)
+
+-- | オフライン ZIP 一括エクスポートの継続コンテキスト (M79 RF-CLH-05)。
+data ZipExportOfflineJob = ZipExportOfflineJob
+    { zefJobSeq     :: !(ReqSeq ZipExportTag)
+      -- ^ 実行中 ZIP エクスポートの世代番号
+    , zefScope      :: !ZipExportScope
+      -- ^ 開始時に確定した対象範囲
+    , zefDoneCount  :: !Int
+      -- ^ 完了済み文書件数
+    , zefTotalCount :: !Int
+      -- ^ 総予定文書件数
+    , zefStage      :: !ZipExportOfflineStage
+      -- ^ 現在の処理フェーズ
+    } deriving (Eq)
+
+-- | バックアップ復元インポートの入力元種別 (JSON バンドル / ZIP アーカイブ) と残キュー (M79 RF-CLH-05)。
+-- JSON 復元と ZIP 復元のアイテム作成・永続化ハンドラを 1 系統へ統一する。
+data RestoreSource
+    = RestoreSourceJson ![BackupDocumentEntry]
+      -- ^ JSON バックアップの未処理エントリ残キュー
+    | RestoreSourceZip !(JsHandle ZipReaderTag) !(Maybe ZipImportCandidate) ![ZipImportCandidate]
+      -- ^ ZIP アーカイブのリーダーハンドル・現在読込中候補・未処理候補残キュー
+    deriving (Eq)
+
+-- | JSON / ZIP バックアップ直列復元の継続コンテキスト (M79 RF-CLH-05)。
+data RestoreJobState = RestoreJobState
+    { rjJobSeq       :: !(ReqSeq BackupRestoreTag)
+      -- ^ 実行中復元の世代番号
+    , rjTotalCount   :: !Int
+      -- ^ 作成予定総数
+    , rjCreatedCount :: !Int
+      -- ^ 作成成功件数
+    , rjSkippedCount :: !Int
+      -- ^ 衝突ポリシーによりスキップされた件数
+    , rjFailedCount  :: !Int
+      -- ^ 失敗件数
+    , rjFirstError   :: !(Maybe Text)
+      -- ^ 最初に発生したエラー詳細
+    , rjSource       :: !RestoreSource
+      -- ^ 復元元種別と未処理キュー
+    } deriving (Eq)
+
+-- | 複数テキストファイル逐次インポートの継続コンテキスト (M79 RF-CLH-05)。
+data MultiImportJobState = MultiImportJobState
+    { jobSeq           :: !(ReqSeq MultiImportTag)
+      -- ^ 実行中逐次インポートの世代番号
+    , handle           :: !(JsHandle ImportSessionTag)
+      -- ^ JS 側逐次読込セッションハンドル
+    , currentIndex     :: !Int
+      -- ^ 現在処理中の 0 始まりファイル添字
+    , totalFiles       :: !Int
+      -- ^ 選択された総ファイル数
+    , currentFileName  :: !Text
+      -- ^ 現在作成中のファイル名 (エラー文言プレフィックス用)
+    , targetFolder     :: !(Maybe FolderPath)
+      -- ^ 取り込み先フォルダパス
+    , targetTags       :: !TagSet
+      -- ^ 取り込み時付与タグ集合
+    , parseFrontmatter :: !Bool
+      -- ^ YAML Frontmatter メタデータ解析を有効にするか
+    } deriving (Eq)
+
+-- | ゴミ箱一括操作 (一括復元 / 一括完全削除) の継続コンテキスト (M79 RF-CLH-05)。
+data BulkTrashJobState = BulkTrashJobState
+    { jobSeq       :: !(ReqSeq BulkTrashTag)
+      -- ^ 実行中ゴミ箱一括操作の世代番号
+    , isEmptyTrash :: !Bool
+      -- ^ 'True' なら一括完全削除、'False' なら一括復元
+    , totalCount   :: !Int
+      -- ^ 対象文書総数
+    , inFlightLen  :: !Int
+      -- ^ 送信中バッチチャンクの件数
+    , remainingIds :: ![DocumentId]
+      -- ^ 未送信の残対象文書 ID 一覧
+    , okAcc        :: ![DocumentId]
+      -- ^ 処理成功済み文書 ID 蓄積リスト (逆順)
+    , failCount    :: !Int
+      -- ^ 失敗／スキップ累計件数
+    } deriving (Eq)
+
+-- | ワークスペース上で排他的に進行する非同期バッチループの継続状態 (M79 RF-CLH-05)。
+-- アクション引数で 7〜11 個の継続引数をバケツリレーする設計を廃止し、状態側で一元保持する。
+data ActiveBatchJob
+    = JobBulkExportOnline  !BulkExportOnlineJob
+    | JobBulkExportOffline !BulkExportOfflineJob
+    | JobZipExportOnline   !ZipExportOnlineJob
+    | JobZipExportOffline  !ZipExportOfflineJob
+    | JobRestore           !RestoreJobState
+    | JobMultiImport       !MultiImportJobState
+    | JobBulkTrash         !BulkTrashJobState
+    deriving (Eq)
 
 -- | ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)。
 data DraftCenterState = DraftCenterState
@@ -281,7 +509,7 @@ data DraftCenterState = DraftCenterState
       -- ^ 全フォルダ横断ドラフトセンターモーダルを開いているか
     , confirmDiscardAllDrafts :: !Bool
       -- ^ ドラフトセンター内の「未保存ドラフトをすべて破棄」2 段階確認フラグ
-    , idleAutoSaveSeq         :: !Int
+    , idleAutoSaveSeq         :: !(ReqSeq IdleAutoSaveTag)
       -- ^ オプトインのアイドル自動保存タイマー世代番号 (再入力・保存・切替で無効化)
     } deriving (Eq)
 
@@ -290,13 +518,13 @@ emptyDraftCenterState :: DraftCenterState
 emptyDraftCenterState = DraftCenterState
     { draftCenterOpen         = False
     , confirmDiscardAllDrafts = False
-    , idleAutoSaveSeq         = 0
+    , idleAutoSaveSeq         = initialReqSeq
     }
 
 -- | ドラフトセンター開閉・確認フラグを閉じ、アイドル自動保存世代番号を進める。
 resetDraftCenterState :: DraftCenterState -> DraftCenterState
 resetDraftCenterState dc = emptyDraftCenterState
-    { idleAutoSaveSeq = dc.idleAutoSaveSeq + 1
+    { idleAutoSaveSeq = nextReqSeq dc.idleAutoSaveSeq
     }
 
 -- | 執筆統計ポップオーバー・文書別目標文字数・遅延メモ化キャッシュ状態。
@@ -317,7 +545,7 @@ data WritingStatsState = WritingStatsState
       -- ^ 'cachedWritingStats' の算出元となった読了速度 (字/分)
     , cachedWritingStats       :: !WritingStats
       -- ^ 遅延メモ化された詳細執筆統計 (ポップオーバー展開時または目標文字数設定時のみ更新)
-    , writingStatsDebounceSeq  :: !Int
+    , writingStatsDebounceSeq  :: !(ReqSeq WritingStatsDebounceTag)
       -- ^ 非表示時の目標文字数向け執筆統計デバウンス世代番号 (古い遅延応答の破棄用)
     } deriving (Eq)
 
@@ -332,13 +560,13 @@ emptyWritingStatsState = WritingStatsState
     , cachedWritingStatsFormat = FormatMarkdown
     , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
     , cachedWritingStats       = emptyWritingStats
-    , writingStatsDebounceSeq  = 0
+    , writingStatsDebounceSeq  = initialReqSeq
     }
 
 -- | 認証切替・ログアウト時にデバウンス世代番号を進めて執筆統計状態を安全初期化する。
 resetWritingStatsState :: WritingStatsState -> WritingStatsState
 resetWritingStatsState ws = emptyWritingStatsState
-    { writingStatsDebounceSeq = ws.writingStatsDebounceSeq + 1
+    { writingStatsDebounceSeq = nextReqSeq ws.writingStatsDebounceSeq
     }
 
 -- | 文書別目標文字数マップのみを型安全に差し替える（同名フィールド曖昧性回避用）。
@@ -365,7 +593,7 @@ maxPrefsConflictRetries = 2
 
 -- | マルチ端末ユーザー設定同期 (M54) の状態機械および 3-way マージ用ベースライン保持状態。
 data PrefsSyncState = PrefsSyncState
-    { userPrefsMutationSeq           :: !Int
+    { userPrefsMutationSeq           :: !(ReqSeq UserPrefsMutationTag)
       -- ^ 拡張設定・カスタムショートカット・同期表示設定のローカル更新世代番号 (非同期読込の遅延到着による巻き戻し防止用)
     , prefsVersion                   :: !Int
       -- ^ サーバ側ユーザー設定同期の最終確定バージョン (0 は未保存)
@@ -400,7 +628,7 @@ data PrefsSyncState = PrefsSyncState
 -- | 初期状態の 'PrefsSyncState'。
 emptyPrefsSyncState :: PrefsSyncState
 emptyPrefsSyncState = PrefsSyncState
-    { userPrefsMutationSeq           = 0
+    { userPrefsMutationSeq           = initialReqSeq
     , prefsVersion                   = 0
     , prefsDirty                     = False
     , prefsLastSyncedPayload         = Nothing
@@ -420,7 +648,7 @@ emptyPrefsSyncState = PrefsSyncState
 -- | 認証切替・ログアウト時に更新世代番号を進めて設定同期状態を安全初期化する。
 resetPrefsSyncState :: PrefsSyncState -> PrefsSyncState
 resetPrefsSyncState ps = emptyPrefsSyncState
-    { userPrefsMutationSeq = ps.userPrefsMutationSeq + 1
+    { userPrefsMutationSeq = nextReqSeq ps.userPrefsMutationSeq
     }
 
 -- | URL ディープリンク・History API 同期・アプリベースパスのルーティング状態。
@@ -500,7 +728,7 @@ data WorkspaceLoadState = WorkspaceLoadState
       -- ^ 現認証セッションが文書ファースト起動 ('loadDocumentFirstWorkspace') で開始し、一覧・全件 IDB を遅延中か
     , pendingDocBootstrapId    :: !(Maybe DocumentId)
       -- ^ 文書ファースト起動で単一キー IDB 読込 ('DocumentLocalBootstrapLoaded') 完了待ち中の対象文書 ID
-    , deferredDocLoadResp      :: !(Maybe (Int, DocumentId, Either ApiClientError Document))
+    , deferredDocLoadResp      :: !(Maybe (SessionSeq, DocumentId, Either ApiClientError Document))
       -- ^ 単一キー IDB 読込完了より先に到着した @GET /api/documents/\<id\>@ 応答の一時バッファ (到着順逆転レース防止)
     , listDataRequested        :: !Bool
       -- ^ 現認証セッションで文書一覧 ('documentSummaries') の初回取得を要求済みか
@@ -524,7 +752,7 @@ data WorkspaceLoadState = WorkspaceLoadState
       -- ^ 未読込ログアウト保護確認で保護対象データ検出または IDB 確認失敗となり、危険警告モーダル表示を強制中か
     , pendingWikiLinkTitle     :: !(Maybe Text)
       -- ^ 一覧未読込状態でプレビュー内 @[[文書タイトル]]@ がクリックされた際の解決待ち生タイトル
-    , wikiLinkLookupSeq        :: !Int
+    , wikiLinkLookupSeq        :: !(ReqSeq WikiLinkLookupTag)
       -- ^ オンデマンド @[[文書タイトル]]@ 検索リクエストの世代番号
     } deriving (Eq)
 
@@ -556,7 +784,7 @@ initialWorkspaceLoadState = WorkspaceLoadState
     , pendingLogoutAfterCheck  = False
     , logoutProtectedWarning   = False
     , pendingWikiLinkTitle     = Nothing
-    , wikiLinkLookupSeq        = 0
+    , wikiLinkLookupSeq        = initialReqSeq
     }
 
 -- | 認証セッション切替・ログアウト時に、端末／アプリ単位の確定フラグ ('viewportNarrowResolved' /
@@ -567,7 +795,7 @@ resetWorkspaceLoadForSession wl = initialWorkspaceLoadState
     , displaySettingsResolved = wl.displaySettingsResolved
     , healthFetched           = wl.healthFetched
     , pwaStandaloneMode       = wl.pwaStandaloneMode
-    , wikiLinkLookupSeq       = wl.wikiLinkLookupSeq + 1
+    , wikiLinkLookupSeq       = nextReqSeq wl.wikiLinkLookupSeq
     }
 
 -- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
@@ -630,9 +858,9 @@ data QuickPaletteState = QuickPaletteState
       -- ^ 'quickSwitcherDocs' を取得した際の検索クエリ（本文一致候補の保持判定に使用）
     , quickSwitcherLoading     :: !Bool
       -- ^ クイックスイッチャー全件検索リクエスト実行中フラグ
-    , quickSwitcherReqSeq      :: !Int
+    , quickSwitcherReqSeq      :: !(ReqSeq QuickSwitcherReqTag)
       -- ^ クイックスイッチャー全件検索リクエスト世代番号 (遅延応答の破棄用)
-    , quickSwitcherDebSeq      :: !Int
+    , quickSwitcherDebSeq      :: !(ReqSeq QuickSwitcherDebTag)
       -- ^ クイックスイッチャー検索入力デバウンス世代番号
     } deriving (Eq)
 
@@ -649,15 +877,15 @@ emptyQuickPaletteState = QuickPaletteState
     , quickSwitcherDocs        = []
     , quickSwitcherSearchQuery = ""
     , quickSwitcherLoading     = False
-    , quickSwitcherReqSeq      = 0
-    , quickSwitcherDebSeq      = 0
+    , quickSwitcherReqSeq      = initialReqSeq
+    , quickSwitcherDebSeq      = initialReqSeq
     }
 
 -- | 認証切替・ログアウト時に世代番号を進めてパレット／クイックスイッチャー状態を安全初期化する。
 resetQuickPaletteState :: QuickPaletteState -> QuickPaletteState
 resetQuickPaletteState qp = emptyQuickPaletteState
-    { quickSwitcherReqSeq = qp.quickSwitcherReqSeq + 1
-    , quickSwitcherDebSeq = qp.quickSwitcherDebSeq + 1
+    { quickSwitcherReqSeq = nextReqSeq qp.quickSwitcherReqSeq
+    , quickSwitcherDebSeq = nextReqSeq qp.quickSwitcherDebSeq
     }
 
 -- | 最近開いた文書 ID MRU リストのみを型安全に差し替える（同名フィールド曖昧性回避用）。
@@ -752,6 +980,19 @@ deriving instance Show OutlineState
 deriving instance Show BridgeSyncState
 deriving instance Show BulkExportState
 deriving instance Show BulkTrashState
+deriving instance Show BulkExportOnlineStage
+deriving instance Show BulkExportOnlineJob
+deriving instance Show BulkExportOfflineStage
+deriving instance Show BulkExportOfflineJob
+deriving instance Show ZipExportOnlineStage
+deriving instance Show ZipExportOnlineJob
+deriving instance Show ZipExportOfflineStage
+deriving instance Show ZipExportOfflineJob
+deriving instance Show RestoreSource
+deriving instance Show RestoreJobState
+deriving instance Show MultiImportJobState
+deriving instance Show BulkTrashJobState
+deriving instance Show ActiveBatchJob
 deriving instance Show DraftCenterState
 deriving instance Show WritingStatsState
 deriving instance Show PrefsSyncStatus

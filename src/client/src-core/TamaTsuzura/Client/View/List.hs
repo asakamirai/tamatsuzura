@@ -26,31 +26,38 @@ import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import qualified Miso.Property                  as MP
 import           Miso.String                    (ms)
-import           TamaTsuzura.Client.App
-    ( BulkOrganizeAction(..)
+import           TamaTsuzura.Client.Action
+    ( BackupZipAction(..)
+    , BulkOrganizeAction(..)
+    , ClientAction(..)
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , PaletteAction(..)
+    )
+import           TamaTsuzura.Client.State
+    ( BulkExportState(..)
     , BulkOrganizeState(..)
     , BulkPanelMode(..)
-    , ClientAction(..)
+    , BulkTrashState(..)
     , ClientState(..)
     , FilterState(..)
-    , activeDetailFilterCount
-    , buildFolderSuggestionItems
+    , QuickPaletteState(..)
+    , RoutingState(..)
+    , SavedSearchState(..)
     , computeTrashRemainingDays
     , currentAuthSession
     , doesFilterMatchSavedSearch
+    , selectedFirstTag
+    , selectedFolderPath
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( activeDetailFilterCount
+    , buildFolderSuggestionItems
     , hasActiveFilters
     , isListFiltersExpanded
     , isMobileBottomToolbarActive
     , isSwrPending
     , resolveDocRowTimestamp
-    , selectedFirstTag
-    , selectedFolderPath
-    , BulkExportState(..)
-    , BulkTrashState(..)
-    , RoutingState(..)
-    , SavedSearchState(..)
-    , QuickPaletteState(..)
-    , BackupZipAction(..)
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -209,14 +216,14 @@ viewListPane msgs state =
                         ( [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                  , HE.onClick RequestRestoreAllTrash
+                                  , HE.onClick (DocumentsAct RequestRestoreAllTrash)
                                   ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSwrPending state)
                                 )
                                 [ text (ms restoreBtnLabel) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
-                                  , HE.onClick RequestEmptyTrash
+                                  , HE.onClick (DocumentsAct RequestEmptyTrash)
                                   ] <> disabledAttr (state.bulkTrash.isBulkTrashMutating || state.bulkOrganize.isMutating || isSwrPending state)
                                 )
                                 [ text (ms emptyBtnLabel) ]
@@ -231,7 +238,7 @@ viewListPane msgs state =
                                             <> [ H.button_
                                                     [ HP.type_ "button"
                                                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                                    , HE.onClick CancelBulkTrash
+                                                    , HE.onClick (DocumentsAct CancelBulkTrash)
                                                     ]
                                                     [ text (ms msgs.actionCancelBulkTrash) ]
                                                ]
@@ -279,7 +286,7 @@ viewStatusTabs msgs containerClass currentStatus isDisabled =
                   , HP.aria_ "selected" (if isActive then "true" else "false")
                   , HP.aria_ "controls" "tt-doc-list-panel"
                   , textProp "tabindex" (if isActive then "0" else "-1")
-                  , HE.onClick (RequestStatusFilter target)
+                  , HE.onClick (DocumentsAct (RequestStatusFilter target))
                   ] <> disabledAttr isDisabled
                 )
                 [ text (ms labelText) ]
@@ -342,7 +349,7 @@ viewListBottomDock msgs state =
                 , HP.aria_ "controls" "tt-list-filter-details"
                 , HP.aria_ "label" (ms ariaLabel)
                 , HP.title_ (ms ariaLabel)
-                , HE.onClick ToggleListFilters
+                , HE.onClick (DisplayAct ToggleListFilters)
                 ]
                 ( H.span_ [] [ text (ms msgs.actionToggleListFilters) ]
                 : [ H.span_
@@ -366,7 +373,7 @@ viewListBottomDock msgs state =
                 , HP.class_ (ms btnClass)
                 , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
                 , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
-                , HE.onClick OpenQuickSwitcher
+                , HE.onClick (PaletteAct OpenQuickSwitcher)
                 ]
                 (viewAdaptiveLabel msgs.editorToolsUi.actionUnifiedLauncher msgs.editorToolsUi.actionQuickSwitcherCompact)
 
@@ -384,13 +391,13 @@ viewListBottomDock msgs state =
                         , HP.aria_ "label" (ms msgs.actionHeaderMenu)
                         , HP.title_ (ms msgs.actionHeaderMenu)
                         , HP.aria_ "expanded" (if state.listBottomMenuOpen then "true" else "false")
-                        , HE.onClick ToggleListBottomMenu
+                        , HE.onClick (DisplayAct ToggleListBottomMenu)
                         ]
                         (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
                   ]
                     <> [ H.div_
                             [ HP.class_ "tt-overflow-backdrop"
-                            , HE.onClick CloseOverflowMenus
+                            , HE.onClick (DisplayAct CloseOverflowMenus)
                             ]
                             []
                        | state.listBottomMenuOpen
@@ -428,7 +435,7 @@ viewListBottomDock msgs state =
               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn tt-list-bottom-create-btn"
               , HP.aria_ "label" (ms createLabel)
               , HP.title_ (ms createLabel)
-              , HE.onClick RequestCreateDocument
+              , HE.onClick (DocumentsAct RequestCreateDocument)
               ] <> disabledAttr isCreatingOrImporting
             )
             (viewAdaptiveLabel createLabel createCompactLabel)
@@ -436,7 +443,7 @@ viewListBottomDock msgs state =
 viewListFilters :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListFilters msgs state =
     H.div_ [ HP.class_ (ms filtersClass) ]
-        [ H.form_ [ HP.class_ "tt-search-form", HE.onSubmit SubmitListSearch ]
+        [ H.form_ [ HP.class_ "tt-search-form", HE.onSubmit (DocumentsAct SubmitListSearch) ]
             [ H.input_
                 [ HP.type_ "search"
                 , HP.class_ "tt-input tt-search-input"
@@ -444,7 +451,7 @@ viewListFilters msgs state =
                 , HP.placeholder_ (ms msgs.listSearchPlaceholder)
                 , HP.aria_ "label" (ms msgs.listSearchPlaceholder)
                 , HP.title_ (ms msgs.organizeUi.searchQuerySyntaxHint)
-                , HE.onInput (UpdateListSearchInput . toTextFromMiso)
+                , HE.onInput (DocumentsAct . UpdateListSearchInput . toTextFromMiso)
                 ]
             , H.button_
                 [ HP.type_ "submit"
@@ -536,7 +543,7 @@ viewListFilters msgs state =
                 , HP.aria_ "controls" "tt-list-filter-details"
                 , HP.aria_ "label" (ms ariaLabel)
                 , HP.title_ (ms ariaLabel)
-                , HE.onClick ToggleListFilters
+                , HE.onClick (DisplayAct ToggleListFilters)
                 ]
                 ( [ H.span_ [ HP.class_ "tt-filter-toggle-label" ] [ text (ms msgs.actionToggleListFilters) ] ]
                     <> [ H.span_ [ HP.class_ "tt-filter-active-badge" ]
@@ -585,7 +592,7 @@ viewListFilters msgs state =
                             ( [ HP.type_ "button"
                               , HP.class_ (if isAct then "tt-folder-tree-btn tt-folder-tree-btn-active" else "tt-folder-tree-btn")
                               , textProp "tabindex" (if isTabStop then "0" else "-1")
-                              , HE.onClick (SelectFilterFolder sel)
+                              , HE.onClick (DocumentsAct (SelectFilterFolder sel))
                               ]
                                 <> [ HP.aria_ "current" "true" | isAct ]
                             )
@@ -639,7 +646,7 @@ viewListFilters msgs state =
                                 , HP.aria_ "expanded" (if row.isExpanded then "true" else "false")
                                 , HP.aria_ "label" (ms toggleAria)
                                 , HP.title_ (ms toggleAria)
-                                , HE.onClick (ToggleFolderTreeExpand row.path)
+                                , HE.onClick (DocumentsAct (ToggleFolderTreeExpand row.path))
                                 ]
                                 [ text (if row.isExpanded then "▾" else "▸") ]
                         | otherwise =
@@ -655,7 +662,7 @@ viewListFilters msgs state =
                                           , HP.class_ "tt-folder-tree-action-btn tt-folder-tree-create-btn"
                                           , HP.aria_ "label" (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
                                           , HP.title_ (ms (oUi.actionCreateDocInFolderAria <> toText row.path))
-                                          , HE.onClick (RequestCreateDocumentInFolder row.path)
+                                          , HE.onClick (DocumentsAct (RequestCreateDocumentInFolder row.path))
                                           ] <> disabledAttr (isSwrPending state || state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || bo.isMutating || state.bulkTrash.isBulkTrashMutating)
                                         )
                                         [ text "+" ]
@@ -693,7 +700,7 @@ viewListFilters msgs state =
                                       , textProp "tabindex" (if isAct then "0" else "-1")
                                       , HP.title_ (ms tooltipText)
                                       , textProp "data-folder-path" (ms (toText row.path))
-                                      , HE.onClick (SelectFilterFolder (FolderSelectPath row.path))
+                                      , HE.onClick (DocumentsAct (SelectFilterFolder (FolderSelectPath row.path)))
                                       ]
                                         <> [ HP.aria_ "current" "true" | isAct ]
                                     )
@@ -928,17 +935,17 @@ viewListFilters msgs state =
 
     onTagFilterChange :: Text -> ClientAction
     onTagFilterChange raw =
-        SelectFilterTag (either (const Nothing) Just (mkTag raw))
+        DocumentsAct (SelectFilterTag (either (const Nothing) Just (mkTag raw)))
 
     onAddTagChange :: Text -> ClientAction
     onAddTagChange raw = case mkTag raw of
-        Right tg -> AddFilterTag tg
-        Left _   -> CloseOverflowMenus
+        Right tg -> DocumentsAct (AddFilterTag tg)
+        Left _   -> DisplayAct CloseOverflowMenus
 
     onFormatFilterChange :: Text -> ClientAction
     onFormatFilterChange raw
-        | Txt.null (Txt.strip raw) = SelectFilterFormat Nothing
-        | otherwise                = SelectFilterFormat (either (const Nothing) Just (parseDocumentFormat raw))
+        | Txt.null (Txt.strip raw) = DocumentsAct (SelectFilterFormat Nothing)
+        | otherwise                = DocumentsAct (SelectFilterFormat (either (const Nothing) Just (parseDocumentFormat raw)))
 
     viewSavedSearchesStrip :: View () () ClientState ClientAction
     viewSavedSearchesStrip
@@ -963,7 +970,7 @@ viewListFilters msgs state =
                                 , HP.class_ "tt-saved-search-apply"
                                 , HP.aria_ "pressed" (if isActive then "true" else "false")
                                 , HP.title_ (ms ss.ssName)
-                                , HE.onClick (ApplySavedSearch ss.ssId)
+                                , HE.onClick (DocumentsAct (ApplySavedSearch ss.ssId))
                                 ]
                                 [ text (ms ss.ssName) ]
                             , H.button_
@@ -971,7 +978,7 @@ viewListFilters msgs state =
                                 , HP.class_ "tt-saved-search-delete"
                                 , HP.aria_ "label" (ms (oUi.actionDeleteSavedSearchAria <> ss.ssName))
                                 , HP.title_ (ms (oUi.actionDeleteSavedSearchAria <> ss.ssName))
-                                , HE.onClick (DeleteSavedSearch ss.ssId)
+                                , HE.onClick (DocumentsAct (DeleteSavedSearch ss.ssId))
                                 ]
                                 [ text "×" ]
                             ]
@@ -990,7 +997,7 @@ viewListFilters msgs state =
                 [ if state.savedSearch.savedSearchFormOpen
                     then H.form_
                         [ HP.class_ "tt-saved-search-form"
-                        , HE.onSubmit SaveCurrentSearch
+                        , HE.onSubmit (DocumentsAct SaveCurrentSearch)
                         ]
                         [ H.input_
                             [ HP.type_ "text"
@@ -998,7 +1005,7 @@ viewListFilters msgs state =
                             , HP.value_ (ms state.savedSearch.savedSearchNameInput)
                             , HP.placeholder_ (ms oUi.savedSearchNamePlaceholder)
                             , HP.aria_ "label" (ms oUi.savedSearchNamePlaceholder)
-                            , HE.onInput (UpdateSavedSearchName . toTextFromMiso)
+                            , HE.onInput (DocumentsAct . UpdateSavedSearchName . toTextFromMiso)
                             ]
                         , H.button_
                             [ HP.type_ "submit"
@@ -1008,14 +1015,14 @@ viewListFilters msgs state =
                         , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-saved-search-cancel-btn"
-                            , HE.onClick ToggleSavedSearchForm
+                            , HE.onClick (DocumentsAct ToggleSavedSearchForm)
                             ]
                             [ text (ms oUi.actionCancelSaveSearch) ]
                         ]
                     else H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-saved-search-open-btn"
-                        , HE.onClick ToggleSavedSearchForm
+                        , HE.onClick (DocumentsAct ToggleSavedSearchForm)
                         ]
                         [ text (ms oUi.actionOpenSaveSearch) ]
                 ]
@@ -1052,14 +1059,14 @@ viewListFilters msgs state =
                     [ HP.type_ "button"
                     , HP.class_ (ms pinnedBtnClass)
                     , HP.aria_ "pressed" (if flt.onlyPinned then "true" else "false")
-                    , HE.onClick ToggleFilterPinned
+                    , HE.onClick (DocumentsAct ToggleFilterPinned)
                     ]
                     [ text (ms oUi.filterPinnedOnly) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ (ms untaggedBtnClass)
                     , HP.aria_ "pressed" (if flt.untaggedOnly then "true" else "false")
-                    , HE.onClick ToggleFilterUntagged
+                    , HE.onClick (DocumentsAct ToggleFilterUntagged)
                     ]
                     [ text (ms oUi.filterUntaggedOnly) ]
                 ]
@@ -1080,7 +1087,7 @@ viewListFilters msgs state =
                             [ HP.type_ "button"
                             , HP.class_ "tt-filter-selected-tag-remove"
                             , HP.aria_ "label" (ms (oUi.filterRemoveTagAriaPrefix <> tgTxt))
-                            , HE.onClick (RemoveFilterTag tg)
+                            , HE.onClick (DocumentsAct (RemoveFilterTag tg))
                             ]
                             [ text "×" ]
                         ]
@@ -1093,7 +1100,7 @@ viewListFilters msgs state =
                         [ HP.type_ "button"
                         , HP.class_ (if isAct then "tt-filter-tag-mode-btn tt-filter-tag-mode-btn-active" else "tt-filter-tag-mode-btn")
                         , HP.aria_ "pressed" (if isAct then "true" else "false")
-                        , HE.onClick (SetFilterTagMode mode)
+                        , HE.onClick (DocumentsAct (SetFilterTagMode mode))
                         ]
                         [ text (ms lbl) ]
         in  H.div_ [ HP.class_ "tt-filter-multitag-row" ]
@@ -1152,7 +1159,7 @@ viewListFilters msgs state =
 
     onSortOrderChange :: Text -> ClientAction
     onSortOrderChange raw =
-        SelectSortOrder (fromRight defaultDocumentSortOrder (parseDocumentSortOrder raw))
+        DocumentsAct (SelectSortOrder (fromRight defaultDocumentSortOrder (parseDocumentSortOrder raw)))
 
     viewFilterSubRow :: View () () ClientState ClientAction
     viewFilterSubRow
@@ -1223,7 +1230,7 @@ viewListFilters msgs state =
                                         [ H.input_
                                             [ HP.type_ "checkbox"
                                             , HP.checked_ flt.includeSubfolders
-                                            , HE.onChecked (\ (Checked b) -> ToggleIncludeSubfolders b)
+                                            , HE.onChecked (\ (Checked b) -> DocumentsAct (ToggleIncludeSubfolders b))
                                             ]
                                         , text (ms msgs.filterIncludeSubfolders)
                                         ]
@@ -1232,7 +1239,7 @@ viewListFilters msgs state =
                                     then H.button_
                                         [ HP.type_ "button"
                                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                                        , HE.onClick ClearFilters
+                                        , HE.onClick (DocumentsAct ClearFilters)
                                         ]
                                         [ text (ms msgs.actionClearFilters) ]
                                     else H.span_ [] []
@@ -1280,7 +1287,7 @@ viewDocumentListBody msgs state
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                              , HE.onClick LoadMoreDocuments
+                              , HE.onClick (DocumentsAct LoadMoreDocuments)
                               ] <> disabledAttr (state.isLoadingMoreDocuments || state.isLoadingDocuments || state.networkStatus == NetworkOffline)
                             )
                             [ text (ms loadMoreLabel) ]
@@ -1533,8 +1540,8 @@ viewDocumentRow msgs state rowIdx totalRows summary =
     rowOpenAction :: ClientAction
     rowOpenAction =
         if hasPositiveSearch
-            then RequestOpenSearchResult summary.id
-            else RequestOpenDocument summary.id
+            then DocumentsAct (RequestOpenSearchResult summary.id)
+            else DocumentsAct (RequestOpenDocument summary.id)
 
     viewHighlightedText :: Text -> [View () () ClientState ClientAction]
     viewHighlightedText rawTxt
@@ -1757,7 +1764,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                       , HP.aria_ "pressed" "true"
                       , HP.aria_ "label" (ms oUi.actionUnpinDocument)
                       , HP.title_ (ms oUi.actionUnpinDocument)
-                      , HE.onClick (TogglePinDocument summary.id)
+                      , HE.onClick (DocumentsAct (TogglePinDocument summary.id))
                       ] <> disabledAttr isPinBusy
                     )
                     [ viewPinIcon True ]
@@ -1771,13 +1778,13 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                                 , HP.aria_ "expanded" (if isMenuOpen then "true" else "false")
                                 , HP.aria_ "label" (ms oUi.actionDocRowMenuAria)
                                 , HP.title_ (ms oUi.actionDocRowMenuAria)
-                                , HE.onClick (ToggleDocRowMenu summary.id)
+                                , HE.onClick (DisplayAct (ToggleDocRowMenu summary.id))
                                 ]
                                 [ viewMoreIcon ]
                           ]
                             <> [ H.div_
                                     [ HP.class_ "tt-doc-row-menu-backdrop"
-                                    , HE.onClick CloseDocRowMenu
+                                    , HE.onClick (DisplayAct CloseDocRowMenu)
                                     ]
                                     []
                                | isMenuOpen
@@ -1791,7 +1798,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                                         ( [ HP.type_ "button"
                                           , HP.role_ "menuitem"
                                           , HP.class_ (ms menuPinBtnClass)
-                                          , HE.onClick (TogglePinDocument summary.id)
+                                          , HE.onClick (DocumentsAct (TogglePinDocument summary.id))
                                           ] <> disabledAttr isPinBusy
                                         )
                                         [ viewPinIcon summary.isPinned
@@ -1801,7 +1808,7 @@ viewActiveRowQuickActions msgs state openMenuUpward summary =
                                         ( [ HP.type_ "button"
                                           , HP.role_ "menuitem"
                                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-doc-row-menu-item tt-doc-dup-btn"
-                                          , HE.onClick (DuplicateDocument summary.id)
+                                          , HE.onClick (DocumentsAct (DuplicateDocument summary.id))
                                           ] <> disabledAttr isDupBusy
                                         )
                                         [ viewDuplicateIcon
@@ -1820,14 +1827,14 @@ viewTrashQuickActions msgs state docId =
         [ H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-              , HE.onClick (RestoreDocument docId)
+              , HE.onClick (DocumentsAct (RestoreDocument docId))
               ] <> disabledAttr (isBusy || isOfflineAuth)
             )
             [ text (ms msgs.actionRestore) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-danger tt-btn-xs"
-              , HE.onClick (RequestPermanentDelete docId)
+              , HE.onClick (DocumentsAct (RequestPermanentDelete docId))
               ] <> disabledAttr (isBusy || isOfflineAuth)
             )
             [ text (ms msgs.actionPermanentDelete) ]

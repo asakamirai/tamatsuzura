@@ -25,30 +25,41 @@ import qualified Miso.Html.Element               as H
 import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import           Miso.String                     (MisoString, ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    , DraftCenterMergeAction(..)
+    , TemplateAction(..)
+    , AuthAction(..)
+    , BackupZipAction(..)
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , OfflineSyncAction(..)
+    , PaletteAction(..)
+    )
+import           TamaTsuzura.Client.State
     ( AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
-    , ClientAction(..)
     , ClientState(..)
     , ConnectionStatus(..)
-    , DraftCenterMergeAction(..)
     , DraftCenterState(..)
     , MultiImportState(..)
     , NoticePersistence(..)
     , QuickPaletteState(..)
     , SettingsTab(..)
     , StatusNotice(..)
-    , TemplateAction(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
-    , countDraftCenterItems
     , currentAuthSession
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( countDraftCenterItems
     , isSettingsTabOpen
     , isSwrAuthUnconfirmed
     , isSwrPending
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
+import           TamaTsuzura.Client.Ids          (ReqSeq(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
@@ -113,7 +124,7 @@ viewAuthScreen msgs allowReg form =
             , H.form_
                 [ HP.class_ "tt-auth-form"
                 , boolProp "noValidate" True
-                , HE.onSubmit SubmitAuthForm
+                , HE.onSubmit (AuthAct SubmitAuthForm)
                 ]
                 ( [ H.label_ [ HP.class_ "tt-field" ]
                         [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authUsernameLabel) ]
@@ -126,7 +137,7 @@ viewAuthScreen msgs allowReg form =
                               , textProp "autocomplete" "username"
                               , textProp "autocapitalize" "none"
                               , boolProp "spellcheck" False
-                              , HE.onInput (UpdateAuthUsername . toTextFromMiso)
+                              , HE.onInput (AuthAct . UpdateAuthUsername . toTextFromMiso)
                               ] <> disabledAttr form.isSubmitting
                             )
                         , H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authUsernameHint) ]
@@ -142,8 +153,8 @@ viewAuthScreen msgs allowReg form =
                             , autoComplete = passwordAutoComplete
                             , isVisible    = form.showPassword
                             , isDisabled   = form.isSubmitting
-                            , onInputAct   = UpdateAuthPassword
-                            , onToggleAct  = ToggleAuthPasswordVisibility
+                            , onInputAct   = AuthAct . UpdateAuthPassword
+                            , onToggleAct  = AuthAct ToggleAuthPasswordVisibility
                             }
                        ]
                     <> passwordRegisterFields
@@ -159,13 +170,13 @@ viewAuthScreen msgs allowReg form =
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-auth-settings-link"
-                    , HE.onClick (OpenSettingsModal SettingsTabDisplay)
+                    , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabDisplay))
                     ]
                     [ text (ms msgs.editorToolsUi.settingsTabDisplay) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-version-trigger-btn"
-                    , HE.onClick (OpenSettingsModal SettingsTabAbout)
+                    , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabAbout))
                     ]
                     [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
                 ]
@@ -207,7 +218,7 @@ viewAuthScreen msgs allowReg form =
                   , HP.role_ "tab"
                   , HP.aria_ "selected" (if isActive then "true" else "false")
                   , textProp "tabindex" (if isActive then "0" else "-1")
-                  , HE.onClick (SwitchAuthMode target)
+                  , HE.onClick (AuthAct (SwitchAuthMode target))
                   ] <> disabledAttr form.isSubmitting
                 )
                 [ text (ms labelText) ]
@@ -231,7 +242,7 @@ viewAuthScreen msgs allowReg form =
                       , HP.value_ (ms form.displayNameInput)
                       , HP.placeholder_ (ms msgs.authDisplayNamePlaceholder)
                       , textProp "autocomplete" "nickname"
-                      , HE.onInput (UpdateAuthDisplayName . toTextFromMiso)
+                      , HE.onInput (AuthAct . UpdateAuthDisplayName . toTextFromMiso)
                       ] <> disabledAttr form.isSubmitting
                     )
                 ]
@@ -251,8 +262,8 @@ viewAuthScreen msgs allowReg form =
                 , autoComplete = "new-password"
                 , isVisible    = form.showPasswordConfirm
                 , isDisabled   = form.isSubmitting
-                , onInputAct   = UpdateAuthPasswordConfirm
-                , onToggleAct  = ToggleAuthPasswordConfirmVisibility
+                , onInputAct   = AuthAct . UpdateAuthPasswordConfirm
+                , onToggleAct  = AuthAct ToggleAuthPasswordConfirmVisibility
                 }
             ]
 
@@ -278,13 +289,13 @@ viewHeader msgs state =
                                 , HP.aria_ "label" (ms msgs.actionHeaderMenu)
                                 , HP.title_ (ms msgs.actionHeaderMenu)
                                 , HP.aria_ "expanded" (if state.headerMenuOpen then "true" else "false")
-                                , HE.onClick ToggleHeaderMenu
+                                , HE.onClick (DisplayAct ToggleHeaderMenu)
                                 ]
                                 (viewAdaptiveLabel msgs.actionHeaderMenu msgs.actionHeaderMenuCompact)
                           ]
                             <> [ H.div_
                                     [ HP.class_ "tt-overflow-backdrop"
-                                    , HE.onClick CloseOverflowMenus
+                                    , HE.onClick (DisplayAct CloseOverflowMenus)
                                     ]
                                     []
                                | state.headerMenuOpen
@@ -333,7 +344,7 @@ viewHeader msgs state =
                 , HP.aria_ "label" (ms ariaLabel)
                 , HP.title_ (ms ariaLabel)
                 , textProp "data-keep-editor-focus" "true"
-                , HE.onClick CycleThemeMode
+                , HE.onClick (DisplayAct CycleThemeMode)
                 ]
                 [ viewThemeIcon
                 , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms themeLabel) ]
@@ -355,7 +366,7 @@ viewHeader msgs state =
                 , HP.aria_ "label" (ms msgs.editorToolsUi.settingsActionOpen)
                 , HP.title_ (ms msgs.editorToolsUi.settingsActionOpen)
                 , HP.aria_ "expanded" (if isOpen then "true" else "false")
-                , HE.onClick (OpenSettingsModal SettingsTabDisplay)
+                , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabDisplay))
                 ]
                 [ viewSettingsIcon
                 , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms msgs.editorToolsUi.settingsActionOpen) ]
@@ -385,7 +396,7 @@ viewHeader msgs state =
                 , HP.aria_ "expanded" (if isExpanded then "true" else "false")
                 , HP.aria_ "controls" "tt-doc-sidebar"
                 , textProp "data-keep-editor-focus" "true"
-                , HE.onClick ToggleDesktopSidebar
+                , HE.onClick (DisplayAct ToggleDesktopSidebar)
                 ]
                 [ text (ms msgs.editorToolsUi.actionSidebarShort) ]
 
@@ -396,7 +407,7 @@ viewHeader msgs state =
               , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-compact-icon-btn"
               , HP.aria_ "label" (ms createLabel)
               , HP.title_ (ms createLabel)
-              , HE.onClick RequestCreateDocument
+              , HE.onClick (DocumentsAct RequestCreateDocument)
               ] <> disabledAttr isCreatingOrImporting
             )
             (viewAdaptiveLabel createLabel createCompactLabel)
@@ -437,7 +448,7 @@ viewHeaderMenuItems msgs state =
             [ HP.type_ "button"
             , HP.class_ (if isSettingsTabOpen SettingsTabAbout state then "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn")
             , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAbout state then "true" else "false")
-            , HE.onClick (OpenSettingsModal SettingsTabAbout)
+            , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabAbout))
             ]
             [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
 
@@ -496,7 +507,7 @@ viewHeaderMenuItems msgs state =
             , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
             , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
             , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen then "true" else "false")
-            , HE.onClick OpenQuickSwitcher
+            , HE.onClick (PaletteAct OpenQuickSwitcher)
             ]
             [ text (ms msgs.editorToolsUi.actionUnifiedLauncher) ]
         , templateModalButton
@@ -504,7 +515,7 @@ viewHeaderMenuItems msgs state =
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-              , HE.onClick RefreshAll
+              , HE.onClick (AuthAct RefreshAll)
               ] <> disabledAttr isRefreshing
             )
             [ text (ms msgs.actionReload) ]
@@ -513,14 +524,14 @@ viewHeaderMenuItems msgs state =
               , HP.class_ (if isSettingsTabOpen SettingsTabAccount state then "tt-user-pill tt-user-pill-btn tt-btn-active" else "tt-user-pill tt-user-pill-btn")
               , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
               , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAccount state then "true" else "false")
-              , HE.onClick (OpenSettingsModal SettingsTabAccount)
+              , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabAccount))
               ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache || isSwrPending state)
             )
             [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-              , HE.onClick RequestLogout
+              , HE.onClick (AuthAct RequestLogout)
               ]
                 <> [ HP.title_ (ms msgs.tooltipLogoutOfflineLocal) | isOfflineMode ]
                 <> disabledAttr (state.isLoggingOut || isSwrAuthUnconfirmed state)
@@ -536,7 +547,7 @@ viewHeaderMenuItems msgs state =
         H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-              , HE.onClick RefreshAll
+              , HE.onClick (AuthAct RefreshAll)
               ] <> disabledAttr isDisabled
             )
             [ text (ms msgs.actionReload) ]
@@ -589,7 +600,7 @@ viewSyncStatusIndicator msgs state = case state.authState of
             , H.button_
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                  , HE.onClick TriggerSyncQueue
+                  , HE.onClick (OfflineSyncAct TriggerSyncQueue)
                   ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId || isSwrPending state)
                 )
                 [ text (ms msgs.actionSyncNow) ]
@@ -606,7 +617,7 @@ viewSyncStatusIndicator msgs state = case state.authState of
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                              , HE.onClick TriggerSyncQueue
+                              , HE.onClick (OfflineSyncAct TriggerSyncQueue)
                               ] <> disabledAttr (isJust state.savingDocument || isJust state.syncingDocId || isSwrPending state)
                             )
                             [ text (ms msgs.actionSyncNow) ]
@@ -654,7 +665,7 @@ viewMultiImportProgressBanner msgs state =
                         , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-multi-import-cancel-btn"
-                            , HE.onClick CancelMultiImport
+                            , HE.onClick (BackupZipAct CancelMultiImport)
                             ]
                             [ text (ms msgs.actionCancel) ]
                         ]
@@ -701,7 +712,7 @@ viewSyncConflictBanner msgs state conflict =
                 <> [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                          , HE.onClick (RecoverConflictAsNewDocument conflict.docId)
+                          , HE.onClick (OfflineSyncAct (RecoverConflictAsNewDocument conflict.docId))
                           ] <> disabledAttr (state.networkStatus == NetworkOffline || isNothing (currentAuthSession state) || isSwrPending state || state.isCreatingDocument || state.isImportingDocument)
                         )
                         [ text (ms msgs.actionRecoverConflictAsNew) ]
@@ -709,7 +720,7 @@ viewSyncConflictBanner msgs state conflict =
                 <> [ H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                        , HE.onClick (ApplyConflictLocalCopy conflict.docId)
+                        , HE.onClick (OfflineSyncAct (ApplyConflictLocalCopy conflict.docId))
                         ]
                         [ text (ms msgs.actionApplyConflictLocal) ]
                    | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash
@@ -717,7 +728,7 @@ viewSyncConflictBanner msgs state conflict =
                 <> [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                          , HE.onClick (DismissSyncConflict conflict.docId)
+                          , HE.onClick (OfflineSyncAct (DismissSyncConflict conflict.docId))
                           ] <> disabledAttr (isSwrPending state)
                         )
                         [ text (ms msgs.actionDismissConflict) ]
@@ -743,14 +754,14 @@ viewOrphanedDraftBanner msgs state sd =
                 [ H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                      , HE.onClick (RecoverOrphanedDraft sd.docId)
+                      , HE.onClick (OfflineSyncAct (RecoverOrphanedDraft sd.docId))
                       ] <> disabledAttr (state.networkStatus == NetworkOffline || state.isCreatingDocument || state.isImportingDocument || isNothing (currentAuthSession state))
                     )
                     [ text (ms msgs.actionRecoverOrphanDraft) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                    , HE.onClick (DiscardOrphanedDraft sd.docId)
+                    , HE.onClick (OfflineSyncAct (DiscardOrphanedDraft sd.docId))
                     ]
                     [ text (ms msgs.actionDiscardDraft) ]
                 ]
@@ -783,9 +794,9 @@ viewNoticeToast msgs mNotice =
                         [ HP.class_ (ms toastClass)
                         , HP.role_ "status"
                         , textProp "data-toast-persistence" persistenceAttr
-                        , textProp "data-toast-seq" (ms (Txt.pack (show notice.noticeSeq)))
+                        , textProp "data-toast-seq" (ms (Txt.pack (show notice.noticeSeq.unWrap)))
                         , textProp "data-keep-editor-focus" "true"
-                        , HE.onClick DismissNotice
+                        , HE.onClick (DisplayAct DismissNotice)
                         ]
                         [ H.span_ [ HP.class_ "tt-toast-text" ] [ text (ms notice.message) ]
                         -- Click/Enter/Space on the close button bubbles to the parent .tt-toast

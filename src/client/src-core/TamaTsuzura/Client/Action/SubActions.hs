@@ -1,45 +1,22 @@
 {-# LANGUAGE CPP                #-}
 {-# LANGUAGE StandaloneDeriving #-}
 
--- | 'TamaTsuzura.Client.Action.ClientAction' を構成するドメイン別サブアクション型と
--- 網羅的アクション分類器 (M72 Phase 3)。
--- 巨大 ADT の肥大化を抑え、'mayAffectPreview'・'mayAffectWritingStats' 等における
--- 新規アクション分類の書き漏れをコンパイラ (-Werror=incomplete-patterns) で防止する。
+-- | 'TamaTsuzura.Client.Action.ClientAction' を構成するドメイン別サブアクション型群 (M72 Phase 3 / M79 RF-CLH-05)。
+-- 'State.hs' に残置されていた 4 サブアクション型も含めて本モジュールへ集約し、
+-- 認証世代 ('SessionSeq')・リクエスト世代 ('ReqSeq')・JS ハンドル ('JsHandle') をすべて型安全化する。
 module TamaTsuzura.Client.Action.SubActions
     ( -- * ドメイン別サブアクション型
-      VersionInfoAction(..)
+      ShortcutEditorOp(..)
+    , BulkOrganizeAction(..)
+    , TemplateAction(..)
+    , ShareAction(..)
+    , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
     , MacroAction(..)
     , BackupZipAction(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
-      -- * 網羅的ドメイン別アクション分類器
-    , versionInfoRequiresPendingBodyFlush
-    , versionInfoMayAffectWorkspace
-    , versionInfoShouldCloseOverflowMenus
-    , exportModalRequiresPendingBodyFlush
-    , exportModalShouldCloseOverflowMenus
-    , accountSettingsMayAffectWorkspace
-    , accountSettingsShouldCloseOverflowMenus
-    , accountSettingsMayAffectDocLinkCandidates
-    , macroShouldCloseOverflowMenus
-    , backupZipMayAffectWorkspace
-    , backupZipShouldCloseOverflowMenus
-    , backupZipMayAffectDocLinkCandidates
-    , revisionDiffRequiresPendingBodyFlush
-    , revisionDiffMayAffectWorkspace
-    , revisionDiffShouldCloseOverflowMenus
-    , revisionDiffMayAffectDocLinkCandidates
-    , draftCenterMergeRequiresPendingBodyFlush
-    , draftCenterMergeMayAffectWorkspace
-    , draftCenterMergeShouldCloseOverflowMenus
-    , draftCenterMergeMayAffectDocLinkCandidates
-    , shareActionMayAffectWorkspace
-    , shareActionShouldCloseOverflowMenus
-    , templateActionRequiresPendingBodyFlush
-    , templateActionShouldCloseOverflowMenus
-    , templateActionMayChangeSelectedDocument
     ) where
 
 import           Data.Set                        (Set)
@@ -49,18 +26,38 @@ import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     )
 import           TamaTsuzura.Client.BackupZip
-    ( BackupDocumentEntry(..)
-    , BackupRestoreConflictPolicy(..)
+    ( BackupRestoreConflictPolicy(..)
     , ZipExportScope(..)
-    , ZipImportCandidate(..)
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
     ( BackupOrZipPickResult(..)
     , ExportBoutenOption(..)
     , ExportTarget(..)
+    , FileDropEvent(..)
     , FilePickResult(..)
     , ZipEntryReadResult(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( BackupRestoreTag
+    , BulkExportTag
+    , BulkStreamTag
+    , JsHandle
+    , MergeTag
+    , MultiImportTag
+    , PublicShareFetchTag
+    , ReqSeq
+    , RestoreExistingTag
+    , RevisionCompareTag
+    , RevisionDetailTag
+    , RevisionListTag
+    , SessionSeq
+    , SessionsFetchTag
+    , ShareFetchTag
+    , TemplatesFetchTag
+    , VersionFetchTag
+    , ZipExportTag
+    , ZipStreamTag
     )
 import           TamaTsuzura.Client.Macro
     ( MacroSlotId(..)
@@ -75,19 +72,23 @@ import           TamaTsuzura.Client.OfflineSync
     , LocalCacheUsage(..)
     , PendingSyncSave(..)
     )
+import           TamaTsuzura.Client.Shortcuts
+    ( ShortcutTarget(..)
+    )
 import           TamaTsuzura.Client.State
-    ( DiffBeforeSaveContext(..)
+    ( BulkPanelMode(..)
+    , DiffBeforeSaveContext(..)
     , MergeCompareBaseline(..)
     , MergePreviewBaseline(..)
     , MergeViewTab(..)
     , MetadataChoice(..)
     , MetadataField(..)
     , RevisionDetailTab(..)
-    , ShareAction(..)
-    , TemplateAction(..)
+    , ShareExpiryPreset(..)
     )
 import           TamaTsuzura.Common.Api
     ( BatchFetchDocumentsResponse(..)
+    , CreateDocumentRequest(..)
     , DocumentListResponse(..)
     , SystemVersionInfo(..)
     )
@@ -101,9 +102,12 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.Document
     ( Document(..)
+    , DocumentFormat(..)
     , DocumentId
-    , DocumentSummary(..)
+    , DocumentSummary
+    , FolderPath
     , RevisionNumber
+    , Tag
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
 import           TamaTsuzura.Common.Merge
@@ -116,6 +120,234 @@ import           TamaTsuzura.Common.Revision
     , RevisionListResponse(..)
     , RevisionSummary(..)
     )
+import           TamaTsuzura.Common.Share
+    ( DocumentShareStatusResponse(..)
+    , PublicSharedDocumentResponse(..)
+    , ShareToken
+    )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , TemplateId
+    , TemplateListResponse(..)
+    )
+
+-- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
+data ShortcutEditorOp
+    = OpToggleEditMode
+      -- ^ 閲覧モード / カスタマイズ編集モードを切り替える
+    | OpStartRecording !ShortcutTarget
+      -- ^ 指定操作に対するキー録音を開始する
+    | OpCancelRecording
+      -- ^ 進行中のキー録音をキャンセルする
+    | OpConfirmConflict
+      -- ^ 保留中の重複競合について上書きまたは既定復元を確定する
+    | OpCancelConflict
+      -- ^ 保留中の重複競合確認をキャンセルする
+    | OpDisableTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを無効化 (拡張コマンドは割り当て解除) する
+    | OpResetTarget !ShortcutTarget
+      -- ^ 指定操作のショートカットを既定値へ戻す (他操作と競合する場合は確認バナーを提示)
+    | OpRequestResetAll
+      -- ^ 全カスタムショートカットの一括リセット確認バーを表示する
+    | OpCancelResetAll
+      -- ^ 全カスタムショートカットの一括リセット確認バーを閉じる
+    | OpResetAll
+      -- ^ すべてのカスタムショートカットを既定値へ一括リセットする
+    | OpExportShortcutsJson
+      -- ^ カスタムショートカット定義を JSON ファイルへエクスポートする
+    | OpImportShortcutsJson
+      -- ^ JSON ファイルからカスタムショートカット定義をインポートする
+    | OpUpdateSearchQuery !Text
+      -- ^ ショートカット一覧の検索クエリを更新する (M69 Phase 3)
+    | OpToggleModifiedOnly
+      -- ^ 変更済みショートカットのみ表示フィルタを切り替える (M69 Phase 3)
+    | OpToggleReverseLookup
+      -- ^ 押下キーによる逆引き検索モードの開始／キャンセルを切り替える (M69 Phase 3)
+    | OpClearReverseLookup
+      -- ^ キー逆引きフィルタを解除する (M69 Phase 3)
+    | OpEnableTouchKeyboardCustomize
+      -- ^ 狭幅タッチ端末で外部キーボード利用時のカスタマイズを明示有効化する (M69 Phase 3)
+    | ShortcutsJsonExported !SessionSeq !(Either Text ())
+      -- ^ ショートカット定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
+    | ShortcutsJsonFilePicked !SessionSeq !FilePickResult
+      -- ^ ショートカット定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
+    deriving (Eq)
+
+-- | 複数選択一括操作・フォルダ管理・タグ管理 UI アクションの集約型 (M66)。
+data BulkOrganizeAction
+    = BulkActToggleSelectMode
+      -- ^ 複数選択モードの ON/OFF 切替
+    | BulkActToggleDoc !DocumentId
+      -- ^ 指定文書の選択状態トグル
+    | BulkActSelectAllVisible
+      -- ^ 現在表示中の一覧文書を上限 (200 件) まで全選択
+    | BulkActClearSelection
+      -- ^ 選択中文書をすべて解除
+    | BulkActSetPanel !BulkPanelMode
+      -- ^ 移動／タグ追加／タグ削除インラインパネルの切替
+    | BulkActUpdateFolderInput !Text
+      -- ^ 一括フォルダ移動先の入力値更新
+    | BulkActUpdateTagsInput !Text
+      -- ^ 一括タグ追加／削除の入力値更新
+    | BulkActSubmitMoveFolder
+      -- ^ 入力欄のフォルダへ選択文書を一括移動 (空欄時はルート)
+    | BulkActSubmitMoveToRoot
+      -- ^ 選択文書をルート (未分類) へ一括移動
+    | BulkActSubmitAddTags
+      -- ^ 入力欄のタグ群を選択文書へ一括追加
+    | BulkActSubmitRemoveTags
+      -- ^ 入力欄のタグ群を選択文書から一括削除
+    | BulkActSubmitSetPinned !Bool
+      -- ^ 選択文書のピン留め状態を一括設定
+    | BulkActSubmitSoftDelete
+      -- ^ 選択文書を一括ゴミ箱移動
+    | BulkActSubmitRestore
+      -- ^ 選択したゴミ箱文書を一括復元
+    | BulkActRequestPermanentDelete
+      -- ^ 選択したゴミ箱文書の一括完全削除確認モーダルを開く
+    | BulkActCancelPermanentDelete
+      -- ^ 一括完全削除確認モーダルを閉じる
+    | BulkActConfirmPermanentDelete
+      -- ^ 選択したゴミ箱文書の一括完全削除を確定実行
+    | BulkActOpenFolderManage !FolderPath
+      -- ^ 指定フォルダの管理インラインパネルを開く
+    | BulkActCloseFolderManage
+      -- ^ フォルダ管理インラインパネルを閉じる
+    | BulkActUpdateFolderRenameInput !Text
+      -- ^ フォルダリネーム先の入力値更新
+    | BulkActSubmitRenameFolder
+      -- ^ フォルダの一括リネームを実行
+    | BulkActSubmitDeleteFolderRoot
+      -- ^ フォルダ削除 (ルート退避) を実行
+    | BulkActRequestDeleteFolderTrash
+      -- ^ フォルダ削除 (配下ゴミ箱移動) の確認状態へ遷移
+    | BulkActConfirmDeleteFolderTrash
+      -- ^ フォルダ削除 (配下ゴミ箱移動) を確定実行
+    | BulkActToggleTagManager
+      -- ^ タグ一括管理パネルの開閉
+    | BulkActSelectManageTag !Tag
+      -- ^ 編集・削除対象のタグを選択
+    | BulkActCloseManageTag
+      -- ^ タグ個別編集パネルを閉じる
+    | BulkActUpdateTagRenameInput !Text
+      -- ^ タグリネーム／統合先の入力値更新
+    | BulkActSubmitRenameTag
+      -- ^ タグの一括リネーム／統合を実行
+    | BulkActRequestDeleteTag
+      -- ^ タグ一括削除の確認状態へ遷移
+    | BulkActConfirmDeleteTag
+      -- ^ タグ一括削除を確定実行
+    deriving (Eq)
+
+-- | 文書テンプレートモーダルおよびパレット操作の集約アクション型 (M66 Phase 3)。
+data TemplateAction
+    = TplActOpenModal
+      -- ^ テンプレートモーダルを開く
+    | TplActCloseModal
+      -- ^ テンプレートモーダルを閉じる
+    | TplActReload
+      -- ^ サーバからテンプレート一覧を再取得する
+    | TplActUpdateCreateTitle !Text
+      -- ^ 新規文書作成時の任意タイトル入力 (@{{title}}@ 変数用) を更新する
+    | TplActTogglePreview !TemplateId
+      -- ^ 指定テンプレートの変数展開プレビュー表示を切り替える
+    | TplActRequestCreateDoc !TemplateId
+      -- ^ 指定テンプレートから新規文書作成を要求する (未保存確認対応・オンライン／オフライン両対応)
+    | TplActStartCreate
+      -- ^ テンプレート編集モードを解除し新規登録フォームへ戻す
+    | TplActStartEdit !TemplateId
+      -- ^ 指定テンプレートを編集フォームへ読み込む
+    | TplActFillFromCurrentDoc
+      -- ^ 現在開いている文書のタイトル・本文・形式・フォルダ・タグをフォームへ取り込む
+    | TplActUpdateName !Text
+      -- ^ フォーム: テンプレート名を更新する
+    | TplActUpdateTitlePattern !Text
+      -- ^ フォーム: タイトル雛形を更新する
+    | TplActUpdateBodyPattern !Text
+      -- ^ フォーム: 本文雛形を更新する
+    | TplActUpdateFormat !DocumentFormat
+      -- ^ フォーム: 記法フォーマットを更新する
+    | TplActUpdateFolder !Text
+      -- ^ フォーム: 既定フォルダを更新する
+    | TplActUpdateTags !Text
+      -- ^ フォーム: 既定タグを更新する
+    | TplActSubmitForm
+      -- ^ フォームの内容を検証してテンプレートを登録または更新する
+    | TplActRequestDelete !TemplateId
+      -- ^ 指定テンプレートの削除 2 段階確認を開始する
+    | TplActCancelDelete
+      -- ^ テンプレート削除の確認状態を解除する
+    | TplActConfirmDelete !TemplateId
+      -- ^ 指定テンプレートの削除を確定実行する
+    | TemplatePreviewTimeLoaded !SessionSeq !UTCTime
+      -- ^ テンプレートモーダル展開プレビュー用の現在 UTC 時刻取得完了 (認証セッション世代番号, 現在時刻)
+    | TemplatesLoaded !SessionSeq !(ReqSeq TemplatesFetchTag) !(Either ApiClientError TemplateListResponse)
+      -- ^ @GET /api/templates@ の結果受信 (認証セッション世代番号, テンプレート取得世代番号, 結果)
+    | TemplateSaved !SessionSeq !Bool !(Either ApiClientError DocumentTemplate)
+      -- ^ @POST /api/templates@ または @PUT /api/templates/{id}@ の結果受信 (認証世代, 更新か, 結果)
+    | TemplateDeleted !SessionSeq !TemplateId !(Either ApiClientError ())
+      -- ^ @DELETE /api/templates/{id}@ の結果受信 (認証世代, 削除対象テンプレート ID, 結果)
+    | TemplateDocReadyToCreate !SessionSeq !CreateDocumentRequest
+      -- ^ 変数展開済みのテンプレート新規文書リクエスト準備完了 (認証世代, 作成リクエスト)
+    deriving (Eq)
+
+-- | 公開共有リンク管理モーダルおよび公開閲覧ビューのサブアクション型 (M71 Phase 3)。
+data ShareAction
+    = ShareActOpenModal
+      -- ^ 現在選択中の文書の公開共有リンク管理モーダルを開く
+    | ShareActCloseModal
+      -- ^ 公開共有リンク管理モーダルを閉じる
+    | ShareActOriginLoaded !(ReqSeq ShareFetchTag) !Text
+      -- ^ ブラウザの @window.location.origin@ 読み取り完了 (モーダル世代番号, オリジン文字列)
+    | ShareActStatusLoaded !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
+      -- ^ @GET /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 対象文書 ID, 結果)
+    | ShareActSelectExpiry !ShareExpiryPreset
+      -- ^ 有効期限プリセットを選択する
+    | ShareActInputPasscode !Text
+      -- ^ 任意パスコード入力欄の値を更新する
+    | ShareActTogglePasscodeVisibility
+      -- ^ パスコード入力欄の表示／非表示を切り替える
+    | ShareActToggleClearPasscode !Bool
+      -- ^ 既存パスコード保護解除チェックボックスを切り替える
+    | ShareActSubmit
+      -- ^ 公開リンクの新規作成または設定更新 (@POST /api/documents/{id}/share@) を送信する
+    | ShareActRequestRotate
+      -- ^ トークン再発行（旧リンク失効）2 段階確認パネルを開く
+    | ShareActCancelRotate
+      -- ^ トークン再発行 2 段階確認をキャンセルする
+    | ShareActConfirmRotate
+      -- ^ トークン再発行を確定送信 (@rotate_token: true@) する
+    | ShareActSaved !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !Bool !(Either ApiClientError DocumentShareStatusResponse)
+      -- ^ @POST /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 再発行か, 結果)
+    | ShareActRequestStop
+      -- ^ 公開停止 2 段階確認パネルを開く
+    | ShareActCancelStop
+      -- ^ 公開停止 2 段階確認をキャンセルする
+    | ShareActConfirmStop
+      -- ^ 公開停止を確定送信 (@DELETE /api/documents/{id}/share@) する
+    | ShareActDeleted !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError ())
+      -- ^ @DELETE /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 結果)
+    | ShareActCopyUrl
+      -- ^ 公開共有 URL をクリップボードへコピーする
+    | ShareActUrlCopied !(ReqSeq ShareFetchTag) !(Either Text ())
+      -- ^ 公開共有 URL コピー結果 (モーダル世代, 結果)
+    | ShareActPublicLoaded !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+      -- ^ @GET /api/public/shared/{token}@ の応答受信 (ビュー世代, トークン, 結果)
+    | ShareActPublicInputPasscode !Text
+      -- ^ 公開閲覧ページのパスコード入力欄を更新する
+    | ShareActPublicTogglePasscodeVisibility
+      -- ^ 公開閲覧ページのパスコード入力欄表示／非表示を切り替える
+    | ShareActPublicSubmitUnlock
+      -- ^ 公開閲覧ページのパスコード解除 (@POST /api/public/shared/{token}/unlock@) を送信する
+    | ShareActPublicUnlocked !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+      -- ^ @POST /api/public/shared/{token}/unlock@ の応答受信 (ビュー世代, トークン, 結果)
+    | ShareActPublicToggleWritingDirection
+      -- ^ 公開閲覧ページの横書き／縦書き表示を切り替える
+    | ShareActPublicRetry
+      -- ^ 公開文書読み込みエラー時の再試行
+    | ShareActPublicExit
+      -- ^ 公開閲覧ページからアプリ本体 (@RouteHome@) へ戻る
+    deriving (Eq)
 
 -- | バージョン情報・Service Worker 診断・キャッシュ再構築モーダルのサブアクション (M38 / M72 Phase 3)。
 data VersionInfoAction
@@ -125,13 +357,13 @@ data VersionInfoAction
       -- ^ 「バージョン情報」モーダルを閉じる
     | RefreshVersionInfo
       -- ^ 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
-    | VersionDiagnosticsLoaded !Int !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus
+    | VersionDiagnosticsLoaded !(ReqSeq VersionFetchTag) !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus
       -- ^ クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
-    | ServerVersionLoadedResult !Int !Int !(Either ApiClientError SystemVersionInfo)
+    | ServerVersionLoadedResult !SessionSeq !(ReqSeq VersionFetchTag) !(Either ApiClientError SystemVersionInfo)
       -- ^ @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
     | TriggerSwUpdateCheck
       -- ^ 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
-    | SwUpdateCheckCompleted !Int !Ffi.SwUpdateCheckResult
+    | SwUpdateCheckCompleted !(ReqSeq VersionFetchTag) !Ffi.SwUpdateCheckResult
       -- ^ 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
     | RequestRebuildAppCache
       -- ^ 「バージョン情報」モーダル内でキャッシュ再構築の確認ステップを開く
@@ -139,7 +371,7 @@ data VersionInfoAction
       -- ^ キャッシュ再構築の確認ステップをキャンセルする
     | ConfirmRebuildAppCache
       -- ^ キャッシュ再構築を確定し、SW 解除・キャッシュ消去・ページ再読み込みを実行する
-    | AppCacheRebuildCompleted !Int !Ffi.CacheRebuildResult
+    | AppCacheRebuildCompleted !(ReqSeq VersionFetchTag) !Ffi.CacheRebuildResult
       -- ^ キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
     deriving (Eq)
 
@@ -165,11 +397,11 @@ data ExportModalAction
       -- ^ 形式変換エクスポートモーダルで選択した設定でファイルをダウンロードする
     | CopyConvertedExport
       -- ^ 形式変換エクスポートモーダルで選択した設定の変換結果をクリップボードへコピーする
-    | ConvertedExportCopied !Int !(Either Text ())
+    | ConvertedExportCopied !SessionSeq !(Either Text ())
       -- ^ 形式変換結果のクリップボードコピー完了結果受信 (認証世代番号, 成否)
     | CopyConvertedRichHtml
       -- ^ 形式変換エクスポートの HTML 出力をリッチテキスト (@text/html@ + プレーンテキスト) としてクリップボードへコピーする (M67 Phase 3)
-    | ConvertedRichHtmlCopied !Int !(Either Text ())
+    | ConvertedRichHtmlCopied !SessionSeq !(Either Text ())
       -- ^ リッチテキスト (HTML) のクリップボードコピー完了結果受信 (認証世代番号, 成否, M67 Phase 3)
     | ExportFinished !Text !(Either Text ())
       -- ^ エクスポート処理の結果受信 (ファイル名, 成否)
@@ -183,7 +415,7 @@ data AccountSettingsAction
       -- ^ アカウント設定の表示名入力変更
     | SubmitAccountProfile
       -- ^ @PUT /api/auth/profile@ の送信
-    | AccountProfileUpdated !Int !(Either ApiClientError UserProfile)
+    | AccountProfileUpdated !SessionSeq !(Either ApiClientError UserProfile)
       -- ^ @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
     | InputCurrentPassword !Text
       -- ^ 現在のパスワード入力変更
@@ -199,7 +431,7 @@ data AccountSettingsAction
       -- ^ 新しいパスワード確認表示/非表示切替
     | SubmitChangePassword
       -- ^ @PUT /api/auth/password@ の送信
-    | PasswordChanged !Int !(Either ApiClientError AuthSessionResponse)
+    | PasswordChanged !SessionSeq !(Either ApiClientError AuthSessionResponse)
       -- ^ @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
     | RequestRevokeAllSessions
       -- ^ 全端末セッション失効の確認ステップを開く
@@ -207,13 +439,13 @@ data AccountSettingsAction
       -- ^ 全端末セッション失効の確認ステップを閉じる
     | ConfirmRevokeAllSessions
       -- ^ @POST /api/auth/sessions/revoke-all@ を実行する
-    | AllSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
+    | AllSessionsRevoked !SessionSeq !(Either ApiClientError RevokeSessionsResponse)
       -- ^ @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
     | RefreshStorageUsage
       -- ^ アカウント設定モーダルのストレージ使用量・ローカルキャッシュ使用量を再取得する (M71 Phase 1)
-    | StorageUsageLoaded !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
+    | StorageUsageLoaded !SessionSeq !UTCTime !(Either ApiClientError StorageUsageResponse)
       -- ^ @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
-    | LocalCacheUsageLoaded !Int !(Either Text LocalCacheUsage)
+    | LocalCacheUsageLoaded !SessionSeq !(Either Text LocalCacheUsage)
       -- ^ IndexedDB ローカルキャッシュ使用量集計の応答受信 (認証世代, 結果)
     | RequestClearLocalCache
       -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を開く
@@ -221,21 +453,21 @@ data AccountSettingsAction
       -- ^ IndexedDB ローカルキャッシュ手動クリアの二段階確認を閉じる
     | ConfirmClearLocalCache
       -- ^ IndexedDB ローカル文書キャッシュのみを安全クリアする (未保存ドラフト・未同期キュー・競合退避は保護)
-    | LocalCacheCleared !Int !(Either Text ())
+    | LocalCacheCleared !SessionSeq !(Either Text ())
       -- ^ IndexedDB ローカル文書キャッシュクリアの完了結果 (認証世代, 結果)
     | SelectTrashRetentionDays !(Maybe Int)
       -- ^ ゴミ箱自動期限削除の保持日数プリセット選択変更 ('Nothing' は無効)
     | SubmitTrashRetention
       -- ^ @PUT /api/auth/trash-retention@ の送信
-    | TrashRetentionSaved !Int !UTCTime !(Either ApiClientError StorageUsageResponse)
+    | TrashRetentionSaved !SessionSeq !UTCTime !(Either ApiClientError StorageUsageResponse)
       -- ^ @PUT /api/auth/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 最新使用量サマリ)
     | RefreshActiveSessions
       -- ^ アクティブセッション一覧 (@GET /api/auth/sessions@) を再取得する (M71 Phase 2)
-    | ActiveSessionsLoaded !Int !Int !(Either ApiClientError ActiveSessionListResponse)
+    | ActiveSessionsLoaded !SessionSeq !(ReqSeq SessionsFetchTag) !(Either ApiClientError ActiveSessionListResponse)
       -- ^ @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
     | RevokeActiveSession !SessionId
       -- ^ 指定した非現在セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する
-    | ActiveSessionRevoked !Int !SessionId !(Either ApiClientError ())
+    | ActiveSessionRevoked !SessionSeq !SessionId !(Either ApiClientError ())
       -- ^ @DELETE /api/auth/sessions/{sessionId}@ の応答受信 (認証世代, 対象セッション ID, 結果)
     | RequestRevokeOtherSessions
       -- ^ 「現在の端末以外をすべてサインアウト」の二段階確認ステップを開く
@@ -243,7 +475,7 @@ data AccountSettingsAction
       -- ^ 「現在の端末以外をすべてサインアウト」の確認ステップを閉じる
     | ConfirmRevokeOtherSessions
       -- ^ @POST /api/auth/sessions/revoke-others@ を実行する
-    | OtherSessionsRevoked !Int !(Either ApiClientError RevokeSessionsResponse)
+    | OtherSessionsRevoked !SessionSeq !(Either ApiClientError RevokeSessionsResponse)
       -- ^ @POST /api/auth/sessions/revoke-others@ の応答受信 (認証世代, 結果)
     | InputDeleteAccountPassword !Text
       -- ^ セルフサービスアカウント削除用の現在パスワード入力変更
@@ -255,7 +487,7 @@ data AccountSettingsAction
       -- ^ セルフサービスアカウント削除の確認ステップを閉じる
     | ConfirmDeleteAccount
       -- ^ @DELETE /api/auth/account@ を確定実行する
-    | AccountDeleted !Int !(Either ApiClientError ())
+    | AccountDeleted !SessionSeq !(Either ApiClientError ())
       -- ^ @DELETE /api/auth/account@ の応答受信 (認証世代, 結果)
     deriving (Eq)
 
@@ -315,48 +547,50 @@ data MacroAction
       -- ^ 進行中のマクロ再生を明示中断する (M69 Phase 3)
     | ExportMacrosJson
       -- ^ 登録済みキーボードマクロ定義を JSON ファイルへエクスポートする
-    | MacrosJsonExported !Int !(Either Text ())
+    | MacrosJsonExported !SessionSeq !(Either Text ())
       -- ^ マクロ定義 JSON エクスポートの完了結果 (認証セッション世代番号, 結果)
     | RequestImportMacrosJson
       -- ^ キーボードマクロ定義 JSON ファイルの選択ダイアログを開く
-    | MacrosJsonFilePicked !Int !FilePickResult
+    | MacrosJsonFilePicked !SessionSeq !FilePickResult
       -- ^ マクロ定義 JSON ファイル選択結果の受信 (認証セッション世代番号, 結果)
     deriving (Eq)
 
--- | 全文書 JSON バックアップ・フォルダ階層 ZIP エクスポートおよび JSON/ZIP 復元モーダルのサブアクション (M52 / M66 / M68 / M72 Phase 3)。
+-- | 全文書 JSON バックアップ・フォルダ階層 ZIP エクスポートおよび JSON/ZIP 復元モーダルのサブアクション (M52 / M66 / M68 / M72 / M79 RF-CLH-05)。
+-- 非同期バッチループの継続コンテキストは 'TamaTsuzura.Client.State.SubStates.ActiveBatchJob' 側へ移管し、
+-- 全ステップ応答を 3〜4 引数の型安全アクションへ圧縮するとともに JSON/ZIP 復元完了ハンドラを単一化した。
 data BackupZipAction
     = RequestBulkExport
       -- ^ 稼働中文書を JSON バックアップとして一括エクスポートする
     | CancelBulkExport
       -- ^ 実行中の一括エクスポートをキャンセルする
-    | BulkExportPageLoaded !Int !Int ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
-      -- ^ 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 収集済みサマリ, 結果)
-    | BulkExportDocLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
-      -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
-    | BulkExportBatchLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError BatchFetchDocumentsResponse)
-      -- ^ 一括エクスポート用の複数文書一括取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 要求バッチサマリ, 後続サマリ, 未同期ローカル専用文書, 結果)
-    | BulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
-      -- ^ 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
-    | BulkExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text Int)
-      -- ^ ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, サーバサマリ, 未同期ローカル専用文書, ハンドル結果)
-    | OfflineBulkExportLoaded !Int !Int !(Either Text [CachedDocumentSummary])
+    | BulkExportPageLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either ApiClientError DocumentListResponse)
+      -- ^ 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 結果)
+    | BulkExportStreamStarted !SessionSeq !(ReqSeq BulkExportTag) !(Either Text (JsHandle BulkStreamTag))
+      -- ^ ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, ハンドル結果)
+    | BulkExportDocLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either ApiClientError Document)
+      -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, 結果)
+    | BulkExportBatchLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either ApiClientError BatchFetchDocumentsResponse)
+      -- ^ 一括エクスポート用の複数文書一括取得結果 (認証世代, 出力世代, 結果)
+    | BulkExportDocAppended !SessionSeq !(ReqSeq BulkExportTag) !(Either Text ())
+      -- ^ 一括エクスポート用の単一文書／バッチストリーム追記結果 (認証世代, 出力世代, 結果)
+    | OfflineBulkExportLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either Text [CachedDocumentSummary])
       -- ^ オフライン一括エクスポート用のキャッシュサマリ一覧読込結果 (認証世代, 出力世代, 結果)
-    | OfflineBulkExportStreamStarted !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text Int)
-      -- ^ オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, 対象ID一覧, ローカル専用未同期, ハンドル結果)
-    | OfflineBulkExportDocLoaded !Int !Int !Int !Int !Int !DocumentId ![DocumentId] ![PendingSyncSave] !(Either Text (Maybe CachedDocument))
-      -- ^ オフライン一括エクスポート用の単一キャッシュ文書読込結果
-    | OfflineBulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentId] ![PendingSyncSave] !(Either Text ())
-      -- ^ オフライン一括エクスポート用の単一文書ストリーム追記結果
-    | BulkExportFinished !Int !(Either ApiClientError (Either Text Int))
+    | OfflineBulkExportStreamStarted !SessionSeq !(ReqSeq BulkExportTag) !(Either Text (JsHandle BulkStreamTag))
+      -- ^ オフラインストリーミング一括エクスポート開始結果 (認証世代, 出力世代, ハンドル結果)
+    | OfflineBulkExportDocLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either Text (Maybe CachedDocument))
+      -- ^ オフライン一括エクスポート用の単一キャッシュ文書読込結果 (認証世代, 出力世代, 結果)
+    | OfflineBulkExportDocAppended !SessionSeq !(ReqSeq BulkExportTag) !(Either Text ())
+      -- ^ オフライン一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, 結果)
+    | BulkExportFinished !SessionSeq !(Either ApiClientError (Either Text Int))
       -- ^ 全文書一括エクスポートの完了結果 (セッション世代番号, 認証エラー / 実行結果件数)
     | ToggleBackupIncludeTrashed
       -- ^ JSON バックアップ出力オプション: ゴミ箱の文書も含める
     | ToggleBackupIncludeRevisions
       -- ^ JSON バックアップ出力オプション: リビジョン履歴も含める（オンライン専用）
-    | BulkExportDocRevisionsLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionSummary] !(Either ApiClientError RevisionListResponse)
-      -- ^ 完全 JSON バックアップ用の単一文書リビジョン一覧ページ取得結果
-    | BulkExportDocRevisionDetailLoaded !Int !Int !Int !Int !Int !Document ![DocumentSummary] ![PendingSyncSave] ![RevisionDetail] ![RevisionNumber] !(Either ApiClientError RevisionDetail)
-      -- ^ 完全 JSON バックアップ用の単一リビジョン詳細取得結果
+    | BulkExportDocRevisionsLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either ApiClientError RevisionListResponse)
+      -- ^ 完全 JSON バックアップ用の単一文書リビジョン一覧ページ取得結果 (認証世代, 出力世代, 結果)
+    | BulkExportDocRevisionDetailLoaded !SessionSeq !(ReqSeq BulkExportTag) !(Either ApiClientError RevisionDetail)
+      -- ^ 完全 JSON バックアップ用の単一リビジョン詳細取得結果 (認証世代, 出力世代, 結果)
     | OpenBackupZipModal
       -- ^ バックアップ復元・フォルダ階層 ZIP 一括出力モーダルを開く
     | CloseBackupZipModal
@@ -367,56 +601,74 @@ data BackupZipAction
       -- ^ フォルダ階層＋YAML Frontmatter 付き ZIP 一括エクスポートを開始する
     | CancelZipExport
       -- ^ 進行中の ZIP 一括エクスポートをキャンセルする
-    | ZipExportPageLoaded !Int !Int !ZipExportScope ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
-      -- ^ ZIP 出力用の文書一覧ページ取得結果 (認証世代, ZIP世代, 対象範囲, 蓄積サマリ, 結果)
-    | ZipExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Set Text) !(Either Text Int)
-      -- ^ ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, 対象サマリ, ローカル専用未同期, 予約パス集合, ハンドル)
-    | ZipExportDocLoaded !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
-      -- ^ ZIP 出力用の単一文書本文取得結果
-    | ZipExportBatchLoaded !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError BatchFetchDocumentsResponse)
-      -- ^ ZIP 出力用の複数文書一括取得結果 (認証世代, ZIP世代, JSハンドル, 完了件数, 総件数, 予約パス集合, 要求バッチサマリ, 後続サマリ, 未同期ローカル専用文書, 結果)
-    | ZipExportDocAppended !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
-      -- ^ ZIP 出力用の単一エントリ追記結果
-    | OfflineZipExportLoaded !Int !Int !ZipExportScope !(Maybe (Set DocumentId)) !(Either Text [CachedDocumentSummary])
-      -- ^ オフライン ZIP 出力用のキャッシュサマリ一覧および本文検索一致 ID 取得結果
-    | OfflineZipExportStreamStarted !Int !Int ![DocumentId] ![PendingSyncSave] !(Set Text) !(Either Text Int)
-      -- ^ オフライン ZIP ストリーミング開始結果
-    | OfflineZipExportDocLoaded !Int !Int !Int !Int !Int !(Set Text) !DocumentId ![DocumentId] ![PendingSyncSave] !(Either Text (Maybe CachedDocument))
-      -- ^ オフライン ZIP 出力用の単一キャッシュ文書読込結果
-    | OfflineZipExportDocAppended !Int !Int !Int !Int !Int !(Set Text) ![DocumentId] ![PendingSyncSave] !(Either Text ())
-      -- ^ オフライン ZIP 出力用の単一エントリ追記結果
-    | ZipExportFinished !Int !Int !(Either ApiClientError (Either Text Int))
+    | ZipExportPageLoaded !SessionSeq !(ReqSeq ZipExportTag) !(Either ApiClientError DocumentListResponse)
+      -- ^ ZIP 出力用の文書一覧ページ取得結果 (認証世代, ZIP世代, 結果)
+    | ZipExportStreamStarted !SessionSeq !(ReqSeq ZipExportTag) !(Either Text (JsHandle ZipStreamTag))
+      -- ^ ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, ハンドル)
+    | ZipExportDocLoaded !SessionSeq !(ReqSeq ZipExportTag) !(Either ApiClientError Document)
+      -- ^ ZIP 出力用の単一文書本文取得結果 (認証世代, ZIP世代, 結果)
+    | ZipExportBatchLoaded !SessionSeq !(ReqSeq ZipExportTag) !(Either ApiClientError BatchFetchDocumentsResponse)
+      -- ^ ZIP 出力用の複数文書一括取得結果 (認証世代, ZIP世代, 結果)
+    | ZipExportDocAppended !SessionSeq !(ReqSeq ZipExportTag) !(Either Text ())
+      -- ^ ZIP 出力用の単一エントリ／バッチ追記結果 (認証世代, ZIP世代, 結果)
+    | OfflineZipExportLoaded !SessionSeq !(ReqSeq ZipExportTag) !(Maybe (Set DocumentId)) !(Either Text [CachedDocumentSummary])
+      -- ^ オフライン ZIP 出力用のキャッシュサマリ一覧および本文検索一致 ID 取得結果 (認証世代, ZIP世代, 本文一致 ID 集合, 結果)
+    | OfflineZipExportStreamStarted !SessionSeq !(ReqSeq ZipExportTag) !(Either Text (JsHandle ZipStreamTag))
+      -- ^ オフライン ZIP ストリーミング開始結果 (認証世代, ZIP世代, ハンドル)
+    | OfflineZipExportDocLoaded !SessionSeq !(ReqSeq ZipExportTag) !(Either Text (Maybe CachedDocument))
+      -- ^ オフライン ZIP 出力用の単一キャッシュ文書読込結果 (認証世代, ZIP世代, 結果)
+    | OfflineZipExportDocAppended !SessionSeq !(ReqSeq ZipExportTag) !(Either Text ())
+      -- ^ オフライン ZIP 出力用の単一エントリ追記結果 (認証世代, ZIP世代, 結果)
+    | ZipExportFinished !SessionSeq !(ReqSeq ZipExportTag) !(Either ApiClientError (Either Text Int))
       -- ^ フォルダ階層 ZIP 一括エクスポートの完了結果 (認証世代, ZIP世代, 結果件数)
     | RequestPickBackupJsonFile
       -- ^ 復元対象の JSON / ZIP バックアップファイル選択ダイアログを開く
-    | BackupJsonFilePicked !Int !FilePickResult
+    | BackupJsonFilePicked !SessionSeq !FilePickResult
       -- ^ バックアップ JSON ファイル選択結果 (認証世代, 選択結果、後方互換・テスト用)
-    | BackupOrZipFilePicked !Int !BackupOrZipPickResult
+    | BackupOrZipFilePicked !SessionSeq !BackupOrZipPickResult
       -- ^ バックアップ JSON または ZIP ファイル選択・事前スキャン結果 (認証世代, 結果)
     | ClearBackupRestoreFile
       -- ^ 選択済みのバックアップファイルとプレビューをクリアする
     | SetBackupRestoreConflictPolicy !BackupRestoreConflictPolicy
       -- ^ バックアップ復元時の重複衝突ポリシーを切り替える
-    | BackupRestoreExistingPageLoaded !Int !Int ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
+    | BackupRestoreExistingPageLoaded !SessionSeq !(ReqSeq RestoreExistingTag) ![DocumentSummary] !(Either ApiClientError DocumentListResponse)
       -- ^ 重複スキップ判定用の稼働中文書サマリ一覧取得結果 (オンライン)
-    | BackupRestoreExistingOfflineLoaded !Int !Int !(Either Text [CachedDocumentSummary])
+    | BackupRestoreExistingOfflineLoaded !SessionSeq !(ReqSeq RestoreExistingTag) !(Either Text [CachedDocumentSummary])
       -- ^ 重複スキップ判定用のキャッシュサマリ一覧取得結果 (オフライン)
     | StartBackupRestore
       -- ^ 検証済み JSON / ZIP バックアップからの直列復元インポートを開始する
     | CancelBackupRestore
       -- ^ 進行中のバックアップ復元インポートを中断する
-    | BackupRestoreItemCompleted !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either ApiClientError Document)
-      -- ^ オンライン JSON 復元 1 件完了応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, API結果)
-    | BackupRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !(Maybe Text) ![BackupDocumentEntry] !(Either Text (Document, PendingSyncSave, CachedDocument))
-      -- ^ オフライン JSON 復元 1 件永続化応答 (認証世代, 復元世代, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 残エントリ, 永続化結果)
-    | ZipRestoreEntryRead !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) !ZipImportCandidate ![ZipImportCandidate] !ZipEntryReadResult
-      -- ^ ZIP 復元 1 件のオンデマンド本文展開結果 (認証世代, 復元世代, JSハンドル, 予定総数, 作成数, スキップ数, 失敗数, 先頭エラー, 対象候補, 残候補, 展開結果)
-    | ZipRestoreItemCompleted !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either ApiClientError Document)
-      -- ^ オンライン ZIP 復元 1 件作成完了応答
-    | ZipRestoreOfflineItemSaved !Int !Int !Int !Int !Int !Int !Int !(Maybe Text) ![ZipImportCandidate] !(Either Text (Document, PendingSyncSave, CachedDocument))
-      -- ^ オフライン ZIP 復元 1 件永続化応答
+    | ZipRestoreEntryRead !SessionSeq !(ReqSeq BackupRestoreTag) !ZipEntryReadResult
+      -- ^ ZIP 復元 1 件のオンデマンド本文展開結果 (認証世代, 復元世代, 展開結果)
+    | RestoreItemCompleted !SessionSeq !(ReqSeq BackupRestoreTag) !(Either ApiClientError Document)
+      -- ^ オンライン JSON / ZIP 復元 1 件作成完了応答 (認証世代, 復元世代, API結果)
+    | RestoreOfflineItemSaved !SessionSeq !(ReqSeq BackupRestoreTag) !(Either Text (Document, PendingSyncSave, CachedDocument))
+      -- ^ オフライン JSON / ZIP 復元 1 件永続化応答 (認証世代, 復元世代, 永続化結果)
     | ToggleImportParseFrontmatter
       -- ^ 通常 @.md@ インポート時の任意 YAML Frontmatter メタデータ復元トグルを切り替える
+    | RequestImportDocument
+      -- ^ ローカルファイルからのインポート開始要求 (未保存変更があれば確認ダイアログ)
+    | ImportFilePicked !FilePickResult
+      -- ^ ファイル選択ダイアログからの読み込み結果受信
+    | DocumentImported !SessionSeq !Text !(Either ApiClientError Document)
+      -- ^ インポートに伴う @POST /api/documents@ の結果受信 (認証セッション世代番号, 元ファイル名, 結果)
+    | OfflineImportCreated !SessionSeq ![(Document, PendingSyncSave, CachedDocument)] !Int !(Maybe Text)
+      -- ^ オフラインインポート (@local-*@) の作成・永続化完了応答 (認証世代, 作成レコード群, 失敗件数, 先頭エラー)
+    | MultiImportFinished !SessionSeq !(Either ApiClientError ([Document], Int, Maybe Text))
+      -- ^ 複数ファイル一括インポートの完了結果 (セッション世代番号, 認証エラー / (作成文書一覧, 失敗件数, 先頭エラー))
+    | MultiImportFileRead !SessionSeq !(ReqSeq MultiImportTag) !FilePickResult
+      -- ^ 複数ファイル逐次インポートの 1 ファイル読込結果 (認証世代, 逐次世代, 読込結果)
+    | MultiImportItemCompleted !SessionSeq !(ReqSeq MultiImportTag) !(Either ApiClientError Document)
+      -- ^ オンライン複数ファイル逐次インポートの 1 件作成完了応答 (認証世代, 逐次世代, API結果)
+    | MultiImportOfflineItemSaved !SessionSeq !(ReqSeq MultiImportTag) !(Either Text (Document, PendingSyncSave, CachedDocument))
+      -- ^ オフライン複数ファイル逐次インポートの 1 件永続化応答 (認証世代, 逐次世代, 永続化結果)
+    | CancelMultiImport
+      -- ^ 進行中の複数ファイル逐次インポートをキャンセルする
+    | FileDropped !FileDropEvent
+      -- ^ ワークスペースへのドラッグ＆ドロップ取り込みイベント受信
+    | DropImportConfirmed !FilePickResult ![Text]
+      -- ^ 未保存確認ダイアログ経由で承認されたドラッグ＆ドロップテキストファイルの取り込み実行
     deriving (Eq)
 
 -- | リビジョン履歴閲覧・2 版比較・保存前差分確認・メタデータ編集・複製のサブアクション (M4 / M7 / M53 / M68 / M72 Phase 3)。
@@ -427,11 +679,11 @@ data RevisionDiffAction
       -- ^ 現在開いている文書のリビジョン履歴一覧を再取得する
     | LoadMoreRevisions
       -- ^ 現在開いている文書のリビジョン履歴の次ページを追加取得する
-    | RevisionListLoaded !Int !Int !DocumentId !Bool !(Either ApiClientError RevisionListResponse)
+    | RevisionListLoaded !SessionSeq !(ReqSeq RevisionListTag) !DocumentId !Bool !(Either ApiClientError RevisionListResponse)
       -- ^ @GET /api/documents/{id}/revisions@ の結果受信 (認証世代, 一覧世代, 文書 ID, 追加読み込みフラグ, 結果)
     | SelectRevision !RevisionNumber
       -- ^ 履歴一覧から特定リビジョンを選択し詳細を取得する
-    | RevisionDetailLoaded !Int !Int !DocumentId !RevisionNumber !(Either ApiClientError RevisionDetail)
+    | RevisionDetailLoaded !SessionSeq !(ReqSeq RevisionDetailTag) !DocumentId !RevisionNumber !(Either ApiClientError RevisionDetail)
       -- ^ @GET /api/documents/{id}/revisions/{revision}@ の結果受信 (認証世代, 詳細世代, 文書 ID, リビジョン番号, 結果)
     | SetRevisionDetailTab !RevisionDetailTab
       -- ^ リビジョン詳細ビューの本文 / 差分 / 2 版比較タブ切替
@@ -481,21 +733,21 @@ data RevisionDiffAction
       -- ^ スナップショットラベル編集入力欄を更新する (M68 Phase 1)
     | SaveRevisionMeta
       -- ^ 編集中のリビジョンメモ・スナップショットラベルを保存する (M68 Phase 1)
-    | RevisionMetaSaved !Int !DocumentId !RevisionNumber !(Either ApiClientError RevisionSummary)
+    | RevisionMetaSaved !SessionSeq !DocumentId !RevisionNumber !(Either ApiClientError RevisionSummary)
       -- ^ @PUT /api/documents/{id}/revisions/{revision}/metadata@ の結果受信 (M68 Phase 1)
     | ForkFromRevision !RevisionNumber
       -- ^ 選択中の過去リビジョンから別文書を新規作成（フォーク）する (M68 Phase 1)
-    | RevisionForked !Int !(Either ApiClientError Document)
+    | RevisionForked !SessionSeq !(Either ApiClientError Document)
       -- ^ 過去版フォーク (@POST /api/documents@) の結果受信 (M68 Phase 1)
     | CopyRevisionBody
       -- ^ 選択中の過去リビジョン本文をクリップボードへコピーする (M68 Phase 1)
-    | RevisionBodyCopied !Int !(Either Text ())
+    | RevisionBodyCopied !SessionSeq !(Either Text ())
       -- ^ 過去リビジョン本文コピーの完了結果受信 (M68 Phase 1)
     | ExportRevisionBody
       -- ^ 選択中の過去リビジョン本文をローカルファイルとしてダウンロードする (M68 Phase 1)
     | CompareRevisions
       -- ^ 現在選択中の比較元・比較先リビジョンで比較 API を実行する
-    | RevisionsCompared !Int !Int !DocumentId !(Either ApiClientError RevisionCompareResponse)
+    | RevisionsCompared !SessionSeq !(ReqSeq RevisionCompareTag) !DocumentId !(Either ApiClientError RevisionCompareResponse)
       -- ^ @GET /api/documents/{id}/revisions/compare@ の結果受信 (認証世代, 比較世代, 文書 ID, 結果)
     | RequestRestoreRevision !RevisionNumber
       -- ^ 選択リビジョンへの復元確認ダイアログを表示する
@@ -503,7 +755,7 @@ data RevisionDiffAction
       -- ^ 過去リビジョン復元の確認ダイアログを閉じる
     | ConfirmRestoreRevision !RevisionNumber
       -- ^ 過去リビジョンへの復元を確定実行する (@POST /api/documents/{id}/revisions/{revision}/restore@)
-    | RevisionRestored !Int !DocumentId !(Either ApiClientError Document)
+    | RevisionRestored !SessionSeq !DocumentId !(Either ApiClientError Document)
       -- ^ 過去リビジョン復元の結果受信 (認証世代, 文書 ID, 結果)
     | ExpandRevisionBody !Bool
       -- ^ 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)
@@ -515,7 +767,7 @@ data RevisionDiffAction
 data DraftCenterMergeAction
     = OpenConflictMerge !DocumentId
       -- ^ 競合退避レコードに対して 3-way マージ解決モーダルを開く
-    | ConflictMergeLoaded !Int !Int !DocumentId !(Either ApiClientError Document) !(Either ApiClientError RevisionDetail)
+    | ConflictMergeLoaded !SessionSeq !(ReqSeq MergeTag) !DocumentId !(Either ApiClientError Document) !(Either ApiClientError RevisionDetail)
       -- ^ 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
     | SelectMergeChoice !ConflictIndex !ConflictChoice
       -- ^ 3-way マージ内の特定競合ブロックの解決方針を選択する
@@ -529,9 +781,9 @@ data DraftCenterMergeAction
       -- ^ 3-way マージ内の次の未解決競合カードへスクロール移動する
     | SaveResolvedMerge
       -- ^ 3-way マージ結果をサーバへ保存 (@PUT /api/documents/{id}@ with @base_revision@) する
-    | ConflictMergeSaved !Int !DocumentId !(Either ApiClientError Document)
+    | ConflictMergeSaved !SessionSeq !DocumentId !(Either ApiClientError Document)
       -- ^ 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
-    | ConflictMergeReloaded !Int !Int !DocumentId !PendingSyncSave !(Either ApiClientError Document)
+    | ConflictMergeReloaded !SessionSeq !(ReqSeq MergeTag) !DocumentId !PendingSyncSave !(Either ApiClientError Document)
       -- ^ 連続 409 時の最新サーバ版再取得応答 (認証世代, マージ世代, 文書 ID, 編集維持済みローカル案, 最新サーバ文書)
     | CloseConflictMerge
       -- ^ 3-way マージ解決モーダルを閉じる
@@ -577,883 +829,15 @@ data DraftCenterMergeAction
       -- ^ 3-way マージのカスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける
     | SaveMergedAsNewDocument
       -- ^ 解決済み 3-way マージ結果を別名の新規文書として保存 (@POST /api/documents@) する
-    | MergedSavedAsNew !Int !DocumentId !(Either ApiClientError Document)
+    | MergedSavedAsNew !SessionSeq !DocumentId !(Either ApiClientError Document)
       -- ^ 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答 (認証世代, 元競合文書 ID, 結果)
     deriving (Eq)
 
--- | 'VersionInfoAction' の実行前に未同期本文の同期回収が必要か判定する。
-versionInfoRequiresPendingBodyFlush :: VersionInfoAction -> Bool
-versionInfoRequiresPendingBodyFlush act = case act of
-    OpenVersionInfoModal        -> False
-    CloseVersionInfoModal       -> False
-    RefreshVersionInfo          -> False
-    VersionDiagnosticsLoaded{}  -> False
-    ServerVersionLoadedResult{} -> False
-    TriggerSwUpdateCheck        -> False
-    SwUpdateCheckCompleted{}    -> False
-    RequestRebuildAppCache      -> False
-    CancelRebuildAppCache       -> False
-    ConfirmRebuildAppCache      -> True
-    AppCacheRebuildCompleted{}  -> False
-
--- | 'VersionInfoAction' が認証ワークスペース（選択中文書・プレビュー・執筆統計・リンク補完候補）を変化させ得るか判定する（401 失効・認証不整合を含む）。
-versionInfoMayAffectWorkspace :: VersionInfoAction -> Bool
-versionInfoMayAffectWorkspace act = case act of
-    OpenVersionInfoModal        -> False
-    CloseVersionInfoModal       -> False
-    RefreshVersionInfo          -> False
-    VersionDiagnosticsLoaded{}  -> False
-    ServerVersionLoadedResult{} -> True
-    TriggerSwUpdateCheck        -> False
-    SwUpdateCheckCompleted{}    -> False
-    RequestRebuildAppCache      -> False
-    CancelRebuildAppCache       -> False
-    ConfirmRebuildAppCache      -> False
-    AppCacheRebuildCompleted{}  -> False
-
--- | 'VersionInfoAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-versionInfoShouldCloseOverflowMenus :: VersionInfoAction -> Bool
-versionInfoShouldCloseOverflowMenus act = case act of
-    OpenVersionInfoModal        -> True
-    CloseVersionInfoModal       -> False
-    RefreshVersionInfo          -> False
-    VersionDiagnosticsLoaded{}  -> False
-    ServerVersionLoadedResult{} -> False
-    TriggerSwUpdateCheck        -> False
-    SwUpdateCheckCompleted{}    -> False
-    RequestRebuildAppCache      -> False
-    CancelRebuildAppCache       -> False
-    ConfirmRebuildAppCache      -> False
-    AppCacheRebuildCompleted{}  -> False
-
--- | 'ExportModalAction' の実行前に未同期本文の同期回収が必要か判定する。
-exportModalRequiresPendingBodyFlush :: ExportModalAction -> Bool
-exportModalRequiresPendingBodyFlush act = case act of
-    ExportCurrentDocument           -> True
-    OpenExportModal                 -> True
-    CloseExportModal                -> False
-    SetExportTarget{}               -> False
-    SetExportBoutenOption{}         -> False
-    SetExportHtmlBoutenStyle{}      -> False
-    SetExportHtmlWritingDirection{} -> False
-    ToggleExportStripMarkdown       -> False
-    ExecuteConvertedExport          -> True
-    CopyConvertedExport             -> True
-    ConvertedExportCopied{}         -> False
-    CopyConvertedRichHtml           -> True
-    ConvertedRichHtmlCopied{}       -> False
-    ExportFinished{}                -> False
-
--- | 'ExportModalAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-exportModalShouldCloseOverflowMenus :: ExportModalAction -> Bool
-exportModalShouldCloseOverflowMenus act = case act of
-    ExportCurrentDocument           -> True
-    OpenExportModal                 -> True
-    CloseExportModal                -> False
-    SetExportTarget{}               -> False
-    SetExportBoutenOption{}         -> False
-    SetExportHtmlBoutenStyle{}      -> False
-    SetExportHtmlWritingDirection{} -> False
-    ToggleExportStripMarkdown       -> False
-    ExecuteConvertedExport          -> False
-    CopyConvertedExport             -> False
-    ConvertedExportCopied{}         -> False
-    CopyConvertedRichHtml           -> False
-    ConvertedRichHtmlCopied{}       -> False
-    ExportFinished{}                -> False
-
--- | 'AccountSettingsAction' が認証ワークスペース（選択中文書・プレビュー・執筆統計）を変化させ得るか判定する（401 失効・退会・全セッション失効・ローカルキャッシュ消去を含む）。
-accountSettingsMayAffectWorkspace :: AccountSettingsAction -> Bool
-accountSettingsMayAffectWorkspace act = case act of
-    ToggleAccountSettings                 -> False
-    InputAccountDisplayName{}             -> False
-    SubmitAccountProfile                  -> False
-    AccountProfileUpdated{}               -> True
-    InputCurrentPassword{}                -> False
-    InputNewPassword{}                    -> False
-    InputNewPasswordConfirm{}             -> False
-    ToggleCurrentPasswordVisibility       -> False
-    ToggleNewPasswordVisibility           -> False
-    ToggleNewPasswordConfirmVisibility    -> False
-    SubmitChangePassword                  -> False
-    PasswordChanged{}                     -> True
-    RequestRevokeAllSessions              -> False
-    CancelRevokeAllSessions               -> False
-    ConfirmRevokeAllSessions              -> False
-    AllSessionsRevoked{}                  -> True
-    RefreshStorageUsage                   -> False
-    StorageUsageLoaded{}                  -> True
-    LocalCacheUsageLoaded{}               -> False
-    RequestClearLocalCache                -> False
-    CancelClearLocalCache                 -> False
-    ConfirmClearLocalCache                -> False
-    LocalCacheCleared{}                   -> True
-    SelectTrashRetentionDays{}            -> False
-    SubmitTrashRetention                  -> False
-    TrashRetentionSaved{}                 -> True
-    RefreshActiveSessions                 -> False
-    ActiveSessionsLoaded{}                -> True
-    RevokeActiveSession{}                 -> False
-    ActiveSessionRevoked{}                -> True
-    RequestRevokeOtherSessions            -> False
-    CancelRevokeOtherSessions             -> False
-    ConfirmRevokeOtherSessions            -> False
-    OtherSessionsRevoked{}                -> True
-    InputDeleteAccountPassword{}          -> False
-    ToggleDeleteAccountPasswordVisibility -> False
-    RequestDeleteAccount                  -> False
-    CancelDeleteAccount                   -> False
-    ConfirmDeleteAccount                  -> False
-    AccountDeleted{}                      -> True
-
--- | 'AccountSettingsAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-accountSettingsShouldCloseOverflowMenus :: AccountSettingsAction -> Bool
-accountSettingsShouldCloseOverflowMenus act = case act of
-    ToggleAccountSettings                 -> True
-    InputAccountDisplayName{}             -> False
-    SubmitAccountProfile                  -> False
-    AccountProfileUpdated{}               -> False
-    InputCurrentPassword{}                -> False
-    InputNewPassword{}                    -> False
-    InputNewPasswordConfirm{}             -> False
-    ToggleCurrentPasswordVisibility       -> False
-    ToggleNewPasswordVisibility           -> False
-    ToggleNewPasswordConfirmVisibility    -> False
-    SubmitChangePassword                  -> False
-    PasswordChanged{}                     -> False
-    RequestRevokeAllSessions              -> False
-    CancelRevokeAllSessions               -> False
-    ConfirmRevokeAllSessions              -> False
-    AllSessionsRevoked{}                  -> False
-    RefreshStorageUsage                   -> False
-    StorageUsageLoaded{}                  -> False
-    LocalCacheUsageLoaded{}               -> False
-    RequestClearLocalCache                -> False
-    CancelClearLocalCache                 -> False
-    ConfirmClearLocalCache                -> False
-    LocalCacheCleared{}                   -> False
-    SelectTrashRetentionDays{}            -> False
-    SubmitTrashRetention                  -> False
-    TrashRetentionSaved{}                 -> False
-    RefreshActiveSessions                 -> False
-    ActiveSessionsLoaded{}                -> False
-    RevokeActiveSession{}                 -> False
-    ActiveSessionRevoked{}                -> False
-    RequestRevokeOtherSessions            -> False
-    CancelRevokeOtherSessions             -> False
-    ConfirmRevokeOtherSessions            -> False
-    OtherSessionsRevoked{}                -> False
-    InputDeleteAccountPassword{}          -> False
-    ToggleDeleteAccountPasswordVisibility -> False
-    RequestDeleteAccount                  -> False
-    CancelDeleteAccount                   -> False
-    ConfirmDeleteAccount                  -> False
-    AccountDeleted{}                      -> False
-
--- | 'AccountSettingsAction' が文書間リンク補完候補を変化させ得るか判定する（401 失効・認証不整合によるワークスペース初期化を含む）。
-accountSettingsMayAffectDocLinkCandidates :: AccountSettingsAction -> Bool
-accountSettingsMayAffectDocLinkCandidates act = case act of
-    ToggleAccountSettings                 -> False
-    InputAccountDisplayName{}             -> False
-    SubmitAccountProfile                  -> False
-    AccountProfileUpdated{}               -> True
-    InputCurrentPassword{}                -> False
-    InputNewPassword{}                    -> False
-    InputNewPasswordConfirm{}             -> False
-    ToggleCurrentPasswordVisibility       -> False
-    ToggleNewPasswordVisibility           -> False
-    ToggleNewPasswordConfirmVisibility    -> False
-    SubmitChangePassword                  -> False
-    PasswordChanged{}                     -> True
-    RequestRevokeAllSessions              -> False
-    CancelRevokeAllSessions               -> False
-    ConfirmRevokeAllSessions              -> False
-    AllSessionsRevoked{}                  -> True
-    RefreshStorageUsage                   -> False
-    StorageUsageLoaded{}                  -> True
-    LocalCacheUsageLoaded{}               -> False
-    RequestClearLocalCache                -> False
-    CancelClearLocalCache                 -> False
-    ConfirmClearLocalCache                -> False
-    LocalCacheCleared{}                   -> True
-    SelectTrashRetentionDays{}            -> False
-    SubmitTrashRetention                  -> False
-    TrashRetentionSaved{}                 -> True
-    RefreshActiveSessions                 -> False
-    ActiveSessionsLoaded{}                -> True
-    RevokeActiveSession{}                 -> False
-    ActiveSessionRevoked{}                -> True
-    RequestRevokeOtherSessions            -> False
-    CancelRevokeOtherSessions             -> False
-    ConfirmRevokeOtherSessions            -> False
-    OtherSessionsRevoked{}                -> True
-    InputDeleteAccountPassword{}          -> False
-    ToggleDeleteAccountPasswordVisibility -> False
-    RequestDeleteAccount                  -> False
-    CancelDeleteAccount                   -> False
-    ConfirmDeleteAccount                  -> False
-    AccountDeleted{}                      -> True
-
--- | 'MacroAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-macroShouldCloseOverflowMenus :: MacroAction -> Bool
-macroShouldCloseOverflowMenus act = case act of
-    ToggleMacroRecording          -> True
-    StopMacroRecording            -> True
-    PlayActiveMacroOnce           -> True
-    PlayMacroSlotOnce{}           -> True
-    OpenMacroRepeatModal{}        -> True
-    CloseMacroRepeatModal         -> False
-    UpdateMacroRepeatSlot{}       -> False
-    UpdateMacroRepeatCountInput{} -> False
-    ToggleMacroRepeatUntilEnd     -> False
-    ExecuteMacroRepeat            -> False
-    OpenMacroManagerModal         -> True
-    CloseMacroManagerModal        -> False
-    SelectMacroSlot{}             -> False
-    UpdateMacroNewSlotName{}      -> False
-    SaveActiveMacroAsNewSlot      -> False
-    StartRenameMacroSlot{}        -> False
-    UpdateMacroRenameInput{}      -> False
-    ConfirmRenameMacroSlot        -> False
-    CancelRenameMacroSlot         -> False
-    DeleteMacroSlotAct{}          -> False
-    RequestDeleteMacroSlot{}      -> False
-    CancelDeleteMacroSlot         -> False
-    DuplicateMacroSlotAct{}       -> False
-    DeleteMacroStepAct{}          -> False
-    MoveMacroStepAct{}            -> False
-    CancelMacroReplay             -> False
-    ExportMacrosJson              -> False
-    MacrosJsonExported{}          -> False
-    RequestImportMacrosJson       -> False
-    MacrosJsonFilePicked{}        -> False
-
--- | 'BackupZipAction' が認証ワークスペース（選択中文書・プレビュー・執筆統計）を変化させ得るか判定する（401 失効・認証不整合を含む）。
-backupZipMayAffectWorkspace :: BackupZipAction -> Bool
-backupZipMayAffectWorkspace act = case act of
-    RequestBulkExport                    -> False
-    CancelBulkExport                     -> False
-    BulkExportPageLoaded{}               -> True
-    BulkExportDocLoaded{}                -> True
-    BulkExportBatchLoaded{}              -> True
-    BulkExportDocAppended{}              -> False
-    BulkExportStreamStarted{}            -> False
-    OfflineBulkExportLoaded{}            -> False
-    OfflineBulkExportStreamStarted{}     -> False
-    OfflineBulkExportDocLoaded{}         -> False
-    OfflineBulkExportDocAppended{}       -> False
-    BulkExportFinished{}                 -> True
-    ToggleBackupIncludeTrashed           -> False
-    ToggleBackupIncludeRevisions         -> False
-    BulkExportDocRevisionsLoaded{}       -> True
-    BulkExportDocRevisionDetailLoaded{}  -> True
-    OpenBackupZipModal                   -> False
-    CloseBackupZipModal                  -> False
-    SetZipExportScope{}                  -> False
-    RequestZipExport                     -> False
-    CancelZipExport                      -> False
-    ZipExportPageLoaded{}                -> True
-    ZipExportStreamStarted{}             -> False
-    ZipExportDocLoaded{}                 -> True
-    ZipExportBatchLoaded{}               -> True
-    ZipExportDocAppended{}               -> False
-    OfflineZipExportLoaded{}             -> False
-    OfflineZipExportStreamStarted{}      -> False
-    OfflineZipExportDocLoaded{}          -> False
-    OfflineZipExportDocAppended{}        -> False
-    ZipExportFinished{}                  -> True
-    RequestPickBackupJsonFile            -> False
-    BackupJsonFilePicked{}               -> False
-    BackupOrZipFilePicked{}              -> False
-    ClearBackupRestoreFile               -> False
-    SetBackupRestoreConflictPolicy{}     -> False
-    BackupRestoreExistingPageLoaded{}    -> True
-    BackupRestoreExistingOfflineLoaded{} -> False
-    StartBackupRestore                   -> False
-    CancelBackupRestore                  -> False
-    BackupRestoreItemCompleted{}         -> True
-    BackupRestoreOfflineItemSaved{}      -> False
-    ZipRestoreEntryRead{}                -> False
-    ZipRestoreItemCompleted{}            -> True
-    ZipRestoreOfflineItemSaved{}         -> False
-    ToggleImportParseFrontmatter         -> False
-
--- | 'BackupZipAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-backupZipShouldCloseOverflowMenus :: BackupZipAction -> Bool
-backupZipShouldCloseOverflowMenus act = case act of
-    RequestBulkExport                    -> True
-    CancelBulkExport                     -> False
-    BulkExportPageLoaded{}               -> False
-    BulkExportDocLoaded{}                -> False
-    BulkExportBatchLoaded{}              -> False
-    BulkExportDocAppended{}              -> False
-    BulkExportStreamStarted{}            -> False
-    OfflineBulkExportLoaded{}            -> False
-    OfflineBulkExportStreamStarted{}     -> False
-    OfflineBulkExportDocLoaded{}         -> False
-    OfflineBulkExportDocAppended{}       -> False
-    BulkExportFinished{}                 -> False
-    ToggleBackupIncludeTrashed           -> False
-    ToggleBackupIncludeRevisions         -> False
-    BulkExportDocRevisionsLoaded{}       -> False
-    BulkExportDocRevisionDetailLoaded{}  -> False
-    OpenBackupZipModal                   -> True
-    CloseBackupZipModal                  -> False
-    SetZipExportScope{}                  -> False
-    RequestZipExport                     -> False
-    CancelZipExport                      -> False
-    ZipExportPageLoaded{}                -> False
-    ZipExportStreamStarted{}             -> False
-    ZipExportDocLoaded{}                 -> False
-    ZipExportBatchLoaded{}               -> False
-    ZipExportDocAppended{}               -> False
-    OfflineZipExportLoaded{}             -> False
-    OfflineZipExportStreamStarted{}      -> False
-    OfflineZipExportDocLoaded{}          -> False
-    OfflineZipExportDocAppended{}        -> False
-    ZipExportFinished{}                  -> False
-    RequestPickBackupJsonFile            -> False
-    BackupJsonFilePicked{}               -> False
-    BackupOrZipFilePicked{}              -> False
-    ClearBackupRestoreFile               -> False
-    SetBackupRestoreConflictPolicy{}     -> False
-    BackupRestoreExistingPageLoaded{}    -> False
-    BackupRestoreExistingOfflineLoaded{} -> False
-    StartBackupRestore                   -> False
-    CancelBackupRestore                  -> False
-    BackupRestoreItemCompleted{}         -> False
-    BackupRestoreOfflineItemSaved{}      -> False
-    ZipRestoreEntryRead{}                -> False
-    ZipRestoreItemCompleted{}            -> False
-    ZipRestoreOfflineItemSaved{}         -> False
-    ToggleImportParseFrontmatter         -> False
-
--- | 'BackupZipAction' が文書間リンク補完候補を変化させ得るか判定する（復元追加および 401 失効・認証不整合によるワークスペース初期化を含む）。
-backupZipMayAffectDocLinkCandidates :: BackupZipAction -> Bool
-backupZipMayAffectDocLinkCandidates act = case act of
-    RequestBulkExport                    -> False
-    CancelBulkExport                     -> False
-    BulkExportPageLoaded{}               -> True
-    BulkExportDocLoaded{}                -> True
-    BulkExportBatchLoaded{}              -> True
-    BulkExportDocAppended{}              -> False
-    BulkExportStreamStarted{}            -> False
-    OfflineBulkExportLoaded{}            -> False
-    OfflineBulkExportStreamStarted{}     -> False
-    OfflineBulkExportDocLoaded{}         -> False
-    OfflineBulkExportDocAppended{}       -> False
-    BulkExportFinished{}                 -> True
-    ToggleBackupIncludeTrashed           -> False
-    ToggleBackupIncludeRevisions         -> False
-    BulkExportDocRevisionsLoaded{}       -> True
-    BulkExportDocRevisionDetailLoaded{}  -> True
-    OpenBackupZipModal                   -> False
-    CloseBackupZipModal                  -> False
-    SetZipExportScope{}                  -> False
-    RequestZipExport                     -> False
-    CancelZipExport                      -> False
-    ZipExportPageLoaded{}                -> True
-    ZipExportStreamStarted{}             -> False
-    ZipExportDocLoaded{}                 -> True
-    ZipExportBatchLoaded{}               -> True
-    ZipExportDocAppended{}               -> False
-    OfflineZipExportLoaded{}             -> False
-    OfflineZipExportStreamStarted{}      -> False
-    OfflineZipExportDocLoaded{}          -> False
-    OfflineZipExportDocAppended{}        -> False
-    ZipExportFinished{}                  -> True
-    RequestPickBackupJsonFile            -> False
-    BackupJsonFilePicked{}               -> False
-    BackupOrZipFilePicked{}              -> False
-    ClearBackupRestoreFile               -> False
-    SetBackupRestoreConflictPolicy{}     -> False
-    BackupRestoreExistingPageLoaded{}    -> True
-    BackupRestoreExistingOfflineLoaded{} -> False
-    StartBackupRestore                   -> False
-    CancelBackupRestore                  -> False
-    BackupRestoreItemCompleted{}         -> True
-    BackupRestoreOfflineItemSaved{}      -> True
-    ZipRestoreEntryRead{}                -> False
-    ZipRestoreItemCompleted{}            -> True
-    ZipRestoreOfflineItemSaved{}         -> True
-    ToggleImportParseFrontmatter         -> False
-
--- | 'RevisionDiffAction' の実行前に未同期本文の同期回収が必要か判定する。
-revisionDiffRequiresPendingBodyFlush :: RevisionDiffAction -> Bool
-revisionDiffRequiresPendingBodyFlush act = case act of
-    ToggleRevisionHistory           -> False
-    RefreshRevisionHistory          -> False
-    LoadMoreRevisions               -> False
-    RevisionListLoaded{}            -> False
-    SelectRevision{}                -> False
-    RevisionDetailLoaded{}          -> False
-    SetRevisionDetailTab RevTabBody      -> False
-    SetRevisionDetailTab RevTabDiff      -> False
-    SetRevisionDetailTab RevTabCompare   -> False
-    SetRevisionDetailTab RevTabDraftDiff -> True
-    SetCompareFromRevision{}        -> False
-    SetCompareToRevision{}          -> False
-    SetCompareContextLines{}        -> False
-    SetDiffDisplayMode{}            -> False
-    OpenDiffBeforeSaveModal         -> True
-    CloseDiffBeforeSaveModal        -> False
-    SetDiffBeforeSaveContext{}      -> False
-    SetDiffBeforeSaveNote{}         -> False
-    SetDiffBeforeSaveLabel{}        -> False
-    ExpandDiffBeforeSave{}          -> False
-    SaveFromDiffBeforeSave          -> True
-    ToggleRevisionNamedOnly         -> False
-    SetRevisionSearchInput{}        -> False
-    SubmitRevisionSearch            -> False
-    ClearRevisionSearch             -> False
-    SetRevisionDetailContextLines{} -> False
-    SetRevisionDraftDiffContext{}   -> True
-    RefreshRevisionDraftDiff        -> True
-    StartEditRevisionMeta{}         -> False
-    CancelEditRevisionMeta          -> False
-    SetEditRevisionNoteInput{}      -> False
-    SetEditRevisionLabelInput{}     -> False
-    SaveRevisionMeta                -> False
-    RevisionMetaSaved{}             -> False
-    ForkFromRevision{}              -> True
-    RevisionForked{}                -> False
-    CopyRevisionBody                -> False
-    RevisionBodyCopied{}            -> False
-    ExportRevisionBody              -> False
-    CompareRevisions                -> False
-    RevisionsCompared{}             -> False
-    RequestRestoreRevision{}        -> False
-    CancelRestoreRevision           -> False
-    ConfirmRestoreRevision{}        -> False
-    RevisionRestored{}              -> False
-    ExpandRevisionBody{}            -> False
-    ExpandRevisionDiff{}            -> False
-
--- | 'RevisionDiffAction' が選択中文書・プレビュー・執筆統計を変化させ得るか判定する。
-revisionDiffMayAffectWorkspace :: RevisionDiffAction -> Bool
-revisionDiffMayAffectWorkspace act = case act of
-    ToggleRevisionHistory           -> False
-    RefreshRevisionHistory          -> False
-    LoadMoreRevisions               -> False
-    RevisionListLoaded{}            -> True
-    SelectRevision{}                -> False
-    RevisionDetailLoaded{}          -> True
-    SetRevisionDetailTab{}          -> False
-    SetCompareFromRevision{}        -> False
-    SetCompareToRevision{}          -> False
-    SetCompareContextLines{}        -> False
-    SetDiffDisplayMode{}            -> False
-    OpenDiffBeforeSaveModal         -> False
-    CloseDiffBeforeSaveModal        -> False
-    SetDiffBeforeSaveContext{}      -> False
-    SetDiffBeforeSaveNote{}         -> False
-    SetDiffBeforeSaveLabel{}        -> False
-    ExpandDiffBeforeSave{}          -> False
-    SaveFromDiffBeforeSave          -> True
-    ToggleRevisionNamedOnly         -> False
-    SetRevisionSearchInput{}        -> False
-    SubmitRevisionSearch            -> False
-    ClearRevisionSearch             -> False
-    SetRevisionDetailContextLines{} -> False
-    SetRevisionDraftDiffContext{}   -> False
-    RefreshRevisionDraftDiff        -> False
-    StartEditRevisionMeta{}         -> False
-    CancelEditRevisionMeta          -> False
-    SetEditRevisionNoteInput{}      -> False
-    SetEditRevisionLabelInput{}     -> False
-    SaveRevisionMeta                -> False
-    RevisionMetaSaved{}             -> True
-    ForkFromRevision{}              -> False
-    RevisionForked{}                -> True
-    CopyRevisionBody                -> False
-    RevisionBodyCopied{}            -> False
-    ExportRevisionBody              -> False
-    CompareRevisions                -> False
-    RevisionsCompared{}             -> True
-    RequestRestoreRevision{}        -> False
-    CancelRestoreRevision           -> False
-    ConfirmRestoreRevision{}        -> False
-    RevisionRestored{}              -> True
-    ExpandRevisionBody{}            -> False
-    ExpandRevisionDiff{}            -> False
-
--- | 'RevisionDiffAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-revisionDiffShouldCloseOverflowMenus :: RevisionDiffAction -> Bool
-revisionDiffShouldCloseOverflowMenus act = case act of
-    ToggleRevisionHistory           -> True
-    RefreshRevisionHistory          -> False
-    LoadMoreRevisions               -> False
-    RevisionListLoaded{}            -> False
-    SelectRevision{}                -> False
-    RevisionDetailLoaded{}          -> False
-    SetRevisionDetailTab{}          -> False
-    SetCompareFromRevision{}        -> False
-    SetCompareToRevision{}          -> False
-    SetCompareContextLines{}        -> False
-    SetDiffDisplayMode{}            -> False
-    OpenDiffBeforeSaveModal         -> True
-    CloseDiffBeforeSaveModal        -> False
-    SetDiffBeforeSaveContext{}      -> False
-    SetDiffBeforeSaveNote{}         -> False
-    SetDiffBeforeSaveLabel{}        -> False
-    ExpandDiffBeforeSave{}          -> False
-    SaveFromDiffBeforeSave          -> False
-    ToggleRevisionNamedOnly         -> False
-    SetRevisionSearchInput{}        -> False
-    SubmitRevisionSearch            -> False
-    ClearRevisionSearch             -> False
-    SetRevisionDetailContextLines{} -> False
-    SetRevisionDraftDiffContext{}   -> False
-    RefreshRevisionDraftDiff        -> False
-    StartEditRevisionMeta{}         -> False
-    CancelEditRevisionMeta          -> False
-    SetEditRevisionNoteInput{}      -> False
-    SetEditRevisionLabelInput{}     -> False
-    SaveRevisionMeta                -> False
-    RevisionMetaSaved{}             -> False
-    ForkFromRevision{}              -> True
-    RevisionForked{}                -> False
-    CopyRevisionBody                -> False
-    RevisionBodyCopied{}            -> False
-    ExportRevisionBody              -> False
-    CompareRevisions                -> False
-    RevisionsCompared{}             -> False
-    RequestRestoreRevision{}        -> False
-    CancelRestoreRevision           -> False
-    ConfirmRestoreRevision{}        -> False
-    RevisionRestored{}              -> False
-    ExpandRevisionBody{}            -> False
-    ExpandRevisionDiff{}            -> False
-
--- | 'RevisionDiffAction' が文書間リンク補完候補を変化させ得るか判定する（401 失効・認証不整合によるワークスペース初期化を含む）。
-revisionDiffMayAffectDocLinkCandidates :: RevisionDiffAction -> Bool
-revisionDiffMayAffectDocLinkCandidates act = case act of
-    ToggleRevisionHistory           -> False
-    RefreshRevisionHistory          -> False
-    LoadMoreRevisions               -> False
-    RevisionListLoaded{}            -> True
-    SelectRevision{}                -> False
-    RevisionDetailLoaded{}          -> True
-    SetRevisionDetailTab{}          -> False
-    SetCompareFromRevision{}        -> False
-    SetCompareToRevision{}          -> False
-    SetCompareContextLines{}        -> False
-    SetDiffDisplayMode{}            -> False
-    OpenDiffBeforeSaveModal         -> False
-    CloseDiffBeforeSaveModal        -> False
-    SetDiffBeforeSaveContext{}      -> False
-    SetDiffBeforeSaveNote{}         -> False
-    SetDiffBeforeSaveLabel{}        -> False
-    ExpandDiffBeforeSave{}          -> False
-    SaveFromDiffBeforeSave          -> False
-    ToggleRevisionNamedOnly         -> False
-    SetRevisionSearchInput{}        -> False
-    SubmitRevisionSearch            -> False
-    ClearRevisionSearch             -> False
-    SetRevisionDetailContextLines{} -> False
-    SetRevisionDraftDiffContext{}   -> False
-    RefreshRevisionDraftDiff        -> False
-    StartEditRevisionMeta{}         -> False
-    CancelEditRevisionMeta          -> False
-    SetEditRevisionNoteInput{}      -> False
-    SetEditRevisionLabelInput{}     -> False
-    SaveRevisionMeta                -> False
-    RevisionMetaSaved{}             -> True
-    ForkFromRevision{}              -> False
-    RevisionForked{}                -> True
-    CopyRevisionBody                -> False
-    RevisionBodyCopied{}            -> False
-    ExportRevisionBody              -> False
-    CompareRevisions                -> False
-    RevisionsCompared{}             -> True
-    RequestRestoreRevision{}        -> False
-    CancelRestoreRevision           -> False
-    ConfirmRestoreRevision{}        -> False
-    RevisionRestored{}              -> True
-    ExpandRevisionBody{}            -> False
-    ExpandRevisionDiff{}            -> False
-
--- | 'DraftCenterMergeAction' の実行前に未同期本文の同期回収が必要か判定する。
-draftCenterMergeRequiresPendingBodyFlush :: DraftCenterMergeAction -> Bool
-draftCenterMergeRequiresPendingBodyFlush act = case act of
-    OpenConflictMerge{}                -> False
-    ConflictMergeLoaded{}              -> False
-    SelectMergeChoice{}                -> False
-    SelectMergeMetadataChoice{}        -> False
-    SelectAllMergeChoices{}            -> False
-    ToggleMergeCleanRegion{}           -> False
-    JumpToNextUnresolvedConflict       -> False
-    SaveResolvedMerge                  -> False
-    ConflictMergeSaved{}               -> False
-    ConflictMergeReloaded{}            -> False
-    CloseConflictMerge                 -> False
-    OpenDraftCenter                    -> True
-    CloseDraftCenter                   -> False
-    DraftCenterOpenDocument{}          -> True
-    DraftCenterDiscardDraft{}          -> True
-    DraftCenterRequestDiscardAllDrafts -> False
-    DraftCenterCancelDiscardAllDrafts  -> False
-    DraftCenterConfirmDiscardAllDrafts -> True
-    DraftCenterSyncNow                 -> False
-    DraftCenterOpenMerge{}             -> False
-    DraftCenterRecoverOrphan{}         -> True
-    DraftCenterDiscardOrphan{}         -> False
-    DraftCenterRecoverConflictAsNew{}  -> True
-    DraftCenterDiscardConflict{}       -> False
-    SetMergeViewTab{}                  -> False
-    SetMergeCompareBaseline{}          -> False
-    SetMergePreviewBaseline{}          -> False
-    ExpandMergePreviewDiff{}           -> False
-    FocusMergeConflict{}               -> False
-    JumpToMergeConflictStep{}          -> False
-    InsertConflictCustomTemplate{}     -> False
-    SaveMergedAsNewDocument            -> True
-    MergedSavedAsNew{}                 -> False
-
--- | 'DraftCenterMergeAction' が選択中文書・プレビュー・執筆統計を変化させ得るか判定する。
-draftCenterMergeMayAffectWorkspace :: DraftCenterMergeAction -> Bool
-draftCenterMergeMayAffectWorkspace act = case act of
-    OpenConflictMerge{}                -> False
-    ConflictMergeLoaded{}              -> True
-    SelectMergeChoice{}                -> False
-    SelectMergeMetadataChoice{}        -> False
-    SelectAllMergeChoices{}            -> False
-    ToggleMergeCleanRegion{}           -> False
-    JumpToNextUnresolvedConflict       -> False
-    SaveResolvedMerge                  -> True
-    ConflictMergeSaved{}               -> True
-    ConflictMergeReloaded{}            -> True
-    CloseConflictMerge                 -> False
-    OpenDraftCenter                    -> False
-    CloseDraftCenter                   -> False
-    DraftCenterOpenDocument{}          -> True
-    DraftCenterDiscardDraft{}          -> True
-    DraftCenterRequestDiscardAllDrafts -> False
-    DraftCenterCancelDiscardAllDrafts  -> False
-    DraftCenterConfirmDiscardAllDrafts -> True
-    DraftCenterSyncNow                 -> False
-    DraftCenterOpenMerge{}             -> False
-    DraftCenterRecoverOrphan{}         -> True
-    DraftCenterDiscardOrphan{}         -> False
-    DraftCenterRecoverConflictAsNew{}  -> True
-    DraftCenterDiscardConflict{}       -> False
-    SetMergeViewTab{}                  -> False
-    SetMergeCompareBaseline{}          -> False
-    SetMergePreviewBaseline{}          -> False
-    ExpandMergePreviewDiff{}           -> False
-    FocusMergeConflict{}               -> False
-    JumpToMergeConflictStep{}          -> False
-    InsertConflictCustomTemplate{}     -> False
-    SaveMergedAsNewDocument            -> False
-    MergedSavedAsNew{}                 -> True
-
--- | 'DraftCenterMergeAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-draftCenterMergeShouldCloseOverflowMenus :: DraftCenterMergeAction -> Bool
-draftCenterMergeShouldCloseOverflowMenus act = case act of
-    OpenConflictMerge{}                -> False
-    ConflictMergeLoaded{}              -> False
-    SelectMergeChoice{}                -> False
-    SelectMergeMetadataChoice{}        -> False
-    SelectAllMergeChoices{}            -> False
-    ToggleMergeCleanRegion{}           -> False
-    JumpToNextUnresolvedConflict       -> False
-    SaveResolvedMerge                  -> False
-    ConflictMergeSaved{}               -> False
-    ConflictMergeReloaded{}            -> False
-    CloseConflictMerge                 -> False
-    OpenDraftCenter                    -> True
-    CloseDraftCenter                   -> False
-    DraftCenterOpenDocument{}          -> False
-    DraftCenterDiscardDraft{}          -> False
-    DraftCenterRequestDiscardAllDrafts -> False
-    DraftCenterCancelDiscardAllDrafts  -> False
-    DraftCenterConfirmDiscardAllDrafts -> False
-    DraftCenterSyncNow                 -> False
-    DraftCenterOpenMerge{}             -> False
-    DraftCenterRecoverOrphan{}         -> False
-    DraftCenterDiscardOrphan{}         -> False
-    DraftCenterRecoverConflictAsNew{}  -> False
-    DraftCenterDiscardConflict{}       -> False
-    SetMergeViewTab{}                  -> False
-    SetMergeCompareBaseline{}          -> False
-    SetMergePreviewBaseline{}          -> False
-    ExpandMergePreviewDiff{}           -> False
-    FocusMergeConflict{}               -> False
-    JumpToMergeConflictStep{}          -> False
-    InsertConflictCustomTemplate{}     -> False
-    SaveMergedAsNewDocument            -> False
-    MergedSavedAsNew{}                 -> False
-
--- | 'DraftCenterMergeAction' が文書間リンク補完候補を変化させ得るか判定する（401 失効・認証不整合によるワークスペース初期化を含む）。
-draftCenterMergeMayAffectDocLinkCandidates :: DraftCenterMergeAction -> Bool
-draftCenterMergeMayAffectDocLinkCandidates act = case act of
-    OpenConflictMerge{}                -> False
-    ConflictMergeLoaded{}              -> True
-    SelectMergeChoice{}                -> False
-    SelectMergeMetadataChoice{}        -> False
-    SelectAllMergeChoices{}            -> False
-    ToggleMergeCleanRegion{}           -> False
-    JumpToNextUnresolvedConflict       -> False
-    SaveResolvedMerge                  -> False
-    ConflictMergeSaved{}               -> True
-    ConflictMergeReloaded{}            -> True
-    CloseConflictMerge                 -> False
-    OpenDraftCenter                    -> False
-    CloseDraftCenter                   -> False
-    DraftCenterOpenDocument{}          -> False
-    DraftCenterDiscardDraft{}          -> False
-    DraftCenterRequestDiscardAllDrafts -> False
-    DraftCenterCancelDiscardAllDrafts  -> False
-    DraftCenterConfirmDiscardAllDrafts -> False
-    DraftCenterSyncNow                 -> False
-    DraftCenterOpenMerge{}             -> False
-    DraftCenterRecoverOrphan{}         -> False
-    DraftCenterDiscardOrphan{}         -> False
-    DraftCenterRecoverConflictAsNew{}  -> False
-    DraftCenterDiscardConflict{}       -> False
-    SetMergeViewTab{}                  -> False
-    SetMergeCompareBaseline{}          -> False
-    SetMergePreviewBaseline{}          -> False
-    ExpandMergePreviewDiff{}           -> False
-    FocusMergeConflict{}               -> False
-    JumpToMergeConflictStep{}          -> False
-    InsertConflictCustomTemplate{}     -> False
-    SaveMergedAsNewDocument            -> False
-    MergedSavedAsNew{}                 -> True
-
--- | 'ShareAction' が認証ワークスペース（選択中文書・プレビュー・執筆統計・リンク補完候補）を変化させ得るか判定する（401 失効・認証不整合・公開ビュー離脱を含む）。
-shareActionMayAffectWorkspace :: ShareAction -> Bool
-shareActionMayAffectWorkspace act = case act of
-    ShareActOpenModal                      -> False
-    ShareActCloseModal                     -> False
-    ShareActOriginLoaded{}                 -> False
-    ShareActStatusLoaded{}                 -> True
-    ShareActSelectExpiry{}                 -> False
-    ShareActInputPasscode{}                -> False
-    ShareActTogglePasscodeVisibility       -> False
-    ShareActToggleClearPasscode{}          -> False
-    ShareActSubmit                         -> False
-    ShareActRequestRotate                  -> False
-    ShareActCancelRotate                   -> False
-    ShareActConfirmRotate                  -> False
-    ShareActSaved{}                        -> True
-    ShareActRequestStop                    -> False
-    ShareActCancelStop                     -> False
-    ShareActConfirmStop                    -> False
-    ShareActDeleted{}                      -> True
-    ShareActCopyUrl                        -> False
-    ShareActUrlCopied{}                    -> False
-    ShareActPublicLoaded{}                 -> False
-    ShareActPublicInputPasscode{}          -> False
-    ShareActPublicTogglePasscodeVisibility -> False
-    ShareActPublicSubmitUnlock             -> False
-    ShareActPublicUnlocked{}               -> False
-    ShareActPublicToggleWritingDirection   -> False
-    ShareActPublicRetry                    -> False
-    ShareActPublicExit                     -> True
-
--- | 'ShareAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-shareActionShouldCloseOverflowMenus :: ShareAction -> Bool
-shareActionShouldCloseOverflowMenus act = case act of
-    ShareActOpenModal                      -> True
-    ShareActCloseModal                     -> False
-    ShareActOriginLoaded{}                 -> False
-    ShareActStatusLoaded{}                 -> False
-    ShareActSelectExpiry{}                 -> False
-    ShareActInputPasscode{}                -> False
-    ShareActTogglePasscodeVisibility       -> False
-    ShareActToggleClearPasscode{}          -> False
-    ShareActSubmit                         -> False
-    ShareActRequestRotate                  -> False
-    ShareActCancelRotate                   -> False
-    ShareActConfirmRotate                  -> False
-    ShareActSaved{}                        -> False
-    ShareActRequestStop                    -> False
-    ShareActCancelStop                     -> False
-    ShareActConfirmStop                    -> False
-    ShareActDeleted{}                      -> False
-    ShareActCopyUrl                        -> False
-    ShareActUrlCopied{}                    -> False
-    ShareActPublicLoaded{}                 -> False
-    ShareActPublicInputPasscode{}          -> False
-    ShareActPublicTogglePasscodeVisibility -> False
-    ShareActPublicSubmitUnlock             -> False
-    ShareActPublicUnlocked{}               -> False
-    ShareActPublicToggleWritingDirection   -> False
-    ShareActPublicRetry                    -> False
-    ShareActPublicExit                     -> False
-
--- | 'TemplateAction' の実行前に未同期本文の同期回収が必要か判定する。
-templateActionRequiresPendingBodyFlush :: TemplateAction -> Bool
-templateActionRequiresPendingBodyFlush act = case act of
-    TplActOpenModal            -> False
-    TplActCloseModal           -> False
-    TplActReload               -> False
-    TplActUpdateCreateTitle{}  -> False
-    TplActTogglePreview{}      -> False
-    TplActRequestCreateDoc{}   -> True
-    TplActStartCreate          -> False
-    TplActStartEdit{}          -> False
-    TplActFillFromCurrentDoc   -> True
-    TplActUpdateName{}         -> False
-    TplActUpdateTitlePattern{} -> False
-    TplActUpdateBodyPattern{}  -> False
-    TplActUpdateFormat{}       -> False
-    TplActUpdateFolder{}       -> False
-    TplActUpdateTags{}         -> False
-    TplActSubmitForm           -> False
-    TplActRequestDelete{}      -> False
-    TplActCancelDelete         -> False
-    TplActConfirmDelete{}      -> False
-
--- | 'TemplateAction' の発火時にオーバーフローメニューを閉じるべきか判定する。
-templateActionShouldCloseOverflowMenus :: TemplateAction -> Bool
-templateActionShouldCloseOverflowMenus act = case act of
-    TplActOpenModal            -> True
-    TplActCloseModal           -> False
-    TplActReload               -> False
-    TplActUpdateCreateTitle{}  -> False
-    TplActTogglePreview{}      -> False
-    TplActRequestCreateDoc{}   -> True
-    TplActStartCreate          -> False
-    TplActStartEdit{}          -> False
-    TplActFillFromCurrentDoc   -> False
-    TplActUpdateName{}         -> False
-    TplActUpdateTitlePattern{} -> False
-    TplActUpdateBodyPattern{}  -> False
-    TplActUpdateFormat{}       -> False
-    TplActUpdateFolder{}       -> False
-    TplActUpdateTags{}         -> False
-    TplActSubmitForm           -> False
-    TplActRequestDelete{}      -> False
-    TplActCancelDelete         -> False
-    TplActConfirmDelete{}      -> False
-
--- | 'TemplateAction' が選択中文書を変更し得るか判定する。
-templateActionMayChangeSelectedDocument :: TemplateAction -> Bool
-templateActionMayChangeSelectedDocument act = case act of
-    TplActOpenModal            -> False
-    TplActCloseModal           -> False
-    TplActReload               -> False
-    TplActUpdateCreateTitle{}  -> False
-    TplActTogglePreview{}      -> False
-    TplActRequestCreateDoc{}   -> True
-    TplActStartCreate          -> False
-    TplActStartEdit{}          -> False
-    TplActFillFromCurrentDoc   -> False
-    TplActUpdateName{}         -> False
-    TplActUpdateTitlePattern{} -> False
-    TplActUpdateBodyPattern{}  -> False
-    TplActUpdateFormat{}       -> False
-    TplActUpdateFolder{}       -> False
-    TplActUpdateTags{}         -> False
-    TplActSubmitForm           -> False
-    TplActRequestDelete{}      -> False
-    TplActCancelDelete         -> False
-    TplActConfirmDelete{}      -> False
-
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
+deriving instance Show ShortcutEditorOp
+deriving instance Show BulkOrganizeAction
+deriving instance Show TemplateAction
 deriving instance Show VersionInfoAction
 deriving instance Show ExportModalAction
 deriving instance Show MacroAction
@@ -1461,45 +845,74 @@ deriving instance Show BackupZipAction
 deriving instance Show RevisionDiffAction
 deriving instance Show DraftCenterMergeAction
 
+instance Show ShareAction where
+    show ShareActOpenModal                      = "ShareActOpenModal"
+    show ShareActCloseModal                     = "ShareActCloseModal"
+    show (ShareActOriginLoaded sq orig)         = "ShareActOriginLoaded " <> show sq <> " " <> show orig
+    show (ShareActStatusLoaded a b c d)         = "ShareActStatusLoaded " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
+    show (ShareActSelectExpiry p)               = "ShareActSelectExpiry " <> show p
+    show (ShareActInputPasscode _)              = "ShareActInputPasscode \"<redacted>\""
+    show ShareActTogglePasscodeVisibility       = "ShareActTogglePasscodeVisibility"
+    show (ShareActToggleClearPasscode b)        = "ShareActToggleClearPasscode " <> show b
+    show ShareActSubmit                         = "ShareActSubmit"
+    show ShareActRequestRotate                  = "ShareActRequestRotate"
+    show ShareActCancelRotate                   = "ShareActCancelRotate"
+    show ShareActConfirmRotate                  = "ShareActConfirmRotate"
+    show (ShareActSaved a b c d e)              = "ShareActSaved " <> show a <> " " <> show b <> " " <> show c <> " " <> show d <> " " <> show e
+    show ShareActRequestStop                    = "ShareActRequestStop"
+    show ShareActCancelStop                     = "ShareActCancelStop"
+    show ShareActConfirmStop                    = "ShareActConfirmStop"
+    show (ShareActDeleted a b c d)              = "ShareActDeleted " <> show a <> " " <> show b <> " " <> show c <> " " <> show d
+    show ShareActCopyUrl                        = "ShareActCopyUrl"
+    show (ShareActUrlCopied sq r)               = "ShareActUrlCopied " <> show sq <> " " <> show r
+    show (ShareActPublicLoaded sq tok r)        = "ShareActPublicLoaded " <> show sq <> " " <> show tok <> " " <> show r
+    show (ShareActPublicInputPasscode _)        = "ShareActPublicInputPasscode \"<redacted>\""
+    show ShareActPublicTogglePasscodeVisibility = "ShareActPublicTogglePasscodeVisibility"
+    show ShareActPublicSubmitUnlock             = "ShareActPublicSubmitUnlock"
+    show (ShareActPublicUnlocked sq tok r)      = "ShareActPublicUnlocked " <> show sq <> " " <> show tok <> " " <> show r
+    show ShareActPublicToggleWritingDirection   = "ShareActPublicToggleWritingDirection"
+    show ShareActPublicRetry                    = "ShareActPublicRetry"
+    show ShareActPublicExit                     = "ShareActPublicExit"
+
 instance Show AccountSettingsAction where
-    show ToggleAccountSettings = "ToggleAccountSettings"
-    show (InputAccountDisplayName a1) = "InputAccountDisplayName" <> " " <> show a1
-    show SubmitAccountProfile = "SubmitAccountProfile"
-    show (AccountProfileUpdated a1 a2) = "AccountProfileUpdated" <> " " <> show a1 <> " " <> show a2
-    show (InputCurrentPassword _) = "InputCurrentPassword \"<redacted>\""
-    show (InputNewPassword _) = "InputNewPassword \"<redacted>\""
-    show (InputNewPasswordConfirm _) = "InputNewPasswordConfirm \"<redacted>\""
-    show ToggleCurrentPasswordVisibility = "ToggleCurrentPasswordVisibility"
-    show ToggleNewPasswordVisibility = "ToggleNewPasswordVisibility"
-    show ToggleNewPasswordConfirmVisibility = "ToggleNewPasswordConfirmVisibility"
-    show SubmitChangePassword = "SubmitChangePassword"
-    show (PasswordChanged a1 a2) = "PasswordChanged" <> " " <> show a1 <> " " <> show a2
-    show RequestRevokeAllSessions = "RequestRevokeAllSessions"
-    show CancelRevokeAllSessions = "CancelRevokeAllSessions"
-    show ConfirmRevokeAllSessions = "ConfirmRevokeAllSessions"
-    show (AllSessionsRevoked a1 a2) = "AllSessionsRevoked" <> " " <> show a1 <> " " <> show a2
-    show RefreshStorageUsage = "RefreshStorageUsage"
-    show (StorageUsageLoaded a1 a2 a3) = "StorageUsageLoaded" <> " " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (LocalCacheUsageLoaded a1 a2) = "LocalCacheUsageLoaded" <> " " <> show a1 <> " " <> show a2
-    show RequestClearLocalCache = "RequestClearLocalCache"
-    show CancelClearLocalCache = "CancelClearLocalCache"
-    show ConfirmClearLocalCache = "ConfirmClearLocalCache"
-    show (LocalCacheCleared a1 a2) = "LocalCacheCleared" <> " " <> show a1 <> " " <> show a2
-    show (SelectTrashRetentionDays a1) = "SelectTrashRetentionDays" <> " " <> show a1
-    show SubmitTrashRetention = "SubmitTrashRetention"
-    show (TrashRetentionSaved a1 a2 a3) = "TrashRetentionSaved" <> " " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show RefreshActiveSessions = "RefreshActiveSessions"
-    show (ActiveSessionsLoaded a1 a2 a3) = "ActiveSessionsLoaded" <> " " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show (RevokeActiveSession a1) = "RevokeActiveSession" <> " " <> show a1
-    show (ActiveSessionRevoked a1 a2 a3) = "ActiveSessionRevoked" <> " " <> show a1 <> " " <> show a2 <> " " <> show a3
-    show RequestRevokeOtherSessions = "RequestRevokeOtherSessions"
-    show CancelRevokeOtherSessions = "CancelRevokeOtherSessions"
-    show ConfirmRevokeOtherSessions = "ConfirmRevokeOtherSessions"
-    show (OtherSessionsRevoked a1 a2) = "OtherSessionsRevoked" <> " " <> show a1 <> " " <> show a2
-    show (InputDeleteAccountPassword _) = "InputDeleteAccountPassword \"<redacted>\""
+    show ToggleAccountSettings                 = "ToggleAccountSettings"
+    show (InputAccountDisplayName a1)          = "InputAccountDisplayName " <> show a1
+    show SubmitAccountProfile                  = "SubmitAccountProfile"
+    show (AccountProfileUpdated a1 a2)         = "AccountProfileUpdated " <> show a1 <> " " <> show a2
+    show (InputCurrentPassword _)              = "InputCurrentPassword \"<redacted>\""
+    show (InputNewPassword _)                  = "InputNewPassword \"<redacted>\""
+    show (InputNewPasswordConfirm _)           = "InputNewPasswordConfirm \"<redacted>\""
+    show ToggleCurrentPasswordVisibility       = "ToggleCurrentPasswordVisibility"
+    show ToggleNewPasswordVisibility           = "ToggleNewPasswordVisibility"
+    show ToggleNewPasswordConfirmVisibility    = "ToggleNewPasswordConfirmVisibility"
+    show SubmitChangePassword                  = "SubmitChangePassword"
+    show (PasswordChanged a1 a2)               = "PasswordChanged " <> show a1 <> " " <> show a2
+    show RequestRevokeAllSessions              = "RequestRevokeAllSessions"
+    show CancelRevokeAllSessions               = "CancelRevokeAllSessions"
+    show ConfirmRevokeAllSessions              = "ConfirmRevokeAllSessions"
+    show (AllSessionsRevoked a1 a2)            = "AllSessionsRevoked " <> show a1 <> " " <> show a2
+    show RefreshStorageUsage                   = "RefreshStorageUsage"
+    show (StorageUsageLoaded a1 a2 a3)         = "StorageUsageLoaded " <> show a1 <> " " <> show a2 <> " " <> show a3
+    show (LocalCacheUsageLoaded a1 a2)         = "LocalCacheUsageLoaded " <> show a1 <> " " <> show a2
+    show RequestClearLocalCache                = "RequestClearLocalCache"
+    show CancelClearLocalCache                 = "CancelClearLocalCache"
+    show ConfirmClearLocalCache                = "ConfirmClearLocalCache"
+    show (LocalCacheCleared a1 a2)             = "LocalCacheCleared " <> show a1 <> " " <> show a2
+    show (SelectTrashRetentionDays a1)         = "SelectTrashRetentionDays " <> show a1
+    show SubmitTrashRetention                  = "SubmitTrashRetention"
+    show (TrashRetentionSaved a1 a2 a3)        = "TrashRetentionSaved " <> show a1 <> " " <> show a2 <> " " <> show a3
+    show RefreshActiveSessions                 = "RefreshActiveSessions"
+    show (ActiveSessionsLoaded a1 a2 a3)       = "ActiveSessionsLoaded " <> show a1 <> " " <> show a2 <> " " <> show a3
+    show (RevokeActiveSession a1)              = "RevokeActiveSession " <> show a1
+    show (ActiveSessionRevoked a1 a2 a3)       = "ActiveSessionRevoked " <> show a1 <> " " <> show a2 <> " " <> show a3
+    show RequestRevokeOtherSessions            = "RequestRevokeOtherSessions"
+    show CancelRevokeOtherSessions             = "CancelRevokeOtherSessions"
+    show ConfirmRevokeOtherSessions            = "ConfirmRevokeOtherSessions"
+    show (OtherSessionsRevoked a1 a2)          = "OtherSessionsRevoked " <> show a1 <> " " <> show a2
+    show (InputDeleteAccountPassword _)        = "InputDeleteAccountPassword \"<redacted>\""
     show ToggleDeleteAccountPasswordVisibility = "ToggleDeleteAccountPasswordVisibility"
-    show RequestDeleteAccount = "RequestDeleteAccount"
-    show CancelDeleteAccount = "CancelDeleteAccount"
-    show ConfirmDeleteAccount = "ConfirmDeleteAccount"
-    show (AccountDeleted a1 a2) = "AccountDeleted" <> " " <> show a1 <> " " <> show a2
+    show RequestDeleteAccount                  = "RequestDeleteAccount"
+    show CancelDeleteAccount                   = "CancelDeleteAccount"
+    show ConfirmDeleteAccount                  = "ConfirmDeleteAccount"
+    show (AccountDeleted a1 a2)                = "AccountDeleted " <> show a1 <> " " <> show a2
 #endif

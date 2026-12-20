@@ -142,6 +142,19 @@ module TamaTsuzura.Client.App
     , BulkTrashState(..)
     , emptyBulkTrashState
     , resetBulkTrashState
+    , BulkExportOnlineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOfflineJob(..)
+    , ZipExportOnlineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOfflineJob(..)
+    , RestoreSource(..)
+    , RestoreJobState(..)
+    , MultiImportJobState(..)
+    , BulkTrashJobState(..)
+    , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
     , resetDraftCenterState
@@ -192,6 +205,15 @@ module TamaTsuzura.Client.App
     , ClientState(..)
     , ClientAction(..)
     , SwrBootPayload(..)
+    , LifecycleAction(..)
+    , AuthAction(..)
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , EditorAction(..)
+    , ExtensionAction(..)
+    , PaletteAction(..)
+    , OfflineSyncAction(..)
+    , PrefsSyncAction(..)
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -199,6 +221,50 @@ module TamaTsuzura.Client.App
     , BackupZipAction(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
+    , ActionEffects(..)
+    , classifyAction
+    , SessionSeq(..)
+    , initialSessionSeq
+    , nextSessionSeq
+    , mkSessionSeq
+    , ReqSeq(..)
+    , initialReqSeq
+    , nextReqSeq
+    , mkReqSeq
+    , JsHandle(..)
+    , mkJsHandle
+    , BulkStreamTag
+    , ZipStreamTag
+    , ZipReaderTag
+    , ImportSessionTag
+    , BulkExportTag
+    , ZipExportTag
+    , BackupRestoreTag
+    , RestoreExistingTag
+    , MultiImportTag
+    , BulkTrashTag
+    , NoticeTag
+    , VersionFetchTag
+    , SessionsFetchTag
+    , ShareFetchTag
+    , PublicShareFetchTag
+    , DocsListTag
+    , ListSearchDebounceTag
+    , DocRefreshTag
+    , SyncRetryTag
+    , MergeTag
+    , TemplatesFetchTag
+    , BacklinksTag
+    , RevisionListTag
+    , RevisionDetailTag
+    , RevisionCompareTag
+    , PreviewDebounceTag
+    , WritingStatsDebounceTag
+    , IdleAutoSaveTag
+    , UserPrefsMutationTag
+    , WikiLinkLookupTag
+    , QuickSwitcherReqTag
+    , QuickSwitcherDebTag
       -- * 純粋な変換・検証・判定関数
     , parseDisplayNameInput
     , validateLoginForm
@@ -426,6 +492,19 @@ import           TamaTsuzura.Common.Text                (ToText(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , SwrBootPayload(..)
+    , LifecycleAction(..)
+    , AuthAction(..)
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , EditorAction(..)
+    , ExtensionAction(..)
+    , PaletteAction(..)
+    , OfflineSyncAction(..)
+    , PrefsSyncAction(..)
+    , ShortcutEditorOp(..)
+    , BulkOrganizeAction(..)
+    , TemplateAction(..)
+    , ShareAction(..)
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -433,6 +512,8 @@ import           TamaTsuzura.Client.Action
     , BackupZipAction(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
+    , ActionEffects(..)
+    , classifyAction
     , buildPaletteCommands
     , paletteCommandKeyToAction
     , isPaletteCandidateInvariantAction
@@ -447,6 +528,50 @@ import           TamaTsuzura.Client.Action
     , shouldCloseOverflowMenus
     , mayChangeSelectedDocument
     , mayAffectDocLinkCandidates
+    )
+import           TamaTsuzura.Client.Ids
+    ( SessionSeq(..)
+    , initialSessionSeq
+    , nextSessionSeq
+    , mkSessionSeq
+    , ReqSeq(..)
+    , initialReqSeq
+    , nextReqSeq
+    , mkReqSeq
+    , JsHandle(..)
+    , mkJsHandle
+    , BulkStreamTag
+    , ZipStreamTag
+    , ZipReaderTag
+    , ImportSessionTag
+    , BulkExportTag
+    , ZipExportTag
+    , BackupRestoreTag
+    , RestoreExistingTag
+    , MultiImportTag
+    , BulkTrashTag
+    , NoticeTag
+    , VersionFetchTag
+    , SessionsFetchTag
+    , ShareFetchTag
+    , PublicShareFetchTag
+    , DocsListTag
+    , ListSearchDebounceTag
+    , DocRefreshTag
+    , SyncRetryTag
+    , MergeTag
+    , TemplatesFetchTag
+    , BacklinksTag
+    , RevisionListTag
+    , RevisionDetailTag
+    , RevisionCompareTag
+    , PreviewDebounceTag
+    , WritingStatsDebounceTag
+    , IdleAutoSaveTag
+    , UserPrefsMutationTag
+    , WikiLinkLookupTag
+    , QuickSwitcherReqTag
+    , QuickSwitcherDebTag
     )
 import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
@@ -561,7 +686,6 @@ import           TamaTsuzura.Client.State
     , ExtensionParamPromptState(..)
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
-    , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , emptyShortcutEditorState
     , MacroUiState(..)
@@ -577,10 +701,8 @@ import           TamaTsuzura.Client.State
     , FolderSuggestionItem(..)
     , TagSuggestionItem(..)
     , BulkPanelMode(..)
-    , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
-    , TemplateAction(..)
     , TemplateModalState(..)
     , emptyTemplateModalState
     , resetTemplateModalState
@@ -594,7 +716,6 @@ import           TamaTsuzura.Client.State
     , PublicShareViewState(..)
     , initialPublicShareViewState
     , notFoundPublicShareViewState
-    , ShareAction(..)
     , PreviewCacheState(..)
     , emptyPreviewCacheState
     , resetPreviewCacheState
@@ -608,6 +729,19 @@ import           TamaTsuzura.Client.State
     , BulkTrashState(..)
     , emptyBulkTrashState
     , resetBulkTrashState
+    , BulkExportOnlineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOfflineJob(..)
+    , ZipExportOnlineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOfflineJob(..)
+    , RestoreSource(..)
+    , RestoreJobState(..)
+    , MultiImportJobState(..)
+    , BulkTrashJobState(..)
+    , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
     , resetDraftCenterState
@@ -832,10 +966,10 @@ updateClient rawEnv action = do
                     in  syncPreviewSearchStatus Nothing s
                             { previewCache = s.previewCache
                                 { previewRenderLimit      = defaultPreviewRenderLimit
-                                , previewDebounceSeq      = s.previewCache.previewDebounceSeq + 1
+                                , previewDebounceSeq      = nextReqSeq s.previewCache.previewDebounceSeq
                                 }
                             , writingStats = s.writingStats
-                                { writingStatsDebounceSeq = s.writingStats.writingStatsDebounceSeq + 1
+                                { writingStatsDebounceSeq = nextReqSeq s.writingStats.writingStatsDebounceSeq
                                 , statsPopoverOpen        = False
                                 , goalInput               = nextGoalTxt
                                 , goalInputError          = Nothing
@@ -876,20 +1010,20 @@ updateClient rawEnv action = do
                 isDraftDiffRefreshAction _                                          = False
 
                 isNoOpAuthOrRefreshAction :: ClientAction -> Bool
-                isNoOpAuthOrRefreshAction SubmitAuthForm = True
-                isNoOpAuthOrRefreshAction RefreshAll     = True
-                isNoOpAuthOrRefreshAction _              = False
+                isNoOpAuthOrRefreshAction (AuthAct SubmitAuthForm) = True
+                isNoOpAuthOrRefreshAction (AuthAct RefreshAll)     = True
+                isNoOpAuthOrRefreshAction _                        = False
             when (mayChangeSelectedDocument action && docMetaChanged) $
-                modify (\ s -> s { selectedRefreshSeq = s.selectedRefreshSeq + 1 })
+                modify (\ s -> s { selectedRefreshSeq = nextReqSeq s.selectedRefreshSeq })
             when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
                     && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
                 modify (\ s -> s { viewCache = s.viewCache { vcDraftBodySeq = s.viewCache.vcDraftBodySeq + 1 } })
             let isUserLocalOrPrefsLoadAction :: Bool
                 isUserLocalOrPrefsLoadAction = case action of
-                    UserExtensionPrefsLoaded{} -> True
-                    RecentDocIdsLoaded{}       -> True
-                    CachedTemplatesLoaded{}    -> True
-                    _                          -> False
+                    PrefsSyncAct UserExtensionPrefsLoaded{} -> True
+                    PrefsSyncAct RecentDocIdsLoaded{}       -> True
+                    PrefsSyncAct CachedTemplatesLoaded{}    -> True
+                    _                                       -> False
             when (sameAuthSession
                     && not isUserLocalOrPrefsLoadAction
                     && stAfterDocCheck.quickPalette.recentDocIds /= st0.quickPalette.recentDocIds
@@ -897,35 +1031,35 @@ updateClient rawEnv action = do
                 UpdatePrefs.persistLocalRecentDocIds env
             stAfter <- get
             case action of
-                EditorEventReceived EvtBodyChanged{}
+                EditorAct (EditorEventReceived EvtBodyChanged{})
                     | (stAfter.editorViewMode == ModeSplit || (isJust stAfter.inspectorTab && stAfter.draft.format == FormatMarkdown))
                         && isJust stAfter.selectedDocument -> do
-                        let nextSeq :: Int
-                            nextSeq = stAfter.previewCache.previewDebounceSeq + 1
+                        let nextSeq :: ReqSeq PreviewDebounceTag
+                            nextSeq = nextReqSeq stAfter.previewCache.previewDebounceSeq
                         modify (\ s -> s { previewCache = s.previewCache { previewDebounceSeq = nextSeq } })
                         io $ do
                             env.delayMs splitPreviewDebounceMs
-                            pure (FlushSplitPreview nextSeq)
+                            pure (EditorAct (FlushSplitPreview nextSeq))
                 _ ->
                     when (mayAffectPreview action) (modify (syncPreviewSearchStatus Nothing . syncPreviewCache))
             case action of
-                EditorEventReceived EvtBodyChanged{}
+                EditorAct (EditorEventReceived EvtBodyChanged{})
                     | not stAfter.writingStats.statsPopoverOpen
                         && isJust (currentDocWritingGoal stAfter)
                         && isJust stAfter.selectedDocument -> do
-                        let nextStatsSeq :: Int
-                            nextStatsSeq = stAfter.writingStats.writingStatsDebounceSeq + 1
+                        let nextStatsSeq :: ReqSeq WritingStatsDebounceTag
+                            nextStatsSeq = nextReqSeq stAfter.writingStats.writingStatsDebounceSeq
                         modify (\ s -> s { writingStats = s.writingStats { writingStatsDebounceSeq = nextStatsSeq } })
                         io $ do
                             env.delayMs writingStatsDebounceMs
-                            pure (FlushWritingStats nextStatsSeq)
+                            pure (EditorAct (FlushWritingStats nextStatsSeq))
                 _ ->
                     when (mayAffectWritingStats action) (modify syncWritingStatsCache)
             stAfterIdle <- get
             if isIdleAutoSaveResetAction action
                 then do
-                    let nextIdleSeq :: Int
-                        nextIdleSeq = stAfterIdle.draftCenter.idleAutoSaveSeq + 1
+                    let nextIdleSeq :: ReqSeq IdleAutoSaveTag
+                        nextIdleSeq = nextReqSeq stAfterIdle.draftCenter.idleAutoSaveSeq
                     modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
                     case (idleAutoSaveIntervalMs stAfterIdle.displaySettings.device.idleAutoSaveInterval, stAfterIdle.selectedDocument) of
                         (Just delayVal, Just doc)
@@ -935,11 +1069,11 @@ updateClient rawEnv action = do
                                 && isCurrentDocumentDirty stAfterIdle ->
                                 io $ do
                                     env.delayMs delayVal
-                                    pure (IdleAutoSaveTimerFired stAfterIdle.authSessionSeq nextIdleSeq doc.id)
+                                    pure (DisplayAct (IdleAutoSaveTimerFired stAfterIdle.authSessionSeq nextIdleSeq doc.id))
                         _ -> pure ()
                 else when (fmap (.id) stAfterIdle.selectedDocument /= fmap (.id) st0.selectedDocument
                             || (isCurrentDocumentDirty st0 && not (isCurrentDocumentDirty stAfterIdle))) $
-                    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = s.draftCenter.idleAutoSaveSeq + 1 } })
+                    modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextReqSeq s.draftCenter.idleAutoSaveSeq } })
     stFinal0 <- get
     when (stFinal0.zenModeActive && not (canToggleZenMode stFinal0)) $
         modify (\ s -> s { zenModeActive = False })
@@ -1112,9 +1246,64 @@ updateClient rawEnv action = do
                 then s6
                 else syncPaletteCandidatesCache nextMsgs s6
 
--- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ。
+-- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ (M79 RF-CLH-05)。
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
 updateClientCore env action = case action of
+    LifecycleAct sub ->
+        handleLifecycleAction env sub
+    AuthAct sub ->
+        UpdateAuth.handleAuthAction env sub
+    DisplayAct sub ->
+        UpdateDisplay.handleDisplayAction env sub
+    DocumentsAct sub ->
+        UpdateDocs.handleDocumentsAction env sub
+    EditorAct sub ->
+        UpdateEditor.handleEditorAction dispatch env sub
+    ExtensionAct sub ->
+        UpdateEditor.handleExtensionAction env sub
+    PaletteAct sub ->
+        UpdateEditor.handlePaletteAction dispatch env sub
+    OfflineSyncAct sub ->
+        UpdateOffline.handleOfflineSyncAction env sub
+    PrefsSyncAct sub ->
+        UpdatePrefs.handlePrefsSyncAction env sub
+    ShortcutEditorAct sub ->
+        UpdateDisplay.handleShortcutEditorAct env sub
+    BulkOrganizeAct sub ->
+        UpdateDocs.handleBulkOrganizeAction env sub
+    TemplateAct sub ->
+        UpdateTemplates.handleTemplateAction env sub
+    ShareAct sub ->
+        UpdateShare.handleShareAction env sub
+    VersionInfoAct sub ->
+        UpdateDisplay.handleVersionInfoAction env sub
+    ExportModalAct sub ->
+        UpdateBackup.handleExportModalAction env sub
+    AccountSettingsAct sub ->
+        UpdateAuth.handleAccountSettingsAction env sub
+    MacroAct sub ->
+        UpdateEditor.handleMacroAction env sub
+    BackupZipAct sub ->
+        UpdateBackup.handleBackupZipAction env sub
+    RevisionDiffAct sub ->
+        UpdateRevisions.handleRevisionDiffAction env sub
+    DraftCenterMergeAct (DraftCenterOpenDocument a1) -> do
+        UpdateOffline.handleCloseDraftCenter
+        UpdateDocs.handleRequestOpenDocument env a1
+    DraftCenterMergeAct sub ->
+        UpdateOffline.handleDraftCenterMergeAction env sub
+    PendingBodySynced a1 a2 ->
+        UpdateEditor.handlePendingBodySynced dispatch env a1 a2
+  where
+    dispatch :: UpdateEditor.UpdateDispatch
+    dispatch = UpdateEditor.UpdateDispatch
+        { runAction     = updateClient env
+        , runActionCore = updateClientCore env
+        }
+
+-- | 起動・ルーティング・ビューポート・可視性・PWA・SWR・ワークスペースブートストラップのサブアクションを振り分ける。
+handleLifecycleAction :: ClientEnv -> LifecycleAction -> Effect () () ClientState ClientAction
+handleLifecycleAction env action = case action of
     Initialize ->
         UpdateAuth.handleInitialize env
     InitialRouteLoaded a1 ->
@@ -1125,36 +1314,6 @@ updateClientCore env action = case action of
         UpdateDisplay.handleClientPreferencesLoaded env a1 a2
     GuestDisplaySettingsLoaded a1 ->
         UpdateDisplay.handleGuestDisplaySettingsLoaded a1
-    SetSyncDisplaySettings a1 ->
-        UpdateDisplay.handleSetSyncDisplaySettings env a1
-    ToggleDisplaySettings ->
-        UpdateDisplay.handleToggleDisplaySettings env
-    OpenSettingsModal a1 ->
-        UpdateDisplay.handleOpenSettingsModal env a1
-    SwitchSettingsTab a1 ->
-        UpdateDisplay.handleSwitchSettingsTab env a1
-    CloseSettingsModal ->
-        UpdateDisplay.handleCloseSettingsModal
-    CycleThemeMode ->
-        UpdateDisplay.handleCycleThemeMode env
-    ToggleInspector ->
-        UpdateDisplay.handleToggleInspector env
-    OpenInspectorTab a1 ->
-        UpdateDisplay.handleOpenInspectorTab env a1
-    CloseInspector ->
-        UpdateDisplay.handleCloseInspector
-    ToggleHeaderMenu ->
-        UpdateDisplay.handleToggleHeaderMenu
-    ToggleListBottomMenu ->
-        UpdateDisplay.handleToggleListBottomMenu
-    ToggleToolbarMenu ->
-        UpdateDisplay.handleToggleToolbarMenu
-    CloseOverflowMenus ->
-        UpdateDisplay.handleCloseOverflowMenus
-    ToggleDocRowMenu a1 ->
-        UpdateDisplay.handleToggleDocRowMenu a1
-    CloseDocRowMenu ->
-        UpdateDisplay.handleCloseDocRowMenu
     ViewportNarrowChanged a1 ->
         UpdateDisplay.handleViewportNarrowChanged env a1
     ViewportCompactChanged a1 ->
@@ -1165,539 +1324,16 @@ updateClientCore env action = case action of
         UpdateDisplay.handlePlatformDetected env a1
     BrowserLocaleDetected a1 ->
         UpdateDisplay.handleBrowserLocaleDetected a1
-    SetThemeMode a1 ->
-        UpdateDisplay.handleSetThemeMode env a1
-    SetUiLocale a1 ->
-        UpdateDisplay.handleSetUiLocale env a1
-    SetEditorFontSize a1 ->
-        UpdateDisplay.handleSetEditorFontSize env a1
-    SetLayoutDensity a1 ->
-        UpdateDisplay.handleSetLayoutDensity env a1
-    SetMobileToolbarPosition a1 ->
-        UpdateDisplay.handleSetMobileToolbarPosition env a1
-    SetShowInvisibles a1 ->
-        UpdateDisplay.handleSetShowInvisibles env a1
-    SetEditorFontFamily a1 ->
-        UpdateDisplay.handleSetEditorFontFamily env a1
-    SetEditorLineHeight a1 ->
-        UpdateDisplay.handleSetEditorLineHeight env a1
-    SetEditorContentWidth a1 ->
-        UpdateDisplay.handleSetEditorContentWidth env a1
-    SetShowLineNumbers a1 ->
-        UpdateDisplay.handleSetShowLineNumbers env a1
-    SetLineWrapping a1 ->
-        UpdateDisplay.handleSetLineWrapping env a1
-    SetTypewriterScroll a1 ->
-        UpdateDisplay.handleSetTypewriterScroll env a1
-    ToggleDesktopSidebar ->
-        UpdateDisplay.handleToggleDesktopSidebar env
-    SetSplitRatioPercent a1 ->
-        UpdateDisplay.handleSetSplitRatioPercent env a1
-    ResetSplitRatio ->
-        UpdateDisplay.handleResetSplitRatio env
-    SetScrollSyncEnabled a1 ->
-        UpdateDisplay.handleSetScrollSyncEnabled env a1
-    SetPreviewWritingDirection a1 ->
-        UpdateDisplay.handleSetPreviewWritingDirection env a1
-    SetRememberDocViewMode a1 ->
-        UpdateDisplay.handleSetRememberDocViewMode env a1
-    SetMarkdownGfmBreaks a1 ->
-        UpdateDisplay.handleSetMarkdownGfmBreaks env a1
-    SetVerticalParagraphIndent a1 ->
-        UpdateDisplay.handleSetVerticalParagraphIndent env a1
-    SetReadingSpeedCpm a1 ->
-        UpdateDisplay.handleSetReadingSpeedCpm env a1
-    ToggleZenMode ->
-        UpdateDisplay.handleToggleZenMode env
-    ExitZenMode ->
-        UpdateDisplay.handleExitZenMode env
-    FoldAllEditor ->
-        UpdateDisplay.handleFoldAllEditor env
-    UnfoldAllEditor ->
-        UpdateDisplay.handleUnfoldAllEditor env
-    ToggleOutlinePanel ->
-        UpdateDisplay.handleToggleOutlinePanel env
-    CloseOutlinePanel ->
-        UpdateDisplay.handleCloseOutlinePanel
-    JumpToOutlineHeading a1 a2 ->
-        UpdateDisplay.handleJumpToOutlineHeading env a1 a2
-    ToggleMdHelperBar ->
-        UpdateDisplay.handleToggleMdHelperBar env
-    ToggleExtQuickBar ->
-        UpdateDisplay.handleToggleExtQuickBar env
-    ToggleListFilters ->
-        UpdateDisplay.handleToggleListFilters
-    ApplyMarkdownSnippet a1 a2 a3 ->
-        UpdateDisplay.handleApplyMarkdownSnippet env a1 a2 a3
-    ToggleInlineFormat a1 ->
-        UpdateDisplay.handleToggleInlineFormat env a1
-    SetHeadingLevel a1 ->
-        UpdateDisplay.handleSetHeadingLevel env a1
-    ToggleListFormat a1 ->
-        UpdateDisplay.handleToggleListFormat env a1
-    ToggleBlockquote ->
-        UpdateDisplay.handleToggleBlockquote env
-    ToggleTaskDone ->
-        UpdateDisplay.handleToggleTaskDone env
-    InsertMarkdownTable ->
-        UpdateDisplay.handleInsertMarkdownTable env
-    ApplyTableEdit a1 ->
-        UpdateDisplay.handleApplyTableEdit env a1
-    RenumberOrderedList ->
-        UpdateDisplay.handleRenumberOrderedList env
-    InsertLinkSnippet ->
-        UpdateDisplay.handleInsertLinkSnippet env
-    ToggleShortcutsModal ->
-        UpdateDisplay.handleToggleShortcutsModal env
-    CloseShortcutsModal ->
-        UpdateDisplay.handleCloseShortcutsModal
-    ShortcutEditorAct a1 ->
-        UpdateDisplay.handleShortcutEditorAct env a1
-    ApplyRubySnippet a1 a2 a3 ->
-        UpdateDisplay.handleApplyRubySnippet env a1 a2 a3
-    EditorIndentMore ->
-        UpdateDisplay.handleEditorIndentMore env
-    EditorIndentLess ->
-        UpdateDisplay.handleEditorIndentLess env
-    RefreshAll ->
-        UpdateAuth.handleRefreshAll env
-    HealthChecked a1 ->
-        UpdateAuth.handleHealthChecked env a1
-    AuthSessionChecked a1 a2 ->
-        UpdateAuth.handleAuthSessionChecked env a1 a2
-    OfflineAuthProfileLoaded a1 a2 a3 ->
-        UpdateAuth.handleOfflineAuthProfileLoaded env a1 a2 a3
-    AuthSessionRevalidated a1 a2 a3 ->
-        UpdateAuth.handleAuthSessionRevalidated env a1 a2 a3
-    SwitchAuthMode a1 ->
-        UpdateAuth.handleSwitchAuthMode a1
-    UpdateAuthUsername a1 ->
-        UpdateAuth.handleUpdateAuthUsername a1
-    UpdateAuthDisplayName a1 ->
-        UpdateAuth.handleUpdateAuthDisplayName a1
-    UpdateAuthPassword a1 ->
-        UpdateAuth.handleUpdateAuthPassword a1
-    UpdateAuthPasswordConfirm a1 ->
-        UpdateAuth.handleUpdateAuthPasswordConfirm a1
-    ToggleAuthPasswordVisibility ->
-        UpdateAuth.handleToggleAuthPasswordVisibility
-    ToggleAuthPasswordConfirmVisibility ->
-        UpdateAuth.handleToggleAuthPasswordConfirmVisibility
-    SubmitAuthForm ->
-        UpdateAuth.handleSubmitAuthForm env
-    AuthSubmitted a1 a2 a3 ->
-        UpdateAuth.handleAuthSubmitted env a1 a2 a3
-    RequestLogout ->
-        UpdateAuth.handleRequestLogout env
-    LoggedOut a1 a2 ->
-        UpdateAuth.handleLoggedOut env a1 a2
-    DocumentsLoaded a1 a2 a3 ->
-        UpdateDocs.handleDocumentsLoaded env a1 a2 a3
-    LoadMoreDocuments ->
-        UpdateDocs.handleLoadMoreDocuments env
-    MoreDocumentsLoaded a1 a2 a3 a4 ->
-        UpdateDocs.handleMoreDocumentsLoaded env a1 a2 a3 a4
-    SelectSortOrder a1 ->
-        UpdateDocs.handleSelectSortOrder env a1
-    TagsLoaded a1 a2 a3 ->
-        UpdateDocs.handleTagsLoaded env a1 a2 a3
-    FoldersLoaded a1 a2 a3 ->
-        UpdateDocs.handleFoldersLoaded env a1 a2 a3
-    RequestStatusFilter a1 ->
-        UpdateDocs.handleRequestStatusFilter env a1
-    UpdateListSearchInput a1 ->
-        UpdateDocs.handleUpdateListSearchInput env a1
-    ListSearchDebounceFired a1 a2 ->
-        UpdateDocs.handleListSearchDebounceFired env a1 a2
-    SubmitListSearch ->
-        UpdateDocs.handleSubmitListSearch env
-    SelectFilterTag a1 ->
-        UpdateDocs.handleSelectFilterTag env a1
-    AddFilterTag a1 ->
-        UpdateDocs.handleAddFilterTag env a1
-    RemoveFilterTag a1 ->
-        UpdateDocs.handleRemoveFilterTag env a1
-    SetFilterTagMode a1 ->
-        UpdateDocs.handleSetFilterTagMode env a1
-    ToggleFilterUntagged ->
-        UpdateDocs.handleToggleFilterUntagged env
-    SelectFilterFormat a1 ->
-        UpdateDocs.handleSelectFilterFormat env a1
-    ToggleFilterPinned ->
-        UpdateDocs.handleToggleFilterPinned env
-    SelectFilterFolder a1 ->
-        UpdateDocs.handleSelectFilterFolder env a1
-    ToggleFolderTreeExpand a1 ->
-        UpdateDocs.handleToggleFolderTreeExpand a1
-    ToggleIncludeSubfolders a1 ->
-        UpdateDocs.handleToggleIncludeSubfolders env a1
-    ClearFilters ->
-        UpdateDocs.handleClearFilters env
-    ToggleSavedSearchForm ->
-        UpdateDocs.handleToggleSavedSearchForm
-    UpdateSavedSearchName a1 ->
-        UpdateDocs.handleUpdateSavedSearchName a1
-    SaveCurrentSearch ->
-        UpdateDocs.handleSaveCurrentSearch env
-    ApplySavedSearch a1 ->
-        UpdateDocs.handleApplySavedSearch env a1
-    DeleteSavedSearch a1 ->
-        UpdateDocs.handleDeleteSavedSearch env a1
-    TogglePinDocument a1 ->
-        UpdateDocs.handleTogglePinDocument env a1
-    DocumentPinToggled a1 a2 a3 a4 ->
-        UpdateDocs.handleDocumentPinToggled env a1 a2 a3 a4
-    OfflinePinSourceLoaded a1 a2 a3 a4 ->
-        UpdateDocs.handleOfflinePinSourceLoaded env a1 a2 a3 a4
-    DuplicateDocument a1 ->
-        UpdateDocs.handleDuplicateDocument env a1
-    DuplicateSourceLoaded a1 a2 a3 ->
-        UpdateDocs.handleDuplicateSourceLoaded env a1 a2 a3
-    DocumentDuplicated a1 a2 ->
-        UpdateDocs.handleDocumentDuplicated env a1 a2
-    OfflineDuplicateSourceLoaded a1 a2 a3 ->
-        UpdateDocs.handleOfflineDuplicateSourceLoaded env a1 a2 a3
-    LocalDocumentDuplicated a1 a2 a3 ->
-        UpdateDocs.handleLocalDocumentDuplicated env a1 a2 a3
-    RequestOpenDocument a1 ->
-        UpdateDocs.handleRequestOpenDocument env a1
-    RequestOpenSearchResult a1 ->
-        UpdateDocs.handleRequestOpenSearchResult env a1
-    DocumentLoaded a1 a2 a3 ->
-        UpdateDocs.handleDocumentLoaded env a1 a2 a3
-    SelectedDocumentRefreshed a1 a2 a3 a4 ->
-        UpdateDocs.handleSelectedDocumentRefreshed env a1 a2 a3 a4
-    RequestCreateDocument ->
-        UpdateDocs.handleRequestCreateDocument env
-    RequestCreateDocumentInFolder a1 ->
-        UpdateDocs.handleRequestCreateDocumentInFolder env a1
-    BulkOrganizeAct a1 ->
-        UpdateDocs.handleBulkOrganizeAction env a1
-    BulkActionFinished a1 a2 a3 ->
-        UpdateDocs.handleBulkActionFinished env a1 a2 a3
-    FolderMutationFinished a1 a2 a3 a4 a5 ->
-        UpdateDocs.handleFolderMutationFinished env a1 a2 a3 a4 a5
-    TagMutationFinished a1 a2 a3 a4 ->
-        UpdateDocs.handleTagMutationFinished env a1 a2 a3 a4
-    DocumentCreated a1 a2 ->
-        UpdateDocs.handleDocumentCreated env a1 a2
-    LocalDocumentCreated a1 a2 a3 ->
-        UpdateDocs.handleLocalDocumentCreated env a1 a2 a3
-    ReturnToList ->
-        UpdateDocs.handleReturnToList env
-    ConfirmDiscardNavigation ->
-        UpdateDocs.handleConfirmDiscardNavigation env
-    ConfirmSaveAndNavigate ->
-        UpdateDocs.handleConfirmSaveAndNavigate env
-    CancelPendingNavigation ->
-        UpdateDocs.handleCancelPendingNavigation env
-    UpdateDraftTitle a1 ->
-        UpdateDocs.handleUpdateDraftTitle env a1
-    UpdateDraftFormat a1 ->
-        UpdateDocs.handleUpdateDraftFormat env a1
-    UpdateDraftFolder a1 ->
-        UpdateDocs.handleUpdateDraftFolder env a1
-    SelectDraftFolderSuggestion a1 ->
-        UpdateDocs.handleSelectDraftFolderSuggestion env a1
-    UpdateDraftTags a1 ->
-        UpdateDocs.handleUpdateDraftTags env a1
-    ToggleDraftTagSuggestion a1 ->
-        UpdateDocs.handleToggleDraftTagSuggestion env a1
-    ToggleMetadataPanel ->
-        UpdateDocs.handleToggleMetadataPanel env
-    SetEditorViewMode a1 ->
-        UpdateDocs.handleSetEditorViewMode env a1
-    SaveCurrentDocument ->
-        UpdateDocs.handleSaveCurrentDocument env
-    DocumentSaved a1 a2 a3 ->
-        UpdateDocs.handleDocumentSaved env a1 a2 a3
-    EditorUndoClicked ->
-        UpdateEditor.handleEditorUndoClicked env
-    EditorRedoClicked ->
-        UpdateEditor.handleEditorRedoClicked env
-    EditorEventReceived a1 ->
-        UpdateEditor.handleEditorEventReceived dispatch env a1
-    PendingBodySynced a1 a2 ->
-        UpdateEditor.handlePendingBodySynced dispatch env a1 a2
-    FlushSplitPreview a1 ->
-        UpdateEditor.handleFlushSplitPreview a1
-    FlushWritingStats a1 ->
-        UpdateEditor.handleFlushWritingStats a1
-    ToggleSearchPanel a1 ->
-        UpdateEditor.handleToggleSearchPanel env a1
-    ToggleReplaceRow ->
-        UpdateEditor.handleToggleReplaceRow
-    CloseSearchPanel ->
-        UpdateEditor.handleCloseSearchPanel env
-    UpdateSearchQuery a1 ->
-        UpdateEditor.handleUpdateSearchQuery env a1
-    UpdateReplaceText a1 ->
-        UpdateEditor.handleUpdateReplaceText env a1
-    ToggleSearchCaseSensitive ->
-        UpdateEditor.handleToggleSearchCaseSensitive env
-    ToggleSearchWholeWord ->
-        UpdateEditor.handleToggleSearchWholeWord env
-    ToggleSearchRegex ->
-        UpdateEditor.handleToggleSearchRegex env
-    FindNextMatch ->
-        UpdateEditor.handleFindNextMatch env
-    FindPrevMatch ->
-        UpdateEditor.handleFindPrevMatch env
-    ReplaceCurrentMatch ->
-        UpdateEditor.handleReplaceCurrentMatch env
-    ReplaceAllMatches ->
-        UpdateEditor.handleReplaceAllMatches env
-    SoftDeleteDocument a1 ->
-        UpdateDocs.handleSoftDeleteDocument env a1
-    ConfirmSoftDeleteDocument a1 ->
-        UpdateDocs.handleConfirmSoftDeleteDocument env a1
-    CancelSoftDeleteDocument ->
-        UpdateDocs.handleCancelSoftDeleteDocument
-    DocumentSoftDeleted a1 a2 a3 ->
-        UpdateDocs.handleDocumentSoftDeleted env a1 a2 a3
-    RestoreDocument a1 ->
-        UpdateDocs.handleRestoreDocument env a1
-    DocumentRestored a1 a2 a3 ->
-        UpdateDocs.handleDocumentRestored env a1 a2 a3
-    RequestPermanentDelete a1 ->
-        UpdateDocs.handleRequestPermanentDelete a1
-    CancelPermanentDelete ->
-        UpdateDocs.handleCancelPermanentDelete
-    ConfirmPermanentDelete a1 ->
-        UpdateDocs.handleConfirmPermanentDelete env a1
-    DocumentPermanentlyDeleted a1 a2 a3 ->
-        UpdateDocs.handleDocumentPermanentlyDeleted env a1 a2 a3
-    ToggleExtensionsPanel ->
-        UpdateEditor.handleToggleExtensionsPanel env
-    ToggleExtensionEnabled a1 ->
-        UpdateEditor.handleToggleExtensionEnabled env a1
-    UpdateExtensionParam a1 a2 a3 a4 ->
-        UpdateEditor.handleUpdateExtensionParam env a1 a2 a3 a4
-    TogglePinQuickBarCommand a1 a2 ->
-        UpdateEditor.handleTogglePinQuickBarCommand env a1 a2
-    MovePinQuickBarCommand a1 a2 a3 ->
-        UpdateEditor.handleMovePinQuickBarCommand env a1 a2 a3
-    ResetQuickBarCommands ->
-        UpdateEditor.handleResetQuickBarCommands env
-    ToggleSaveHookCommand a1 a2 ->
-        UpdateEditor.handleToggleSaveHookCommand env a1 a2
-    OpenExtensionParamPrompt a1 a2 ->
-        UpdateEditor.handleOpenExtensionParamPrompt env a1 a2
-    UpdateExtensionParamPromptValue a1 a2 ->
-        UpdateEditor.handleUpdateExtensionParamPromptValue a1 a2
-    ConfirmExtensionParamPrompt ->
-        UpdateEditor.handleConfirmExtensionParamPrompt env
-    CancelExtensionParamPrompt ->
-        UpdateEditor.handleCancelExtensionParamPrompt
-    ToggleLintPanel ->
-        UpdateEditor.handleToggleLintPanel env
-    ClearLintDiagnostics ->
-        UpdateEditor.handleClearLintDiagnostics env
-    JumpToDiagnostic a1 ->
-        UpdateEditor.handleJumpToDiagnostic env a1
-    ApplyDiagnosticQuickFix a1 ->
-        UpdateEditor.handleApplyDiagnosticQuickFix env a1
-    ApplyAllDiagnosticQuickFixes ->
-        UpdateEditor.handleApplyAllDiagnosticQuickFixes env
-    RerunLastLintCommand ->
-        UpdateEditor.handleRerunLastLintCommand env
-    ToggleCommandPalette ->
-        UpdateEditor.handleToggleCommandPalette env
-    OpenQuickSwitcher ->
-        UpdateEditor.handleOpenQuickSwitcher env
-    OpenGoToLinePalette ->
-        UpdateEditor.handleOpenGoToLinePalette env
-    SetPaletteMode a1 ->
-        UpdateEditor.handleSetPaletteMode env a1
-    CloseCommandPalette ->
-        UpdateEditor.handleCloseCommandPalette
-    UpdateCommandPaletteQuery a1 ->
-        UpdateEditor.handleUpdateCommandPaletteQuery env a1
-    QuickSwitcherSearchDebounceFired a1 a2 ->
-        UpdateEditor.handleQuickSwitcherSearchDebounceFired env a1 a2
-    QuickSwitcherDocsLoaded a1 a2 a3 a4 ->
-        UpdateEditor.handleQuickSwitcherDocsLoaded env a1 a2 a3 a4
-    JumpToLineNumber a1 ->
-        UpdateEditor.handleJumpToLineNumber env a1
-    PaletteMoveSelection a1 ->
-        UpdateEditor.handlePaletteMoveSelection env a1
-    PaletteConfirmSelection ->
-        UpdateEditor.handlePaletteConfirmSelection dispatch env
-    SelectQuickSwitcherDocument a1 ->
-        UpdateEditor.handleSelectQuickSwitcherDocument dispatch a1
-    ExecutePaletteAppCommand a1 ->
-        UpdateEditor.handleExecutePaletteAppCommand dispatch env a1
-    ExecutePaletteExtensionCommand a1 a2 ->
-        UpdateEditor.handleExecutePaletteExtensionCommand dispatch a1 a2
-    ExecutePaletteMacroBasic a1 ->
-        UpdateEditor.handleExecutePaletteMacroBasic dispatch a1
-    ExecutePaletteMacroSlot a1 ->
-        UpdateEditor.handleExecutePaletteMacroSlot dispatch a1
-    UserExtensionPrefsLoaded a1 a2 a3 a4 ->
-        UpdateEditor.handleUserExtensionPrefsLoaded env a1 a2 a3 a4
-    CachedTemplatesLoaded a1 a2 a3 ->
-        UpdateEditor.handleCachedTemplatesLoaded env a1 a2 a3
-    RecentDocIdsLoaded a1 a2 a3 ->
-        UpdateEditor.handleRecentDocIdsLoaded env a1 a2 a3
-    BackupZipAct sub ->
-        UpdateBackup.handleBackupZipAction env sub
-    MultiImportFinished a1 a2 ->
-        UpdateBackup.handleMultiImportFinished env a1 a2
-    MultiImportFileRead a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
-        UpdateBackup.handleMultiImportFileRead env a1 a2 a3 a4 a5 a6 a7 a8 a9
-    MultiImportItemCompleted a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
-        UpdateBackup.handleMultiImportItemCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
-    MultiImportOfflineItemSaved a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
-        UpdateBackup.handleMultiImportOfflineItemSaved env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
-    CancelMultiImport ->
-        UpdateBackup.handleCancelMultiImport env
-    FileDropped a1 ->
-        UpdateBackup.handleFileDropped env a1
-    DropImportConfirmed a1 a2 ->
-        UpdateBackup.handleDropImportConfirmed env a1 a2
-    RequestRestoreAllTrash ->
-        UpdateDocs.handleRequestRestoreAllTrash env
-    CancelBulkTrash ->
-        UpdateDocs.handleCancelBulkTrash env
-    BulkTrashTargetsLoaded a1 a2 a3 a4 ->
-        UpdateDocs.handleBulkTrashTargetsLoaded env a1 a2 a3 a4
-    BulkTrashStepCompleted a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
-        UpdateDocs.handleBulkTrashStepCompleted env a1 a2 a3 a4 a5 a6 a7 a8 a9
-    BulkRestoreAllTrashFinished a1 a2 ->
-        UpdateDocs.handleBulkRestoreAllTrashFinished env a1 a2
-    RequestEmptyTrash ->
-        UpdateDocs.handleRequestEmptyTrash
-    CancelEmptyTrash ->
-        UpdateDocs.handleCancelEmptyTrash
-    ConfirmEmptyTrash ->
-        UpdateDocs.handleConfirmEmptyTrash env
-    BulkEmptyTrashFinished a1 a2 ->
-        UpdateDocs.handleBulkEmptyTrashFinished env a1 a2
-    RunExtensionCommand a1 a2 ->
-        UpdateEditor.handleRunExtensionCommand env a1 a2
-    DraftsLoaded a1 a2 ->
-        UpdateOffline.handleDraftsLoaded env a1 a2
-    DraftStorageEventReceived a1 ->
-        UpdateOffline.handleDraftStorageEventReceived a1
-    ApplyStaleDraft ->
-        UpdateOffline.handleApplyStaleDraft env
-    DiscardCurrentDraft ->
-        UpdateOffline.handleDiscardCurrentDraft env
-    RecoverOrphanedDraft a1 ->
-        UpdateOffline.handleRecoverOrphanedDraft env a1
-    OrphanDraftRecovered a1 a2 a3 ->
-        UpdateOffline.handleOrphanDraftRecovered env a1 a2 a3
-    DiscardOrphanedDraft a1 ->
-        UpdateOffline.handleDiscardOrphanedDraft env a1
-    ExportModalAct sub ->
-        UpdateBackup.handleExportModalAction env sub
-    PrintCurrentDocument ->
-        UpdateEditor.handlePrintCurrentDocument env
-    CopyPreviewCode a1 ->
-        UpdateEditor.handleCopyPreviewCode env a1
-    PreviewCodeCopied a1 ->
-        UpdateEditor.handlePreviewCodeCopied env a1
-    TogglePreviewTaskCheckbox a1 ->
-        UpdateEditor.handleTogglePreviewTaskCheckbox env a1
-    OpenInternalDocumentLink a1 ->
-        UpdateDocs.handleOpenInternalDocumentLink env a1
-    OpenWikiLinkTitle a1 ->
-        UpdateDocs.handleOpenWikiLinkTitle env a1
-    RefreshDocumentBacklinks ->
-        UpdateDocs.handleRefreshDocumentBacklinks env
-    BacklinksLoaded a1 a2 a3 a4 ->
-        UpdateDocs.handleBacklinksLoaded env a1 a2 a3 a4
-    RequestImportDocument ->
-        UpdateBackup.handleRequestImportDocument env
-    ImportFilePicked a1 ->
-        UpdateBackup.handleImportFilePicked env a1
-    DocumentImported a1 a2 a3 ->
-        UpdateBackup.handleDocumentImported env a1 a2 a3
-    RevisionDiffAct sub ->
-        UpdateRevisions.handleRevisionDiffAction env sub
-    NetworkStatusChanged a1 ->
-        UpdateOffline.handleNetworkStatusChanged env a1
-    OfflineStoreLoaded a1 a2 a3 a4 ->
-        UpdateOffline.handleOfflineStoreLoaded env a1 a2 a3 a4
-    OfflineSummariesLoaded a1 a2 a3 a4 ->
-        UpdateOffline.handleOfflineSummariesLoaded env a1 a2 a3 a4
-    CursorPositionsLoaded a1 a2 a3 ->
-        UpdateOffline.handleCursorPositionsLoaded env a1 a2 a3
-    DocViewModesLoaded a1 a2 a3 ->
-        UpdateOffline.handleDocViewModesLoaded env a1 a2 a3
-    CachedDocumentLoaded a1 a2 a3 a4 a5 ->
-        UpdateOffline.handleCachedDocumentLoaded env a1 a2 a3 a4 a5
-    OfflineWriteChecked a1 a2 a3 ->
-        UpdateOffline.handleOfflineWriteChecked env a1 a2 a3
-    PendingSavePersisted a1 a2 a3 a4 a5 ->
-        UpdateOffline.handlePendingSavePersisted env a1 a2 a3 a4 a5
-    CachedDocWriteChecked a1 a2 ->
-        UpdateOffline.handleCachedDocWriteChecked env a1 a2
-    TriggerSyncQueue ->
-        UpdateOffline.handleTriggerSyncQueue env
-    SyncLockAcquired a1 a2 ->
-        UpdateOffline.handleSyncLockAcquired env a1 a2
-    TabEventReceived a1 ->
-        UpdateOffline.handleTabEventReceived env a1
-    TabDocReloaded a1 a2 a3 a4 ->
-        UpdateOffline.handleTabDocReloaded env a1 a2 a3 a4
-    TabPendingReloaded a1 a2 a3 a4 ->
-        UpdateOffline.handleTabPendingReloaded env a1 a2 a3 a4
-    OfflineBodySearchFinished a1 a2 a3 ->
-        UpdateOffline.handleOfflineBodySearchFinished a1 a2 a3
-    StoredDraftProbed a1 a2 a3 ->
-        UpdateOffline.handleStoredDraftProbed env a1 a2 a3
-    SyncConflictPersisted a1 a2 a3 ->
-        UpdateOffline.handleSyncConflictPersisted env a1 a2 a3
-    OfflineImportCreated a1 a2 a3 a4 ->
-        UpdateBackup.handleOfflineImportCreated env a1 a2 a3 a4
-    SyncItemCompleted a1 a2 a3 ->
-        UpdateOffline.handleSyncItemCompleted env a1 a2 a3
-    SyncRetryTimerFired a1 a2 a3 ->
-        UpdateOffline.handleSyncRetryTimerFired env a1 a2 a3
-    SyncReconnectProbed a1 a2 a3 a4 ->
-        UpdateOffline.handleSyncReconnectProbed env a1 a2 a3 a4
-    ApplyConflictLocalCopy a1 ->
-        UpdateOffline.handleApplyConflictLocalCopy env a1
-    ConflictLocalApplyLoaded a1 a2 a3 ->
-        UpdateOffline.handleConflictLocalApplyLoaded env a1 a2 a3
-    RecoverConflictAsNewDocument a1 ->
-        UpdateOffline.handleRecoverConflictAsNewDocument env a1
-    ConflictRecoveredAsNew a1 a2 a3 ->
-        UpdateOffline.handleConflictRecoveredAsNew env a1 a2 a3
-    DismissSyncConflict a1 ->
-        UpdateOffline.handleDismissSyncConflict env a1
-    DraftCenterMergeAct (DraftCenterOpenDocument a1) -> do
-        UpdateOffline.handleCloseDraftCenter
-        UpdateDocs.handleRequestOpenDocument env a1
-    DraftCenterMergeAct sub ->
-        UpdateOffline.handleDraftCenterMergeAction env sub
-    ExpandPreviewBlocks a1 ->
-        UpdateEditor.handleExpandPreviewBlocks a1
-    AccountSettingsAct sub ->
-        UpdateAuth.handleAccountSettingsAction env sub
     TabBecameVisible ->
         UpdateAuth.handleTabBecameVisible env
     TabBecameHidden ->
         UpdateAuth.handleTabBecameHidden env
-    ServerUserPreferencesLoaded a1 a2 a3 ->
-        UpdatePrefs.handleServerUserPreferencesLoaded env a1 a2 a3
-    ServerUserPreferencesSaved a1 a2 a3 a4 ->
-        UpdatePrefs.handleServerUserPreferencesSaved env a1 a2 a3 a4
-    ServerCursorPositionsLoaded a1 a2 a3 ->
-        UpdatePrefs.handleServerCursorPositionsLoaded env a1 a2 a3
-    ServerCursorPositionsSaved a1 a2 a3 a4 ->
-        UpdatePrefs.handleServerCursorPositionsSaved env a1 a2 a3 a4
-    WorkspaceBootstrapLoaded a1 a2 a3 a4 a5 a6 a7 a8 ->
-        handleWorkspaceBootstrapLoaded env a1 a2 a3 a4 a5 a6 a7 a8
-    TriggerSyncPreferencesNow ->
-        UpdatePrefs.handleTriggerSyncPreferencesNow env
-    BootCachedAuthScrubChecked a1 a2 a3 ->
-        UpdateAuth.handleBootCachedAuthScrubChecked env a1 a2 a3
     PwaStandaloneDetected a1 ->
         UpdateAuth.handlePwaStandaloneDetected a1
     PwaRestoreTargetLoaded a1 a2 ->
         UpdateAuth.handlePwaRestoreTargetLoaded env a1 a2
+    BootCachedAuthScrubChecked a1 a2 a3 ->
+        UpdateAuth.handleBootCachedAuthScrubChecked env a1 a2 a3
     SwrBootProbeLoaded a1 a2 a3 a4 ->
         UpdateSwr.handleSwrBootProbeLoaded env a1 a2 a3 a4
     SwrDocumentRevalidated a1 a2 a3 ->
@@ -1710,74 +1346,16 @@ updateClientCore env action = case action of
         UpdateAuth.handleLogoutProtectedDataChecked env a1 a2
     BackgroundProtectedDataChecked a1 a2 ->
         UpdateNav.handleBackgroundProtectedDataChecked env a1 a2
-    WikiLinkLookupLoaded a1 a2 a3 a4 ->
-        UpdateDocs.handleWikiLinkLookupLoaded env a1 a2 a3 a4
-    CursorPositionTimestamped a1 a2 a3 a4 a5 a6 ->
-        UpdatePrefs.handleCursorPositionTimestamped a1 a2 a3 a4 a5 a6
-    VisibilityAuthChecked a1 a2 ->
-        UpdateAuth.handleVisibilityAuthChecked env a1 a2
-    DismissError ->
-        UpdateDisplay.handleDismissError
-    DismissNotice ->
-        UpdateDisplay.handleDismissNotice
-    NoticeAutoDismissExpired a1 ->
-        UpdateDisplay.handleNoticeAutoDismissExpired a1
-    PauseNoticeAutoDismiss ->
-        UpdateDisplay.handlePauseNoticeAutoDismiss
-    ResumeNoticeAutoDismiss ->
-        UpdateDisplay.handleResumeNoticeAutoDismiss
-    VersionInfoAct sub ->
-        UpdateDisplay.handleVersionInfoAction env sub
-    ToggleStatsPopover ->
-        UpdateEditor.handleToggleStatsPopover
-    CloseStatsPopover ->
-        UpdateEditor.handleCloseStatsPopover
-    UpdateWritingGoalInput a1 ->
-        UpdateEditor.handleUpdateWritingGoalInput a1
-    ApplyWritingGoal ->
-        UpdateEditor.handleApplyWritingGoal env
-    SetWritingGoalPreset a1 ->
-        UpdateEditor.handleSetWritingGoalPreset env a1
-    ClearWritingGoal ->
-        UpdateEditor.handleClearWritingGoal env
-    MacroAct sub ->
-        UpdateEditor.handleMacroAction env sub
-    ShortcutsJsonExported a1 a2 ->
-        UpdateEditor.handleShortcutsJsonExported env a1 a2
-    ShortcutsJsonFilePicked a1 a2 ->
-        UpdateEditor.handleShortcutsJsonFilePicked env a1 a2
-    TemplateAct a1 ->
-        UpdateTemplates.handleTemplateAction env a1
-    TemplatePreviewTimeLoaded a1 a2 ->
-        UpdateTemplates.handleTemplatePreviewTimeLoaded a1 a2
-    TemplatesLoaded a1 a2 a3 ->
-        UpdateTemplates.handleTemplatesLoaded env a1 a2 a3
-    TemplateSaved a1 a2 a3 ->
-        UpdateTemplates.handleTemplateSaved env a1 a2 a3
-    TemplateDeleted a1 a2 a3 ->
-        UpdateTemplates.handleTemplateDeleted env a1 a2 a3
-    TemplateDocReadyToCreate a1 a2 ->
-        UpdateTemplates.handleTemplateDocReadyToCreate env a1 a2
-    SetIdleAutoSaveInterval a1 ->
-        UpdateDisplay.handleSetIdleAutoSaveInterval env a1
-    IdleAutoSaveTimerFired a1 a2 a3 ->
-        UpdateDisplay.handleIdleAutoSaveTimerFired env a1 a2 a3
-    ShareAct a1 ->
-        UpdateShare.handleShareAction env a1
-  where
-    dispatch :: UpdateEditor.UpdateDispatch
-    dispatch = UpdateEditor.UpdateDispatch
-        { runAction     = updateClient env
-        , runActionCore = updateClientCore env
-        }
+    WorkspaceBootstrapLoaded a1 a2 a3 a4 a5 a6 a7 a8 ->
+        handleWorkspaceBootstrapLoaded env a1 a2 a3 a4 a5 a6 a7 a8
 
 -- | @GET /api/workspace/bootstrap@ の統合応答を受信し、要求した各セクションを既存の個別ハンドラへ
 -- 同期反映する (M77 RF-API-04)。旧サーバ (404) のみ個別 API 呼び出しへフォールバックする。
 handleWorkspaceBootstrapLoaded ::
        ClientEnv
-    -> Int
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocsListTag
+    -> ReqSeq TemplatesFetchTag
     -> UserId
     -> DocumentStatusFilter
     -> Set BootstrapSection
@@ -1841,9 +1419,9 @@ handleWorkspaceBootstrapLoaded env authSeq listSeq tplSeq uid statusFilter reque
 
 fallbackLegacyBootstrapRequests ::
        ClientEnv
-    -> Int
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocsListTag
+    -> ReqSeq TemplatesFetchTag
     -> UserId
     -> DocumentStatusFilter
     -> Set BootstrapSection
@@ -1855,19 +1433,19 @@ fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter sect
                 query = case defaultDocumentListQuery of
                     DocumentListQuery _ tf ff fmt pin srch srt lim off ->
                         DocumentListQuery statusFilter tf ff fmt pin srch srt lim off
-            in  DocumentsLoaded authSeq listSeq <$> listDocuments api query
+            in  DocumentsAct . DocumentsLoaded authSeq listSeq <$> listDocuments api query
     when (Set.member BootstrapTags sections) $
         UpdateCore.withAuthedApi env $ \ api ->
-            TagsLoaded authSeq statusFilter <$> listTagsWithStatus api statusFilter
+            DocumentsAct . TagsLoaded authSeq statusFilter <$> listTagsWithStatus api statusFilter
     when (Set.member BootstrapFolders sections) $
         UpdateCore.withAuthedApi env $ \ api ->
-            FoldersLoaded authSeq statusFilter <$> listFoldersWithStatus api statusFilter
+            DocumentsAct . FoldersLoaded authSeq statusFilter <$> listFoldersWithStatus api statusFilter
     when (Set.member BootstrapTemplates sections) $
-        UpdateCore.withAuthedApi env (fmap (TemplatesLoaded authSeq tplSeq) . listTemplates)
+        UpdateCore.withAuthedApi env (fmap (TemplateAct . TemplatesLoaded authSeq tplSeq) . listTemplates)
     when (Set.member BootstrapPreferences sections) $
-        UpdateCore.withAuthedApi env (fmap (ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
+        UpdateCore.withAuthedApi env (fmap (PrefsSyncAct . ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
     when (Set.member BootstrapCursors sections) $
-        UpdateCore.withAuthedApi env (fmap (ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
+        UpdateCore.withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
     when (Set.member BootstrapStorageUsage sections) $
         UpdateCore.withAuthedApi env $ \ api -> do
             ts <- env.getCurrentUtcTime
@@ -1875,9 +1453,9 @@ fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter sect
 
 dispatchBootstrapError ::
        ClientEnv
-    -> Int
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocsListTag
+    -> ReqSeq TemplatesFetchTag
     -> UserId
     -> DocumentStatusFilter
     -> Set BootstrapSection
@@ -1908,40 +1486,40 @@ mkClientComponent ::
     -> App ClientState ClientAction
 mkClientComponent env renderView =
     (component (initialClientStateWithBase env.router.appBasePath env.extensions) (updateClient env) (\ st -> renderView (resolveStateMessages st) st))
-        { mount = Just Initialize
+        { mount = Just (LifecycleAct Initialize)
         , subs  =
-            [ editorEventsSub EditorEventReceived
-            , draftStorageEventsSub DraftStorageEventReceived
-            , networkStatusSub NetworkStatusChanged
-            , tabSyncEventsSub TabEventReceived
-            , tabVisibleSub TabBecameVisible
-            , tabHiddenSub TabBecameHidden
-            , viewportNarrowSub ViewportNarrowChanged
-            , viewportCompactSub ViewportCompactChanged
-            , coarsePointerSub CoarsePointerChanged
-            , popStateSub BrowserPopState
-            , Ffi.noticeEventsSub NoticeAutoDismissExpired
-            , fileDropSub FileDropped
+            [ editorEventsSub (EditorAct . EditorEventReceived)
+            , draftStorageEventsSub (OfflineSyncAct . DraftStorageEventReceived)
+            , networkStatusSub (OfflineSyncAct . NetworkStatusChanged)
+            , tabSyncEventsSub (OfflineSyncAct . TabEventReceived)
+            , tabVisibleSub (LifecycleAct TabBecameVisible)
+            , tabHiddenSub (LifecycleAct TabBecameHidden)
+            , viewportNarrowSub (LifecycleAct . ViewportNarrowChanged)
+            , viewportCompactSub (LifecycleAct . ViewportCompactChanged)
+            , coarsePointerSub (LifecycleAct . CoarsePointerChanged)
+            , popStateSub (LifecycleAct . BrowserPopState)
+            , Ffi.noticeEventsSub (DisplayAct . NoticeAutoDismissExpired . mkReqSeq)
+            , fileDropSub (BackupZipAct . FileDropped)
             ]
         }
 
 -- | オプトインのアイドル自動保存タイマーをリセット・再予約すべき編集系アクションか判定する (M68 Phase 2)。
 isIdleAutoSaveResetAction :: ClientAction -> Bool
-isIdleAutoSaveResetAction (EditorEventReceived EvtBodyChanged{}) = True
-isIdleAutoSaveResetAction (EditorEventReceived EvtBodyDirty{})   = True
-isIdleAutoSaveResetAction UpdateDraftTitle{}                     = True
-isIdleAutoSaveResetAction UpdateDraftFormat{}                    = True
-isIdleAutoSaveResetAction UpdateDraftFolder{}                    = True
-isIdleAutoSaveResetAction SelectDraftFolderSuggestion{}          = True
-isIdleAutoSaveResetAction UpdateDraftTags{}                      = True
-isIdleAutoSaveResetAction ToggleDraftTagSuggestion{}             = True
-isIdleAutoSaveResetAction TogglePreviewTaskCheckbox{}            = True
-isIdleAutoSaveResetAction RunExtensionCommand{}                  = True
-isIdleAutoSaveResetAction ConfirmExtensionParamPrompt            = True
-isIdleAutoSaveResetAction ApplyDiagnosticQuickFix{}              = True
-isIdleAutoSaveResetAction ApplyAllDiagnosticQuickFixes           = True
-isIdleAutoSaveResetAction ApplyStaleDraft                        = True
-isIdleAutoSaveResetAction _                                      = False
+isIdleAutoSaveResetAction (EditorAct (EditorEventReceived EvtBodyChanged{})) = True
+isIdleAutoSaveResetAction (EditorAct (EditorEventReceived EvtBodyDirty{}))   = True
+isIdleAutoSaveResetAction (DocumentsAct UpdateDraftTitle{})                  = True
+isIdleAutoSaveResetAction (DocumentsAct UpdateDraftFormat{})                 = True
+isIdleAutoSaveResetAction (DocumentsAct UpdateDraftFolder{})                 = True
+isIdleAutoSaveResetAction (DocumentsAct SelectDraftFolderSuggestion{})       = True
+isIdleAutoSaveResetAction (DocumentsAct UpdateDraftTags{})                   = True
+isIdleAutoSaveResetAction (DocumentsAct ToggleDraftTagSuggestion{})          = True
+isIdleAutoSaveResetAction (EditorAct TogglePreviewTaskCheckbox{})            = True
+isIdleAutoSaveResetAction (ExtensionAct RunExtensionCommand{})               = True
+isIdleAutoSaveResetAction (ExtensionAct ConfirmExtensionParamPrompt)         = True
+isIdleAutoSaveResetAction (ExtensionAct ApplyDiagnosticQuickFix{})           = True
+isIdleAutoSaveResetAction (ExtensionAct ApplyAllDiagnosticQuickFixes)        = True
+isIdleAutoSaveResetAction (OfflineSyncAct ApplyStaleDraft)                   = True
+isIdleAutoSaveResetAction _                                                  = False
 
 -- | 'ClientState.statusNotice' の遷移に応じて自動消去トーストタイマーを同期する。
 syncNoticeTimerForTransition ::

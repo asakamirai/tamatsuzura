@@ -23,12 +23,17 @@ import qualified Miso.Html.Element              as H
 import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import           Miso.String                    (ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    , DisplayAction(..)
+    )
+import           TamaTsuzura.Client.State
     ( AuthState(..)
-    , ClientAction(..)
     , ClientState(..)
     , MobilePane(..)
-    , shouldRenderListPane
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( shouldRenderListPane
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
@@ -81,7 +86,7 @@ viewClient msgs state = case state.publicShareView of
                     , HP.title_ (ms msgs.editorToolsUi.actionExitZenModeAria)
                     , textProp "data-zen-exit" "true"
                     , textProp "data-keep-editor-focus" "true"
-                    , HE.onClick ExitZenMode
+                    , HE.onClick (DisplayAct ExitZenMode)
                     ]
                     (viewAdaptiveLabel msgs.editorToolsUi.actionExitZenMode msgs.editorToolsUi.actionExitZenModeCompact)
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []

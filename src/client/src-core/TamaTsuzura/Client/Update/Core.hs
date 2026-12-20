@@ -33,6 +33,7 @@ module TamaTsuzura.Client.Update.Core
     , abortPendingNavHandle
     , withAuthedApi
     , guardAuthResponse
+    , guardProfileAuthResponse
     , isOfflineLogoutContext
     , closeVersionInfoState
     , closeVersionInfoIfIdle
@@ -82,6 +83,7 @@ module TamaTsuzura.Client.Update.Core
     , schedulePostOpenIdleHydration
     , loadDocLocalBootstrapWithFallback
     , checkProtectedLocalDataWithFallback
+    , formatPrefsPickError
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -141,11 +143,9 @@ import           TamaTsuzura.Client.EditorBridge
     , PendingEditorBody(..)
     , computeTextStats
     )
-import           TamaTsuzura.Client.Ffi
-    ( discardBootPrefetch
-    )
 import           TamaTsuzura.Client.FileTransfer
-    ( FileTransferClient(..)
+    ( FileImportError(..)
+    , FileTransferClient(..)
     )
 import           TamaTsuzura.Client.FolderTree
     ( buildDuplicateDocumentRequest
@@ -154,7 +154,9 @@ import           TamaTsuzura.Client.FolderTree
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
     , OrganizeUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , UiMessages(..)
+    , formatFileImportError
     , formatValidationError
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -256,7 +258,29 @@ import           TamaTsuzura.Client.Action
     , ClientAction(..)
     , DraftCenterMergeAction(..)
     , RevisionDiffAction(..)
+    , ShareAction(..)
     , VersionInfoAction(..)
+    , AuthAction(..)
+    , DocumentsAction(..)
+    , LifecycleAction(..)
+    , OfflineSyncAction(..)
+    , PrefsSyncAction(..)
+    , TemplateAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( BacklinksTag
+    , DocRefreshTag
+    , DocsListTag
+    , PublicShareFetchTag
+    , ReqSeq
+    , RevisionListTag
+    , SessionSeq
+    , SessionsFetchTag
+    , SyncRetryTag
+    , TemplatesFetchTag
+    , VersionFetchTag
+    , initialReqSeq
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applySessionExpired
@@ -298,13 +322,24 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , BacklinksState(..)
     , PublicShareViewState(..)
-    , ShareAction(..)
     , initialPublicShareViewState
     , notFoundPublicShareViewState
     , resetDocumentShareModalState
     , ClientState(..)
+    , ActiveBatchJob(..)
+    , BulkExportOfflineJob(..)
+    , BulkExportOfflineStage(..)
+    , BulkExportOnlineJob(..)
+    , BulkExportOnlineStage(..)
     , BulkExportState(..)
     , BulkTrashState(..)
+    , MultiImportJobState(..)
+    , RestoreJobState(..)
+    , RestoreSource(..)
+    , ZipExportOfflineJob(..)
+    , ZipExportOfflineStage(..)
+    , ZipExportOnlineJob(..)
+    , ZipExportOnlineStage(..)
     , PrefsSyncState(..)
     , RoutingState(..)
     , WorkspaceLoadState(..)
@@ -388,10 +423,10 @@ triggerRevalidateOfflineAuth env isManual = do
     st <- get
     case st.authState of
         AuthOfflineCached{} | not st.isRevalidatingAuth && not (isSwrPending st) -> do
-            let seqNo :: Int
+            let seqNo :: SessionSeq
                 seqNo = st.authSessionSeq
             modify (\ s -> s { isRevalidatingAuth = True })
-            io (AuthSessionRevalidated seqNo isManual <$> getCurrentUser env.apiClient)
+            io (AuthAct . AuthSessionRevalidated seqNo isManual <$> getCurrentUser env.apiClient)
         _ -> pure ()
 
 -- | オフライン時にローカル一時 ID (@local-*@) を採番して新規文書を未同期キューとキャッシュへ作成する。
@@ -427,7 +462,7 @@ createLocalOfflineDocumentFromRequest env initialReq = do
     case currentUserId st of
         Nothing -> pure ()
         Just uid -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
                 nextLocalSeq :: Int
@@ -442,7 +477,7 @@ createLocalOfflineDocumentFromRequest env initialReq = do
                 now <- env.getCurrentUtcTime
                 case mkLocalDocumentId now nextLocalSeq of
                     Left vErr ->
-                        pure (DocumentCreated authSeq (Left (ClientValidationError vErr)))
+                        pure (DocumentsAct (DocumentCreated authSeq (Left (ClientValidationError vErr))))
                     Right localId ->
                         let localDoc :: Document
                             localDoc = Document
@@ -478,18 +513,18 @@ createLocalOfflineDocumentFromRequest env initialReq = do
                                 , revisionNote  = initialReq.revisionNote
                                 , snapshotLabel = initialReq.snapshotLabel
                                 }
-                        in  pure (LocalDocumentCreated authSeq localDoc pendingItem)
+                        in  pure (DocumentsAct (LocalDocumentCreated authSeq localDoc pendingItem))
 
 -- | サーバから文書テンプレート一覧 (@GET /api/templates@) を取得する (M66 Phase 3)。
 loadUserTemplatesFromServer :: ClientEnv -> Effect () () ClientState ClientAction
 loadUserTemplatesFromServer env = do
     st <- get
     when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not st.isLoggingOut) $ do
-        let authSeq :: Int
+        let authSeq :: SessionSeq
             authSeq = st.authSessionSeq
 
-            nextTplSeq :: Int
-            nextTplSeq = st.templateModal.tplRequestSeq + 1
+            nextTplSeq :: ReqSeq TemplatesFetchTag
+            nextTplSeq = nextReqSeq st.templateModal.tplRequestSeq
         modify $ \ s -> s
             { templateModal = s.templateModal
                 { tplLoading    = True
@@ -497,14 +532,14 @@ loadUserTemplatesFromServer env = do
                 }
             , workspaceLoad = s.workspaceLoad { templatesRequested = True }
             }
-        withAuthedApi env (fmap (TemplatesLoaded authSeq nextTplSeq) . listTemplates)
+        withAuthedApi env (fmap (TemplateAct . TemplatesLoaded authSeq nextTplSeq) . listTemplates)
 
 -- | 指定テンプレートへ現在時刻で変数展開を行い、新規文書作成リクエストを確定する (M66 Phase 3)。
 executeCreateFromTemplate :: ClientEnv -> DocumentTemplate -> Text -> Effect () () ClientState ClientAction
 executeCreateFromTemplate env tpl customTitle = do
     st <- get
     when (isJust (currentUserProfile st) && not (isSwrPending st) && not st.isCreatingDocument && not st.isImportingDocument) $ do
-        let authSeq :: Int
+        let authSeq :: SessionSeq
             authSeq = st.authSessionSeq
 
             baseReq :: CreateDocumentRequest
@@ -515,8 +550,8 @@ executeCreateFromTemplate env tpl customTitle = do
         io $ do
             now <- env.getCurrentUtcTime
             pure $ case applyTemplateToCreateRequest tzOffset now customTitle baseReq.folder baseReq.tags tpl of
-                Left vErr       -> DocumentCreated authSeq (Left (ClientValidationError vErr))
-                Right createReq -> TemplateDocReadyToCreate authSeq createReq
+                Left vErr       -> DocumentsAct (DocumentCreated authSeq (Left (ClientValidationError vErr)))
+                Right createReq -> TemplateAct (TemplateDocReadyToCreate authSeq createReq)
 
 -- | 選択中の過去リビジョン詳細から新しい文書をフォーク作成する (M68 Phase 1)。
 -- 未保存変更確認モーダル（保存して進む／破棄して進む）経由でも安全に実行される。
@@ -634,7 +669,7 @@ executeDuplicateDocument env targetId = do
                                                     , lastError        = Nothing
                                                     , statusNotice     = Nothing
                                                     }
-                                                withAuthedApi env (\ api -> DocumentDuplicated st.authSessionSeq <$> createDocument api session.csrfToken createReq)
+                                                withAuthedApi env (\ api -> DocumentsAct . DocumentDuplicated st.authSessionSeq <$> createDocument api session.csrfToken createReq)
                                 Nothing
                                     | isLocalDocumentId targetId ->
                                         duplicateDocumentOffline env uid targetId
@@ -644,7 +679,7 @@ executeDuplicateDocument env targetId = do
                                             , lastError        = Nothing
                                             , statusNotice     = Nothing
                                             }
-                                        withAuthedApi env (\ api -> DuplicateSourceLoaded st.authSessionSeq targetId <$> getDocument api targetId)
+                                        withAuthedApi env (\ api -> DocumentsAct . DuplicateSourceLoaded st.authSessionSeq targetId <$> getDocument api targetId)
                 _ -> duplicateDocumentOffline env uid targetId
 
 -- | オフライン時にキャッシュ／未同期保存から元文書を取得してローカル複製フローを開始する。
@@ -676,7 +711,7 @@ duplicateDocumentOffline env uid targetId = do
                 , lastError        = Nothing
                 , statusNotice     = Nothing
                 }
-            io (OfflineDuplicateSourceLoaded st.authSessionSeq targetId <$> env.offlineStore.getCachedDocument uid targetId)
+            io (DocumentsAct . OfflineDuplicateSourceLoaded st.authSessionSeq targetId <$> env.offlineStore.getCachedDocument uid targetId)
 
 -- | 元文書から複製用ペイロードを生成し、オフライン新規文書としてローカル作成する。
 createLocalDuplicateFromDoc :: ClientEnv -> UserId -> Document -> Effect () () ClientState ClientAction
@@ -689,7 +724,7 @@ createLocalDuplicateFromDoc env uid sourceDoc = do
                 , lastError        = Just (formatValidationError env.messages vErr)
                 }
         Right createReq -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
                 nextLocalSeq :: Int
@@ -704,7 +739,7 @@ createLocalDuplicateFromDoc env uid sourceDoc = do
                 now <- env.getCurrentUtcTime
                 case mkLocalDocumentId now nextLocalSeq of
                     Left vErr ->
-                        pure (DocumentDuplicated authSeq (Left (ClientValidationError vErr)))
+                        pure (DocumentsAct (DocumentDuplicated authSeq (Left (ClientValidationError vErr))))
                     Right localId ->
                         let localDoc :: Document
                             localDoc = Document
@@ -740,7 +775,7 @@ createLocalDuplicateFromDoc env uid sourceDoc = do
                                 , revisionNote  = createReq.revisionNote
                                 , snapshotLabel = createReq.snapshotLabel
                                 }
-                        in  pure (LocalDocumentDuplicated authSeq localDoc pendingItem)
+                        in  pure (DocumentsAct (LocalDocumentDuplicated authSeq localDoc pendingItem))
 
 -- | 現在の表示設定（テーマ・文字サイズ・行間・幅・折り返し・不可視文字等）を DOM と CodeMirror へ即時反映する。
 syncDisplaySettingsToDomAndEditor :: ClientEnv -> Effect () () ClientState ClientAction
@@ -789,16 +824,16 @@ triggerRefreshWorkspace env = do
             Left vErr ->
                 modify (\ s -> s { lastError = Just (formatValidationError env.messages vErr) })
             Right listQuery -> do
-                let authSeq :: Int
+                let authSeq :: SessionSeq
                     authSeq = st.authSessionSeq
 
-                    nextSeq :: Int
-                    nextSeq = st.listRequestSeq + 1
+                    nextSeq :: ReqSeq DocsListTag
+                    nextSeq = nextReqSeq st.listRequestSeq
                 modify $ \ s -> s
                     { connectionStatus       = ConnChecking
                     , listRequestSeq         = nextSeq
                     , syncRetryAttempt       = 0
-                    , syncRetrySeq           = s.syncRetrySeq + 1
+                    , syncRetrySeq           = nextReqSeq s.syncRetrySeq
                     , isLoadingDocuments     = True
                     , isLoadingMoreDocuments = False
                     , workspaceLoad          = s.workspaceLoad
@@ -808,10 +843,10 @@ triggerRefreshWorkspace env = do
                         }
                     , lastError              = Nothing
                     }
-                io (HealthChecked <$> fetchHealth env.apiClient)
-                withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
-                withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
-                withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
+                io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
+                withAuthedApi env (\ api -> DocumentsAct . DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
+                withAuthedApi env (\ api -> DocumentsAct . TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
+                withAuthedApi env (\ api -> DocumentsAct . FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
                 loadUserTemplatesFromServer env
                 refreshSelectedDocumentIfClean env
 
@@ -835,10 +870,10 @@ refreshSelectedDocumentIfClean env = do
                 && isNothing st.restoringRevisionDoc
                 && isNothing st.conflictMerge
                 && st.syncingDocId /= Just doc.id -> do
-                let nextRefreshSeq :: Int
-                    nextRefreshSeq = st.selectedRefreshSeq + 1
+                let nextRefreshSeq :: ReqSeq DocRefreshTag
+                    nextRefreshSeq = nextReqSeq st.selectedRefreshSeq
                 modify (\ s -> s { selectedRefreshSeq = nextRefreshSeq })
-                withAuthedApi env (\ api -> SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
+                withAuthedApi env (\ api -> DocumentsAct . SelectedDocumentRefreshed st.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
         _ -> pure ()
 
 -- | 現在のステータスフィルタに合わせてタグ一覧とフォルダ一覧をサーバから再取得する。
@@ -848,14 +883,14 @@ reloadTagsAndFolders env = do
     let targetStatus :: DocumentStatusFilter
         targetStatus = st.filterState.status
     modify (\ s -> s { workspaceLoad = s.workspaceLoad { tagsFoldersRequested = True } })
-    withAuthedApi env (\ api -> TagsLoaded st.authSessionSeq targetStatus <$> listTagsWithStatus api targetStatus)
-    withAuthedApi env (\ api -> FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
+    withAuthedApi env (\ api -> DocumentsAct . TagsLoaded st.authSessionSeq targetStatus <$> listTagsWithStatus api targetStatus)
+    withAuthedApi env (\ api -> DocumentsAct . FoldersLoaded st.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
 -- | 現在のフィルタ・ソート条件で文書一覧を先頭ページから再取得する（オフライン時はキャッシュ検索へ切替）。
 -- 再取得開始時に進行中の検索入力デバウンス世代を進めることで、他フィルタ操作直後の二重リロードを防ぐ。
 reloadDocumentsForCurrentFilter :: ClientEnv -> Effect () () ClientState ClientAction
 reloadDocumentsForCurrentFilter env = do
-    modify (\ s -> s { listSearchDebounceSeq = s.listSearchDebounceSeq + 1 })
+    modify (\ s -> s { listSearchDebounceSeq = nextReqSeq s.listSearchDebounceSeq })
     st <- get
     case (currentAuthSession st, currentUserId st) of
         (_, Nothing) -> pure ()
@@ -868,11 +903,11 @@ reloadDocumentsForCurrentFilter env = do
                 Left vErr ->
                     modify (\ s -> s { pendingNavAfterSave = Nothing, savedSearch = s.savedSearch { pendingSearchJump = Nothing }, lastError = Just (formatValidationError env.messages vErr) })
                 Right listQuery -> do
-                    let authSeq :: Int
+                    let authSeq :: SessionSeq
                         authSeq = st.authSessionSeq
 
-                        nextSeq :: Int
-                        nextSeq = st.listRequestSeq + 1
+                        nextSeq :: ReqSeq DocsListTag
+                        nextSeq = nextReqSeq st.listRequestSeq
                     modify $ \ s -> s
                         { listRequestSeq         = nextSeq
                         , isLoadingDocuments     = True
@@ -880,12 +915,12 @@ reloadDocumentsForCurrentFilter env = do
                         , workspaceLoad          = s.workspaceLoad { listDataRequested = True }
                         , lastError              = if isStickyRouteError env.messages s.lastError then s.lastError else Nothing
                         }
-                    withAuthedApi env (\ api -> DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
   where
     applyLocalCachedList :: UserId -> ClientState -> Effect () () ClientState ClientAction
     applyLocalCachedList uid st = do
-        let nextSeq :: Int
-            nextSeq = st.listRequestSeq + 1
+        let nextSeq :: ReqSeq DocsListTag
+            nextSeq = nextReqSeq st.listRequestSeq
 
             cachedSummaries :: [DocumentSummary]
             cachedSummaries = filterOfflineSummariesForState uid st
@@ -919,7 +954,7 @@ reloadDocumentsForCurrentFilter env = do
             , lastError              = if isStickyRouteError env.messages s.lastError then s.lastError else Nothing
             }
         unless (Txt.null searchQuery) $
-            io (OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid searchQuery)
+            io (OfflineSyncAct . OfflineBodySearchFinished st.authSessionSeq nextSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid searchQuery)
 
 -- | 保留中の 'PendingNavigation' に含まれる JS マルチファイルインポートセッションハンドルがあれば解放する。
 abortPendingNavHandle :: ClientEnv -> Maybe PendingNavigation -> Effect () () ClientState ClientAction
@@ -933,6 +968,30 @@ abortAllTransferHandles env st = do
     maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) st.backupZip.zipExportHandle
     maybe (pure ()) (io_ . env.fileTransfer.abortZipImport . (.zipHandle)) st.backupZip.parsedZipArchive
     maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) st.multiImport.multiImportHandle
+    case st.activeBatchJob of
+        Just (JobBulkExportOnline job) -> case job.beoStage of
+            BulkOnlineStreaming h _ _               | Just h /= st.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineBatchFetching h _ _ _         | Just h /= st.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineLoadingRevs h _ _ _ _         | Just h /= st.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineLoadingRevDetails h _ _ _ _ _ | Just h /= st.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            _ -> pure ()
+        Just (JobBulkExportOffline job) -> case job.befStage of
+            BulkOfflineStreaming h _ _ _ | Just h /= st.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            _ -> pure ()
+        Just (JobZipExportOnline job) -> case job.zeoStage of
+            ZipOnlineStreaming h _ _ _       | Just h /= st.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            ZipOnlineBatchFetching h _ _ _ _ | Just h /= st.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            _ -> pure ()
+        Just (JobZipExportOffline job) -> case job.zefStage of
+            ZipOfflineStreaming h _ _ _ _ | Just h /= st.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            _ -> pure ()
+        Just (JobRestore job) -> case job.rjSource of
+            RestoreSourceZip h _ _ | Just h /= fmap (.zipHandle) st.backupZip.parsedZipArchive -> io_ (env.fileTransfer.abortZipImport h)
+            _ -> pure ()
+        Just (JobMultiImport job)
+            | Just job.handle /= st.multiImport.multiImportHandle ->
+                io_ (env.fileTransfer.abortImportSession job.handle)
+        _ -> pure ()
     maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (st.pendingNavigation >>= extractPendingNavImportHandle)
     maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (st.pendingNavAfterSave >>= extractPendingNavImportHandle . snd)
 
@@ -980,7 +1039,7 @@ handleSessionExpired env = do
                 env.offlineStore.deleteCachedAuthProfile
                 env.offlineStore.clearUserCachedDocs uid
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
-                discardBootPrefetch
+                env.discardBootPrefetch
                 clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
@@ -995,7 +1054,7 @@ handleSessionExpired env = do
                 env.offlineStore.deleteCachedAuthProfile
                 for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
-                discardBootPrefetch
+                env.discardBootPrefetch
                 clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
@@ -1029,7 +1088,7 @@ handleAuthUserMismatch env = do
         env.draftStorage.setActiveDraftContext Nothing
         env.offlineStore.setActiveCursorContext Nothing
         env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
-        discardBootPrefetch
+        env.discardBootPrefetch
         clearApiClientEtagCache env.apiClient
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -1052,7 +1111,7 @@ withAuthedApi env runCall = do
 -- | API 応答のセッション世代一致・401 失効・ユーザー不一致を共通検査し、有効な応答のみ後続処理へ渡す。
 guardAuthResponse ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError a
     -> Effect () () ClientState ClientAction
     -> Effect () () ClientState ClientAction
@@ -1065,6 +1124,21 @@ guardAuthResponse env seqNo eRes onAuthorized = do
                 Left err | isAuthMismatchError err -> handleAuthUserMismatch env
                 _                                  -> onAuthorized
         _ -> pure ()
+
+-- | オンライン認証済み・オフラインキャッシュ認証の双方で受け取る応答のセッション世代一致・401 失効・ユーザー不一致を共通検査する。
+guardProfileAuthResponse ::
+       ClientEnv
+    -> SessionSeq
+    -> Either ApiClientError a
+    -> Effect () () ClientState ClientAction
+    -> Effect () () ClientState ClientAction
+guardProfileAuthResponse env seqNo eRes onAuthorized = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $
+        case eRes of
+            Left err | isAuthMismatchError err                               -> handleAuthUserMismatch env
+            Left err | isUnauthorizedError err && isJust (currentAuthSession st) -> handleSessionExpired env
+            _                                                                -> onAuthorized
 
 -- | 現在のログアウト要求がオフライン状態またはオフラインキャッシュ認証下で行われたかを判定する。
 isOfflineLogoutContext :: ClientState -> Bool
@@ -1080,7 +1154,7 @@ closeVersionInfoState vi = vi
     { isCheckingSw           = False
     , confirmingCacheRebuild = False
     , isRebuildingCache      = False
-    , fetchSeq               = vi.fetchSeq + 1
+    , fetchSeq               = nextReqSeq vi.fetchSeq
     }
 
 -- | キャッシュ再構築処理が進行中でない場合のみバージョン情報タブ状態をリセットする。
@@ -1123,7 +1197,7 @@ openOrSwitchSettingsTab env targetTab = do
         when leavingAccount $
             modify $ \ s -> s
                 { accountSettings = emptyAccountSettingsState
-                    { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
+                    { sessionsFetchSeq = nextReqSeq s.accountSettings.sessionsFetchSeq
                     }
                 }
         when leavingAbout $
@@ -1146,11 +1220,11 @@ openOrSwitchSettingsTab env targetTab = do
             SettingsTabAccount -> do
                 stNow <- get
                 for_ (currentUserProfile stNow) $ \ userProf -> do
-                    let seqNo :: Int
+                    let seqNo :: SessionSeq
                         seqNo = stNow.authSessionSeq
 
-                        nextFetchSeq :: Int
-                        nextFetchSeq = stNow.accountSettings.sessionsFetchSeq + 1
+                        nextFetchSeq :: ReqSeq SessionsFetchTag
+                        nextFetchSeq = nextReqSeq stNow.accountSettings.sessionsFetchSeq
 
                         uid :: UserId
                         uid = userProf.id
@@ -1175,8 +1249,8 @@ openOrSwitchSettingsTab env targetTab = do
                     io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
             SettingsTabAbout -> do
                 stNow <- get
-                let nextFetchSeq :: Int
-                    nextFetchSeq = stNow.versionInfo.fetchSeq + 1
+                let nextFetchSeq :: ReqSeq VersionFetchTag
+                    nextFetchSeq = nextReqSeq stNow.versionInfo.fetchSeq
 
                     initialServerState :: ServerVersionLoadState
                     initialServerState = determineServerVersionState stNow
@@ -1308,7 +1382,7 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
             env.offlineStore.clearUserOfflineData
             mPrevUid
         env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
-        discardBootPrefetch
+        env.discardBootPrefetch
         clearApiClientEtagCache env.apiClient
         env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
         env.sendEditorCmd CmdResetEditor
@@ -1335,7 +1409,7 @@ executeLogout env = do
                             , lastError    = Nothing
                             , statusNotice = Nothing
                             }
-                        withAuthedApi env (\ api -> LoggedOut st.authSessionSeq <$> logoutUser api session.csrfToken)
+                        withAuthedApi env (\ api -> AuthAct . LoggedOut st.authSessionSeq <$> logoutUser api session.csrfToken)
         AuthOfflineCached{}
             | not st.isLoggingOut ->
                 modify (\ s -> s { pendingNavigation = Just NavLogout })
@@ -1466,7 +1540,7 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                                                 , revisionNote  = mNote <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.revisionNote))
                                                 , snapshotLabel = mLabel <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.snapshotLabel))
                                                 }
-                                        in  withAuthedApi env (\ api -> DocumentSaved stAfterHooks.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
+                                        in  withAuthedApi env (\ api -> DocumentsAct . DocumentSaved stAfterHooks.authSessionSeq doc.id <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText doc.id)) createReq)
                                     else
                                         let expectedRev :: RevisionNumber
                                             expectedRev = case Map.lookup doc.id stAfterHooks.pendingSaves of
@@ -1491,7 +1565,7 @@ triggerSaveCurrentDocumentWithRevisionMeta env mNote mLabel = do
                                                 , revisionNote  = mNote <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.revisionNote))
                                                 , snapshotLabel = mLabel <|> (Map.lookup doc.id stAfterHooks.pendingSaves >>= (.snapshotLabel))
                                                 }
-                                        in  withAuthedApi env (\ api -> DocumentSaved stAfterHooks.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
+                                        in  withAuthedApi env (\ api -> DocumentsAct . DocumentSaved stAfterHooks.authSessionSeq doc.id <$> updateDocument api session.csrfToken doc.id reqWithRev)
                             _ -> queueOfflineDraftSaveWithRevisionMeta env doc.id (Just doc) stAfterHooks.draft mNote mLabel
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
@@ -1511,7 +1585,7 @@ cacheDocumentLocally env doc = do
         modify (insertCachedDocWithLru provisional)
         io $ do
             now <- env.getCurrentUtcTime
-            CachedDocWriteChecked st.authSessionSeq <$> env.offlineStore.putCachedDocument CachedDocument
+            OfflineSyncAct . CachedDocWriteChecked st.authSessionSeq <$> env.offlineStore.putCachedDocument CachedDocument
                 { ownerId  = provisional.ownerId
                 , document = provisional.document
                 , cachedAt = now
@@ -1541,7 +1615,7 @@ markConflictInTrash env docId conflict = do
         eWrite <- env.offlineStore.putSyncConflict updatedConflict
         when (isRight eWrite) $
             for_ (currentUserId st) (env.offlineStore.broadcastTabEvent . TabPendingUpdated)
-        pure (OfflineWriteChecked st.authSessionSeq (Just docId) eWrite)
+        pure (OfflineSyncAct (OfflineWriteChecked st.authSessionSeq (Just docId) eWrite))
 
 -- | 競合中のローカル編集内容をエディタへ再適用し、ブラウザ URL・CodeMirror・ローカルドラフトを同期する。
 -- 別文書から遷移した場合に前文書の 'ModePreview' や 'splitFallbackSuppressed' が漏洩しないよう、
@@ -1760,7 +1834,7 @@ queueOfflineDraftSaveWithRevisionMeta env docId mFallbackDoc targetDraft mNote m
                             }
                         when (isRight eWrite && not stillDirty) (env.draftStorage.deleteStoredDraft uid doc.id)
                         when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
-                        pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
+                        pure (OfflineSyncAct (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache))
                     when stillDirty (syncLocalDraftForCurrentState env)
         _ -> do
             abortPendingNavHandle env (fmap snd st.pendingNavAfterSave)
@@ -1845,7 +1919,7 @@ stashSaveConflictFromDraftWithMeta env docId mFallbackDoc targetDraft mNote mLab
                         when (isRight eWrite) $ do
                             env.offlineStore.deletePendingSave uid doc.id
                             env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
-                        pure (SyncConflictPersisted st.authSessionSeq doc.id eWrite)
+                        pure (OfflineSyncAct (SyncConflictPersisted st.authSessionSeq doc.id eWrite))
         _ -> pure ()
 
 -- | 未同期保存エントリ ('PendingSyncSave') からエディタ表示用の 'EditorDraft' を復元する。
@@ -1878,10 +1952,10 @@ scheduleReconnectProbeIfOnline env = do
         let nextAttempt :: Int
             nextAttempt = st.syncRetryAttempt + 1
 
-            nextSeq :: Int
-            nextSeq = st.syncRetrySeq + 1
+            nextSeq :: ReqSeq SyncRetryTag
+            nextSeq = nextReqSeq st.syncRetrySeq
 
-            authSeq :: Int
+            authSeq :: SessionSeq
             authSeq = st.authSessionSeq
 
             delayMillis :: Int
@@ -1894,7 +1968,7 @@ scheduleReconnectProbeIfOnline env = do
             browserOnline <- env.offlineStore.isBrowserOnline
             when browserOnline $ do
                 env.delayMs delayMillis
-                sink (SyncRetryTimerFired authSeq nextSeq nextAttempt)
+                sink (OfflineSyncAct (SyncRetryTimerFired authSeq nextSeq nextAttempt))
 
 -- | 5xx / 429 / 408 等の一時エラーで残存キューがすべてスキップされた場合に、
 -- 指数バックオフ付きで自動再試行タイマーを予約する。
@@ -1905,10 +1979,10 @@ scheduleSyncBackoffRetry env = do
         let nextAttempt :: Int
             nextAttempt = st.syncRetryAttempt + 1
 
-            nextSeq :: Int
-            nextSeq = st.syncRetrySeq + 1
+            nextSeq :: ReqSeq SyncRetryTag
+            nextSeq = nextReqSeq st.syncRetrySeq
 
-            authSeq :: Int
+            authSeq :: SessionSeq
             authSeq = st.authSessionSeq
 
             delayMillis :: Int
@@ -1919,7 +1993,7 @@ scheduleSyncBackoffRetry env = do
             }
         io $ do
             env.delayMs delayMillis
-            pure (SyncRetryTimerFired authSeq nextSeq nextAttempt)
+            pure (OfflineSyncAct (SyncRetryTimerFired authSeq nextSeq nextAttempt))
 
 -- | オンラインかつ未同期キューに残りがある場合、タブ間ロック取得または次アイテム送信を開始する。
 triggerSyncNext :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1942,7 +2016,7 @@ triggerSyncNext env = do
                         | st.syncLockHeld -> executeSyncNextItem env
                         | not st.syncLockRequesting -> do
                             modify (\ s -> s { syncLockRequesting = True })
-                            io (SyncLockAcquired st.authSessionSeq <$> env.offlineStore.acquireSyncLock session.user.id)
+                            io (OfflineSyncAct . SyncLockAcquired st.authSessionSeq <$> env.offlineStore.acquireSyncLock session.user.id)
                         | otherwise -> pure ()
         AuthOfflineCached{}
             | st.networkStatus == NetworkOnline ->
@@ -1970,8 +2044,8 @@ executeSyncNextItem env = do
                             , syncingItem  = Just item
                             }
                         if item.isLocalCreate || isLocalDocumentId item.docId
-                            then withAuthedApi env (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
-                            else withAuthedApi env (\ api -> SyncItemCompleted st.authSessionSeq item.docId <$> updateDocument api session.csrfToken item.docId (buildSyncUpdateRequest item))
+                            then withAuthedApi env (\ api -> OfflineSyncAct . SyncItemCompleted st.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
+                            else withAuthedApi env (\ api -> OfflineSyncAct . SyncItemCompleted st.authSessionSeq item.docId <$> updateDocument api session.csrfToken item.docId (buildSyncUpdateRequest item))
         _ -> releaseSyncLockIfHeld env
 
 -- | オフラインキャッシュ表示中の場合、キャッシュ済みサマリ一覧を現在フィルタで再構築して状態へ反映する。
@@ -2131,11 +2205,11 @@ loadRevisionListForDocument env docId isAppend = do
     case currentAuthSession st of
         Nothing -> pure ()
         Just _ -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
-                nextListSeq :: Int
-                nextListSeq = st.revisionHistory.listRequestSeq + 1
+                nextListSeq :: ReqSeq RevisionListTag
+                nextListSeq = nextReqSeq st.revisionHistory.listRequestSeq
 
                 mOffset :: Maybe ListOffset
                 mOffset =
@@ -2166,11 +2240,11 @@ loadRevisionListForDocument env docId isAppend = do
 requestDocumentBacklinks :: ClientEnv -> Document -> Effect () () ClientState ClientAction
 requestDocumentBacklinks env doc = do
     st <- get
-    let authSeq :: Int
+    let authSeq :: SessionSeq
         authSeq = st.authSessionSeq
 
-        nextBlSeq :: Int
-        nextBlSeq = st.backlinksState.backlinksSeq + 1
+        nextBlSeq :: ReqSeq BacklinksTag
+        nextBlSeq = nextReqSeq st.backlinksState.backlinksSeq
     case currentAuthSession st of
         Just _ | st.networkStatus == NetworkOnline && not (isLocalDocumentId doc.id) -> do
             modify $ \ s -> s
@@ -2181,7 +2255,7 @@ requestDocumentBacklinks env doc = do
                     , backlinksSeq       = nextBlSeq
                     }
                 }
-            withAuthedApi env (\ api -> BacklinksLoaded authSeq nextBlSeq doc.id <$> getDocumentBacklinks api doc.id)
+            withAuthedApi env (\ api -> DocumentsAct . BacklinksLoaded authSeq nextBlSeq doc.id <$> getDocumentBacklinks api doc.id)
         _ ->
             let resp :: BacklinksResponse
                 resp = computeOfflineBacklinksForState doc st
@@ -2200,8 +2274,8 @@ requestDocumentBacklinks env doc = do
 enterPublicShareRoute :: ClientEnv -> ShareToken -> Effect () () ClientState ClientAction
 enterPublicShareRoute env token = do
     st <- get
-    let nextSeq :: Int
-        nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
+    let nextSeq :: ReqSeq PublicShareFetchTag
+        nextSeq = maybe (nextReqSeq initialReqSeq) (nextReqSeq . (.pubShareFetchSeq)) st.publicShareView
 
         initDir :: PreviewWritingDirection
         initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
@@ -2236,8 +2310,8 @@ enterPublicShareRoute env token = do
 enterInvalidPublicShareRoute :: Effect () () ClientState ClientAction
 enterInvalidPublicShareRoute = do
     st <- get
-    let nextSeq :: Int
-        nextSeq = maybe 1 ((+ 1) . (.pubShareFetchSeq)) st.publicShareView
+    let nextSeq :: ReqSeq PublicShareFetchTag
+        nextSeq = maybe (nextReqSeq initialReqSeq) (nextReqSeq . (.pubShareFetchSeq)) st.publicShareView
 
         initDir :: PreviewWritingDirection
         initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
@@ -2278,7 +2352,7 @@ ensureHealthFetchedForUnauth :: ClientEnv -> Effect () () ClientState ClientActi
 ensureHealthFetchedForUnauth env = do
     st <- get
     when (not st.workspaceLoad.healthFetched && st.networkStatus == NetworkOnline) $
-        io (HealthChecked <$> fetchHealth env.apiClient)
+        io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
 
 -- | 全件オフラインストア (サマリ・ドラフト・未同期キュー・競合・カーソル・表示モード・ユーザー設定) が
 -- 未読込であればオンデマンドで読み込みを開始する。
@@ -2289,7 +2363,7 @@ ensureFullOfflineStoreLoaded env = do
             && not st.workspaceLoad.fullOfflineStoreLoaded
             && not st.workspaceLoad.fullOfflineStoreLoading) $
         for_ (currentUserId st) $ \ uid -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
                 needPrefs :: Bool
@@ -2308,16 +2382,16 @@ ensureFullOfflineStoreLoaded env = do
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
                 ePending   <- env.offlineStore.listPendingSaves uid
-                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
-            io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
-            io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-            io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
+                OfflineSyncAct . OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+            io (OfflineSyncAct . DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
+            io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+            io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             when needPrefs $
-                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+                io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
             when (needPrefs && not st.templateModal.tplServerLoaded && null st.templates) $
-                io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+                io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
             unless st.quickPalette.localRecentLoaded $
-                io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
+                io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
 -- | 文書一覧 ('documentSummaries') が未要求であればオンデマンドで取得を開始する。
 ensureDocumentsListLoaded :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2381,13 +2455,13 @@ ensureSidebarWorkspaceLoaded env = do
                 && st.filterState.sortOrder == defaultDocumentSortOrder
     case (canBatchBootstrap, currentUserId st) of
         (True, Just uid) -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
-                nextListSeq :: Int
-                nextListSeq = st.listRequestSeq + 1
+                nextListSeq :: ReqSeq DocsListTag
+                nextListSeq = nextReqSeq st.listRequestSeq
 
-                tplSeq :: Int
+                tplSeq :: ReqSeq TemplatesFetchTag
                 tplSeq = st.templateModal.tplRequestSeq
 
                 sections :: Set BootstrapSection
@@ -2402,7 +2476,7 @@ ensureSidebarWorkspaceLoaded env = do
                 }
             withAuthedApi env $ \ api -> do
                 now <- env.getCurrentUtcTime
-                WorkspaceBootstrapLoaded authSeq nextListSeq tplSeq uid st.filterState.status sections now
+                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq tplSeq uid st.filterState.status sections now
                     <$> fetchWorkspaceBootstrap api sections (Just st.filterState.status) Nothing
         _ -> do
             ensureDocumentsListLoaded env
@@ -2418,12 +2492,12 @@ schedulePostOpenIdleHydration env = do
             ensureSidebarWorkspaceLoaded env
         stAfter <- get
         when (isJust (currentUserProfile stAfter) && not stAfter.workspaceLoad.bgHydrationScheduled) $ do
-            let seqNo :: Int
+            let seqNo :: SessionSeq
                 seqNo = stAfter.authSessionSeq
             modify (\ s -> s { workspaceLoad = s.workspaceLoad { bgHydrationScheduled = True } })
             io $ do
                 env.delayMs postOpenIdleHydrationDelayMs
-                pure (PostOpenIdleHydrationFired seqNo)
+                pure (LifecycleAct (PostOpenIdleHydrationFired seqNo))
 
 -- | 対象文書 1 件のローカル起動状態を取得する。
 -- 本番 ('browserOfflineStore') では単一トランザクションの O(log N) ポイント読込を実行し、
@@ -2512,3 +2586,12 @@ checkProtectedLocalDataWithFallback env uid =
                         , pendingSaveCount = length (filter (\ p -> p.ownerId == uid) ps)
                         , conflictCount    = length (filter (\ c -> c.ownerId == uid) cs)
                         }
+
+-- | マクロ／ショートカット設定 JSON ファイル選択エラーを UI 表示用メッセージへ整形する。
+formatPrefsPickError :: UiMessages -> FileImportError -> Text
+formatPrefsPickError msgs importErr = case importErr of
+    ImportFileErrorWithName fn ImportFileTooLarge{}
+        | not (Txt.null (Txt.strip fn)) ->
+            Txt.strip fn <> ": " <> msgs.prefsSyncUi.errTransferFileTooLarge
+    ImportFileTooLarge{} -> msgs.prefsSyncUi.errTransferFileTooLarge
+    other                -> formatFileImportError msgs other

@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.OfflineSync
-    ( handleDraftCenterMergeAction
+    ( handleOfflineSyncAction
+    , handleDraftCenterMergeAction
     , handleDraftsLoaded
     , handleDraftStorageEventReceived
     , handleApplyStaleDraft
@@ -107,7 +108,6 @@ import           TamaTsuzura.Client.EditorBridge
     , computeTextStats
     , emptyEditorStats
     )
-import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
     )
@@ -213,6 +213,17 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , DraftCenterMergeAction(..)
+    , AuthAction(..)
+    , OfflineSyncAction(..)
+    , PrefsSyncAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( DocsListTag
+    , MergeTag
+    , ReqSeq
+    , SessionSeq
+    , SyncRetryTag
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applyDraftsLoaded
@@ -338,7 +349,7 @@ import           TamaTsuzura.Client.Update.Nav
     )
 
 -- | 'DraftsLoaded' アクションを処理する: IndexedDB 未保存ドラフト一覧の読み込み結果 (認証セッション世代番号, 結果)
-handleDraftsLoaded :: ClientEnv -> Int -> Either Text [StoredDraft] -> Effect () () ClientState ClientAction
+handleDraftsLoaded :: ClientEnv -> SessionSeq -> Either Text [StoredDraft] -> Effect () () ClientState ClientAction
 handleDraftsLoaded env seqNo eDrafts = do
     stBefore <- get
     case currentUserId stBefore of
@@ -469,7 +480,7 @@ handleRecoverOrphanedDraft env docId = do
 -- | 'OrphanDraftRecovered' アクションを処理する: 孤立ドラフトからの新規文書作成応答 (認証セッション世代番号, 元文書 ID, 結果)
 handleOrphanDraftRecovered ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -520,7 +531,7 @@ handleNetworkStatusChanged env nextStatus = do
     stBefore <- get
     modify $ \ s -> (applyNetworkStatusChanged nextStatus s)
         { syncRetryAttempt = 0
-        , syncRetrySeq     = s.syncRetrySeq + 1
+        , syncRetrySeq     = nextReqSeq s.syncRetrySeq
         }
     case nextStatus of
         NetworkOffline -> releaseSyncLockIfHeld env
@@ -538,7 +549,7 @@ handleNetworkStatusChanged env nextStatus = do
                                         _                   -> True)
                            )
             unless isRedundantOnlineEvent $ do
-                io (HealthChecked <$> fetchHealth env.apiClient)
+                io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                 st <- get
                 case st.authState of
                     AuthAuthenticated{} -> do
@@ -553,7 +564,7 @@ handleNetworkStatusChanged env nextStatus = do
 -- | 'OfflineStoreLoaded' アクションを処理する: IndexedDB オフラインキャッシュ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
 handleOfflineStoreLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text [CachedDocument]
     -> Either Text [PendingSyncSave]
     -> Either Text [SyncConflict]
@@ -567,7 +578,7 @@ handleOfflineStoreLoaded env seqNo eCached ePending eConflicts = do
 -- | 'OfflineSummariesLoaded' アクションを処理する: 起動時の軽量キャッシュメタデータ・未同期保存キュー・競合退避レコードの読み込み結果 (認証世代, 各結果)
 handleOfflineSummariesLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text [CachedDocumentSummary]
     -> Either Text [PendingSyncSave]
     -> Either Text [SyncConflict]
@@ -581,7 +592,7 @@ handleOfflineSummariesLoaded env seqNo eSummaries ePending eConflicts = do
 -- | 'CursorPositionsLoaded' アクションを処理する: 起動時のユーザー別カーソル・スクロール位置一覧の読み込み結果 (認証世代, 所有者 ID, 結果)
 handleCursorPositionsLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> UserId
     -> Either Text [DocumentCursorPosition]
     -> Effect () () ClientState ClientAction
@@ -610,7 +621,7 @@ handleCursorPositionsLoaded env seqNo uid ePositions = do
 -- 全起動ストアの読込が揃っていれば初期文書オープンおよび未同期キュー同期へ合流する。
 handleDocViewModesLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> UserId
     -> Either Text [DocumentViewMode]
     -> Effect () () ClientState ClientAction
@@ -687,7 +698,7 @@ handleDocViewModesLoaded env seqNo uid eModes = do
 -- | 'CachedDocumentLoaded' アクションを処理する: IndexedDB からの単一文書オンデマンド読み込み結果 (認証世代, 文書 ID, 自動復元か, 元ネットワークエラー, 結果)
 handleCachedDocumentLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Bool
     -> Maybe ApiClientError
@@ -767,7 +778,7 @@ handleCachedDocumentLoaded env seqNo docId isAutoOpen mFallbackErr eCached = do
 -- | 'OfflineWriteChecked' アクションを処理する: IndexedDB への重要データ (pending_saves / sync_conflicts) 書き込み完了・失敗通知 (認証世代, 対象文書 ID, 結果)
 handleOfflineWriteChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Maybe DocumentId
     -> Either Text ()
     -> Effect () () ClientState ClientAction
@@ -790,7 +801,7 @@ handleOfflineWriteChecked env seqNo mDocId eRes = do
 -- | 'PendingSavePersisted' アクションを処理する: オフライン保存キュー項目の IndexedDB 書き込み完了と @queuedAt@ 基準時刻同期 (認証世代, 文書 ID, 確定 queuedAt, pending_saves 結果, cached_docs 結果)
 handlePendingSavePersisted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> UTCTime
     -> Either Text ()
@@ -883,7 +894,7 @@ handlePendingSavePersisted env seqNo docId persistedAt eWrite eCache = do
                         else baseRolled
 
 -- | 'CachedDocWriteChecked' アクションを処理する: @cached_docs@ へのキャッシュ書き込み成否通知 (認証世代, 結果)
-handleCachedDocWriteChecked :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
+handleCachedDocWriteChecked :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
 handleCachedDocWriteChecked env seqNo eRes = do
     st <- get
     when (seqNo == st.authSessionSeq) $ case eRes of
@@ -901,7 +912,7 @@ handleTriggerSyncQueue env = do
         modify $ \ s -> s
             { syncSkippedDocIds = Set.empty
             , syncRetryAttempt  = 0
-            , syncRetrySeq      = s.syncRetrySeq + 1
+            , syncRetrySeq      = nextReqSeq s.syncRetrySeq
             }
         st <- get
         case st.authState of
@@ -909,17 +920,17 @@ handleTriggerSyncQueue env = do
                 triggerRevalidateOfflineAuth env True
             _ ->
                 if st.networkStatus == NetworkOffline
-                    then io (HealthChecked <$> fetchHealth env.apiClient)
+                    then io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                     else do
                         case st.connectionStatus of
-                            ConnError{} -> io (HealthChecked <$> fetchHealth env.apiClient)
+                            ConnError{} -> io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                             _           -> pure ()
                         triggerSyncNext env
                         when (st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsDirty || not (Set.null st.dirtyCursorDocIds)) $
                             triggerPreferencesAndCursorsSync env
 
 -- | 'SyncLockAcquired' アクションを処理する: タブ間排他同期ロックの取得結果 (認証世代, 取得成功か)
-handleSyncLockAcquired :: ClientEnv -> Int -> Bool -> Effect () () ClientState ClientAction
+handleSyncLockAcquired :: ClientEnv -> SessionSeq -> Bool -> Effect () () ClientState ClientAction
 handleSyncLockAcquired env seqNo acquired = do
     st <- get
     if seqNo == st.authSessionSeq
@@ -940,7 +951,7 @@ handleSyncLockAcquired env seqNo acquired = do
 handleTabEventReceived :: ClientEnv -> TabSyncEvent -> Effect () () ClientState ClientAction
 handleTabEventReceived env ev = do
     st <- get
-    let authSeq :: Int
+    let authSeq :: SessionSeq
         authSeq = st.authSessionSeq
     case (currentUserId st, ev) of
         (Just curUid, TabAuthStateChanged mNextUid)
@@ -1012,7 +1023,7 @@ handleTabEventReceived env ev = do
                     when isDirtySelected (syncLocalDraftForCurrentState env)
             when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                 when (matchSelected && not isDirtySelected && isNothing st.savingDocument) $
-                    withAuthedApi env (\ api -> TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
+                    withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq newDocId False <$> getDocument api newDocId)
                 when (isNothing st.savingDocument && isNothing st.syncingDocId) (reloadDocumentsForCurrentFilter env)
         (Just uid, TabDocPinned evUid docId nextPinned) | uid == evUid ->
             modify (applyPinFlagToState docId nextPinned)
@@ -1156,13 +1167,13 @@ handleTabEventReceived env ev = do
             when becameTrashedOffline (syncEditorFromCurrentState env False)
             when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $ do
                 when (matchSelected && not isDirtySelected && isNothing st.savingDocument && not (isLocalDocumentId docId)) $
-                    withAuthedApi env (\ api -> TabDocReloaded authSeq docId True <$> getDocument api docId)
+                    withAuthedApi env (\ api -> OfflineSyncAct . TabDocReloaded authSeq docId True <$> getDocument api docId)
                 when (isNothing st.savingDocument) (reloadDocumentsForCurrentFilter env)
         (Just uid, TabPendingUpdated evUid) | uid == evUid ->
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
                 ePending   <- env.offlineStore.listPendingSaves uid
-                TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+                OfflineSyncAct . TabPendingReloaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
         (Just uid, TabSyncLockReleased evUid) | uid == evUid ->
             if st.syncLockRequesting
                 then modify (\ s -> s { retrySyncAfterLockFail = True })
@@ -1170,7 +1181,7 @@ handleTabEventReceived env ev = do
                     triggerSyncNext env
         (Just uid, TabUserPrefsUpdated evUid) | uid == evUid ->
             unless st.prefsSync.prefsPushInFlight $
-                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+                io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
         (Just uid, TabDocViewModeUpdated evUid docId mode) | uid == evUid ->
             modify (\ s -> s { docViewModes = Map.insert docId mode s.docViewModes })
         _ -> pure ()
@@ -1178,7 +1189,7 @@ handleTabEventReceived env ev = do
 -- | 'TabDocReloaded' アクションを処理する: 他タブ通知に伴うクリーン状態文書のバックグラウンド再読込結果 (認証世代, 文書 ID, 削除通知由来か, 結果)
 handleTabDocReloaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Bool
     -> Either ApiClientError Document
@@ -1251,7 +1262,7 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
 -- | 'TabPendingReloaded' アクションを処理する: 他タブ通知に伴うキャッシュサマリ・未同期キュー・競合退避の再読込結果 (認証世代, 各結果)
 handleTabPendingReloaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text [CachedDocumentSummary]
     -> Either Text [PendingSyncSave]
     -> Either Text [SyncConflict]
@@ -1321,7 +1332,7 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
                 let q :: Text
                     q = Txt.strip stAfter.filterState.searchInput
                 in  unless (Txt.null q) $
-                        io (OfflineBodySearchFinished seqNo stAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
+                        io (OfflineSyncAct . OfflineBodySearchFinished seqNo stAfter.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
             when (stAfter.networkStatus == NetworkOnline
                     && not (Map.null stAfter.pendingSaves)
                     && isNothing stAfter.syncingDocId
@@ -1332,8 +1343,8 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
 
 -- | 'OfflineBodySearchFinished' アクションを処理する: オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧とスニペットマップ (認証世代, 一覧世代, 結果)
 handleOfflineBodySearchFinished ::
-       Int
-    -> Int
+       SessionSeq
+    -> ReqSeq DocsListTag
     -> Either Text OfflineBodySearchResult
     -> Effect () () ClientState ClientAction
 handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
@@ -1411,7 +1422,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
 -- | 'StoredDraftProbed' アクションを処理する: 起動時の複数孤立ドラフト検出用バックグラウンド GET 応答 (認証世代, 文書 ID, 結果)
 handleStoredDraftProbed ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1427,7 +1438,7 @@ handleStoredDraftProbed env seqNo docId eDoc =
 -- | 'SyncConflictPersisted' アクションを処理する: 競合退避レコードの IndexedDB 書き込み完了応答 (失敗時ロールバック用)
 handleSyncConflictPersisted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either Text ()
     -> Effect () () ClientState ClientAction
@@ -1469,7 +1480,7 @@ handleSyncConflictPersisted env seqNo docId eWrite = do
 -- | 'SyncItemCompleted' アクションを処理する: 未同期保存キュー 1 件分の @PUT /api/documents/{id}@ 結果受信 (認証世代, 文書 ID, 結果)
 handleSyncItemCompleted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1650,7 +1661,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                             , connectionStatus   = ConnOnline
                             , networkStatus      = NetworkOnline
                             , syncRetryAttempt   = 0
-                            , syncRetrySeq       = s.syncRetrySeq + 1
+                            , syncRetrySeq       = nextReqSeq s.syncRetrySeq
                             , lastError          =
                                 let nextSkipped :: Set DocumentId
                                     nextSkipped = Set.delete docId (Set.delete doc.id s.syncSkippedDocIds)
@@ -1659,7 +1670,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                             & (if Map.null nextPending then setAutoDismissNotice env.messages.noticeSyncCompleted else id)
                 cacheDocumentLocally env doc
                 when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
-                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
                     persistCurrentUserPrefs env
                 stPostSync <- get
                 let mMigratedDraft :: Maybe StoredDraft
@@ -1690,7 +1701,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
                     for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                     when (isSameSelected && not stillDirty) $
                         for_ mUid (\ uid -> env.draftStorage.deleteStoredDraft uid doc.id)
-                    pure (OfflineWriteChecked seqNo (Just doc.id) eWrite)
+                    pure (OfflineSyncAct (OfflineWriteChecked seqNo (Just doc.id) eWrite))
                 when isSameSelected $ do
                     when idChanged $ do
                         io_ (env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id)))
@@ -1777,11 +1788,11 @@ handleSyncItemCompleted env seqNo docId eDoc =
                                 when (isRight eWrite) $ do
                                     env.offlineStore.deletePendingSave pendingItem.ownerId docId
                                     env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId)
-                                pure (SyncConflictPersisted seqNo docId eWrite)
+                                pure (OfflineSyncAct (SyncConflictPersisted seqNo docId eWrite))
                     stAfter <- get
                     if Map.null stAfter.pendingSaves
                         then do
-                            modify (\ s -> s { syncRetryAttempt = 0, syncRetrySeq = s.syncRetrySeq + 1 })
+                            modify (\ s -> s { syncRetryAttempt = 0, syncRetrySeq = nextReqSeq s.syncRetrySeq })
                             releaseSyncLockIfHeld env
                             reloadDocumentsForCurrentFilter env
                         else triggerSyncNext env
@@ -1798,7 +1809,7 @@ handleSyncItemCompleted env seqNo docId eDoc =
 -- | 'SyncRetryTimerFired' アクションを処理する: 指数バックオフ自動再試行タイマーの発火。
 -- オフライン状態かつブラウザがオンライン (@navigator.onLine === true@) の場合は @GET /api/health@ で再接続を確認し、
 -- オンライン状態で 5xx/429 スキップ済みキューが残存する場合はスキップ集合を解除して再同期する。
-handleSyncRetryTimerFired :: ClientEnv -> Int -> Int -> Int -> Effect () () ClientState ClientAction
+handleSyncRetryTimerFired :: ClientEnv -> SessionSeq -> ReqSeq SyncRetryTag -> Int -> Effect () () ClientState ClientAction
 handleSyncRetryTimerFired env authSeq retrySeq attempt = do
     st <- get
     when (authSeq == st.authSessionSeq && retrySeq == st.syncRetrySeq && isJust (currentUserProfile st)) $
@@ -1807,7 +1818,7 @@ handleSyncRetryTimerFired env authSeq retrySeq attempt = do
                 browserOnline <- env.offlineStore.isBrowserOnline
                 when browserOnline $ do
                     eHealth <- fetchHealth env.apiClient
-                    sink (SyncReconnectProbed authSeq retrySeq attempt eHealth)
+                    sink (OfflineSyncAct (SyncReconnectProbed authSeq retrySeq attempt eHealth))
             else when (not (Map.null st.pendingSaves) && not (Set.null st.syncSkippedDocIds)) $ do
                 modify (\ s -> s { syncSkippedDocIds = Set.empty })
                 triggerSyncNext env
@@ -1816,8 +1827,8 @@ handleSyncRetryTimerFired env authSeq retrySeq attempt = do
 -- 疎通回復時はオンライン復帰して未同期キュー・設定同期を再開し、失敗時は上限回数まで指数バックオフで再予約する。
 handleSyncReconnectProbed ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq SyncRetryTag
     -> Int
     -> Either ApiClientError HealthStatus
     -> Effect () () ClientState ClientAction
@@ -1834,7 +1845,7 @@ handleSyncReconnectProbed env authSeq retrySeq _attempt eHealth = do
                     in  if Map.null base.pendingSaves
                             then base
                                 { syncRetryAttempt = 0
-                                , syncRetrySeq     = base.syncRetrySeq + 1
+                                , syncRetrySeq     = nextReqSeq base.syncRetrySeq
                                 }
                             else base
                 stOnline <- get
@@ -1868,7 +1879,7 @@ handleApplyConflictLocalCopy env docId = do
 -- | 'ConflictLocalApplyLoaded' アクションを処理する: 競合退避反映前の最新サーバ文書取得応答 (認証世代, 文書 ID, 結果)
 handleConflictLocalApplyLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1922,7 +1933,7 @@ handleRecoverConflictAsNewDocument env docId = do
 -- | 'ConflictRecoveredAsNew' アクションを処理する: 競合退避からの別文書作成応答 (認証世代, 元文書 ID, 結果)
 handleConflictRecoveredAsNew ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2000,10 +2011,10 @@ handleOpenConflictMerge env docId = do
             | st.networkStatus == NetworkOnline
                 && isNothing st.conflictMerge
                 && isMergeableConflict conflict -> do
-            let nextSeq :: Int
-                nextSeq = st.mergeRequestSeq + 1
+            let nextSeq :: ReqSeq MergeTag
+                nextSeq = nextReqSeq st.mergeRequestSeq
 
-                authSeq :: Int
+                authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
             modify $ \ s -> s
                 { mergeRequestSeq = nextSeq
@@ -2019,8 +2030,8 @@ handleOpenConflictMerge env docId = do
 -- | 'ConflictMergeLoaded' アクションを処理する: 3-way マージ用のサーバ最新版・共通祖先リビジョン取得応答
 handleConflictMergeLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq MergeTag
     -> DocumentId
     -> Either ApiClientError Document
     -> Either ApiClientError RevisionDetail
@@ -2189,7 +2200,7 @@ handleSaveResolvedMerge env = do
 -- | 'ConflictMergeSaved' アクションを処理する: 3-way マージ保存の応答受信 (認証世代, 文書 ID, 結果)
 handleConflictMergeSaved ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2320,14 +2331,14 @@ handleConflictMergeSaved env seqNo docId eDoc =
                                 , snapshotLabel = ms.localSave.snapshotLabel
                                 }
 
-                            nextReqSeq :: Int
-                            nextReqSeq = stBefore.mergeRequestSeq + 1
+                            nextMergeSeq :: ReqSeq MergeTag
+                            nextMergeSeq = nextReqSeq stBefore.mergeRequestSeq
                         modify $ \ s -> s
-                            { mergeRequestSeq = nextReqSeq
+                            { mergeRequestSeq = nextMergeSeq
                             , conflictMerge   = Just (MergeReady ms { isSavingMerge = True })
                             , lastError       = Nothing
                             }
-                        withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeReloaded seqNo nextReqSeq docId preservedLocal <$> getDocument api docId)
+                        withAuthedApi env (\ api -> DraftCenterMergeAct . ConflictMergeReloaded seqNo nextMergeSeq docId preservedLocal <$> getDocument api docId)
                     _ ->
                         modify $ \ s -> s
                             { conflictMerge = case s.conflictMerge of
@@ -2339,8 +2350,8 @@ handleConflictMergeSaved env seqNo docId eDoc =
 -- | 'ConflictMergeReloaded' アクションを処理する: 連続 409 時の最新サーバ版再取得応答 (認証世代, マージ世代, 文書 ID, 編集維持済みローカル案, 最新サーバ文書)
 handleConflictMergeReloaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq MergeTag
     -> DocumentId
     -> PendingSyncSave
     -> Either ApiClientError Document
@@ -2411,7 +2422,7 @@ handleCloseConflictMerge =
         Just (MergeReady ms) | ms.isSavingMerge || ms.isSavingAsNew -> s
         _ -> s
             { conflictMerge   = Nothing
-            , mergeRequestSeq = s.mergeRequestSeq + 1
+            , mergeRequestSeq = nextReqSeq s.mergeRequestSeq
             }
 
 -- | 'ToggleMergeCleanRegion' アクションを処理する: 3-way マージ内の折りたたまれた無競合 ('MergeClean') ブロックを開閉する
@@ -2428,8 +2439,8 @@ handleToggleMergeCleanRegion regionIdx =
         _ -> s
 
 -- | 'JumpToNextUnresolvedConflict' アクションを処理する: 3-way マージ内の次の未解決競合カードへスクロール移動する
-handleJumpToNextUnresolvedConflict :: Effect () () ClientState ClientAction
-handleJumpToNextUnresolvedConflict = do
+handleJumpToNextUnresolvedConflict :: ClientEnv -> Effect () () ClientState ClientAction
+handleJumpToNextUnresolvedConflict env = do
     st <- get
     case st.conflictMerge of
         Just (MergeReady ms) ->
@@ -2457,7 +2468,7 @@ handleJumpToNextUnresolvedConflict = do
                                     , mergeViewTab          = MergeTabResolve
                                     })
                                 }
-                            io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
+                            io_ (env.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
 
 -- | 'OpenDraftCenter' アクションを処理する: 全フォルダ横断ドラフトセンターモーダルを開く (M68 Phase 2)。
@@ -2678,8 +2689,8 @@ handleFocusMergeConflict idx =
         _ -> s
 
 -- | 'JumpToMergeConflictStep' アクションを処理する: 3-way マージ内で次 (+1) / 前 (-1) の競合カードへ循環移動しスクロールする (M68 Phase 2)
-handleJumpToMergeConflictStep :: Int -> Effect () () ClientState ClientAction
-handleJumpToMergeConflictStep delta = do
+handleJumpToMergeConflictStep :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handleJumpToMergeConflictStep env delta = do
     st <- get
     case st.conflictMerge of
         Just (MergeReady ms) ->
@@ -2706,7 +2717,7 @@ handleJumpToMergeConflictStep delta = do
                                 , mergeViewTab      = MergeTabResolve
                                 })
                             }
-                        io_ (Ffi.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
+                        io_ (env.scrollElementIntoViewById ("tt-merge-conflict-" <> toText nextIdx))
         _ -> pure ()
 
 -- | 'InsertConflictCustomTemplate' アクションを処理する: カスタム手動編集欄へ指定候補（ローカル / サーバ / 両方 / Base）を貼り付ける (M68 Phase 2)
@@ -2770,7 +2781,7 @@ handleSaveMergedAsNewDocument env = do
 -- | 'MergedSavedAsNew' アクションを処理する: 3-way マージ結果の別文書保存 (@POST /api/documents@) 応答処理 (M68 Phase 2)
 handleMergedSavedAsNew ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2838,7 +2849,7 @@ handleDraftCenterMergeAction env action = case action of
     ToggleMergeCleanRegion a1 ->
         handleToggleMergeCleanRegion a1
     JumpToNextUnresolvedConflict ->
-        handleJumpToNextUnresolvedConflict
+        handleJumpToNextUnresolvedConflict env
     SaveResolvedMerge ->
         handleSaveResolvedMerge env
     ConflictMergeSaved a1 a2 a3 ->
@@ -2884,10 +2895,78 @@ handleDraftCenterMergeAction env action = case action of
     FocusMergeConflict a1 ->
         handleFocusMergeConflict a1
     JumpToMergeConflictStep a1 ->
-        handleJumpToMergeConflictStep a1
+        handleJumpToMergeConflictStep env a1
     InsertConflictCustomTemplate a1 a2 ->
         handleInsertConflictCustomTemplate a1 a2
     SaveMergedAsNewDocument ->
         handleSaveMergedAsNewDocument env
     MergedSavedAsNew a1 a2 a3 ->
         handleMergedSavedAsNew env a1 a2 a3
+
+-- | ネットワーク状態・IndexedDB オフラインキャッシュ・未同期保存キュー・クロスタブ同期・競合・ドラフト復旧のサブアクションを処理する。
+handleOfflineSyncAction :: ClientEnv -> OfflineSyncAction -> Effect () () ClientState ClientAction
+handleOfflineSyncAction env action = case action of
+    NetworkStatusChanged a1 ->
+        handleNetworkStatusChanged env a1
+    OfflineStoreLoaded a1 a2 a3 a4 ->
+        handleOfflineStoreLoaded env a1 a2 a3 a4
+    OfflineSummariesLoaded a1 a2 a3 a4 ->
+        handleOfflineSummariesLoaded env a1 a2 a3 a4
+    CursorPositionsLoaded a1 a2 a3 ->
+        handleCursorPositionsLoaded env a1 a2 a3
+    DocViewModesLoaded a1 a2 a3 ->
+        handleDocViewModesLoaded env a1 a2 a3
+    CachedDocumentLoaded a1 a2 a3 a4 a5 ->
+        handleCachedDocumentLoaded env a1 a2 a3 a4 a5
+    OfflineWriteChecked a1 a2 a3 ->
+        handleOfflineWriteChecked env a1 a2 a3
+    PendingSavePersisted a1 a2 a3 a4 a5 ->
+        handlePendingSavePersisted env a1 a2 a3 a4 a5
+    CachedDocWriteChecked a1 a2 ->
+        handleCachedDocWriteChecked env a1 a2
+    TriggerSyncQueue ->
+        handleTriggerSyncQueue env
+    SyncLockAcquired a1 a2 ->
+        handleSyncLockAcquired env a1 a2
+    TabEventReceived a1 ->
+        handleTabEventReceived env a1
+    TabDocReloaded a1 a2 a3 a4 ->
+        handleTabDocReloaded env a1 a2 a3 a4
+    TabPendingReloaded a1 a2 a3 a4 ->
+        handleTabPendingReloaded env a1 a2 a3 a4
+    OfflineBodySearchFinished a1 a2 a3 ->
+        handleOfflineBodySearchFinished a1 a2 a3
+    StoredDraftProbed a1 a2 a3 ->
+        handleStoredDraftProbed env a1 a2 a3
+    SyncConflictPersisted a1 a2 a3 ->
+        handleSyncConflictPersisted env a1 a2 a3
+    SyncItemCompleted a1 a2 a3 ->
+        handleSyncItemCompleted env a1 a2 a3
+    SyncRetryTimerFired a1 a2 a3 ->
+        handleSyncRetryTimerFired env a1 a2 a3
+    SyncReconnectProbed a1 a2 a3 a4 ->
+        handleSyncReconnectProbed env a1 a2 a3 a4
+    ApplyConflictLocalCopy a1 ->
+        handleApplyConflictLocalCopy env a1
+    ConflictLocalApplyLoaded a1 a2 a3 ->
+        handleConflictLocalApplyLoaded env a1 a2 a3
+    RecoverConflictAsNewDocument a1 ->
+        handleRecoverConflictAsNewDocument env a1
+    ConflictRecoveredAsNew a1 a2 a3 ->
+        handleConflictRecoveredAsNew env a1 a2 a3
+    DismissSyncConflict a1 ->
+        handleDismissSyncConflict env a1
+    DraftsLoaded a1 a2 ->
+        handleDraftsLoaded env a1 a2
+    DraftStorageEventReceived a1 ->
+        handleDraftStorageEventReceived a1
+    ApplyStaleDraft ->
+        handleApplyStaleDraft env
+    DiscardCurrentDraft ->
+        handleDiscardCurrentDraft env
+    RecoverOrphanedDraft a1 ->
+        handleRecoverOrphanedDraft env a1
+    OrphanDraftRecovered a1 a2 a3 ->
+        handleOrphanDraftRecovered env a1 a2 a3
+    DiscardOrphanedDraft a1 ->
+        handleDiscardOrphanedDraft env a1

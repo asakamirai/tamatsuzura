@@ -28,9 +28,13 @@ import qualified Miso.Html.Event                as HE
 import qualified Miso.Html.Property             as HP
 import qualified Miso.Property                  as MP
 import           Miso.String                    (MisoString, ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
+    ( ClientAction(..)
+    , RevisionDiffAction(..)
+    )
+import           TamaTsuzura.Client.State
     ( BulkOrganizeState(..)
-    , ClientAction(..)
+    , BulkTrashState(..)
     , ClientState(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
@@ -40,10 +44,12 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
-    , canUseSideBySideDiff
+    , currentAuthSession
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( canUseSideBySideDiff
     , computeParsedDiffRendered
     , computeUnifiedDiffRendered
-    , currentAuthSession
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
     , mkRevCompareDiffKey
@@ -51,8 +57,6 @@ import           TamaTsuzura.Client.App
     , mkRevDraftDiffKey
     , mkSaveDiffKey
     , resolveDiffRenderedContent
-    , BulkTrashState(..)
-    , RevisionDiffAction(..)
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)

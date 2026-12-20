@@ -52,6 +52,14 @@ import           TamaTsuzura.Client.FileTransfer
     , ExportSpec
     )
 import           TamaTsuzura.Client.I18n          (ResolvedLocale)
+import           TamaTsuzura.Client.Ids
+    ( JsHandle
+    , PublicShareFetchTag
+    , ReqSeq
+    , RevisionCompareTag
+    , RevisionDetailTag
+    , ZipReaderTag
+    )
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock
     , OutlineHeading
@@ -115,7 +123,7 @@ data ExportModalCache = ExportModalCache
 data BackupPlanSourceKey
     = BackupSourceBundle !(Maybe UTCTime) !Int !Int !Int !Int !Int ![(DocumentTitle, Maybe FolderPath, DocumentFormat)]
       -- ^ JSON バックアップバンドル識別 @(exportedAt, totalCount, validCount, issueCount, trashedCount, revCount, validEntryKeys)@
-    | BackupSourceZip !Int !Int !Int !Int
+    | BackupSourceZip !(JsHandle ZipReaderTag) !Int !Int !Int
       -- ^ ZIP アーカイブ識別 @(zipHandle, totalCount, validCount, issueCount)@
     deriving (Eq)
 
@@ -184,7 +192,7 @@ data PaletteCandidatesCache = PaletteCandidatesCache
 data PublicShareRenderCache = PublicShareRenderCache
     { psrcToken      :: !(Maybe ShareToken)
       -- ^ 共有トークン
-    , psrcFetchSeq   :: !Int
+    , psrcFetchSeq   :: !(ReqSeq PublicShareFetchTag)
       -- ^ 取得世代番号
     , psrcUpdatedAt  :: !UTCTime
       -- ^ 共有文書の更新日時
@@ -214,9 +222,9 @@ data DiffRenderSlot
 
 -- | 差分描画キャッシュの軽量鮮度判定キー (本文文字列比較を行わずメタデータ＋世代番号＋先頭/末尾 32 文字の O(1) 署名で照合)。
 data DiffRenderKey
-    = DiffKeyRevDetail !(Maybe DocumentId) !RevisionNumber !Int !Int !Text !Text !DiffDisplayMode !Int
+    = DiffKeyRevDetail !(Maybe DocumentId) !RevisionNumber !Int !(ReqSeq RevisionDetailTag) !Text !Text !DiffDisplayMode !Int
       -- ^ @(docId, revision, detailContextLines, detailRequestSeq, head32, tail32, effMode, lineLimit)@
-    | DiffKeyRevCompare !(Maybe DocumentId) !RevisionNumber !RevisionNumber !Int !Int !Text !Text !DiffDisplayMode !Int
+    | DiffKeyRevCompare !(Maybe DocumentId) !RevisionNumber !RevisionNumber !Int !(ReqSeq RevisionCompareTag) !Text !Text !DiffDisplayMode !Int
       -- ^ @(docId, fromRev, toRev, compareContextLines, compareRequestSeq, head32, tail32, effMode, lineLimit)@
     | DiffKeyRevDraft !(Maybe DocumentId) !(Maybe RevisionNumber) !Int !Int !Int !Int !DiffDisplayMode !Int
       -- ^ @(docId, selectedRev, ctxCode, addedCnt, removedCnt, draftBodySeq, effMode, lineLimit)@

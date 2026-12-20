@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Auth
-    ( handleAccountSettingsAction
+    ( handleAuthAction
+    , handleAccountSettingsAction
     , handleInitialize
     , handleInitialRouteLoaded
     , handleBrowserPopState
@@ -107,7 +108,6 @@ import           TamaTsuzura.Client.DraftStorage
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     )
-import           TamaTsuzura.Client.Ffi          (discardBootPrefetch)
 import           TamaTsuzura.Client.I18n
     ( AccountStorageUiMessages(..)
     , UiMessages(..)
@@ -116,6 +116,12 @@ import           TamaTsuzura.Client.I18n
     , formatTrashRetentionSavedNotice
     , formatValidationError
     , parseBrowserLocale
+    )
+import           TamaTsuzura.Client.Ids
+    ( ReqSeq
+    , SessionSeq
+    , SessionsFetchTag
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
@@ -174,6 +180,8 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , AccountSettingsAction(..)
+    , AuthAction(..)
+    , LifecycleAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
@@ -286,17 +294,18 @@ handleInitialize env = do
             }
         }
     io $
-        ClientPreferencesLoaded
-            <$> env.offlineStore.getTimezoneOffsetMinutes
-            <*> env.offlineStore.loadDisplaySettings
-    io (GuestDisplaySettingsLoaded <$> env.offlineStore.loadGuestDisplaySettings)
-    io (ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
-    io (ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
-    io (CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
-    io (PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
-    io (BrowserLocaleDetected . parseBrowserLocale <$> env.offlineStore.readBrowserLocale)
-    io (PwaStandaloneDetected <$> env.offlineStore.isPwaStandalone)
-    io (InitialRouteLoaded <$> env.router.readPathname)
+        LifecycleAct
+            <$> (ClientPreferencesLoaded
+                    <$> env.offlineStore.getTimezoneOffsetMinutes
+                    <*> env.offlineStore.loadDisplaySettings)
+    io (LifecycleAct . GuestDisplaySettingsLoaded <$> env.offlineStore.loadGuestDisplaySettings)
+    io (LifecycleAct . ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
+    io (LifecycleAct . ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
+    io (LifecycleAct . CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
+    io (LifecycleAct . PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
+    io (LifecycleAct . BrowserLocaleDetected . parseBrowserLocale <$> env.offlineStore.readBrowserLocale)
+    io (LifecycleAct . PwaStandaloneDetected <$> env.offlineStore.isPwaStandalone)
+    io (LifecycleAct . InitialRouteLoaded <$> env.router.readPathname)
     triggerSessionBootstrap env
     triggerSwrBootProbe env
 
@@ -306,7 +315,7 @@ handlePwaStandaloneDetected isStandalone =
     modify (\ s -> s { workspaceLoad = s.workspaceLoad { pwaStandaloneMode = isStandalone } })
 
 -- | 'PwaRestoreTargetLoaded' アクションを処理する: オフライン起動時の PWA 最終閲覧文書 ID 読込結果 (M73 Phase 2)。
-handlePwaRestoreTargetLoaded :: ClientEnv -> Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
+handlePwaRestoreTargetLoaded :: ClientEnv -> SessionSeq -> Maybe DocumentId -> Effect () () ClientState ClientAction
 handlePwaRestoreTargetLoaded env seqNo mPwaDoc = do
     st <- get
     when (seqNo == st.authSessionSeq) $ do
@@ -574,7 +583,7 @@ handleHealthChecked env eHealth = do
                 Right _ -> base
                     { syncSkippedDocIds = Set.empty
                     , syncRetryAttempt  = 0
-                    , syncRetrySeq      = base.syncRetrySeq + 1
+                    , syncRetrySeq      = nextReqSeq base.syncRetrySeq
                     , workspaceLoad     = base.workspaceLoad { healthFetched = True }
                     }
                 Left _ -> base
@@ -595,7 +604,7 @@ handleHealthChecked env eHealth = do
 -- | 'AuthSessionChecked' アクションを処理する: @GET /api/auth/me@ の結果受信 (認証セッション世代番号, 結果)
 handleAuthSessionChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError AuthSessionResponse
     -> Effect () () ClientState ClientAction
 handleAuthSessionChecked env seqNo eSession = do
@@ -615,7 +624,7 @@ handleAuthSessionChecked env seqNo eSession = do
                 | isNetworkError err ->
                     io $ do
                         now <- env.getCurrentUtcTime
-                        OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
+                        AuthAct . OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
                 | otherwise ->
                     teardownSwrOnAuthFailure env swrUser True (Just (formatApiClientError env.messages err))
         SwrInactive -> case eSession of
@@ -625,13 +634,13 @@ handleAuthSessionChecked env seqNo eSession = do
                 | isUnauthorizedError err -> do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
                     stAfterUnauth <- get
-                    let nextAuthSeq :: Int
+                    let nextAuthSeq :: SessionSeq
                         nextAuthSeq = stAfterUnauth.authSessionSeq
 
                         appBase :: Text
                         appBase = toText stAfterUnauth.routing.appBasePath
                     io $ do
-                        discardBootPrefetch
+                        env.discardBootPrefetch
                         clearApiClientEtagCache env.apiClient
                         env.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
                         eCached <- env.offlineStore.loadCachedAuthProfile
@@ -639,26 +648,26 @@ handleAuthSessionChecked env seqNo eSession = do
                         case eCached of
                             Right (Just cap) -> do
                                 env.offlineStore.clearUserCachedDocs cap.user.id
-                                pure (BootCachedAuthScrubChecked nextAuthSeq (Just cap.user.id) Nothing)
+                                pure (LifecycleAct (BootCachedAuthScrubChecked nextAuthSeq (Just cap.user.id) Nothing))
                             _ ->
-                                pure (BootCachedAuthScrubChecked nextAuthSeq Nothing Nothing)
+                                pure (LifecycleAct (BootCachedAuthScrubChecked nextAuthSeq Nothing Nothing))
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
                     ensureHealthFetchedForUnauth env
                 | isNetworkError err ->
                     io $ do
                         now <- env.getCurrentUtcTime
-                        OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
+                        AuthAct . OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
                 | otherwise -> do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
-                    io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
+                    io_ (env.discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
                     ensureHealthFetchedForUnauth env
   where
     runStandardAuthenticatedSession ::
            ClientEnv
-        -> Int
+        -> SessionSeq
         -> AuthSessionResponse
         -> Effect () () ClientState ClientAction
     runStandardAuthenticatedSession clientEnv authSeq session = do
@@ -667,7 +676,7 @@ handleAuthSessionChecked env seqNo eSession = do
                 authed = applyAuthSessionChecked clientEnv.messages authSeq (Right session) s
             in  authed { workspaceLoad = authed.workspaceLoad { bootAuthScrubPending = True } }
         stAfterAuth <- get
-        let nextAuthSeq :: Int
+        let nextAuthSeq :: SessionSeq
             nextAuthSeq = stAfterAuth.authSessionSeq
 
             appBase :: Text
@@ -683,22 +692,22 @@ handleAuthSessionChecked env seqNo eSession = do
             standalone <- clientEnv.offlineStore.isPwaStandalone
             case ePrevCached of
                 Right (Just prevCap) | prevCap.user.id /= session.user.id -> do
-                    discardBootPrefetch
+                    clientEnv.discardBootPrefetch
                     clearApiClientEtagCache clientEnv.apiClient
                     clientEnv.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
                     clientEnv.offlineStore.clearUserCachedDocs prevCap.user.id
-                    pure (BootCachedAuthScrubChecked nextAuthSeq (Just prevCap.user.id) Nothing)
+                    pure (LifecycleAct (BootCachedAuthScrubChecked nextAuthSeq (Just prevCap.user.id) Nothing))
                 _ -> do
                     mPwaDoc <-
                         if standalone
                             then clientEnv.offlineStore.loadPwaLastOpenedDoc appBase session.user.id
                             else pure Nothing
-                    pure (BootCachedAuthScrubChecked nextAuthSeq Nothing mPwaDoc)
+                    pure (LifecycleAct (BootCachedAuthScrubChecked nextAuthSeq Nothing mPwaDoc))
 
 -- | 'OfflineAuthProfileLoaded' アクションを処理する: オフライン起動時の IndexedDB キャッシュ済み認証プロフィール読み込み結果 (世代番号, 検証時刻, 結果)
 handleOfflineAuthProfileLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> UTCTime
     -> Either Text (Maybe CachedAuthProfile)
     -> Effect () () ClientState ClientAction
@@ -728,7 +737,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                                 { displaySettings = resetSyncedDisplayToBaseline s.guestDisplaySettings s.displaySettings
                                 }
                         io_ $ do
-                            discardBootPrefetch
+                            env.discardBootPrefetch
                             clearApiClientEtagCache env.apiClient
                             env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) Nothing Nothing
                             env.offlineStore.deleteCachedAuthProfile
@@ -746,21 +755,21 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                             && isNothing stNow.routing.pendingDeepLinkDocId
                             && isNothing stNow.workspaceLoad.pwaRestoreDocId
                             && not stNow.routing.suppressInitialDraftAutoOpen
-                            then io (PwaRestoreTargetLoaded stNow.authSessionSeq <$> env.offlineStore.loadPwaLastOpenedDoc (toText stNow.routing.appBasePath) cached.user.id)
+                            then io (LifecycleAct . PwaRestoreTargetLoaded stNow.authSessionSeq <$> env.offlineStore.loadPwaLastOpenedDoc (toText stNow.routing.appBasePath) cached.user.id)
                             else bootstrapOfflineWorkspace env
                 _ -> do
                     modify $ resetWorkspaceForUnauthenticated
                         emptyAuthFormState
                         (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
                         Nothing
-                    io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
+                    io_ (env.discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
 
 -- | 'AuthSessionRevalidated' アクションを処理する: オフラインキャッシュ認証状態からのオンライン復帰時 @GET /api/auth/me@ 再認証結果 (世代番号, 手動再読込由来か, 結果)
 handleAuthSessionRevalidated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Bool
     -> Either ApiClientError AuthSessionResponse
     -> Effect () () ClientState ClientAction
@@ -809,7 +818,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                             , connectionStatus   = ConnOnline
                             , networkStatus      = NetworkOnline
                             , syncRetryAttempt   = if Map.null s.pendingSaves then 0 else s.syncRetryAttempt
-                            , syncRetrySeq       = if Map.null s.pendingSaves then s.syncRetrySeq + 1 else s.syncRetrySeq
+                            , syncRetrySeq       = if Map.null s.pendingSaves then nextReqSeq s.syncRetrySeq else s.syncRetrySeq
                             , lastError          = Nothing
                             }
                         cacheAuthProfileLocally env session.user session.sessionExpiresAt
@@ -830,7 +839,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         abortAllTransferHandles env stCur
                         releaseSyncLockIfHeld env
                         io_ $ do
-                            discardBootPrefetch
+                            env.discardBootPrefetch
                             clearApiClientEtagCache env.apiClient
                             env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
                             env.offlineStore.clearUserCachedDocs cachedUser.id
@@ -927,7 +936,7 @@ handleSubmitAuthForm env = do
                         Left errMsg ->
                             updateAuthFormField (\ f -> f { formError = Just errMsg })
                         Right loginReq -> do
-                            let seqNo :: Int
+                            let seqNo :: SessionSeq
                                 seqNo = st.authSessionSeq
                             modify $ \ s -> s
                                 { authState    = AuthUnauthenticated form
@@ -939,7 +948,7 @@ handleSubmitAuthForm env = do
                                 , lastError    = Nothing
                                 , statusNotice = Nothing
                                 }
-                            io (AuthSubmitted seqNo AuthModeLogin <$> loginUser env.apiClient loginReq)
+                            io (AuthAct . AuthSubmitted seqNo AuthModeLogin <$> loginUser env.apiClient loginReq)
                 AuthModeRegister
                     | not st.registrationEnabled ->
                         updateAuthFormField $ \ f -> f
@@ -954,7 +963,7 @@ handleSubmitAuthForm env = do
                         Left errMsg ->
                             updateAuthFormField (\ f -> f { formError = Just errMsg })
                         Right regReq -> do
-                            let seqNo :: Int
+                            let seqNo :: SessionSeq
                                 seqNo = st.authSessionSeq
                             modify $ \ s -> s
                                 { authState    = AuthUnauthenticated form
@@ -966,13 +975,13 @@ handleSubmitAuthForm env = do
                                 , lastError    = Nothing
                                 , statusNotice = Nothing
                                 }
-                            io (AuthSubmitted seqNo AuthModeRegister <$> registerUser env.apiClient regReq)
+                            io (AuthAct . AuthSubmitted seqNo AuthModeRegister <$> registerUser env.apiClient regReq)
         _ -> pure ()
 
 -- | 'AuthSubmitted' アクションを処理する: @POST /api/auth/login@ または @POST /api/auth/register@ の結果受信
 handleAuthSubmitted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> AuthFormMode
     -> Either ApiClientError AuthSessionResponse
     -> Effect () () ClientState ClientAction
@@ -982,7 +991,7 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
         modify (applyAuthSubmitted env.messages seqNo submittedMode eSession)
         case eSession of
             Right session -> do
-                io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
+                io_ (env.discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                 when (submittedMode == AuthModeRegister) $ do
                     -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
                     -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。
@@ -1017,10 +1026,10 @@ handleRequestLogout env = do
                                 else if not st.workspaceLoad.isDocumentFirstBoot || st.workspaceLoad.fullOfflineStoreLoaded
                                     then executeLogout env
                                     else for_ (currentUserId st) $ \ uid -> do
-                                        let seqNo :: Int
+                                        let seqNo :: SessionSeq
                                             seqNo = st.authSessionSeq
                                         modify (\ s -> s { workspaceLoad = s.workspaceLoad { pendingLogoutAfterCheck = True } })
-                                        io (LogoutProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
+                                        io (LifecycleAct . LogoutProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
         AuthOfflineCached{}
             | not st.isLoggingOut ->
                 modify (\ s -> s { pendingNavigation = Just NavLogout })
@@ -1031,7 +1040,7 @@ handleRequestLogout env = do
 -- 確実に 0 件かつ現在文書もクリーンな場合のみログアウトを実行する。
 handleLogoutProtectedDataChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text LocalProtectedDataSummary
     -> Effect () () ClientState ClientAction
 handleLogoutProtectedDataChecked env seqNo eSummary = do
@@ -1066,7 +1075,7 @@ handleLogoutProtectedDataChecked env seqNo eSummary = do
             _ -> pure ()
 
 -- | 'LoggedOut' アクションを処理する: @POST /api/auth/logout@ の結果受信 (認証セッション世代番号, 結果)
-handleLoggedOut :: ClientEnv -> Int -> Either ApiClientError () -> Effect () () ClientState ClientAction
+handleLoggedOut :: ClientEnv -> SessionSeq -> Either ApiClientError () -> Effect () () ClientState ClientAction
 handleLoggedOut env seqNo eUnit = do
     st <- get
     when (seqNo == st.authSessionSeq) $ case eUnit of
@@ -1102,7 +1111,7 @@ handleSubmitAccountProfile env = do
                     Left vErr ->
                         modify (\ s -> s { accountSettings = s.accountSettings { panelError = Just (formatValidationError env.messages vErr) } })
                     Right mDisp -> do
-                        let seqNo :: Int
+                        let seqNo :: SessionSeq
                             seqNo = st.authSessionSeq
 
                             req :: UpdateProfileRequest
@@ -1119,7 +1128,7 @@ handleSubmitAccountProfile env = do
 -- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
 handleAccountProfileUpdated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError UserProfile
     -> Effect () () ClientState ClientAction
 handleAccountProfileUpdated env seqNo eRes =
@@ -1212,7 +1221,7 @@ handleSubmitChangePassword env = do
                                 Left vErr ->
                                     modify (\ s -> s { accountSettings = acc { panelError = Just (formatValidationError env.messages vErr) } })
                                 Right newPw -> do
-                                    let seqNo :: Int
+                                    let seqNo :: SessionSeq
                                         seqNo = st.authSessionSeq
 
                                         req :: ChangePasswordRequest
@@ -1235,7 +1244,7 @@ handleSubmitChangePassword env = do
 -- | 'PasswordChanged' アクションを処理する: @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
 handlePasswordChanged ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError AuthSessionResponse
     -> Effect () () ClientState ClientAction
 handlePasswordChanged env seqNo eRes =
@@ -1280,7 +1289,7 @@ handlePasswordChanged env seqNo eRes =
                                 , showNewPasswordConfirm  = False
                                 , panelError              = Nothing
                                 , isLoadingSessions       = isSettingsTabOpen SettingsTabAccount s && s.networkStatus == NetworkOnline
-                                , sessionsFetchSeq        = s.accountSettings.sessionsFetchSeq + 1
+                                , sessionsFetchSeq        = nextReqSeq s.accountSettings.sessionsFetchSeq
                                 , sessionsError           = Nothing
                                 }
                             }
@@ -1320,7 +1329,7 @@ handleConfirmRevokeAllSessions env = do
     case currentAuthSession st of
         Just session
             | st.networkStatus == NetworkOnline && not (isAccountSettingsBusy st.accountSettings) && not (isSwrPending st) -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { accountSettings = s.accountSettings
@@ -1335,7 +1344,7 @@ handleConfirmRevokeAllSessions env = do
 -- | 'AllSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-all@ の応答受信 (認証世代, 結果)
 handleAllSessionsRevoked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError RevokeSessionsResponse
     -> Effect () () ClientState ClientAction
 handleAllSessionsRevoked env seqNo eRes =
@@ -1358,7 +1367,7 @@ handleRefreshStorageUsage env = do
     st <- get
     case currentUserProfile st of
         Just userProf | isSettingsTabOpen SettingsTabAccount st -> do
-            let seqNo :: Int
+            let seqNo :: SessionSeq
                 seqNo = st.authSessionSeq
 
                 uid :: UserId
@@ -1384,7 +1393,7 @@ handleRefreshStorageUsage env = do
 -- | 'StorageUsageLoaded' アクションを処理する: @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
 handleStorageUsageLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> UTCTime
     -> Either ApiClientError StorageUsageResponse
     -> Effect () () ClientState ClientAction
@@ -1434,7 +1443,7 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
 
 -- | 'LocalCacheUsageLoaded' アクションを処理する: IndexedDB ローカルキャッシュ使用量集計の応答受信
 handleLocalCacheUsageLoaded ::
-       Int
+       SessionSeq
     -> Either Text LocalCacheUsage
     -> Effect () () ClientState ClientAction
 handleLocalCacheUsageLoaded seqNo eLocal = do
@@ -1490,7 +1499,7 @@ handleConfirmClearLocalCache env = do
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { accountSettings = s.accountSettings
@@ -1505,7 +1514,7 @@ handleConfirmClearLocalCache env = do
 -- | 'LocalCacheCleared' アクションを処理する: ローカル文書キャッシュクリア結果の反映 (ドラフト・未同期保存キュー・競合退避は完全保護)
 handleLocalCacheCleared ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text ()
     -> Effect () () ClientState ClientAction
 handleLocalCacheCleared env seqNo eRes = do
@@ -1566,7 +1575,7 @@ handleSubmitTrashRetention env = do
                                 }
                             }
                     Right validDays -> do
-                        let seqNo :: Int
+                        let seqNo :: SessionSeq
                             seqNo = st.authSessionSeq
 
                             req :: UpdateTrashRetentionRequest
@@ -1587,7 +1596,7 @@ handleSubmitTrashRetention env = do
 -- | 'TrashRetentionSaved' アクションを処理する: @PUT /api/auth/trash-retention@ の応答受信
 handleTrashRetentionSaved ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> UTCTime
     -> Either ApiClientError StorageUsageResponse
     -> Effect () () ClientState ClientAction
@@ -1631,11 +1640,11 @@ handleRefreshActiveSessions env = do
             | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not st.accountSettings.isLoadingSessions -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
 
-                    nextFetchSeq :: Int
-                    nextFetchSeq = st.accountSettings.sessionsFetchSeq + 1
+                    nextFetchSeq :: ReqSeq SessionsFetchTag
+                    nextFetchSeq = nextReqSeq st.accountSettings.sessionsFetchSeq
                 modify $ \ s -> s
                     { accountSettings = s.accountSettings
                         { isLoadingSessions = True
@@ -1649,8 +1658,8 @@ handleRefreshActiveSessions env = do
 -- | 'ActiveSessionsLoaded' アクションを処理する: @GET /api/auth/sessions@ の応答受信 (認証世代, セッション取得世代, 結果)
 handleActiveSessionsLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq SessionsFetchTag
     -> Either ApiClientError ActiveSessionListResponse
     -> Effect () () ClientState ClientAction
 handleActiveSessionsLoaded env seqNo fetchSeq eRes =
@@ -1689,7 +1698,7 @@ handleRevokeActiveSession env sid = do
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { accountSettings = s.accountSettings
@@ -1703,7 +1712,7 @@ handleRevokeActiveSession env sid = do
 -- | 'ActiveSessionRevoked' アクションを処理する: @DELETE /api/auth/sessions/{sessionId}@ の応答受信
 handleActiveSessionRevoked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> SessionId
     -> Either ApiClientError ()
     -> Effect () () ClientState ClientAction
@@ -1722,7 +1731,7 @@ handleActiveSessionRevoked env seqNo sid eRes =
                     { accountSettings = s.accountSettings
                         { revokingSessionId = Nothing
                         , isLoadingSessions = False
-                        , sessionsFetchSeq  = s.accountSettings.sessionsFetchSeq + 1
+                        , sessionsFetchSeq  = nextReqSeq s.accountSettings.sessionsFetchSeq
                         , sessionsError     = Nothing
                         , activeSessions    = filter (\ info -> info.sessionId /= sid) s.accountSettings.activeSessions
                         }
@@ -1764,7 +1773,7 @@ handleConfirmRevokeOtherSessions env = do
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { accountSettings = s.accountSettings
@@ -1779,7 +1788,7 @@ handleConfirmRevokeOtherSessions env = do
 -- | 'OtherSessionsRevoked' アクションを処理する: @POST /api/auth/sessions/revoke-others@ の応答受信
 handleOtherSessionsRevoked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError RevokeSessionsResponse
     -> Effect () () ClientState ClientAction
 handleOtherSessionsRevoked env seqNo eRes =
@@ -1797,7 +1806,7 @@ handleOtherSessionsRevoked env seqNo eRes =
                     { accountSettings = s.accountSettings
                         { isRevokingOtherSessions = False
                         , isLoadingSessions       = False
-                        , sessionsFetchSeq        = s.accountSettings.sessionsFetchSeq + 1
+                        , sessionsFetchSeq        = nextReqSeq s.accountSettings.sessionsFetchSeq
                         , sessionsError           = Nothing
                         , activeSessions          = filter (.isCurrent) s.accountSettings.activeSessions
                         }
@@ -1878,7 +1887,7 @@ handleConfirmDeleteAccount env = do
                                 }
                             }
                     Right curPw -> do
-                        let seqNo :: Int
+                        let seqNo :: SessionSeq
                             seqNo = st.authSessionSeq
 
                             req :: DeleteAccountRequest
@@ -1899,7 +1908,7 @@ handleConfirmDeleteAccount env = do
 -- | 'AccountDeleted' アクションを処理する: @DELETE /api/auth/account@ の応答受信
 handleAccountDeleted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError ()
     -> Effect () () ClientState ClientAction
 handleAccountDeleted env seqNo eRes =
@@ -1941,16 +1950,16 @@ handleTabBecameVisible env = do
             | st.networkStatus == NetworkOnline
                 && not st.isLoggingOut
                 && not st.isCheckingVisibilityAuth -> do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify (\ s -> s { isCheckingVisibilityAuth = True })
-                withAuthedApi env (fmap (VisibilityAuthChecked seqNo) . getCurrentUser)
+                withAuthedApi env (fmap (AuthAct . VisibilityAuthChecked seqNo) . getCurrentUser)
         _ -> pure ()
 
 -- | 'VisibilityAuthChecked' アクションを処理する: タブ復帰時の軽量 @GET /api/auth/me@ 認証整合チェック結果 (認証世代, 結果)
 handleVisibilityAuthChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError AuthSessionResponse
     -> Effect () () ClientState ClientAction
 handleVisibilityAuthChecked env seqNo eSession = do
@@ -1995,7 +2004,7 @@ handleTabBecameHidden env = do
 -- 残留表示設定をゲスト基準へ戻すとともに PWA スタンドアロン復元対象文書 ID を引き継ぐ (認証世代, 前回キャッシュ所有者, PWA 復元対象文書 ID)
 handleBootCachedAuthScrubChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Maybe UserId
     -> Maybe DocumentId
     -> Effect () () ClientState ClientAction
@@ -2111,3 +2120,41 @@ handleAccountSettingsAction env action = case action of
         handleConfirmDeleteAccount env
     AccountDeleted a1 a2 ->
         handleAccountDeleted env a1 a2
+
+-- | ヘルスチェック・認証セッション確認・ログイン／登録フォーム・ログアウトのサブアクションを処理する。
+handleAuthAction :: ClientEnv -> AuthAction -> Effect () () ClientState ClientAction
+handleAuthAction env action = case action of
+    RefreshAll ->
+        handleRefreshAll env
+    HealthChecked a1 ->
+        handleHealthChecked env a1
+    AuthSessionChecked a1 a2 ->
+        handleAuthSessionChecked env a1 a2
+    OfflineAuthProfileLoaded a1 a2 a3 ->
+        handleOfflineAuthProfileLoaded env a1 a2 a3
+    AuthSessionRevalidated a1 a2 a3 ->
+        handleAuthSessionRevalidated env a1 a2 a3
+    SwitchAuthMode a1 ->
+        handleSwitchAuthMode a1
+    UpdateAuthUsername a1 ->
+        handleUpdateAuthUsername a1
+    UpdateAuthDisplayName a1 ->
+        handleUpdateAuthDisplayName a1
+    UpdateAuthPassword a1 ->
+        handleUpdateAuthPassword a1
+    UpdateAuthPasswordConfirm a1 ->
+        handleUpdateAuthPasswordConfirm a1
+    ToggleAuthPasswordVisibility ->
+        handleToggleAuthPasswordVisibility
+    ToggleAuthPasswordConfirmVisibility ->
+        handleToggleAuthPasswordConfirmVisibility
+    SubmitAuthForm ->
+        handleSubmitAuthForm env
+    AuthSubmitted a1 a2 a3 ->
+        handleAuthSubmitted env a1 a2 a3
+    RequestLogout ->
+        handleRequestLogout env
+    LoggedOut a1 a2 ->
+        handleLoggedOut env a1 a2
+    VisibilityAuthChecked a1 a2 ->
+        handleVisibilityAuthChecked env a1 a2

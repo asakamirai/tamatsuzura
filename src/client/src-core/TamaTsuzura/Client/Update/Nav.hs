@@ -114,6 +114,21 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Client.Action
     ( AccountSettingsAction(..)
     , ClientAction(..)
+    , AuthAction(..)
+    , BackupZipAction(..)
+    , DocumentsAction(..)
+    , LifecycleAction(..)
+    , OfflineSyncAction(..)
+    , PrefsSyncAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( DocsListTag
+    , ReqSeq
+    , SessionSeq
+    , TemplatesFetchTag
+    , UserPrefsMutationTag
+    , nextReqSeq
+    , nextSessionSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
@@ -210,8 +225,8 @@ import           TamaTsuzura.Client.Update.PrefsSync
 triggerSessionBootstrap :: ClientEnv -> Effect () () ClientState ClientAction
 triggerSessionBootstrap env = do
     st <- get
-    let nextAuthSeq :: Int
-        nextAuthSeq = st.authSessionSeq + 1
+    let nextAuthSeq :: SessionSeq
+        nextAuthSeq = nextSessionSeq st.authSessionSeq
     modify $ \ s -> s
         { connectionStatus = ConnChecking
         , authState        = AuthChecking
@@ -220,8 +235,8 @@ triggerSessionBootstrap env = do
         }
     io $ do
         online <- env.offlineStore.isBrowserOnline
-        pure (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline))
-    io (AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
+        pure (OfflineSyncAct (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline)))
+    io (AuthAct . AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
 
 -- | オンライン認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
 -- 起動時オープン優先順位: 明示的 @/documents/\<id\>@ URL > PWA スタンドアロン最終閲覧文書 > 通常一覧＆ドラフト自動復元。
@@ -279,10 +294,10 @@ loadDocumentFirstWorkspace :: ClientEnv -> DocumentId -> Effect () () ClientStat
 loadDocumentFirstWorkspace env docId = do
     st <- get
     for_ (currentUserId st) $ \ uid -> do
-        let authSeq :: Int
+        let authSeq :: SessionSeq
             authSeq = st.authSessionSeq
 
-            mutSeq :: Int
+            mutSeq :: ReqSeq UserPrefsMutationTag
             mutSeq = st.prefsSync.userPrefsMutationSeq
 
             shouldFetchRemote :: Bool
@@ -311,9 +326,9 @@ loadDocumentFirstWorkspace env docId = do
                 }
             , lastError          = Nothing
             }
-        io (DocumentLocalBootstrapLoaded authSeq mutSeq docId <$> loadDocLocalBootstrapWithFallback env uid docId)
+        io (LifecycleAct . DocumentLocalBootstrapLoaded authSeq mutSeq docId <$> loadDocLocalBootstrapWithFallback env uid docId)
         when shouldFetchRemote $
-            withAuthedApi env (\ api -> DocumentLoaded authSeq docId <$> getDocument api docId)
+            withAuthedApi env (\ api -> DocumentsAct . DocumentLoaded authSeq docId <$> getDocument api docId)
 
 -- | 'DocumentLocalBootstrapLoaded' アクションを処理する: 文書ファースト起動時の対象文書 1 件ポイント IDB 読込結果。
 -- 対象文書のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モード・ユーザー設定を状態へ統合し、
@@ -321,8 +336,8 @@ loadDocumentFirstWorkspace env docId = do
 -- バッファ応答が未着でローカル優先条件 (オフライン・ローカル仮 ID・未同期保存あり) を満たす場合は即座に開く。
 handleDocumentLocalBootstrapLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq UserPrefsMutationTag
     -> DocumentId
     -> Either Text DocumentLocalBootstrap
     -> Effect () () ClientState ClientAction
@@ -330,7 +345,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
     stBefore <- get
     case currentUserId stBefore of
         Just uid | seqNo == stBefore.authSessionSeq -> do
-            let mDeferred :: Maybe (Int, DocumentId, Either ApiClientError Document)
+            let mDeferred :: Maybe (SessionSeq, DocumentId, Either ApiClientError Document)
                 mDeferred = case stBefore.workspaceLoad.deferredDocLoadResp of
                     Just item@(bSeq, bDocId, _) | bSeq == seqNo && bDocId == docId -> Just item
                     _                                                              -> Nothing
@@ -345,8 +360,8 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                 }
             case eBoot of
                 Left dbErr -> do
-                    io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Left dbErr)))
-                    io (pure (RecentDocIdsLoaded seqNo uid (Left dbErr)))
+                    io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Left dbErr))))
+                    io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Left dbErr))))
                     stMid <- get
                     let isLocalOnly :: Bool
                         isLocalOnly =
@@ -355,7 +370,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                 || isNothing (currentAuthSession stMid)
                     case mDeferred of
                         Just (bSeq, bDocId, bResp) | stMid.openingDocumentId == Just docId ->
-                            io (pure (DocumentLoaded bSeq bDocId bResp))
+                            io (pure (DocumentsAct (DocumentLoaded bSeq bDocId bResp)))
                         _ | isLocalOnly && stMid.openingDocumentId == Just docId && isNothing stMid.selectedDocument -> do
                             modify $ \ s -> s
                                 { openingDocumentId  = Nothing
@@ -438,9 +453,9 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                 , cursorPositions = nextCursors
                                 , docViewModes    = nextViewModes
                                 }
-                    io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs)))
-                    io (pure (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates)))
-                    io (pure (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds)))
+                    io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs))))
+                    io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
+                    io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
                     stMid <- get
                     let mEffectivePending :: Maybe PendingSyncSave
                         mEffectivePending = Map.lookup docId stMid.pendingSaves
@@ -454,7 +469,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                     when (stMid.openingDocumentId == Just docId) $
                         case mDeferred of
                             Just (bSeq, bDocId, bResp) ->
-                                io (pure (DocumentLoaded bSeq bDocId bResp))
+                                io (pure (DocumentsAct (DocumentLoaded bSeq bDocId bResp)))
                             Nothing | preferLocal ->
                                 case (mCached, mEffectivePending) of
                                     (Just cached, _) -> do
@@ -515,7 +530,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
 -- | 'PostOpenIdleHydrationFired' アクションを処理する: 文書ダイレクト起動完了後のアイドル補完。
 -- 初期クリティカルパス完了後にサーバ設定・カーソル同期を開始し、他文書の保護対象ローカルデータが存在する場合のみ
 -- 全件オフラインストア読込と自動同期を起動する (モバイル／折りたたみ時の不要な一覧 API 発行は行わない)。
-handlePostOpenIdleHydrationFired :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+handlePostOpenIdleHydrationFired :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 handlePostOpenIdleHydrationFired env seqNo = do
     st <- get
     when (seqNo == st.authSessionSeq && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
@@ -534,19 +549,19 @@ handlePostOpenIdleHydrationFired env seqNo = do
                     withAuthedApi env $ \ api -> do
                         now <- env.getCurrentUtcTime
                         let sections = Set.fromList [BootstrapPreferences, BootstrapCursors]
-                        WorkspaceBootstrapLoaded seqNo st.listRequestSeq st.templateModal.tplRequestSeq uid st.filterState.status sections now
+                        LifecycleAct . WorkspaceBootstrapLoaded seqNo st.listRequestSeq st.templateModal.tplRequestSeq uid st.filterState.status sections now
                             <$> fetchWorkspaceBootstrap api sections Nothing Nothing
                 unless shouldPullPrefs $
-                    withAuthedApi env (fmap (ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
+                    withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
             when (not st.workspaceLoad.fullOfflineStoreLoaded && not st.workspaceLoad.fullOfflineStoreLoading) $
-                io (BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
+                io (LifecycleAct . BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
 
 -- | 'BackgroundProtectedDataChecked' アクションを処理する: アイドル時の軽量保護データ件数確認結果。
 -- 他文書に未保存ドラフト・未同期保存キュー・競合が 1 件以上存在する場合、または IDB 確認失敗時 (フェイルセーフ) は
 -- 全件オフラインストアを読み込み、自動同期とドラフトセンターバッジ整合を担保する。
 handleBackgroundProtectedDataChecked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either Text LocalProtectedDataSummary
     -> Effect () () ClientState ClientAction
 handleBackgroundProtectedDataChecked env seqNo eSummary = do
@@ -564,7 +579,7 @@ loadOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 loadOfflineWorkspace env = do
     st <- get
     for_ (currentUserId st) $ \ uid -> do
-        let authSeq :: Int
+        let authSeq :: SessionSeq
             authSeq = st.authSessionSeq
         modify $ \ s -> s
             { offlineStoreLoading    = True
@@ -582,15 +597,15 @@ loadOfflineWorkspace env = do
         io $ do
             eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
             ePending   <- env.offlineStore.listPendingSaves uid
-            OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
-        io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
-        io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-        io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-        io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-        io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
-        io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
+            OfflineSyncAct . OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+        io (OfflineSyncAct . DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
+        io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+        io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
+        io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+        io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+        io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
-probeRemainingStoredDrafts :: ClientEnv -> Int -> Maybe DocumentId -> Effect () () ClientState ClientAction
+probeRemainingStoredDrafts :: ClientEnv -> SessionSeq -> Maybe DocumentId -> Effect () () ClientState ClientAction
 probeRemainingStoredDrafts env seqNo mExcludeId = do
     stNow <- get
     when (isJust (currentAuthSession stNow) && stNow.networkStatus == NetworkOnline) $
@@ -606,7 +621,7 @@ probeRemainingStoredDrafts env seqNo mExcludeId = do
                 , not (Map.member sd.docId stNow.orphanedDrafts)
                 ]
         in  for_ otherDraftIds $ \ otherId ->
-                withAuthedApi env (\ api -> StoredDraftProbed seqNo otherId <$> getDocument api otherId)
+                withAuthedApi env (\ api -> OfflineSyncAct . StoredDraftProbed seqNo otherId <$> getDocument api otherId)
 
 -- | 存在しない文書 ID 等へのディープリンク取得失敗時に、一覧ルートへフォールバックして URL とエディタを整合させる。
 reconcileFailedDeepLinkRoute :: ClientEnv -> Effect () () ClientState ClientAction
@@ -696,7 +711,7 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
-                    io (CachedDocumentLoaded stNow.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument uid docId)
+                    io (OfflineSyncAct . CachedDocumentLoaded stNow.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument uid docId)
                 _ -> when (isJust (currentAuthSession stNow)) $ do
                     modify $ \ s -> s
                         { openingDocumentId   = Just docId
@@ -708,10 +723,10 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                         , mobilePane          = PaneEditor
                         , lastError           = Nothing
                         }
-                    withAuthedApi env (\ api -> DocumentLoaded st.authSessionSeq docId <$> getDocument api docId)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentLoaded st.authSessionSeq docId <$> getDocument api docId)
 
 -- | 起動直後の初期ディープリンク文書または直近ドラフト文書の自動オープン条件を判定して実行する。
-maybeOpenInitialDocument :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+maybeOpenInitialDocument :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 maybeOpenInitialDocument env seqNo = do
     stMid <- get
     unless stMid.routing.initialRoutePending $
@@ -733,7 +748,7 @@ maybeOpenInitialDocument env seqNo = do
                 Nothing ->
                     maybeAutoOpenLatestDraft env seqNo
 
-maybeAutoOpenLatestDraft :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+maybeAutoOpenLatestDraft :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 maybeAutoOpenLatestDraft env seqNo = do
     stMid <- get
     let mLatest :: Maybe StoredDraft
@@ -781,7 +796,7 @@ maybeAutoOpenLatestDraft env seqNo = do
                                     , openingFromDeepLink = False
                                     }
                                 }
-                            io (CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument uid latest.docId)
+                            io (OfflineSyncAct . CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument uid latest.docId)
                         | otherwise -> pure ()
                     (Nothing, _) -> pure ()
                 else do
@@ -794,13 +809,13 @@ maybeAutoOpenLatestDraft env seqNo = do
                             }
                         , mobilePane          = PaneEditor
                         }
-                    withAuthedApi env (\ api -> DocumentLoaded seqNo latest.docId <$> getDocument api latest.docId)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentLoaded seqNo latest.docId <$> getDocument api latest.docId)
     -- 最新 1 件以外にも未保存ドラフトが残っている場合 (既に別文書を開いている場合も含む)、
     -- オンラインであればバックグラウンドで存在確認を行い、404 だった複数件の孤立ドラフトも救出バナーへ提示する。
     probeRemainingStoredDrafts env seqNo (if canAutoOpen then fmap (.docId) mLatest else Nothing)
 
 -- | オフラインストア読込完了後に初期文書オープンとオンライン未同期キュー消化を開始する。
-postOfflineStoreLoaded :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+postOfflineStoreLoaded :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 postOfflineStoreLoaded env seqNo = do
     modify (\ s -> s { offlineStoreLoading = False })
     stAfter <- get
@@ -828,7 +843,7 @@ postOfflineStoreLoaded env seqNo = do
 -- | 全件オフラインストア 4 系統 (OfflineSummaries / Drafts / CursorPositions / DocViewModes) の合流完了処理。
 -- どのストアが最後に到着しても決定的に完了フラグ更新・初期文書オープン（または残存ドラフト確認）・
 -- 自動同期・保留中 Wiki リンク解決を一貫実行する (M73 Phase 1)。
-finalizeFullOfflineStoreConvergence :: ClientEnv -> Int -> Effect () () ClientState ClientAction
+finalizeFullOfflineStoreConvergence :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 finalizeFullOfflineStoreConvergence env seqNo = do
     modify $ \ s -> s
         { workspaceLoad = s.workspaceLoad
@@ -951,7 +966,7 @@ discardLocalUnsyncedDocument env docId = do
                 }
                 & setAutoDismissNotice env.messages.noticeLocalDocDiscarded
     when (Map.member docId stBefore.writingStats.writingGoals) $ do
-        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
         persistCurrentUserPrefs env
     for_ (currentUserId stBefore) $ \ uid ->
         io_ $ do
@@ -974,14 +989,14 @@ loadAuthenticatedWorkspace env = do
     st <- get
     case (currentAuthSession st, currentUserId st) of
         (Just _, Just uid) -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
-                nextListSeq :: Int
-                nextListSeq = st.listRequestSeq + 1
+                nextListSeq :: ReqSeq DocsListTag
+                nextListSeq = nextReqSeq st.listRequestSeq
 
-                nextTplSeq :: Int
-                nextTplSeq = st.templateModal.tplRequestSeq + 1
+                nextTplSeq :: ReqSeq TemplatesFetchTag
+                nextTplSeq = nextReqSeq st.templateModal.tplRequestSeq
 
                 isOnline :: Bool
                 isOnline = st.networkStatus == NetworkOnline
@@ -1017,18 +1032,18 @@ loadAuthenticatedWorkspace env = do
                 }
             withAuthedApi env $ \ api -> do
                 now <- env.getCurrentUtcTime
-                WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid st.filterState.status sections now
+                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid st.filterState.status sections now
                     <$> fetchWorkspaceBootstrap api sections (Just st.filterState.status) Nothing
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
                 ePending   <- env.offlineStore.listPendingSaves uid
-                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
-            io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
-            io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-            io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-            io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-            io (CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
-            io (RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
+                OfflineSyncAct . OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+            io (OfflineSyncAct . DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
+            io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+            io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
+            io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+            io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
         _ -> pure ()
 
 -- | 未保存変更の確認を経た遷移要求 ('PendingNavigation') を実際の文書切替・作成・複製・ログアウト等へ実行する。
@@ -1090,7 +1105,7 @@ executeNavigation env nav = case nav of
         when (stAfterStatus.networkStatus == NetworkOnline && isJust (currentAuthSession stAfterStatus)) $ do
             reloadTagsAndFolders env
             when (nextStatus == StatusTrashed || nextStatus == StatusAll) $ do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = stAfterStatus.authSessionSeq
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
@@ -1132,9 +1147,9 @@ executeNavigation env nav = case nav of
         syncEditorFromCurrentState env True
         ensureSidebarWorkspaceLoaded env
     NavImportDocument ->
-        io (ImportFilePicked <$> env.fileTransfer.pickImportFile)
+        io (BackupZipAct . ImportFilePicked <$> env.fileTransfer.pickImportFile)
     NavDropImport pickRes unsupNames ->
-        io (pure (DropImportConfirmed pickRes unsupNames))
+        io (pure (BackupZipAct (DropImportConfirmed pickRes unsupNames)))
     NavCreateFromTemplate tpl customTitle ->
         executeCreateFromTemplate env tpl customTitle
     NavRecoverOrphanedDraft docId -> do
@@ -1154,7 +1169,7 @@ executeNavigation env nav = case nav of
                                 , lastError                    = Nothing
                                 , statusNotice                 = Nothing
                                 }
-                            withAuthedApi env (\ api -> OrphanDraftRecovered st.authSessionSeq sd.docId <$> createDocument api session.csrfToken createReq)
+                            withAuthedApi env (\ api -> OfflineSyncAct . OrphanDraftRecovered st.authSessionSeq sd.docId <$> createDocument api session.csrfToken createReq)
             _ -> pure ()
     NavApplyConflictLocal docId -> do
         st <- get
@@ -1162,7 +1177,7 @@ executeNavigation env nav = case nav of
             (Just _, Just conflict)
                 | conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash ->
                     if st.networkStatus == NetworkOnline
-                        then withAuthedApi env (\ api -> ConflictLocalApplyLoaded st.authSessionSeq docId <$> getDocument api docId)
+                        then withAuthedApi env (\ api -> OfflineSyncAct . ConflictLocalApplyLoaded st.authSessionSeq docId <$> getDocument api docId)
                         else case fmap (.document) (Map.lookup docId st.cachedDocuments) of
                             Just cachedDoc
                                 | isTrashed cachedDoc -> markConflictInTrash env docId conflict
@@ -1193,7 +1208,7 @@ executeNavigation env nav = case nav of
                                 , lastError                    = Nothing
                                 , statusNotice                 = Nothing
                                 }
-                            withAuthedApi env (\ api -> ConflictRecoveredAsNew st.authSessionSeq docId <$> createDocument api session.csrfToken createReq)
+                            withAuthedApi env (\ api -> OfflineSyncAct . ConflictRecoveredAsNew st.authSessionSeq docId <$> createDocument api session.csrfToken createReq)
             _ -> pure ()
     NavLogout ->
         executeLogout env
@@ -1264,7 +1279,7 @@ executeNavigation env nav = case nav of
                         , lastError                    = Nothing
                         , statusNotice                 = Nothing
                         }
-                    withAuthedApi clientEnv (\ api -> DocumentCreated st.authSessionSeq <$> createDocument api session.csrfToken initialReq)
+                    withAuthedApi clientEnv (\ api -> DocumentsAct . DocumentCreated st.authSessionSeq <$> createDocument api session.csrfToken initialReq)
                 | otherwise ->
                     createLocalOfflineDocumentWithFolder clientEnv mTargetFolder
             AuthOfflineCached{} ->

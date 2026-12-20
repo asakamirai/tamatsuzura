@@ -18,7 +18,7 @@ import qualified Miso.Html.Element                as H
 import qualified Miso.Html.Event                  as HE
 import qualified Miso.Html.Property               as HP
 import           Miso.String                      (ms)
-import           TamaTsuzura.Client.Action        (ClientAction(..))
+import           TamaTsuzura.Client.Action        (ClientAction(..), DisplayAction(..), ShareAction(..))
 import           TamaTsuzura.Client.I18n
     ( EditorToolsMessages(..)
     , ShareUiMessages(..)
@@ -38,7 +38,6 @@ import           TamaTsuzura.Client.State
     ( ClientState(..)
     , PublicShareViewState(..)
     , SettingsTab(..)
-    , ShareAction(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( isSettingsTabOpen
@@ -118,7 +117,7 @@ viewPublicShareHeader msgs state pv =
                             [ HP.type_ "button"
                             , HP.class_ (if isSettingsTabOpen SettingsTabDisplay state then "tt-btn tt-btn-secondary tt-btn-compact tt-header-settings-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-header-settings-btn")
                             , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabDisplay state then "true" else "false")
-                            , HE.onClick ToggleDisplaySettings
+                            , HE.onClick (DisplayAct ToggleDisplaySettings)
                             ]
                             [ text (ms msgs.actionDisplaySettings) ]
                        , H.button_

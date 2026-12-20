@@ -206,16 +206,16 @@ latestStoredDraft (x : xs) = Just (foldl' pickNewer x xs)
 
 #ifdef WASM
 foreign import javascript unsafe
-    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.scheduleSave === 'function') { s.scheduleSave($1, $2); } })()"
-    jsScheduleSaveDraft :: JSVal -> Int -> IO ()
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.scheduleSaveWithBody === 'function') { s.scheduleSaveWithBody($1, $2, $3); } else if (s && typeof s.scheduleSave === 'function') { try { const obj = JSON.parse($1); obj.body = $2; s.scheduleSave(JSON.stringify(obj), $3); } catch (_e) {} } })()"
+    jsScheduleSaveDraftWithBody :: JSVal -> JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
     "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.scheduleSaveMeta === 'function') { s.scheduleSaveMeta($1, $2); } })()"
     jsScheduleSaveDraftMeta :: JSVal -> Int -> IO ()
 
 foreign import javascript unsafe
-    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.setActiveDraftContext === 'function') { s.setActiveDraftContext($1); } })()"
-    jsSetActiveDraftContext :: JSVal -> IO ()
+    "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.setActiveDraftContextWithBody === 'function') { s.setActiveDraftContextWithBody($1, $2); } else if (s && typeof s.setActiveDraftContext === 'function') { if (!$1) { s.setActiveDraftContext(''); } else { try { const obj = JSON.parse($1); obj.body = $2; s.setActiveDraftContext(JSON.stringify(obj)); } catch (_e) {} } } })()"
+    jsSetActiveDraftContextWithBody :: JSVal -> JSVal -> IO ()
 
 foreign import javascript unsafe
     "(() => { const s = globalThis.__tamatsuzura && globalThis.__tamatsuzura.storage; if (s && typeof s.deleteDraft === 'function') { s.deleteDraft($1, $2); } })()"
@@ -245,8 +245,9 @@ browserDraftStorage = DraftStorage
 scheduleSaveBrowser :: StoredDraft -> IO ()
 #ifdef WASM
 scheduleSaveBrowser sd = do
-    payloadVal <- toJSVal (encodeStoredDraftJson sd)
-    jsScheduleSaveDraft payloadVal defaultDraftDebounceMs
+    metaVal <- toJSVal (encodeStoredDraftMetaJson sd)
+    bodyVal <- toJSVal (toText sd.body)
+    jsScheduleSaveDraftWithBody metaVal bodyVal defaultDraftDebounceMs
 #else
 scheduleSaveBrowser _sd = pure ()
 #endif
@@ -263,17 +264,23 @@ scheduleSaveMetaBrowser _sd = pure ()
 saveDraftImmediatelyBrowser :: StoredDraft -> IO ()
 #ifdef WASM
 saveDraftImmediatelyBrowser sd = do
-    payloadVal <- toJSVal (encodeStoredDraftJson sd)
-    jsScheduleSaveDraft payloadVal 0
+    metaVal <- toJSVal (encodeStoredDraftMetaJson sd)
+    bodyVal <- toJSVal (toText sd.body)
+    jsScheduleSaveDraftWithBody metaVal bodyVal 0
 #else
 saveDraftImmediatelyBrowser _sd = pure ()
 #endif
 
 setActiveDraftContextBrowser :: Maybe StoredDraft -> IO ()
 #ifdef WASM
-setActiveDraftContextBrowser mSd = do
-    payloadVal <- toJSVal (maybe "" encodeStoredDraftJson mSd)
-    jsSetActiveDraftContext payloadVal
+setActiveDraftContextBrowser mSd = case mSd of
+    Nothing -> do
+        emptyVal <- toJSVal ("" :: Text)
+        jsSetActiveDraftContextWithBody emptyVal emptyVal
+    Just sd -> do
+        metaVal <- toJSVal (encodeStoredDraftMetaJson sd)
+        bodyVal <- toJSVal (toText sd.body)
+        jsSetActiveDraftContextWithBody metaVal bodyVal
 #else
 setActiveDraftContextBrowser _mSd = pure ()
 #endif

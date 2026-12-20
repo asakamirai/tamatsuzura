@@ -29,21 +29,40 @@ import qualified Miso.Html.Element            as H
 import qualified Miso.Html.Event              as HE
 import qualified Miso.Html.Property           as HP
 import           Miso.String                  (fromMisoString, ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
+    ( BackupZipAction(..)
+    , BulkOrganizeAction(..)
+    , ClientAction(..)
+    , DraftCenterMergeAction(..)
+    , ExportModalAction(..)
+    , RevisionDiffAction(..)
+    , ShareAction(..)
+    , TemplateAction(..)
+    , resolvePaletteCommandCandidates
+    , resolvePaletteDocCandidates
+    , resolvePaletteHeadingCandidates
+    , DisplayAction(..)
+    , DocumentsAction(..)
+    , ExtensionAction(..)
+    , PaletteAction(..)
+    )
+import           TamaTsuzura.Client.State
     ( AuthState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
-    , BulkOrganizeAction(..)
+    , BulkExportState(..)
     , BulkOrganizeState(..)
-    , ClientAction(..)
+    , BulkTrashState(..)
     , ClientState(..)
     , ConflictMergeState(..)
     , DiffBeforeSaveState(..)
     , DiffRenderSlot(..)
     , DocumentShareModalState(..)
+    , DraftCenterState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
     , ExtensionParamPromptState(..)
+    , ExtensionRuntimeState(..)
     , FilterState(..)
     , MacroUiState(..)
     , MergeCompareBaseline(..)
@@ -53,15 +72,18 @@ import           TamaTsuzura.Client.App
     , MetadataChoice(..)
     , MetadataField(..)
     , PendingNavigation(..)
+    , QuickPaletteState(..)
     , RevisionHistoryState(..)
-    , ShareAction(..)
+    , RoutingState(..)
     , ShareExpiryPreset(..)
-    , TemplateAction(..)
     , TemplateModalState(..)
-    , collectDraftCenterStoredDrafts
-    , countDraftCenterItems
+    , WorkspaceLoadState(..)
     , currentAuthSession
     , currentUserProfile
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( collectDraftCenterStoredDrafts
+    , countDraftCenterItems
     , hasActiveFilters
     , isCurrentDocumentDirty
     , isSwrPending
@@ -69,20 +91,6 @@ import           TamaTsuzura.Client.App
     , resolveBackupPlanStats
     , resolveExportModalResult
     , resolveMergePreviewDiff
-    , resolvePaletteCommandCandidates
-    , resolvePaletteDocCandidates
-    , resolvePaletteHeadingCandidates
-    , BulkExportState(..)
-    , BulkTrashState(..)
-    , DraftCenterState(..)
-    , RoutingState(..)
-    , WorkspaceLoadState(..)
-    , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
-    , ExportModalAction(..)
-    , BackupZipAction(..)
-    , RevisionDiffAction(..)
-    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.BackupZip
@@ -259,16 +267,16 @@ viewModals msgs state =
                             msgs.confirmLocalDeleteBody
                             msgs.actionConfirmLocalDelete
                             msgs.actionCancel
-                            (ConfirmSoftDeleteDocument docId)
-                            CancelSoftDeleteDocument
+                            (DocumentsAct (ConfirmSoftDeleteDocument docId))
+                            (DocumentsAct CancelSoftDeleteDocument)
                             "tt-btn tt-btn-danger"
                         else viewConfirmModal
                             msgs.confirmSoftDeleteTitle
                             msgs.confirmSoftDeleteBody
                             msgs.actionConfirmSoftDelete
                             msgs.actionCancel
-                            (ConfirmSoftDeleteDocument docId)
-                            CancelSoftDeleteDocument
+                            (DocumentsAct (ConfirmSoftDeleteDocument docId))
+                            (DocumentsAct CancelSoftDeleteDocument)
                             "tt-btn tt-btn-danger"
             , case state.confirmPermanentDelete of
                 Nothing    -> H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -279,16 +287,16 @@ viewModals msgs state =
                             msgs.confirmLocalDeleteBody
                             msgs.actionConfirmLocalDelete
                             msgs.actionCancel
-                            (ConfirmPermanentDelete docId)
-                            CancelPermanentDelete
+                            (DocumentsAct (ConfirmPermanentDelete docId))
+                            (DocumentsAct CancelPermanentDelete)
                             "tt-btn tt-btn-danger"
                         else viewConfirmModal
                             msgs.confirmPermanentDelTitle
                             msgs.confirmPermanentDelBody
                             msgs.actionConfirmPermanentDel
                             msgs.actionCancel
-                            (ConfirmPermanentDelete docId)
-                            CancelPermanentDelete
+                            (DocumentsAct (ConfirmPermanentDelete docId))
+                            (DocumentsAct CancelPermanentDelete)
                             "tt-btn tt-btn-danger"
             , if state.bulkTrash.confirmEmptyTrash
                 then
@@ -299,8 +307,8 @@ viewModals msgs state =
                             (if hasTrashFilter then msgs.confirmEmptyFilteredTrashBody else msgs.confirmEmptyTrashBody)
                             (if hasTrashFilter then msgs.actionConfirmEmptyFilteredTrash else msgs.actionConfirmEmptyTrash)
                             msgs.actionCancel
-                            ConfirmEmptyTrash
-                            CancelEmptyTrash
+                            (DocumentsAct ConfirmEmptyTrash)
+                            (DocumentsAct CancelEmptyTrash)
                             "tt-btn tt-btn-danger"
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.bulkOrganize.confirmBulkPermanentDelete
@@ -397,8 +405,8 @@ viewModals msgs state =
                                     else msgs.confirmOfflineLogoutBody)
                                 msgs.actionOfflineLocalLogout
                                 msgs.actionCancel
-                                ConfirmDiscardNavigation
-                                CancelPendingNavigation
+                                (DocumentsAct ConfirmDiscardNavigation)
+                                (DocumentsAct CancelPendingNavigation)
                                 "tt-btn tt-btn-danger"
                             else if isDirty
                                 then viewUnsavedNavModal
@@ -413,16 +421,16 @@ viewModals msgs state =
                                         msgs.confirmLogoutPendingOnlyBody
                                         msgs.actionLogoutAnyway
                                         msgs.actionCancel
-                                        ConfirmDiscardNavigation
-                                        CancelPendingNavigation
+                                        (DocumentsAct ConfirmDiscardNavigation)
+                                        (DocumentsAct CancelPendingNavigation)
                                         "tt-btn tt-btn-danger"
                                     else viewConfirmModal
                                         msgs.confirmLogoutPendingTitle
                                         msgs.confirmLogoutCleanBody
                                         msgs.actionLogout
                                         msgs.actionCancel
-                                        ConfirmDiscardNavigation
-                                        CancelPendingNavigation
+                                        (DocumentsAct ConfirmDiscardNavigation)
+                                        (DocumentsAct CancelPendingNavigation)
                                         "tt-btn tt-btn-primary"
                 Just _ ->
                     viewUnsavedNavModal
@@ -961,7 +969,7 @@ viewBackupZipModal msgs state =
                         [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
-                              , HE.onClick RequestImportDocument
+                              , HE.onClick (BackupZipAct RequestImportDocument)
                               ] <> disabledAttr (isBusy || isSwrPending state || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating || state.isLoggingOut)
                             )
                             [ text (ms msgs.actionImport) ]
@@ -1202,7 +1210,7 @@ viewCommandPaletteModal msgs state =
                         [ HP.type_ "button"
                         , textProp "tabindex" "-1"
                         , HP.class_ (ms btnClass)
-                        , HE.onClick (SelectQuickSwitcherDocument cand.summary.id)
+                        , HE.onClick (PaletteAct (SelectQuickSwitcherDocument cand.summary.id))
                         ]
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
                             ( H.strong_ [ HP.class_ "tt-palette-item-title" ]
@@ -1320,7 +1328,7 @@ viewCommandPaletteModal msgs state =
                         [ HP.type_ "button"
                         , textProp "tabindex" "-1"
                         , HP.class_ (ms btnClass)
-                        , HE.onClick (JumpToOutlineHeading h.sourceLine h.anchorId)
+                        , HE.onClick (DisplayAct (JumpToOutlineHeading h.sourceLine h.anchorId))
                         ]
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
                             [ H.span_ [ HP.class_ "tt-palette-cmd-title-group" ]
@@ -1349,7 +1357,7 @@ viewCommandPaletteModal msgs state =
                         [ HP.type_ "button"
                         , textProp "tabindex" "-1"
                         , HP.class_ "tt-command-palette-item tt-command-palette-item-active"
-                        , HE.onClick (JumpToLineNumber clampedLine)
+                        , HE.onClick (PaletteAct (JumpToLineNumber clampedLine))
                         ]
                         [ H.span_ [ HP.class_ "tt-command-palette-head" ]
                             [ H.strong_ [ HP.class_ "tt-palette-item-title" ] [ text (ms labelTxt) ]
@@ -1383,7 +1391,7 @@ viewCommandPaletteModal msgs state =
             , HP.aria_ "modal" "true"
             , HP.aria_ "label" (ms dialogTitle)
             ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseCommandPalette ] []
+            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (PaletteAct CloseCommandPalette) ] []
             , H.div_ [ HP.class_ "tt-modal-card tt-command-palette" ]
                 [ H.div_ [ HP.class_ "tt-palette-header" ]
                     [ H.h2_ [ HP.class_ "tt-modal-title tt-palette-title" ] [ text (ms dialogTitle) ]
@@ -1398,7 +1406,7 @@ viewCommandPaletteModal msgs state =
                             , HP.aria_ "selected" (if isQuickTabActive then "true" else "false")
                             , textProp "tabindex" (if isQuickTabActive then "0" else "-1")
                             , HP.class_ (if isQuickTabActive then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
-                            , HE.onClick (SetPaletteMode PaletteModeQuickSwitcher)
+                            , HE.onClick (PaletteAct (SetPaletteMode PaletteModeQuickSwitcher))
                             ]
                             [ text (ms pUi.tabQuickSwitcher) ]
                         , H.button_
@@ -1407,7 +1415,7 @@ viewCommandPaletteModal msgs state =
                             , HP.aria_ "selected" (if not isQuickTabActive then "true" else "false")
                             , textProp "tabindex" (if not isQuickTabActive then "0" else "-1")
                             , HP.class_ (if not isQuickTabActive then "tt-palette-tab tt-palette-tab-active" else "tt-palette-tab")
-                            , HE.onClick (SetPaletteMode PaletteModeCommands)
+                            , HE.onClick (PaletteAct (SetPaletteMode PaletteModeCommands))
                             ]
                             [ text (ms pUi.tabCommandPalette) ]
                         ]
@@ -1426,7 +1434,7 @@ viewCommandPaletteModal msgs state =
                       , textProp "spellcheck" "false"
                       , HP.value_ (ms state.quickPalette.commandPaletteQuery)
                       , HP.placeholder_ (ms inputPlaceholder)
-                      , HE.onInput (UpdateCommandPaletteQuery . toTextFromMiso)
+                      , HE.onInput (PaletteAct . UpdateCommandPaletteQuery . toTextFromMiso)
                       ] <> activeDescAttr
                     )
                 , H.div_ [ HP.class_ "tt-palette-status-row" ]
@@ -1465,7 +1473,7 @@ viewCommandPaletteModal msgs state =
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary"
                         , textProp "data-modal-close" "true"
-                        , HE.onClick CloseCommandPalette
+                        , HE.onClick (PaletteAct CloseCommandPalette)
                         ]
                         [ text (ms msgs.actionCloseExtensions) ]
                     ]
@@ -2339,7 +2347,7 @@ viewUnsavedNavModal titleText bodyText saveLabel discardLabel cancelLabel =
         , HP.aria_ "modal" "true"
         , HP.aria_ "label" (ms titleText)
         ]
-        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CancelPendingNavigation ] []
+        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (DocumentsAct CancelPendingNavigation) ] []
         , H.div_ [ HP.class_ "tt-modal-card" ]
             [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms titleText) ]
             , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms bodyText) ]
@@ -2348,19 +2356,19 @@ viewUnsavedNavModal titleText bodyText saveLabel discardLabel cancelLabel =
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary"
                     , textProp "data-modal-close" "true"
-                    , HE.onClick CancelPendingNavigation
+                    , HE.onClick (DocumentsAct CancelPendingNavigation)
                     ]
                     [ text (ms cancelLabel) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-danger"
-                    , HE.onClick ConfirmDiscardNavigation
+                    , HE.onClick (DocumentsAct ConfirmDiscardNavigation)
                     ]
                     [ text (ms discardLabel) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary"
-                    , HE.onClick ConfirmSaveAndNavigate
+                    , HE.onClick (DocumentsAct ConfirmSaveAndNavigate)
                     ]
                     [ text (ms saveLabel) ]
                 ]
@@ -2759,12 +2767,12 @@ viewExtensionParamPromptModal msgs state pr =
                 cmdDesc :: Text
                 cmdDesc = localizeText msgs cmd.description
             in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "labelledby" "tt-ext-param-modal-title" ]
-                    [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CancelExtensionParamPrompt ] []
+                    [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (ExtensionAct CancelExtensionParamPrompt) ] []
                     , H.div_ [ HP.class_ "tt-modal-card tt-ext-param-modal" ]
                         [ H.h2_ [ HP.id_ "tt-ext-param-modal-title", HP.class_ "tt-modal-title" ]
                             [ text (ms (eUi.extParamPromptTitlePrefix <> cmdLbl)) ]
                         , H.p_ [ HP.class_ "tt-modal-body" ] [ text (ms cmdDesc) ]
-                        , H.form_ [ HE.onSubmit ConfirmExtensionParamPrompt ]
+                        , H.form_ [ HE.onSubmit (ExtensionAct ConfirmExtensionParamPrompt) ]
                             [ H.div_ [ HP.class_ "tt-ext-param-modal-fields" ]
                                 (map renderField cmd.paramSpecs)
                             , H.div_ [ HP.class_ "tt-modal-actions" ]
@@ -2772,7 +2780,7 @@ viewExtensionParamPromptModal msgs state pr =
                                     [ HP.type_ "button"
                                     , HP.class_ "tt-btn tt-btn-ghost tt-ext-param-cancel-btn"
                                     , textProp "data-modal-close" "true"
-                                    , HE.onClick CancelExtensionParamPrompt
+                                    , HE.onClick (ExtensionAct CancelExtensionParamPrompt)
                                     ]
                                     [ text (ms msgs.actionCancel) ]
                                 , H.button_
@@ -2803,7 +2811,7 @@ viewExtensionParamPromptModal msgs state pr =
                         [ H.input_
                             [ HP.type_ "checkbox"
                             , HP.checked_ (parseBoolParam defVal curVal)
-                            , HE.onChecked (\ (Checked c) -> UpdateExtensionParamPromptValue spec.paramKey (if c then "true" else "false"))
+                            , HE.onChecked (\ (Checked c) -> ExtensionAct (UpdateExtensionParamPromptValue spec.paramKey (if c then "true" else "false")))
                             ]
                         , H.span_ [] [ text (ms lbl) ]
                         ]
@@ -2814,7 +2822,7 @@ viewExtensionParamPromptModal msgs state pr =
                             ( [ HP.type_ "number"
                               , HP.class_ "tt-input tt-ext-param-num"
                               , HP.value_ (ms curVal)
-                              , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                              , HE.onInput (ExtensionAct . UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
                               ]
                                 <> maybe [] (\ n -> [HP.min_ (ms (Txt.pack (show n)))]) mMin
                                 <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
@@ -2830,7 +2838,7 @@ viewExtensionParamPromptModal msgs state pr =
                                   , HP.class_ "tt-input"
                                   , textProp "maxlength" (ms (Txt.pack (show effectiveMaxLen)))
                                   , HP.value_ (ms curVal)
-                                  , HE.onInput (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                                  , HE.onInput (ExtensionAct . UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
                                   ]
                                     <> maybe [] (\ ph -> [HP.placeholder_ (ms (localizeText msgs ph))]) mPh
                                 )
@@ -2841,7 +2849,7 @@ viewExtensionParamPromptModal msgs state pr =
                         , H.select_
                             [ HP.class_ "tt-select"
                             , HP.value_ (ms curVal)
-                            , HE.onChange (UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
+                            , HE.onChange (ExtensionAct . UpdateExtensionParamPromptValue spec.paramKey . toTextFromMiso)
                             ]
                             [ H.option_
                                 [ HP.value_ (ms opt.value)

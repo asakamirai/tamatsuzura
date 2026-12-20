@@ -25,10 +25,16 @@ import qualified Miso.Html.Element                  as H
 import qualified Miso.Html.Event                    as HE
 import qualified Miso.Html.Property                 as HP
 import           Miso.String                        (fromMisoString, ms)
-import           TamaTsuzura.Client.App
+import           TamaTsuzura.Client.Action
     ( AccountSettingsAction(..)
-    , AccountSettingsState(..)
     , ClientAction(..)
+    , VersionInfoAction(..)
+    , DisplayAction(..)
+    , ExtensionAction(..)
+    , PrefsSyncAction(..)
+    )
+import           TamaTsuzura.Client.State
+    ( AccountSettingsState(..)
     , ClientState(..)
     , EditorDraft(..)
     , ExtensionCatalogEntry(..)
@@ -38,15 +44,16 @@ import           TamaTsuzura.Client.App
     , ServerVersionLoadState(..)
     , SettingsTab(..)
     , VersionComparison(..)
-    , VersionInfoAction(..)
     , VersionInfoModalState(..)
-    , availableSettingsTabs
     , compareClientAndServerVersion
     , computeQuotaPercent
     , currentAuthSession
     , currentUserProfile
-    , effectiveQuickBarCommands
     , isAccountSettingsBusy
+    )
+import           TamaTsuzura.Client.State.Helpers
+    ( availableSettingsTabs
+    , effectiveQuickBarCommands
     , isSettingsModalBusy
     , isSwrPending
     , shouldGuardUnload
@@ -162,7 +169,7 @@ viewSettingsModal msgs state requestedTab =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-close-btn"
                       , textProp "data-modal-close" "true"
-                      , HE.onClick CloseSettingsModal
+                      , HE.onClick (DisplayAct CloseSettingsModal)
                       ] <> disabledAttr isBusy
                     )
                     [ text (ms msgs.actionDismissError) ]
@@ -213,7 +220,7 @@ viewSettingsModal msgs state requestedTab =
     scrimAttrs :: [Attribute ClientState ClientAction]
     scrimAttrs =
         HP.class_ "tt-modal-scrim"
-            : [ HE.onClick CloseSettingsModal | not isBusy ]
+            : [ HE.onClick (DisplayAct CloseSettingsModal) | not isBusy ]
 
     modalCardClass :: Text
     modalCardClass =
@@ -258,7 +265,7 @@ viewSettingsModal msgs state requestedTab =
                   , HP.aria_ "controls" (ms ("tt-settings-panel-" <> tabKey tab))
                   , textProp "tabindex" (if isActive then "0" else "-1")
                   , textProp "data-settings-tab" (ms (tabKey tab))
-                  , HE.onClick (SwitchSettingsTab tab)
+                  , HE.onClick (DisplayAct (SwitchSettingsTab tab))
                   ] <> disabledAttr tabDisabled
                 )
                 [ text (ms (tabLabel tab)) ]
@@ -487,7 +494,7 @@ viewDisplayTabContent msgs state
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-sync-shortcut-btn"
-                              , HE.onClick (SwitchSettingsTab SettingsTabAccount)
+                              , HE.onClick (DisplayAct (SwitchSettingsTab SettingsTabAccount))
                               ] <> disabledAttr (isSettingsModalBusy state || state.isLoggingOut || isSwrPending state || isNothing (currentUserProfile state))
                             )
                             [ text (ms toolsUi.settingsSyncShortcutAction) ]
@@ -540,16 +547,16 @@ viewDisplayTabContent msgs state
             [ text (ms labelTxt) ]
 
     themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
-    themeBtn mode = segBtn (ds.synced.theme == mode) (SetThemeMode mode)
+    themeBtn mode = segBtn (ds.synced.theme == mode) (DisplayAct (SetThemeMode mode))
 
     sizeBtn :: EditorFontSize -> Text -> View () () ClientState ClientAction
-    sizeBtn sz = segBtn (ds.synced.fontSize == sz) (SetEditorFontSize sz)
+    sizeBtn sz = segBtn (ds.synced.fontSize == sz) (DisplayAct (SetEditorFontSize sz))
 
     localeBtn :: UiLocale -> Text -> View () () ClientState ClientAction
-    localeBtn loc = segBtn (ds.synced.locale == loc) (SetUiLocale loc)
+    localeBtn loc = segBtn (ds.synced.locale == loc) (DisplayAct (SetUiLocale loc))
 
     densityBtn :: LayoutDensity -> Text -> View () () ClientState ClientAction
-    densityBtn density = segBtn (ds.device.layoutDensity == density) (SetLayoutDensity density)
+    densityBtn density = segBtn (ds.device.layoutDensity == density) (DisplayAct (SetLayoutDensity density))
 
     toolbarPosBtn :: MobileToolbarPosition -> Text -> Text -> View () () ClientState ClientAction
     toolbarPosBtn pos shortTxt fullTxt =
@@ -561,36 +568,36 @@ viewDisplayTabContent msgs state
                 , HP.aria_ "label" (ms fullTxt)
                 , HP.title_ (ms fullTxt)
                 , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetMobileToolbarPosition pos)
+                , HE.onClick (DisplayAct (SetMobileToolbarPosition pos))
                 ]
                 [ text (ms shortTxt) ]
 
     invisiblesBtn :: Bool -> Text -> View () () ClientState ClientAction
-    invisiblesBtn enabled = segBtn (ds.synced.showInvisibles == enabled) (SetShowInvisibles enabled)
+    invisiblesBtn enabled = segBtn (ds.synced.showInvisibles == enabled) (DisplayAct (SetShowInvisibles enabled))
 
     fontFamilyBtn :: EditorFontFamily -> Text -> View () () ClientState ClientAction
-    fontFamilyBtn fam = segBtn (ds.synced.fontFamily == fam) (SetEditorFontFamily fam)
+    fontFamilyBtn fam = segBtn (ds.synced.fontFamily == fam) (DisplayAct (SetEditorFontFamily fam))
 
     lineHeightBtn :: EditorLineHeight -> Text -> View () () ClientState ClientAction
-    lineHeightBtn lh = segBtn (ds.synced.lineHeight == lh) (SetEditorLineHeight lh)
+    lineHeightBtn lh = segBtn (ds.synced.lineHeight == lh) (DisplayAct (SetEditorLineHeight lh))
 
     contentWidthBtn :: EditorContentWidth -> Text -> View () () ClientState ClientAction
-    contentWidthBtn widthMode = segBtn (ds.synced.contentWidth == widthMode) (SetEditorContentWidth widthMode)
+    contentWidthBtn widthMode = segBtn (ds.synced.contentWidth == widthMode) (DisplayAct (SetEditorContentWidth widthMode))
 
     lineNumbersBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineNumbersBtn enabled = segBtn (ds.synced.showLineNumbers == enabled) (SetShowLineNumbers enabled)
+    lineNumbersBtn enabled = segBtn (ds.synced.showLineNumbers == enabled) (DisplayAct (SetShowLineNumbers enabled))
 
     lineWrapBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineWrapBtn enabled = segBtn (ds.synced.lineWrapping == enabled) (SetLineWrapping enabled)
+    lineWrapBtn enabled = segBtn (ds.synced.lineWrapping == enabled) (DisplayAct (SetLineWrapping enabled))
 
     typewriterBtn :: Bool -> Text -> View () () ClientState ClientAction
-    typewriterBtn enabled = segBtn (ds.synced.typewriterScroll == enabled) (SetTypewriterScroll enabled)
+    typewriterBtn enabled = segBtn (ds.synced.typewriterScroll == enabled) (DisplayAct (SetTypewriterScroll enabled))
 
     scrollSyncBtn :: Bool -> Text -> View () () ClientState ClientAction
-    scrollSyncBtn enabled = segBtn (ds.synced.scrollSyncEnabled == enabled) (SetScrollSyncEnabled enabled)
+    scrollSyncBtn enabled = segBtn (ds.synced.scrollSyncEnabled == enabled) (DisplayAct (SetScrollSyncEnabled enabled))
 
     previewWritingBtn :: PreviewWritingDirection -> Text -> View () () ClientState ClientAction
-    previewWritingBtn dir = segBtn (ds.synced.previewWritingDirection == dir) (SetPreviewWritingDirection dir)
+    previewWritingBtn dir = segBtn (ds.synced.previewWritingDirection == dir) (DisplayAct (SetPreviewWritingDirection dir))
 
     rememberViewModeBtn :: Bool -> Text -> View () () ClientState ClientAction
     rememberViewModeBtn enabled labelTxt =
@@ -601,7 +608,7 @@ viewDisplayTabContent msgs state
                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
                 , HP.title_ (ms toolsUi.displayRememberViewModeHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetRememberDocViewMode enabled)
+                , HE.onClick (DisplayAct (SetRememberDocViewMode enabled))
                 ]
                 [ text (ms labelTxt) ]
 
@@ -614,7 +621,7 @@ viewDisplayTabContent msgs state
                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
                 , HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetMarkdownGfmBreaks enabled)
+                , HE.onClick (DisplayAct (SetMarkdownGfmBreaks enabled))
                 ]
                 [ text (ms labelTxt) ]
 
@@ -627,7 +634,7 @@ viewDisplayTabContent msgs state
                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
                 , HP.title_ (ms toolsUi.displayVerticalIndentHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetVerticalParagraphIndent enabled)
+                , HE.onClick (DisplayAct (SetVerticalParagraphIndent enabled))
                 ]
                 [ text (ms labelTxt) ]
 
@@ -640,7 +647,7 @@ viewDisplayTabContent msgs state
                 , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
                 , HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint)
                 , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetIdleAutoSaveInterval interval)
+                , HE.onClick (DisplayAct (SetIdleAutoSaveInterval interval))
                 ]
                 [ text (ms labelTxt) ]
 
@@ -653,7 +660,7 @@ viewDisplayTabContent msgs state
                 , HP.class_ (if isCur then "tt-seg-btn tt-seg-btn-active tt-stats-speed-btn" else "tt-seg-btn tt-stats-speed-btn")
                 , HP.aria_ "pressed" (if isCur then "true" else "false")
                 , textProp "data-reading-speed" (ms (Txt.pack (show spd)))
-                , HE.onClick (SetReadingSpeedCpm spd)
+                , HE.onClick (DisplayAct (SetReadingSpeedCpm spd))
                 ]
                 [ text (ms (Txt.pack (show spd) <> statsUi.statsSpeedUnit)) ]
 
@@ -717,7 +724,7 @@ viewExtensionsTabContent msgs state =
                     then H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-reset-btn"
-                        , HE.onClick ResetQuickBarCommands
+                        , HE.onClick (ExtensionAct ResetQuickBarCommands)
                         ]
                         [ text (ms eUi.extQuickBarResetLabel) ]
                     else H.span_ [ HP.class_ "tt-slot-empty" ] []
@@ -752,7 +759,7 @@ viewExtensionsTabContent msgs state =
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-move-up"
                           , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarMoveUpAria))
                           , HP.title_ (ms eUi.extQuickBarMoveUpAria)
-                          , HE.onClick (MovePinQuickBarCommand extId cmd.commandId (-1))
+                          , HE.onClick (ExtensionAct (MovePinQuickBarCommand extId cmd.commandId (-1)))
                           ] <> disabledAttr (idx <= 0)
                         )
                         [ text "↑" ]
@@ -761,7 +768,7 @@ viewExtensionsTabContent msgs state =
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-move-down"
                           , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarMoveDownAria))
                           , HP.title_ (ms eUi.extQuickBarMoveDownAria)
-                          , HE.onClick (MovePinQuickBarCommand extId cmd.commandId 1)
+                          , HE.onClick (ExtensionAct (MovePinQuickBarCommand extId cmd.commandId 1))
                           ] <> disabledAttr (idx >= totalItems - 1)
                         )
                         [ text "↓" ]
@@ -770,7 +777,7 @@ viewExtensionsTabContent msgs state =
                         , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-ext-qb-unpin"
                         , HP.aria_ "label" (ms (cmdLbl <> ": " <> eUi.extQuickBarUnpinAria))
                         , HP.title_ (ms eUi.extQuickBarUnpinAria)
-                        , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
+                        , HE.onClick (ExtensionAct (TogglePinQuickBarCommand extId cmd.commandId))
                         ]
                         [ text "×" ]
                     ]
@@ -807,7 +814,7 @@ viewExtensionsTabContent msgs state =
                         [ H.input_
                             [ HP.type_ "checkbox"
                             , HP.checked_ isEnabled
-                            , HE.onChecked (\ (Checked _) -> ToggleExtensionEnabled extId)
+                            , HE.onChecked (\ (Checked _) -> ExtensionAct (ToggleExtensionEnabled extId))
                             ]
                         , H.span_ [] [ text (ms toggleLabel) ]
                         ]
@@ -847,7 +854,7 @@ viewExtensionsTabContent msgs state =
                                     [ H.input_
                                         [ HP.type_ "checkbox"
                                         , HP.checked_ isChecked
-                                        , HE.onChecked (\ (Checked c) -> UpdateExtensionParam extId cmd.commandId spec.paramKey (if c then "true" else "false"))
+                                        , HE.onChecked (\ (Checked c) -> ExtensionAct (UpdateExtensionParam extId cmd.commandId spec.paramKey (if c then "true" else "false")))
                                         ]
                                     , H.span_ [] [ text (ms paramLabel) ]
                                     ]
@@ -858,7 +865,7 @@ viewExtensionsTabContent msgs state =
                                     ( [ HP.type_ "number"
                                       , HP.class_ "tt-input tt-input-compact tt-ext-param-num"
                                       , HP.value_ (ms currentVal)
-                                      , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                      , HE.onChange (ExtensionAct . UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
                                       ]
                                         <> maybe [] (\ n -> [HP.min_ (ms (Txt.pack (show n)))]) mMin
                                         <> maybe [] (\ n -> [HP.max_ (ms (Txt.pack (show n)))]) mMax
@@ -874,7 +881,7 @@ viewExtensionsTabContent msgs state =
                                           , HP.class_ "tt-input tt-input-compact"
                                           , textProp "maxlength" (ms (Txt.pack (show effectiveMaxLen)))
                                           , HP.value_ (ms currentVal)
-                                          , HE.onInput (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                          , HE.onInput (ExtensionAct . UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
                                           ]
                                             <> maybe [] (\ ph -> [HP.placeholder_ (ms (localizeText msgs ph))]) mPh
                                         )
@@ -885,7 +892,7 @@ viewExtensionsTabContent msgs state =
                                 , H.select_
                                     [ HP.class_ "tt-select tt-select-compact"
                                     , HP.value_ (ms currentVal)
-                                    , HE.onChange (UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
+                                    , HE.onChange (ExtensionAct . UpdateExtensionParam extId cmd.commandId spec.paramKey . toTextFromMiso)
                                     ]
                                     [ H.option_
                                         [ HP.value_ (ms opt.value)
@@ -931,7 +938,7 @@ viewExtensionsTabContent msgs state =
                                     [ HP.type_ "checkbox"
                                     , HP.class_ "tt-ext-save-hook-checkbox"
                                     , HP.checked_ isSaveHookActive
-                                    , HE.onChecked (\ (Checked _) -> ToggleSaveHookCommand extId cmd.commandId)
+                                    , HE.onChecked (\ (Checked _) -> ExtensionAct (ToggleSaveHookCommand extId cmd.commandId))
                                     ]
                                 , H.span_ [] [ text (ms eUi.extSaveHookToggleLabel) ]
                                 ]
@@ -946,14 +953,14 @@ viewExtensionsTabContent msgs state =
                             [ HP.type_ "button"
                             , HP.class_ (ms pinBtnClass)
                             , HP.aria_ "pressed" (if isPinnedInBar then "true" else "false")
-                            , HE.onClick (TogglePinQuickBarCommand extId cmd.commandId)
+                            , HE.onClick (ExtensionAct (TogglePinQuickBarCommand extId cmd.commandId))
                             ]
                             [ text (ms (if isPinnedInBar then eUi.extQuickBarPinnedLabel else eUi.extQuickBarPinLabel)) ]
                       ]
                         <> [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-ext-prompt-run-btn"
-                                  , HE.onClick (OpenExtensionParamPrompt extId cmd.commandId)
+                                  , HE.onClick (ExtensionAct (OpenExtensionParamPrompt extId cmd.commandId))
                                   ] <> disabledAttr isDisabled
                                 )
                                 [ text (ms eUi.extParamPromptOpenLabel) ]
@@ -962,7 +969,7 @@ viewExtensionsTabContent msgs state =
                         <> [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                                  , HE.onClick (RunExtensionCommand extId cmd.commandId)
+                                  , HE.onClick (ExtensionAct (RunExtensionCommand extId cmd.commandId))
                                   ] <> disabledAttr isDisabled
                                 )
                                 [ text (ms cmdLabel) ]
@@ -1099,7 +1106,7 @@ viewAccountTabContent msgs state userProf acc =
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prefs-sync-now-btn"
-                              , HE.onClick TriggerSyncPreferencesNow
+                              , HE.onClick (PrefsSyncAct TriggerSyncPreferencesNow)
                               ] <> disabledAttr (busy || not (canSyncPrefsNow state))
                             )
                             [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]

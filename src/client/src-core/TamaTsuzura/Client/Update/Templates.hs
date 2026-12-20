@@ -21,7 +21,7 @@ import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import           Data.Time.Clock                      (UTCTime)
 import           Miso                                 (Effect, io, modify)
-import           TamaTsuzura.Client.Action            (ClientAction(..))
+import           TamaTsuzura.Client.Action            (ClientAction(..), DocumentsAction(..), TemplateAction(..))
 import           TamaTsuzura.Client.Api
     ( ApiClientError
     , createDocument
@@ -34,6 +34,11 @@ import           TamaTsuzura.Client.I18n
     , UiMessages(..)
     , formatApiClientError
     , formatValidationError
+    )
+import           TamaTsuzura.Client.Ids
+    ( ReqSeq
+    , SessionSeq
+    , TemplatesFetchTag
     )
 import           TamaTsuzura.Client.OfflineSync       (NetworkStatus(..))
 import           TamaTsuzura.Client.QuickPalette
@@ -50,7 +55,6 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , FilterState(..)
     , PendingNavigation(..)
-    , TemplateAction(..)
     , TemplateModalState(..)
     , currentAuthSession
     , currentUserProfile
@@ -107,7 +111,7 @@ handleTemplateAction env act = case act of
                 && not st.isLoggingOut
                 && not (isSwrPending st)
                 && (st.templateModal.tplModalOpen || not (hasBlockingModalOpen st))) $ do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
             modify $ \ s -> (resetQuickSwitcherSearchState s)
                 { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
@@ -128,7 +132,7 @@ handleTemplateAction env act = case act of
                     , tplFormError       = Nothing
                     }
                 }
-            io (TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
+            io (TemplateAct . TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
             when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $
                 loadUserTemplatesFromServer env
     TplActCloseModal -> do
@@ -143,9 +147,9 @@ handleTemplateAction env act = case act of
                 }
     TplActReload -> do
         st <- get
-        let authSeq :: Int
+        let authSeq :: SessionSeq
             authSeq = st.authSessionSeq
-        io (TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
+        io (TemplateAct . TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
         when (st.networkStatus == NetworkOnline && isJust (currentAuthSession st)) $
             loadUserTemplatesFromServer env
     TplActUpdateCreateTitle txt ->
@@ -163,7 +167,7 @@ handleTemplateAction env act = case act of
             { templateModal = s.templateModal { tplPreviewId = nextPreview }
             }
         when (isJust nextPreview) $
-            io (TemplatePreviewTimeLoaded st.authSessionSeq <$> env.getCurrentUtcTime)
+            io (TemplateAct . TemplatePreviewTimeLoaded st.authSessionSeq <$> env.getCurrentUtcTime)
     TplActRequestCreateDoc tid -> do
         st <- get
         let isBusy :: Bool
@@ -284,7 +288,7 @@ handleTemplateAction env act = case act of
                                     }
                                 }
                         Right upsertReq -> do
-                            let authSeq :: Int
+                            let authSeq :: SessionSeq
                                 authSeq = st.authSessionSeq
                             modify $ \ s -> s
                                 { templateModal = s.templateModal
@@ -294,9 +298,9 @@ handleTemplateAction env act = case act of
                                 }
                             case st.templateModal.tplEditingId of
                                 Nothing ->
-                                    withAuthedApi env (\ api -> TemplateSaved authSeq False <$> createTemplate api session.csrfToken upsertReq)
+                                    withAuthedApi env (\ api -> TemplateAct . TemplateSaved authSeq False <$> createTemplate api session.csrfToken upsertReq)
                                 Just editId ->
-                                    withAuthedApi env (\ api -> TemplateSaved authSeq True <$> updateTemplate api session.csrfToken editId upsertReq)
+                                    withAuthedApi env (\ api -> TemplateAct . TemplateSaved authSeq True <$> updateTemplate api session.csrfToken editId upsertReq)
                 _ ->
                     modify $ \ s -> s
                         { templateModal = s.templateModal
@@ -316,7 +320,7 @@ handleTemplateAction env act = case act of
         when (not st.templateModal.tplSaving && isNothing st.templateModal.tplDeletingId && not (isSwrPending st)) $
             case currentAuthSession st of
                 Just session | st.networkStatus == NetworkOnline -> do
-                    let authSeq :: Int
+                    let authSeq :: SessionSeq
                         authSeq = st.authSessionSeq
                     modify $ \ s -> s
                         { templateModal = s.templateModal
@@ -325,7 +329,7 @@ handleTemplateAction env act = case act of
                             , tplFormError       = Nothing
                             }
                         }
-                    withAuthedApi env (\ api -> TemplateDeleted authSeq tid <$> deleteTemplate api session.csrfToken tid)
+                    withAuthedApi env (\ api -> TemplateAct . TemplateDeleted authSeq tid <$> deleteTemplate api session.csrfToken tid)
                 _ ->
                     modify $ \ s -> s
                         { templateModal = s.templateModal
@@ -333,9 +337,19 @@ handleTemplateAction env act = case act of
                             , tplFormError       = Just env.messages.templateUi.errTemplateRequiresOnline
                             }
                         }
+    TemplatePreviewTimeLoaded a1 a2 ->
+        handleTemplatePreviewTimeLoaded a1 a2
+    TemplatesLoaded a1 a2 a3 ->
+        handleTemplatesLoaded env a1 a2 a3
+    TemplateSaved a1 a2 a3 ->
+        handleTemplateSaved env a1 a2 a3
+    TemplateDeleted a1 a2 a3 ->
+        handleTemplateDeleted env a1 a2 a3
+    TemplateDocReadyToCreate a1 a2 ->
+        handleTemplateDocReadyToCreate env a1 a2
 
 -- | プレビュー描画用の現在 UTC 時刻をモーダル状態へ反映する。
-handleTemplatePreviewTimeLoaded :: Int -> UTCTime -> Effect () () ClientState ClientAction
+handleTemplatePreviewTimeLoaded :: SessionSeq -> UTCTime -> Effect () () ClientState ClientAction
 handleTemplatePreviewTimeLoaded authSeq now = do
     st <- get
     when (authSeq == st.authSessionSeq) $
@@ -344,8 +358,8 @@ handleTemplatePreviewTimeLoaded authSeq now = do
 -- | @GET /api/templates@ の結果を受信し、一覧更新と IndexedDB ローカルキャッシュ永続化を行う。
 handleTemplatesLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq TemplatesFetchTag
     -> Either ApiClientError TemplateListResponse
     -> Effect () () ClientState ClientAction
 handleTemplatesLoaded env authSeq reqSeq eRes =
@@ -375,7 +389,7 @@ handleTemplatesLoaded env authSeq reqSeq eRes =
 -- | @POST /api/templates@ または @PUT /api/templates/{id}@ の結果を反映し、IndexedDB へもキャッシュする。
 handleTemplateSaved ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Bool
     -> Either ApiClientError DocumentTemplate
     -> Effect () () ClientState ClientAction
@@ -410,7 +424,7 @@ handleTemplateSaved env authSeq isUpdate eTpl =
 -- | @DELETE /api/templates/{id}@ の結果を反映し、IndexedDB へもキャッシュする。
 handleTemplateDeleted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> TemplateId
     -> Either ApiClientError ()
     -> Effect () () ClientState ClientAction
@@ -453,7 +467,7 @@ handleTemplateDeleted env authSeq deletedId eRes =
 -- | 変数展開済みのテンプレート新規文書作成リクエストをオンライン API またはオフラインローカル作成へ投入する。
 handleTemplateDocReadyToCreate ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> CreateDocumentRequest
     -> Effect () () ClientState ClientAction
 handleTemplateDocReadyToCreate env authSeq createReq = do
@@ -476,7 +490,7 @@ handleTemplateDocReadyToCreate env authSeq createReq = do
                         , lastError                    = Nothing
                         , statusNotice                 = Nothing
                         }
-                    withAuthedApi env (\ api -> DocumentCreated authSeq <$> createDocument api session.csrfToken createReq)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentCreated authSeq <$> createDocument api session.csrfToken createReq)
                 | otherwise -> do
                     modify $ \ s -> s
                         { templateModal = s.templateModal

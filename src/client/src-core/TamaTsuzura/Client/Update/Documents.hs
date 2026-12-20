@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Documents
-    ( handleDocumentsLoaded
+    ( handleDocumentsAction
+    , handleDocumentsLoaded
     , handleLoadMoreDocuments
     , handleMoreDocumentsLoaded
     , handleSelectSortOrder
@@ -251,7 +252,21 @@ import           TamaTsuzura.Common.Validation
     )
 
 import           TamaTsuzura.Client.Action
-    ( ClientAction(..)
+    ( BulkOrganizeAction(..)
+    , ClientAction(..)
+    , DocumentsAction(..)
+    , OfflineSyncAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( BacklinksTag
+    , BulkTrashTag
+    , DocRefreshTag
+    , DocsListTag
+    , ListSearchDebounceTag
+    , ReqSeq
+    , SessionSeq
+    , WikiLinkLookupTag
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentsResult
@@ -294,12 +309,13 @@ import           TamaTsuzura.Client.State
     , RevisionHistoryState(..)
     , resetRevisionHistory
     , BulkPanelMode(..)
-    , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
     , TemplateModalState(..)
     , BacklinksState(..)
     , MacroUiState(..)
     , ClientState(..)
+    , ActiveBatchJob(..)
+    , BulkTrashJobState(..)
     , BulkTrashState(..)
     , WritingStatsState(..)
     , PrefsSyncState(..)
@@ -325,6 +341,7 @@ import           TamaTsuzura.Client.State.Helpers
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
     , isSwrPending
+    , hasActiveBatchJob
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
     , syncMetaDirtyFlag
@@ -398,8 +415,8 @@ import           TamaTsuzura.Client.Update.Nav
 -- | 'DocumentsLoaded' アクションを処理する: @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
 handleDocumentsLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocsListTag
     -> Either ApiClientError DocumentListResponse
     -> Effect () () ClientState ClientAction
 handleDocumentsLoaded env seqNo reqSeq eDocs =
@@ -413,7 +430,7 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
                 let q :: Text
                     q = Txt.strip stAfter.filterState.searchInput
                 in  unless (Txt.null q) $
-                        io (OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
+                        io (OfflineSyncAct . OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
 
 -- | 'LoadMoreDocuments' アクションを処理する: 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
 handleLoadMoreDocuments :: ClientEnv -> Effect () () ClientState ClientAction
@@ -435,11 +452,11 @@ handleLoadMoreDocuments env = do
                         in  case mkListOffset effectiveOffset of
                             Left _ -> pure ()
                             Right nextOffset -> do
-                                let authSeq :: Int
+                                let authSeq :: SessionSeq
                                     authSeq = st.authSessionSeq
 
-                                    nextSeq :: Int
-                                    nextSeq = st.listRequestSeq + 1
+                                    nextSeq :: ReqSeq DocsListTag
+                                    nextSeq = nextReqSeq st.listRequestSeq
 
                                     pageQuery :: DocumentListQuery
                                     pageQuery = baseQuery { offset = nextOffset }
@@ -448,14 +465,14 @@ handleLoadMoreDocuments env = do
                                     , isLoadingMoreDocuments = True
                                     , lastError              = Nothing
                                     }
-                                withAuthedApi env (\ api -> MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments api pageQuery)
+                                withAuthedApi env (\ api -> DocumentsAct . MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments api pageQuery)
         _ -> pure ()
 
 -- | 'MoreDocumentsLoaded' アクションを処理する: 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
 handleMoreDocumentsLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocsListTag
     -> Int
     -> Either ApiClientError DocumentListResponse
     -> Effect () () ClientState ClientAction
@@ -474,7 +491,7 @@ handleSelectSortOrder env nextSort = do
 -- | 'TagsLoaded' アクションを処理する: @GET /api/tags?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
 handleTagsLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentStatusFilter
     -> Either ApiClientError TagListResponse
     -> Effect () () ClientState ClientAction
@@ -487,7 +504,7 @@ handleTagsLoaded env seqNo fetchedStatus eTags =
 -- | 'FoldersLoaded' アクションを処理する: @GET /api/folders?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
 handleFoldersLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentStatusFilter
     -> Either ApiClientError FolderListResponse
     -> Effect () () ClientState ClientAction
@@ -520,8 +537,8 @@ handleUpdateListSearchInput env txt = do
         isNowEmpty :: Bool
         isNowEmpty = Txt.null (Txt.strip txt)
 
-        nextDebSeq :: Int
-        nextDebSeq = st.listSearchDebounceSeq + 1
+        nextDebSeq :: ReqSeq ListSearchDebounceTag
+        nextDebSeq = nextReqSeq st.listSearchDebounceSeq
     modify $ \ s -> s
         { filterState           = s.filterState { searchInput = txt }
         , savedSearch = s.savedSearch { listSearchMatches     = Map.empty }
@@ -530,10 +547,10 @@ handleUpdateListSearchInput env txt = do
     if wasNonEmpty && isNowEmpty
         then reloadDocumentsForCurrentFilter env
         else when (not isNowEmpty && isJust (currentUserProfile st)) $
-            io (env.delayMs listSearchDebounceMs >> pure (ListSearchDebounceFired st.authSessionSeq nextDebSeq))
+            io (env.delayMs listSearchDebounceMs >> pure (DocumentsAct (ListSearchDebounceFired st.authSessionSeq nextDebSeq)))
 
 -- | 'ListSearchDebounceFired' アクションを処理する: サイドバー検索入力のデバウンスタイマ発火
-handleListSearchDebounceFired :: ClientEnv -> Int -> Int -> Effect () () ClientState ClientAction
+handleListSearchDebounceFired :: ClientEnv -> SessionSeq -> ReqSeq ListSearchDebounceTag -> Effect () () ClientState ClientAction
 handleListSearchDebounceFired env seqNo debSeq = do
     st <- get
     when (seqNo == st.authSessionSeq && debSeq == st.listSearchDebounceSeq && isJust (currentUserProfile st)) $
@@ -704,7 +721,7 @@ handleSaveCurrentSearch env = do
                             , savedSearchFormOpen  = False
                             , savedSearchNameInput = ""
                             }
-                        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
+                        , prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq }
                         }
                     persistCurrentUserPrefs env
   where
@@ -772,7 +789,7 @@ handleDeleteSavedSearch env targetId = do
     when (length nextSaved /= length st.savedSearch.savedSearches) $ do
         modify $ \ s -> setAutoDismissNotice env.messages.organizeUi.noticeSavedSearchDeleted s
             { savedSearch = s.savedSearch { savedSearches        = nextSaved }
-            , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
+            , prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq }
             }
         persistCurrentUserPrefs env
 
@@ -805,14 +822,14 @@ handleTogglePinDocument env docId = do
                                         { pinningDocIds = Set.insert docId s.pinningDocIds
                                         , lastError     = Nothing
                                         }
-                                    withAuthedApi env (\ api -> DocumentPinToggled st.authSessionSeq docId nextPinned <$> setDocumentPinned api session.csrfToken docId nextPinned)
+                                    withAuthedApi env (\ api -> DocumentsAct . DocumentPinToggled st.authSessionSeq docId nextPinned <$> setDocumentPinned api session.csrfToken docId nextPinned)
                             _ ->
                                 applyOfflinePinToggle env uid docId nextPinned
 
 -- | 'DocumentPinToggled' アクションを処理する: @PUT /api/documents/{id}/pin@ の結果受信 (認証セッション世代番号, 文書 ID, 目標状態, 結果)
 handleDocumentPinToggled ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Bool
     -> Either ApiClientError DocumentSummary
@@ -861,7 +878,7 @@ handleDocumentPinToggled env seqNo docId nextPinned eSummary =
 -- | 'OfflinePinSourceLoaded' アクションを処理する: オフラインピン切替時の IndexedDB 本文キャッシュ取得結果
 handleOfflinePinSourceLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Bool
     -> Either Text (Maybe CachedDocument)
@@ -902,7 +919,7 @@ handleDuplicateDocument env docId = do
 -- | 'DuplicateSourceLoaded' アクションを処理する: オンライン複製時の元文書 @GET /api/documents/{id}@ 取得結果
 handleDuplicateSourceLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -922,7 +939,7 @@ handleDuplicateSourceLoaded env seqNo docId eDoc =
                             , lastError        = Just (formatValidationError env.messages vErr)
                             }
                     Right createReq ->
-                        withAuthedApi env (\ api -> DocumentDuplicated seqNo <$> createDocument api session.csrfToken createReq)
+                        withAuthedApi env (\ api -> DocumentsAct . DocumentDuplicated seqNo <$> createDocument api session.csrfToken createReq)
             (_, Right _) ->
                 modify (\ s -> s { duplicatingDocId = Nothing })
             (_, Left err)
@@ -939,7 +956,7 @@ handleDuplicateSourceLoaded env seqNo docId eDoc =
 -- | 'DocumentDuplicated' アクションを処理する: オンライン複製 @POST /api/documents@ の結果受信
 handleDocumentDuplicated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
 handleDocumentDuplicated env seqNo eDoc =
@@ -981,7 +998,7 @@ handleDocumentDuplicated env seqNo eDoc =
 -- | 'OfflineDuplicateSourceLoaded' アクションを処理する: オフライン複製時の IndexedDB 本文キャッシュ取得結果
 handleOfflineDuplicateSourceLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either Text (Maybe CachedDocument)
     -> Effect () () ClientState ClientAction
@@ -1005,7 +1022,7 @@ handleOfflineDuplicateSourceLoaded env seqNo docId eCached = do
 -- | 'LocalDocumentDuplicated' アクションを処理する: オフライン複製ローカル文書の確定結果
 handleLocalDocumentDuplicated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Document
     -> PendingSyncSave
     -> Effect () () ClientState ClientAction
@@ -1055,7 +1072,7 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
             when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId))
             let combined :: Either Text ()
                 combined = eWrite >> eCache
-            pure (OfflineWriteChecked seqNo (Just localDoc.id) combined)
+            pure (OfflineSyncAct (OfflineWriteChecked seqNo (Just localDoc.id) combined))
         syncBrowserUrl env HistoryPush (RouteDocument localDoc.id)
         syncEditorFromCurrentState env False
         io_ (env.sendEditorCmd CmdFocus)
@@ -1107,8 +1124,8 @@ handleOpenWikiLinkTitle env rawTitle = do
                 && not st.workspaceLoad.listDataLoaded ->
                 case (mkSearchQuery (Txt.strip rawTitle), mkListLimit maxListLimit) of
                     (Right mSearchQ, Right maxLim) -> do
-                        let nextSeq :: Int
-                            nextSeq = st.workspaceLoad.wikiLinkLookupSeq + 1
+                        let nextSeq :: ReqSeq WikiLinkLookupTag
+                            nextSeq = nextReqSeq st.workspaceLoad.wikiLinkLookupSeq
 
                             lookupQ :: DocumentListQuery
                             lookupQ = defaultDocumentListQuery
@@ -1117,7 +1134,7 @@ handleOpenWikiLinkTitle env rawTitle = do
                                 , limit  = maxLim
                                 }
                         modify (\ s -> s { workspaceLoad = s.workspaceLoad { wikiLinkLookupSeq = nextSeq } })
-                        withAuthedApi env (\ api -> WikiLinkLookupLoaded st.authSessionSeq nextSeq rawTitle <$> listDocuments api lookupQ)
+                        withAuthedApi env (\ api -> DocumentsAct . WikiLinkLookupLoaded st.authSessionSeq nextSeq rawTitle <$> listDocuments api lookupQ)
                     _ ->
                         modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
             | not st.workspaceLoad.fullOfflineStoreLoaded
@@ -1130,8 +1147,8 @@ handleOpenWikiLinkTitle env rawTitle = do
 -- | 'WikiLinkLookupLoaded' アクションを処理する: 一覧未読込時の @[[文書タイトル]]@ オンデマンド検索結果 (M73 Phase 1)。
 handleWikiLinkLookupLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq WikiLinkLookupTag
     -> Text
     -> Either ApiClientError DocumentListResponse
     -> Effect () () ClientState ClientAction
@@ -1170,8 +1187,8 @@ handleRefreshDocumentBacklinks env = do
 -- | 'BacklinksLoaded' アクションを処理する: @GET /api/documents/{id}/backlinks@ の結果受信 (M67 Phase 3)
 handleBacklinksLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq BacklinksTag
     -> DocumentId
     -> Either ApiClientError BacklinksResponse
     -> Effect () () ClientState ClientAction
@@ -1236,8 +1253,8 @@ requestOpenDocumentWithJump env mJump docId = do
 -- | 'SelectedDocumentRefreshed' アクションを処理する: 同一文書再オープン・手動更新時の選択中文書再取得結果受信 (認証セッション世代番号, リフレッシュ世代番号, 文書 ID, 結果)
 handleSelectedDocumentRefreshed ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq DocRefreshTag
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1445,7 +1462,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
 -- | 'DocumentLoaded' アクションを処理する: @GET /api/documents/{id}@ の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentLoaded ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1515,7 +1532,7 @@ handleDocumentLoaded env seqNo docId eDoc =
                     , Map.member docId stBefore.cachedDocSummaries || Map.member docId stBefore.pendingSaves ->
                     let wasAutoOpen :: Bool
                         wasAutoOpen = stBefore.autoOpeningDraftId == Just docId
-                    in  io (CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument uid docId)
+                    in  io (OfflineSyncAct . CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument uid docId)
                 | otherwise -> do
                     when (isNotFoundError err) $
                         for_ (currentUserId stBefore) $ \ uid ->
@@ -1548,7 +1565,7 @@ handleRequestCreateDocumentInFolder env targetFolder = do
 -- | 'DocumentCreated' アクションを処理する: @POST /api/documents@ の結果受信 (認証セッション世代番号, 結果)
 handleDocumentCreated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
 handleDocumentCreated env seqNo eDoc =
@@ -1602,7 +1619,7 @@ handleDocumentCreated env seqNo eDoc =
 -- | 'LocalDocumentCreated' アクションを処理する: オフライン新規文書作成の確定結果 (認証セッション世代番号, 仮文書, 未同期作成キュー項目)
 handleLocalDocumentCreated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Document
     -> PendingSyncSave
     -> Effect () () ClientState ClientAction
@@ -1659,7 +1676,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
             when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated pendingItem.ownerId))
             let combined :: Either Text ()
                 combined = eWrite >> eCache
-            pure (OfflineWriteChecked seqNo (Just localDoc.id) combined)
+            pure (OfflineSyncAct (OfflineWriteChecked seqNo (Just localDoc.id) combined))
         syncBrowserUrl env HistoryPush (RouteDocument localDoc.id)
         syncEditorFromCurrentState env False
         io_ (env.sendEditorCmd CmdFocus)
@@ -1947,7 +1964,7 @@ handleSaveCurrentDocument = triggerSaveCurrentDocument
 -- | 'DocumentSaved' アクションを処理する: @PUT /api/documents/{id}@ の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentSaved ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2108,7 +2125,7 @@ handleDocumentSaved env seqNo docId eDoc =
                             when (fmap (.id) stBefore.selectedDocument == Just docId) $
                                 env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
                         when (Map.member docId stBefore.writingStats.writingGoals && docId /= doc.id) $ do
-                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
                             persistCurrentUserPrefs env
                         when (fmap (.id) stAfter.selectedDocument == Just doc.id && isShowingDocumentUrl stAfter) $
                             syncBrowserUrl env HistoryReplace (RouteDocument doc.id)
@@ -2193,7 +2210,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                     env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.routing.appBasePath) uid docId doc.id
                             for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                         when (idChanged && Map.member docId stBefore.writingStats.writingGoals) $ do
-                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+                            modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
                             persistCurrentUserPrefs env
                         if fmap (.id) stAfter.selectedDocument == Just doc.id
                             then do
@@ -2297,7 +2314,7 @@ handleCancelSoftDeleteDocument =
 -- | 'DocumentSoftDeleted' アクションを処理する: 論理削除の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentSoftDeleted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2348,13 +2365,13 @@ handleRestoreDocument env docId = do
                     { mutatingDocumentId = Just docId
                     , lastError          = Nothing
                     }
-                withAuthedApi env (\ api -> DocumentRestored st.authSessionSeq docId <$> restoreDocument api session.csrfToken docId)
+                withAuthedApi env (\ api -> DocumentsAct . DocumentRestored st.authSessionSeq docId <$> restoreDocument api session.csrfToken docId)
         _ -> pure ()
 
 -- | 'DocumentRestored' アクションを処理する: 復元の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentRestored ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -2413,14 +2430,14 @@ handleConfirmPermanentDelete env docId = do
                         , mutatingDocumentId     = Just docId
                         , lastError              = Nothing
                         }
-                    withAuthedApi env (\ api -> DocumentPermanentlyDeleted st.authSessionSeq docId <$> permanentDeleteDocument api session.csrfToken docId)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentPermanentlyDeleted st.authSessionSeq docId <$> permanentDeleteDocument api session.csrfToken docId)
             _ ->
                 modify (\ s -> s { confirmPermanentDelete = Nothing })
 
 -- | 'DocumentPermanentlyDeleted' アクションを処理する: 完全削除の結果受信 (認証セッション世代番号, 文書 ID, 結果)
 handleDocumentPermanentlyDeleted ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError ()
     -> Effect () () ClientState ClientAction
@@ -2457,7 +2474,7 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                                 }
                             }
                 when (Map.member docId stBefore.writingStats.writingGoals) $ do
-                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+                    modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
                     persistCurrentUserPrefs env
                 for_ (currentUserId stBefore) $ \ uid -> do
                     io_ (env.offlineStore.deleteCachedDocument uid docId)
@@ -2487,9 +2504,12 @@ handleCancelBulkTrash env = do
         modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkTrashCancelled s
             { bulkTrash = s.bulkTrash
                 { isBulkTrashMutating = False
-                , bulkTrashSeq        = s.bulkTrash.bulkTrashSeq + 1
+                , bulkTrashSeq        = nextReqSeq s.bulkTrash.bulkTrashSeq
                 , bulkTrashProgress   = Nothing
                 }
+            , activeBatchJob = case s.activeBatchJob of
+                Just JobBulkTrash{} -> Nothing
+                other               -> other
             }
         reloadDocumentsForCurrentFilter env
         reloadTagsAndFolders env
@@ -2497,8 +2517,8 @@ handleCancelBulkTrash env = do
 -- | 'BulkTrashTargetsLoaded' アクションを処理する: ゴミ箱一括操作の対象 ID 一覧取得結果 (認証世代, 操作世代, isEmptyTrash, 結果)
 handleBulkTrashTargetsLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq BulkTrashTag
     -> Bool
     -> Either ApiClientError [DocumentId]
     -> Effect () () ClientState ClientAction
@@ -2513,6 +2533,9 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                             { isBulkTrashMutating = False
                             , bulkTrashProgress   = Nothing
                             }
+                        , activeBatchJob      = case s.activeBatchJob of
+                            Just JobBulkTrash{} -> Nothing
+                            other               -> other
                         , lastError           = Just (formatApiClientError env.messages apiErr)
                         }
                 Right ids ->
@@ -2520,45 +2543,60 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                         totalCnt = length ids
                     in  if totalCnt == 0
                             then do
-                                modify (\ s -> s { bulkTrash = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing } })
+                                modify $ \ s -> s
+                                    { bulkTrash      = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }
+                                    , activeBatchJob = case s.activeBatchJob of
+                                        Just JobBulkTrash{} -> Nothing
+                                        other               -> other
+                                    }
                                 if isEmptyTrash
-                                    then io (pure (BulkEmptyTrashFinished seqNo (Right ([], 0))))
-                                    else io (pure (BulkRestoreAllTrashFinished seqNo (Right ([], 0))))
+                                    then io (pure (DocumentsAct (BulkEmptyTrashFinished seqNo (Right ([], 0)))))
+                                    else io (pure (DocumentsAct (BulkRestoreAllTrashFinished seqNo (Right ([], 0)))))
                             else do
-                                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (0, totalCnt) } })
-                                stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt ids [] 0
+                                let initJob :: BulkTrashJobState
+                                    initJob = BulkTrashJobState
+                                        { jobSeq       = trashSeq
+                                        , isEmptyTrash = isEmptyTrash
+                                        , totalCount   = totalCnt
+                                        , inFlightLen  = 0
+                                        , remainingIds = ids
+                                        , okAcc        = []
+                                        , failCount    = 0
+                                        }
+                                modify $ \ s -> s
+                                    { bulkTrash      = s.bulkTrash { bulkTrashProgress = Just (0, totalCnt) }
+                                    , activeBatchJob = Just (JobBulkTrash initJob)
+                                    }
+                                stepBulkTrashOperation env seqNo initJob
 
 -- | 'BulkTrashStepCompleted' アクションを処理する: ゴミ箱一括操作の 1 チャンク完了応答 (最大 200 件バッチ単位)
 handleBulkTrashStepCompleted ::
        ClientEnv
-    -> Int
-    -> Int
-    -> Bool
-    -> Int
-    -> Int
-    -> [DocumentId]
-    -> [DocumentId]
-    -> Int
+    -> SessionSeq
+    -> ReqSeq BulkTrashTag
     -> Either ApiClientError DocumentBatchResponse
     -> Effect () () ClientState ClientAction
-handleBulkTrashStepCompleted env seqNo trashSeq isEmptyTrash totalCnt chunkLen rest okAcc failCnt eBatch =
+handleBulkTrashStepCompleted env seqNo trashSeq eBatch =
     guardAuthResponse env seqNo eBatch $ do
         st <- get
-        when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq) $ do
-            (nextOkAcc, nextFailCnt) <- case eBatch of
-                Right batchResp -> do
-                    if isEmptyTrash
-                        then cleanupPermanentlyDeletedDocs env batchResp.affectedIds
-                        else cleanupRestoredDocs env batchResp.affectedIds
-                    pure (reverse batchResp.affectedIds <> okAcc, failCnt + length batchResp.skippedIds)
-                Left _ ->
-                    pure (okAcc, failCnt + chunkLen)
-            stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt rest nextOkAcc nextFailCnt
+        case st.activeBatchJob of
+            Just (JobBulkTrash job)
+                | st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq && job.jobSeq == trashSeq -> do
+                    (nextOkAcc, nextFailCnt) <- case eBatch of
+                        Right batchResp -> do
+                            if job.isEmptyTrash
+                                then cleanupPermanentlyDeletedDocs env batchResp.affectedIds
+                                else cleanupRestoredDocs env batchResp.affectedIds
+                            pure (reverse batchResp.affectedIds <> job.okAcc, job.failCount + length batchResp.skippedIds)
+                        Left _ ->
+                            pure (job.okAcc, job.failCount + job.inFlightLen)
+                    stepBulkTrashOperation env seqNo job { okAcc = nextOkAcc, failCount = nextFailCnt }
+            _ -> pure ()
 
 -- | 'BulkRestoreAllTrashFinished' アクションを処理する: ゴミ箱一括復元の完了結果 (セッション世代番号, 認証エラー / (復元済み ID 一覧, 失敗件数))
 handleBulkRestoreAllTrashFinished ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError ([DocumentId], Int)
     -> Effect () () ClientState ClientAction
 handleBulkRestoreAllTrashFinished env seqNo eRes =
@@ -2626,7 +2664,7 @@ handleConfirmEmptyTrash env =
 -- | 'BulkEmptyTrashFinished' アクションを処理する: ゴミ箱一括完全削除の完了結果 (セッション世代番号, 認証エラー / (削除済み ID 一覧, 失敗件数))
 handleBulkEmptyTrashFinished ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError ([DocumentId], Int)
     -> Effect () () ClientState ClientAction
 handleBulkEmptyTrashFinished env seqNo eRes =
@@ -2707,7 +2745,7 @@ applyOfflinePinToggle env uid targetId nextPinned = do
                 { pinningDocIds = Set.insert targetId s.pinningDocIds
                 , lastError     = Nothing
                 }
-            io (OfflinePinSourceLoaded st.authSessionSeq targetId nextPinned <$> env.offlineStore.getCachedDocument uid targetId)
+            io (DocumentsAct . OfflinePinSourceLoaded st.authSessionSeq targetId nextPinned <$> env.offlineStore.getCachedDocument uid targetId)
 
 persistOfflinePinToggle :: ClientEnv -> UserId -> Document -> Bool -> Effect () () ClientState ClientAction
 persistOfflinePinToggle env uid doc nextPinned = do
@@ -2791,7 +2829,7 @@ persistOfflinePinToggle env uid doc nextPinned = do
         when (isRight eWrite) $ do
             env.offlineStore.broadcastTabEvent (TabDocPinned uid doc.id nextPinned)
             env.offlineStore.broadcastTabEvent (TabPendingUpdated uid)
-        pure (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache)
+        pure (OfflineSyncAct (PendingSavePersisted st.authSessionSeq doc.id now eWrite eCache))
 
 executeSoftDelete :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
 executeSoftDelete env docId = do
@@ -2812,7 +2850,7 @@ executeSoftDelete env docId = do
                         { mutatingDocumentId = Just docId
                         , lastError          = Nothing
                         }
-                    withAuthedApi env (\ api -> DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument api session.csrfToken docId)
+                    withAuthedApi env (\ api -> DocumentsAct . DocumentSoftDeleted st.authSessionSeq docId <$> softDeleteDocument api session.csrfToken docId)
             _ -> pure ()
 
 startBulkTrashOperation :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
@@ -2822,7 +2860,7 @@ startBulkTrashOperation env isEmptyTrash = do
         Just _
             | st.networkStatus == NetworkOnline
                 && not (isSwrPending st)
-                && not st.bulkTrash.isBulkTrashMutating
+                && not (hasActiveBatchJob st)
                 && not st.bulkOrganize.isMutating
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
@@ -2831,10 +2869,10 @@ startBulkTrashOperation env isEmptyTrash = do
                     Left vErr ->
                         modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = False }, lastError = Just (formatValidationError env.messages vErr) })
                     Right baseQuery -> do
-                        let seqNo :: Int
+                        let seqNo :: SessionSeq
                             seqNo = st.authSessionSeq
-                            nextTrashSeq :: Int
-                            nextTrashSeq = st.bulkTrash.bulkTrashSeq + 1
+                            nextTrashSeq :: ReqSeq BulkTrashTag
+                            nextTrashSeq = nextReqSeq st.bulkTrash.bulkTrashSeq
                         modify $ \ s -> s
                             { bulkTrash = s.bulkTrash
                                 { isBulkTrashMutating = True
@@ -2845,49 +2883,56 @@ startBulkTrashOperation env isEmptyTrash = do
                             , lastError           = Nothing
                             , statusNotice        = Nothing
                             }
-                        withAuthedApi env (\ api -> BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds api baseQuery)
+                        withAuthedApi env (\ api -> DocumentsAct . BulkTrashTargetsLoaded seqNo nextTrashSeq isEmptyTrash <$> collectAllFilteredDocumentIds api baseQuery)
         _ -> modify (\ s -> s { bulkTrash = s.bulkTrash { confirmEmptyTrash = False } })
 
 stepBulkTrashOperation ::
        ClientEnv
-    -> Int
-    -> Int
-    -> Bool
-    -> Int
-    -> [DocumentId]
-    -> [DocumentId]
-    -> Int
+    -> SessionSeq
+    -> BulkTrashJobState
     -> Effect () () ClientState ClientAction
-stepBulkTrashOperation env seqNo trashSeq isEmptyTrash totalCnt remaining okAcc failCnt = do
+stepBulkTrashOperation env seqNo job = do
     st <- get
-    when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == trashSeq) $
-        case splitAt maxBatchDocumentIds remaining of
+    when (st.bulkTrash.isBulkTrashMutating && st.bulkTrash.bulkTrashSeq == job.jobSeq) $
+        case splitAt maxBatchDocumentIds job.remainingIds of
             ([], _) -> do
-                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (totalCnt, totalCnt) } })
-                let finalRes = Right (reverse okAcc, failCnt)
-                if isEmptyTrash
-                    then io (pure (BulkEmptyTrashFinished seqNo finalRes))
-                    else io (pure (BulkRestoreAllTrashFinished seqNo finalRes))
+                modify $ \ s -> s
+                    { bulkTrash      = s.bulkTrash { bulkTrashProgress = Just (job.totalCount, job.totalCount) }
+                    , activeBatchJob = Nothing
+                    }
+                let finalRes = Right (reverse job.okAcc, job.failCount)
+                if job.isEmptyTrash
+                    then io (pure (DocumentsAct (BulkEmptyTrashFinished seqNo finalRes)))
+                    else io (pure (DocumentsAct (BulkRestoreAllTrashFinished seqNo finalRes)))
             (chunk, rest) -> do
                 let doneCnt :: Int
-                    doneCnt = length okAcc + failCnt
+                    doneCnt = length job.okAcc + job.failCount
 
                     batchAct :: DocumentBatchAction
-                    batchAct = if isEmptyTrash then BatchPermanentDelete else BatchRestore
+                    batchAct = if job.isEmptyTrash then BatchPermanentDelete else BatchRestore
 
                     batchReq :: DocumentBatchRequest
                     batchReq = DocumentBatchRequest
                         { documentIds = chunk
                         , action      = batchAct
                         }
-                modify (\ s -> s { bulkTrash = s.bulkTrash { bulkTrashProgress = Just (doneCnt, totalCnt) } })
+
+                    nextJob :: BulkTrashJobState
+                    nextJob = job
+                        { inFlightLen  = length chunk
+                        , remainingIds = rest
+                        }
+                modify $ \ s -> s
+                    { bulkTrash      = s.bulkTrash { bulkTrashProgress = Just (doneCnt, job.totalCount) }
+                    , activeBatchJob = Just (JobBulkTrash nextJob)
+                    }
                 case currentAuthSession st of
                     Nothing ->
-                        modify (\ s -> s { bulkTrash = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing } })
+                        modify (\ s -> s { bulkTrash = s.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }, activeBatchJob = Nothing })
                     Just session ->
                         withAuthedApi env $ \ api -> do
                             eRes <- batchMutateDocuments api session.csrfToken batchReq
-                            pure (BulkTrashStepCompleted seqNo trashSeq isEmptyTrash totalCnt (length chunk) rest okAcc failCnt eRes)
+                            pure (DocumentsAct (BulkTrashStepCompleted seqNo job.jobSeq eRes))
 
 -- | 'BulkOrganizeAct' アクションを処理する: 複数選択一括操作・フォルダ管理・タグ管理の UI 操作 (M66)
 handleBulkOrganizeAction :: ClientEnv -> BulkOrganizeAction -> Effect () () ClientState ClientAction
@@ -3077,7 +3122,7 @@ handleBulkOrganizeAction env op = do
                                                 { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False }
                                                 , lastError    = Nothing
                                                 }
-                                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq (Just (fromFp, toFp)) Nothing False <$> renameFolder api session.csrfToken validReq)
+                                            withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.authSessionSeq (Just (fromFp, toFp)) Nothing False <$> renameFolder api session.csrfToken validReq)
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
         BulkActSubmitDeleteFolderRoot ->
@@ -3095,7 +3140,7 @@ handleBulkOrganizeAction env op = do
                                     { folder = targetFp
                                     , mode   = FolderDeleteMoveToRoot
                                     }
-                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) False <$> deleteFolder api session.csrfToken req)
+                            withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) False <$> deleteFolder api session.csrfToken req)
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
         BulkActRequestDeleteFolderTrash ->
@@ -3116,7 +3161,7 @@ handleBulkOrganizeAction env op = do
                                     { folder = targetFp
                                     , mode   = FolderDeleteTrashDocuments
                                     }
-                            withAuthedApi env (\ api -> FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) True <$> deleteFolder api session.csrfToken req)
+                            withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.authSessionSeq Nothing (Just targetFp) True <$> deleteFolder api session.csrfToken req)
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
         BulkActToggleTagManager ->
@@ -3192,7 +3237,7 @@ handleBulkOrganizeAction env op = do
                                                 { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingTagDelete = False }
                                                 , lastError    = Nothing
                                                 }
-                                            withAuthedApi env (\ api -> TagMutationFinished st.authSessionSeq fromTag (Just toTag) <$> renameTag api session.csrfToken validReq)
+                                            withAuthedApi env (\ api -> DocumentsAct . TagMutationFinished st.authSessionSeq fromTag (Just toTag) <$> renameTag api session.csrfToken validReq)
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
         BulkActRequestDeleteTag ->
@@ -3208,14 +3253,14 @@ handleBulkOrganizeAction env op = do
                                 { bulkOrganize = s.bulkOrganize { isMutating = True, confirmingTagDelete = False }
                                 , lastError    = Nothing
                                 }
-                            withAuthedApi env (\ api -> TagMutationFinished st.authSessionSeq targetTag Nothing <$> deleteTag api session.csrfToken targetTag)
+                            withAuthedApi env (\ api -> DocumentsAct . TagMutationFinished st.authSessionSeq targetTag Nothing <$> deleteTag api session.csrfToken targetTag)
                         _ ->
                             modify (\ s -> s { lastError = Just org.errBulkRequiresOnline })
 
 -- | 'BulkActionFinished' アクションを処理する: @POST /api/documents/batch@ の完了結果 (M66)
 handleBulkActionFinished ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentBatchAction
     -> Either ApiClientError DocumentBatchResponse
     -> Effect () () ClientState ClientAction
@@ -3272,7 +3317,7 @@ handleBulkActionFinished env seqNo batchAct eResp =
 -- | 'FolderMutationFinished' アクションを処理する: フォルダリネーム／削除 API の完了結果 (M66)
 handleFolderMutationFinished ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Maybe (FolderPath, FolderPath)
     -> Maybe FolderPath
     -> Bool
@@ -3371,7 +3416,7 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
 -- | 'TagMutationFinished' アクションを処理する: タグリネーム／削除 API の完了結果 (M66)
 handleTagMutationFinished ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Tag
     -> Maybe Tag
     -> Either ApiClientError TagMutationResponse
@@ -3460,7 +3505,7 @@ submitBatchAction env batchAct = do
                                 { bulkOrganize = s.bulkOrganize { isMutating = True, confirmBulkPermanentDelete = False }
                                 , lastError    = Nothing
                                 }
-                            withAuthedApi env (\ api -> BulkActionFinished st.authSessionSeq batchAct <$> batchMutateDocuments api session.csrfToken validReq)
+                            withAuthedApi env (\ api -> DocumentsAct . BulkActionFinished st.authSessionSeq batchAct <$> batchMutateDocuments api session.csrfToken validReq)
             _ ->
                 modify (\ s -> s { lastError = Just env.messages.organizeUi.errBulkRequiresOnline })
 
@@ -3530,7 +3575,7 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
                     }
                 }
     when touchedGoalsOrMru $ do
-        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
         persistCurrentUserPrefs env
     for_ (currentUserId st) $ \ uid ->
         for_ affectedIds $ \ did -> do
@@ -3596,7 +3641,7 @@ cleanupSoftDeletedDocs env affectedIds = do
                     }
                 }
     when touchedMru $ do
-        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 } })
+        modify (\ s -> s { prefsSync = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq } })
         persistCurrentUserPrefs env
     for_ (currentUserId st) $ \ uid ->
         for_ affectedIds $ \ did -> do
@@ -3723,3 +3768,173 @@ collectAllFilteredDocumentIds client baseQuery = go 0 Set.empty []
                         in  if null page.documents || nextOffset >= nonNegativeIntValue page.total
                                 then pure (Right (reverse nextAcc))
                                 else go nextOffset nextSeen nextAcc
+
+-- | 文書一覧・検索フィルタ・保存検索・ピン・複製・開閉・新規作成・メタデータ編集・保存・ゴミ箱・文書間リンクのサブアクションを処理する。
+handleDocumentsAction :: ClientEnv -> DocumentsAction -> Effect () () ClientState ClientAction
+handleDocumentsAction env action = case action of
+    DocumentsLoaded a1 a2 a3 ->
+        handleDocumentsLoaded env a1 a2 a3
+    LoadMoreDocuments ->
+        handleLoadMoreDocuments env
+    MoreDocumentsLoaded a1 a2 a3 a4 ->
+        handleMoreDocumentsLoaded env a1 a2 a3 a4
+    SelectSortOrder a1 ->
+        handleSelectSortOrder env a1
+    TagsLoaded a1 a2 a3 ->
+        handleTagsLoaded env a1 a2 a3
+    FoldersLoaded a1 a2 a3 ->
+        handleFoldersLoaded env a1 a2 a3
+    RequestStatusFilter a1 ->
+        handleRequestStatusFilter env a1
+    UpdateListSearchInput a1 ->
+        handleUpdateListSearchInput env a1
+    ListSearchDebounceFired a1 a2 ->
+        handleListSearchDebounceFired env a1 a2
+    SubmitListSearch ->
+        handleSubmitListSearch env
+    SelectFilterTag a1 ->
+        handleSelectFilterTag env a1
+    AddFilterTag a1 ->
+        handleAddFilterTag env a1
+    RemoveFilterTag a1 ->
+        handleRemoveFilterTag env a1
+    SetFilterTagMode a1 ->
+        handleSetFilterTagMode env a1
+    ToggleFilterUntagged ->
+        handleToggleFilterUntagged env
+    SelectFilterFormat a1 ->
+        handleSelectFilterFormat env a1
+    ToggleFilterPinned ->
+        handleToggleFilterPinned env
+    SelectFilterFolder a1 ->
+        handleSelectFilterFolder env a1
+    ToggleFolderTreeExpand a1 ->
+        handleToggleFolderTreeExpand a1
+    ToggleIncludeSubfolders a1 ->
+        handleToggleIncludeSubfolders env a1
+    ClearFilters ->
+        handleClearFilters env
+    ToggleSavedSearchForm ->
+        handleToggleSavedSearchForm
+    UpdateSavedSearchName a1 ->
+        handleUpdateSavedSearchName a1
+    SaveCurrentSearch ->
+        handleSaveCurrentSearch env
+    ApplySavedSearch a1 ->
+        handleApplySavedSearch env a1
+    DeleteSavedSearch a1 ->
+        handleDeleteSavedSearch env a1
+    TogglePinDocument a1 ->
+        handleTogglePinDocument env a1
+    DocumentPinToggled a1 a2 a3 a4 ->
+        handleDocumentPinToggled env a1 a2 a3 a4
+    OfflinePinSourceLoaded a1 a2 a3 a4 ->
+        handleOfflinePinSourceLoaded env a1 a2 a3 a4
+    DuplicateDocument a1 ->
+        handleDuplicateDocument env a1
+    DuplicateSourceLoaded a1 a2 a3 ->
+        handleDuplicateSourceLoaded env a1 a2 a3
+    DocumentDuplicated a1 a2 ->
+        handleDocumentDuplicated env a1 a2
+    OfflineDuplicateSourceLoaded a1 a2 a3 ->
+        handleOfflineDuplicateSourceLoaded env a1 a2 a3
+    LocalDocumentDuplicated a1 a2 a3 ->
+        handleLocalDocumentDuplicated env a1 a2 a3
+    RequestOpenDocument a1 ->
+        handleRequestOpenDocument env a1
+    RequestOpenSearchResult a1 ->
+        handleRequestOpenSearchResult env a1
+    DocumentLoaded a1 a2 a3 ->
+        handleDocumentLoaded env a1 a2 a3
+    SelectedDocumentRefreshed a1 a2 a3 a4 ->
+        handleSelectedDocumentRefreshed env a1 a2 a3 a4
+    RequestCreateDocument ->
+        handleRequestCreateDocument env
+    RequestCreateDocumentInFolder a1 ->
+        handleRequestCreateDocumentInFolder env a1
+    BulkActionFinished a1 a2 a3 ->
+        handleBulkActionFinished env a1 a2 a3
+    FolderMutationFinished a1 a2 a3 a4 a5 ->
+        handleFolderMutationFinished env a1 a2 a3 a4 a5
+    TagMutationFinished a1 a2 a3 a4 ->
+        handleTagMutationFinished env a1 a2 a3 a4
+    DocumentCreated a1 a2 ->
+        handleDocumentCreated env a1 a2
+    LocalDocumentCreated a1 a2 a3 ->
+        handleLocalDocumentCreated env a1 a2 a3
+    ReturnToList ->
+        handleReturnToList env
+    ConfirmDiscardNavigation ->
+        handleConfirmDiscardNavigation env
+    ConfirmSaveAndNavigate ->
+        handleConfirmSaveAndNavigate env
+    CancelPendingNavigation ->
+        handleCancelPendingNavigation env
+    UpdateDraftTitle a1 ->
+        handleUpdateDraftTitle env a1
+    UpdateDraftFormat a1 ->
+        handleUpdateDraftFormat env a1
+    UpdateDraftFolder a1 ->
+        handleUpdateDraftFolder env a1
+    SelectDraftFolderSuggestion a1 ->
+        handleSelectDraftFolderSuggestion env a1
+    UpdateDraftTags a1 ->
+        handleUpdateDraftTags env a1
+    ToggleDraftTagSuggestion a1 ->
+        handleToggleDraftTagSuggestion env a1
+    ToggleMetadataPanel ->
+        handleToggleMetadataPanel env
+    SetEditorViewMode a1 ->
+        handleSetEditorViewMode env a1
+    SaveCurrentDocument ->
+        handleSaveCurrentDocument env
+    DocumentSaved a1 a2 a3 ->
+        handleDocumentSaved env a1 a2 a3
+    SoftDeleteDocument a1 ->
+        handleSoftDeleteDocument env a1
+    ConfirmSoftDeleteDocument a1 ->
+        handleConfirmSoftDeleteDocument env a1
+    CancelSoftDeleteDocument ->
+        handleCancelSoftDeleteDocument
+    DocumentSoftDeleted a1 a2 a3 ->
+        handleDocumentSoftDeleted env a1 a2 a3
+    RestoreDocument a1 ->
+        handleRestoreDocument env a1
+    DocumentRestored a1 a2 a3 ->
+        handleDocumentRestored env a1 a2 a3
+    RequestPermanentDelete a1 ->
+        handleRequestPermanentDelete a1
+    CancelPermanentDelete ->
+        handleCancelPermanentDelete
+    ConfirmPermanentDelete a1 ->
+        handleConfirmPermanentDelete env a1
+    DocumentPermanentlyDeleted a1 a2 a3 ->
+        handleDocumentPermanentlyDeleted env a1 a2 a3
+    RequestRestoreAllTrash ->
+        handleRequestRestoreAllTrash env
+    CancelBulkTrash ->
+        handleCancelBulkTrash env
+    BulkTrashTargetsLoaded a1 a2 a3 a4 ->
+        handleBulkTrashTargetsLoaded env a1 a2 a3 a4
+    BulkTrashStepCompleted a1 a2 a3 ->
+        handleBulkTrashStepCompleted env a1 a2 a3
+    BulkRestoreAllTrashFinished a1 a2 ->
+        handleBulkRestoreAllTrashFinished env a1 a2
+    RequestEmptyTrash ->
+        handleRequestEmptyTrash
+    CancelEmptyTrash ->
+        handleCancelEmptyTrash
+    ConfirmEmptyTrash ->
+        handleConfirmEmptyTrash env
+    BulkEmptyTrashFinished a1 a2 ->
+        handleBulkEmptyTrashFinished env a1 a2
+    OpenInternalDocumentLink a1 ->
+        handleOpenInternalDocumentLink env a1
+    OpenWikiLinkTitle a1 ->
+        handleOpenWikiLinkTitle env a1
+    WikiLinkLookupLoaded a1 a2 a3 a4 ->
+        handleWikiLinkLookupLoaded env a1 a2 a3 a4
+    RefreshDocumentBacklinks ->
+        handleRefreshDocumentBacklinks env
+    BacklinksLoaded a1 a2 a3 a4 ->
+        handleBacklinksLoaded env a1 a2 a3 a4

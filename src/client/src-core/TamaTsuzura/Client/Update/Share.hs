@@ -14,23 +14,28 @@ import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Data.Time.Clock                 (UTCTime, addUTCTime)
 import           Miso                            (Effect, io, modify)
-import           TamaTsuzura.Client.Action       (ClientAction(..))
+import           TamaTsuzura.Client.Action       (ClientAction(..), ShareAction(..))
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , deleteDocumentShare
     , getDocumentShare
-    , isAuthMismatchError
     , isUnauthorizedError
     , unlockPublicSharedDocument
     , upsertDocumentShare
     )
-import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer (FileTransferClient(..))
 import           TamaTsuzura.Client.I18n
     ( ShareUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
     , formatValidationError
+    )
+import           TamaTsuzura.Client.Ids
+    ( PublicShareFetchTag
+    , ReqSeq
+    , SessionSeq
+    , ShareFetchTag
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.OfflineSync
     ( NetworkStatus(..)
@@ -48,7 +53,6 @@ import           TamaTsuzura.Client.State
     , ClientState(..)
     , DocumentShareModalState(..)
     , PublicShareViewState(..)
-    , ShareAction(..)
     , ShareExpiryPreset(..)
     , currentAuthSession
     , resetDocumentShareModalState
@@ -61,8 +65,7 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import           TamaTsuzura.Client.Update.Core
     ( enterPublicShareRoute
-    , handleAuthUserMismatch
-    , handleSessionExpired
+    , guardAuthResponse
     , syncBrowserUrl
     , withAuthedApi
     )
@@ -212,10 +215,10 @@ handleOpenShareModal env = do
                         Nothing ->
                             modify (\ s -> s { toolbarMenuOpen = False, lastError = Just env.messages.shareUi.errShareRequiresOnline })
                         Just _ -> do
-                            let nextSeq :: Int
-                                nextSeq = st.shareModal.shareFetchSeq + 1
+                            let nextSeq :: ReqSeq ShareFetchTag
+                                nextSeq = nextReqSeq st.shareModal.shareFetchSeq
 
-                                authSeq :: Int
+                                authSeq :: SessionSeq
                                 authSeq = st.authSessionSeq
                             modify $ \ s -> s
                                 { toolbarMenuOpen = False
@@ -240,7 +243,7 @@ handleOpenShareModal env = do
                                     , shareCopiedNotice   = False
                                     }
                                 }
-                            io (ShareAct . ShareActOriginLoaded nextSeq <$> Ffi.readLocationOrigin)
+                            io (ShareAct . ShareActOriginLoaded nextSeq <$> env.readLocationOrigin)
                             withAuthedApi env (\ api -> ShareAct . ShareActStatusLoaded authSeq nextSeq doc.id <$> getDocumentShare api doc.id)
 
 handleCloseShareModal :: Effect () () ClientState ClientAction
@@ -251,32 +254,26 @@ handleCloseShareModal = do
 
 handleShareStatusLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq ShareFetchTag
     -> DocumentId
     -> Either ApiClientError DocumentShareStatusResponse
     -> Effect () () ClientState ClientAction
-handleShareStatusLoaded env authSeq seqNo docId eRes = do
-    st <- get
-    when (authSeq == st.authSessionSeq && st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-        case eRes of
-            Right statusRes ->
-                modify $ \ s -> s
-                    { shareModal = s.shareModal
-                        { shareLoading      = False
-                        , shareStatus       = Just statusRes
-                        , shareExpiryPreset = defaultPresetForStatus statusRes
-                        , shareModalError   = Nothing
+handleShareStatusLoaded env authSeq seqNo docId eRes =
+    guardAuthResponse env authSeq eRes $ do
+        st <- get
+        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
+            case eRes of
+                Right statusRes ->
+                    modify $ \ s -> s
+                        { shareModal = s.shareModal
+                            { shareLoading      = False
+                            , shareStatus       = Just statusRes
+                            , shareExpiryPreset = defaultPresetForStatus statusRes
+                            , shareModalError   = Nothing
+                            }
                         }
-                    }
-            Left err
-                | isUnauthorizedError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleSessionExpired env
-                | isAuthMismatchError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleAuthUserMismatch env
-                | otherwise ->
+                Left err ->
                     modify $ \ s -> s
                         { shareModal = s.shareModal
                             { shareLoading    = False
@@ -299,10 +296,10 @@ submitShareMutation env doRotate = do
                         Left errMsg ->
                             modify (\ s -> s { shareModal = s.shareModal { shareModalError = Just errMsg, shareConfirmRotate = False } })
                         Right mPasscode -> do
-                            let authSeq :: Int
+                            let authSeq :: SessionSeq
                                 authSeq = st.authSessionSeq
 
-                                reqSeq :: Int
+                                reqSeq :: ReqSeq ShareFetchTag
                                 reqSeq = sm.shareFetchSeq
 
                                 existingExpires :: Maybe UTCTime
@@ -348,48 +345,42 @@ submitShareMutation env doRotate = do
 
 handleShareSaved ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq ShareFetchTag
     -> DocumentId
     -> Bool
     -> Either ApiClientError DocumentShareStatusResponse
     -> Effect () () ClientState ClientAction
-handleShareSaved env authSeq seqNo docId wasRotate eRes = do
-    st <- get
-    when (authSeq == st.authSessionSeq && st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-        case eRes of
-            Right statusRes -> do
-                let hadPrevious :: Bool
-                    hadPrevious = isJust (st.shareModal.shareStatus >>= (.share))
+handleShareSaved env authSeq seqNo docId wasRotate eRes =
+    guardAuthResponse env authSeq eRes $ do
+        st <- get
+        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
+            case eRes of
+                Right statusRes -> do
+                    let hadPrevious :: Bool
+                        hadPrevious = isJust (st.shareModal.shareStatus >>= (.share))
 
-                    noticeMsg :: Text
-                    noticeMsg
-                        | wasRotate   = env.messages.shareUi.noticeShareRotated
-                        | hadPrevious = env.messages.shareUi.noticeShareUpdated
-                        | otherwise   = env.messages.shareUi.noticeShareCreated
-                modify $ \ s ->
-                    setAutoDismissNotice noticeMsg s
-                        { shareModal = s.shareModal
-                            { shareSubmitting    = False
-                            , shareStatus        = Just statusRes
-                            , shareExpiryPreset  = defaultPresetForStatus statusRes
-                            , sharePasscodeInput = ""
-                            , shareShowPasscode  = False
-                            , shareClearPasscode = False
-                            , shareConfirmRotate = False
-                            , shareConfirmStop   = False
-                            , shareModalError    = Nothing
-                            , shareCopiedNotice  = False
+                        noticeMsg :: Text
+                        noticeMsg
+                            | wasRotate   = env.messages.shareUi.noticeShareRotated
+                            | hadPrevious = env.messages.shareUi.noticeShareUpdated
+                            | otherwise   = env.messages.shareUi.noticeShareCreated
+                    modify $ \ s ->
+                        setAutoDismissNotice noticeMsg s
+                            { shareModal = s.shareModal
+                                { shareSubmitting    = False
+                                , shareStatus        = Just statusRes
+                                , shareExpiryPreset  = defaultPresetForStatus statusRes
+                                , sharePasscodeInput = ""
+                                , shareShowPasscode  = False
+                                , shareClearPasscode = False
+                                , shareConfirmRotate = False
+                                , shareConfirmStop   = False
+                                , shareModalError    = Nothing
+                                , shareCopiedNotice  = False
+                                }
                             }
-                        }
-            Left err
-                | isUnauthorizedError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleSessionExpired env
-                | isAuthMismatchError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleAuthUserMismatch env
-                | otherwise ->
+                Left err ->
                     modify $ \ s -> s
                         { shareModal = s.shareModal
                             { shareSubmitting    = False
@@ -409,10 +400,10 @@ handleConfirmStopShare env = do
                 | st.networkStatus /= NetworkOnline ->
                     modify (\ s -> s { shareModal = s.shareModal { shareModalError = Just env.messages.shareUi.errShareRequiresOnline, shareConfirmStop = False } })
                 | otherwise -> do
-                    let authSeq :: Int
+                    let authSeq :: SessionSeq
                         authSeq = st.authSessionSeq
 
-                        reqSeq :: Int
+                        reqSeq :: ReqSeq ShareFetchTag
                         reqSeq = sm.shareFetchSeq
                     modify $ \ s -> s
                         { shareModal = s.shareModal
@@ -428,39 +419,33 @@ handleConfirmStopShare env = do
 
 handleShareDeleted ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq ShareFetchTag
     -> DocumentId
     -> Either ApiClientError ()
     -> Effect () () ClientState ClientAction
-handleShareDeleted env authSeq seqNo docId eRes = do
-    st <- get
-    when (authSeq == st.authSessionSeq && st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
-        case eRes of
-            Right () ->
-                modify $ \ s ->
-                    setAutoDismissNotice env.messages.shareUi.noticeShareStopped s
-                        { shareModal = s.shareModal
-                            { shareSubmitting    = False
-                            , shareStatus        = Just ShareNotShared
-                            , shareExpiryPreset  = ShareExpiryNever
-                            , sharePasscodeInput = ""
-                            , shareShowPasscode  = False
-                            , shareClearPasscode = False
-                            , shareConfirmRotate = False
-                            , shareConfirmStop   = False
-                            , shareModalError    = Nothing
-                            , shareCopiedNotice  = False
+handleShareDeleted env authSeq seqNo docId eRes =
+    guardAuthResponse env authSeq eRes $ do
+        st <- get
+        when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo && st.shareModal.shareDocId == Just docId) $
+            case eRes of
+                Right () ->
+                    modify $ \ s ->
+                        setAutoDismissNotice env.messages.shareUi.noticeShareStopped s
+                            { shareModal = s.shareModal
+                                { shareSubmitting    = False
+                                , shareStatus        = Just ShareNotShared
+                                , shareExpiryPreset  = ShareExpiryNever
+                                , sharePasscodeInput = ""
+                                , shareShowPasscode  = False
+                                , shareClearPasscode = False
+                                , shareConfirmRotate = False
+                                , shareConfirmStop   = False
+                                , shareModalError    = Nothing
+                                , shareCopiedNotice  = False
+                                }
                             }
-                        }
-            Left err
-                | isUnauthorizedError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleSessionExpired env
-                | isAuthMismatchError err -> do
-                    modify (\ s -> s { shareModal = resetDocumentShareModalState s.shareModal })
-                    handleAuthUserMismatch env
-                | otherwise ->
+                Left err ->
                     modify $ \ s -> s
                         { shareModal = s.shareModal
                             { shareSubmitting  = False
@@ -481,7 +466,7 @@ handleCopyShareUrl env = do
             io (ShareAct . ShareActUrlCopied sm.shareFetchSeq <$> env.fileTransfer.copyText fullUrl)
         _ -> pure ()
 
-handleShareUrlCopied :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
+handleShareUrlCopied :: ClientEnv -> ReqSeq ShareFetchTag -> Either Text () -> Effect () () ClientState ClientAction
 handleShareUrlCopied env seqNo eRes = do
     st <- get
     when (st.shareModal.shareModalOpen && st.shareModal.shareFetchSeq == seqNo) $ case eRes of
@@ -500,7 +485,7 @@ handleShareUrlCopied env seqNo eRes = do
 
 handlePublicLoaded ::
        ClientEnv
-    -> Int
+    -> ReqSeq PublicShareFetchTag
     -> ShareToken
     -> Either ApiClientError PublicSharedDocumentResponse
     -> Effect () () ClientState ClientAction
@@ -545,7 +530,7 @@ handlePublicSubmitUnlock env = do
                 Left vErr ->
                     modifyPublicShare (\ cur -> cur { pubShareUnlockError = Just (formatValidationError env.messages vErr) })
                 Right pc -> do
-                    let reqSeq :: Int
+                    let reqSeq :: ReqSeq PublicShareFetchTag
                         reqSeq = pv.pubShareFetchSeq
                     modifyPublicShare (\ cur -> cur { pubShareUnlocking = True, pubShareShowPasscode = False, pubShareUnlockError = Nothing })
                     io (ShareAct . ShareActPublicUnlocked reqSeq tok <$> unlockPublicSharedDocument env.apiClient tok UnlockSharedDocumentRequest { passcode = pc })
@@ -553,7 +538,7 @@ handlePublicSubmitUnlock env = do
 
 handlePublicUnlocked ::
        ClientEnv
-    -> Int
+    -> ReqSeq PublicShareFetchTag
     -> ShareToken
     -> Either ApiClientError PublicSharedDocumentResponse
     -> Effect () () ClientState ClientAction

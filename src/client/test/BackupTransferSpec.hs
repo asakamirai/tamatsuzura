@@ -23,8 +23,11 @@ import qualified Data.Text.Encoding              as TxtEnc
 import           Miso.Html.Render                (toHtmlWith)
 import           TamaTsuzura.Client.Api          (HttpMethod(..), HttpRequest(..), HttpResponse(..), mkHttpResponse)
 import           TamaTsuzura.Client.App
-    ( BackupRestoreReport(..)
+    ( AuthState(..)
+    , BackupRestoreReport(..)
     , BackupZipModalState(..)
+    , BulkExportState(..)
+    , BulkTrashState(..)
     , MultiImportState(..)
     , ClientAction(..)
     , ClientEnv(..)
@@ -36,6 +39,14 @@ import           TamaTsuzura.Client.App
     , draftFromDocument
     , shouldGuardUnload
     , BackupZipAction(..)
+    , ImportSessionTag
+    , JsHandle(..)
+    , ZipReaderTag
+    , ZipStreamTag
+    , mkJsHandle
+    , mkReqSeq
+    , DocumentsAction(..)
+    , PaletteAction(..)
     )
 import           TamaTsuzura.Client.BackupZip
     ( BackupDocumentEntry(..)
@@ -134,7 +145,7 @@ import           TamaTsuzura.Common.Api
     , emptyTagListResponse
     , mkDocumentListResponse
     )
-import           TamaTsuzura.Common.Auth         (UserId)
+import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserId, UserProfile(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -190,6 +201,7 @@ import           TestHelpers
     , runUpdateStep
     , runActionQueue
     , mkSampleUserId
+    , mkSampleAuthSession
     , mkAuthenticatedState
     )
 
@@ -613,7 +625,7 @@ spec = do
             -- 1. Online ZIP export (AllActive + CurrentFilter + Cancel)
             zipEntriesRef <- newIORef ([] :: [ZipEntrySpec])
             zipFinishedRef <- newIORef (0 :: Int)
-            zipAbortedRef <- newIORef ([] :: [Int])
+            zipAbortedRef <- newIORef ([] :: [JsHandle ZipStreamTag])
             createCallCountRef <- newIORef (0 :: Int)
             createdReqsRef <- newIORef ([] :: [CreateDocumentRequest])
             quotaModeRef <- newIORef False
@@ -687,7 +699,7 @@ spec = do
                 backupPickRefIO :: FilePickResult -> FileTransferClient
                 backupPickRefIO pickRes = baseEnv.fileTransfer
                     { pickBackupOrZipFile  = pure (filePickToBackupOrZipPick pickRes)
-                    , beginZipExport       = \ _ -> pure (Right 77)
+                    , beginZipExport       = \ _ -> pure (Right (mkJsHandle 77))
                     , appendZipExportEntry = \ _ zipEntry -> do
                         modifyIORef' zipEntriesRef (<> [zipEntry])
                         pure (Right ())
@@ -701,7 +713,7 @@ spec = do
                 env = baseEnv { fileTransfer = backupPickRefIO (FilePickSelected (ImportedFile "backup.json" backupJsonText)) }
 
             -- Open via Command Palette (AppCmdOpenBackupZipModal)
-            (stModalOpen, _) <- runActionQueue env [ExecutePaletteAppCommand AppCmdOpenBackupZipModal]
+            (stModalOpen, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdOpenBackupZipModal)]
                 (authBase { pendingSaves = Map.singleton localId1 pendingLocal })
             stModalOpen.backupZip.backupModalOpen `shouldBe` True
 
@@ -730,9 +742,9 @@ spec = do
                 stZipBusy = stModalOpen
                     { backupZip = stModalOpen.backupZip
                         { isZipExporting    = True
-                        , zipExportSeq      = 5
+                        , zipExportSeq      = mkReqSeq 5
                         , zipExportProgress = Just (1, 3)
-                        , zipExportHandle   = Just 99
+                        , zipExportHandle   = Just (mkJsHandle 99)
                         }
                     }
             -- CloseBackupZipModal is ignored while exporting
@@ -741,7 +753,7 @@ spec = do
             (stZipCancelled, _) <- runActionQueue env [BackupZipAct CancelZipExport] stZipBusy
             stZipCancelled.backupZip.isZipExporting `shouldBe` False
             abortedHandles <- readIORef zipAbortedRef
-            abortedHandles `shouldBe` [99]
+            abortedHandles `shouldBe` [mkJsHandle 99]
             statusNoticeMessage stZipCancelled `shouldBe` Just jaMessages.backupZipUi.noticeZipExportCancelled
 
             -- 2. Online JSON Backup Restore: invalid JSON rejected cleanly without API calls
@@ -867,7 +879,7 @@ spec = do
             postModeRef <- newIORef ("ok" :: Text)
             postedTitlesRef <- newIORef ([] :: [Text])
             zipEntriesRef <- newIORef ([] :: [ZipEntrySpec])
-            zipAbortedRef <- newIORef ([] :: [Int])
+            zipAbortedRef <- newIORef ([] :: [JsHandle ZipStreamTag])
 
             let serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 serverHandler req = case (req.method, req.url) of
@@ -935,7 +947,7 @@ spec = do
                 envWithPick pRes = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
                         { pickBackupOrZipFile  = pure (filePickToBackupOrZipPick pRes)
-                        , beginZipExport       = \ _ -> pure (Right 55)
+                        , beginZipExport       = \ _ -> pure (Right (mkJsHandle 55))
                         , appendZipExportEntry = \ _ ze -> modifyIORef' zipEntriesRef (<> [ze]) >> pure (Right ())
                         , finishZipExport      = \ _ -> pure (Right ())
                         , abortZipExport       = \ h -> modifyIORef' zipAbortedRef (<> [h])
@@ -1010,7 +1022,7 @@ spec = do
                 stRestoring = stOpen
                     { backupZip = stOpen.backupZip
                         { isRestoring       = True
-                        , restoreSeq        = 10
+                        , restoreSeq        = mkReqSeq 10
                         , restoreProgress   = Just (0, 2)
                         , restoreLiveCounts = (0, 0, 1)
                         , restoreFirstError = Just "earlier non-fatal error"
@@ -1021,7 +1033,7 @@ spec = do
             stNoZipDuringRestore.backupZip.isZipExporting `shouldBe` False
 
             let stZipping :: ClientState
-                stZipping = stOpen { backupZip = stOpen.backupZip { isZipExporting = True, zipExportSeq = 4 } }
+                stZipping = stOpen { backupZip = stOpen.backupZip { isZipExporting = True, zipExportSeq = mkReqSeq 4 } }
             (stNoRestoreDuringZip, _) <- runUpdateStep env (BackupZipAct StartBackupRestore) stZipping
             stNoRestoreDuringZip.backupZip.isRestoring `shouldBe` False
 
@@ -1036,7 +1048,7 @@ spec = do
                     rep.remainingCount `shouldBe` 1
                 Nothing -> expectationFailure "Expected cancelled report"
             (stReconciled, _) <- runActionQueue env
-                [BackupZipAct (BackupRestoreItemCompleted stCancelled.authSessionSeq 10 2 0 0 1 Nothing [] (Right doc2New))]
+                [BackupZipAct (RestoreItemCompleted stCancelled.authSessionSeq (mkReqSeq 10) (Right doc2New))]
                 stCancelled
             case stReconciled.backupZip.restoreReport of
                 Just rep -> do
@@ -1073,10 +1085,10 @@ spec = do
             -- Stale zipExportSeq aborts JS handle
             writeIORef zipAbortedRef []
             (_stStaleAborted, _) <- runUpdateStep env
-                (BackupZipAct (ZipExportStreamStarted stOpen.authSessionSeq 999 [] [] Set.empty (Right 88)))
+                (BackupZipAct (ZipExportStreamStarted stOpen.authSessionSeq (mkReqSeq 999) (Right (mkJsHandle 88))))
                 stOpen
             abortedAfterStale <- readIORef zipAbortedRef
-            abortedAfterStale `shouldBe` [88]
+            abortedAfterStale `shouldBe` [mkJsHandle 88]
 
             -- 9. Offline ZIP export with ZipScopeCurrentFilter uses searchCachedDocumentIds for body-only matches beyond in-memory LRU
             writeIORef zipEntriesRef []
@@ -1301,7 +1313,7 @@ spec = do
 
         it "decodes JSFFI backup/ZIP pick, ZIP entry read, session pick, and D&D event JSON payloads" $ do
             decodeFilePickResultJson "{\"status\":\"session\",\"handle\":9,\"fileNames\":[\"a.md\",\"b.txt\"]}"
-                `shouldBe` FilePickSession 9 ["a.md", "b.txt"]
+                `shouldBe` FilePickSession (mkJsHandle 9) ["a.md", "b.txt"]
             decodeZipEntryReadResultJson "{\"ok\":true,\"entryPath\":\"a/b.md\",\"content\":\"hi\"}"
                 `shouldBe` ZipEntryReadOk "a/b.md" "hi"
             decodeZipEntryReadResultJson "{\"ok\":false,\"code\":\"corrupt_entry\",\"message\":\"bad crc\"}"
@@ -1368,7 +1380,7 @@ spec = do
                     [ ZipScanIssue 4 "cover.png" "unsupported_file_type" "Only .md/.txt"
                     ]
                 parsedZip :: ParsedZipArchive
-                parsedZip = buildParsedZipArchive 42 4 scanEntries scanIssues
+                parsedZip = buildParsedZipArchive (mkJsHandle 42) 4 scanEntries scanIssues
                 zipPlanSkip :: ZipImportPlan
                 zipPlanSkip = planZipImport BackupConflictSkipDuplicate [toDocumentSummary docExistInWork] parsedZip
             zipPlanSkip.zipSkippedCount `shouldBe` 1
@@ -1387,7 +1399,7 @@ spec = do
 
             -- MVU flow: Pick ZIP -> SkipDuplicate -> Restore online -> quota 413 early stop on 2nd doc -> Clear aborts handle
             postedReqsRef <- newIORef ([] :: [CreateDocumentRequest])
-            abortedZipRef <- newIORef ([] :: [Int])
+            abortedZipRef <- newIORef ([] :: [JsHandle ZipReaderTag])
             failQuotaRef  <- newIORef False
             let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 apiHandler req = case (req.method, req.url) of
@@ -1431,8 +1443,8 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
-                        { pickBackupOrZipFile = pure (BackupPickZip "archive.zip" 42 4 scanEntries scanIssues)
-                        , readZipImportEntry  = \ h idx -> pure $ case (h, idx) of
+                        { pickBackupOrZipFile = pure (BackupPickZip "archive.zip" (mkJsHandle 42) 4 scanEntries scanIssues)
+                        , readZipImportEntry  = \ h idx -> pure $ case (h.unWrap, idx) of
                             (42, 2) -> ZipEntryReadOk "小説/第1章.md" "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n\n本文スタート"
                             (42, 3) -> ZipEntryReadOk "plain.txt" "プレーン本文"
                             _       -> ZipEntryReadError "not_found" "missing"
@@ -1461,16 +1473,16 @@ spec = do
             (stCleared, _) <- runActionQueue env [BackupZipAct ClearBackupRestoreFile] stRestored
             stCleared.backupZip.parsedZipArchive `shouldBe` Nothing
             abortedZip <- readIORef abortedZipRef
-            abortedZip `shouldBe` [42]
+            abortedZip `shouldBe` [mkJsHandle 42]
 
-            -- Offline ZIP restore persists local documents + pending saves via ZipRestoreOfflineItemSaved
+            -- Offline ZIP restore persists local documents + pending saves via RestoreOfflineItemSaved
             let stOfflineZip :: ClientState
                 stOfflineZip = authBase
                     { networkStatus = NetworkOffline
                     , backupZip     = authBase.backupZip
                         { backupModalOpen  = True
                         , selectedFileName = Just "offline.zip"
-                        , parsedZipArchive = Just (buildParsedZipArchive 42 2 [ZipScanEntry 2 "小説/第1章.md" (Just "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n") 120 Nothing] [])
+                        , parsedZipArchive = Just (buildParsedZipArchive (mkJsHandle 42) 2 [ZipScanEntry 2 "小説/第1章.md" (Just "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n") 120 Nothing] [])
                         }
                     }
             (stOfflineDone, _) <- runActionQueue env [BackupZipAct StartBackupRestore] stOfflineZip
@@ -1487,17 +1499,17 @@ spec = do
             let stImportingNow :: ClientState
                 stImportingNow = authBase { isImportingDocument = True }
             (stBlockedDrop, _) <- runActionQueue env
-                [ FileDropped (FileDropBackupOrZip (BackupPickZip "blocked.zip" 99 1 scanEntries [])) ]
+                [ BackupZipAct (FileDropped (FileDropBackupOrZip (BackupPickZip "blocked.zip" (mkJsHandle 99) 1 scanEntries []))) ]
                 stImportingNow
             stBlockedDrop.backupZip.backupModalOpen `shouldBe` False
             abortedBlocked <- readIORef abortedZipRef
-            abortedBlocked `shouldBe` [99]
+            abortedBlocked `shouldBe` [mkJsHandle 99]
 
         it "executes sequential multi-file import with progress, cancel, quota early-stop, Frontmatter opt-in, and D&D dirty guard" $ do
             authBase <- mkAuthenticatedState
             existingDoc <- mkSampleDocument "doc-dirty-orig" "編集中メモ"
             createdCountRef <- newIORef (0 :: Int)
-            abortedSessRef  <- newIORef ([] :: [Int])
+            abortedSessRef  <- newIORef ([] :: [JsHandle ImportSessionTag])
             quotaOnSecondRef <- newIORef False
             postedReqsRef <- newIORef ([] :: [CreateDocumentRequest])
 
@@ -1564,7 +1576,7 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
-                        { readImportSessionFile = \ h idx -> pure $ case (h, idx) of
+                        { readImportSessionFile = \ h idx -> pure $ case (h.unWrap, idx) of
                             (7, 0) -> FilePickSelected (ImportedFile "first.md" "---\ntitle: \"一作目\"\nis_pinned: true\n---\n\n本文1")
                             (7, 1) -> FilePickSelected (ImportedFile "second.txt" "本文2")
                             (7, 2) -> FilePickSelected (ImportedFile "third.md" "本文3")
@@ -1582,12 +1594,12 @@ spec = do
                     }
             (stWithFm, _) <- runActionQueue env [BackupZipAct ToggleImportParseFrontmatter] stDirty
             stWithFm.importParseFrontmatter `shouldBe` True
-            (stPendingDrop, _) <- runActionQueue env [FileDropped (FileDropTextPick (FilePickSession 7 ["first.md", "second.txt", "third.md"]) ["skip.png"])] stWithFm
-            stPendingDrop.pendingNavigation `shouldBe` Just (NavDropImport (FilePickSession 7 ["first.md", "second.txt", "third.md"]) ["skip.png"])
-            (stCancelledDrop, _) <- runActionQueue env [CancelPendingNavigation] stPendingDrop
+            (stPendingDrop, _) <- runActionQueue env [BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 7) ["first.md", "second.txt", "third.md"]) ["skip.png"]))] stWithFm
+            stPendingDrop.pendingNavigation `shouldBe` Just (NavDropImport (FilePickSession (mkJsHandle 7) ["first.md", "second.txt", "third.md"]) ["skip.png"])
+            (stCancelledDrop, _) <- runActionQueue env [DocumentsAct CancelPendingNavigation] stPendingDrop
             stCancelledDrop.pendingNavigation `shouldBe` Nothing
             aborted1 <- readIORef abortedSessRef
-            aborted1 `shouldBe` [7]
+            aborted1 `shouldBe` [mkJsHandle 7]
 
             -- 1b. ConfirmSaveAndNavigate with NavDropImport (FilePickSession) online must NOT abort handle before executing import!
             writeIORef abortedSessRef []
@@ -1601,15 +1613,15 @@ spec = do
                             abortedSoFar <- readIORef abortedSessRef
                             if h `elem` abortedSoFar
                                 then pure (FilePickError (ImportReadFailed "session already aborted!"))
-                                else pure $ case (h, idx) of
+                                else pure $ case (h.unWrap, idx) of
                                     (17, 0) -> FilePickSelected (ImportedFile "saved-first.md" "Saved Drop 1")
                                     (17, 1) -> FilePickSelected (ImportedFile "saved-second.txt" "Saved Drop 2")
                                     _       -> FilePickError (ImportReadFailed "unexpected")
                         }
                     }
             (stAfterSaveAndDrop, _) <- runActionQueue envSaveDrop
-                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) [])
-                , ConfirmSaveAndNavigate
+                [ BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 17) ["saved-first.md", "saved-second.txt"]) []))
+                , DocumentsAct ConfirmSaveAndNavigate
                 ]
                 stDirty
             stAfterSaveAndDrop.isImportingDocument `shouldBe` False
@@ -1617,15 +1629,15 @@ spec = do
             postedAfterSaveDrop <- readIORef postedReqsRef
             length postedAfterSaveDrop `shouldBe` 2
             abortedAfterSaveDrop <- readIORef abortedSessRef
-            abortedAfterSaveDrop `shouldBe` [17]
+            abortedAfterSaveDrop `shouldBe` [mkJsHandle 17]
 
             -- 1c. ConfirmDiscardNavigation with NavDropImport runs drop import cleanly
             writeIORef abortedSessRef []
             writeIORef createdCountRef 0
             writeIORef postedReqsRef []
             (stAfterDiscardDrop, _) <- runActionQueue envSaveDrop
-                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) [])
-                , ConfirmDiscardNavigation
+                [ BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 17) ["saved-first.md", "saved-second.txt"]) []))
+                , DocumentsAct ConfirmDiscardNavigation
                 ]
                 stDirty
             stAfterDiscardDrop.isImportingDocument `shouldBe` False
@@ -1638,13 +1650,13 @@ spec = do
             let stOfflineAuth :: ClientState
                 stOfflineAuth = authBase { networkStatus = NetworkOffline }
             (stOfflineMulti, _) <- runActionQueue envSaveDrop
-                [ FileDropped (FileDropTextPick (FilePickSession 17 ["saved-first.md", "saved-second.txt"]) []) ]
+                [ BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 17) ["saved-first.md", "saved-second.txt"]) [])) ]
                 stOfflineAuth
             stOfflineMulti.isImportingDocument `shouldBe` False
             stOfflineMulti.lastError `shouldBe` Nothing
             Map.size stOfflineMulti.pendingSaves `shouldBe` 2
             abortedOfflineMulti <- readIORef abortedSessRef
-            abortedOfflineMulti `shouldBe` [17]
+            abortedOfflineMulti `shouldBe` [mkJsHandle 17]
 
             -- 2. Clean workspace + quota early-stop on 2nd file: 1st doc created with Frontmatter restored, 3rd file never read, handle aborted
             writeIORef abortedSessRef []
@@ -1653,7 +1665,7 @@ spec = do
             writeIORef quotaOnSecondRef True
             (stQuotaStopped, _) <- runActionQueue env
                 [ BackupZipAct ToggleImportParseFrontmatter
-                , FileDropped (FileDropTextPick (FilePickSession 7 ["first.md", "second.txt", "third.md"]) [])
+                , BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 7) ["first.md", "second.txt", "third.md"]) []))
                 ]
                 authBase
             stQuotaStopped.isImportingDocument `shouldBe` False
@@ -1667,12 +1679,12 @@ spec = do
                     toText r1.body `shouldBe` "本文1"
                 [] -> expectationFailure "expected first doc created"
             aborted2 <- readIORef abortedSessRef
-            aborted2 `shouldBe` [7]
+            aborted2 `shouldBe` [mkJsHandle 7]
 
             -- 3. Unsupported & mixed backup drops report clear errors
-            (stUnsup, _) <- runActionQueue env [FileDropped (FileDropUnsupported ["photo.png"])] authBase
+            (stUnsup, _) <- runActionQueue env [BackupZipAct (FileDropped (FileDropUnsupported ["photo.png"]))] authBase
             stUnsup.lastError `shouldSatisfy` maybe False (Txt.isInfixOf "photo.png")
-            (stMixed, _) <- runActionQueue env [FileDropped (FileDropMixedBackup ["a.zip", "b.md"])] authBase
+            (stMixed, _) <- runActionQueue env [BackupZipAct (FileDropped (FileDropMixedBackup ["a.zip", "b.md"]))] authBase
             stMixed.lastError `shouldBe` Just jaMessages.backupZipUi.errDropMixedBackup
 
             -- 4. Mid-flight CancelMultiImport stops cleanly and aborts handle
@@ -1681,19 +1693,19 @@ spec = do
                 stMidImport = authBase
                     { isImportingDocument = True
                     , multiImport = MultiImportState
-                        { multiImportSeq        = 3
-                        , multiImportHandle     = Just 88
+                        { multiImportSeq        = mkReqSeq 3
+                        , multiImportHandle     = Just (mkJsHandle 88)
                         , multiImportProgress   = Just (1, 5)
                         , multiImportLiveCounts = (1, 0)
                         , multiImportLastDoc    = Just existingDoc
                         , multiImportErrorsRev  = []
                         }
                     }
-            (stAfterCancelMulti, _) <- runActionQueue env [CancelMultiImport] stMidImport
+            (stAfterCancelMulti, _) <- runActionQueue env [BackupZipAct CancelMultiImport] stMidImport
             stAfterCancelMulti.isImportingDocument `shouldBe` False
             stAfterCancelMulti.multiImport.multiImportHandle `shouldBe` Nothing
             aborted3 <- readIORef abortedSessRef
-            aborted3 `shouldBe` [88]
+            aborted3 `shouldBe` [mkJsHandle 88]
 
     describe "M77 Phase 3 (RF-API-04): batch-fetch chunking, truncated_ids requeue, missing_ids skip, and 404 fallback" $ do
         it "requeues truncated_ids, skips missing_ids, and falls back to single GET on 404 during ZIP export" $ do
@@ -1734,7 +1746,7 @@ spec = do
             let env :: ClientEnv
                 env = baseEnv
                     { fileTransfer = baseEnv.fileTransfer
-                        { beginZipExport       = \ _ -> pure (Right 55)
+                        { beginZipExport       = \ _ -> pure (Right (mkJsHandle 55))
                         , appendZipExportEntry = \ _ entry -> modifyIORef' zipEntriesRef (<> [entry]) >> pure (Right ())
                         , finishZipExport      = \ _ -> pure (Right ())
                         , abortZipExport       = \ _ -> pure ()
@@ -1759,4 +1771,111 @@ spec = do
             readIORef batchCallCountRef `shouldReturn` 1
             entries2 <- readIORef zipEntriesRef
             length entries2 `shouldBe` 3
+
+    describe "M79 Phase 1 (RF-CLH-05 / RF-CLH-09): ActiveBatchJob lifecycle and AuthOfflineCached export completion" $ do
+        it "completes offline bulk JSON and ZIP exports under AuthOfflineCached via guardProfileAuthResponse and clears activeBatchJob" $ do
+            docA <- mkSampleDocument "doc-off-exp-a" "Offline Export A"
+            session <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            offlineBase0 <- mkAuthenticatedState
+            let offlineBase :: ClientState
+                offlineBase = offlineBase0
+                    { authState         = AuthOfflineCached session.user
+                    , networkStatus     = NetworkOffline
+                    , documentSummaries = [toDocumentSummary docA]
+                    , selectedDocument  = Just docA
+                    }
+                cachedDocA :: CachedDocument
+                cachedDocA = CachedDocument session.user.id docA sampleUtcTime
+                cachedSumA :: CachedDocumentSummary
+                cachedSumA = CachedDocumentSummary session.user.id (toDocumentSummary docA) sampleUtcTime
+
+            bulkAppendedRef <- newIORef (0 :: Int)
+            zipAppendedRef <- newIORef (0 :: Int)
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 500 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { listCachedDocumentSummaries = \ _ -> pure (Right [cachedSumA])
+                        , listCachedDocuments         = \ _ -> pure (Right [cachedDocA])
+                        , getCachedDocument           = \ _ did -> pure (Right (if did == docA.id then Just cachedDocA else Nothing))
+                        }
+                    , fileTransfer = baseEnv.fileTransfer
+                        { beginBulkExport                  = \ _ -> pure (Right (mkJsHandle 71))
+                        , beginBulkExportWithOptions       = \ _ _ _ -> pure (Right (mkJsHandle 71))
+                        , appendBulkExportDoc              = \ _ _ -> modifyIORef' bulkAppendedRef (+ 1) >> pure (Right ())
+                        , appendBulkExportDocWithRevisions = \ _ _ _ -> modifyIORef' bulkAppendedRef (+ 1) >> pure (Right ())
+                        , finishBulkExport                 = \ _ _ -> pure (Right ())
+                        , abortBulkExport                  = \ _ -> pure ()
+                        , beginZipExport                   = \ _ -> pure (Right (mkJsHandle 72))
+                        , appendZipExportEntry             = \ _ _ -> modifyIORef' zipAppendedRef (+ 1) >> pure (Right ())
+                        , finishZipExport                  = \ _ -> pure (Right ())
+                        , abortZipExport                   = \ _ -> pure ()
+                        }
+                    }
+
+            -- 1. Offline bulk JSON export finishes under AuthOfflineCached and clears activeBatchJob
+            (stAfterBulk, _) <- runActionQueue env [BackupZipAct RequestBulkExport] offlineBase
+            stAfterBulk.bulkExport.isBulkExporting `shouldBe` False
+            stAfterBulk.lastError `shouldBe` Nothing
+            stAfterBulk.activeBatchJob `shouldBe` Nothing
+            readIORef bulkAppendedRef `shouldReturn` 1
+
+            -- 2. Offline ZIP export finishes under AuthOfflineCached and clears activeBatchJob
+            (stAfterZip, _) <- runActionQueue env [BackupZipAct RequestZipExport] offlineBase
+            stAfterZip.backupZip.isZipExporting `shouldBe` False
+            stAfterZip.backupZip.zipExportError `shouldBe` Nothing
+            stAfterZip.activeBatchJob `shouldBe` Nothing
+            readIORef zipAppendedRef `shouldReturn` 1
+
+        it "enforces mutual exclusion across shared activeBatchJob without clobbering in-flight jobs or leaking handles" $ do
+            authBase <- mkAuthenticatedState
+            abortedImportRef <- newIORef ([] :: [JsHandle ImportSessionTag])
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { abortImportSession = \ h -> modifyIORef' abortedImportRef (<> [h])
+                        }
+                    }
+                inFlightZipState :: ClientState
+                inFlightZipState = authBase
+                    { backupZip = authBase.backupZip
+                        { isZipExporting = True
+                        , zipExportSeq   = mkReqSeq 9
+                        }
+                    }
+            -- Attempting to start bulk JSON export, trash empty, or multi-file import session while ZIP export is active is rejected
+            (stAfterBulkAttempt, _) <- runUpdateStep env (BackupZipAct RequestBulkExport) inFlightZipState
+            stAfterBulkAttempt.bulkExport.isBulkExporting `shouldBe` False
+            stAfterBulkAttempt.backupZip.isZipExporting `shouldBe` True
+
+            (stAfterTrashAttempt, _) <- runUpdateStep env (DocumentsAct ConfirmEmptyTrash) inFlightZipState
+            stAfterTrashAttempt.bulkTrash.isBulkTrashMutating `shouldBe` False
+            stAfterTrashAttempt.backupZip.isZipExporting `shouldBe` True
+
+            (stAfterSessionAttempt, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked (FilePickSession (mkJsHandle 99) ["a.md"]))) inFlightZipState
+            stAfterSessionAttempt.isImportingDocument `shouldBe` False
+            stAfterSessionAttempt.backupZip.isZipExporting `shouldBe` True
+            readIORef abortedImportRef `shouldReturn` [mkJsHandle 99]
+
+            -- Single-file / multi-file FilePickSelected & DropImportConfirmed also obey hasActiveBatchJob and clear pendingImportDiscardDocId
+            docDummy <- mkSampleDocument "doc-discard-guard" "Discard Guard"
+            let sampleImported :: ImportedFile
+                sampleImported = ImportedFile { fileName = "note.md", content = "# hello" }
+                inFlightWithDiscard :: ClientState
+                inFlightWithDiscard = inFlightZipState { pendingImportDiscardDocId = Just docDummy.id }
+            (stAfterSingleAttempt, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked (FilePickSelected sampleImported))) inFlightWithDiscard
+            stAfterSingleAttempt.isImportingDocument `shouldBe` False
+            stAfterSingleAttempt.backupZip.isZipExporting `shouldBe` True
+            stAfterSingleAttempt.pendingImportDiscardDocId `shouldBe` Nothing
+            (stAfterMultiDropAttempt, _) <- runUpdateStep env (BackupZipAct (DropImportConfirmed (FilePickSelectedMany [sampleImported] []) [])) inFlightWithDiscard
+            stAfterMultiDropAttempt.isImportingDocument `shouldBe` False
+            stAfterMultiDropAttempt.backupZip.isZipExporting `shouldBe` True
+            stAfterMultiDropAttempt.pendingImportDiscardDocId `shouldBe` Nothing
 

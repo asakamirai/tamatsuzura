@@ -34,6 +34,7 @@ library client-core
     TamaTsuzura.Client.FolderTree
     TamaTsuzura.Client.I18n
     TamaTsuzura.Client.I18n.En
+    TamaTsuzura.Client.Ids
     TamaTsuzura.Client.Macro
     TamaTsuzura.Client.Markdown
     TamaTsuzura.Client.OfflineSync
@@ -44,6 +45,8 @@ library client-core
     TamaTsuzura.Client.View
   other-modules:
     TamaTsuzura.Client.Action
+    TamaTsuzura.Client.Action.Classify
+    TamaTsuzura.Client.Action.CoreActions
     TamaTsuzura.Client.Action.SubActions
     TamaTsuzura.Client.Logic
     TamaTsuzura.Client.State
@@ -106,6 +109,7 @@ library
     , TamaTsuzura.Client.FolderTree
     , TamaTsuzura.Client.I18n
     , TamaTsuzura.Client.I18n.En
+    , TamaTsuzura.Client.Ids
     , TamaTsuzura.Client.Macro
     , TamaTsuzura.Client.Markdown
     , TamaTsuzura.Client.OfflineSync

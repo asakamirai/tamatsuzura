@@ -39,7 +39,6 @@ import           TamaTsuzura.Client.EditorBridge
     , PendingEditorBody(..)
     , computeTextStats
     )
-import           TamaTsuzura.Client.Ffi          (discardBootPrefetch)
 import           TamaTsuzura.Client.I18n
     ( UiMessages(..)
     , formatApiClientError
@@ -87,6 +86,13 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , SwrBootPayload(..)
+    , LifecycleAction(..)
+    , PrefsSyncAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( ReqSeq
+    , SessionSeq
+    , UserPrefsMutationTag
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
@@ -157,10 +163,10 @@ swrCacheFirstEnabled = True
 triggerSwrBootProbe :: ClientEnv -> Effect () () ClientState ClientAction
 triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
     st <- get
-    let authSeq :: Int
+    let authSeq :: SessionSeq
         authSeq = st.authSessionSeq
 
-        mutSeq :: Int
+        mutSeq :: ReqSeq UserPrefsMutationTag
         mutSeq = st.prefsSync.userPrefsMutationSeq
 
         appBase :: Text
@@ -180,15 +186,15 @@ triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
                             mPwaDoc <- env.offlineStore.loadPwaLastOpenedDoc appBase cap.user.id
                             case mPwaDoc of
                                 Nothing ->
-                                    pure (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing)
+                                    pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
                                 Just pwaDocId ->
                                     probeWithVerifiedProfile authSeq mutSeq cap pwaDocId True
                         _ ->
-                            pure (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing)
+                            pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
             _ ->
-                pure (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing)
+                pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
   where
-    probeForTarget :: Int -> Int -> DocumentId -> Bool -> IO ClientAction
+    probeForTarget :: SessionSeq -> ReqSeq UserPrefsMutationTag -> DocumentId -> Bool -> IO ClientAction
     probeForTarget authSeq mutSeq docId fromPwa = do
         now  <- env.getCurrentUtcTime
         eCap <- env.offlineStore.loadCachedAuthProfile
@@ -196,23 +202,23 @@ triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
             Right (Just cap) | not (isCachedAuthProfileExpired now cap) ->
                 probeWithVerifiedProfile authSeq mutSeq cap docId fromPwa
             _ ->
-                pure (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing)
+                pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
 
-    probeWithVerifiedProfile :: Int -> Int -> CachedAuthProfile -> DocumentId -> Bool -> IO ClientAction
+    probeWithVerifiedProfile :: SessionSeq -> ReqSeq UserPrefsMutationTag -> CachedAuthProfile -> DocumentId -> Bool -> IO ClientAction
     probeWithVerifiedProfile authSeq mutSeq cap docId fromPwa = do
         let mPwaOut :: Maybe DocumentId
             mPwaOut = if fromPwa then Just docId else Nothing
         eBoot <- loadDocLocalBootstrapWithFallback env cap.user.id docId
         pure $ case eBoot of
             Right boot | hasOwnedDocRecord cap.user.id docId boot ->
-                SwrBootProbeLoaded authSeq mutSeq mPwaOut $ Just SwrBootPayload
+                LifecycleAct . SwrBootProbeLoaded authSeq mutSeq mPwaOut $ Just SwrBootPayload
                     { cachedProfile  = cap
                     , targetDocId    = docId
                     , fromPwaRestore = fromPwa
                     , bootstrap      = boot
                     }
             _ ->
-                SwrBootProbeLoaded authSeq mutSeq mPwaOut Nothing
+                LifecycleAct (SwrBootProbeLoaded authSeq mutSeq mPwaOut Nothing)
 
     hasOwnedDocRecord :: UserId -> DocumentId -> DocumentLocalBootstrap -> Bool
     hasOwnedDocRecord uid docId boot =
@@ -231,8 +237,8 @@ triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
 -- ローカル文書が見つかった場合、@GET /api/auth/me@ 完了を待たず即座に CodeMirror へ描画する。
 handleSwrBootProbeLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq UserPrefsMutationTag
     -> Maybe DocumentId
     -> Maybe SwrBootPayload
     -> Effect () () ClientState ClientAction
@@ -369,9 +375,9 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                             reconcileDocumentWithDraft effectiveDoc mDraft == RedundantLocalDraft
                     when shouldCleanRedundant $
                         io_ (env.draftStorage.deleteStoredDraft uid docId)
-                    io (pure (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs)))
-                    io (pure (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates)))
-                    io (pure (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds)))
+                    io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs))))
+                    io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
+                    io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
                     syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
                     syncEditorForOpen env False
 
@@ -380,7 +386,7 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
 -- 対象文書がローカル仮 ID でなければ裏で @GET /api/documents/\<id\>@（JS 先行プリフェッチ引継ぎ含む）を再検証する。
 promoteSwrToAuthenticated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> AuthSessionResponse
     -> DocumentId
     -> Effect () () ClientState ClientAction
@@ -415,7 +421,7 @@ promoteSwrToAuthenticated env seqNo session swrDocId = do
                 unless (isTrashed selDoc) $
                     env.offlineStore.savePwaLastOpenedDoc (toText stPromoted.routing.appBasePath) session.user.id selDoc.id
     if shouldRevalidateRemote
-        then withAuthedApi env (\ api -> SwrDocumentRevalidated seqNo swrDocId <$> getDocument api swrDocId)
+        then withAuthedApi env (\ api -> LifecycleAct . SwrDocumentRevalidated seqNo swrDocId <$> getDocument api swrDocId)
         else do
             stAfter <- get
             when stAfter.workspaceLoad.swrPendingSave $ do
@@ -468,7 +474,7 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
     abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     io_ $ do
-        discardBootPrefetch
+        env.discardBootPrefetch
         clearApiClientEtagCache env.apiClient
         env.offlineStore.cancelPendingLocalWrites swrUser.id
         -- 編集開始済みだった場合は 401 失効と同じく未フラッシュ入力を回収して IndexedDB ドラフトへ退避保護する。
@@ -532,7 +538,7 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
 -- 競合／ゴミ箱移動／404 孤立ドラフト救出へ安全に誘導する。
 handleSwrDocumentRevalidated ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -540,7 +546,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
         if stBefore.hasPendingEditorBody
-            then io (PendingBodySynced (SwrDocumentRevalidated seqNo docId eDoc) <$> env.consumePendingBody)
+            then io (PendingBodySynced (LifecycleAct (SwrDocumentRevalidated seqNo docId eDoc)) <$> env.consumePendingBody)
             else do
                 let hadPendingSave :: Bool
                     hadPendingSave = stBefore.workspaceLoad.swrPendingSave

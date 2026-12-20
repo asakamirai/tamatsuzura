@@ -91,6 +91,14 @@ import           TamaTsuzura.Client.App
     , BackupZipAction(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
+    , DocsListTag
+    , ReqSeq(..)
+    , mkReqSeq
+    , mkSessionSeq
+    , nextReqSeq
+    , DocumentsAction(..)
+    , OfflineSyncAction(..)
+    , PaletteAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage      (StoredDraft(..))
 import           TamaTsuzura.Client.EditorBridge      (EditorCommand(..), EditorSyncPayload(..), PendingEditorBody(..), computeTextStats)
@@ -370,42 +378,42 @@ spec = do
                     , revisionHistory  = emptyRevisionHistoryState
                         { isHistoryOpen  = True
                         , documentId     = Just doc1.id
-                        , listRequestSeq = 1
+                        , listRequestSeq = mkReqSeq 1
                         , isLoadingList  = True
                         }
                     }
 
                 -- Stale list sequence must be ignored
                 sStaleList :: ClientState
-                sStaleList = applyRevisionListLoaded jaMessages 999 doc1.id False (Right listRes) sOpen
+                sStaleList = applyRevisionListLoaded jaMessages (mkReqSeq 999) doc1.id False (Right listRes) sOpen
 
                 -- Closed panel response must be ignored without touching lastError
                 sClosedPanel :: ClientState
                 sClosedPanel = applyRevisionListLoaded
                     jaMessages
-                    1
+                    (mkReqSeq 1)
                     doc1.id
                     False
                     (Left (ClientNetworkError "closed"))
                     (sOpen { revisionHistory = sOpen.revisionHistory { isHistoryOpen = False }, lastError = Just "keep-me" })
 
                 sListLoaded :: ClientState
-                sListLoaded = applyRevisionListLoaded jaMessages 1 doc1.id False (Right listRes) sOpen
+                sListLoaded = applyRevisionListLoaded jaMessages (mkReqSeq 1) doc1.id False (Right listRes) sOpen
 
                 sDetailWait :: ClientState
                 sDetailWait = sListLoaded
                     { revisionHistory = sListLoaded.revisionHistory
-                        { detailRequestSeq = 2
+                        { detailRequestSeq = mkReqSeq 2
                         , isLoadingDetail  = True
                         }
                     }
 
                 -- Stale detail sequence must be ignored
                 sStaleDetail :: ClientState
-                sStaleDetail = applyRevisionDetailLoaded jaMessages 1 doc1.id rev2 (Right detail2) sDetailWait
+                sStaleDetail = applyRevisionDetailLoaded jaMessages (mkReqSeq 1) doc1.id rev2 (Right detail2) sDetailWait
 
                 sDetailLoaded :: ClientState
-                sDetailLoaded = applyRevisionDetailLoaded jaMessages 2 doc1.id rev2 (Right detail2) sDetailWait
+                sDetailLoaded = applyRevisionDetailLoaded jaMessages (mkReqSeq 2) doc1.id rev2 (Right detail2) sDetailWait
 
                 restoredDoc :: Document
                 restoredDoc = withDocRevision rev3 (withDocBody (DocumentBody "初版本文") docAtRev2)
@@ -435,8 +443,8 @@ spec = do
             sRestored.draft.body `shouldBe` DocumentBody "初版本文"
             statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeRevisionRestored
             rhReset.isHistoryOpen `shouldBe` False
-            rhReset.listRequestSeq `shouldBe` sDetailLoaded.revisionHistory.listRequestSeq + 1
-            rhReset.detailRequestSeq `shouldBe` sDetailLoaded.revisionHistory.detailRequestSeq + 1
+            rhReset.listRequestSeq `shouldBe` nextReqSeq sDetailLoaded.revisionHistory.listRequestSeq
+            rhReset.detailRequestSeq `shouldBe` nextReqSeq sDetailLoaded.revisionHistory.detailRequestSeq
 
         it "runs full MVU revision browse, detail inspect, restore, and save auto-refresh flow" $ do
             baseState <- mkAuthenticatedState
@@ -644,8 +652,8 @@ spec = do
 
             writeIORef reqRef []
             (sSaved, _) <- runActionQueue env
-                [ UpdateDraftTitle "v3 保存タイトル"
-                , SaveCurrentDocument
+                [ DocumentsAct (UpdateDraftTitle "v3 保存タイトル")
+                , DocumentsAct SaveCurrentDocument
                 ]
                 s3Cancel
             reqsAfterSave <- readIORef reqRef
@@ -1096,19 +1104,19 @@ spec = do
                         , totalRevisions    = 2
                         , selectedRevision  = Just rev2
                         , revisionDetail    = Just detail2
-                        , compareRequestSeq = 5
+                        , compareRequestSeq = mkReqSeq 5
                         }
                     }
 
             -- 1. Pure stale seq / closed panel / docId mismatch / error guards
-            (applyRevisionCompareLoaded jaMessages 4 doc.id (Right cmpResp) histOpen).revisionHistory.compareResult
+            (applyRevisionCompareLoaded jaMessages (mkReqSeq 4) doc.id (Right cmpResp) histOpen).revisionHistory.compareResult
                 `shouldBe` Nothing
-            (applyRevisionCompareLoaded jaMessages 5 docOther.id (Right cmpResp) histOpen).revisionHistory.compareResult
+            (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) docOther.id (Right cmpResp) histOpen).revisionHistory.compareResult
                 `shouldBe` Nothing
-            (applyRevisionCompareLoaded jaMessages 5 doc.id (Right cmpResp) (histOpen { revisionHistory = resetRevisionHistory histOpen.revisionHistory })).revisionHistory.compareResult
+            (applyRevisionCompareLoaded jaMessages (mkReqSeq 5) doc.id (Right cmpResp) (histOpen { revisionHistory = resetRevisionHistory histOpen.revisionHistory })).revisionHistory.compareResult
                 `shouldBe` Nothing
             let errCmp :: ClientState
-                errCmp = applyRevisionCompareLoaded jaMessages 5 doc.id (Left (ClientNetworkError "timeout")) histOpen
+                errCmp = applyRevisionCompareLoaded jaMessages (mkReqSeq 5) doc.id (Left (ClientNetworkError "timeout")) histOpen
             errCmp.revisionHistory.compareResult `shouldBe` Nothing
             errCmp.lastError `shouldSatisfy` isJust
 
@@ -1129,7 +1137,7 @@ spec = do
             htmlCompare `shouldSatisfy` Txt.isInfixOf jaMessages.historyCompareFmtChanged
 
             -- 401 on RevisionsCompared expires session
-            (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared 1 6 doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))) sPicked
+            (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared (mkSessionSeq 1) (mkReqSeq 6) doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))) sPicked
             case sExpiredCmp.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
@@ -1178,7 +1186,7 @@ spec = do
             -- Closing while loading invalidates late ConflictMergeLoaded
             (sClosed, _) <- runUpdateStep envClean (DraftCenterMergeAct CloseConflictMerge) sLoading
             sClosed.conflictMerge `shouldBe` Nothing
-            (sIgnoredLate, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Right serverCleanDoc) (Right baseDet))) sClosed
+            (sIgnoredLate, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded (mkSessionSeq 1) (mkReqSeq 1) doc.id (Right serverCleanDoc) (Right baseDet))) sClosed
             sIgnoredLate.conflictMerge `shouldBe` Nothing
 
             -- Load clean merge -> Save -> 409 re-conflict reloads latest server doc & keeps modal open with notice rendered inside modal (M18 Phase 3)
@@ -1205,12 +1213,12 @@ spec = do
             -- SelectAllMergeChoices populates all conflicts, and ConflictMergeSaved while another doc is open preserves selectedDocument
             let mergedOtherRes :: Document
                 mergedOtherRes = withDocBody (DocumentBody "A-LOCAL\nb\nC-SERVER\n") serverCleanDoc
-            (sSavedOther, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeSaved 1 doc.id (Right mergedOtherRes))) sAutoReady
+            (sSavedOther, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeSaved (mkSessionSeq 1) doc.id (Right mergedOtherRes))) sAutoReady
             fmap (.id) sSavedOther.selectedDocument `shouldBe` Just docOther.id
             sSavedOther.syncConflicts `shouldBe` Map.empty
 
             -- 401 on ConflictMergeLoaded expires session
-            (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
+            (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded (mkSessionSeq 1) (mkReqSeq 1) doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
             case sExpiredMerge.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
@@ -1364,7 +1372,7 @@ spec = do
                     , draft            = withDraftBody (DocumentBody "手動調整後") (draftFromDocument serverDoc)
                     , syncConflicts    = Map.singleton docBase.id conflict409
                     }
-            (sSavedManual, _) <- runActionQueue envSaveClear [SaveCurrentDocument] stManualApply
+            (sSavedManual, _) <- runActionQueue envSaveClear [DocumentsAct SaveCurrentDocument] stManualApply
             sSavedManual.syncConflicts `shouldBe` Map.empty
             delConfs <- readIORef delConflictSaveRef
             (docBase.id `elem` delConfs) `shouldBe` True
@@ -1411,12 +1419,12 @@ spec = do
                     , pendingSaves = Map.singleton docBase.id localPending
                     }
             (sKind404, _) <- runUpdateStep envNoop
-                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))
+                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing)))))
                 syncingForKind
             fmap (.kind) (Map.lookup docBase.id sKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
 
             (sKind413, _) <- runUpdateStep envNoop
-                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too big" Nothing))))
+                (OfflineSyncAct (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too big" Nothing)))))
                 syncingForKind
             fmap (.kind) (Map.lookup docBase.id sKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
             (sPermOpen, _) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) sKind413
@@ -1473,13 +1481,13 @@ spec = do
             htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
 
             -- LoadMoreDocuments requests offset=2 and appends deduplicated docC
-            (sPage2, _) <- runActionQueue envPg [LoadMoreDocuments] page1State
+            (sPage2, _) <- runActionQueue envPg [DocumentsAct LoadMoreDocuments] page1State
             map (.id) sPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
             sPage2.totalDocuments `shouldBe` 3
             sPage2.isLoadingMoreDocuments `shouldBe` False
 
             -- SelectSortOrder triggers sorted API fetch
-            (sSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleAsc] sPage2
+            (sSorted, _) <- runActionQueue envPg [DocumentsAct (SelectSortOrder SortTitleAsc)] sPage2
             sSorted.filterState.sortOrder `shouldBe` SortTitleAsc
             map (.id) sSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
             urls <- readIORef reqUrlsRef
@@ -1496,17 +1504,17 @@ spec = do
                         , (docC.id, CachedDocument uid docC sampleUtcTime)
                         ]
                     }
-            (sOffSorted, _) <- runActionQueue envPg [SelectSortOrder SortTitleDesc] offlineSt
+            (sOffSorted, _) <- runActionQueue envPg [DocumentsAct (SelectSortOrder SortTitleDesc)] offlineSt
             map (.id) sOffSorted.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
 
             -- ClearFilters preserves selected sortOrder, and offline applyLocalCachedList invalidates stale in-flight MoreDocumentsLoaded
-            let staleSeq :: Int
-                staleSeq = sOffSorted.listRequestSeq - 1
+            let staleSeq :: ReqSeq DocsListTag
+                staleSeq = mkReqSeq (sOffSorted.listRequestSeq.unWrap - 1)
             (sIgnoredStale, _) <- runUpdateStep envPg
-                (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1)))
+                (DocumentsAct (MoreDocumentsLoaded sOffSorted.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1))))
                 sOffSorted
             map (.id) sIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
-            (sCleared, _) <- runActionQueue envPg [ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
+            (sCleared, _) <- runActionQueue envPg [DocumentsAct ClearFilters] (sOffSorted { filterState = sOffSorted.filterState { searchInput = "x" } })
             sCleared.filterState.sortOrder `shouldBe` SortTitleDesc
             sCleared.filterState.searchInput `shouldBe` ""
 
@@ -1562,7 +1570,7 @@ spec = do
                     { draft                = withDraftTitle "改訂題名" (draftFromDocument docLong)
                     , hasPendingEditorBody = True
                     }
-            (stModal, _) <- runActionQueue envWithPending [ExecutePaletteAppCommand AppCmdOpenDiffBeforeSave] stWithPending
+            (stModal, _) <- runActionQueue envWithPending [PaletteAct (ExecutePaletteAppCommand AppCmdOpenDiffBeforeSave)] stWithPending
             stModal.diffBeforeSave.diffModalOpen `shouldBe` True
             diffBeforeSaveHasChanges stModal.diffBeforeSave `shouldBe` True
             stModal.diffBeforeSave.saveDiffAddedCount `shouldBe` 1
@@ -1845,7 +1853,7 @@ spec = do
             stAfterTrash.diffBeforeSave.diffModalOpen `shouldBe` False
 
             (stAfterSyncRev, _) <- runActionQueue env
-                [SelectedDocumentRefreshed stCleanModal.authSessionSeq stCleanModal.selectedRefreshSeq doc1.id (Right (withDocRevision rev2 doc1))]
+                [DocumentsAct (SelectedDocumentRefreshed stCleanModal.authSessionSeq stCleanModal.selectedRefreshSeq doc1.id (Right (withDocRevision rev2 doc1)))]
                 stCleanModal
             stAfterSyncRev.diffBeforeSave.diffModalOpen `shouldBe` False
 
@@ -1855,7 +1863,7 @@ spec = do
                     , pendingOfflineWrites = 1
                     }
             (stAfterRollback, _) <- runActionQueue env
-                [PendingSavePersisted stMetaModal.authSessionSeq doc1.id sampleLaterUtcTime (Left "quota") (Right ())]
+                [OfflineSyncAct (PendingSavePersisted stMetaModal.authSessionSeq doc1.id sampleLaterUtcTime (Left "quota") (Right ()))]
                 stWithRollback
             stAfterRollback.diffBeforeSave.diffModalOpen `shouldBe` False
 
@@ -1871,10 +1879,10 @@ spec = do
                     , baseUpdatedAt = sampleUtcTime
                     , savedAt       = sampleLaterUtcTime
                     }
-            (stAfterStaleApply, _) <- runActionQueue env [ApplyStaleDraft] (stMetaModal { staleDraftPrompt = Just staleSd })
+            (stAfterStaleApply, _) <- runActionQueue env [OfflineSyncAct ApplyStaleDraft] (stMetaModal { staleDraftPrompt = Just staleSd })
             stAfterStaleApply.diffBeforeSave.diffModalOpen `shouldBe` False
 
-            (stAfterDiscard, _) <- runActionQueue env [DiscardCurrentDraft] stMetaModal
+            (stAfterDiscard, _) <- runActionQueue env [OfflineSyncAct DiscardCurrentDraft] stMetaModal
             stAfterDiscard.diffBeforeSave.diffModalOpen `shouldBe` False
 
             let stAfterLogout :: ClientState
@@ -1906,7 +1914,7 @@ spec = do
                         , activeTab         = RevTabCompare
                         , compareFromRev    = Just rev1
                         , compareToRev      = Just rev2
-                        , compareRequestSeq = 5
+                        , compareRequestSeq = mkReqSeq 5
                         , compareResult     = Just cmpResp
                         }
                     }
@@ -1926,7 +1934,7 @@ spec = do
             -- Stale compareRequestSeq response is ignored
             let staleResp :: RevisionCompareResponse
                 staleResp = RevisionCompareResponse doc1.id sum1 sum2 emptyUnifiedDiff
-            (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.authSessionSeq 4 doc1.id (Right staleResp))] stCmp
+            (stAfterStaleCmp, _) <- runActionQueue env [RevisionDiffAct (RevisionsCompared stCmp.authSessionSeq (mkReqSeq 4) doc1.id (Right staleResp))] stCmp
             stAfterStaleCmp.revisionHistory.compareResult `shouldBe` Just cmpResp
 
             -- 7. 3-way merge conflict rendering: empty side shows mergeEmptyBlockHint and fallback renders no <mark>
@@ -2349,14 +2357,14 @@ spec = do
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) guardedReqs `shouldBe` False
 
             -- ConfirmDiscardNavigation proceeds to fork and opens new document
-            (stForkedDiscard, _) <- runActionQueue envFull [ConfirmDiscardNavigation] stForkGuarded
+            (stForkedDiscard, _) <- runActionQueue envFull [DocumentsAct ConfirmDiscardNavigation] stForkGuarded
             fmap (.id) stForkedDiscard.selectedDocument `shouldBe` Just forkedDoc.id
             stForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
             statusNoticeMessage stForkedDiscard `shouldBe` Just jaMessages.diffUi.noticeRevisionForked
 
             -- ConfirmSaveAndNavigate saves dirty doc first (PUT), then forks (POST)
             writeIORef reqRef []
-            (stForkedSave, _) <- runActionQueue envFull [ConfirmSaveAndNavigate] stForkGuarded
+            (stForkedSave, _) <- runActionQueue envFull [DocumentsAct ConfirmSaveAndNavigate] stForkGuarded
             fmap (.id) stForkedSave.selectedDocument `shouldBe` Just forkedDoc.id
             saveForkReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True

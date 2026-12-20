@@ -129,6 +129,14 @@ import           TamaTsuzura.Client.Action
     , RevisionDiffAction(..)
     , ExportModalAction(..)
     )
+import           TamaTsuzura.Client.Ids
+    ( ReqSeq
+    , RevisionCompareTag
+    , RevisionDetailTag
+    , RevisionListTag
+    , SessionSeq
+    , nextReqSeq
+    )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentCreated
     , applyRevisionListLoaded
@@ -249,8 +257,8 @@ handleLoadMoreRevisions env = do
 -- | 'RevisionListLoaded' アクションを処理する: @GET /api/documents/{id}/revisions@ の結果受信 (認証世代, 一覧世代, 文書 ID, 追加読み込みフラグ, 結果)
 handleRevisionListLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq RevisionListTag
     -> DocumentId
     -> Bool
     -> Either ApiClientError RevisionListResponse
@@ -294,8 +302,8 @@ handleSelectRevision env revNo = do
 -- | 'RevisionDetailLoaded' アクションを処理する: @GET /api/documents/{id}/revisions/{revision}@ の結果受信 (認証世代, 詳細世代, 文書 ID, リビジョン番号, 結果)
 handleRevisionDetailLoaded ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq RevisionDetailTag
     -> DocumentId
     -> RevisionNumber
     -> Either ApiClientError RevisionDetail
@@ -798,7 +806,7 @@ handleSaveRevisionMeta env = do
 -- | 'RevisionMetaSaved' アクションを処理する (M68 Phase 1)。
 handleRevisionMetaSaved ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> RevisionNumber
     -> Either ApiClientError RevisionSummary
@@ -839,7 +847,7 @@ handleForkFromRevision env revNo = do
 -- | 'RevisionForked' アクションを処理する: 過去版フォーク (@POST /api/documents@) の結果受信 (M68 Phase 1)。
 handleRevisionForked ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
 handleRevisionForked env seqNo eDoc =
@@ -883,7 +891,7 @@ handleCopyRevisionBody env = do
         _ -> pure ()
 
 -- | 'RevisionBodyCopied' アクションを処理する (M68 Phase 1)。
-handleRevisionBodyCopied :: ClientEnv -> Int -> Either Text () -> Effect () () ClientState ClientAction
+handleRevisionBodyCopied :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
 handleRevisionBodyCopied env seqNo eCopied = do
     st <- get
     when (seqNo == st.authSessionSeq) $
@@ -925,8 +933,8 @@ handleCompareRevisions env = do
 -- | 'RevisionsCompared' アクションを処理する: @GET /api/documents/{id}/revisions/compare@ の結果受信 (認証世代, 比較世代, 文書 ID, 結果)
 handleRevisionsCompared ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq RevisionCompareTag
     -> DocumentId
     -> Either ApiClientError RevisionCompareResponse
     -> Effect () () ClientState ClientAction
@@ -990,7 +998,7 @@ handleConfirmRestoreRevision env revNo = do
 -- | 'RevisionRestored' アクションを処理する: 過去リビジョン復元の結果受信 (認証世代, 文書 ID, 結果)
 handleRevisionRestored ::
        ClientEnv
-    -> Int
+    -> SessionSeq
     -> DocumentId
     -> Either ApiClientError Document
     -> Effect () () ClientState ClientAction
@@ -1049,11 +1057,11 @@ loadRevisionDetailForDocument env docId revNo = do
     case currentAuthSession st of
         Nothing -> pure ()
         Just _ -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
-                nextDetailSeq :: Int
-                nextDetailSeq = st.revisionHistory.detailRequestSeq + 1
+                nextDetailSeq :: ReqSeq RevisionDetailTag
+                nextDetailSeq = nextReqSeq st.revisionHistory.detailRequestSeq
 
                 ctxLines :: Int
                 ctxLines = st.revisionHistory.detailContextLines
@@ -1078,11 +1086,11 @@ loadRevisionCompare env docId fromRev toRev = do
     case currentAuthSession st of
         Nothing -> pure ()
         Just _ -> do
-            let authSeq :: Int
+            let authSeq :: SessionSeq
                 authSeq = st.authSessionSeq
 
-                nextCmpSeq :: Int
-                nextCmpSeq = st.revisionHistory.compareRequestSeq + 1
+                nextCmpSeq :: ReqSeq RevisionCompareTag
+                nextCmpSeq = nextReqSeq st.revisionHistory.compareRequestSeq
 
                 ctxLines :: Int
                 ctxLines = st.revisionHistory.compareContextLines

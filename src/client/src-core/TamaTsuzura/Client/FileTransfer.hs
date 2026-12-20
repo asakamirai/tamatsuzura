@@ -97,6 +97,14 @@ import           TamaTsuzura.Client.BackupZip
     , parseYamlFrontmatter
     )
 import           TamaTsuzura.Client.Ffi        (decodeFfiUnit)
+import           TamaTsuzura.Client.Ids
+    ( BulkStreamTag
+    , ImportSessionTag
+    , JsHandle(..)
+    , ZipReaderTag
+    , ZipStreamTag
+    , mkJsHandle
+    )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
     , HtmlWritingDirection(..)
@@ -446,7 +454,7 @@ data FilePickResult
       -- ^ 単一ファイルが選択され UTF-8 読み込みに成功した
     | FilePickSelectedMany ![ImportedFile] ![FileImportError]
       -- ^ 複数ファイルが選択された (後方互換・テスト用の一括読込結果)
-    | FilePickSession !Int ![Text]
+    | FilePickSession !(JsHandle ImportSessionTag) ![Text]
       -- ^ 複数ファイルが選択され、JS 側逐次読込セッションハンドルが発行された (ハンドル, ファイル名一覧)
     | FilePickCancelled
       -- ^ ユーザーがファイル選択をキャンセルした
@@ -460,7 +468,7 @@ data BackupOrZipPickResult
       -- ^ ファイル選択がキャンセルされた
     | BackupPickJson !ImportedFile
       -- ^ JSON バックアップファイルが選択された
-    | BackupPickZip !Text !Int !Int ![ZipScanEntry] ![ZipScanIssue]
+    | BackupPickZip !Text !(JsHandle ZipReaderTag) !Int ![ZipScanEntry] ![ZipScanIssue]
       -- ^ ZIP アーカイブが事前スキャンされた (ファイル名, JS ハンドル, 総ファイル数, 有効エントリ一覧, 個別問題一覧)
     | BackupPickZipError !Text !BackupParseError
       -- ^ ZIP アーカイブの致命的な検証エラー (ファイル名, 解析エラー)
@@ -504,37 +512,37 @@ data FileTransferClient = FileTransferClient
       -- ^ テキストファイルをブラウザからダウンロードする
     , pickImportFile        :: !(IO FilePickResult)
       -- ^ ファイル選択ダイアログを開き、選択されたテキストファイルを読み込む (複数選択時は逐次セッションを返す)
-    , readImportSessionFile :: !(Int -> Int -> IO FilePickResult)
+    , readImportSessionFile :: !(JsHandle ImportSessionTag -> Int -> IO FilePickResult)
       -- ^ 逐次マルチファイルインポートセッションから指定インデックスの 1 ファイルを読み込む (ハンドル, 0 始まり添字)
-    , abortImportSession    :: !(Int -> IO ())
+    , abortImportSession    :: !(JsHandle ImportSessionTag -> IO ())
       -- ^ 逐次マルチファイルインポートセッションを終了・解放する
     , pickBackupOrZipFile   :: !(IO BackupOrZipPickResult)
       -- ^ 単一の JSON バックアップ (@.json@) またはフォルダ階層 ZIP (@.zip@) を選択・事前スキャンする
-    , readZipImportEntry    :: !(Int -> Int -> IO ZipEntryReadResult)
+    , readZipImportEntry    :: !(JsHandle ZipReaderTag -> Int -> IO ZipEntryReadResult)
       -- ^ JS 側 ZIP インポートセッションから指定エントリ番号の本文テキストをオンデマンド展開する (ハンドル, エントリ番号)
-    , abortZipImport        :: !(Int -> IO ())
+    , abortZipImport        :: !(JsHandle ZipReaderTag -> IO ())
       -- ^ JS 側 ZIP インポートセッションを終了・メモリ解放する
     , pickPrefsJsonFile     :: !(IO FilePickResult)
       -- ^ 単一の設定定義 JSON ファイル (@.json@、上限 256 KiB) を選択・読み込む
-    , beginBulkExport       :: !(UTCTime -> IO (Either Text Int))
+    , beginBulkExport       :: !(UTCTime -> IO (Either Text (JsHandle BulkStreamTag)))
       -- ^ 32-bit Wasm メモリ負荷を抑えるためのストリーミング一括エクスポートを開始し、チャンクハンドルを返す
-    , beginBulkExportWithOptions :: !(UTCTime -> Bool -> Bool -> IO (Either Text Int))
+    , beginBulkExportWithOptions :: !(UTCTime -> Bool -> Bool -> IO (Either Text (JsHandle BulkStreamTag)))
       -- ^ オプション付き (ゴミ箱含む・リビジョン履歴含む) のストリーミング一括エクスポートを開始する (M68 Phase 2)
-    , appendBulkExportDoc   :: !(Int -> Document -> IO (Either Text ()))
+    , appendBulkExportDoc   :: !(JsHandle BulkStreamTag -> Document -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートへ文書 1 件を JSON エンコードして逐次追記する
-    , appendBulkExportDocWithRevisions :: !(Int -> Document -> Maybe [RevisionDetail] -> IO (Either Text ()))
+    , appendBulkExportDocWithRevisions :: !(JsHandle BulkStreamTag -> Document -> Maybe [RevisionDetail] -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートへ文書 1 件と任意リビジョン履歴配列を JSON エンコードして逐次追記する (M68 Phase 2)
-    , finishBulkExport      :: !(Int -> Int -> IO (Either Text ()))
+    , finishBulkExport      :: !(JsHandle BulkStreamTag -> Int -> IO (Either Text ()))
       -- ^ 進行中の一括エクスポートを完結させ、Blob ダウンロードを実行する (ハンドル, 総件数)
-    , abortBulkExport       :: !(Int -> IO ())
+    , abortBulkExport       :: !(JsHandle BulkStreamTag -> IO ())
       -- ^ キャンセル・エラー時に進行中の一括エクスポートチャンクを解放する
-    , beginZipExport        :: !(UTCTime -> IO (Either Text Int))
+    , beginZipExport        :: !(UTCTime -> IO (Either Text (JsHandle ZipStreamTag)))
       -- ^ フォルダ階層付き ZIP 一括エクスポートを開始し、ストリーミングハンドルを返す
-    , appendZipExportEntry  :: !(Int -> ZipEntrySpec -> IO (Either Text ()))
+    , appendZipExportEntry  :: !(JsHandle ZipStreamTag -> ZipEntrySpec -> IO (Either Text ()))
       -- ^ 進行中の ZIP アーカイブへ 1 文書分のエントリを逐次追記する
-    , finishZipExport       :: !(Int -> IO (Either Text ()))
+    , finishZipExport       :: !(JsHandle ZipStreamTag -> IO (Either Text ()))
       -- ^ 進行中の ZIP アーカイブを完結させ、@.zip@ Blob ダウンロードを実行する
-    , abortZipExport        :: !(Int -> IO ())
+    , abortZipExport        :: !(JsHandle ZipStreamTag -> IO ())
       -- ^ キャンセル・エラー時に進行中の ZIP ライタとバッファを解放する
     , copyText              :: !(Text -> IO (Either Text ()))
       -- ^ テキストをブラウザのクリップボードへコピーする
@@ -1042,7 +1050,7 @@ parseFilePickBodyObject obj = do
         "session" -> do
             handle    <- obj Aeson..:  "handle"
             fileNames <- obj Aeson..:? "fileNames" Aeson..!= []
-            pure (FilePickSession handle fileNames)
+            pure (FilePickSession (mkJsHandle handle) fileNames)
         "error" ->
             FilePickError <$> parseImportErrorObject obj
         other ->
@@ -1095,7 +1103,7 @@ parseBackupOrZipBodyObject obj = do
             totalCnt <- obj Aeson..:  "totalEntryCount"
             entries  <- obj Aeson..:? "entries" Aeson..!= []
             issues   <- obj Aeson..:? "issues"  Aeson..!= []
-            pure (BackupPickZip name handle totalCnt entries issues)
+            pure (BackupPickZip name (mkJsHandle handle) totalCnt entries issues)
         "zip_error" -> do
             name   <- obj Aeson..:? "fileName" Aeson..!= ""
             code   <- obj Aeson..:? "code"     Aeson..!= ("zip_malformed" :: Text)
@@ -1357,11 +1365,11 @@ decodeBulkBeginJson rawJson =
             | payload.ok, Just h <- payload.handle -> Right h
             | otherwise -> Left (fromMaybe "Failed to start bulk export" payload.errMsg)
 
-beginBulkExportBrowser :: UTCTime -> IO (Either Text Int)
+beginBulkExportBrowser :: UTCTime -> IO (Either Text (JsHandle BulkStreamTag))
 beginBulkExportBrowser exportedAt =
     beginBulkExportWithOptionsBrowser exportedAt False False
 
-beginBulkExportWithOptionsBrowser :: UTCTime -> Bool -> Bool -> IO (Either Text Int)
+beginBulkExportWithOptionsBrowser :: UTCTime -> Bool -> Bool -> IO (Either Text (JsHandle BulkStreamTag))
 #ifdef WASM
 beginBulkExportWithOptionsBrowser exportedAt includeTrashed includeRevisions = do
     nameVal   <- toJSVal (buildBulkExportFileName exportedAt)
@@ -1370,21 +1378,21 @@ beginBulkExportWithOptionsBrowser exportedAt includeTrashed includeRevisions = d
     mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI beginBulkExport returned a non-string value"
-        Just rawTxt -> decodeBulkBeginJson rawTxt
+        Just rawTxt -> fmap mkJsHandle (decodeBulkBeginJson rawTxt)
 #else
 beginBulkExportWithOptionsBrowser _exportedAt _includeTrashed _includeRevisions =
     pure (Left "Browser bulk export is only available in the WebAssembly runtime")
 #endif
 
-appendBulkExportDocBrowser :: Int -> Document -> IO (Either Text ())
+appendBulkExportDocBrowser :: JsHandle BulkStreamTag -> Document -> IO (Either Text ())
 appendBulkExportDocBrowser handle doc =
     appendBulkExportDocWithRevisionsBrowser handle doc Nothing
 
-appendBulkExportDocWithRevisionsBrowser :: Int -> Document -> Maybe [RevisionDetail] -> IO (Either Text ())
+appendBulkExportDocWithRevisionsBrowser :: JsHandle BulkStreamTag -> Document -> Maybe [RevisionDetail] -> IO (Either Text ())
 #ifdef WASM
 appendBulkExportDocWithRevisionsBrowser handle doc mRevs = do
     docVal  <- toJSVal (encodeBulkExportDocWithRevisionsJson doc mRevs)
-    rawVal  <- jsAppendBulkExportChunk handle docVal
+    rawVal  <- jsAppendBulkExportChunk handle.unWrap docVal
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI appendBulkExportChunk returned a non-string value"
@@ -1394,11 +1402,11 @@ appendBulkExportDocWithRevisionsBrowser _handle _doc _mRevs =
     pure (Left "Browser bulk export is only available in the WebAssembly runtime")
 #endif
 
-finishBulkExportBrowser :: Int -> Int -> IO (Either Text ())
+finishBulkExportBrowser :: JsHandle BulkStreamTag -> Int -> IO (Either Text ())
 #ifdef WASM
 finishBulkExportBrowser handle docCount = do
     footerVal <- toJSVal (encodeBulkExportFooter docCount)
-    rawVal    <- jsFinishBulkExport handle footerVal
+    rawVal    <- jsFinishBulkExport handle.unWrap footerVal
     mRawTxt   <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI finishBulkExport returned a non-string value"
@@ -1408,9 +1416,9 @@ finishBulkExportBrowser _handle _docCount =
     pure (Left "Browser bulk export is only available in the WebAssembly runtime")
 #endif
 
-abortBulkExportBrowser :: Int -> IO ()
+abortBulkExportBrowser :: JsHandle BulkStreamTag -> IO ()
 #ifdef WASM
-abortBulkExportBrowser = jsAbortBulkExport
+abortBulkExportBrowser handle = jsAbortBulkExport handle.unWrap
 #else
 abortBulkExportBrowser _handle = pure ()
 #endif
@@ -1445,10 +1453,10 @@ pickImportFileBrowser =
     pure FilePickCancelled
 #endif
 
-readImportSessionFileBrowser :: Int -> Int -> IO FilePickResult
+readImportSessionFileBrowser :: JsHandle ImportSessionTag -> Int -> IO FilePickResult
 #ifdef WASM
 readImportSessionFileBrowser handle idx = do
-    rawVal  <- jsReadImportSessionFile handle idx maxDocumentBodyBytes
+    rawVal  <- jsReadImportSessionFile handle.unWrap idx maxDocumentBodyBytes
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> FilePickError (ImportReadFailed "JSFFI readImportSessionFile returned a non-string value")
@@ -1458,9 +1466,9 @@ readImportSessionFileBrowser _handle _idx =
     pure (FilePickError (ImportReadFailed "Browser import session is only available in the WebAssembly runtime"))
 #endif
 
-abortImportSessionBrowser :: Int -> IO ()
+abortImportSessionBrowser :: JsHandle ImportSessionTag -> IO ()
 #ifdef WASM
-abortImportSessionBrowser = jsAbortImportSession
+abortImportSessionBrowser handle = jsAbortImportSession handle.unWrap
 #else
 abortImportSessionBrowser _handle = pure ()
 #endif
@@ -1479,10 +1487,10 @@ pickBackupOrZipFileBrowser =
     pure BackupPickCancelled
 #endif
 
-readZipImportEntryBrowser :: Int -> Int -> IO ZipEntryReadResult
+readZipImportEntryBrowser :: JsHandle ZipReaderTag -> Int -> IO ZipEntryReadResult
 #ifdef WASM
 readZipImportEntryBrowser handle entryIdx = do
-    rawVal  <- jsReadZipImportEntry handle entryIdx
+    rawVal  <- jsReadZipImportEntry handle.unWrap entryIdx
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> ZipEntryReadError "malformed_payload" "JSFFI readZipImportEntry returned a non-string value"
@@ -1492,9 +1500,9 @@ readZipImportEntryBrowser _handle _entryIdx =
     pure (ZipEntryReadError "unavailable" "Browser ZIP import is only available in the WebAssembly runtime")
 #endif
 
-abortZipImportBrowser :: Int -> IO ()
+abortZipImportBrowser :: JsHandle ZipReaderTag -> IO ()
 #ifdef WASM
-abortZipImportBrowser = jsAbortZipImport
+abortZipImportBrowser handle = jsAbortZipImport handle.unWrap
 #else
 abortZipImportBrowser _handle = pure ()
 #endif
@@ -1513,7 +1521,7 @@ pickPrefsJsonFileBrowser =
     pure FilePickCancelled
 #endif
 
-beginZipExportBrowser :: UTCTime -> IO (Either Text Int)
+beginZipExportBrowser :: UTCTime -> IO (Either Text (JsHandle ZipStreamTag))
 #ifdef WASM
 beginZipExportBrowser exportedAt = do
     nameVal <- toJSVal (buildZipExportFileName exportedAt)
@@ -1521,20 +1529,20 @@ beginZipExportBrowser exportedAt = do
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI beginZipExport returned a non-string value"
-        Just rawTxt -> decodeBulkBeginJson rawTxt
+        Just rawTxt -> fmap mkJsHandle (decodeBulkBeginJson rawTxt)
 #else
 beginZipExportBrowser _exportedAt =
     pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
 #endif
 
-appendZipExportEntryBrowser :: Int -> ZipEntrySpec -> IO (Either Text ())
+appendZipExportEntryBrowser :: JsHandle ZipStreamTag -> ZipEntrySpec -> IO (Either Text ())
 #ifdef WASM
 appendZipExportEntryBrowser handle spec = do
     pathVal <- toJSVal spec.entryPath
     bodyVal <- toJSVal spec.content
     let mtimeMs :: Double
         mtimeMs = realToFrac (utcTimeToPOSIXSeconds spec.modifiedAt) * 1000.0
-    rawVal  <- jsAppendZipExportEntry handle pathVal bodyVal mtimeMs
+    rawVal  <- jsAppendZipExportEntry handle.unWrap pathVal bodyVal mtimeMs
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI appendZipExportEntry returned a non-string value"
@@ -1544,10 +1552,10 @@ appendZipExportEntryBrowser _handle _spec =
     pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
 #endif
 
-finishZipExportBrowser :: Int -> IO (Either Text ())
+finishZipExportBrowser :: JsHandle ZipStreamTag -> IO (Either Text ())
 #ifdef WASM
 finishZipExportBrowser handle = do
-    rawVal  <- jsFinishZipExport handle
+    rawVal  <- jsFinishZipExport handle.unWrap
     mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
     pure $ case mRawTxt of
         Nothing     -> Left "JSFFI finishZipExport returned a non-string value"
@@ -1557,9 +1565,9 @@ finishZipExportBrowser _handle =
     pure (Left "Browser ZIP export is only available in the WebAssembly runtime")
 #endif
 
-abortZipExportBrowser :: Int -> IO ()
+abortZipExportBrowser :: JsHandle ZipStreamTag -> IO ()
 #ifdef WASM
-abortZipExportBrowser = jsAbortZipExport
+abortZipExportBrowser handle = jsAbortZipExport handle.unWrap
 #else
 abortZipExportBrowser _handle = pure ()
 #endif

@@ -4,7 +4,8 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.Update.Display
-    ( handleVersionInfoAction
+    ( handleDisplayAction
+    , handleVersionInfoAction
     , handleClientPreferencesLoaded
     , handleGuestDisplaySettingsLoaded
     , handleSetSyncDisplaySettings
@@ -52,30 +53,15 @@ module TamaTsuzura.Client.Update.Display
     , handleIdleAutoSaveTimerFired
     , handleToggleZenMode
     , handleExitZenMode
-    , handleFoldAllEditor
-    , handleUnfoldAllEditor
     , handleToggleOutlinePanel
     , handleCloseOutlinePanel
     , handleJumpToOutlineHeading
     , handleToggleMdHelperBar
     , handleToggleExtQuickBar
     , handleToggleListFilters
-    , handleApplyMarkdownSnippet
-    , handleToggleInlineFormat
-    , handleSetHeadingLevel
-    , handleToggleListFormat
-    , handleToggleBlockquote
-    , handleToggleTaskDone
-    , handleInsertMarkdownTable
-    , handleApplyTableEdit
-    , handleRenumberOrderedList
-    , handleInsertLinkSnippet
     , handleToggleShortcutsModal
     , handleCloseShortcutsModal
     , handleShortcutEditorAct
-    , handleApplyRubySnippet
-    , handleEditorIndentMore
-    , handleEditorIndentLess
     , handleDismissError
     , handleDismissNotice
     , handleNoticeAutoDismissExpired
@@ -111,18 +97,17 @@ import           TamaTsuzura.Client.Api
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorStats(..)
-    , HeadingLevel(..)
-    , InlineFormatKind(..)
-    , ListFormatKind(..)
-    , TableEditOp(..)
     , sanitizeReadingSpeedCpm
     )
 import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.FileTransfer
-    ( FileTransferClient(..)
+    ( FilePickResult(..)
+    , FileTransferClient(..)
+    , ImportedFile(..)
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
+    , PrefsSyncUiMessages(..)
     , ResolvedLocale
     , UiMessages(..)
     , formatApiClientError
@@ -160,7 +145,10 @@ import           TamaTsuzura.Client.OfflineSync
     , idleAutoSaveIntervalMs
     )
 import           TamaTsuzura.Client.PrefsTransfer
-    ( buildShortcutsExportSpec
+    ( ShortcutImportResult(..)
+    , buildShortcutsExportSpec
+    , formatPrefsTransferError
+    , parseShortcutsImportJson
     )
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
@@ -198,7 +186,18 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Common.Api          (SystemVersionInfo(..))
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
+    , ShortcutEditorOp(..)
     , VersionInfoAction(..)
+    , DisplayAction(..)
+    )
+import           TamaTsuzura.Client.Ids
+    ( IdleAutoSaveTag
+    , NoticeTag
+    , ReqSeq
+    , SessionSeq
+    , VersionFetchTag
+    , initialReqSeq
+    , nextReqSeq
     )
 import           TamaTsuzura.Client.State
     ( SystemDiagnosticsClient(..)
@@ -217,7 +216,6 @@ import           TamaTsuzura.Client.State
     , resetRevisionHistory
     , ExtensionCatalogEntry(..)
     , PendingShortcutConflict(..)
-    , ShortcutEditorOp(..)
     , ShortcutEditorState(..)
     , ClientState(..)
     , PreviewCacheState(..)
@@ -237,11 +235,9 @@ import           TamaTsuzura.Client.State.Helpers
     , resetQuickSwitcherSearchState
     , dismissError
     , dismissNotice
+    , setAutoDismissNotice
     , expireNoticeIfMatches
     , setNoticePaused
-    , canRunEditableHelper
-    , canRunMarkdownHelper
-    , canFoldMarkdownEditor
     , canToggleOutlinePanel
     , canToggleZenMode
     , toggleZenModeState
@@ -267,6 +263,7 @@ import           TamaTsuzura.Client.Update.Core
     , closeInspectorState
     , triggerSaveCurrentDocumentWithRevisionMeta
     , ensureSidebarWorkspaceLoaded
+    , formatPrefsPickError
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -281,7 +278,7 @@ handleClientPreferencesLoaded env tzOff ds = do
     modify $ \ st ->
         let effectiveDs :: DisplaySettings
             effectiveDs =
-                if st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsServerLoaded || st.prefsSync.userPrefsMutationSeq > 0
+                if st.prefsSync.prefsLocalLoaded || st.prefsSync.prefsServerLoaded || st.prefsSync.userPrefsMutationSeq > initialReqSeq
                     then applySyncedDisplaySettings (extractSyncedDisplaySettings st.displaySettings) ds
                     else ds
         in  syncWritingStatsCache st
@@ -668,8 +665,8 @@ handleSetIdleAutoSaveInterval :: ClientEnv -> IdleAutoSaveInterval -> Effect () 
 handleSetIdleAutoSaveInterval env interval = do
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { idleAutoSaveInterval = interval })
     stAfter <- get
-    let nextSeq :: Int
-        nextSeq = stAfter.draftCenter.idleAutoSaveSeq + 1
+    let nextSeq :: ReqSeq IdleAutoSaveTag
+        nextSeq = nextReqSeq stAfter.draftCenter.idleAutoSaveSeq
     modify (\ s -> s { draftCenter = s.draftCenter { idleAutoSaveSeq = nextSeq } })
     case (idleAutoSaveIntervalMs interval, stAfter.selectedDocument) of
         (Just delayVal, Just doc)
@@ -679,13 +676,13 @@ handleSetIdleAutoSaveInterval env interval = do
                 && isCurrentDocumentDirty stAfter ->
                 io $ do
                     env.delayMs delayVal
-                    pure (IdleAutoSaveTimerFired stAfter.authSessionSeq nextSeq doc.id)
+                    pure (DisplayAct (IdleAutoSaveTimerFired stAfter.authSessionSeq nextSeq doc.id))
         _ -> pure ()
 
 -- | 'IdleAutoSaveTimerFired' アクションを処理する: オプトインのアイドル自動保存タイマー満了時に、
 -- 認証世代・タイマー世代・未保存変更・バリデーション・非ビジー状態をすべて確認したうえで自動保存を実行する (M68 Phase 2)。
 -- リビジョン履歴で手動保存と識別できるよう既定メモ（例: @アイドル自動保存@）を付与する。
-handleIdleAutoSaveTimerFired :: ClientEnv -> Int -> Int -> DocumentId -> Effect () () ClientState ClientAction
+handleIdleAutoSaveTimerFired :: ClientEnv -> SessionSeq -> ReqSeq IdleAutoSaveTag -> DocumentId -> Effect () () ClientState ClientAction
 handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
     st <- get
     let isBusy :: Bool
@@ -739,20 +736,6 @@ handleExitZenMode env = do
     stAfter <- get
     when (shouldRenderListPane stAfter) $
         ensureSidebarWorkspaceLoaded env
-
--- | 'FoldAllEditor' アクションを処理する: Markdown 見出しセクションおよびフェンスドコードブロックをすべて折りたたむ
-handleFoldAllEditor :: ClientEnv -> Effect () () ClientState ClientAction
-handleFoldAllEditor env = do
-    st <- get
-    when (canFoldMarkdownEditor st) $
-        io_ (env.sendEditorCmd CmdFoldAll)
-
--- | 'UnfoldAllEditor' アクションを処理する: エディタ内の折りたたみをすべて展開する
-handleUnfoldAllEditor :: ClientEnv -> Effect () () ClientState ClientAction
-handleUnfoldAllEditor env = do
-    st <- get
-    when (canFoldMarkdownEditor st) $
-        io_ (env.sendEditorCmd CmdUnfoldAll)
 
 -- | 'ToggleOutlinePanel' アクションを処理する: 文書インスペクタのアウトラインタブを開閉する
 handleToggleOutlinePanel :: ClientEnv -> Effect () () ClientState ClientAction
@@ -842,81 +825,6 @@ handleToggleListFilters :: Effect () () ClientState ClientAction
 handleToggleListFilters =
     modify (\ s -> s { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) })
 
--- | 'ApplyMarkdownSnippet' アクションを処理する: Markdown 入力補助バーからスニペット挿入を実行 (前置, 後置, 行頭前置か)
-handleApplyMarkdownSnippet :: ClientEnv -> Text -> Text -> Bool -> Effect () () ClientState ClientAction
-handleApplyMarkdownSnippet env prefix suffix isLinePrefix = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd (CmdInsertMarkdownSnippet prefix suffix isLinePrefix))
-
--- | 'ToggleInlineFormat' アクションを処理する: Markdown インライン装飾 (太字・斜体・取り消し線・コード・傍点) をトグル適用する
-handleToggleInlineFormat :: ClientEnv -> InlineFormatKind -> Effect () () ClientState ClientAction
-handleToggleInlineFormat env kind = do
-    st <- get
-    let allowed :: Bool
-        allowed = case kind of
-            InlineFmtBouten -> canRunEditableHelper st
-            _               -> canRunMarkdownHelper st
-    when allowed $ do
-        modify (\ s -> s { toolbarMenuOpen = False })
-        io_ (env.sendEditorCmd (CmdToggleInlineFormat kind))
-
--- | 'SetHeadingLevel' アクションを処理する: 選択行の見出しレベル (0..6) を設定・切替・解除する
-handleSetHeadingLevel :: ClientEnv -> HeadingLevel -> Effect () () ClientState ClientAction
-handleSetHeadingLevel env level = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd (CmdSetHeadingLevel level))
-
--- | 'ToggleListFormat' アクションを処理する: 選択行のリスト書式 (箇条書き・番号付き・チェックリスト) を切替・トグル解除する
-handleToggleListFormat :: ClientEnv -> ListFormatKind -> Effect () () ClientState ClientAction
-handleToggleListFormat env kind = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd (CmdToggleListFormat kind))
-
--- | 'ToggleBlockquote' アクションを処理する: 選択行の引用 (@> @) をトグル適用・解除する
-handleToggleBlockquote :: ClientEnv -> Effect () () ClientState ClientAction
-handleToggleBlockquote env = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd CmdToggleBlockquote)
-
--- | 'ToggleTaskDone' アクションを処理する: 選択行のタスクリスト完了状態 (@[ ]@ ↔ @[x]@) をトグルする
-handleToggleTaskDone :: ClientEnv -> Effect () () ClientState ClientAction
-handleToggleTaskDone env = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd CmdToggleTaskDone)
-
--- | 'InsertMarkdownTable' アクションを処理する: カーソル位置へ GFM Markdown テーブル雛形を挿入する
-handleInsertMarkdownTable :: ClientEnv -> Effect () () ClientState ClientAction
-handleInsertMarkdownTable env = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd CmdInsertMarkdownTable)
-
--- | 'ApplyTableEdit' アクションを処理する: カーソル位置の Markdown テーブルに対して行・列操作を実行する
-handleApplyTableEdit :: ClientEnv -> TableEditOp -> Effect () () ClientState ClientAction
-handleApplyTableEdit env op = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd (CmdTableEdit op))
-
--- | 'RenumberOrderedList' アクションを処理する: カーソル位置の番号付きリストを連番へ振り直す
-handleRenumberOrderedList :: ClientEnv -> Effect () () ClientState ClientAction
-handleRenumberOrderedList env = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd CmdRenumberOrderedList)
-
--- | 'InsertLinkSnippet' アクションを処理する: 選択テキスト (URL 判定付き) へ Markdown リンクをスマート挿入する
-handleInsertLinkSnippet :: ClientEnv -> Effect () () ClientState ClientAction
-handleInsertLinkSnippet env = do
-    st <- get
-    when (canRunMarkdownHelper st) $
-        io_ (env.sendEditorCmd CmdInsertLink)
-
 -- | 'ToggleShortcutsModal' アクションを処理する: 統合設定モーダル（ショートカットタブ）を開閉する
 handleToggleShortcutsModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleShortcutsModal env = toggleSettingsTab env SettingsTabShortcuts
@@ -929,28 +837,6 @@ handleCloseShortcutsModal = closeSettingsModalIfIdle
 handleShortcutEditorAct :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
 handleShortcutEditorAct = handleShortcutEditorOp
 
--- | 'ApplyRubySnippet' アクションを処理する: Markdown 入力補助バーからルビスニペット挿入を実行 (親文字開始記号, 読み開始記号, 読み終了記号)
-handleApplyRubySnippet :: ClientEnv -> Text -> Text -> Text -> Effect () () ClientState ClientAction
-handleApplyRubySnippet env opener readOpen readClose = do
-    st <- get
-    when (canRunEditableHelper st) $ do
-        modify (\ s -> s { toolbarMenuOpen = False })
-        io_ (env.sendEditorCmd (CmdInsertRubySnippet opener readOpen readClose))
-
--- | 'EditorIndentMore' アクションを処理する: 選択行のインデントを 1 段深くする (Markdown / プレーンテキスト双方対応)
-handleEditorIndentMore :: ClientEnv -> Effect () () ClientState ClientAction
-handleEditorIndentMore env = do
-    st <- get
-    when (canRunEditableHelper st) $
-        io_ (env.sendEditorCmd CmdIndentMore)
-
--- | 'EditorIndentLess' アクションを処理する: 選択行のインデントを 1 段浅くする (Markdown / プレーンテキスト双方対応)
-handleEditorIndentLess :: ClientEnv -> Effect () () ClientState ClientAction
-handleEditorIndentLess env = do
-    st <- get
-    when (canRunEditableHelper st) $
-        io_ (env.sendEditorCmd CmdIndentLess)
-
 -- | 'DismissError' アクションを処理する: 表示中のエラーバナーを閉じる
 handleDismissError :: Effect () () ClientState ClientAction
 handleDismissError =
@@ -962,7 +848,7 @@ handleDismissNotice =
     modify dismissNotice
 
 -- | 'NoticeAutoDismissExpired' アクションを処理する: 自動消去トーストのタイマーが満了した (通知世代番号)
-handleNoticeAutoDismissExpired :: Int -> Effect () () ClientState ClientAction
+handleNoticeAutoDismissExpired :: ReqSeq NoticeTag -> Effect () () ClientState ClientAction
 handleNoticeAutoDismissExpired seqNo =
     modify (expireNoticeIfMatches seqNo)
 
@@ -989,8 +875,8 @@ handleRefreshVersionInfo :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshVersionInfo env = do
     st <- get
     when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isRebuildingCache) $ do
-        let nextFetchSeq :: Int
-            nextFetchSeq = st.versionInfo.fetchSeq + 1
+        let nextFetchSeq :: ReqSeq VersionFetchTag
+            nextFetchSeq = nextReqSeq st.versionInfo.fetchSeq
 
             nextServerState :: ServerVersionLoadState
             nextServerState = determineServerVersionState st
@@ -1014,7 +900,7 @@ handleRefreshVersionInfo env = do
 
 -- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
 handleVersionDiagnosticsLoaded ::
-       Int
+       ReqSeq VersionFetchTag
     -> Ffi.ClientBuildInfo
     -> Ffi.ServiceWorkerStatus
     -> Effect () () ClientState ClientAction
@@ -1038,8 +924,8 @@ handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
 -- | 'ServerVersionLoadedResult' アクションを処理する: @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
 handleServerVersionLoadedResult ::
        ClientEnv
-    -> Int
-    -> Int
+    -> SessionSeq
+    -> ReqSeq VersionFetchTag
     -> Either ApiClientError SystemVersionInfo
     -> Effect () () ClientState ClientAction
 handleServerVersionLoadedResult env authSeq fSeq eRes =
@@ -1060,7 +946,7 @@ handleTriggerSwUpdateCheck :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSwUpdateCheck env = do
     st <- get
     when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
-        let curFetchSeq :: Int
+        let curFetchSeq :: ReqSeq VersionFetchTag
             curFetchSeq = st.versionInfo.fetchSeq
         modify $ \ s -> s
             { versionInfo = s.versionInfo
@@ -1071,7 +957,7 @@ handleTriggerSwUpdateCheck env = do
         io (VersionInfoAct . SwUpdateCheckCompleted curFetchSeq <$> env.diagnostics.checkServiceWorkerUpdate)
 
 -- | 'SwUpdateCheckCompleted' アクションを処理する: 手動 Service Worker 更新確認の完了通知 (取得世代, 判定結果と最新 SW 状態)
-handleSwUpdateCheckCompleted :: Int -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
+handleSwUpdateCheckCompleted :: ReqSeq VersionFetchTag -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
 handleSwUpdateCheckCompleted fSeq res =
     modify $ \ s ->
         if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
@@ -1122,7 +1008,7 @@ handleConfirmRebuildAppCache env = do
                         }
                     }
             else do
-                let curFetchSeq :: Int
+                let curFetchSeq :: ReqSeq VersionFetchTag
                     curFetchSeq = st.versionInfo.fetchSeq
                 modify $ \ s -> s
                     { versionInfo = s.versionInfo
@@ -1134,7 +1020,7 @@ handleConfirmRebuildAppCache env = do
                 io (VersionInfoAct . AppCacheRebuildCompleted curFetchSeq <$> env.diagnostics.rebuildAppCache)
 
 -- | 'AppCacheRebuildCompleted' アクションを処理する: キャッシュ再構築処理の完了通知 (取得世代, 実行結果)
-handleAppCacheRebuildCompleted :: Int -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
+handleAppCacheRebuildCompleted :: ReqSeq VersionFetchTag -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
 handleAppCacheRebuildCompleted fSeq res =
     modify $ \ s ->
         if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
@@ -1160,7 +1046,7 @@ handleShortcutEditorOp env op = do
             unless (isSwrPending st) $ do
                 modify $ \ s -> s
                     { customShortcuts        = nextCustom
-                    , prefsSync = s.prefsSync { userPrefsMutationSeq   = s.prefsSync.userPrefsMutationSeq + 1 }
+                    , prefsSync = s.prefsSync { userPrefsMutationSeq   = nextReqSeq s.prefsSync.userPrefsMutationSeq }
                     , shortcutsTransferError = Nothing
                     , shortcutEditor         = s.shortcutEditor
                         { recordingTarget     = Nothing
@@ -1330,7 +1216,7 @@ handleShortcutEditorOp env op = do
             when (isSettingsTabOpen SettingsTabShortcuts st) (commitCustomMap Map.empty)
         OpExportShortcutsJson ->
             when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
 
                     customSnapshot :: CustomShortcutMap
@@ -1346,10 +1232,10 @@ handleShortcutEditorOp env op = do
                 stopRecordingIfNeeded
                 io $ do
                     now <- env.getCurrentUtcTime
-                    ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
+                    ShortcutEditorAct . ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
         OpImportShortcutsJson ->
             when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
-                let seqNo :: Int
+                let seqNo :: SessionSeq
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
@@ -1359,7 +1245,7 @@ handleShortcutEditorOp env op = do
                         }
                     }
                 stopRecordingIfNeeded
-                io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
+                io (ShortcutEditorAct . ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
         OpUpdateSearchQuery rawQ ->
             when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modify $ \ s -> s
@@ -1416,6 +1302,208 @@ handleShortcutEditorOp env op = do
                         { isEditMode = True
                         }
                     }
+        ShortcutsJsonExported seqNo res ->
+            handleShortcutsJsonExported env seqNo res
+        ShortcutsJsonFilePicked seqNo pickRes ->
+            handleShortcutsJsonFilePicked env seqNo pickRes
+
+handleShortcutsJsonExported :: ClientEnv -> SessionSeq -> Either Text () -> Effect () () ClientState ClientAction
+handleShortcutsJsonExported env seqNo res = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isJust (currentUserProfile st)) $ case res of
+        Right () ->
+            modify $ \ s -> setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported s
+                { shortcutsTransferError = Nothing }
+        Left errTxt ->
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
+                modify $ \ s -> s
+                    { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") }
+
+handleShortcutsJsonFilePicked :: ClientEnv -> SessionSeq -> FilePickResult -> Effect () () ClientState ClientAction
+handleShortcutsJsonFilePicked env seqNo pickRes = do
+    st <- get
+    when (st.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st)) $
+        case pickRes of
+            FilePickCancelled -> pure ()
+            FilePickError importErr ->
+                modify $ \ s -> s
+                    { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
+                    , shortcutEditor         = s.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
+                        }
+                    }
+            FilePickSelectedMany [] (firstErr : _) ->
+                modify $ \ s -> s
+                    { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
+                    , shortcutEditor         = s.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
+                        }
+                    }
+            FilePickSelectedMany [] [] -> pure ()
+            FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
+            FilePickSelected imported ->
+                applyImportedShortcutsFile env imported.content
+            FilePickSelectedMany (imported : _) _ ->
+                applyImportedShortcutsFile env imported.content
+
+applyImportedShortcutsFile :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+applyImportedShortcutsFile env rawContent = do
+    st <- get
+    let pUi :: PrefsSyncUiMessages
+        pUi = env.messages.prefsSyncUi
+    case parseShortcutsImportJson st.shortcutPlatform (knownExtensionCommandKeys st) rawContent of
+        Left err ->
+            modify $ \ s -> s
+                { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
+                , shortcutEditor         = s.shortcutEditor
+                    { pendingConflict    = Nothing
+                    , confirmingResetAll = False
+                    }
+                }
+        Right res -> do
+            when (isJust st.shortcutEditor.recordingTarget) $
+                io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
+            let skippedNote :: Text
+                skippedNote
+                    | res.skippedCount <= 0 = ""
+                    | otherwise =
+                        pUi.noticeShortcutsSkippedPrefix
+                            <> Txt.pack (show res.skippedCount)
+                            <> pUi.noticeShortcutsSkippedSuffix
+
+                noticeMsg :: Text
+                noticeMsg
+                    | res.rawEntryCount == 0 = pUi.noticeShortcutsImportedDefault
+                    | otherwise =
+                        pUi.noticeShortcutsImportedPrefix
+                            <> Txt.pack (show res.appliedCount)
+                            <> pUi.noticeShortcutsImportedSuffix
+                            <> skippedNote
+            modify $ \ s -> setAutoDismissNotice noticeMsg s
+                { customShortcuts        = res.importedShortcuts
+                , prefsSync              = s.prefsSync { userPrefsMutationSeq = nextReqSeq s.prefsSync.userPrefsMutationSeq }
+                , shortcutsTransferError = Nothing
+                , shortcutEditor         = s.shortcutEditor
+                    { recordingTarget    = Nothing
+                    , pendingConflict    = Nothing
+                    , validationError    = Nothing
+                    , confirmingResetAll = False
+                    }
+                }
+            persistCurrentUserPrefs env
+            syncEditorShortcuts env
+
+-- | 表示設定・設定モーダル・インスペクタ・メニュー・集中モード・アウトライン・トースト通知のサブアクションを処理する。
+handleDisplayAction :: ClientEnv -> DisplayAction -> Effect () () ClientState ClientAction
+handleDisplayAction env action = case action of
+    SetSyncDisplaySettings a1 ->
+        handleSetSyncDisplaySettings env a1
+    ToggleDisplaySettings ->
+        handleToggleDisplaySettings env
+    OpenSettingsModal a1 ->
+        handleOpenSettingsModal env a1
+    SwitchSettingsTab a1 ->
+        handleSwitchSettingsTab env a1
+    CloseSettingsModal ->
+        handleCloseSettingsModal
+    CycleThemeMode ->
+        handleCycleThemeMode env
+    ToggleInspector ->
+        handleToggleInspector env
+    OpenInspectorTab a1 ->
+        handleOpenInspectorTab env a1
+    CloseInspector ->
+        handleCloseInspector
+    ToggleHeaderMenu ->
+        handleToggleHeaderMenu
+    ToggleListBottomMenu ->
+        handleToggleListBottomMenu
+    ToggleToolbarMenu ->
+        handleToggleToolbarMenu
+    CloseOverflowMenus ->
+        handleCloseOverflowMenus
+    ToggleDocRowMenu a1 ->
+        handleToggleDocRowMenu a1
+    CloseDocRowMenu ->
+        handleCloseDocRowMenu
+    SetThemeMode a1 ->
+        handleSetThemeMode env a1
+    SetUiLocale a1 ->
+        handleSetUiLocale env a1
+    SetEditorFontSize a1 ->
+        handleSetEditorFontSize env a1
+    SetLayoutDensity a1 ->
+        handleSetLayoutDensity env a1
+    SetMobileToolbarPosition a1 ->
+        handleSetMobileToolbarPosition env a1
+    SetShowInvisibles a1 ->
+        handleSetShowInvisibles env a1
+    SetEditorFontFamily a1 ->
+        handleSetEditorFontFamily env a1
+    SetEditorLineHeight a1 ->
+        handleSetEditorLineHeight env a1
+    SetEditorContentWidth a1 ->
+        handleSetEditorContentWidth env a1
+    SetShowLineNumbers a1 ->
+        handleSetShowLineNumbers env a1
+    SetLineWrapping a1 ->
+        handleSetLineWrapping env a1
+    SetTypewriterScroll a1 ->
+        handleSetTypewriterScroll env a1
+    ToggleDesktopSidebar ->
+        handleToggleDesktopSidebar env
+    SetSplitRatioPercent a1 ->
+        handleSetSplitRatioPercent env a1
+    ResetSplitRatio ->
+        handleResetSplitRatio env
+    SetScrollSyncEnabled a1 ->
+        handleSetScrollSyncEnabled env a1
+    SetPreviewWritingDirection a1 ->
+        handleSetPreviewWritingDirection env a1
+    SetRememberDocViewMode a1 ->
+        handleSetRememberDocViewMode env a1
+    SetMarkdownGfmBreaks a1 ->
+        handleSetMarkdownGfmBreaks env a1
+    SetVerticalParagraphIndent a1 ->
+        handleSetVerticalParagraphIndent env a1
+    SetReadingSpeedCpm a1 ->
+        handleSetReadingSpeedCpm env a1
+    ToggleZenMode ->
+        handleToggleZenMode env
+    ExitZenMode ->
+        handleExitZenMode env
+    ToggleOutlinePanel ->
+        handleToggleOutlinePanel env
+    CloseOutlinePanel ->
+        handleCloseOutlinePanel
+    JumpToOutlineHeading a1 a2 ->
+        handleJumpToOutlineHeading env a1 a2
+    ToggleMdHelperBar ->
+        handleToggleMdHelperBar env
+    ToggleExtQuickBar ->
+        handleToggleExtQuickBar env
+    ToggleListFilters ->
+        handleToggleListFilters
+    ToggleShortcutsModal ->
+        handleToggleShortcutsModal env
+    CloseShortcutsModal ->
+        handleCloseShortcutsModal
+    SetIdleAutoSaveInterval a1 ->
+        handleSetIdleAutoSaveInterval env a1
+    IdleAutoSaveTimerFired a1 a2 a3 ->
+        handleIdleAutoSaveTimerFired env a1 a2 a3
+    DismissError ->
+        handleDismissError
+    DismissNotice ->
+        handleDismissNotice
+    NoticeAutoDismissExpired a1 ->
+        handleNoticeAutoDismissExpired a1
+    PauseNoticeAutoDismiss ->
+        handlePauseNoticeAutoDismiss
+    ResumeNoticeAutoDismiss ->
+        handleResumeNoticeAutoDismiss
 
 -- | バージョン情報・Service Worker 診断・キャッシュ再構築モーダルのサブアクションを処理する。
 handleVersionInfoAction :: ClientEnv -> VersionInfoAction -> Effect () () ClientState ClientAction
