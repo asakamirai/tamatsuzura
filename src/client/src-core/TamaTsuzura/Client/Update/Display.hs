@@ -9,7 +9,13 @@ module TamaTsuzura.Client.Update.Display
     , handleGuestDisplaySettingsLoaded
     , handleSetSyncDisplaySettings
     , handleToggleDisplaySettings
-    , handleToggleDisplayAdvancedSettings
+    , handleOpenSettingsModal
+    , handleSwitchSettingsTab
+    , handleCloseSettingsModal
+    , handleCycleThemeMode
+    , handleToggleInspector
+    , handleOpenInspectorTab
+    , handleCloseInspector
     , handleToggleHeaderMenu
     , handleToggleListBottomMenu
     , handleToggleToolbarMenu
@@ -198,6 +204,8 @@ import           TamaTsuzura.Client.State
     ( SystemDiagnosticsClient(..)
     , ClientEnv(..)
     , ServerVersionLoadState(..)
+    , SettingsTab(..)
+    , InspectorTab(..)
     , VersionInfoModalState(..)
     , AuthState(..)
     , currentUserProfile
@@ -213,7 +221,6 @@ import           TamaTsuzura.Client.State
     , ShortcutEditorState(..)
     , ClientState(..)
     , PreviewCacheState(..)
-    , OutlineState(..)
     , DraftCenterState(..)
     , BulkTrashState(..)
     , PrefsSyncState(..)
@@ -241,6 +248,8 @@ import           TamaTsuzura.Client.State.Helpers
     , hasBlockingModalOpen
     , isCurrentDocumentDirty
     , isSwrPending
+    , closeSettingsModalStateIfIdle
+    , isSettingsTabOpen
     , validateEditorDraft
     , syncWritingStatsCache
     )
@@ -250,7 +259,12 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorShortcuts
     , withAuthedApi
     , guardAuthResponse
-    , closeVersionInfoState
+    , determineServerVersionState
+    , openOrSwitchSettingsTab
+    , toggleSettingsTab
+    , closeSettingsModalIfIdle
+    , openOrToggleInspectorTab
+    , closeInspectorState
     , triggerSaveCurrentDocumentWithRevisionMeta
     , ensureSidebarWorkspaceLoaded
     )
@@ -321,26 +335,62 @@ handleSetSyncDisplaySettings env enabled = do
                             }
                         syncDisplaySettingsToDomAndEditor env
 
--- | 'ToggleDisplaySettings' アクションを処理する: 表示設定バー (ダークモード・文字サイズ) の開閉
-handleToggleDisplaySettings :: Effect () () ClientState ClientAction
-handleToggleDisplaySettings =
-    modify $ \ st ->
-        let nextOpen :: Bool
-            nextOpen = not st.displaySettingsOpen
-        in  st
-                { displaySettingsOpen = nextOpen
-                , displayAdvancedOpen = nextOpen && st.displayAdvancedOpen
-                , headerMenuOpen      = False
-                , listBottomMenuOpen  = False
-                , openDocRowMenuId    = Nothing
-                }
+-- | 'ToggleDisplaySettings' アクションを処理する: 統合設定モーダル（表示・執筆タブ）を開閉する
+handleToggleDisplaySettings :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleDisplaySettings env = toggleSettingsTab env SettingsTabDisplay
 
--- | 'ToggleDisplayAdvancedSettings' アクションを処理する: 表示設定バー内の詳細執筆設定セクションの開閉
-handleToggleDisplayAdvancedSettings :: Effect () () ClientState ClientAction
-handleToggleDisplayAdvancedSettings =
-    modify $ \ st -> st
-        { displayAdvancedOpen = not st.displayAdvancedOpen
-        }
+-- | 'OpenSettingsModal' アクションを処理する: 統合設定モーダルを指定タブで開く (M78 RF-UI-01)
+handleOpenSettingsModal :: ClientEnv -> SettingsTab -> Effect () () ClientState ClientAction
+handleOpenSettingsModal = openOrSwitchSettingsTab
+
+-- | 'SwitchSettingsTab' アクションを処理する: 統合設定モーダル内のタブを切り替える (M78 RF-UI-01)
+handleSwitchSettingsTab :: ClientEnv -> SettingsTab -> Effect () () ClientState ClientAction
+handleSwitchSettingsTab = openOrSwitchSettingsTab
+
+-- | 'CloseSettingsModal' アクションを処理する: 統合設定モーダルを閉じる (M78 RF-UI-01)
+handleCloseSettingsModal :: Effect () () ClientState ClientAction
+handleCloseSettingsModal = closeSettingsModalIfIdle
+
+-- | 'CycleThemeMode' アクションを処理する: ヘッダのクイックボタンから配色テーマを循環切替する (M78 RF-UI-01)
+handleCycleThemeMode :: ClientEnv -> Effect () () ClientState ClientAction
+handleCycleThemeMode env = do
+    st <- get
+    let nextTheme :: ThemeMode
+        nextTheme = case st.displaySettings.synced.theme of
+            ThemeSystem       -> ThemeLight
+            ThemeLight        -> ThemeDark
+            ThemeDark         -> ThemeSepia
+            ThemeSepia        -> ThemeHighContrast
+            ThemeHighContrast -> ThemeSystem
+    handleSetThemeMode env nextTheme
+
+-- | 'ToggleInspector' アクションを処理する: 共通文書インスペクタドロワーを開閉する (M78 RF-UI-03)
+handleToggleInspector :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleInspector env = do
+    st <- get
+    case st.inspectorTab of
+        Just _ ->
+            modify $ \ s -> (closeInspectorState s)
+                { headerMenuOpen     = False
+                , listBottomMenuOpen = False
+                , toolbarMenuOpen    = False
+                , openDocRowMenuId   = Nothing
+                }
+        Nothing ->
+            let targetTab :: InspectorTab
+                targetTab
+                    | st.lastInspectorTab == InspectorOutline && st.draft.format /= FormatMarkdown =
+                        InspectorOrganize
+                    | otherwise = st.lastInspectorTab
+            in  openOrToggleInspectorTab env targetTab False
+
+-- | 'OpenInspectorTab' アクションを処理する: 共通文書インスペクタを指定タブで開く／切り替える (M78 RF-UI-03)
+handleOpenInspectorTab :: ClientEnv -> InspectorTab -> Effect () () ClientState ClientAction
+handleOpenInspectorTab env tab = openOrToggleInspectorTab env tab False
+
+-- | 'CloseInspector' アクションを処理する: 共通文書インスペクタドロワーを閉じる (M78 RF-UI-03)
+handleCloseInspector :: Effect () () ClientState ClientAction
+handleCloseInspector = modify closeInspectorState
 
 -- | 'ToggleHeaderMenu' アクションを処理する: モバイルヘッダのオーバーフローメニュー開閉
 handleToggleHeaderMenu :: Effect () () ClientState ClientAction
@@ -650,7 +700,6 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
                 || st.bulkTrash.isBulkTrashMutating
                 || st.bulkOrganize.isMutating
                 || hasBlockingModalOpen st
-                || st.shortcutsModalOpen
                 || st.exportModalOpen
                 || st.quickPalette.commandPaletteOpen
     when (st.authSessionSeq == authSeq
@@ -705,38 +754,13 @@ handleUnfoldAllEditor env = do
     when (canFoldMarkdownEditor st) $
         io_ (env.sendEditorCmd CmdUnfoldAll)
 
--- | 'ToggleOutlinePanel' アクションを処理する: ライブアウトラインパネルの開閉を切り替える
-handleToggleOutlinePanel :: Effect () () ClientState ClientAction
-handleToggleOutlinePanel = do
-    st <- get
-    when (canToggleOutlinePanel st) $
-        let nextOpen :: Bool
-            nextOpen = not st.outline.outlinePanelOpen
-        in  modify (\ s -> s
-                { outline = s.outline
-                    { outlinePanelOpen        = nextOpen
-                    , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
-                    , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
-                    , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
-                    , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
-                    }
-                , headerMenuOpen          = False
-                , listBottomMenuOpen      = False
-                , toolbarMenuOpen         = False
-                })
+-- | 'ToggleOutlinePanel' アクションを処理する: 文書インスペクタのアウトラインタブを開閉する
+handleToggleOutlinePanel :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleOutlinePanel env = openOrToggleInspectorTab env InspectorOutline True
 
--- | 'CloseOutlinePanel' アクションを処理する: ライブアウトラインパネルを閉じる
+-- | 'CloseOutlinePanel' アクションを処理する: 文書インスペクタ（アウトライン）を閉じる
 handleCloseOutlinePanel :: Effect () () ClientState ClientAction
-handleCloseOutlinePanel =
-    modify (\ s -> s
-        { outline = s.outline
-            { outlinePanelOpen        = False
-            , hasCachedOutline        = False
-            , cachedOutlineSource     = ""
-            , cachedOutlineHeadings   = []
-            , cachedOutlineCharCounts = []
-            }
-        })
+handleCloseOutlinePanel = modify closeInspectorState
 
 -- | 'JumpToOutlineHeading' アクションを処理する: ライブアウトラインの指定見出し（1 始まりソース行番号, プレビューアンカー ID）へジャンプする
 handleJumpToOutlineHeading :: ClientEnv -> Int -> Text -> Effect () () ClientState ClientAction
@@ -775,16 +799,18 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
             let base :: ClientState
                 base =
                     if s.quickPalette.commandPaletteOpen
-                        then (resetQuickSwitcherSearchState s)
-                            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
-                                { commandPaletteOpen  = False
-                                , commandPaletteQuery = ""
-                                , paletteActiveIndex  = 0
-                                }
-                            , mobilePane          = PaneEditor
-                            , revisionHistory     = resetRevisionHistory s.revisionHistory
-                            , extRuntime = (resetQuickSwitcherSearchState s).extRuntime { extensionsPanelOpen = False }
-                            }
+                        then
+                            let cleaned :: ClientState
+                                cleaned = closeSettingsModalStateIfIdle (resetQuickSwitcherSearchState s)
+                            in  cleaned
+                                    { quickPalette = cleaned.quickPalette
+                                        { commandPaletteOpen  = False
+                                        , commandPaletteQuery = ""
+                                        , paletteActiveIndex  = 0
+                                        }
+                                    , mobilePane          = PaneEditor
+                                    , revisionHistory     = resetRevisionHistory cleaned.revisionHistory
+                                    }
                         else s
             in  base
                     { editorStats        = base.editorStats { cursorLine = targetLine, cursorCol = 1 }
@@ -891,29 +917,13 @@ handleInsertLinkSnippet env = do
     when (canRunMarkdownHelper st) $
         io_ (env.sendEditorCmd CmdInsertLink)
 
--- | 'ToggleShortcutsModal' アクションを処理する: キーボードショートカット一覧ヘルプモーダルの開閉を切り替える
-handleToggleShortcutsModal :: Effect () () ClientState ClientAction
-handleToggleShortcutsModal = do
-    st <- get
-    let opening :: Bool
-        opening = not st.shortcutsModalOpen
-    when (isJust (currentUserProfile st) && (not opening || not (hasBlockingModalOpen st))) $
-        modify $ \ s -> s
-            { shortcutsModalOpen  = opening
-            , quickPalette = s.quickPalette
-                { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
-                , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
-                }
-            , exportModalOpen     = not opening && s.exportModalOpen
-            , headerMenuOpen      = False
-            , listBottomMenuOpen  = False
-            , toolbarMenuOpen     = False
-            }
+-- | 'ToggleShortcutsModal' アクションを処理する: 統合設定モーダル（ショートカットタブ）を開閉する
+handleToggleShortcutsModal :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleShortcutsModal env = toggleSettingsTab env SettingsTabShortcuts
 
--- | 'CloseShortcutsModal' アクションを処理する: キーボードショートカット一覧ヘルプモーダルを閉じる
+-- | 'CloseShortcutsModal' アクションを処理する: 統合設定モーダルを閉じる
 handleCloseShortcutsModal :: Effect () () ClientState ClientAction
-handleCloseShortcutsModal =
-    modify (\ s -> s { shortcutsModalOpen = False })
+handleCloseShortcutsModal = closeSettingsModalIfIdle
 
 -- | 'ShortcutEditorAct' アクションを処理する: ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット操作
 handleShortcutEditorAct :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
@@ -966,50 +976,19 @@ handleResumeNoticeAutoDismiss :: Effect () () ClientState ClientAction
 handleResumeNoticeAutoDismiss =
     modify (setNoticePaused False)
 
--- | 'OpenVersionInfoModal' アクションを処理する: ヘッダ「表示」設定パネル末尾から「バージョン情報」モーダルを開き、クライアント・SW・サーバ情報を取得する
+-- | 'OpenVersionInfoModal' アクションを処理する: 統合設定モーダル（アプリ情報タブ）を開き、クライアント・SW・サーバ情報を取得する
 handleOpenVersionInfoModal :: ClientEnv -> Effect () () ClientState ClientAction
-handleOpenVersionInfoModal env = do
-    st <- get
-    when (isNothing st.publicShareView && (not (hasBlockingModalOpen st) || st.versionInfo.modalOpen) && not st.versionInfo.isRebuildingCache) $ do
-        let nextFetchSeq :: Int
-            nextFetchSeq = st.versionInfo.fetchSeq + 1
+handleOpenVersionInfoModal env = openOrSwitchSettingsTab env SettingsTabAbout
 
-            initialServerState :: ServerVersionLoadState
-            initialServerState = determineServerVersionState st
-
-            shouldFetchServer :: Bool
-            shouldFetchServer = initialServerState == ServerVersionLoading
-        modify $ \ s -> s
-            { shortcutsModalOpen = False
-            , quickPalette = s.quickPalette { commandPaletteOpen = False }
-            , exportModalOpen    = False
-            , versionInfo        = s.versionInfo
-                { modalOpen              = True
-                , serverState            = initialServerState
-                , isCheckingSw           = False
-                , swCheckOutcome         = Nothing
-                , confirmingCacheRebuild = False
-                , isRebuildingCache      = False
-                , cacheRebuildOutcome    = Nothing
-                , fetchSeq               = nextFetchSeq
-                }
-            }
-        io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
-        when shouldFetchServer $
-            withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.authSessionSeq nextFetchSeq) . fetchSystemVersion)
-
--- | 'CloseVersionInfoModal' アクションを処理する: 「バージョン情報」モーダルを閉じる
+-- | 'CloseVersionInfoModal' アクションを処理する: 統合設定モーダルを閉じる
 handleCloseVersionInfoModal :: Effect () () ClientState ClientAction
-handleCloseVersionInfoModal = do
-    st <- get
-    unless st.versionInfo.isRebuildingCache $
-        modify (\ s -> s { versionInfo = closeVersionInfoState s.versionInfo })
+handleCloseVersionInfoModal = closeSettingsModalIfIdle
 
--- | 'RefreshVersionInfo' アクションを処理する: 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
+-- | 'RefreshVersionInfo' アクションを処理する: アプリ情報タブ内でクライアント・SW・サーバ情報を再取得する
 handleRefreshVersionInfo :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshVersionInfo env = do
     st <- get
-    when (st.versionInfo.modalOpen && not st.versionInfo.isRebuildingCache) $ do
+    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isRebuildingCache) $ do
         let nextFetchSeq :: Int
             nextFetchSeq = st.versionInfo.fetchSeq + 1
 
@@ -1041,7 +1020,7 @@ handleVersionDiagnosticsLoaded ::
     -> Effect () () ClientState ClientAction
 handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
     modify $ \ s ->
-        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
             then
                 let nextSwStatus :: Ffi.ServiceWorkerStatus
                     nextSwStatus =
@@ -1066,7 +1045,7 @@ handleServerVersionLoadedResult ::
 handleServerVersionLoadedResult env authSeq fSeq eRes =
     guardAuthResponse env authSeq eRes $
         modify $ \ s ->
-            if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+            if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
                 then s
                     { versionInfo = s.versionInfo
                         { serverState = case eRes of
@@ -1076,11 +1055,11 @@ handleServerVersionLoadedResult env authSeq fSeq eRes =
                     }
                 else s
 
--- | 'TriggerSwUpdateCheck' アクションを処理する: 「バージョン情報」モーダル内から手動で @registration.update()@ を実行する
+-- | 'TriggerSwUpdateCheck' アクションを処理する: アプリ情報タブ内から手動で @registration.update()@ を実行する
 handleTriggerSwUpdateCheck :: ClientEnv -> Effect () () ClientState ClientAction
 handleTriggerSwUpdateCheck env = do
     st <- get
-    when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
+    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $ do
         let curFetchSeq :: Int
             curFetchSeq = st.versionInfo.fetchSeq
         modify $ \ s -> s
@@ -1095,7 +1074,7 @@ handleTriggerSwUpdateCheck env = do
 handleSwUpdateCheckCompleted :: Int -> Ffi.SwUpdateCheckResult -> Effect () () ClientState ClientAction
 handleSwUpdateCheckCompleted fSeq res =
     modify $ \ s ->
-        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
             then s
                 { versionInfo = s.versionInfo
                     { isCheckingSw   = False
@@ -1105,11 +1084,11 @@ handleSwUpdateCheckCompleted fSeq res =
                 }
             else s
 
--- | 'RequestRebuildAppCache' アクションを処理する: 「バージョン情報」モーダル内でキャッシュ再構築の確認ステップを開く
+-- | 'RequestRebuildAppCache' アクションを処理する: アプリ情報タブ内でキャッシュ再構築の確認ステップを開く
 handleRequestRebuildAppCache :: Effect () () ClientState ClientAction
 handleRequestRebuildAppCache = do
     st <- get
-    when (st.versionInfo.modalOpen && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $
+    when (isSettingsTabOpen SettingsTabAbout st && not st.versionInfo.isCheckingSw && not st.versionInfo.isRebuildingCache) $
         modify $ \ s -> s
             { versionInfo = s.versionInfo
                 { confirmingCacheRebuild = True
@@ -1129,7 +1108,7 @@ handleConfirmRebuildAppCache :: ClientEnv -> Effect () () ClientState ClientActi
 handleConfirmRebuildAppCache env = do
     st <- get
     when
-        ( st.versionInfo.modalOpen
+        ( isSettingsTabOpen SettingsTabAbout st
             && st.versionInfo.confirmingCacheRebuild
             && not st.versionInfo.isCheckingSw
             && not st.versionInfo.isRebuildingCache
@@ -1158,7 +1137,7 @@ handleConfirmRebuildAppCache env = do
 handleAppCacheRebuildCompleted :: Int -> Ffi.CacheRebuildResult -> Effect () () ClientState ClientAction
 handleAppCacheRebuildCompleted fSeq res =
     modify $ \ s ->
-        if s.versionInfo.modalOpen && s.versionInfo.fetchSeq == fSeq
+        if isSettingsTabOpen SettingsTabAbout s && s.versionInfo.fetchSeq == fSeq
             then s
                 { versionInfo = s.versionInfo
                     { isRebuildingCache      = False
@@ -1196,7 +1175,7 @@ handleShortcutEditorOp env op = do
                 syncEditorShortcuts env
     case op of
         OpToggleEditMode ->
-            when (st.shortcutsModalOpen && not (isSwrPending st)) $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st && not (isSwrPending st)) $ do
                 let canEnter :: Bool
                     canEnter = canCustomizeShortcuts st
 
@@ -1216,7 +1195,7 @@ handleShortcutEditorOp env op = do
                 stopRecordingIfNeeded
         OpStartRecording target -> do
             let canEdit :: Bool
-                canEdit = st.shortcutsModalOpen && canCustomizeShortcuts st
+                canEdit = isSettingsTabOpen SettingsTabShortcuts st && canCustomizeShortcuts st
 
                 knownTarget :: Bool
                 knownTarget = case target of
@@ -1268,7 +1247,7 @@ handleShortcutEditorOp env op = do
                     }
                 }
         OpDisableTarget target ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 commitCustomMap $ applyShortcutOverride
                     st.shortcutPlatform
                     st.customShortcuts
@@ -1276,7 +1255,7 @@ handleShortcutEditorOp env op = do
                     target
                     OverrideDisabled
         OpResetTarget target ->
-            when st.shortcutsModalOpen $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st) $ do
                 let knownCmds :: Set (ExtensionId, CommandId)
                     knownCmds = knownExtensionCommandKeys st
 
@@ -1330,7 +1309,7 @@ handleShortcutEditorOp env op = do
                                         }
                                     }
         OpRequestResetAll ->
-            when (st.shortcutsModalOpen && not (Map.null st.customShortcuts)) $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st && not (Map.null st.customShortcuts)) $ do
                 stopRecordingIfNeeded
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
@@ -1348,9 +1327,9 @@ handleShortcutEditorOp env op = do
                     }
                 }
         OpResetAll ->
-            when st.shortcutsModalOpen (commitCustomMap Map.empty)
+            when (isSettingsTabOpen SettingsTabShortcuts st) (commitCustomMap Map.empty)
         OpExportShortcutsJson ->
-            when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
 
@@ -1369,7 +1348,7 @@ handleShortcutEditorOp env op = do
                     now <- env.getCurrentUtcTime
                     ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
         OpImportShortcutsJson ->
-            when (st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut) $ do
                 let seqNo :: Int
                     seqNo = st.authSessionSeq
                 modify $ \ s -> s
@@ -1382,21 +1361,21 @@ handleShortcutEditorOp env op = do
                 stopRecordingIfNeeded
                 io (ShortcutsJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
         OpUpdateSearchQuery rawQ ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
                         { searchQuery = Txt.take 128 rawQ
                         }
                     }
         OpToggleModifiedOnly ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modify $ \ s -> s
                     { shortcutEditor = s.shortcutEditor
                         { modifiedOnly = not s.shortcutEditor.modifiedOnly
                         }
                     }
         OpToggleReverseLookup ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 if st.shortcutEditor.reverseLookupActive
                     then do
                         modify $ \ s -> s
@@ -1418,7 +1397,7 @@ handleShortcutEditorOp env op = do
                             }
                         io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
         OpClearReverseLookup ->
-            when st.shortcutsModalOpen $ do
+            when (isSettingsTabOpen SettingsTabShortcuts st) $ do
                 let wasWaiting :: Bool
                     wasWaiting = st.shortcutEditor.reverseLookupActive
                 modify $ \ s -> s
@@ -1430,21 +1409,13 @@ handleShortcutEditorOp env op = do
                     }
                 when wasWaiting (io_ (env.sendEditorCmd (CmdSetShortcutRecording False)))
         OpEnableTouchKeyboardCustomize ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modify $ \ s -> s
                     { hasExternalKeyboard = True
                     , shortcutEditor      = s.shortcutEditor
                         { isEditMode = True
                         }
                     }
-
-determineServerVersionState :: ClientState -> ServerVersionLoadState
-determineServerVersionState st
-    | st.networkStatus == NetworkOffline = ServerVersionOffline
-    | otherwise = case st.authState of
-        AuthAuthenticated{} -> ServerVersionLoading
-        AuthOfflineCached{} -> ServerVersionOffline
-        _                   -> ServerVersionUnauthenticated
 
 -- | バージョン情報・Service Worker 診断・キャッシュ再構築モーダルのサブアクションを処理する。
 handleVersionInfoAction :: ClientEnv -> VersionInfoAction -> Effect () () ClientState ClientAction

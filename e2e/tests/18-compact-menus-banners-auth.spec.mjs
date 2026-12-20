@@ -2,40 +2,16 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
-test.describe('MT-54: Compact Menus, Display Settings Bar, Banners, Toasts & Auxiliary Views (M40)', () => {
+test.describe('MT-54: Compact Menus, Unified Settings Modal, Banners, Toasts & Auxiliary Views (M40)', () => {
   test('aligns M38 version button, compacts overflow menus, banners, toast, auth screen, and preview padding while preserving standard 44px', async ({
     browser,
   }) => {
@@ -106,48 +82,53 @@ test.describe('MT-54: Compact Menus, Display Settings Bar, Banners, Toasts & Aux
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
 
-      // Display settings bar: M38 .tt-version-trigger-btn matches .tt-seg-btn compact height
-      await openDisplaySettingsOnViewport(page);
+      // Unified Settings modal (Display tab): compact segmented controls & tabs without horizontal overflow
+      const unauthSettings = await openSettingsModal(page, 'display');
       const displayCompact = await page.evaluate(() => {
-        const bar = document.querySelector('.tt-display-settings-bar');
-        const seg = document.querySelector('.tt-display-settings-bar .tt-seg-btn');
-        const verBtn = document.querySelector('.tt-display-settings-bar .tt-version-trigger-btn');
+        const modal = document.querySelector('.tt-settings-modal');
+        const seg = document.querySelector('.tt-settings-display-tab .tt-seg-btn');
+        const tabBtn = document.querySelector('.tt-settings-tab-btn');
         return {
-          barOverflowX: bar ? bar.scrollWidth - bar.clientWidth : 0,
+          modalOverflowX: modal ? modal.scrollWidth - modal.clientWidth : 0,
           segHeight: seg ? seg.getBoundingClientRect().height : 0,
-          verHeight: verBtn ? verBtn.getBoundingClientRect().height : 0,
+          tabHeight: tabBtn ? tabBtn.getBoundingClientRect().height : 0,
         };
       });
-      expect(displayCompact.barOverflowX).toBeLessThanOrEqual(2);
+      expect(displayCompact.modalOverflowX).toBeLessThanOrEqual(2);
       expect(displayCompact.segHeight).toBeGreaterThan(0);
-      expect(displayCompact.verHeight).toBeGreaterThan(0);
-      expect(displayCompact.verHeight).toBeLessThan(36);
-      expect(Math.abs(displayCompact.verHeight - displayCompact.segHeight)).toBeLessThanOrEqual(4);
+      expect(displayCompact.segHeight).toBeLessThan(36);
+      expect(displayCompact.tabHeight).toBeGreaterThan(0);
+      expect(displayCompact.tabHeight).toBeLessThan(36);
 
-      // Switch to Standard -> 44px restored on version button and auth inputs/submit
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      // Switch to Standard -> 44px restored on settings tabs and auth inputs/submit
+      await unauthSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      const displayAndAuthStandard = await page.evaluate(() => {
+      const settingsTabStdHeight = await page.evaluate(() => {
+        const tabBtn = document.querySelector('.tt-settings-tab-btn');
+        return tabBtn ? tabBtn.getBoundingClientRect().height : 0;
+      });
+      expect(settingsTabStdHeight).toBeGreaterThanOrEqual(44);
+      await closeSettingsModal(page);
+
+      const authStandard = await page.evaluate(() => {
         const card = document.querySelector('.tt-auth-card');
         const input = document.querySelector('.tt-auth-form .tt-input');
         const submit = document.querySelector('.tt-auth-card .tt-auth-submit');
-        const verBtn = document.querySelector('.tt-display-settings-bar .tt-version-trigger-btn');
         return {
           cardHeight: card ? card.getBoundingClientRect().height : 0,
           inputHeight: input ? input.getBoundingClientRect().height : 0,
           submitHeight: submit ? submit.getBoundingClientRect().height : 0,
-          verHeight: verBtn ? verBtn.getBoundingClientRect().height : 0,
         };
       });
-      expect(displayAndAuthStandard.verHeight).toBeGreaterThanOrEqual(44);
-      expect(displayAndAuthStandard.inputHeight).toBeGreaterThanOrEqual(44);
-      expect(displayAndAuthStandard.submitHeight).toBeGreaterThanOrEqual(44);
-      expect(displayAndAuthStandard.cardHeight).toBeGreaterThan(authCompact360.cardHeight + 40);
+      expect(authStandard.inputHeight).toBeGreaterThanOrEqual(44);
+      expect(authStandard.submitHeight).toBeGreaterThanOrEqual(44);
+      expect(authStandard.cardHeight).toBeGreaterThan(authCompact360.cardHeight + 40);
 
-      // Switch back to Auto and close display settings bar
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
+      // Switch back to Auto and close Settings modal
+      const restoreAutoSettings = await openSettingsModal(page, 'display');
+      await restoreAutoSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       // 2. Log in and seed active Markdown doc + trashed doc
       const { creds: user } = await loginOrRegisterShared(page, api, 'm40');
@@ -284,10 +265,10 @@ test.describe('MT-54: Compact Menus, Display Settings Bar, Banners, Toasts & Aux
       // Switch to Standard at 360x640 -> preview padding and toolbar overflow buttons restore standard sizes
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      const stdPreviewSettings = await openSettingsModal(page, 'display');
+      await stdPreviewSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       const previewPadStandard = await page.evaluate(() => {
         const pane = document.querySelector('.tt-preview-pane');

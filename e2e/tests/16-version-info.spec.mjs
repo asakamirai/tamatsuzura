@@ -2,23 +2,12 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getBaseUrl,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
 
 test.describe('MT-52: Version Info Modal, Client/Server Comparison, and SW Diagnostics (M38)', () => {
   test('protects /api/system/version, displays client/SW diagnostics before and after login, detects version mismatch, runs manual SW check, and fits narrow mobile viewport', async ({
@@ -64,13 +53,8 @@ test.describe('MT-52: Version Info Modal, Client/Server Comparison, and SW Diagn
     expect(clientMeta.commit.length).toBeGreaterThan(0);
     expect(clientMeta.cacheVersion.length).toBeGreaterThan(0);
 
-    // 2. While unauthenticated, open Display Settings -> Version Info modal
-    await openDisplaySettingsOnViewport(page);
-    const triggerBtn = page.locator('.tt-display-settings-bar .tt-version-trigger-btn');
-    await expect(triggerBtn).toBeVisible();
-    await triggerBtn.click();
-
-    const modal = page.locator('.tt-version-modal');
+    // 2. While unauthenticated, open unified Settings modal -> About tab
+    const modal = await openSettingsModal(page, 'about');
     await expect(modal).toBeVisible({ timeout: 10_000 });
     await expect(modal).toContainText('クライアント（動作中）');
     await expect(modal).toContainText(clientMeta.commit);
@@ -102,12 +86,12 @@ test.describe('MT-52: Version Info Modal, Client/Server Comparison, and SW Diagn
       return;
     }
 
-    await openDisplaySettingsOnViewport(page);
+    await openSettingsModal(page, 'display');
     const verRespPromise = page.waitForResponse(
       (res) => new URL(res.url()).pathname.endsWith('/api/system/version') && res.request().method() === 'GET',
       { timeout: 15_000 }
     );
-    await page.locator('.tt-display-settings-bar .tt-version-trigger-btn').click();
+    await modal.locator('#tt-settings-tab-about').click();
     const verResp = await verRespPromise;
     expect(verResp.status()).toBe(200);
     const verJson = await verResp.json();
@@ -150,30 +134,25 @@ test.describe('MT-52: Version Info Modal, Client/Server Comparison, and SW Diagn
       await page.unroute(versionRoutePattern);
     }
 
-    // Close via explicit Close button and also collapse Display Settings bar before switching to mobile
-    await modal.locator('[data-modal-close="true"]').click();
-    await expect(modal).toBeHidden({ timeout: 5_000 });
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await expect(page.locator('.tt-display-settings-bar')).toBeHidden({ timeout: 5_000 });
+    // Close via explicit Close button before switching to mobile
+    await closeSettingsModal(page);
 
-    // 4. Narrow mobile viewport (360x640): open via Menu -> Display -> Version Info and verify no overflow
+    // 4. Narrow mobile viewport (360x640): open Settings -> About tab and verify no overflow
     await page.setViewportSize({ width: 360, height: 640 });
     await page.waitForTimeout(200);
-    const mobileMenuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-    await expect(mobileMenuBtn).toBeVisible({ timeout: 5_000 });
-    await openDisplaySettingsOnViewport(page);
+    await openSettingsModal(page, 'display');
     const mobileVerRespPromise = page.waitForResponse(
       (res) => new URL(res.url()).pathname.endsWith('/api/system/version') && res.request().method() === 'GET',
       { timeout: 15_000 }
     );
-    await page.locator('.tt-display-settings-bar .tt-version-trigger-btn').click();
+    await modal.locator('#tt-settings-tab-about').click();
     const mobileVerResp = await mobileVerRespPromise;
     expect(mobileVerResp.status()).toBe(200);
     await expect(modal).toBeVisible({ timeout: 10_000 });
     await expect(modal).not.toContainText('サーバ情報を取得中...');
 
     const mobileMetrics = await page.evaluate(() => {
-      const m = document.querySelector('.tt-version-modal');
+      const m = document.querySelector('.tt-settings-modal');
       const r = m ? m.getBoundingClientRect() : null;
       return {
         innerWidth: window.innerWidth,

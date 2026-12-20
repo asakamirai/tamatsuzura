@@ -2,11 +2,14 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -31,32 +34,6 @@ function contrastRatio(rgb1, rgb2) {
   const l1 = relativeLuminance(rgb1);
   const l2 = relativeLuminance(rgb2);
   return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-}
-
-async function openDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-    if (await menuBtn.isVisible().catch(() => false)) {
-      await menuBtn.click();
-    }
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await bar.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  return bar;
-}
-
-async function closeDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 async function ensureListFiltersExpanded(page) {
@@ -291,9 +268,9 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       expect(lightColors.headerBg).toBe('rgb(255, 255, 255)');
       expect(contrastRatio(parseCssRgb(lightColors.fg), parseCssRgb(lightColors.bg))).toBeGreaterThanOrEqual(4.5);
 
-      // Explicit dark theme via Display Settings -> verify CSS space-toggle colors & search contrast
-      const displayBar = await openDisplaySettings(page);
-      await displayBar.getByRole('button', { name: 'ダーク' }).click();
+      // Explicit dark theme via Settings modal (Display tab) -> verify CSS space-toggle colors & search contrast
+      const displayModal = await openSettingsModal(page, 'display');
+      await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ダーク', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
       const darkColors = await page.evaluate(() => {
         const el = document.querySelector('.cm-searchMatch.cm-searchMatch-selected');
@@ -323,11 +300,12 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       });
       expect(printColors.bodyBg).toBe('rgb(255, 255, 255)');
       expect(printColors.bodyColor).toBe('rgb(0, 0, 0)');
-      expect(printColors.successColor).toBe('rgb(27, 110, 53)');
+      // M78 print.css resets --tt-ok-text to print-safe high-contrast #14532d
+      expect(printColors.successColor).toBe('rgb(20, 83, 45)');
       await page.emulateMedia({ media: 'screen' });
 
       // OS dark preference with system theme -> must activate dark tokens identically to explicit dark
-      await displayBar.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: '自動' }).click();
+      await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: '自動', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'system');
       await page.emulateMedia({ colorScheme: 'dark' });
       const osDarkBodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
@@ -335,7 +313,7 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       await page.emulateMedia({ colorScheme: 'light' });
       const osLightBodyBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
       expect(osLightBodyBg).toBe('rgb(246, 247, 249)');
-      await closeDisplaySettings(page);
+      await closeSettingsModal(page);
 
       // prefers-reduced-motion: reduce suppresses global transition durations
       await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -401,8 +379,8 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       const sampleBody = '　ＡＢＣ `ＡＢＣ` https://example.com/ＡＢＣ\n```\nＡＢＣ\n```';
       await setEditorBody(page, sampleBody);
 
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '拡張機能' }).click();
-      const extPanel = page.locator('.tt-ext-panel');
+      const extModal = await openSettingsModal(page, 'extensions');
+      const extPanel = extModal.locator('.tt-ext-panel');
       await expect(extPanel).toBeVisible();
       const transformCard = extPanel.locator('.tt-ext-card', { hasText: '行のソート' });
       const enableCheckbox = transformCard.locator('input[type="checkbox"]');
@@ -411,15 +389,14 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       }
       await transformCard.getByRole('button', { name: '全角英数を半角へ統一' }).click();
       await expect(page.locator('.tt-toast')).toContainText('3 文字変換', { timeout: 10_000 });
-      await extPanel.getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       const transformed = await getEditorBody(page);
       expect(transformed).toBe('　ABC `ＡＢＣ` https://example.com/ＡＢＣ\n```\nＡＢＣ\n```');
 
       // -----------------------------------------------------------------------
       // 8. Shortcut individual reset conflict guard & Reset-All inline confirmation (M63 Phase 2)
       // -----------------------------------------------------------------------
-      await page.locator('.tt-header').getByRole('button', { name: 'ショートカット' }).click();
-      const scModal = page.locator('.tt-shortcuts-modal');
+      const scModal = await openSettingsModal(page, 'shortcuts');
       await expect(scModal).toBeVisible();
       await scModal.locator('.tt-shortcuts-edit-toggle').click();
 
@@ -454,7 +431,7 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       await expect(scModal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
       await expect(boldRow).toContainText('Ctrl+B');
       await expect(italicRow).toContainText('Ctrl+I');
-      await scModal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
 
       // Save docTree1 cleanly before checking mobile target sizes
       await saveDocumentViaUi(page);
@@ -536,9 +513,8 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       expect(mobileFoldGutterBox.width).toBeGreaterThanOrEqual(24);
 
       // Start macro recording via toolbar overflow menu
-      const moreBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' });
-      await moreBtn.click();
-      await page.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: 'マクロ録画開始' }).click();
+      const moreMenu = await openToolbarMoreMenu(page);
+      await moreMenu.getByRole('button', { name: 'マクロ録画開始' }).click();
       const stopBtn = page.locator('.tt-macro-rec-stop-btn');
       await expect(stopBtn).toBeVisible({ timeout: 10_000 });
       const stopBox = await stopBtn.boundingBox();

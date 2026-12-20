@@ -10,12 +10,11 @@
 
 ## 現在地
 
-M0〜M77（全 78 件）完了済み。次は **M78（全体リファクタリング Phase D：UI 仕様全面合理化＋CSS 密度トークン／`@layer`＋JS／IndexedDB 境界刷新）** に着手します。
+M0〜M78（全 79 件）完了済み。次は **M79（全体リファクタリング Phase E：クライアント Haskell 状態モデル・モジュール／I18n 刷新＆JS 疑似クリック廃止）** に着手します。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
-| M0〜M77 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・印刷・執筆統計・ライブアウトライン・縦書き・クイックスイッチャー・ピン留め／フォルダツリー・バックアップ／ZIP・保存前差分／Side-by-Side・マルチ端末同期・配信最適化／CI・FTS5・一括操作／テンプレート・リビジョン／ドラフト／3-way マージ・拡張 v2・モバイル／テーマ／i18n・アカウント／公開共有・セルフホスト／実 CGI・文書ダイレクト起動高速化・全体リファクタリング設計（M74）・Phase A P0 修正（M75）・Phase B 共通層＆拡張 v3 刷新（M76）・Phase C サーバ基盤／新世代 DB（案 B FTS5・Unix μs）／API 契約＆CGI 最適化（M77）（全 78 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
-| M78 | 全体リファクタリング Phase D：UI 仕様全面合理化＋CSS 密度トークン／`@layer`＋JS／IndexedDB 境界刷新（10 件） | 進行中 (Phase 1〜2 完了) | — |
+| M0〜M78 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・印刷・執筆統計・ライブアウトライン・縦書き・クイックスイッチャー・ピン留め／フォルダツリー・バックアップ／ZIP・保存前差分／Side-by-Side・マルチ端末同期・配信最適化／CI・FTS5・一括操作／テンプレート・リビジョン／ドラフト／3-way マージ・拡張 v2・モバイル／テーマ／i18n・アカウント／公開共有・セルフホスト／実 CGI・文書ダイレクト起動高速化・全体リファクタリング設計（M74）・Phase A P0 修正（M75）・Phase B 共通層＆拡張 v3 刷新（M76）・Phase C サーバ基盤／新世代 DB／API 契約＆CGI 最適化（M77）・Phase D UI 全面合理化＋CSS `@layer`／密度トークン＋JS／IDB v9 刷新（M78）（全 79 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
 | M79 | 全体リファクタリング Phase E：クライアント Haskell 状態モデル・モジュール／I18n 刷新＆JS 疑似クリック廃止（9 件） | 未着手 | — |
 | M80 | 全体リファクタリング Phase F：API 名前空間刷新（過渡期エイリアス併置）・カーソルページネーション・横断命名／粒度仕上げ（4 件） | 未着手 | — |
 
@@ -25,10 +24,10 @@ M0〜M77（全 78 件）完了済み。次は **M78（全体リファクタリ�
 
 ## 次のタスク
 
-**M78: 全体リファクタリング Phase D（UI 仕様合理化＋CSS 密度トークン／`@layer`＋JS／IndexedDB 境界刷新）**
+**M79: 全体リファクタリング Phase E（クライアント Haskell 状態モデル・モジュール／I18n 刷新＆JS 疑似クリック廃止）**
 
-- [x] **Phase 1**: CSS アーキテクチャ刷新（`RF-WEB-01` `data-effective-density="standard|compact"`＋密度トークンで二重コピペ撤廃、`RF-WEB-02` `@layer` 導入・責務別ファイル再編・3 ブレークポイント統一・`z-index` トークン化・独立 `print.css`・`build-assets.mjs`／`lint-static.py` 同期）
-- [x] **Phase 2**: JS・IndexedDB・設定ストレージ境界刷新（`RF-WEB-04` 残り `offline-store.js` 5 分割・`ui-bridge.js` 分離・ライフサイクル調停・`globalThis.__tamatsuzura`／`bridge/constants.js` 集約、`RF-WEB-05` IDB v9 分離＆`oldVersion` 段階移行、`RF-WEB-06` FFI エンベロープ／ショートカット統一＆ZIP 遅延 `import()`、`RF-UI-05` `SyncedDisplayPrefs`／`DeviceLayoutPrefs` 分離＆互換吸収）
-- [ ] **Phase 3**: UI 仕様全面合理化・E2E・ドキュメント同期・完了アーカイブ（`RF-UI-01` 単一タブ統合設定モーダル、`RF-UI-02` ランチャー／ツールバー／入出力／マクロ再生整理、`RF-UI-03` 共通文書インスペクタドロワー、`RF-UI-04` 残り単一 DOM モバイル下部バー＆`<datalist>` 置換）
+- [ ] **Phase 1**: レイヤリング健全化・アクション圧縮・DI 境界＆IDB エンベロープ（`RF-CLH-01` `View/*` の `Client.App` 依存全廃、`RF-CLH-05` 全サブアクション化・単一 `classifyAction` 統合・世代／ハンドル `newtype`・`ActiveBatchJob` 化＆復元重複撤去、`RF-CLH-09` 直接 `Ffi.*` 15 箇所の `ClientEnv` 収容・`guardAuthResponse` 統一・IDB 大容量本文エンベロープ分離）
+- [ ] **Phase 2**: 状態モデル全面刷新＆JS 疑似クリック廃止（`RF-CLH-02` `DeviceState`＋`SessionState` 階層化＆440 行リセット重複撤去、`RF-CLH-03` `ActiveModal` / `ConfirmDialog` / `ActiveMenu` 単一 ADT 化、`RF-CLH-04` `AsyncData` / `ActiveEditor` / `ActiveSaveOp` / `LruCache` / `SyncLockState` / `SecretText` 導入、`RF-WEB-03` JS DOM スクレイピング＋疑似 `.click()`・二重 rAF 廃止＆正規化キーイベント通知）
+- [ ] **Phase 3**: 巨大モジュール・I18n 分割・検証・完了アーカイブ（`RF-CLH-06` `OfflineSync`/`Markdown`/`View.Modals`/`Update.Core`/`State.Helpers`/`Logic` 分割＆共通 View 部品抽出、`RF-CLH-08` `I18n.hs` ドメイン分割・`LocaleFormatter` 化・静的 `MisoString` 化実測適用）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

@@ -68,12 +68,14 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , EditorViewMode(..)
     , FilterState(..)
+    , InspectorTab(..)
     , MergeSession(..)
     , MetadataChoice(..)
     , MetadataField(..)
     , MobilePane(..)
     , PendingNavigation(..)
     , RevisionHistoryState(..)
+    , SettingsTab(..)
     , applyAuthSessionChecked
     , applyAuthSubmitted
     , applyDocumentCreated
@@ -88,7 +90,6 @@ import           TamaTsuzura.Client.App
     , currentAuthSession
     , currentUserId
     , defaultFilterState
-    , VersionInfoModalState(..)
     , statusNoticeMessage
     , draftFromDocument
     , editorDraftFromStored
@@ -795,9 +796,9 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse (clampNonNegativeInt 2)))))
                     _ -> pure (Left ("unexpected: " <> req.url))
 
-            -- 1. Open modal and verify HTML renders account settings dialog
+            -- 1. Open modal and verify HTML renders account settings tab inside unified Settings modal
             (sOpen, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) authBase
-            sOpen.accountSettings.accountModalOpen `shouldBe` True
+            sOpen.settingsModalTab `shouldBe` Just SettingsTabAccount
             sOpen.accountSettings.accountDisplayNameInput `shouldBe` "アリス"
             let modalHtml :: Text
                 modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOpen (viewClient jaMessages sOpen)))
@@ -894,10 +895,10 @@ spec = do
             let sBusy :: ClientState
                 sBusy = sTyped { accountSettings = sTyped.accountSettings { isSavingProfile = True } }
             (sStillOpen, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sBusy
-            sStillOpen.accountSettings.accountModalOpen `shouldBe` True
+            sStillOpen.settingsModalTab `shouldBe` Just SettingsTabAccount
 
             (sClosed, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sTyped
-            sClosed.accountSettings.accountModalOpen `shouldBe` False
+            sClosed.settingsModalTab `shouldBe` Nothing
             sClosed.accountSettings.currentPasswordInput `shouldBe` ""
 
             -- True session-expired 401 (field = Nothing) on PUT /api/auth/password logs out
@@ -1917,8 +1918,8 @@ spec = do
             t2 <- expectRight (mkTag "haskell")
             let tagState :: ClientState
                 tagState = cleanDocState
-                    { metadataPanelOpen = True
-                    , availableTags     = [t1, t2]
+                    { inspectorTab  = Just InspectorOrganize
+                    , availableTags = [t1, t2]
                     , draft             = withDraftTags "work, " (draftFromDocument docA)
                     }
                 tagHtml :: Text
@@ -2350,7 +2351,7 @@ spec = do
             -- ToggleRevisionHistory and SoftDeleteDocument (non-local) remain blocked while NetworkOffline
             writeIORef reqRef []
             (sOffAcc, _) <- runActionQueue env0 [AccountSettingsAct ToggleAccountSettings] sAuthOffline
-            sOffAcc.accountSettings.accountModalOpen `shouldBe` True
+            sOffAcc.settingsModalTab `shouldBe` Just SettingsTabAccount
             readIORef reqRef >>= (`shouldBe` [])
             (sNoHist, _) <- runActionQueue env0 [RevisionDiffAct ToggleRevisionHistory] sAuthOffline
             sNoHist.revisionHistory.isHistoryOpen `shouldBe` False
@@ -3502,7 +3503,7 @@ spec = do
             -- 6. Session expiration resets account settings modal and all visibility flags
             let stSessionExpired :: ClientState
                 stSessionExpired = applySessionExpired jaMessages stOpen
-            stSessionExpired.accountSettings.accountModalOpen `shouldBe` False
+            stSessionExpired.settingsModalTab `shouldBe` Nothing
             stSessionExpired.accountSettings.showCurrentPassword `shouldBe` False
             stSessionExpired.accountSettings.showNewPassword `shouldBe` False
             stSessionExpired.accountSettings.showNewPasswordConfirm `shouldBe` False
@@ -3559,9 +3560,9 @@ spec = do
             -- Account settings modal: 3 independent fields with distinct ids, labels, and aria-labels
             let accShown :: ClientState
                 accShown = authBase
-                    { accountSettings = emptyAccountSettingsState
-                        { accountModalOpen = True
-                        , showNewPassword  = True
+                    { settingsModalTab = Just SettingsTabAccount
+                    , accountSettings  = emptyAccountSettingsState
+                        { showNewPassword = True
                         }
                     }
                 htmlAcc :: Text
@@ -3603,9 +3604,9 @@ spec = do
 
                 busyAcc :: ClientState
                 busyAcc = authBase
-                    { accountSettings = emptyAccountSettingsState
-                        { accountModalOpen   = True
-                        , isChangingPassword = True
+                    { settingsModalTab = Just SettingsTabAccount
+                    , accountSettings  = emptyAccountSettingsState
+                        { isChangingPassword = True
                         }
                     }
                 htmlBusyAcc :: Text
@@ -3781,7 +3782,7 @@ spec = do
 
             -- 1. Opening Account Settings fetches storage usage + local cache usage and renders 80% warning + revision limit
             (stOpened, _) <- runActionQueue env [AccountSettingsAct ToggleAccountSettings] seededState
-            stOpened.accountSettings.accountModalOpen `shouldBe` True
+            stOpened.settingsModalTab `shouldBe` Just SettingsTabAccount
             stOpened.accountSettings.storageUsage `shouldBe` Just usage85
             stOpened.accountSettings.localCacheUsage `shouldBe` Just mockLocalUsage
             let modalHtmlJa :: Text
@@ -3965,7 +3966,7 @@ spec = do
             -- 5. Offline cached user can open Account Settings in read-only mode (0 HTTP calls, reads local cache, blocks mutations);
             -- isLoggingOut blocks opening Account Settings
             (stBlockedLogout, _) <- runActionQueue env [AccountSettingsAct ToggleAccountSettings] (authBase { isLoggingOut = True })
-            stBlockedLogout.accountSettings.accountModalOpen `shouldBe` False
+            stBlockedLogout.settingsModalTab `shouldBe` Nothing
             writeIORef reqRef []
             let offlineCachedSt :: ClientState
                 offlineCachedSt = authBase
@@ -3984,7 +3985,7 @@ spec = do
                 , AccountSettingsAct RequestDeleteAccount
                 ]
                 offlineCachedSt
-            stOfflineOpen.accountSettings.accountModalOpen `shouldBe` True
+            stOfflineOpen.settingsModalTab `shouldBe` Just SettingsTabAccount
             stOfflineOpen.accountSettings.localCacheUsage `shouldBe` Just mockLocal
             stOfflineOpen.accountSettings.confirmRevokeOthers `shouldBe` False
             stOfflineOpen.accountSettings.confirmRevokeAll `shouldBe` False
@@ -4305,14 +4306,15 @@ spec = do
             vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-preview-vertical"
             vertHtml `shouldSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
 
-            -- 3b. Public display settings bar shows reader-only settings (no version-info / auth sync buttons) and blocks OpenVersionInfoModal
+            -- 3b. Public display settings modal shows reader-only settings (no version-info / auth sync tabs or buttons) and blocks OpenVersionInfoModal
             (stPubDisp, _) <- runActionQueue baseEnv [ToggleDisplaySettings, VersionInfoAct OpenVersionInfoModal] stVert
-            stPubDisp.versionInfo.modalOpen `shouldBe` False
+            stPubDisp.settingsModalTab `shouldBe` Just SettingsTabDisplay
             let pubDispHtml :: Text
                 pubDispHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPubDisp (viewClient jaMessages stPubDisp)))
-            pubDispHtml `shouldSatisfy` Txt.isInfixOf "tt-public-display-settings-bar"
+            pubDispHtml `shouldSatisfy` Txt.isInfixOf "tt-settings-display-public"
             pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-version-trigger-btn")
-            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-display-sync-group")
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-settings-sync-shortcut")
+            pubDispHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-sync-display-on")
 
             -- 3c. PopState from an authenticated dirty document to /shared/<invalid> prompts confirmation instead of entering immediately,
             --     and entering /shared/<tok> clears selectedDocument and blocks workspace shortcuts/palette

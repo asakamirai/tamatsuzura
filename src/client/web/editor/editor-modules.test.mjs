@@ -506,6 +506,30 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       ctx.dispatchCommand(JSON.stringify({ type: "focus" }));
       flushRafs();
       assert.equal(editorFocused, 1);
+
+      // 5. M78 Phase 3: focusCommandPaletteInput cancels stale rAF via sequence counter and
+      //    never steals focus while document.activeElement is inside .tt-palette-tabs
+      setBridge("modalFocus", {
+        isTouchTextFocusSuppressed: () => false,
+        isLastInteractionTouch: () => false,
+      });
+      focused = false;
+      const uiBridge = getBridge("ui");
+      // Queue a first focus request, then suppress on the next call (simulating ArrowLeft tab switch)
+      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+      uiBridge.suppressNextPaletteInputFocus = true;
+      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+      flushRafs();
+      assert.equal(focused, false);
+
+      // Even without suppressNextPaletteInputFocus, if focus is already inside .tt-palette-tabs, keep it there
+      globalThis.document.activeElement = {
+        closest: (sel) => (sel === ".tt-palette-tabs" ? {} : null),
+      };
+      ctx.dispatchCommand(JSON.stringify({ type: "focusCommandPaletteInput" }));
+      flushRafs();
+      assert.equal(focused, false);
+      globalThis.document.activeElement = null;
     } finally {
       if (prevDoc) {
         Object.defineProperty(globalThis, "document", prevDoc);

@@ -1,6 +1,140 @@
 /* Document context panels: live outline, organize/metadata suggestion chips, backlinks, extensions manager, and prose lint diagnostics. */
 
 @layer components {
+  /* Unified Document Inspector Drawer (M78 RF-UI-03) */
+  .tt-inspector-drawer {
+    display: flex;
+    flex-direction: column;
+    flex: 0 0 288px;
+    width: 288px;
+    min-width: 0;
+    min-height: 0;
+    background: var(--tt-surface-subtle);
+    border-right: 1px solid var(--tt-border);
+    overflow: hidden;
+  }
+
+  .tt-inspector-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.25rem;
+    padding: 0.32rem 0.45rem;
+    border-bottom: 1px solid var(--tt-border);
+    background: var(--tt-surface);
+    flex-shrink: 0;
+  }
+
+  .tt-inspector-tabs {
+    display: flex;
+    align-items: center;
+    gap: 0.18rem;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .tt-inspector-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .tt-inspector-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.24rem;
+    min-height: 30px;
+    padding: 0.18rem 0.48rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--tt-muted);
+    font: inherit;
+    font-size: 0.76rem;
+    font-weight: 600;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .tt-inspector-tab-btn:hover {
+    color: var(--tt-text);
+    background: var(--tt-surface-muted);
+  }
+
+  .tt-inspector-tab-btn:focus-visible {
+    outline: 2px solid var(--tt-focus-ring);
+    outline-offset: -1px;
+  }
+
+  .tt-inspector-tab-btn-active {
+    background: var(--tt-primary-soft);
+    border-color: var(--tt-primary-border);
+    color: var(--tt-primary-text);
+    font-weight: 700;
+  }
+
+  .tt-inspector-tab-badge,
+  .tt-inspector-diag-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.15rem;
+    padding: 0.02rem 0.32rem;
+    border-radius: 999px;
+    background: var(--tt-surface-muted);
+    color: var(--tt-text);
+    font-size: 0.68rem;
+    font-weight: 700;
+    line-height: 1.25;
+  }
+
+  .tt-inspector-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 0.45rem;
+  }
+
+  .tt-inspector-body .tt-outline-panel-embedded {
+    width: 100%;
+    flex: 1 1 auto;
+    border-right: none;
+    border-bottom: none;
+    background: transparent;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .tt-inspector-body .tt-metadata-panel {
+    grid-template-columns: 1fr;
+    padding: 0.15rem;
+    border: none;
+    background: transparent;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .tt-inspector-body .tt-lint-panel {
+    padding: 0.15rem;
+    border-bottom: none;
+    background: transparent;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .tt-settings-ext-tab.tt-ext-panel {
+    min-height: 0;
+    background: transparent;
+    overflow: visible;
+  }
+
+  .tt-settings-ext-tab .tt-ext-panel-body {
+    padding: 0;
+    background: transparent;
+    overflow: visible;
+  }
+
   .tt-metadata-panel {
     display: grid;
     grid-template-columns: 1fr;
@@ -382,48 +516,6 @@
     overflow: hidden;
   }
 
-  .tt-outline-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.35rem;
-    padding: 0.42rem 0.6rem;
-    border-bottom: 1px solid var(--tt-border);
-    background: var(--tt-surface);
-    flex-shrink: 0;
-  }
-
-  .tt-outline-title-wrap {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.35rem;
-    min-width: 0;
-  }
-
-  .tt-outline-title {
-    margin: 0;
-    font-size: 0.8rem;
-    font-weight: 700;
-    color: var(--tt-text);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .tt-outline-count {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 1.35rem;
-    padding: 0.05rem 0.35rem;
-    border-radius: 999px;
-    background: var(--tt-surface-muted);
-    color: var(--tt-surface-muted-text);
-    font-size: 0.7rem;
-    font-weight: 600;
-    font-variant-numeric: tabular-nums;
-  }
-
   .tt-outline-close-btn {
     flex-shrink: 0;
     min-width: 28px;
@@ -673,6 +765,10 @@
       align-items: start;
     }
 
+    .tt-inspector-body .tt-metadata-panel {
+      grid-template-columns: 1fr;
+    }
+
     .tt-ext-panel {
       min-height: 0;
     }
@@ -732,6 +828,14 @@
   }
 
   @media (max-width: 899px) {
+    .tt-inspector-drawer {
+      width: 100%;
+      flex: 0 0 auto;
+      max-height: min(44dvh, 280px);
+      border-right: none;
+      border-bottom: 1px solid var(--tt-border);
+    }
+
     .tt-outline-panel {
       width: 100%;
       flex: 0 0 auto;
@@ -739,10 +843,28 @@
       border-right: none;
       border-bottom: 1px solid var(--tt-border);
     }
+
+    .tt-inspector-body .tt-outline-panel-embedded {
+      max-height: none;
+      border-bottom: none;
+    }
   }
 }
 
 @layer density {
+  :root[data-effective-density="compact"] .tt-inspector-header {
+    padding: 0.22rem 0.38rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-inspector-tab-btn {
+    min-height: 26px;
+    padding: 0.12rem 0.4rem;
+    font-size: 0.72rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-inspector-body {
+    padding: 0.35rem;
+  }
   :root[data-effective-density="compact"] .tt-suggestion-list {
     gap: 0.25rem;
     max-height: 4.6rem;
@@ -891,10 +1013,6 @@
       padding-top: 0.45rem;
       padding-bottom: 0.45rem;
     }
-  }
-
-  :root[data-effective-density="compact"] .tt-outline-header {
-    padding: 0.25rem 0.45rem;
   }
 
   :root[data-effective-density="compact"] .tt-outline-close-btn {

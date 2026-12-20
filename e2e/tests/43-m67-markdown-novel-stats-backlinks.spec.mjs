@@ -2,53 +2,22 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openAdvancedDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-    if (await menuBtn.isVisible().catch(() => false)) {
-      await menuBtn.click();
-    }
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await bar.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  const advancedSection = bar.locator('.tt-display-advanced-section');
-  if (!(await advancedSection.isVisible().catch(() => false))) {
-    await bar.locator('.tt-display-advanced-toggle-btn').click();
-    await advancedSection.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  return bar;
-}
-
-async function closeDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function openExportModal(page) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '形式変換出力' });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-  } else {
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-    await page.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '形式変換出力' }).click();
-  }
+  const moreMenu = await openToolbarMoreMenu(page);
+  await moreMenu.locator('.tt-toolbar-export-btn').click();
   await expect(page.locator('.tt-export-modal')).toBeVisible({ timeout: 10_000 });
 }
 
@@ -135,9 +104,10 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await expect(page.locator('.tt-preview-pane ruby.tt-md-ruby')).toBeVisible();
       await expect(page.locator('.tt-preview-pane .tt-md-bouten')).toBeVisible();
 
-      // Switch to vertical writing and enable vertical paragraph indent
-      const dispBar = await openAdvancedDisplaySettings(page);
-      await dispBar.getByRole('button', { name: '縦書き', exact: true }).click();
+      // Switch to vertical writing via Settings modal (Display tab)
+      const dispModal = await openSettingsModal(page, 'display');
+      await dispModal.getByRole('button', { name: '縦書き', exact: true }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-md-preview-vertical')).toBeVisible({ timeout: 10_000 });
       // Fullwidth ！？ and single-digit 1 are wrapped in .tt-md-tcy in vertical preview
       await expect(page.locator('.tt-preview-pane .tt-md-tcy', { hasText: '！？' })).toBeVisible();
@@ -151,8 +121,9 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       ).toBeVisible();
 
       // Reset writing direction back to horizontal for subsequent checks
-      await dispBar.getByRole('button', { name: '横書き', exact: true }).click();
-      await closeDisplaySettings(page);
+      const dispModalReset = await openSettingsModal(page, 'display');
+      await dispModalReset.getByRole('button', { name: '横書き', exact: true }).click();
+      await closeSettingsModal(page);
 
       // ------------------------------------------------------------------
       // 2. Phase 1: Extended Markdown (frontmatter, callout, footnote, [TOC], code highlight, direct task toggle)
@@ -257,22 +228,27 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await saveDocumentViaUi(page);
 
       // ------------------------------------------------------------------
-      // 4. Phase 3: Outline section char counts, prose writing stats & reading speed persistence
+      // 4. Phase 3: Outline section char counts (Document Inspector), prose writing stats & reading speed persistence (Settings -> Display)
       // ------------------------------------------------------------------
-      await page.locator('.tt-outline-toggle-btn').click();
-      await expect(page.locator('.tt-outline-panel')).toBeVisible({ timeout: 10_000 });
-      const outlineCounts = page.locator('.tt-outline-item-chars');
+      const outlineInspector = await openInspectorTab(page, 'outline');
+      await expect(outlineInspector.locator('.tt-outline-panel')).toBeVisible({ timeout: 10_000 });
+      const outlineCounts = outlineInspector.locator('.tt-outline-item-chars');
       await expect(outlineCounts.first()).toBeVisible();
       expect(await outlineCounts.count()).toBeGreaterThanOrEqual(2);
-      await page.locator('.tt-outline-toggle-btn').click();
+      await closeInspector(page);
+
+      // Reading speed CPM lives in Settings -> Display tab (M78 RF-UI-01)
+      const speedModal = await openSettingsModal(page, 'display');
+      await expect(speedModal.locator('.tt-display-reading-speed-group')).toBeVisible();
+      await speedModal.locator('.tt-display-reading-speed-group .tt-stats-speed-btn[data-reading-speed="800"]').click();
+      await closeSettingsModal(page);
 
       await page.locator('.tt-stats-trigger-btn').click();
       const statsPop = page.locator('#tt-stats-popover');
       await expect(statsPop).toBeVisible();
       await expect(statsPop.locator('.tt-stats-row-kanji')).toBeVisible();
       await expect(statsPop.locator('.tt-stats-row-dialogue')).toBeVisible();
-      await expect(statsPop.locator('.tt-stats-speed-row')).toBeVisible();
-      await statsPop.locator('.tt-stats-speed-btn', { hasText: '800' }).click();
+      await expect(statsPop.locator('.tt-stats-speed-row')).toHaveCount(0);
       await expect(statsPop).toContainText('800字/分');
       await statsPop.locator('.tt-stats-close-btn').click();
 
@@ -311,8 +287,10 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 20_000 });
       await page.locator('.tt-stats-trigger-btn').click();
       await expect(page.locator('#tt-stats-popover')).toContainText('800字/分');
-      await page.locator('#tt-stats-popover .tt-stats-speed-btn', { hasText: '500' }).click();
       await page.locator('#tt-stats-popover .tt-stats-close-btn').click();
+      const speedResetModal = await openSettingsModal(page, 'display');
+      await speedResetModal.locator('.tt-display-reading-speed-group .tt-stats-speed-btn[data-reading-speed="500"]').click();
+      await closeSettingsModal(page);
 
       await openExportModal(page);
       await expect(page.locator('.tt-export-modal select.tt-select').first()).toHaveValue('narou');
@@ -341,9 +319,9 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await wikiLinkAnchor.click();
       await expect(page.locator('.tt-title-input')).toHaveValue(targetTitle, { timeout: 15_000 });
 
-      // Open Metadata panel -> Backlinks section lists mdTitle
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
-      const backlinksSec = page.locator('.tt-backlinks-section');
+      // Open Document Inspector -> Organize & Links tab -> Backlinks section lists mdTitle
+      const organizeInspector = await openInspectorTab(page, 'organize');
+      const backlinksSec = organizeInspector.locator('.tt-backlinks-section');
       await expect(backlinksSec).toBeVisible({ timeout: 10_000 });
       const backlinkBtn = backlinksSec.locator('.tt-backlinks-item-btn', { hasText: mdTitle });
       await expect(backlinkBtn).toBeVisible({ timeout: 15_000 });
@@ -374,13 +352,8 @@ test.describe('MT-87..MT-89: PlainText Preview, Extended Markdown, Vertical Nove
       await loginOrRegisterShared(mPage, api, 'm67');
       await mPage.locator(`.tt-doc-select-btn[href$="/documents/${targetDoc.id}"]`).click();
       await expect(mPage.locator('.tt-title-input')).toHaveValue(targetTitle, { timeout: 15_000 });
-      const mobileMoreBtn = mPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' });
-      if (await mobileMoreBtn.isVisible().catch(() => false)) {
-        await mobileMoreBtn.click();
-        await mPage.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '整理' }).click();
-      } else {
-        await mPage.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
-      }
+      const mMoreMenu = await openToolbarMoreMenu(mPage);
+      await mMoreMenu.locator('.tt-metadata-toggle-btn').click();
       await expect(mPage.locator('.tt-backlinks-section .tt-backlinks-item-btn')).toBeVisible({ timeout: 15_000 });
       const mobileOverflow = await mPage.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
       expect(mobileOverflow).toBeLessThanOrEqual(2);

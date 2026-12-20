@@ -37,8 +37,7 @@ import           TamaTsuzura.Client.Api
     , mkHttpResponse
     )
 import           TamaTsuzura.Client.App
-    ( AccountSettingsState(..)
-    , AuthState(..)
+    ( AuthState(..)
     , BackupZipModalState(..)
     , ClientAction(..)
     , ClientEnv(..)
@@ -46,12 +45,14 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , EditorViewMode(..)
     , FilterState(..)
+    , InspectorTab(..)
     , MobilePane(..)
     , NoticePersistence(..)
     , NoticeTimerClient(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , SettingsTab(..)
     , MacroUiState(..)
     , StatusNotice(..)
     , applyDocumentCreated
@@ -88,7 +89,6 @@ import           TamaTsuzura.Client.App
     , PrefsSyncState(..)
     , RoutingState(..)
     , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
     , ExportModalAction(..)
     , MacroAction(..)
     , BackupZipAction(..)
@@ -624,12 +624,12 @@ spec = do
             shouldAutoFocusEditorOnOpen (baseState { hasCoarsePointer = True }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { selectedDocument = Just (withDocDeletedAt (Just sampleUtcTime) shortBodyDoc) }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { editorViewMode = ModePreview }) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (baseState { extRuntime = baseState.extRuntime { extensionsPanelOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { settingsModalTab = Just SettingsTabExtensions }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { revisionHistory = baseState.revisionHistory { isHistoryOpen = True } }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { searchPanel = baseState.searchPanel { isOpen = True } }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { quickPalette = baseState.quickPalette { commandPaletteOpen = True } }) `shouldBe` False
             shouldAutoFocusEditorOnOpen (baseState { exportModalOpen = True }) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (baseState { accountSettings = baseState.accountSettings { accountModalOpen = True } }) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (baseState { settingsModalTab = Just SettingsTabAccount }) `shouldBe` False
 
         it "waits for CursorPositionsLoaded before opening initial deep-link document and restores saved cursor/scroll" $ do
             sessionAlice <- mkSampleAuthSession "user-alice-boot" "alice_boot" Nothing
@@ -1675,8 +1675,8 @@ spec = do
             writeIORef savedDsRef []
             let stMdOpen :: ClientState
                 stMdOpen = (applyDocumentCreated jaMessages (Right mdDoc) stLoaded)
-                    { displaySettingsOpen = True
-                    , toolbarMenuOpen     = True
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , toolbarMenuOpen  = True
                     }
             (stInvOff, _) <- runActionQueue env [SetShowInvisibles False] stMdOpen
             stInvOff.displaySettings.synced.showInvisibles `shouldBe` False
@@ -1684,39 +1684,43 @@ spec = do
             map (\ ds -> ds.synced.showInvisibles) savedDs1 `shouldBe` [False]
             readIORef cmdsRef `shouldReturn` [CmdSetShowInvisibles False]
 
-            -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split and close overflow menu
+            -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split when Settings modal is closed and close overflow menu
+            let stMdClosed :: ClientState
+                stMdClosed = stInvOff { settingsModalTab = Nothing }
             writeIORef cmdsRef []
-            (stFolded, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stInvOff
+            (stFolded, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stMdClosed
             stFolded.toolbarMenuOpen `shouldBe` False
             readIORef cmdsRef `shouldReturn` [CmdFoldAll, CmdUnfoldAll]
 
-            -- Guarded in Preview mode, History/Extensions panels, narrow PaneList, no-doc, and PlainText documents
+            -- Guarded in Preview mode, History/Settings modals, narrow PaneList, no-doc, and PlainText documents
             writeIORef cmdsRef []
-            (stPrev, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] (stInvOff { editorViewMode = ModePreview })
+            (stPrev, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] (stMdClosed { editorViewMode = ModePreview })
             stPrev.toolbarMenuOpen `shouldBe` False
             readIORef cmdsRef `shouldReturn` []
 
             let stHistoryOpen :: ClientState
-                stHistoryOpen = stInvOff { revisionHistory = stInvOff.revisionHistory { isHistoryOpen = True } }
+                stHistoryOpen = stMdClosed { revisionHistory = stMdClosed.revisionHistory { isHistoryOpen = True } }
                 stExtOpen :: ClientState
-                stExtOpen = stInvOff { extRuntime = stInvOff.extRuntime { extensionsPanelOpen = True } }
+                stExtOpen = stMdClosed { settingsModalTab = Just SettingsTabExtensions }
                 stNarrowList :: ClientState
-                stNarrowList = stInvOff { isNarrowViewport = True, mobilePane = PaneList }
+                stNarrowList = stMdClosed { isNarrowViewport = True, mobilePane = PaneList }
             forM_ [stHistoryOpen, stExtOpen, stNarrowList, authBase] $ \ guardedSt -> do
                 writeIORef cmdsRef []
                 (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] guardedSt
                 readIORef cmdsRef `shouldReturn` []
 
             let stPlain :: ClientState
-                stPlain = applyDocumentCreated jaMessages (Right plainDoc) stInvOff
+                stPlain = applyDocumentCreated jaMessages (Right plainDoc) stMdClosed
             writeIORef cmdsRef []
             (_, _) <- runActionQueue env [FoldAllEditor, UnfoldAllEditor] stPlain
             readIORef cmdsRef `shouldReturn` []
 
-            -- 4. Rendered HTML includes invisible-char toggle in display bar and fold buttons only in Markdown Edit/Split
-            let mdHtml :: Text
-                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMdOpen (viewClient jaMessages stMdOpen)))
-            mdHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayInvisiblesLabel
+            -- 4. Rendered HTML includes invisible-char toggle in Settings modal and fold buttons only in Markdown Edit/Split
+            let settingsHtml :: Text
+                settingsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMdOpen (viewClient jaMessages stMdOpen)))
+                mdHtml :: Text
+                mdHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMdClosed (viewClient jaMessages stMdClosed)))
+            settingsHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayInvisiblesLabel
             mdHtml `shouldSatisfy` Txt.isInfixOf "tt-fold-all-btn"
             mdHtml `shouldSatisfy` Txt.isInfixOf "tt-unfold-all-btn"
             forM_ [stPlain, stPrev, stHistoryOpen, stExtOpen] $ \ hiddenSt -> do
@@ -1914,9 +1918,9 @@ spec = do
                     , headerMenuOpen  = True
                     }
 
-            -- 1. ToggleOutlinePanel opens panel, closes overflow menus, and caches headings
+            -- 1. ToggleOutlinePanel opens unified Inspector on Outline tab, closes overflow menus, and caches headings
             (stOpen, _) <- runActionQueue env [ToggleOutlinePanel] stMd
-            stOpen.outline.outlinePanelOpen `shouldBe` True
+            stOpen.inspectorTab `shouldBe` Just InspectorOutline
             stOpen.toolbarMenuOpen `shouldBe` False
             stOpen.headerMenuOpen `shouldBe` False
             stOpen.outline.hasCachedOutline `shouldBe` True
@@ -1986,11 +1990,11 @@ spec = do
 
             -- 7. Shortcut EvtBuiltinShortcut ScToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
             (stClosedByShortcut, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleOutline)] stOpen
-            stClosedByShortcut.outline.outlinePanelOpen `shouldBe` False
+            stClosedByShortcut.inspectorTab `shouldBe` Nothing
             (stReopened, _) <- runActionQueue env [EditorEventReceived (EvtBuiltinShortcut ScToggleOutline)] stClosedByShortcut
-            stReopened.outline.outlinePanelOpen `shouldBe` True
+            stReopened.inspectorTab `shouldBe` Just InspectorOutline
             (stClosed, _) <- runActionQueue env [CloseOutlinePanel] stReopened
-            stClosed.outline.outlinePanelOpen `shouldBe` False
+            stClosed.inspectorTab `shouldBe` Nothing
 
             -- 8. Guards block ToggleOutlinePanel and JumpToOutlineHeading for PlainText, History, Extensions, PaneList, unauthenticated
             let stPlain :: ClientState
@@ -1998,16 +2002,16 @@ spec = do
                 stHistory :: ClientState
                 stHistory = stMd { revisionHistory = stMd.revisionHistory { isHistoryOpen = True } }
                 stExt :: ClientState
-                stExt = stMd { extRuntime = stMd.extRuntime { extensionsPanelOpen = True } }
+                stExt = stMd { settingsModalTab = Just SettingsTabExtensions }
                 stNarrowList :: ClientState
                 stNarrowList = stMd { isNarrowViewport = True, mobilePane = PaneList }
             forM_ [stPlain, stHistory, stExt, stNarrowList, authBase] $ \ guardedSt -> do
                 writeIORef cmdsRef []
                 (stAfterToggle, _) <- runActionQueue env [ToggleOutlinePanel, JumpToOutlineHeading 1 "tt-md-h-x"] guardedSt
-                stAfterToggle.outline.outlinePanelOpen `shouldBe` False
+                stAfterToggle.inspectorTab `shouldBe` Nothing
                 readIORef cmdsRef `shouldReturn` []
 
-            -- 9. Empty Markdown document shows outline empty hint when open; PlainText omits outline UI
+            -- 9. Empty Markdown document shows outline empty hint when open; PlainText shows plain-text hint when explicitly opening Outline tab
             let emptyMdDoc :: Document
                 emptyMdDoc = withDocBody (DocumentBody "見出しなしの本文のみ") docBase
                 stEmptyMd :: ClientState
@@ -2019,8 +2023,11 @@ spec = do
             emptyHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.outlineEmptyHint
             let plainHtml :: Text
                 plainHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPlain (viewClient jaMessages stPlain)))
-            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-toggle-btn"
-            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-outline-panel"
+            plainHtml `shouldNotSatisfy` Txt.isInfixOf "tt-inspector-drawer"
+            (stPlainOutline, _) <- runActionQueue env [OpenInspectorTab InspectorOutline] stPlain
+            let plainOutlineHtml :: Text
+                plainOutlineHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPlainOutline (viewClient jaMessages stPlainOutline)))
+            plainOutlineHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.inspectorOutlinePlainTextHint
 
 
     describe "M48 Phase 1: Writing typography settings, editor options, and Zen mode" $ do
@@ -2116,23 +2123,16 @@ spec = do
                     (withDocBody (DocumentBody "プレーンテキスト本文") mdDoc)
                 stMd :: ClientState
                 stMd = (applyDocumentCreated jaMessages (Right mdDoc) authBase)
-                    { displaySettingsOpen = True
-                    , metadataPanelOpen   = True
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , inspectorTab     = Just InspectorOrganize
                     , writingStats = (applyDocumentCreated jaMessages (Right mdDoc) authBase).writingStats { statsPopoverOpen    = True }
-                    , toolbarMenuOpen     = True
+                    , toolbarMenuOpen  = True
                     }
 
-            -- 1. Advanced display section is collapsed by default, expands via ToggleDisplayAdvancedSettings, and resets on bar close
-            let collapsedHtml :: Text
-                collapsedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMd (viewClient jaMessages stMd)))
-            collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-toggle-btn"
-            collapsedHtml `shouldNotSatisfy` Txt.isInfixOf "tt-display-advanced-section"
-
-            (stAdvOpen, _) <- runActionQueue env [ToggleDisplayAdvancedSettings] stMd
-            stAdvOpen.displayAdvancedOpen `shouldBe` True
+            -- 1. Unified Settings Display tab renders all typography & editor controls directly without an extra Advanced sub-sheet
             let expandedHtml :: Text
-                expandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAdvOpen (viewClient jaMessages stAdvOpen)))
-            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-display-advanced-section"
+                expandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMd (viewClient jaMessages stMd)))
+            expandedHtml `shouldSatisfy` Txt.isInfixOf "tt-settings-modal"
             expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayFontFamilyLabel
             expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineHeightLabel
             expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayContentWidthLabel
@@ -2140,9 +2140,8 @@ spec = do
             expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayLineWrapLabel
             expandedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.displayTypewriterAria
 
-            (stBarClosed, _) <- runActionQueue env [ToggleDisplaySettings] stAdvOpen
-            stBarClosed.displaySettingsOpen `shouldBe` False
-            stBarClosed.displayAdvancedOpen `shouldBe` False
+            (stBarClosed, _) <- runActionQueue env [ToggleDisplaySettings] stMd
+            stBarClosed.settingsModalTab `shouldBe` Nothing
 
             -- 2. Typography & editor option setters persist DisplaySettings and dispatch CmdSetEditorOptions
             writeIORef cmdsRef []
@@ -2155,7 +2154,7 @@ spec = do
                 , SetLineWrapping False
                 , SetTypewriterScroll True
                 ]
-                stAdvOpen
+                stMd
             stCustomized.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
             stCustomized.displaySettings.synced.lineHeight `shouldBe` LineHeightRelaxed
             stCustomized.displaySettings.synced.contentWidth `shouldBe` ContentWidthReadable
@@ -2170,12 +2169,11 @@ spec = do
                 , CmdSetEditorOptions False False True
                 ]
 
-            -- 3. ToggleZenMode enters Zen mode, closes competing bars/popovers, renders tt-app-zen & exit button
+            -- 3. ToggleZenMode enters Zen mode, closes competing modals/inspector/popovers, renders tt-app-zen & exit button
             (stZen, _) <- runActionQueue env [ToggleZenMode] stCustomized
             stZen.zenModeActive `shouldBe` True
-            stZen.displaySettingsOpen `shouldBe` False
-            stZen.displayAdvancedOpen `shouldBe` False
-            stZen.metadataPanelOpen `shouldBe` False
+            stZen.settingsModalTab `shouldBe` Nothing
+            stZen.inspectorTab `shouldBe` Nothing
             stZen.writingStats.statsPopoverOpen `shouldBe` False
             stZen.toolbarMenuOpen `shouldBe` False
             let zenHtml :: Text
@@ -2318,8 +2316,7 @@ spec = do
             doc <- mkSampleDocument "doc-m48-p2" "分割ペイン検証"
             let stBase :: ClientState
                 stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
-                    { displaySettingsOpen = True
-                    , displayAdvancedOpen = True
+                    { settingsModalTab = Just SettingsTabDisplay
                     }
 
             -- 1. ToggleDesktopSidebar persists collapsed/expanded state and renders accessible header button + sidebar id
@@ -2592,9 +2589,8 @@ spec = do
                     }
                 st0 :: ClientState
                 st0 = (mkAuthenticatedStateFor sessionAlice)
-                    { displaySettingsOpen = True
-                    , displayAdvancedOpen = True
-                    , docViewModes        = Map.singleton docA.id ModeSplit
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , docViewModes     = Map.singleton docA.id ModeSplit
                     }
 
             -- UI renders the device-local remember toggle in advanced display settings
@@ -3714,7 +3710,7 @@ spec = do
             let stOpen :: ClientState
                 stOpen = (applyDocumentCreated jaMessages (Right doc) authBase)
                     { editorViewMode   = ModeEdit
-                    , outline = (applyDocumentCreated jaMessages (Right doc) authBase).outline { outlinePanelOpen = True }
+                    , inspectorTab     = Just InspectorOutline
                     , writingStats = (applyDocumentCreated jaMessages (Right doc) authBase).writingStats
                         { writingGoals     = Map.singleton doc.id 100
                         , statsPopoverOpen = False
@@ -3800,13 +3796,15 @@ spec = do
                     , filterState      = defaultFilterState { onlyPinned = True }
                     }
 
-            -- 1. Desktop wide & narrow ToolbarTop omit list bottom dock and keep top segmented tabs
+            -- 1. Desktop wide & narrow ToolbarTop omit tt-sidebar-bottom (single-DOM list tabs bar controlled by CSS)
             let htmlDesktop :: Text
                 htmlDesktop = renderHtml (mkListSt False ToolbarBottomRight)
                 htmlTop :: Text
                 htmlTop = renderHtml (mkListSt True ToolbarTop)
-            Txt.isInfixOf "tt-list-bottom-dock" htmlDesktop `shouldBe` False
-            Txt.isInfixOf "tt-list-bottom-dock" htmlTop `shouldBe` False
+            Txt.isInfixOf "tt-sidebar-bottom" htmlDesktop `shouldBe` False
+            Txt.isInfixOf "tt-sidebar-bottom" htmlTop `shouldBe` False
+            Txt.isInfixOf "tt-sidebar-tabs-bar" htmlDesktop `shouldBe` True
+            Txt.isInfixOf "tt-sidebar-tabs-bar" htmlTop `shouldBe` True
 
             -- 2. Narrow Bottom-Right & Bottom-Left render list bottom dock with handedness classes, active badge, and single tablist
             let stRight :: ClientState
@@ -3864,14 +3862,13 @@ spec = do
 
                 stEditableBottom :: ClientState
                 stEditableBottom = authBase
-                    { isNarrowViewport    = True
-                    , mobilePane          = PaneEditor
-                    , selectedDocument    = Just docMd
-                    , draft               = draftFromDocument docMd
-                    , toolbarMenuOpen     = True
-                    , displaySettingsOpen = True
-                    , displayAdvancedOpen = True
-                    , displaySettings     = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomRight } }
+                    { isNarrowViewport = True
+                    , mobilePane       = PaneEditor
+                    , selectedDocument = Just docMd
+                    , draft            = draftFromDocument docMd
+                    , toolbarMenuOpen  = True
+                    , settingsModalTab = Just SettingsTabDisplay
+                    , displaySettings  = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { mobileToolbarPosition = ToolbarBottomRight } }
                     }
                 htmlEditable :: Text
                 htmlEditable = renderHtml stEditableBottom
@@ -3894,14 +3891,13 @@ spec = do
             Txt.isInfixOf "表示・移動" htmlTrashed `shouldBe` True
             Txt.isInfixOf "文書操作" htmlTrashed `shouldBe` False
 
-            -- Mobile advanced display settings bottom sheet markup when displayAdvancedOpen = True
-            Txt.isInfixOf "tt-display-advanced-backdrop" htmlEditable `shouldBe` True
-            Txt.isInfixOf "tt-display-advanced-sheet-header" htmlEditable `shouldBe` True
-            Txt.isInfixOf "data-sheet-close=\"true\"" htmlEditable `shouldBe` True
-            Txt.isInfixOf "tt-display-advanced-body" htmlEditable `shouldBe` True
-            let htmlSheetClosed :: Text
-                htmlSheetClosed = renderHtml stEditableBottom { displayAdvancedOpen = False }
-            Txt.isInfixOf "tt-display-advanced-backdrop" htmlSheetClosed `shouldBe` False
+            -- Unified tabbed Settings modal markup replaces the legacy mobile advanced bottom sheet
+            Txt.isInfixOf "tt-settings-modal" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-settings-tabs" htmlEditable `shouldBe` True
+            Txt.isInfixOf "tt-display-advanced-backdrop" htmlEditable `shouldBe` False
+            let htmlModalClosed :: Text
+                htmlModalClosed = renderHtml stEditableBottom { settingsModalTab = Nothing }
+            Txt.isInfixOf "tt-settings-modal" htmlModalClosed `shouldBe` False
 
             -- Keyboard accessory Search & Preview inside .tt-md-helper-bar when expanded
             Txt.isInfixOf "tt-kb-search-btn" htmlEditable `shouldBe` True
@@ -3972,13 +3968,13 @@ spec = do
 
             writeIORef cmdRef []
             (stRepTouch, _) <- runActionQueue env [MacroAct (OpenMacroRepeatModal Nothing)] touchSt
-            stRepTouch.macroUiState.macroRepeatModalOpen `shouldBe` True
+            stRepTouch.macroUiState.macroManagerModalOpen `shouldBe` True
             cmdsTouchRep <- readIORef cmdRef
             elem CmdFocusMacroRepeatInput cmdsTouchRep `shouldBe` False
 
             writeIORef cmdRef []
             (stRepClosed, _) <- runActionQueue env [MacroAct CloseMacroRepeatModal] stRepTouch
-            stRepClosed.macroUiState.macroRepeatModalOpen `shouldBe` False
+            stRepClosed.macroUiState.macroManagerModalOpen `shouldBe` False
             cmdsTouchClose <- readIORef cmdRef
             elem CmdFocusFromModal cmdsTouchClose `shouldBe` False
             elem CmdFocus cmdsTouchClose `shouldBe` False
@@ -4072,9 +4068,9 @@ spec = do
                     (prefix : _ : _) -> snd (Txt.breakOnEnd "<button" prefix)
                     _                -> ""
                 htmlSepia :: Text
-                htmlSepia = renderHtml (authBase { displaySettingsOpen = True, displaySettings = sepiaXl })
+                htmlSepia = renderHtml (authBase { settingsModalTab = Just SettingsTabDisplay, displaySettings = sepiaXl })
                 htmlHc :: Text
-                htmlHc = renderHtml (authBase { displaySettingsOpen = True, displaySettings = hcXl })
+                htmlHc = renderHtml (authBase { settingsModalTab = Just SettingsTabDisplay, displaySettings = hcXl })
             Txt.isInfixOf "tt-display-theme-segmented" htmlSepia `shouldBe` True
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "tt-seg-btn-active"
@@ -4249,8 +4245,8 @@ spec = do
             authBase <- mkAuthenticatedState
             let enState :: ClientState
                 enState = (applyDocumentCreated enMessages (Right docWithFeatures) authBase)
-                    { displaySettingsOpen = True
-                    , editorViewMode      = ModeSplit
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , editorViewMode   = ModeSplit
                     , displaySettings     = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem, locale = LocaleEn } }
                     }
                 enHtml :: Text

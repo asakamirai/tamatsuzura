@@ -167,11 +167,9 @@ resetPreviewCacheState pc = emptyPreviewCacheState
     { previewDebounceSeq = pc.previewDebounceSeq + 1
     }
 
--- | ライブアウトラインパネルの開閉および見出しキャッシュ状態。
+-- | ライブアウトライン見出しのメモ化キャッシュ状態。開閉自体は 'ClientState.inspectorTab' が管理する (M78 RF-UI-03)。
 data OutlineState = OutlineState
-    { outlinePanelOpen        :: !Bool
-      -- ^ ライブアウトラインパネルを開いているか
-    , hasCachedOutline        :: !Bool
+    { hasCachedOutline        :: !Bool
       -- ^ ライブアウトライン見出しキャッシュが現在文書で 1 回以上同期済みか
     , cachedOutlineSource     :: !Text
       -- ^ メモ化済みライブアウトラインの元本文テキスト
@@ -184,8 +182,7 @@ data OutlineState = OutlineState
 -- | 初期状態の 'OutlineState'。
 emptyOutlineState :: OutlineState
 emptyOutlineState = OutlineState
-    { outlinePanelOpen        = False
-    , hasCachedOutline        = False
+    { hasCachedOutline        = False
     , cachedOutlineSource     = ""
     , cachedOutlineHeadings   = []
     , cachedOutlineCharCounts = []
@@ -695,11 +692,10 @@ defaultEnabledExtensions entries =
         , entry.metadata.defaultEnabled
         ]
 
--- | 拡張機能パネル・有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69)。
+-- | 拡張機能の有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69 / M78)。
+-- 拡張管理 UI の開閉は 'ClientState.settingsModalTab'、校正パネルの開閉は 'ClientState.inspectorTab' が管理する。
 data ExtensionRuntimeState = ExtensionRuntimeState
-    { extensionsPanelOpen :: !Bool
-      -- ^ 拡張機能管理・コマンド実行パネルを開いているか
-    , enabledExtensions   :: !(Set ExtensionId)
+    { enabledExtensions   :: !(Set ExtensionId)
       -- ^ 現在有効化されている拡張機能 ID の集合
     , pinnedQuickCommands :: !(Maybe [(ExtensionId, CommandId)])
       -- ^ 拡張クイックバーのピン留めコマンド順 ('Nothing' は既定の有効拡張先頭 1 件表示)
@@ -709,8 +705,6 @@ data ExtensionRuntimeState = ExtensionRuntimeState
       -- ^ 拡張コマンドごとのユーザー設定パラメータ値
     , lintDiagnostics     :: ![ExtensionDiagnostic]
       -- ^ 直近の校正・診断コマンドが返した診断結果一覧 (M69 Phase 2)
-    , lintPanelOpen       :: !Bool
-      -- ^ 校正・診断結果パネルを展開しているか (M69 Phase 2)
     , lastLintCommand     :: !(Maybe (ExtensionId, CommandId))
       -- ^ Quick Fix 後や再チェック時に再実行する直近の診断コマンド (M69 Phase 2)
     , extParamPrompt      :: !(Maybe ExtensionParamPromptState)
@@ -722,13 +716,11 @@ data ExtensionRuntimeState = ExtensionRuntimeState
 -- | 拡張カタログから初期の 'ExtensionRuntimeState' を構築する。
 initialExtensionRuntimeState :: [ExtensionCatalogEntry] -> ExtensionRuntimeState
 initialExtensionRuntimeState catalog = ExtensionRuntimeState
-    { extensionsPanelOpen = False
-    , enabledExtensions   = defaultEnabledExtensions catalog
+    { enabledExtensions   = defaultEnabledExtensions catalog
     , pinnedQuickCommands = Nothing
     , saveHookCommands    = []
     , extensionParams     = Map.empty
     , lintDiagnostics     = []
-    , lintPanelOpen       = False
     , lastLintCommand     = Nothing
     , extParamPrompt      = Nothing
     , extensionCatalog    = catalog

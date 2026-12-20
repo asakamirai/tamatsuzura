@@ -102,6 +102,7 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.FolderTree   (FolderSelection(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
+    , EditorToolsMessages(..)
     , UiMessages(..)
     , formatBackupEntryIssue
     , formatBackupParseError
@@ -832,11 +833,11 @@ spec = do
             offBroadcasts <- readIORef broadcastsRef
             elem (TabPendingUpdated uid) offBroadcasts `shouldBe` True
 
-            -- 6. View HTML rendering verifies sidebar keeps 一括保存 alongside 復元・ZIP and modal renders preview/report
+            -- 6. View HTML rendering verifies sidebar uses unified Track 2 バックアップ・取込 and modal renders JSON backup + ZIP + restore preview/report
             let sidebarAndModalHtml :: Text
                 sidebarAndModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stQuotaStopped (viewClient jaMessages stQuotaStopped)))
-            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
-            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.actionOpenBackupZipModal
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionBackupImportUnified
+            sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.actionStartJsonBackup
             sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.modalTitle
             sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf jaMessages.backupZipUi.restoreReportQuotaStopped
             sidebarAndModalHtml `shouldSatisfy` Txt.isInfixOf "tt-backup-zip-modal"

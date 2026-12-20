@@ -102,7 +102,6 @@ import {
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
   setBridge,
-  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
@@ -4169,9 +4168,10 @@ describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet
     assert.deepEqual(computeModalTabTarget(trapBackdrop, [firstBtn, lastBtn], firstBtn, false), { prevent: false, target: null });
     assert.deepEqual(computeModalTabTarget(trapBackdrop, [], modalCard, false), { prevent: true, target: null });
 
-    // Stable modal identity key ignores state-modifier classes (-editing) while detecting modal-to-modal swaps
-    const makeBackdrop = (ariaLabelledBy, cardClass, titleText = "") => ({
-      getAttribute: (k) => (k === "aria-labelledby" ? ariaLabelledBy : ""),
+    // Stable modal identity key ignores state-modifier classes (-editing) and dynamic aria-label
+    // on tabbed modals (tt-command-palette / tt-settings-modal) while detecting modal-to-modal swaps
+    const makeBackdrop = (ariaLabelledBy, cardClass, titleText = "", ariaLabel = "") => ({
+      getAttribute: (k) => (k === "aria-labelledby" ? ariaLabelledBy : k === "aria-label" ? ariaLabel : ""),
       querySelector: (sel) =>
         sel === ".tt-modal-card"
           ? {
@@ -4184,9 +4184,17 @@ describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet
       computeModalIdentityKey(makeBackdrop("tt-shortcuts-title", "tt-modal-card tt-shortcuts-modal")),
       computeModalIdentityKey(makeBackdrop("tt-shortcuts-title", "tt-modal-card tt-shortcuts-modal tt-shortcuts-modal-editing"))
     );
+    assert.equal(
+      computeModalIdentityKey(makeBackdrop("", "tt-modal-card tt-command-palette", "", "コマンドパレット")),
+      computeModalIdentityKey(makeBackdrop("", "tt-modal-card tt-command-palette", "", "文書クイックスイッチャー"))
+    );
+    assert.equal(
+      computeModalIdentityKey(makeBackdrop("tt-settings", "tt-modal-card tt-settings-modal tt-settings-modal-display", "", "設定")),
+      computeModalIdentityKey(makeBackdrop("tt-settings", "tt-modal-card tt-settings-modal tt-settings-modal-account", "", "アカウント設定"))
+    );
     assert.notEqual(
       computeModalIdentityKey(makeBackdrop("tt-macro-mgr", "tt-modal-card tt-macro-manager-modal")),
-      computeModalIdentityKey(makeBackdrop("tt-macro-rep", "tt-modal-card tt-macro-repeat-modal"))
+      computeModalIdentityKey(makeBackdrop("tt-settings", "tt-modal-card tt-settings-modal tt-settings-modal-display"))
     );
     assert.notEqual(
       computeModalIdentityKey(makeBackdrop("", "tt-modal-card", "完全削除")),
@@ -4194,40 +4202,25 @@ describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet
     );
   });
 
-  it("closes mobile advanced display sheet on Escape only on narrow viewports without higher overlays", () => {
-    const makeDoc = (presentSelectors) => ({
-      querySelector(sel) {
-        return presentSelectors.includes(sel) ? {} : null;
-      },
-    });
-    const esc = { key: "Escape", defaultPrevented: false, isComposing: false, keyCode: 27 };
-    const sheetSel = '.tt-display-advanced-section [data-sheet-close="true"]:not(:disabled)';
-
-    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel]), true), true);
-    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel]), false), false);
-    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel, ".tt-modal-backdrop"]), true), false);
-    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([sheetSel, ".tt-overflow-panel.tt-overflow-open"]), true), false);
-    assert.equal(shouldCloseAdvancedSheetOnEscape(esc, makeDoc([]), true), false);
-  });
-
-  it("enforces desktop invariance and keyboard-open hiding in M70 Phase 1 CSS modules", () => {
+  it("enforces desktop invariance, unified settings/inspector rules, and keyboard-open hiding in CSS modules", () => {
     const webDir = path.dirname(fileURLToPath(import.meta.url));
     const stylesDir = path.join(webDir, "styles");
     const buttonsCss = fs.readFileSync(path.join(stylesDir, "components/buttons.css"), "utf8");
     const editorCss = fs.readFileSync(path.join(stylesDir, "components/editor.css"), "utf8");
+    const inspectorCss = fs.readFileSync(path.join(stylesDir, "components/inspector.css"), "utf8");
     const layoutCss = fs.readFileSync(path.join(stylesDir, "layout.css"), "utf8");
     const sidebarCss = fs.readFileSync(path.join(stylesDir, "components/sidebar.css"), "utf8");
-    const headerCss = fs.readFileSync(path.join(stylesDir, "components/header.css"), "utf8");
     const modalsCss = fs.readFileSync(path.join(stylesDir, "components/modals.css"), "utf8");
 
     assert.match(buttonsCss, /\.tt-overflow-group-heading,\s*\.tt-overflow-divider\s*\{\s*display:\s*none;\s*\}/);
+    assert.ok(buttonsCss.includes(".tt-toolbar-more-wrap > .tt-toolbar-overflow-panel"));
     assert.match(editorCss, /\.tt-kb-accessory-only,\s*\.tt-kb-quick-actions\s*\{\s*display:\s*none;\s*\}/);
     assert.ok(editorCss.includes(':root[data-effective-density="compact"] .tt-kb-quick-actions .tt-md-helper-btn'));
     assert.ok(layoutCss.includes(':root[data-keyboard-open="true"] .tt-pane-list .tt-list-bottom-dock'));
     assert.ok(sidebarCss.includes("overflow: visible;"));
     assert.match(sidebarCss, /\.tt-list-bottom-filter-badge\s*\{\s*border:\s*1px solid ButtonText;/);
-    assert.match(headerCss, /\.tt-display-advanced-backdrop,\s*\.tt-display-advanced-sheet-header\s*\{\s*display:\s*none;\s*\}/);
-    assert.match(headerCss, /\.tt-sheet-handle\s*\{\s*border:\s*1px solid CanvasText;/);
+    assert.ok(inspectorCss.includes(".tt-inspector-drawer"));
+    assert.ok(modalsCss.includes(".tt-settings-modal"));
     assert.match(modalsCss, /\.tt-modal-card:focus-visible\s*\{\s*outline:\s*2px solid var\(--tt-focus-ring\);/);
   });
 });

@@ -382,6 +382,70 @@
     display: none;
   }
 
+  /* Editor toolbar structured "..." dropdown stays a floating menu on both PC and mobile (M78 RF-UI-02). */
+  .tt-toolbar-more-wrap {
+    display: inline-flex;
+    align-items: center;
+    position: relative;
+  }
+
+  .tt-toolbar-more-wrap > .tt-overflow-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: var(--tt-z-popover-backdrop);
+    background: transparent;
+  }
+
+  .tt-toolbar-more-wrap > .tt-toolbar-overflow-panel {
+    display: none;
+    position: absolute;
+    top: calc(100% + 4px);
+    right: 0;
+    min-width: 212px;
+    max-width: min(86vw, 276px);
+    max-height: min(72dvh, calc(var(--tt-viewport-height, 100dvh) - 110px));
+    overflow-y: auto;
+    padding: 0.4rem;
+    background: var(--tt-surface);
+    border: 1px solid var(--tt-border);
+    border-radius: 10px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.22);
+    z-index: var(--tt-z-popover);
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.28rem;
+  }
+
+  .tt-toolbar-more-wrap > .tt-toolbar-overflow-panel.tt-overflow-open {
+    display: flex;
+  }
+
+  .tt-toolbar-more-wrap > .tt-toolbar-overflow-panel .tt-btn {
+    width: 100%;
+    max-width: none;
+    justify-content: flex-start;
+  }
+
+  .tt-toolbar-more-wrap > .tt-toolbar-overflow-panel .tt-overflow-group-heading {
+    display: flex;
+    align-items: center;
+    padding: 0.22rem 0.48rem 0.06rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    color: var(--tt-muted);
+    user-select: none;
+  }
+
+  .tt-toolbar-more-wrap > .tt-toolbar-overflow-panel .tt-overflow-divider {
+    display: block;
+    height: 1px;
+    margin: 0.14rem 0.22rem;
+    background: var(--tt-border);
+    flex-shrink: 0;
+  }
+
   .tt-sw-update-banner {
     padding-top: calc(0.55rem + env(safe-area-inset-top, 0px));
   }
@@ -484,6 +548,10 @@
       align-items: center;
     }
 
+    .tt-toolbar-more-wrap {
+      position: static;
+    }
+
     .tt-overflow-backdrop {
       display: block;
       position: fixed;
@@ -570,7 +638,7 @@
     }
   }
 
-  @media (min-width: 900px) and (pointer: fine) {
+  @media (min-width: 900px) and (pointer: fine), (min-width: 900px) and (pointer: none) {
     .tt-input-compact,
     .tt-select-compact {
       min-width: 6.5rem;
@@ -653,6 +721,30 @@
     min-width: 26px;
     min-height: 26px;
     font-size: 1rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-toolbar-overflow-panel {
+    padding: 0.28rem;
+    gap: 0.2rem;
+    min-width: 184px;
+    border-radius: 8px;
+  }
+
+  :root[data-effective-density="compact"] .tt-toolbar-overflow-panel .tt-btn {
+    min-height: 30px;
+    min-width: 0;
+    padding: 0.18rem 0.5rem;
+    font-size: 0.78rem;
+    border-radius: var(--tt-ctrl-radius);
+  }
+
+  :root[data-effective-density="compact"] .tt-toolbar-overflow-panel .tt-overflow-group-heading {
+    padding: 0.14rem 0.38rem 0.04rem;
+    font-size: 0.66rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-toolbar-overflow-panel .tt-overflow-divider {
+    margin: 0.08rem 0.16rem;
   }
 
   @media (max-width: 899px) {

@@ -5,10 +5,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   loginViaUi,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 const ALL_USER_STORES = [
@@ -33,43 +36,6 @@ function buildLongBody(tag, lineCount = 60) {
   return lines.join('\n');
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return bar;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-  return bar;
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
-async function ensureAdvancedDisplayOpen(page) {
-  const bar = await openDisplaySettingsOnViewport(page);
-  const adv = bar.locator('.tt-display-advanced-section');
-  if (!(await adv.isVisible().catch(() => false))) {
-    await bar.locator('.tt-display-advanced-toggle-btn').click();
-    await adv.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  return adv;
-}
-
 async function clickHeaderAction(page, label) {
   const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
   if (await menuBtn.isVisible().catch(() => false)) {
@@ -92,16 +58,9 @@ async function openAccountSettingsModal(page) {
   }
   await pill.waitFor({ state: 'visible', timeout: 10_000 });
   await pill.click();
-  const modal = page.locator('.tt-account-modal');
+  const modal = page.locator('.tt-settings-modal-account');
   await expect(modal).toBeVisible({ timeout: 10_000 });
   return modal;
-}
-
-async function clickToolbarMenuAction(page, label) {
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  const panel = page.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open');
-  await expect(panel).toBeVisible({ timeout: 10_000 });
-  await panel.getByRole('button', { name: label }).click();
 }
 
 async function moveCursorToLineCol(page, lineNumber, colOffset = 0) {
@@ -225,15 +184,16 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       // ------------------------------------------------------------------
       await openApp(pageA);
       await expect(pageA.locator('.tt-auth-card')).toBeVisible({ timeout: 20_000 });
-      const unauthAdv = await ensureAdvancedDisplayOpen(pageA);
-      await expect(unauthAdv.locator('.tt-display-sync-group')).toHaveCount(0);
-      await expect(unauthAdv.locator('.tt-display-sync-status-group')).toHaveCount(0);
+      const unauthModalA = await openSettingsModal(pageA, 'display');
+      await expect(unauthModalA.locator('#tt-settings-tab-account')).toHaveCount(0);
+      await expect(unauthModalA.locator('.tt-settings-sync-shortcut')).toHaveCount(0);
+      await expect(unauthModalA.locator('.tt-account-sync-section')).toHaveCount(0);
 
       // Set guest baseline: theme=light, layoutDensity=compact -> reload and verify FOUC preservation
-      const barA = pageA.locator('.tt-display-settings-bar');
-      await barA.getByLabel('テーマ', { exact: true }).getByRole('button', { name: 'ライト', exact: true }).click();
-      await barA.getByLabel('レイアウト', { exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
+      await unauthModalA.getByRole('group', { name: 'テーマ', exact: true }).getByRole('button', { name: 'ライト', exact: true }).click();
+      await unauthModalA.getByRole('group', { name: 'レイアウト', exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
       await pageA.waitForTimeout(150);
+      await closeSettingsModal(pageA);
       await pageA.reload({ waitUntil: 'domcontentloaded' });
       await expect(pageA.locator('.tt-auth-card')).toBeVisible({ timeout: 20_000 });
       await expect
@@ -285,22 +245,21 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       // ------------------------------------------------------------------
       // 3. Configure synced preferences, device-local density, extension, shortcut, macro & cursor on Desktop A
       // ------------------------------------------------------------------
-      const advA = await ensureAdvancedDisplayOpen(pageA);
+      const modalA = await openSettingsModal(pageA, 'display');
       // Common display settings (synced)
-      await barA.getByLabel('テーマ', { exact: true }).getByRole('button', { name: 'ダーク', exact: true }).click();
-      await barA.getByLabel('文字サイズ', { exact: true }).getByRole('button', { name: '大', exact: true }).click();
-      await barA.getByLabel('不可視文字', { exact: true }).getByRole('button', { name: '表示', exact: true }).click();
-      await advA.getByLabel('書体', { exact: true }).getByRole('button', { name: '明朝', exact: true }).click();
-      await advA.getByLabel('行間', { exact: true }).getByRole('button', { name: '広め', exact: true }).click();
-      await advA.getByLabel('本文幅', { exact: true }).getByRole('button', { name: '読書幅', exact: true }).click();
+      await modalA.getByRole('group', { name: 'テーマ', exact: true }).getByRole('button', { name: 'ダーク', exact: true }).click();
+      await modalA.getByRole('group', { name: '文字サイズ', exact: true }).getByRole('button', { name: '大', exact: true }).click();
+      await modalA.getByRole('group', { name: '不可視文字', exact: true }).getByRole('button', { name: '表示', exact: true }).click();
+      await modalA.getByRole('group', { name: '書体', exact: true }).getByRole('button', { name: '明朝', exact: true }).click();
+      await modalA.getByRole('group', { name: '行間', exact: true }).getByRole('button', { name: '広め', exact: true }).click();
+      await modalA.getByRole('group', { name: '本文幅', exact: true }).getByRole('button', { name: '読書幅', exact: true }).click();
       // Device-local setting on Desktop A: layoutDensity = standard
-      await barA.getByLabel('レイアウト', { exact: true }).getByRole('button', { name: '標準', exact: true }).click();
-      await expect(advA.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
-      await closeDisplaySettingsOnViewport(pageA);
+      await modalA.getByRole('group', { name: 'レイアウト', exact: true }).getByRole('button', { name: '標準', exact: true }).click();
+      await expect(modalA.locator('.tt-settings-sync-shortcut .tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
 
-      // Enable 'テキスト変換' extension on Desktop A
-      await clickHeaderAction(pageA, '拡張機能');
-      const extPanelA = pageA.locator('.tt-ext-panel');
+      // Enable 'テキスト変換' extension on Desktop A (Settings -> Extensions tab)
+      await openSettingsModal(pageA, 'extensions');
+      const extPanelA = modalA.locator('.tt-ext-panel');
       await expect(extPanelA).toBeVisible({ timeout: 10_000 });
       const transformCheckboxA = extPanelA
         .locator('.tt-ext-card', { has: pageA.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) })
@@ -309,19 +268,16 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
         await transformCheckboxA.check();
       }
       await expect(transformCheckboxA).toBeChecked();
-      await extPanelA.getByRole('button', { name: '閉じる' }).click();
 
-      // Customize builtin:bold -> Ctrl+Shift+B on Desktop A
-      await clickHeaderAction(pageA, 'ショートカット');
-      const scModalA = pageA.locator('.tt-shortcuts-modal');
+      // Customize builtin:bold -> Ctrl+Shift+B on Desktop A (Settings -> Shortcuts tab)
+      const scModalA = await openSettingsModal(pageA, 'shortcuts');
       await expect(scModalA).toBeVisible({ timeout: 10_000 });
       await scModalA.locator('.tt-shortcuts-edit-toggle').click();
       const boldRowA = scModalA.locator('[data-shortcut-target="builtin:bold"]');
       await boldRowA.locator('.tt-shortcuts-btn-change').click();
       await pageA.keyboard.press('Control+Shift+KeyB');
       await expect(boldRowA).toContainText('Ctrl+Shift+B');
-      await scModalA.locator('[data-modal-close="true"]').click();
-      await expect(scModalA).toBeHidden();
+      await closeSettingsModal(pageA);
 
       // Record a macro and save as named slot 'M54同期マクロ' on Desktop A
       await pageA.locator('.cm-content').click();
@@ -353,9 +309,9 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await expect(pageA.locator('.tt-title-input')).toHaveValue(docOtherTitle, { timeout: 15_000 });
 
       // Ensure both preferences & cursor positions are synced on server
-      const advACheck = await ensureAdvancedDisplayOpen(pageA);
-      await expect(advACheck.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
-      await closeDisplaySettingsOnViewport(pageA);
+      const accCheckA = await openSettingsModal(pageA, 'account');
+      await expect(accCheckA.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
+      await closeSettingsModal(pageA);
       await expect
         .poll(async () => {
           const curRes = await api.request('GET', '/api/auth/preferences/cursors');
@@ -371,11 +327,11 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       // ------------------------------------------------------------------
       await openApp(pageB);
       await expect(pageB.locator('.tt-auth-card')).toBeVisible({ timeout: 20_000 });
-      const barB = await openDisplaySettingsOnViewport(pageB);
-      await barB.getByLabel('レイアウト', { exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
-      await barB.getByLabel('操作バー', { exact: true }).getByRole('button', { name: '下部（右手）' }).click();
+      const modalBPre = await openSettingsModal(pageB, 'display');
+      await modalBPre.getByRole('group', { name: 'レイアウト', exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
+      await modalBPre.getByRole('group', { name: '操作バー', exact: true }).getByRole('button', { name: '下部（右手）' }).click();
       await pageB.waitForTimeout(150);
-      await closeDisplaySettingsOnViewport(pageB);
+      await closeSettingsModal(pageB);
 
       await loginViaUi(pageB, auth.creds.username, auth.creds.password);
 
@@ -404,44 +360,42 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
           toolbarPos: 'bottom-right',
         });
 
-      // Verify extension synced on Mobile B
-      await clickHeaderAction(pageB, '拡張機能');
-      const extPanelB = pageB.locator('.tt-ext-panel');
+      // Verify extension synced on Mobile B (Settings -> Extensions tab)
+      const modalB = await openSettingsModal(pageB, 'extensions');
+      const extPanelB = modalB.locator('.tt-ext-panel');
       await expect(extPanelB).toBeVisible({ timeout: 10_000 });
       await expect(
         extPanelB
           .locator('.tt-ext-card', { has: pageB.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) })
           .locator('.tt-ext-card-head input[type="checkbox"]')
       ).toBeChecked({ timeout: 10_000 });
-      await extPanelB.getByRole('button', { name: '閉じる' }).click();
 
       // Verify custom shortcut synced on Mobile B AND JSON transfer bar visible on narrow touch + 360px/320px zero overflow
-      await clickHeaderAction(pageB, 'ショートカット');
-      const scModalB = pageB.locator('.tt-shortcuts-modal');
+      const scModalB = await openSettingsModal(pageB, 'shortcuts');
       await expect(scModalB).toBeVisible({ timeout: 10_000 });
       await expect(scModalB.locator('[data-shortcut-target="builtin:bold"]')).toContainText('Ctrl+Shift+B');
       await expect(scModalB.locator('.tt-shortcuts-export-btn')).toBeVisible();
       await expect(scModalB.locator('.tt-shortcuts-import-btn')).toBeVisible();
       await expect(scModalB.locator('.tt-shortcuts-edit-toggle')).toHaveCount(0);
-      expect((await measureOverflowX(pageB, '.tt-shortcuts-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(pageB, '.tt-settings-modal-shortcuts')).cardOverflowX).toBeLessThanOrEqual(2);
       await pageB.setViewportSize({ width: 320, height: 568 });
       await pageB.waitForTimeout(150);
-      expect((await measureOverflowX(pageB, '.tt-shortcuts-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(pageB, '.tt-settings-modal-shortcuts')).cardOverflowX).toBeLessThanOrEqual(2);
       await pageB.setViewportSize({ width: 360, height: 640 });
       await pageB.waitForTimeout(150);
-      await scModalB.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(pageB);
 
-      // Verify Account Settings sync section at 360px & 320px
+      // Verify Account Settings sync section at 360px & 320px (via user pill trigger)
       const accModalB = await openAccountSettingsModal(pageB);
       await expect(accModalB.locator('.tt-account-sync-section')).toBeVisible();
       await expect(accModalB.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 10_000 });
-      expect((await measureOverflowX(pageB, '.tt-account-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(pageB, '.tt-settings-modal-account')).cardOverflowX).toBeLessThanOrEqual(2);
       await pageB.setViewportSize({ width: 320, height: 568 });
       await pageB.waitForTimeout(150);
-      expect((await measureOverflowX(pageB, '.tt-account-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(pageB, '.tt-settings-modal-account')).cardOverflowX).toBeLessThanOrEqual(2);
       await pageB.setViewportSize({ width: 360, height: 640 });
       await pageB.waitForTimeout(150);
-      await accModalB.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(pageB);
 
       // Open docSync on Mobile B -> verify per-document cursor restored to line 35 AND macro synced
       const docSyncItemB = pageB.locator('.tt-doc-item').filter({ hasText: docSyncTitle }).first();
@@ -452,7 +406,8 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
         .poll(async () => getEditorCursorLine(pageB), { timeout: 15_000 })
         .toBe(35);
 
-      await clickToolbarMenuAction(pageB, 'マクロ管理');
+      const moreMenuB = await openToolbarMoreMenu(pageB);
+      await moreMenuB.locator('.tt-toolbar-macro-manager-btn').click();
       const macroModalB = pageB.locator('.tt-macro-manager-modal');
       await expect(macroModalB).toBeVisible({ timeout: 10_000 });
       await expect(macroModalB.locator('.tt-macro-slot-card')).toContainText(['M54同期マクロ']);
@@ -467,47 +422,38 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await macroModalB.locator('[data-modal-close="true"]').click();
 
       // Standard density preserves >= 44px touch targets on coarse pointer
-      const barBStd = await openDisplaySettingsOnViewport(pageB);
-      await barBStd.getByLabel('レイアウト', { exact: true }).getByRole('button', { name: '標準', exact: true }).click();
+      const dispBStd = await openSettingsModal(pageB, 'display');
+      await dispBStd.getByRole('group', { name: 'レイアウト', exact: true }).getByRole('button', { name: '標準', exact: true }).click();
       await pageB.waitForTimeout(150);
-      await closeDisplaySettingsOnViewport(pageB);
-      await openAccountSettingsModal(pageB);
-      const stdSyncBtnHeight = await accModalB
+      const accBStd = await openSettingsModal(pageB, 'account');
+      const stdSyncBtnHeight = await accBStd
         .locator('.tt-prefs-sync-now-btn')
         .evaluate((el) => el.getBoundingClientRect().height);
       expect(stdSyncBtnHeight).toBeGreaterThanOrEqual(44);
-      await accModalB.locator('[data-modal-close="true"]').click();
       // Restore compact on Mobile B
-      const barBRestore = await openDisplaySettingsOnViewport(pageB);
-      await barBRestore.getByLabel('レイアウト', { exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
+      const dispBRestore = await openSettingsModal(pageB, 'display');
+      await dispBRestore.getByRole('group', { name: 'レイアウト', exact: true }).getByRole('button', { name: 'コンパクト', exact: true }).click();
       await pageB.waitForTimeout(150);
-      await closeDisplaySettingsOnViewport(pageB);
+      await closeSettingsModal(pageB);
 
       // ------------------------------------------------------------------
-      // 5. Display Sync Opt-Out ('この端末のみ') on Mobile B
+      // 5. Display Sync Opt-Out ('この端末のみ') on Mobile B (canonical control in Account & Sync tab)
       // ------------------------------------------------------------------
-      const advB = await ensureAdvancedDisplayOpen(pageB);
-      await advB.locator('.tt-sync-display-off').click();
+      const accOptOutB = await openSettingsModal(pageB, 'account');
+      await accOptOutB.locator('.tt-sync-display-off').click();
       await pageB.waitForTimeout(150);
-      const sheetCloseB = pageB.locator('.tt-display-advanced-sheet-close');
-      if (await sheetCloseB.isVisible().catch(() => false)) {
-        await sheetCloseB.click();
-        await expect(sheetCloseB).toBeHidden({ timeout: 5_000 });
-      }
-      await barB.getByLabel('テーマ', { exact: true }).getByRole('button', { name: 'ライト', exact: true }).click();
+      await expect(accOptOutB.locator('.tt-prefs-sync-local-note')).toBeVisible({ timeout: 10_000 });
+      const dispOptOutB = await openSettingsModal(pageB, 'display');
+      await dispOptOutB.getByRole('group', { name: 'テーマ', exact: true }).getByRole('button', { name: 'ライト', exact: true }).click();
       await pageB.waitForTimeout(300);
       await expect
         .poll(async () => pageB.evaluate(() => document.documentElement.dataset.theme))
         .toBe('light');
-      await closeDisplaySettingsOnViewport(pageB);
+      await closeSettingsModal(pageB);
 
-      await openAccountSettingsModal(pageB);
-      await expect(accModalB.locator('.tt-prefs-sync-local-note')).toBeVisible({ timeout: 10_000 });
-      await accModalB.locator('[data-modal-close="true"]').click();
-
-      // Desktop A manual sync must complete GET /api/auth/preferences and STILL remain dark
+      // Desktop A manual sync (in Account & Sync tab) must complete GET /api/auth/preferences and STILL remain dark
       // (Mobile B local-only theme must not have overwritten the server)
-      const advASync = await ensureAdvancedDisplayOpen(pageA);
+      const accSyncA = await openSettingsModal(pageA, 'account');
       const [manualSyncResp] = await Promise.all([
         pageA.waitForResponse(
           (res) =>
@@ -516,12 +462,12 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
             !res.url().includes('/cursors') &&
             res.status() === 200
         ),
-        advASync.locator('.tt-prefs-sync-now-btn').click(),
+        accSyncA.locator('.tt-prefs-sync-now-btn').click(),
       ]);
       const manualSyncJson = await manualSyncResp.json();
       expect(manualSyncJson.preferences?.display?.theme).toBe('dark');
-      await expect(advASync.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
-      await closeDisplaySettingsOnViewport(pageA);
+      await expect(accSyncA.locator('.tt-prefs-sync-badge.is-synced')).toBeVisible({ timeout: 15_000 });
+      await closeSettingsModal(pageA);
       await expect
         .poll(async () => pageA.evaluate(() => document.documentElement.dataset.theme))
         .toBe('dark');
@@ -571,7 +517,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await macroModalA.locator('[data-modal-close="true"]').click();
 
       // Shortcut JSON export, wrong-kind rejection (importing macro JSON), reset-all, and restore via import
-      await clickHeaderAction(pageA, 'ショートカット');
+      await openSettingsModal(pageA, 'shortcuts');
       await expect(scModalA).toBeVisible({ timeout: 10_000 });
       const [scDownload] = await Promise.all([
         pageA.waitForEvent('download'),
@@ -585,7 +531,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       expect(exportedScObj.version).toBe(1);
       expect(exportedScObj.shortcuts['builtin:bold']).toBe('Mod+Shift+B');
 
-      // Wrong-kind rejection: importing macro JSON into Shortcuts modal
+      // Wrong-kind rejection: importing macro JSON into Shortcuts tab
       const [wrongScChooser] = await Promise.all([
         pageA.waitForEvent('filechooser'),
         scModalA.locator('.tt-shortcuts-import-btn').click(),
@@ -607,7 +553,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
         timeout: 10_000,
       });
       await expect(scModalA.locator('.tt-prefs-transfer-error')).toHaveCount(0);
-      await scModalA.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(pageA);
 
       // ------------------------------------------------------------------
       // 7. M33 Logout Scrubbing: synced display fields restored to guest baseline ('light') & IndexedDB cleared

@@ -34,6 +34,7 @@ import           TamaTsuzura.Client.App
     , ClientState(..)
     , FilterState(..)
     , activeDetailFilterCount
+    , buildFolderSuggestionItems
     , computeTrashRemainingDays
     , currentAuthSession
     , doesFilterMatchSavedSearch
@@ -62,7 +63,6 @@ import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
-    , PaletteUiMessages(..)
     , UiMessages(..)
     , formatBulkSelectedCount
     , formatDocumentFormat
@@ -90,6 +90,7 @@ import           TamaTsuzura.Client.View.Common
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewDuplicateIcon
+    , viewFolderSuggestionChips
     , viewMoreIcon
     , viewPinIcon
     )
@@ -123,31 +124,24 @@ import           TamaTsuzura.Common.Search
 import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Common.Validation  (maxTagsPerDocument)
 
--- | 文書一覧サイドバーペイン（通常/ゴミ箱タブ・検索/フィルタ・フォルダ階層ツリー・文書行一覧）を描画する。
--- 狭幅モバイルの片手下部操作モード時はタブ・絞込・クイック切替・メニュー・新規作成を下部ドックへ集約する (M70 Phase 1)。
+-- | 文書一覧サイドバーペイン（通常/ゴミ箱タブ・検索/フィルタ・フォルダ階層ツリー・文書行一覧）を単一 DOM で描画する (M78 RF-UI-04)。
+-- 通常上部配置と狭幅モバイル片手下部配置を CSS の @order@ / @flex-direction@ だけで切り替える。
 viewListPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
-viewListPane msgs state
-    | bottomMode =
-        H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ (ms bottomSidebarClass) ]
-            [ H.div_ [ HP.class_ "tt-sidebar-main" ] listMainChildren
-            , viewListBottomDock msgs state
-            ]
-    | otherwise =
-        H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ "tt-sidebar" ]
-            ( viewStatusTabs msgs "tt-segmented" state.filterState.status tabsDisabled
-            : listMainChildren
-            )
+viewListPane msgs state =
+    H.aside_ [ HP.id_ "tt-doc-sidebar", textProp "tabindex" "-1", HP.class_ (ms sidebarClass) ]
+        [ H.div_ [ HP.class_ "tt-sidebar-main" ] listMainChildren
+        , viewListBottomDock msgs state
+        ]
   where
     bottomMode :: Bool
     bottomMode = isMobileBottomToolbarActive state
 
-    tabsDisabled :: Bool
-    tabsDisabled = state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating
-
-    bottomSidebarClass :: Text
-    bottomSidebarClass = case state.displaySettings.device.mobileToolbarPosition of
-        ToolbarBottomLeft -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-left"
-        _                 -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-right"
+    sidebarClass :: Text
+    sidebarClass
+        | bottomMode = case state.displaySettings.device.mobileToolbarPosition of
+            ToolbarBottomLeft -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-left"
+            _                 -> "tt-sidebar tt-sidebar-bottom tt-sidebar-bottom-right"
+        | otherwise = "tt-sidebar"
 
     listMainChildren :: [View () () ClientState ClientAction]
     listMainChildren =
@@ -160,22 +154,13 @@ viewListPane msgs state
                   ]
                     <> [ H.button_
                             ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                              , HE.onClick (BackupZipAct RequestBulkExport)
-                              ] <> disabledAttr (state.bulkExport.isBulkExporting || state.isLoggingOut)
-                            )
-                            [ text (ms bulkExportBtnLabel) ]
-                       | state.filterState.status /= StatusTrashed
-                       ]
-                    <> [ H.button_
-                            ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-backup-zip-btn"
                               , HP.aria_ "label" (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HP.title_ (ms msgs.backupZipUi.actionOpenBackupZipModalAria)
                               , HE.onClick (BackupZipAct OpenBackupZipModal)
                               ] <> disabledAttr (state.isLoggingOut || isSwrPending state || state.isImportingDocument || state.isCreatingDocument || isJust state.duplicatingDocId || state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating)
                             )
-                            [ text (ms msgs.backupZipUi.actionOpenBackupZipModal) ]
+                            [ text (ms backupImportBtnLabel) ]
                        | state.filterState.status /= StatusTrashed
                        ]
                     <> [ H.button_
@@ -187,15 +172,6 @@ viewListPane msgs state
                             )
                             [ text (ms (if state.bulkOrganize.bulkSelectMode then msgs.organizeUi.actionExitBulkSelect else msgs.organizeUi.actionToggleBulkSelect)) ]
                        | state.bulkOrganize.bulkSelectMode || not (null state.documentSummaries)
-                       ]
-                    <> [ H.button_
-                            [ HP.type_ "button"
-                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-list-quick-switcher-btn"
-                            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
-                            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
-                            , HE.onClick OpenQuickSwitcher
-                            ]
-                            [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
                        ]
                     <> [ H.button_
                             [ HP.type_ "button"
@@ -271,9 +247,9 @@ viewListPane msgs state
         StatusTrashed -> msgs.tabTrashDocuments
         _             -> msgs.documentsHeading
 
-    bulkExportBtnLabel :: Text
-    bulkExportBtnLabel
-        | not state.bulkExport.isBulkExporting = msgs.actionBulkExport
+    backupImportBtnLabel :: Text
+    backupImportBtnLabel
+        | not state.bulkExport.isBulkExporting = msgs.editorToolsUi.actionBackupImportUnified
         | Just (done, total) <- state.bulkExport.bulkExportProgress, total > 0 =
             msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")"
         | otherwise = msgs.actionBulkExporting
@@ -308,11 +284,11 @@ viewStatusTabs msgs containerClass currentStatus isDisabled =
                 )
                 [ text (ms labelText) ]
 
--- | 狭幅モバイル文書一覧の片手操作向け下部ドックを描画する (M70 Phase 1)。
--- 右手／左手設定に応じて主要操作（新規作成・メニュー）と補助操作（通常/ゴミ箱タブ・絞込・クイック切替）を左右反転配置する。
+-- | 文書一覧の通常/ゴミ箱タブおよびモバイル片手下部操作バーを単一 DOM で描画する (M70 Phase 1 / M78 RF-UI-04)。
+-- 非下部モード時は CSS でタブバーのみを上部へ表示し、下部モード時は右手／左手設定に応じて主要操作と補助操作を左右配置する。
 viewListBottomDock :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewListBottomDock msgs state =
-    H.div_ [ HP.class_ "tt-list-bottom-dock" ]
+    H.div_ [ HP.class_ (ms dockClass) ]
         [ H.nav_
             [ HP.class_ "tt-list-bottom-bar"
             , HP.aria_ "label" (ms msgs.editorToolsUi.listBottomBarAria)
@@ -329,6 +305,11 @@ viewListBottomDock msgs state =
             ]
         ]
   where
+    dockClass :: Text
+    dockClass
+        | isMobileBottomToolbarActive state = "tt-list-bottom-dock tt-sidebar-tabs-bar"
+        | otherwise                         = "tt-sidebar-tabs-bar"
+
     tabsDisabled :: Bool
     tabsDisabled = state.bulkOrganize.isMutating || state.bulkTrash.isBulkTrashMutating
 
@@ -383,11 +364,11 @@ viewListBottomDock msgs state =
         in  H.button_
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
-                , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
-                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
+                , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
                 , HE.onClick OpenQuickSwitcher
                 ]
-                (viewAdaptiveLabel msgs.paletteUi.actionOpenQuickSwitcher msgs.editorToolsUi.actionQuickSwitcherCompact)
+                (viewAdaptiveLabel msgs.editorToolsUi.actionUnifiedLauncher msgs.editorToolsUi.actionQuickSwitcherCompact)
 
     menuOverflowWrap :: View () () ClientState ClientAction
     menuOverflowWrap =
@@ -1448,14 +1429,12 @@ viewBulkActionBar msgs state =
                     [ H.input_
                         [ HP.type_ "text"
                         , HP.class_ "tt-input tt-bulk-folder-input"
-                        , textProp "list" "tt-bulk-folder-datalist"
+                        , HP.autocomplete_ "off"
                         , HP.value_ (ms bo.bulkFolderInput)
                         , HP.placeholder_ (ms oUi.bulkFolderInputPlaceholder)
                         , HP.aria_ "label" (ms oUi.bulkFolderInputPlaceholder)
                         , HE.onInput (BulkOrganizeAct . BulkActUpdateFolderInput . toTextFromMiso)
                         ]
-                    , H.datalist_ [ HP.id_ "tt-bulk-folder-datalist" ]
-                        (map (\ fp -> H.option_ [ HP.value_ (ms (toText fp)) ] []) state.availableFolders)
                     , H.button_
                         ( [ HP.type_ "submit"
                           , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-bulk-apply-btn"
@@ -1470,6 +1449,10 @@ viewBulkActionBar msgs state =
                         )
                         [ text (ms oUi.actionBulkMoveToRoot) ]
                     ]
+                , viewFolderSuggestionChips
+                    msgs.folderSuggestionsAriaLabel
+                    (buildFolderSuggestionItems bo.bulkFolderInput state.availableFolders)
+                    (BulkOrganizeAct . BulkActUpdateFolderInput . toText)
                 ]
         BulkPanelAddTags ->
             viewTagsForm (BulkOrganizeAct BulkActSubmitAddTags)

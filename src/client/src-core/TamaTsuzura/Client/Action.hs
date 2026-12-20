@@ -216,6 +216,8 @@ import           TamaTsuzura.ExtensionApi
 
 import           TamaTsuzura.Client.State
     ( AuthFormMode(..)
+    , SettingsTab(..)
+    , InspectorTab(..)
     , currentAuthSession
     , currentUserProfile
     , EditorViewMode(..)
@@ -262,11 +264,23 @@ data ClientAction
     | GuestDisplaySettingsLoaded !DisplaySettings
       -- ^ 起動時の未ログイン用ゲスト基準表示設定の読み込み完了
     | SetSyncDisplaySettings !Bool
-      -- ^ 端末共通表示設定 (11 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
+      -- ^ 端末共通表示設定 (12 項目) のマルチ端末サーバ同期 ON/OFF を切り替える (端末固有設定)
     | ToggleDisplaySettings
-      -- ^ 表示設定バー (ダークモード・文字サイズ) の開閉
-    | ToggleDisplayAdvancedSettings
-      -- ^ 表示設定バー内の詳細執筆設定セクションの開閉
+      -- ^ 統合設定モーダル（表示・執筆タブ）を開閉する
+    | OpenSettingsModal !SettingsTab
+      -- ^ 統合設定モーダルを指定タブで開く (M78 RF-UI-01)
+    | SwitchSettingsTab !SettingsTab
+      -- ^ 統合設定モーダル内のアクティブタブを切り替える (M78 RF-UI-01)
+    | CloseSettingsModal
+      -- ^ 統合設定モーダルを閉じる (M78 RF-UI-01)
+    | CycleThemeMode
+      -- ^ ヘッダのクイックボタンから配色テーマを循環切替する (M78 RF-UI-01)
+    | ToggleInspector
+      -- ^ 共通文書インスペクタドロワーを開閉する (M78 RF-UI-03)
+    | OpenInspectorTab !InspectorTab
+      -- ^ 共通文書インスペクタドロワーを指定タブで開く／切り替える (M78 RF-UI-03)
+    | CloseInspector
+      -- ^ 共通文書インスペクタドロワーを閉じる (M78 RF-UI-03)
     | ToggleHeaderMenu
       -- ^ モバイルヘッダのオーバーフローメニュー開閉
     | ToggleListBottomMenu
@@ -923,7 +937,6 @@ cannotRunMacroInPalette state =
             || isBusy
             || state.editorViewMode == ModePreview
             || state.revisionHistory.isHistoryOpen
-            || state.extRuntime.extensionsPanelOpen
 
 -- | 指定したアプリ標準コマンドが現在のクライアント状態で実行不可か判定する。
 -- 'buildPaletteCommands' の表示制御と 'ExecutePaletteAppCommand' の実行ガードの単一ソースとして共有する。
@@ -961,7 +974,7 @@ isAppCommandDisabled state appCmdId =
         isSyncingSelected :: Bool
         isSyncingSelected = maybe False (\ d -> state.syncingDocId == Just d.id) state.selectedDocument
         sidePanelOpen :: Bool
-        sidePanelOpen = state.revisionHistory.isHistoryOpen || state.extRuntime.extensionsPanelOpen
+        sidePanelOpen = state.revisionHistory.isHistoryOpen
     in  case appCmdId of
             AppCmdOpenQuickSwitcher     -> not isAuthed || hasBlockingModalOpen state
             AppCmdNewDocument           -> not isAuthed || isCreatingOrImporting || swrPending
@@ -1039,7 +1052,7 @@ isExtensionCommandDisabled state extId cmdId =
             || readOnly
             || isBusy
             || state.revisionHistory.isHistoryOpen
-            || state.extRuntime.extensionsPanelOpen
+            || isJust state.settingsModalTab
             || not cmdEligible
 
 -- | 指定したマクロ基本操作が現在のクライアント状態で実行不可か判定する。
@@ -1407,7 +1420,13 @@ mayAffectDocTimestamps action = case action of
     ToggleDocRowMenu{}                             -> False
     CloseDocRowMenu                                -> False
     ToggleDisplaySettings                          -> False
-    ToggleDisplayAdvancedSettings                  -> False
+    OpenSettingsModal{}                            -> False
+    SwitchSettingsTab{}                            -> False
+    CloseSettingsModal                             -> False
+    CycleThemeMode                                 -> False
+    ToggleInspector                                -> False
+    OpenInspectorTab{}                             -> False
+    CloseInspector                                 -> False
     ToggleMetadataPanel                            -> False
     ToggleOutlinePanel                             -> False
     CloseOutlinePanel                              -> False
@@ -1530,7 +1549,13 @@ requiresPendingBodyFlush action = case action of
     GuestDisplaySettingsLoaded{}                   -> False
     SetSyncDisplaySettings{}                       -> False
     ToggleDisplaySettings                          -> False
-    ToggleDisplayAdvancedSettings                  -> False
+    OpenSettingsModal{}                            -> False
+    SwitchSettingsTab{}                            -> False
+    CloseSettingsModal                             -> False
+    CycleThemeMode                                 -> False
+    ToggleInspector                                -> True
+    OpenInspectorTab{}                             -> True
+    CloseInspector                                 -> False
     ToggleHeaderMenu                               -> False
     ToggleListBottomMenu                           -> False
     ToggleToolbarMenu                              -> False
@@ -1661,7 +1686,7 @@ requiresPendingBodyFlush action = case action of
     SelectDraftFolderSuggestion{}                  -> False
     UpdateDraftTags{}                              -> False
     ToggleDraftTagSuggestion{}                     -> False
-    ToggleMetadataPanel                            -> False
+    ToggleMetadataPanel                            -> True
     SetEditorViewMode ModeEdit                     -> False
     SetEditorViewMode ModePreview                  -> True
     SetEditorViewMode ModeSplit                    -> True
@@ -1718,7 +1743,7 @@ requiresPendingBodyFlush action = case action of
     UpdateExtensionParamPromptValue{}              -> False
     ConfirmExtensionParamPrompt                    -> True
     CancelExtensionParamPrompt                     -> False
-    ToggleLintPanel                                -> False
+    ToggleLintPanel                                -> True
     ClearLintDiagnostics                           -> False
     JumpToDiagnostic{}                             -> True
     ApplyDiagnosticQuickFix{}                      -> True
@@ -1867,7 +1892,13 @@ mayAffectPreview action = case action of
     GuestDisplaySettingsLoaded{}                        -> False
     SetSyncDisplaySettings{}                            -> False
     ToggleDisplaySettings                               -> False
-    ToggleDisplayAdvancedSettings                       -> False
+    OpenSettingsModal{}                                 -> False
+    SwitchSettingsTab{}                                 -> False
+    CloseSettingsModal                                  -> False
+    CycleThemeMode                                      -> False
+    ToggleInspector                                     -> True
+    OpenInspectorTab{}                                  -> True
+    CloseInspector                                      -> False
     ToggleHeaderMenu                                    -> False
     ToggleListBottomMenu                                -> False
     ToggleToolbarMenu                                   -> False
@@ -1998,7 +2029,7 @@ mayAffectPreview action = case action of
     SelectDraftFolderSuggestion{}                       -> False
     UpdateDraftTags{}                                   -> False
     ToggleDraftTagSuggestion{}                          -> False
-    ToggleMetadataPanel                                 -> False
+    ToggleMetadataPanel                                 -> True
     SetEditorViewMode{}                                 -> True
     SaveCurrentDocument                                 -> True
     DocumentSaved{}                                     -> True
@@ -2070,7 +2101,7 @@ mayAffectPreview action = case action of
     UpdateExtensionParamPromptValue{}                   -> False
     ConfirmExtensionParamPrompt                         -> True
     CancelExtensionParamPrompt                          -> False
-    ToggleLintPanel                                     -> False
+    ToggleLintPanel                                     -> True
     ClearLintDiagnostics                                -> False
     JumpToDiagnostic{}                                  -> False
     ApplyDiagnosticQuickFix{}                           -> True
@@ -2219,7 +2250,13 @@ mayAffectWritingStats action = case action of
     GuestDisplaySettingsLoaded{}                    -> True
     SetSyncDisplaySettings{}                        -> True
     ToggleDisplaySettings                           -> True
-    ToggleDisplayAdvancedSettings                   -> False
+    OpenSettingsModal{}                             -> True
+    SwitchSettingsTab{}                             -> False
+    CloseSettingsModal                              -> False
+    CycleThemeMode                                  -> False
+    ToggleInspector                                 -> True
+    OpenInspectorTab{}                              -> True
+    CloseInspector                                  -> False
     ToggleHeaderMenu                                -> False
     ToggleListBottomMenu                            -> False
     ToggleToolbarMenu                               -> False
@@ -2556,7 +2593,13 @@ shouldCloseOverflowMenus action = case action of
     GuestDisplaySettingsLoaded{}                    -> False
     SetSyncDisplaySettings{}                        -> False
     ToggleDisplaySettings                           -> False
-    ToggleDisplayAdvancedSettings                   -> False
+    OpenSettingsModal{}                             -> False
+    SwitchSettingsTab{}                             -> False
+    CloseSettingsModal                              -> False
+    CycleThemeMode                                  -> False
+    ToggleInspector                                 -> True
+    OpenInspectorTab{}                              -> True
+    CloseInspector                                  -> False
     ToggleHeaderMenu                                -> False
     ToggleListBottomMenu                            -> False
     ToggleToolbarMenu                               -> False
@@ -2687,7 +2730,7 @@ shouldCloseOverflowMenus action = case action of
     SelectDraftFolderSuggestion{}                   -> False
     UpdateDraftTags{}                               -> False
     ToggleDraftTagSuggestion{}                      -> False
-    ToggleMetadataPanel                             -> False
+    ToggleMetadataPanel                             -> True
     SetEditorViewMode{}                             -> False
     SaveCurrentDocument                             -> True
     DocumentSaved{}                                 -> False
@@ -2735,7 +2778,7 @@ shouldCloseOverflowMenus action = case action of
     UpdateExtensionParamPromptValue{}               -> False
     ConfirmExtensionParamPrompt                     -> False
     CancelExtensionParamPrompt                      -> False
-    ToggleLintPanel                                 -> False
+    ToggleLintPanel                                 -> True
     ClearLintDiagnostics                            -> False
     JumpToDiagnostic{}                              -> False
     ApplyDiagnosticQuickFix{}                       -> False
@@ -2883,7 +2926,13 @@ mayChangeSelectedDocument action = case action of
     GuestDisplaySettingsLoaded{}                        -> False
     SetSyncDisplaySettings{}                            -> False
     ToggleDisplaySettings                               -> False
-    ToggleDisplayAdvancedSettings                       -> False
+    OpenSettingsModal{}                                 -> False
+    SwitchSettingsTab{}                                 -> False
+    CloseSettingsModal                                  -> False
+    CycleThemeMode                                      -> False
+    ToggleInspector                                     -> False
+    OpenInspectorTab{}                                  -> False
+    CloseInspector                                      -> False
     ToggleHeaderMenu                                    -> False
     ToggleListBottomMenu                                -> False
     ToggleToolbarMenu                                   -> False
@@ -3239,7 +3288,13 @@ mayAffectDocLinkCandidates action = case action of
     GuestDisplaySettingsLoaded{}        -> False
     SetSyncDisplaySettings{}            -> False
     ToggleDisplaySettings               -> False
-    ToggleDisplayAdvancedSettings       -> False
+    OpenSettingsModal{}                 -> False
+    SwitchSettingsTab{}                 -> False
+    CloseSettingsModal                  -> False
+    CycleThemeMode                      -> False
+    ToggleInspector                     -> False
+    OpenInspectorTab{}                  -> False
+    CloseInspector                      -> False
     ToggleHeaderMenu                    -> False
     ToggleListBottomMenu                -> False
     ToggleToolbarMenu                   -> False

@@ -6,6 +6,8 @@ import {
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -54,19 +56,6 @@ async function readIdbSnapshot(page) {
         };
       })
   );
-}
-
-async function clickToolbarAction(page, label) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: label, exact: true });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-    return;
-  }
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  await page
-    .locator('.tt-overflow-panel.tt-overflow-open')
-    .getByRole('button', { name: label, exact: true })
-    .click();
 }
 
 test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Parallel Wasm Boot & Server Counters', () => {
@@ -380,15 +369,19 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
         )
         .toBeGreaterThan(100);
 
-      // --- Phase 1d: ModeEdit debounced outline extraction ---
+      // --- Phase 1d: ModeEdit debounced outline extraction (inside Document Inspector) ---
       await page.locator('.tt-mode-switch').getByRole('tab', { name: '編集' }).click();
-      await clickToolbarAction(page, 'アウトライン');
-      const outlinePanel = page.locator('.tt-outline-panel');
+      const inspector = await openInspectorTab(page, 'outline');
+      const outlinePanel = inspector.locator('.tt-outline-panel');
       await expect(outlinePanel).toBeVisible({ timeout: 10_000 });
-      await expect(outlinePanel.locator('.tt-outline-count')).toHaveText('46', { timeout: 10_000 });
+      await expect(inspector.locator('#tt-inspector-tab-outline .tt-inspector-tab-badge')).toHaveText('46', {
+        timeout: 10_000,
+      });
 
       await setEditorBody(page, longBody + '\n\n## M64 追加見出し\n追加段落です。');
-      await expect(outlinePanel.locator('.tt-outline-count')).toHaveText('47', { timeout: 10_000 });
+      await expect(inspector.locator('#tt-inspector-tab-outline .tt-inspector-tab-badge')).toHaveText('47', {
+        timeout: 10_000,
+      });
       await expect(outlinePanel).toContainText('M64 追加見出し');
 
       // Save updated body to exercise Phase 3 server O(1) counter update path
@@ -399,8 +392,7 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
       expect(cmToken).toBe('cm-stable');
 
       // --- Phase 1e: .tt-modals-scoped MutationObserver focus trap ---
-      await page.locator('.tt-header').getByRole('button', { name: 'ショートカット' }).click();
-      const shortcutModal = page.locator('.tt-shortcuts-modal');
+      const shortcutModal = await openSettingsModal(page, 'shortcuts');
       await expect(shortcutModal).toBeVisible({ timeout: 10_000 });
       await page.keyboard.press('Tab');
       const focusInsideModal = await page.evaluate(() => {

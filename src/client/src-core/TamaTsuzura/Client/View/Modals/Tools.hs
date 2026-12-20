@@ -4,13 +4,12 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Client.View.Modals.Tools
-    ( viewShortcutsHelpModal
-    , viewMacroRepeatModal
+    ( viewShortcutsTabContent
     , viewMacroManagerModal
     ) where
 
 import qualified Data.Map.Strict                as Map
-import           Data.Maybe                     (isJust, mapMaybe)
+import           Data.Maybe                     (isJust, isNothing, mapMaybe)
 import           Data.Set                       (Set)
 import qualified Data.Set                       as Set
 import           Data.Text                      (Text)
@@ -42,7 +41,8 @@ import           TamaTsuzura.Client.App
     , MacroAction(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( MacroUiMessages(..)
+    ( EditorToolsMessages(..)
+    , MacroUiMessages(..)
     , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -60,6 +60,7 @@ import           TamaTsuzura.Client.Macro
     , formatMacroStepLocalized
     , getActiveMacroSlot
     , quickSlotId
+    , resolveEffectiveRepeatSlotId
     )
 import           TamaTsuzura.Client.Shortcuts
     ( KeyChord
@@ -84,100 +85,84 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     )
 
--- | キーボードショートカット一覧・カスタマイズ・JSON 入出力モーダルを描画する。
-viewShortcutsHelpModal ::
+-- | 統合設定モーダルの「ショートカット」タブ本体（一覧・カスタマイズ・JSON 入出力）を描画する (M78 RF-UI-01)。
+viewShortcutsTabContent ::
        UiMessages
     -> ClientState
     -> View () () ClientState ClientAction
-viewShortcutsHelpModal msgs state =
-    H.div_
-        [ HP.class_ "tt-modal-backdrop"
-        , HP.role_ "dialog"
-        , HP.aria_ "modal" "true"
-        , HP.aria_ "label" (ms msgs.shortcutsModalTitle)
-        ]
-        [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick CloseShortcutsModal ] []
-        , H.div_ [ HP.class_ (ms modalCardClass) ]
-            ( [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
-                    [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.shortcutsModalTitle) ]
-                    , H.div_ [ HP.class_ "tt-shortcuts-header-actions" ]
-                        ( [ H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reset-all"
-                                , HE.onClick (ShortcutEditorAct OpRequestResetAll)
-                                ]
-                                [ text (ms scUi.shortcutsResetAll) ]
-                          | canCustomize && not (Map.null state.customShortcuts)
-                          ]
-                            <> [ H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ (if isEditMode then "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-edit-toggle" else "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-edit-toggle")
-                                    , HE.onClick (ShortcutEditorAct OpToggleEditMode)
-                                    ]
-                                    [ text (ms (if isEditMode then scUi.shortcutsEditModeDone else scUi.shortcutsEditModeEnter)) ]
-                               | canCustomize
-                               ]
-                            <> [ H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                    , textProp "data-modal-close" "true"
-                                    , HE.onClick CloseShortcutsModal
-                                    ]
-                                    [ text (ms msgs.shortcutsModalClose) ]
-                               ]
-                        )
-                    ]
-              , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
-                    [ text (ms msgs.shortcutsModalSubtitle) ]
-              ]
-                <> [ H.div_
-                        [ HP.class_ "tt-prefs-transfer-bar"
-                        , HP.role_ "group"
-                        , HP.aria_ "label" (ms pUi.transferBarAriaShortcuts)
-                        ]
-                        [ H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-export-btn"
-                              , HE.onClick (ShortcutEditorAct OpExportShortcutsJson)
-                              ] <> disabledAttr state.isLoggingOut
-                            )
-                            [ text (ms pUi.actionExportShortcutsJson) ]
-                        , H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-import-btn"
-                              , HE.onClick (ShortcutEditorAct OpImportShortcutsJson)
-                              ] <> disabledAttr state.isLoggingOut
-                            )
-                            [ text (ms pUi.actionImportShortcutsJson) ]
-                        ]
-                   | isJust (currentUserProfile state)
-                   ]
-                <> [ H.div_ [ HP.class_ "tt-shortcuts-ext-kbd-bar", HP.role_ "note" ]
-                        [ H.span_ [ HP.class_ "tt-shortcuts-ext-kbd-hint" ] [ text (ms scUi.shortcutsTouchExtKbdHint) ]
-                        , H.button_
+viewShortcutsTabContent msgs state =
+    H.div_ [ HP.class_ (ms contentClass) ]
+        ( [ H.div_ [ HP.class_ "tt-shortcuts-header" ]
+                [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms msgs.shortcutsModalTitle) ]
+                , H.div_ [ HP.class_ "tt-shortcuts-header-actions" ]
+                    ( [ H.button_
                             [ HP.type_ "button"
-                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-ext-kbd-enable"
-                            , HE.onClick (ShortcutEditorAct OpEnableTouchKeyboardCustomize)
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-reset-all"
+                            , HE.onClick (ShortcutEditorAct OpRequestResetAll)
                             ]
-                            [ text (ms scUi.shortcutsTouchEnableExtKbd) ]
+                            [ text (ms scUi.shortcutsResetAll) ]
+                      | canCustomize && not (Map.null state.customShortcuts)
+                      ]
+                        <> [ H.button_
+                                [ HP.type_ "button"
+                                , HP.class_ (if isEditMode then "tt-btn tt-btn-primary tt-btn-compact tt-shortcuts-edit-toggle" else "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-edit-toggle")
+                                , HE.onClick (ShortcutEditorAct OpToggleEditMode)
+                                ]
+                                [ text (ms (if isEditMode then scUi.shortcutsEditModeDone else scUi.shortcutsEditModeEnter)) ]
+                           | canCustomize
+                           ]
+                    )
+                ]
+          , H.p_ [ HP.class_ "tt-modal-body tt-shortcuts-subtitle" ]
+                [ text (ms msgs.shortcutsModalSubtitle) ]
+          ]
+            <> [ H.div_
+                    [ HP.class_ "tt-prefs-transfer-bar"
+                    , HP.role_ "group"
+                    , HP.aria_ "label" (ms pUi.transferBarAriaShortcuts)
+                    ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-export-btn"
+                          , HE.onClick (ShortcutEditorAct OpExportShortcutsJson)
+                          ] <> disabledAttr state.isLoggingOut
+                        )
+                        [ text (ms pUi.actionExportShortcutsJson) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-import-btn"
+                          , HE.onClick (ShortcutEditorAct OpImportShortcutsJson)
+                          ] <> disabledAttr state.isLoggingOut
+                        )
+                        [ text (ms pUi.actionImportShortcutsJson) ]
+                    ]
+               | isJust (currentUserProfile state)
+               ]
+            <> [ H.div_ [ HP.class_ "tt-shortcuts-ext-kbd-bar", HP.role_ "note" ]
+                    [ H.span_ [ HP.class_ "tt-shortcuts-ext-kbd-hint" ] [ text (ms scUi.shortcutsTouchExtKbdHint) ]
+                    , H.button_
+                        [ HP.type_ "button"
+                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-shortcuts-ext-kbd-enable"
+                        , HE.onClick (ShortcutEditorAct OpEnableTouchKeyboardCustomize)
                         ]
-                   | not canCustomize
-                   ]
-                <> [ renderFilterToolbar ]
-                <> maybe [] renderReverseLookupBanner state.shortcutEditor.reverseLookupChord
-                <> maybe [] renderTransferError state.shortcutsTransferError
-                <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
-                <> (if canCustomize && state.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
-                <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
-                <> [ if null gridItems && hasAnyFilter
-                        then H.p_ [ HP.class_ "tt-shortcuts-empty-filter", HP.role_ "status" ]
-                            [ text (ms scUi.shortcutsFilterEmpty) ]
-                        else H.div_ [ HP.class_ "tt-shortcuts-grid" ] gridItems
-                   , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
-                        [ text (ms msgs.shortcutsBrowserReservedNote) ]
-                   ]
-            )
-        ]
+                        [ text (ms scUi.shortcutsTouchEnableExtKbd) ]
+                    ]
+               | not canCustomize
+               ]
+            <> [ renderFilterToolbar ]
+            <> maybe [] renderReverseLookupBanner state.shortcutEditor.reverseLookupChord
+            <> maybe [] renderTransferError state.shortcutsTransferError
+            <> (if canCustomize then maybe [] renderValidationError state.shortcutEditor.validationError else [])
+            <> (if canCustomize && state.shortcutEditor.confirmingResetAll then renderResetAllConfirmBanner else [])
+            <> (if canCustomize then maybe [] renderConflictBanner state.shortcutEditor.pendingConflict else [])
+            <> [ if null gridItems && hasAnyFilter
+                    then H.p_ [ HP.class_ "tt-shortcuts-empty-filter", HP.role_ "status" ]
+                        [ text (ms scUi.shortcutsFilterEmpty) ]
+                    else H.div_ [ HP.class_ "tt-shortcuts-grid" ] gridItems
+               , H.p_ [ HP.class_ "tt-shortcuts-footer-note" ]
+                    [ text (ms msgs.shortcutsBrowserReservedNote) ]
+               ]
+        )
   where
     scUi :: ShortcutUiMessages
     scUi = msgs.shortcutUi
@@ -321,11 +306,11 @@ viewShortcutsHelpModal msgs state =
             ]
         ]
 
-    modalCardClass :: Text
-    modalCardClass =
+    contentClass :: Text
+    contentClass =
         if isEditMode
-            then "tt-modal-card tt-shortcuts-modal tt-shortcuts-modal-editing"
-            else "tt-modal-card tt-shortcuts-modal"
+            then "tt-shortcuts-tab-content tt-shortcuts-modal tt-shortcuts-modal-editing"
+            else "tt-shortcuts-tab-content tt-shortcuts-modal"
 
     renderTransferError :: Text -> [View () () ClientState ClientAction]
     renderTransferError errTxt =
@@ -856,125 +841,7 @@ viewMacroModalError Nothing    = H.div_ [ HP.class_ "tt-slot-empty" ] []
 viewMacroModalError (Just err) =
     H.div_ [ HP.class_ "tt-macro-error", HP.role_ "alert" ] [ text (ms err) ]
 
--- | キーボードマクロ回数指定／末尾まで繰り返し再生モーダルを描画する。
-viewMacroRepeatModal ::
-       UiMessages
-    -> ClientState
-    -> View () () ClientState ClientAction
-viewMacroRepeatModal msgs state =
-    let ui :: MacroUiMessages
-        ui = msgs.macroUi
-
-        msUi :: MacroUiState
-        msUi = state.macroUiState
-
-        slots :: [MacroSlot]
-        slots = state.macroStore.slots
-
-        effectiveSlotId :: MacroSlotId
-        effectiveSlotId
-            | any (\ s -> s.slotId == msUi.macroRepeatSlotId) slots = msUi.macroRepeatSlotId
-            | otherwise = case slots of
-                (firstSlot : _) -> firstSlot.slotId
-                []              -> msUi.macroRepeatSlotId
-
-        hasAnySteps :: Bool
-        hasAnySteps = any (\ s -> s.slotId == effectiveSlotId && not (null s.steps)) slots
-
-        renderSlotOption :: MacroSlot -> View () () ClientState ClientAction
-        renderSlotOption slot =
-            let optLabel :: Text
-                optLabel = macroSlotDisplayName ui slot <> " (" <> formatRecStepsCount msgs (length slot.steps) <> ")"
-            in  H.option_
-                    [ HP.value_ (ms (toText slot.slotId))
-                    , HP.selected_ (slot.slotId == effectiveSlotId)
-                    ]
-                    [ text (ms optLabel) ]
-
-        slotOptions :: [View () () ClientState ClientAction]
-        slotOptions
-            | null slots =
-                [ H.option_
-                    [ HP.value_ (ms (toText quickSlotId))
-                    , HP.selected_ True
-                    ]
-                    [ text (ms (ui.quickSlotDefaultName <> " (" <> formatRecStepsCount msgs 0 <> ")")) ]
-                ]
-            | otherwise = map renderSlotOption slots
-    in  H.div_
-            [ HP.class_ "tt-modal-backdrop"
-            , HP.role_ "dialog"
-            , HP.aria_ "modal" "true"
-            , HP.aria_ "label" (ms ui.repeatModalTitle)
-            ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (MacroAct CloseMacroRepeatModal) ] []
-            , H.div_ [ HP.class_ "tt-modal-card tt-macro-repeat-modal" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.repeatModalTitle) ]
-                , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.repeatModalLead) ]
-                , viewMacroModalError msUi.macroRepeatError
-                , H.form_
-                    [ HP.class_ "tt-macro-repeat-form"
-                    , boolProp "noValidate" True
-                    , HE.onSubmit (MacroAct ExecuteMacroRepeat)
-                    ]
-                    [ H.label_ [ HP.class_ "tt-field" ]
-                        [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms ui.repeatSlotLabel) ]
-                        , H.select_
-                            [ HP.id_ "tt-macro-repeat-slot-select"
-                            , HP.class_ "tt-select"
-                            , HP.value_ (ms (toText effectiveSlotId))
-                            , HE.onChange (MacroAct . UpdateMacroRepeatSlot . MacroSlotId . toTextFromMiso)
-                            ]
-                            slotOptions
-                        ]
-                    , H.label_ [ HP.class_ "tt-field" ]
-                        [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms ui.repeatCountLabel) ]
-                        , H.input_
-                            ( [ HP.id_ "tt-macro-repeat-count-input"
-                              , HP.type_ "number"
-                              , HP.min_ "1"
-                              , HP.max_ "10000"
-                              , textProp "inputmode" "numeric"
-                              , HP.class_ "tt-input"
-                              , HP.value_ (ms msUi.macroRepeatCountInput)
-                              , HE.onInput (MacroAct . UpdateMacroRepeatCountInput . toTextFromMiso)
-                              ] <> disabledAttr msUi.macroRepeatUntilEnd
-                            )
-                        ]
-                    , H.label_ [ HP.class_ "tt-macro-checkbox-row" ]
-                        [ H.input_
-                            [ HP.id_ "tt-macro-repeat-until-end"
-                            , HP.type_ "checkbox"
-                            , HP.checked_ msUi.macroRepeatUntilEnd
-                            , HE.onChecked (\ (Checked _) -> MacroAct ToggleMacroRepeatUntilEnd)
-                            ]
-                        , H.span_ [] [ text (ms ui.repeatUntilEndLabel) ]
-                        ]
-                    , if hasAnySteps
-                        then H.div_ [ HP.class_ "tt-slot-empty" ] []
-                        else H.p_ [ HP.class_ "tt-macro-empty-hint", HP.role_ "status" ]
-                            [ text (ms ui.noticeReplayEmpty) ]
-                    , H.div_ [ HP.class_ "tt-modal-actions" ]
-                        [ H.button_
-                            [ HP.type_ "button"
-                            , HP.class_ "tt-btn tt-btn-secondary"
-                            , textProp "data-modal-close" "true"
-                            , HE.onClick (MacroAct CloseMacroRepeatModal)
-                            ]
-                            [ text (ms ui.repeatActionCancel) ]
-                        , H.button_
-                            ( [ HP.id_ "tt-macro-repeat-run-btn"
-                              , HP.type_ "submit"
-                              , HP.class_ "tt-btn tt-btn-primary"
-                              ] <> disabledAttr (not hasAnySteps)
-                            )
-                            [ text (ms ui.repeatActionRun) ]
-                        ]
-                    ]
-                ]
-            ]
-
--- | キーボードマクロスロット管理・JSON 入出力モーダルを描画する。
+-- | キーボードマクロスロット管理・繰り返し再生・JSON 入出力モーダルを描画する (M78 RF-UI-02)。
 viewMacroManagerModal ::
        UiMessages
     -> ClientState
@@ -997,6 +864,101 @@ viewMacroManagerModal msgs state =
 
         hasActiveSteps :: Bool
         hasActiveSteps = maybe False (not . null . (.steps)) (getActiveMacroSlot state.macroStore)
+
+        effectiveRepeatSlotId :: MacroSlotId
+        effectiveRepeatSlotId = resolveEffectiveRepeatSlotId msUi.macroRepeatSlotId state.macroStore
+
+        hasRepeatSteps :: Bool
+        hasRepeatSteps = any (\ s -> s.slotId == effectiveRepeatSlotId && not (null s.steps)) slots
+
+        renderRepeatSlotOption :: MacroSlot -> View () () ClientState ClientAction
+        renderRepeatSlotOption slot =
+            let optLabel :: Text
+                optLabel = macroSlotDisplayName ui slot <> " (" <> formatRecStepsCount msgs (length slot.steps) <> ")"
+            in  H.option_
+                    [ HP.value_ (ms (toText slot.slotId))
+                    , HP.selected_ (slot.slotId == effectiveRepeatSlotId)
+                    ]
+                    [ text (ms optLabel) ]
+
+        repeatSlotOptions :: [View () () ClientState ClientAction]
+        repeatSlotOptions
+            | null slots =
+                [ H.option_
+                    [ HP.value_ (ms (toText quickSlotId))
+                    , HP.selected_ True
+                    ]
+                    [ text (ms (ui.quickSlotDefaultName <> " (" <> formatRecStepsCount msgs 0 <> ")")) ]
+                ]
+            | otherwise = map renderRepeatSlotOption slots
+
+        repeatPlaybackSection :: [View () () ClientState ClientAction]
+        repeatPlaybackSection
+            | isNothing state.selectedDocument = []
+            | otherwise =
+                [ H.section_
+                    [ HP.class_ "tt-macro-repeat-section"
+                    , HP.aria_ "label" (ms msgs.editorToolsUi.macroRepeatSectionTitle)
+                    ]
+                    [ H.h3_ [ HP.class_ "tt-macro-section-title" ] [ text (ms msgs.editorToolsUi.macroRepeatSectionTitle) ]
+                    , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.repeatModalLead) ]
+                    , viewMacroModalError msUi.macroRepeatError
+                    , H.form_
+                        [ HP.class_ "tt-macro-repeat-form"
+                        , boolProp "noValidate" True
+                        , HE.onSubmit (MacroAct ExecuteMacroRepeat)
+                        ]
+                        [ H.div_ [ HP.class_ "tt-macro-repeat-fields" ]
+                            [ H.label_ [ HP.class_ "tt-field" ]
+                                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms ui.repeatSlotLabel) ]
+                                , H.select_
+                                    [ HP.id_ "tt-macro-repeat-slot-select"
+                                    , HP.class_ "tt-select"
+                                    , HP.value_ (ms (toText effectiveRepeatSlotId))
+                                    , HE.onChange (MacroAct . UpdateMacroRepeatSlot . MacroSlotId . toTextFromMiso)
+                                    ]
+                                    repeatSlotOptions
+                                ]
+                            , H.label_ [ HP.class_ "tt-field" ]
+                                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms ui.repeatCountLabel) ]
+                                , H.input_
+                                    ( [ HP.id_ "tt-macro-repeat-count-input"
+                                      , HP.type_ "number"
+                                      , HP.min_ "1"
+                                      , HP.max_ "10000"
+                                      , textProp "inputmode" "numeric"
+                                      , HP.class_ "tt-input"
+                                      , HP.value_ (ms msUi.macroRepeatCountInput)
+                                      , HE.onInput (MacroAct . UpdateMacroRepeatCountInput . toTextFromMiso)
+                                      ] <> disabledAttr msUi.macroRepeatUntilEnd
+                                    )
+                                ]
+                            ]
+                        , H.div_ [ HP.class_ "tt-macro-repeat-controls" ]
+                            [ H.label_ [ HP.class_ "tt-macro-checkbox-row" ]
+                                [ H.input_
+                                    [ HP.id_ "tt-macro-repeat-until-end"
+                                    , HP.type_ "checkbox"
+                                    , HP.checked_ msUi.macroRepeatUntilEnd
+                                    , HE.onChecked (\ (Checked _) -> MacroAct ToggleMacroRepeatUntilEnd)
+                                    ]
+                                , H.span_ [] [ text (ms ui.repeatUntilEndLabel) ]
+                                ]
+                            , H.button_
+                                ( [ HP.id_ "tt-macro-repeat-run-btn"
+                                  , HP.type_ "submit"
+                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+                                  ] <> disabledAttr (not canEditEditor || not hasRepeatSteps)
+                                )
+                                [ text (ms ui.repeatActionRun) ]
+                            ]
+                        , if hasRepeatSteps
+                            then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                            else H.p_ [ HP.class_ "tt-macro-empty-hint", HP.role_ "status" ]
+                                [ text (ms ui.noticeReplayEmpty) ]
+                        ]
+                    ]
+                ]
 
         formatStepLabel :: MacroStep -> Text
         formatStepLabel step@(MacroExtensionCmd extId cmdId mParams) =
@@ -1244,6 +1206,7 @@ viewMacroManagerModal msgs state =
                             ]
                        | isJust (currentUserProfile state)
                        ]
+                    <> repeatPlaybackSection
                     <> [ H.form_
                             [ HP.class_ "tt-macro-save-form"
                             , boolProp "noValidate" True

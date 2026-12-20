@@ -2,56 +2,33 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   loginViaUi,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function selectMobileToolbarPosition(page, fullLabel) {
-  await openDisplaySettingsOnViewport(page);
-  const group = page.locator('.tt-display-settings-bar').getByRole('group', { name: '操作バー' });
+  const modal = await openSettingsModal(page, 'display');
+  const group = modal.getByRole('group', { name: '操作バー' });
   await expect(group).toBeVisible({ timeout: 10_000 });
   await group.getByRole('button', { name: fullLabel }).click();
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function selectLayoutDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  const group = page.locator('.tt-display-settings-bar').getByRole('group', { name: 'レイアウト' });
+  const modal = await openSettingsModal(page, 'display');
+  const group = modal.getByRole('group', { name: 'レイアウト' });
   await expect(group).toBeVisible({ timeout: 10_000 });
   await group.getByRole('button', { name: label }).click();
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function measureEditorLayout(page) {
@@ -432,19 +409,19 @@ test.describe('MT-41: One-Handed Mobile Bottom Toolbar Dock & 1-Row Keyboard Acc
         expect(desktopMetrics.toolbar).not.toBeNull();
         expect(desktopMetrics.workspace).not.toBeNull();
         expect(desktopMetrics.toolbar.bottom).toBeLessThanOrEqual(desktopMetrics.workspace.top + 2);
-        await expect(desktopPage.locator('.tt-toolbar-group-primary')).toBeVisible();
+        await expect(desktopPage.locator('.tt-toolbar-group-thumb')).toBeVisible();
         await expect(desktopPage.locator('.tt-editor-toolbar').getByRole('tab', { name: '分割' })).toBeVisible();
 
-        // Display settings bar hides the mobile-only toolbar position group on desktop wide viewports
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-        await expect(desktopPage.locator('.tt-display-settings-bar')).toBeVisible({ timeout: 10_000 });
+        // Unified Settings modal hides the mobile-only toolbar position group on desktop wide viewports
+        const desktopSettings = await openSettingsModal(desktopPage, 'display');
         await expect(
-          desktopPage.locator('.tt-display-settings-bar').getByRole('group', { name: '操作バー' })
+          desktopSettings.getByRole('group', { name: '操作バー' })
         ).toBeHidden();
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
+        await closeSettingsModal(desktopPage);
 
-        // Clean up created document via UI
-        await desktopPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+        // Clean up created document via UI (via toolbar "..." overflow menu on PC)
+        const desktopMore = await openToolbarMoreMenu(desktopPage);
+        await desktopMore.getByRole('button', { name: 'ゴミ箱へ' }).click();
         await expect(desktopPage.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
         await desktopPage.getByRole('tab', { name: 'ゴミ箱' }).click();
         await desktopPage

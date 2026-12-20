@@ -109,11 +109,13 @@ test.describe('MT-84..MT-86: Batch Organize, Folder/Tag Management, ZIP/Frontmat
       await page.locator('.tt-bulk-pin-btn').click();
       await expect(page.locator('.tt-doc-item-pinned')).toHaveCount(2, { timeout: 10_000 });
 
-      // Re-select doc1 & doc2 and move to betaFolder
+      // Re-select doc1 & doc2 and move to betaFolder (RF-UI-04: inline folder chips, zero <datalist>)
       await page.locator('.tt-doc-select-btn', { hasText: `M66整理文書1 ${shortId}` }).click();
       await page.locator('.tt-doc-select-btn', { hasText: `M66整理文書2 ${shortId}` }).click();
       await expect(page.locator('.tt-bulk-selected-count')).toContainText('2');
       await page.locator('.tt-bulk-panel-btn', { hasText: '移動' }).click();
+      await expect(page.locator('#tt-bulk-folder-datalist')).toHaveCount(0);
+      await expect(page.locator('.tt-bulk-inline-panel .tt-folder-suggestions')).toBeVisible();
       await page.locator('.tt-bulk-folder-input').fill(betaFolder);
       await page.locator('.tt-bulk-apply-btn').click();
       // Only doc3 remains in alphaFolder
@@ -307,7 +309,7 @@ test.describe('MT-84..MT-86: Batch Organize, Folder/Tag Management, ZIP/Frontmat
       await expect(page.locator('.tt-header-template-btn')).toBeVisible({ timeout: 15_000 });
 
       // Create document from template directly via Command Palette ('>' prefix)
-      await page.locator('.tt-quick-switcher-trigger-btn').click();
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       const paletteInput = page.locator('#tt-command-palette-input');
       await expect(paletteInput).toBeVisible({ timeout: 10_000 });
       await paletteInput.fill(`>${tplNameUpdated}`);

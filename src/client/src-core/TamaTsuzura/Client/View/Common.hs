@@ -10,7 +10,10 @@ module TamaTsuzura.Client.View.Common
     , viewPinIcon
     , viewMoreIcon
     , viewDuplicateIcon
+    , viewThemeIcon
+    , viewSettingsIcon
     , viewErrorBanner
+    , viewFolderSuggestionChips
     , isPrefsSyncBusy
     , canSyncPrefsNow
     , viewPrefsSyncBadge
@@ -57,6 +60,7 @@ import qualified Miso.Svg.Property              as SP
 import           TamaTsuzura.Client.App
     ( ClientAction(..)
     , ClientState(..)
+    , FolderSuggestionItem(..)
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
     , currentAuthSession
@@ -69,7 +73,7 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.OfflineSync (NetworkStatus(..))
 import           TamaTsuzura.Common.Auth        (UserProfile(..))
-import           TamaTsuzura.Common.Document    (DocumentTitle)
+import           TamaTsuzura.Common.Document    (DocumentTitle, FolderPath)
 import           TamaTsuzura.Common.Text        (ToText(..))
 
 -- | ユーザー設定マルチ端末同期が現在実行中かを判定する。
@@ -245,6 +249,60 @@ viewDuplicateIcon =
             ]
         ]
 
+-- | インライン SVG の配色テーマ切替アイコン（太陽／半月コントラスト）を描画する。
+viewThemeIcon :: View () () ClientState ClientAction
+viewThemeIcon =
+    H.span_
+        [ HP.class_ "tt-icon tt-icon-theme"
+        , HP.aria_ "hidden" "true"
+        ]
+        [ S.svg_
+            [ SP.viewBox_ "0 0 16 16"
+            , SP.fill_ "none"
+            , textProp "focusable" "false"
+            ]
+            [ S.circle_
+                [ SP.cx_ "8"
+                , SP.cy_ "8"
+                , SP.r_ "5.75"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.4"
+                ]
+            , S.path_
+                [ SP.d_ "M8 2.25A5.75 5.75 0 0 1 8 13.75Z"
+                , SP.fill_ "currentColor"
+                ]
+            ]
+        ]
+
+-- | インライン SVG の設定（歯車）アイコンを描画する。
+viewSettingsIcon :: View () () ClientState ClientAction
+viewSettingsIcon =
+    H.span_
+        [ HP.class_ "tt-icon tt-icon-settings"
+        , HP.aria_ "hidden" "true"
+        ]
+        [ S.svg_
+            [ SP.viewBox_ "0 0 16 16"
+            , SP.fill_ "none"
+            , textProp "focusable" "false"
+            ]
+            [ S.circle_
+                [ SP.cx_ "8"
+                , SP.cy_ "8"
+                , SP.r_ "2.3"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.4"
+                ]
+            , S.path_
+                [ SP.d_ "M8 1.8V3.2M8 12.8V14.2M1.8 8H3.2M12.8 8H14.2M3.6 3.6L4.6 4.6M11.4 11.4L12.4 12.4M12.4 3.6L11.4 4.6M4.6 11.4L3.6 12.4"
+                , SP.stroke_ "currentColor"
+                , SP.strokeWidth_ "1.4"
+                , SP.strokeLinecap_ "round"
+                ]
+            ]
+        ]
+
 -- | エラーメッセージバナー（閉じるボタン付き）を描画する。
 viewErrorBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction
 viewErrorBanner _ Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -258,6 +316,34 @@ viewErrorBanner msgs (Just errText) =
             ]
             [ text (ms msgs.actionDismissError) ]
         ]
+
+-- | フォルダ候補チップ一覧を描画する。
+-- モバイル・デスクトップ全ブラウザで一貫した候補補完を提供するため、
+-- Safari / iOS で挙動差の大きい @\<datalist\>@ ではなくインラインチップを採用している (M78 RF-UI-04)。
+viewFolderSuggestionChips ::
+       Text
+    -> [FolderSuggestionItem]
+    -> (FolderPath -> ClientAction)
+    -> View () () ClientState ClientAction
+viewFolderSuggestionChips ariaLabel items onSelect
+    | null items = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    | otherwise  =
+        H.div_
+            [ HP.class_ "tt-suggestion-list tt-folder-suggestions"
+            , HP.role_ "group"
+            , HP.aria_ "label" (ms ariaLabel)
+            ]
+            (map renderChip items)
+  where
+    renderChip :: FolderSuggestionItem -> View () () ClientState ClientAction
+    renderChip item =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (if item.isActive then "tt-suggestion-chip tt-suggestion-chip-active" else "tt-suggestion-chip")
+            , HP.aria_ "pressed" (if item.isActive then "true" else "false")
+            , HE.onClick (onSelect item.folder)
+            ]
+            [ text (ms (toText item.folder)) ]
 
 -- | パスワード表示/非表示トグル付き入力欄の描画設定。
 data PasswordFieldConfig = PasswordFieldConfig

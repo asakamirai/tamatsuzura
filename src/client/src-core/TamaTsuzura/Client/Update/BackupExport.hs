@@ -278,6 +278,8 @@ import           TamaTsuzura.Client.State.Helpers
     , setAutoDismissNotice
     , setMaybeNotice
     , hasBlockingModalOpen
+    , isSettingsModalBusy
+    , closeSettingsModalStateIfIdle
     , setFilterStatus
     )
 import           TamaTsuzura.Client.Update.Core
@@ -901,7 +903,7 @@ handleOpenBackupZipModal env = do
                 { commandPaletteOpen  = False
                 , commandPaletteQuery = ""
                 }
-            , shortcutsModalOpen  = False
+            , settingsModalTab    = Nothing
             , exportModalOpen     = False
             , headerMenuOpen      = False
             , listBottomMenuOpen  = False
@@ -2379,7 +2381,7 @@ handleFileDropped env dropEvt = do
                             { commandPaletteOpen  = False
                             , commandPaletteQuery = ""
                             }
-                        , shortcutsModalOpen  = False
+                        , settingsModalTab    = Nothing
                         , exportModalOpen     = False
                         , headerMenuOpen      = False
                         , listBottomMenuOpen  = False
@@ -2426,15 +2428,17 @@ handleExportCurrentDocument env = do
 handleOpenExportModal :: Effect () () ClientState ClientAction
 handleOpenExportModal =
     modify $ \ s ->
-        if isJust s.selectedDocument
-            then s
-                { exportModalOpen     = True
-                , quickPalette = s.quickPalette
-                    { commandPaletteOpen  = False
-                    , commandPaletteQuery = ""
-                    }
-                , shortcutsModalOpen  = False
-                }
+        if isJust s.selectedDocument && not (isSettingsModalBusy s)
+            then
+                let base :: ClientState
+                    base = closeSettingsModalStateIfIdle s
+                in  base
+                        { exportModalOpen = True
+                        , quickPalette = base.quickPalette
+                            { commandPaletteOpen  = False
+                            , commandPaletteQuery = ""
+                            }
+                        }
             else s
 
 -- | 'CloseExportModal' アクションを処理する: 形式変換エクスポートモーダルを閉じる

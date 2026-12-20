@@ -77,7 +77,7 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
       createdDocIds.push(trashDoc.id);
 
       await page.locator('.tt-user-pill-btn').click();
-      const accModal = page.locator('.tt-account-modal');
+      const accModal = page.locator('.tt-settings-modal-account');
       await expect(accModal).toBeVisible({ timeout: 10_000 });
       await expect(accModal.locator('.tt-account-storage-section')).toBeVisible({ timeout: 10_000 });
       await expect(accModal.locator('.tt-account-storage-section')).toContainText('件');
@@ -154,12 +154,15 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
       const vertWritingMode = await vertPreview.evaluate((el) => getComputedStyle(el).writingMode);
       expect(vertWritingMode).toBe('vertical-rl');
 
-      // Open public display settings bar -> verify reader-only controls (no version-info / auth sync buttons)
+      // Open public display settings modal -> verify reader-only controls (no version-info / auth sync buttons)
       await pubPage.locator('.tt-public-share-header').getByRole('button', { name: '表示', exact: true }).click();
-      const pubDispBar = pubPage.locator('.tt-public-display-settings-bar');
-      await expect(pubDispBar).toBeVisible({ timeout: 10_000 });
-      await expect(pubDispBar.locator('.tt-version-trigger-btn')).toHaveCount(0);
-      await expect(pubDispBar.locator('.tt-display-sync-group')).toHaveCount(0);
+      const pubDispModal = pubPage.locator('.tt-settings-modal');
+      await expect(pubDispModal).toBeVisible({ timeout: 10_000 });
+      await expect(pubDispModal.locator('.tt-settings-tabs')).toHaveCount(0);
+      await expect(pubDispModal.locator('.tt-version-trigger-btn')).toHaveCount(0);
+      await expect(pubDispModal.locator('.tt-display-sync-group')).toHaveCount(0);
+      await pubDispModal.locator('[data-modal-close="true"]').click();
+      await expect(pubDispModal).toBeHidden({ timeout: 5_000 });
 
       await pubPage.locator('.tt-public-writing-btn').click();
       await expect(pubPage.locator('.tt-public-share-article-vertical')).toHaveCount(0);
@@ -229,7 +232,7 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
 
           // Open Account Settings on device 1 -> verify 2 sessions -> revoke other sessions
           await epPage1.locator('.tt-user-pill-btn').click();
-          const epModal = epPage1.locator('.tt-account-modal');
+          const epModal = epPage1.locator('.tt-settings-modal-account');
           await expect(epModal).toBeVisible({ timeout: 10_000 });
           await expect(epModal.locator('.tt-sessions-list > li')).toHaveCount(2, { timeout: 10_000 });
           await expect(epModal.locator('.tt-sessions-list')).toContainText('現在の端末');

@@ -73,6 +73,216 @@
     gap: 0.5rem;
   }
 
+  /* Unified Tabbed Settings Modal (M78 RF-UI-01) */
+  .tt-modal-card.tt-settings-modal {
+    width: min(780px, 95vw);
+    max-width: 780px;
+    max-height: min(88dvh, calc(var(--tt-viewport-height, 100dvh) - 1.5rem));
+    display: flex;
+    flex-direction: column;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .tt-settings-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.85rem 1.15rem;
+    border-bottom: 1px solid var(--tt-border);
+    flex-shrink: 0;
+  }
+
+  .tt-settings-title {
+    margin: 0;
+  }
+
+  .tt-settings-tabs {
+    display: flex;
+    align-items: stretch;
+    gap: 0.25rem;
+    padding: 0.35rem 1.15rem 0;
+    border-bottom: 1px solid var(--tt-border);
+    background: var(--tt-surface-subtle);
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: thin;
+    flex-shrink: 0;
+  }
+
+  .tt-settings-tab-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    white-space: nowrap;
+    flex-shrink: 0;
+    min-height: 36px;
+    padding: 0.35rem 0.75rem;
+    border: 1px solid transparent;
+    border-bottom: 2px solid transparent;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    color: var(--tt-muted);
+    font: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .tt-settings-tab-btn:hover:not(:disabled) {
+    color: var(--tt-text);
+    background: var(--tt-surface-muted);
+  }
+
+  .tt-settings-tab-btn:focus-visible {
+    outline: 2px solid var(--tt-focus-ring);
+    outline-offset: -2px;
+  }
+
+  .tt-settings-tab-btn-active {
+    background: var(--tt-surface);
+    color: var(--tt-primary-text);
+    border-color: var(--tt-border);
+    border-bottom-color: var(--tt-primary);
+    font-weight: 700;
+  }
+
+  .tt-settings-body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    padding: 1rem 1.15rem 1.2rem;
+  }
+
+  .tt-settings-display-tab {
+    display: flex;
+    flex-direction: column;
+    gap: 1.05rem;
+  }
+
+  .tt-settings-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding-bottom: 0.9rem;
+    border-bottom: 1px solid var(--tt-border);
+  }
+
+  .tt-settings-section:last-child {
+    padding-bottom: 0;
+    border-bottom: none;
+  }
+
+  .tt-settings-section-title {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--tt-text);
+  }
+
+  .tt-settings-group-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .tt-settings-display-tab .tt-display-setting-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem 0.75rem;
+    width: 100%;
+  }
+
+  .tt-settings-sync-shortcut {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem 0.75rem;
+    padding: 0.65rem 0.8rem;
+    background: var(--tt-surface-subtle);
+    border: 1px solid var(--tt-border);
+    border-radius: 8px;
+  }
+
+  .tt-settings-sync-shortcut-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .tt-settings-sync-shortcut-hint {
+    font-size: 0.78rem;
+    color: var(--tt-muted);
+  }
+
+  .tt-settings-tab-summary-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-bottom: 0.55rem;
+  }
+
+  .tt-settings-body .tt-shortcuts-tab-content,
+  .tt-settings-body .tt-account-modal,
+  .tt-settings-body .tt-version-modal,
+  .tt-settings-body .tt-settings-ext-tab {
+    width: 100%;
+    max-width: none;
+    max-height: none;
+    padding: 0;
+    margin: 0;
+    box-shadow: none;
+    background: transparent;
+    overflow: visible;
+  }
+
+  .tt-version-footer-actions {
+    margin-top: 0.85rem;
+  }
+
+  /* Integrated Repeat Playback section inside Macro Manager modal (M78 RF-UI-02) */
+  .tt-macro-repeat-section {
+    padding: 0.75rem 0.85rem;
+    margin-bottom: 0.75rem;
+    background: var(--tt-surface-subtle);
+    border: 1px solid var(--tt-border);
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .tt-macro-section-title {
+    margin: 0;
+    font-size: 0.9rem;
+    font-weight: 700;
+    color: var(--tt-text);
+  }
+
+  .tt-macro-repeat-fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.55rem;
+  }
+
+  .tt-macro-repeat-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    margin-top: 0.45rem;
+  }
+
   .tt-command-palette {
     width: min(560px, 94vw);
     max-width: 560px;
@@ -1181,13 +1391,6 @@
     background: var(--tt-err-bg);
     color: var(--tt-err-text);
     border: 1px solid var(--tt-err-border);
-  }
-
-  .tt-macro-repeat-modal {
-    width: min(440px, 100%);
-    max-width: 440px;
-    max-height: calc(var(--tt-viewport-height, 100dvh) - 2rem);
-    overflow-y: auto;
   }
 
   .tt-macro-error {
@@ -2386,10 +2589,8 @@
     }
 
     .tt-modal-card.tt-command-palette,
-    .tt-modal-card.tt-account-modal,
-    .tt-modal-card.tt-export-modal,
-    .tt-modal-card.tt-shortcuts-modal,
-    .tt-modal-card.tt-version-modal {
+    .tt-modal-card.tt-settings-modal,
+    .tt-modal-card.tt-export-modal {
       max-height: calc(var(--tt-viewport-height, 100dvh) - 2rem);
     }
   }
@@ -2474,6 +2675,33 @@
   }
 
   @media (max-width: 600px) {
+    .tt-modal-card.tt-settings-modal {
+      width: calc(100vw - 0.75rem);
+      max-height: min(92dvh, calc(var(--tt-viewport-height, 100dvh) - 0.75rem));
+    }
+
+    .tt-settings-header {
+      padding: 0.65rem 0.8rem;
+    }
+
+    .tt-settings-tabs {
+      padding: 0.25rem 0.65rem 0;
+    }
+
+    .tt-settings-tab-btn {
+      min-height: 44px;
+      padding: 0.3rem 0.6rem;
+      font-size: 0.8rem;
+    }
+
+    .tt-settings-body {
+      padding: 0.75rem 0.8rem 0.95rem;
+    }
+
+    .tt-macro-repeat-fields {
+      grid-template-columns: 1fr;
+    }
+
     .tt-backup-zip-modal {
       width: calc(100vw - 1rem);
       max-height: calc(100dvh - 1rem);
@@ -2491,12 +2719,36 @@
 }
 
 @layer density {
-  :root[data-effective-density="compact"] .tt-display-settings-bar .tt-version-trigger-btn {
-    min-height: var(--tt-ctrl-h);
-    min-width: auto;
-    padding: 0.12rem 0.48rem;
-    font-size: var(--tt-ctrl-font);
-    border-radius: var(--tt-ctrl-radius);
+  :root[data-effective-density="compact"] .tt-settings-header {
+    padding: 0.5rem 0.75rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-tabs {
+    padding: 0.2rem 0.65rem 0;
+    gap: 0.16rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-tab-btn {
+    min-height: 30px;
+    padding: 0.18rem 0.52rem;
+    font-size: 0.76rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-body {
+    padding: 0.65rem 0.75rem 0.85rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-display-tab {
+    gap: 0.65rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-section {
+    gap: 0.38rem;
+    padding-bottom: 0.6rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-settings-group-list {
+    gap: 0.34rem;
   }
 
   :root[data-effective-density="compact"] .tt-ext-version {
@@ -2564,6 +2816,10 @@
   :root[data-effective-density="compact"] .tt-modal-card {
     padding: 0.72rem 0.78rem;
     border-radius: 10px;
+  }
+
+  :root[data-effective-density="compact"] .tt-modal-card.tt-settings-modal {
+    padding: 0;
   }
 
   :root[data-effective-density="compact"] .tt-modal-title {
@@ -2803,10 +3059,8 @@
     }
 
     :root[data-effective-density="compact"] .tt-modal-card.tt-command-palette,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-account-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-export-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-shortcuts-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-version-modal {
+    :root[data-effective-density="compact"] .tt-modal-card.tt-settings-modal,
+    :root[data-effective-density="compact"] .tt-modal-card.tt-export-modal {
       width: 100%;
       max-height: calc(var(--tt-viewport-height, 100dvh) - 0.9rem);
     }
@@ -2823,11 +3077,8 @@
     }
 
     :root[data-effective-density="compact"] .tt-modal-card.tt-command-palette,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-account-modal,
+    :root[data-effective-density="compact"] .tt-modal-card.tt-settings-modal,
     :root[data-effective-density="compact"] .tt-modal-card.tt-export-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-shortcuts-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-version-modal,
-    :root[data-effective-density="compact"] .tt-modal-card.tt-macro-repeat-modal,
     :root[data-effective-density="compact"] .tt-modal-card.tt-macro-manager-modal {
       max-height: calc(var(--tt-viewport-height, 100dvh) - 0.6rem);
     }
@@ -3108,6 +3359,12 @@
 
     .tt-backup-meta-badge {
       border: 1px solid CanvasText;
+    }
+
+    .tt-settings-tab-btn-active {
+      background: Highlight;
+      color: HighlightText;
+      border-color: Highlight;
     }
   }
 }

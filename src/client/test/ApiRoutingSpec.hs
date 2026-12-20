@@ -82,8 +82,7 @@ import           TamaTsuzura.Client.Api
     , withExpectedUserId
     )
 import           TamaTsuzura.Client.App
-    ( AccountSettingsState(..)
-    , AuthFormMode(..)
+    ( AuthFormMode(..)
     , AuthState(..)
     , BulkOrganizeAction(..)
     , BulkOrganizeState(..)
@@ -94,6 +93,7 @@ import           TamaTsuzura.Client.App
     , EditorViewMode(..)
     , MobilePane(..)
     , PendingNavigation(..)
+    , SettingsTab(..)
     , WorkspaceLoadState(..)
     , SwrStatus(..)
     , SwrBootPayload(..)
@@ -1455,17 +1455,17 @@ spec = do
                     baseEnv
                 unauthSt :: ClientState
                 unauthSt = (initialClientState bundledExtensions)
-                    { authState           = AuthUnauthenticated emptyAuthFormState
-                    , displaySettingsOpen = True
-                    , tzOffsetMinutes     = 540
+                    { authState        = AuthUnauthenticated emptyAuthFormState
+                    , settingsModalTab = Just SettingsTabDisplay
+                    , tzOffsetMinutes  = 540
                     }
-            -- Display settings bar exposes the version info trigger button even before login
+            -- Unauthenticated settings modal exposes the About / Version tab even before login
             let barHtml :: Text
                 barHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () unauthSt (viewClient jaMessages unauthSt)))
             barHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.actionOpenVersionInfo
 
             (sOpened, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) unauthSt
-            sOpened.versionInfo.modalOpen `shouldBe` True
+            sOpened.settingsModalTab `shouldBe` Just SettingsTabAbout
             sOpened.versionInfo.serverState `shouldBe` ServerVersionUnauthenticated
             sAfterDiag <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpened effOpen
             readIORef reqRef >>= (`shouldBe` [])
@@ -1561,7 +1561,7 @@ spec = do
             let staleSeq :: Int
                 staleSeq = sChecked.versionInfo.fetchSeq
             (sClosed, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sChecked
-            sClosed.versionInfo.modalOpen `shouldBe` False
+            sClosed.settingsModalTab `shouldBe` Nothing
             (sAfterStale, _) <- runUpdateStep env (VersionInfoAct (ServerVersionLoadedResult sClosed.authSessionSeq staleSeq (Left (ClientNetworkError "late")))) sClosed
             sAfterStale.versionInfo.serverState `shouldBe` ServerVersionLoaded srvInfo
 
@@ -1571,7 +1571,7 @@ spec = do
             case sReset.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected workspace reset on auth mismatch, got: " <> show other)
-            sReset.versionInfo.modalOpen `shouldBe` False
+            sReset.settingsModalTab `shouldBe` Nothing
 
             -- buildGetSystemVersionRequest & fetchSystemVersion unit check
             let reqSpec :: HttpRequest
@@ -1614,11 +1614,11 @@ spec = do
                         }
                     baseEnv
 
-            -- Opening version modal suppresses editor auto-focus and blocks conflicting modals
+            -- Opening unified Settings (About tab) suppresses editor auto-focus; switching to Shortcuts tab works when idle
             (sOpen, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) docSt
             shouldAutoFocusEditorOnOpen sOpen `shouldBe` False
-            (sBlockedShortcut, _) <- runUpdateStep env ToggleShortcutsModal sOpen
-            sBlockedShortcut.shortcutsModalOpen `shouldBe` False
+            (sSwitchedShortcut, _) <- runUpdateStep env ToggleShortcutsModal sOpen
+            sSwitchedShortcut.settingsModalTab `shouldBe` Just SettingsTabShortcuts
 
             -- Server error renders ServerVersionError cleanly
             sErr <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
@@ -1650,7 +1650,7 @@ spec = do
             case s401.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected unauthenticated after 401, got: " <> show other)
-            s401.versionInfo.modalOpen `shouldBe` False
+            s401.settingsModalTab `shouldBe` Nothing
 
             -- AuthOfflineCached opens modal without calling /api/system/version and workspace resets close modal
             userProf <- case currentUserProfile authBase of
@@ -1658,7 +1658,7 @@ spec = do
                 Nothing -> fail "Expected authenticated user profile"
             let sOfflineReset :: ClientState
                 sOfflineReset = resetWorkspaceForOfflineCached userProf Nothing sOpen
-            sOfflineReset.versionInfo.modalOpen `shouldBe` False
+            sOfflineReset.settingsModalTab `shouldBe` Nothing
             writeIORef reqRef []
             (sOffModal, effOffModal) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) sOfflineReset
             sOffModal.versionInfo.serverState `shouldBe` ServerVersionOffline
@@ -1671,7 +1671,7 @@ spec = do
                 Nothing   -> fail "Expected authenticated session"
             let sAuthReset :: ClientState
                 sAuthReset = applyAuthSessionChecked jaMessages sOffModal.authSessionSeq (Right authSess) sOffModal
-            sAuthReset.versionInfo.modalOpen `shouldBe` False
+            sAuthReset.settingsModalTab `shouldBe` Nothing
 
         it "supports M55 Phase 3 cache rebuild confirmation, unsaved-change warning, offline guard, pending-body flush, and result decoding" $ do
             -- Pure JSON decoder coverage
@@ -1757,16 +1757,15 @@ spec = do
                     sFlushed.versionInfo.isRebuildingCache `shouldBe` True
                     sFlushed.versionInfo.confirmingCacheRebuild `shouldBe` False
                     (sCloseBlocked, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sFlushed
-                    sCloseBlocked.versionInfo.modalOpen `shouldBe` True
+                    sCloseBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
                     (sReopenBlocked, _) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) sFlushed
                     sReopenBlocked.versionInfo.isRebuildingCache `shouldBe` True
                     sReopenBlocked.versionInfo.fetchSeq `shouldBe` sFlushed.versionInfo.fetchSeq
                     (sPopBlocked, _) <- runUpdateStep env (BrowserPopState "/") sFlushed
-                    sPopBlocked.versionInfo.modalOpen `shouldBe` True
+                    sPopBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
                     sPopBlocked.versionInfo.isRebuildingCache `shouldBe` True
                     (sAccBlocked, _) <- runUpdateStep env (AccountSettingsAct ToggleAccountSettings) sFlushed
-                    sAccBlocked.versionInfo.modalOpen `shouldBe` True
-                    sAccBlocked.accountSettings.accountModalOpen `shouldBe` False
+                    sAccBlocked.settingsModalTab `shouldBe` Just SettingsTabAbout
                     foldM (\ acc act -> fst <$> runUpdateStep env act acc) sFlushed effAfterFlush
                 other -> do
                     expectationFailure ("Expected PendingBodySynced before cache rebuild, got: " <> show other)
@@ -1797,7 +1796,7 @@ spec = do
             let staleSeq :: Int
                 staleSeq = sFailed.versionInfo.fetchSeq
             (sClosed, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sFailed
-            sClosed.versionInfo.modalOpen `shouldBe` False
+            sClosed.settingsModalTab `shouldBe` Nothing
             (sAfterStale, _) <- runUpdateStep env (VersionInfoAct (AppCacheRebuildCompleted staleSeq (CacheRebuildResult CacheRebuildReloaded 1 []))) sClosed
             sAfterStale.versionInfo.cacheRebuildOutcome `shouldBe` Just (CacheRebuildFailed "QuotaDenied")
 
@@ -2278,7 +2277,7 @@ spec = do
             stReset.routing.pendingRouteError `shouldBe` Nothing
             stReset.lastError `shouldBe` Just "stale route err"
             stReset.extRuntime.extensionCatalog `shouldBe` stDirty.extRuntime.extensionCatalog
-            stReset.extRuntime.extensionsPanelOpen `shouldBe` False
+            stReset.settingsModalTab `shouldBe` Nothing
 
     describe "M73 Phase 1: Document-first launch, lazy list loading, single-key IDB bootstrap, and hidden list VDOM omission" $ do
         it "decodes DocumentLocalBootstrap and LocalProtectedDataSummary JSON payloads defensively" $ do
@@ -3217,7 +3216,7 @@ spec = do
             stBlockedPostPromo.workspaceLoad.swrPendingSave `shouldBe` True
             stBlockedPostPromo.diffBeforeSave.diffModalOpen `shouldBe` False
             stBlockedPostPromo.templateModal.tplModalOpen `shouldBe` False
-            stBlockedPostPromo.accountSettings.accountModalOpen `shouldBe` False
+            stBlockedPostPromo.settingsModalTab `shouldBe` Nothing
             stBlockedPostPromo.bulkTrash.confirmEmptyTrash `shouldBe` False
             stBlockedPostPromo.bulkTrash.isBulkTrashMutating `shouldBe` False
             stBlockedPostPromo.bulkOrganize.isMutating `shouldBe` False

@@ -3,53 +3,25 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
 async function openDiffBeforeSaveModal(page) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '差分確認' });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-  } else {
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-    await page.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '差分確認' }).click();
-  }
+  const moreMenu = await openToolbarMoreMenu(page);
+  await moreMenu.locator('.tt-diff-before-save-btn').click();
   await expect(page.locator('.tt-save-diff-modal')).toBeVisible({ timeout: 10_000 });
 }
 
-async function openAdvancedDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-    if (await menuBtn.isVisible().catch(() => false)) {
-      await menuBtn.click();
-    }
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await bar.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  const advancedSection = bar.locator('.tt-display-advanced-section');
-  if (!(await advancedSection.isVisible().catch(() => false))) {
-    await bar.locator('.tt-display-advanced-toggle-btn').click();
-    await advancedSection.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  return bar;
-}
-
-async function closeDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
+async function openHistoryPanel(page) {
+  const moreMenu = await openToolbarMoreMenu(page);
+  await moreMenu.getByRole('button', { name: '履歴', exact: true }).click();
 }
 
 async function openDraftCenter(page) {
@@ -57,7 +29,7 @@ async function openDraftCenter(page) {
   if (await menuBtn.isVisible().catch(() => false)) {
     await menuBtn.click();
   }
-  await page.locator('.tt-header-draft-center-btn').click();
+  await page.locator('.tt-header .tt-header-draft-center-btn').click();
   await expect(page.locator('.tt-draft-center-modal')).toBeVisible({ timeout: 10_000 });
 }
 
@@ -142,7 +114,7 @@ test.describe('MT-90..MT-91: Revision Notes/Labels/Search/Context/Fork, Draft Ce
       await expect(page.locator('.tt-statusbar')).toContainText('r3', { timeout: 15_000 });
 
       // Open History panel -> verify label badge, note, line stats, named-only filter & search
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴' }).click();
+      await openHistoryPanel(page);
       const historyPanel = page.locator('.tt-history-panel');
       await expect(historyPanel).toBeVisible({ timeout: 15_000 });
       await expect(historyPanel.locator('.tt-rev-item')).toHaveCount(3, { timeout: 15_000 });
@@ -193,7 +165,7 @@ test.describe('MT-90..MT-91: Revision Notes/Labels/Search/Context/Fork, Draft Ce
       await historyPanel.getByRole('button', { name: '閉じる' }).click();
       await expect(historyPanel).toBeHidden({ timeout: 10_000 });
       await setEditorBody(page, [...r3Lines, '未保存のライブ比較行'].join('\n') + '\n');
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴' }).click();
+      await openHistoryPanel(page);
       await expect(historyPanel).toBeVisible({ timeout: 15_000 });
       await historyPanel.locator('.tt-rev-item', { hasText: 'r2' }).locator('.tt-rev-select-btn').click();
       await historyPanel.locator('.tt-rev-tabs').getByRole('tab', { name: '編集中と比較' }).click();
@@ -227,21 +199,22 @@ test.describe('MT-90..MT-91: Revision Notes/Labels/Search/Context/Fork, Draft Ce
       // ------------------------------------------------------------------
       // 3. M68 Phase 2: Opt-in Idle Auto-Save default Off & device-local persistence
       // ------------------------------------------------------------------
-      const dispBar = await openAdvancedDisplaySettings(page);
-      const idleGroup = dispBar.locator('.tt-display-idle-autosave-group');
+      const dispModal = await openSettingsModal(page, 'display');
+      const idleGroup = dispModal.locator('.tt-display-idle-autosave-group');
       await expect(idleGroup.getByRole('button', { name: 'オフ', exact: true })).toHaveAttribute('aria-pressed', 'true');
       await idleGroup.getByRole('button', { name: '30秒', exact: true }).click();
       await expect(idleGroup.getByRole('button', { name: '30秒', exact: true })).toHaveAttribute('aria-pressed', 'true');
+      await closeSettingsModal(page);
 
       await page.reload({ waitUntil: 'domcontentloaded' });
       await expect(page.locator('.tt-title-input')).toBeVisible({ timeout: 20_000 });
-      const dispBarAfter = await openAdvancedDisplaySettings(page);
+      const dispModalAfter = await openSettingsModal(page, 'display');
       await expect(
-        dispBarAfter.locator('.tt-display-idle-autosave-group').getByRole('button', { name: '30秒', exact: true })
+        dispModalAfter.locator('.tt-display-idle-autosave-group').getByRole('button', { name: '30秒', exact: true })
       ).toHaveAttribute('aria-pressed', 'true');
       // Reset back to default Off so it doesn't interfere with later steps
-      await dispBarAfter.locator('.tt-display-idle-autosave-group').getByRole('button', { name: 'オフ', exact: true }).click();
-      await closeDisplaySettings(page);
+      await dispModalAfter.locator('.tt-display-idle-autosave-group').getByRole('button', { name: 'オフ', exact: true }).click();
+      await closeSettingsModal(page);
 
       // ------------------------------------------------------------------
       // 4. M68 Phase 2: Full JSON Backup options (include trashed + include revisions)
@@ -368,13 +341,7 @@ test.describe('MT-90..MT-91: Revision Notes/Labels/Search/Context/Fork, Draft Ce
 
       await mobilePage.locator(`.tt-doc-select-btn[href$="/documents/${revDoc.id}"]`).click();
       await expect(mobilePage.locator('.tt-title-input')).toHaveValue(revDocTitle, { timeout: 15_000 });
-      const mobileMoreBtn = mobilePage.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' });
-      if (await mobileMoreBtn.isVisible().catch(() => false)) {
-        await mobileMoreBtn.click();
-        await mobilePage.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '履歴' }).click();
-      } else {
-        await mobilePage.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴' }).click();
-      }
+      await openHistoryPanel(mobilePage);
       await expect(mobilePage.locator('.tt-history-panel')).toBeVisible({ timeout: 15_000 });
       const mobileOverflowHist = await mobilePage.evaluate(
         () => document.documentElement.scrollWidth - document.documentElement.clientWidth

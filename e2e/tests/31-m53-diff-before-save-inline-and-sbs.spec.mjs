@@ -2,47 +2,24 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
+  closeToolbarMoreMenu,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 test.describe('MT-67: Diff before Save, Char/Word Inline Diff, Side-by-Side, Gutters & Context Switching (M53)', () => {
@@ -124,18 +101,22 @@ test.describe('MT-67: Diff before Save, Char/Word Inline Diff, Side-by-Side, Gut
       await docItem.click();
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
 
-      // Toolbar '差分確認' button is disabled while clean
-      const diffToolbarBtn = page.locator('.tt-editor-toolbar .tt-diff-before-save-btn');
-      await expect(diffToolbarBtn).toBeVisible();
-      await expect(diffToolbarBtn).toHaveText('差分確認');
-      await expect(diffToolbarBtn).toBeDisabled();
+      // Toolbar "…" menu '差分確認' button is disabled while clean (M78 RF-UI-02)
+      const moreMenuClean = await openToolbarMoreMenu(page);
+      const diffToolbarBtnClean = moreMenuClean.locator('.tt-diff-before-save-btn');
+      await expect(diffToolbarBtnClean).toBeVisible();
+      await expect(diffToolbarBtnClean).toHaveText('差分確認');
+      await expect(diffToolbarBtnClean).toBeDisabled();
+      await closeToolbarMoreMenu(page);
 
       // Edit title and Japanese + English middle paragraph
       await page.locator('.tt-title-input').fill(updatedTitle);
       await setEditorBody(page, editedBody);
-      await expect(diffToolbarBtn).toBeEnabled({ timeout: 10_000 });
 
       // 1. Open Diff-before-Save modal -> verify metadata diff, gutters, Japanese/English inline <mark>, context switch, Side-by-Side, and direct save
+      const moreMenuDirty = await openToolbarMoreMenu(page);
+      const diffToolbarBtn = moreMenuDirty.locator('.tt-diff-before-save-btn');
+      await expect(diffToolbarBtn).toBeEnabled({ timeout: 10_000 });
       await diffToolbarBtn.click();
       const saveDiffModal = page.locator('.tt-save-diff-modal');
       await expect(saveDiffModal).toBeVisible({ timeout: 10_000 });
@@ -188,7 +169,8 @@ test.describe('MT-67: Diff before Save, Char/Word Inline Diff, Side-by-Side, Gut
       expect(savedApiRes.json.body).toContain('吾輩は黒猫である');
 
       // 2. Revision History (RevTabDiff) & 2-Revision Compare (RevTabCompare) with Side-by-Side, gutters, inline diff, and API context switching
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴' }).click();
+      const moreMenuHist = await openToolbarMoreMenu(page);
+      await moreMenuHist.getByRole('button', { name: '履歴', exact: true }).click();
       const historyPanel = page.locator('.tt-history-panel');
       await expect(historyPanel).toBeVisible({ timeout: 15_000 });
       await expect(historyPanel.locator('.tt-rev-detail')).toBeVisible({ timeout: 15_000 });
@@ -306,8 +288,8 @@ test.describe('MT-67: Diff before Save, Char/Word Inline Diff, Side-by-Side, Gut
       await setEditorBody(mPage, offlineLocalBody.replace('吾輩は茶猫である。', '吾輩は三毛猫である。'));
 
       // Open overflow menu ('その他') and tap '差分確認'
-      await mPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-      await mPage.locator('.tt-diff-before-save-btn').click();
+      const mMoreMenu1 = await openToolbarMoreMenu(mPage);
+      await mMoreMenu1.locator('.tt-diff-before-save-btn').click();
       const mModal = mPage.locator('.tt-save-diff-modal');
       await expect(mModal).toBeVisible({ timeout: 10_000 });
 
@@ -352,8 +334,8 @@ test.describe('MT-67: Diff before Save, Char/Word Inline Diff, Side-by-Side, Gut
       await expect(mModal).toBeHidden();
       await mPage.setViewportSize({ width: 360, height: 640 });
       await setDensity(mPage, '標準');
-      await mPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-      await mPage.locator('.tt-diff-before-save-btn').click();
+      const mMoreMenu2 = await openToolbarMoreMenu(mPage);
+      await mMoreMenu2.locator('.tt-diff-before-save-btn').click();
       await expect(mModal).toBeVisible({ timeout: 10_000 });
 
       const stdMetrics = await mPage.evaluate(() => {

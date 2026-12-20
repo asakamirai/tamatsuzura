@@ -5,10 +5,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getEditorBody,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
   waitForDraftSaved,
@@ -31,7 +34,7 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
 
     try {
       // MT-31: Access extension settings with no document selected & verify param persistence across reload
-      await page.locator('.tt-header').getByRole('button', { name: '拡張機能' }).click();
+      await openSettingsModal(page, 'extensions');
       await expect(page.locator('.tt-ext-panel')).toContainText('文書を開くと拡張コマンドを実行できます');
       // Enable "テキスト変換" extension
       const transformCard = page.locator('.tt-ext-card', {
@@ -40,11 +43,11 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       await transformCard.locator('.tt-ext-card-head input[type="checkbox"]').check();
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
-      await page.locator('.tt-header').getByRole('button', { name: '拡張機能' }).click();
+      await openSettingsModal(page, 'extensions');
       await expect(
         page.locator('.tt-ext-card', { has: page.locator('.tt-ext-card-name', { hasText: 'テキスト変換' }) }).locator('.tt-ext-card-head input[type="checkbox"]')
       ).toBeChecked();
-      await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
 
       // MT-5: IndexedDB draft auto-save, reload restore, discard
       await createNewDocumentViaUi(page);
@@ -94,13 +97,19 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
       await expect.poll(() => getEditorBody(page)).toContain('削除前に編集していた内容');
 
-      // MT-5 Step 8: Export single Markdown file
+      // MT-5 Step 8: Export single Markdown file via Track 1 unified export modal
+      const exportMore = await openToolbarMoreMenu(page);
+      await exportMore.getByRole('button', { name: 'エクスポート・変換' }).click();
+      const exportModal = page.locator('.tt-export-modal');
+      await expect(exportModal).toBeVisible({ timeout: 10_000 });
+      await exportModal.locator('select.tt-select').first().selectOption('original');
       const downloadPromise = page.waitForEvent('download');
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'エクスポート' }).click();
+      await exportModal.getByRole('button', { name: '変換してダウンロード' }).click();
       const download = await downloadPromise;
       expect(download.suggestedFilename()).toMatch(/\.md$/);
+      await expect(exportModal).toHaveCount(0);
 
-      // MT-5 Step 9-10 & MT-14: Multi-file import & invalid UTF-8 rejection
+      // MT-5 Step 9-10 & MT-14: Multi-file import & invalid UTF-8 rejection via Track 2 Backup/Import modal
       const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tt-e2e-imp-'));
       const mdFile = path.join(tmpDir, 'インポート確認.md');
       const txtFile = path.join(tmpDir, 'メモ.txt');
@@ -110,16 +119,21 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       fs.writeFileSync(binFile, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0xff, 0xfe, 0x00, 0x01]));
 
       try {
+        await page.locator('.tt-sidebar .tt-list-backup-zip-btn').click();
+        const backupModal = page.locator('.tt-backup-zip-modal');
+        await expect(backupModal).toBeVisible({ timeout: 10_000 });
         const [fcMulti] = await Promise.all([
           page.waitForEvent('filechooser'),
-          page.locator('.tt-header').getByRole('button', { name: 'インポート' }).click(),
+          backupModal.locator('.tt-md-import-trigger-btn').click(),
         ]);
         await fcMulti.setFiles([mdFile, txtFile]);
         await expect(page.locator('.tt-toast')).toContainText('2 件のファイルをインポートしました');
 
+        await page.locator('.tt-sidebar .tt-list-backup-zip-btn').click();
+        await expect(backupModal).toBeVisible({ timeout: 10_000 });
         const [fcBin] = await Promise.all([
           page.waitForEvent('filechooser'),
-          page.locator('.tt-header').getByRole('button', { name: 'インポート' }).click(),
+          backupModal.locator('.tt-md-import-trigger-btn').click(),
         ]);
         await fcBin.setFiles([binFile]);
         await expect(page.locator('.tt-banner-error')).toContainText('UTF-8 テキストとして読み込めないファイル');
@@ -127,15 +141,22 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
         fs.rmSync(tmpDir, { recursive: true, force: true });
       }
 
-      // MT-14: Bulk export JSON backup
+      // MT-14: Bulk export JSON backup via Track 2 Backup/Import modal
+      await page.locator('.tt-sidebar .tt-list-backup-zip-btn').click();
+      const bulkBackupModal = page.locator('.tt-backup-zip-modal');
+      await expect(bulkBackupModal).toBeVisible({ timeout: 10_000 });
       const bulkDownloadPromise = page.waitForEvent('download');
-      await page.locator('.tt-sidebar').getByRole('button', { name: '一括保存' }).click();
+      await bulkBackupModal.locator('.tt-json-backup-run-btn').click();
       const bulkDownload = await bulkDownloadPromise;
       expect(bulkDownload.suggestedFilename()).toMatch(/^tamatsuzura-backup-\d{4}-\d{2}-\d{2}\.json$/);
       const bulkPath = await bulkDownload.path();
       const backupJson = JSON.parse(fs.readFileSync(bulkPath, 'utf8'));
       expect(Array.isArray(backupJson.documents)).toBe(true);
       expect(backupJson.documents.length).toBeGreaterThanOrEqual(2);
+      if (await bulkBackupModal.isVisible().catch(() => false)) {
+        await bulkBackupModal.locator('[data-modal-close="true"]').click();
+        await expect(bulkBackupModal).toHaveCount(0);
+      }
 
       // MT-6 & MT-10: Revision history, 2-way compare, rollback
       await createNewDocumentViaUi(page);
@@ -149,7 +170,8 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
       await saveDocumentViaUi(page);
       await expect(page.locator('.tt-statusbar')).toContainText('r3');
 
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴' }).click();
+      const histMore = await openToolbarMoreMenu(page);
+      await histMore.getByRole('button', { name: '履歴', exact: true }).click();
       await expect(page.locator('.tt-history-panel')).toContainText('編集履歴');
       await page.locator('.tt-history-panel').getByRole('tab', { name: '2版比較' }).click();
       await expect(page.locator('.tt-history-panel')).toContainText('タイトル変更あり');
@@ -180,15 +202,16 @@ test.describe('MT-5 / MT-6 / MT-7 / MT-10 / MT-14 / MT-23 / MT-31: Drafts, Trans
         ].join('\n')
       );
 
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '拡張機能' }).click();
+      await openSettingsModal(page, 'extensions');
       await page.locator('.tt-ext-card', { hasText: 'Markdown 整形' }).getByRole('button', { name: 'Markdown 書式整形' }).click();
       await expect(page.locator('.tt-toast')).toContainText('Markdown の書式を整形しました');
       await page.locator('.tt-ext-card', { hasText: 'Markdown 整形' }).getByRole('button', { name: '目次 (TOC) を生成・更新' }).click();
       await expect(page.locator('.tt-toast')).toContainText('目次 (TOC) を生成・更新しました');
-      await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
 
-      // Command palette execution for fullwidth->halfwidth
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'コマンド' }).click();
+      // Command palette execution via unified header launcher for fullwidth->halfwidth
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
+      await page.locator('.tt-command-palette').getByRole('tab', { name: 'コマンド' }).click();
       await page.locator('#tt-command-palette-input').fill('全角');
       await page.locator('.tt-modal-card').getByRole('button', { name: /全角英数を半角へ統一/ }).click();
       await expect(page.locator('.tt-toast')).toContainText('全角英数字を半角へ統一しました');

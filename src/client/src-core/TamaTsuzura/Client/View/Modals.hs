@@ -15,7 +15,6 @@ import           Data.Maybe
     , isJust
     , isNothing
     )
-import           Data.Int                     (Int64)
 import qualified Data.Set                     as Set
 import           Data.Text                    (Text)
 import qualified Data.Text                    as Txt
@@ -31,8 +30,7 @@ import qualified Miso.Html.Event              as HE
 import qualified Miso.Html.Property           as HP
 import           Miso.String                  (fromMisoString, ms)
 import           TamaTsuzura.Client.App
-    ( AccountSettingsState(..)
-    , AuthState(..)
+    ( AuthState(..)
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , BulkOrganizeAction(..)
@@ -55,23 +53,16 @@ import           TamaTsuzura.Client.App
     , MetadataChoice(..)
     , MetadataField(..)
     , PendingNavigation(..)
-    , PrefsSyncStatus(..)
     , RevisionHistoryState(..)
-    , ServerVersionLoadState(..)
     , ShareAction(..)
     , ShareExpiryPreset(..)
     , TemplateAction(..)
     , TemplateModalState(..)
-    , VersionComparison(..)
-    , VersionInfoModalState(..)
     , collectDraftCenterStoredDrafts
-    , compareClientAndServerVersion
-    , computeQuotaPercent
     , countDraftCenterItems
     , currentAuthSession
     , currentUserProfile
     , hasActiveFilters
-    , isAccountSettingsBusy
     , isCurrentDocumentDirty
     , isSwrPending
     , mkMergePreviewDiffKey
@@ -81,18 +72,14 @@ import           TamaTsuzura.Client.App
     , resolvePaletteCommandCandidates
     , resolvePaletteDocCandidates
     , resolvePaletteHeadingCandidates
-    , shouldGuardUnload
     , BulkExportState(..)
     , BulkTrashState(..)
     , DraftCenterState(..)
-    , PrefsSyncState(..)
     , RoutingState(..)
     , WorkspaceLoadState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
-    , VersionInfoAction(..)
     , ExportModalAction(..)
-    , AccountSettingsAction(..)
     , BackupZipAction(..)
     , RevisionDiffAction(..)
     , DraftCenterMergeAction(..)
@@ -105,12 +92,6 @@ import           TamaTsuzura.Client.BackupZip
     , ZipExportScope(..)
     )
 import           TamaTsuzura.Client.EditorBridge (EditorStats(..))
-import           TamaTsuzura.Client.Ffi
-    ( CacheRebuildOutcome(..)
-    , ClientBuildInfo(..)
-    , ServiceWorkerStatus(..)
-    , SwUpdateOutcome(..)
-    )
 import           TamaTsuzura.Client.FileTransfer
     ( ExportBoutenOption(..)
     , ExportConversionOptions(..)
@@ -127,32 +108,22 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeHtmlWritingDirectionText
     )
 import           TamaTsuzura.Client.I18n
-    ( AccountStorageUiMessages(..)
-    , BackupZipUiMessages(..)
+    ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
-    , PrefsSyncUiMessages(..)
     , ShareUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
-    , VersionUiMessages(..)
     , formatBackupEntryIssue
-    , formatBrowserStorageEstimate
     , formatDocumentFormat
     , formatExportSiteWarning
     , formatGoToLineConfirm
     , formatGoToLinePrompt
-    , formatLocalCacheSummary
     , formatMergeCleanFolded
     , formatPaletteMatchesCount
     , formatRestoreIssuesMore
-    , formatStorageBytes
-    , formatStorageBytesBreakdown
-    , formatStorageDocsRatio
-    , formatStorageRevisionLimit
-    , formatTrashRetentionCustomLabel
     , localizeText
     )
 import           TamaTsuzura.Client.Markdown
@@ -164,7 +135,6 @@ import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
-    , LocalCacheUsage(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
     , SyncConflict(..)
@@ -193,18 +163,13 @@ import           TamaTsuzura.Client.Shortcuts
     )
 import           TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
-    , canSyncPrefsNow
     , disabledAttr
     , displayTitle
-    , formatIsoTimestampLocal
     , formatLocalTimestamp
-    , isPrefsSyncBusy
     , toTextFromMiso
     , viewErrorBanner
     , viewPasswordField
     , viewPinIcon
-    , viewPrefsSyncBadge
-    , viewSyncDisplaySegmented
     )
 import           TamaTsuzura.Client.View.Diff
     ( viewCachedParsedDiff
@@ -212,17 +177,12 @@ import           TamaTsuzura.Client.View.Diff
     )
 import           TamaTsuzura.Client.View.Modals.Tools
     ( viewMacroManagerModal
-    , viewMacroRepeatModal
-    , viewShortcutsHelpModal
+    )
+import           TamaTsuzura.Client.View.Settings
+    ( viewSettingsModal
     )
 import           TamaTsuzura.Common.Api
     ( DocumentStatusFilter(..)
-    , SystemVersionInfo(..)
-    )
-import           TamaTsuzura.Common.Auth
-    ( ActiveSessionInfo(..)
-    , StorageUsageResponse(..)
-    , UserProfile(..)
     )
 import           TamaTsuzura.Common.Diff       (ParsedDiff(..))
 import           TamaTsuzura.Common.Document
@@ -249,11 +209,6 @@ import           TamaTsuzura.Common.Merge
 import           TamaTsuzura.Common.Preferences (maxExtensionParamValueLength)
 import           TamaTsuzura.Common.Quantity
     ( conflictIndexValue
-    , nonNegativeInt64Value
-    , nonNegativeIntValue
-    , positiveInt64Value
-    , positiveIntValue
-    , trashRetentionDaysValue
     , zeroConflictIndex
     )
 import           TamaTsuzura.Common.Share
@@ -280,11 +235,11 @@ import           TamaTsuzura.ExtensionApi
 viewModals :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewModals msgs state =
     H.div_ [ HP.class_ "tt-modals" ]
-        ( authModals
-            <> [ if state.versionInfo.modalOpen
-                    then viewVersionInfoModal msgs state
-                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
-               ]
+        ( [ case state.settingsModalTab of
+                Just tab -> viewSettingsModal msgs state tab
+                Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+          ]
+            <> authModals
         )
   where
     authModals :: [View () () ClientState ClientAction]
@@ -375,9 +330,6 @@ viewModals msgs state =
             , case state.conflictMerge of
                 Nothing         -> H.div_ [ HP.class_ "tt-slot-empty" ] []
                 Just mergeState -> viewConflictMergeModal msgs state mergeState
-            , case (state.accountSettings.accountModalOpen, currentUserProfile state) of
-                (True, Just userProf) -> viewAccountSettingsModal msgs state userProf state.accountSettings
-                _                     -> H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.quickPalette.commandPaletteOpen && isJust (currentUserProfile state)
                 then viewCommandPaletteModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -403,12 +355,6 @@ viewModals msgs state =
             , case (state.diffBeforeSave.diffModalOpen, state.selectedDocument) of
                 (True, Just doc) -> viewDiffBeforeSaveModal msgs state doc
                 _                -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.shortcutsModalOpen
-                then viewShortcutsHelpModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , if state.macroUiState.macroRepeatModalOpen && isJust state.selectedDocument
-                then viewMacroRepeatModal msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , if state.macroUiState.macroManagerModalOpen
                 then viewMacroManagerModal msgs state
                 else H.div_ [ HP.class_ "tt-slot-empty" ] []
@@ -486,245 +432,6 @@ viewModals msgs state =
                         msgs.actionDiscardAndContinue
                         msgs.actionCancel
         ]
-
-viewVersionInfoModal ::
-       UiMessages
-    -> ClientState
-    -> View () () ClientState ClientAction
-viewVersionInfoModal msgs state =
-    let vui :: VersionUiMessages
-        vui = msgs.versionUi
-
-        vi :: VersionInfoModalState
-        vi = state.versionInfo
-
-        clientInfo :: ClientBuildInfo
-        clientInfo = vi.clientBuildInfo
-
-        sw :: ServiceWorkerStatus
-        sw = vi.swStatus
-
-        tzOffset :: Int
-        tzOffset = state.tzOffsetMinutes
-
-        renderField :: Text -> Maybe Text -> Bool -> View () () ClientState ClientAction
-        renderField labelTxt mVal isIsoTime =
-            let (displayTxt, titleAttrs) = case mVal of
-                    Nothing -> (vui.versionValueUnknown, [])
-                    Just raw
-                        | isIsoTime ->
-                            let formatted :: Text
-                                formatted = formatIsoTimestampLocal tzOffset raw
-                            in  (formatted, [ HP.title_ (ms raw) ])
-                        | otherwise -> (raw, [])
-            in  H.div_ [ HP.class_ "tt-version-row" ]
-                    [ H.dt_ [ HP.class_ "tt-version-label" ] [ text (ms labelTxt) ]
-                    , H.dd_ ([ HP.class_ "tt-version-value" ] <> titleAttrs) [ text (ms displayTxt) ]
-                    ]
-
-        comparisonBanner :: View () () ClientState ClientAction
-        comparisonBanner = case vi.serverState of
-            ServerVersionLoaded srv -> case compareClientAndServerVersion clientInfo srv of
-                VersionNotComparable -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                VersionMatch ->
-                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-match", HP.role_ "status" ]
-                        [ text (ms vui.versionMatchBadge) ]
-                VersionMismatchCommit ->
-                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
-                        [ text (ms vui.versionMismatchCommitWarn) ]
-                VersionMismatchDeploy ->
-                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
-                        [ text (ms vui.versionMismatchDeployWarn) ]
-                VersionMismatchBoth ->
-                    H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
-                        [ text (ms vui.versionMismatchBothWarn) ]
-            _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-
-        serverSectionBody :: [View () () ClientState ClientAction]
-        serverSectionBody = case vi.serverState of
-            ServerVersionIdle ->
-                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerLoading) ] ]
-            ServerVersionLoading ->
-                [ H.p_ [ HP.class_ "tt-version-note", HP.role_ "status" ] [ text (ms vui.versionServerLoading) ] ]
-            ServerVersionUnauthenticated ->
-                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerUnauthenticated) ] ]
-            ServerVersionOffline ->
-                [ H.p_ [ HP.class_ "tt-version-note" ] [ text (ms vui.versionServerOffline) ] ]
-            ServerVersionError errTxt ->
-                [ H.p_ [ HP.class_ "tt-version-note tt-version-error", HP.role_ "alert" ]
-                    [ text (ms (vui.versionServerErrorPrefix <> errTxt)) ]
-                ]
-            ServerVersionLoaded srv ->
-                [ H.dl_ [ HP.class_ "tt-version-dl" ]
-                    [ renderField vui.versionFieldCommit     srv.commit     False
-                    , renderField vui.versionFieldCommitDate srv.commitDate True
-                    , renderField vui.versionFieldBuiltAt    srv.builtAt    True
-                    , renderField vui.versionFieldDeployedAt srv.deployedAt True
-                    ]
-                ]
-
-        swStateLabel :: Text
-        swStateLabel
-            | not sw.supported  = vui.versionSwStateUnsupported
-            | not sw.registered = vui.versionSwStateNotRegistered
-            | sw.hasController  = vui.versionSwStateActive
-            | otherwise         = vui.versionSwStateRegistered
-
-        swPendingLabel :: Text
-        swPendingLabel
-            | sw.hasWaitingUpdate    = vui.versionSwPendingWaiting
-            | sw.hasInstallingUpdate = vui.versionSwPendingInstalling
-            | otherwise              = vui.versionSwPendingNone
-
-        swCachesView :: View () () ClientState ClientAction
-        swCachesView =
-            if null sw.cacheNames
-                then H.dd_ [ HP.class_ "tt-version-value" ] [ text (ms vui.versionSwCachesNone) ]
-                else H.dd_ [ HP.class_ "tt-version-value" ]
-                    [ H.ul_ [ HP.class_ "tt-version-cache-list" ]
-                        [ H.li_ [] [ H.code_ [] [ text (ms cname) ] ]
-                        | cname <- sw.cacheNames
-                        ]
-                    ]
-
-        swOutcomeView :: View () () ClientState ClientAction
-        swOutcomeView = case vi.swCheckOutcome of
-            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            Just outcome ->
-                let outcomeStyle :: (Text, Text, Text)
-                    outcomeStyle = case outcome of
-                        SwUpdateUpToDate ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-ok", vui.versionSwCheckUpToDate, "status")
-                        SwUpdateAvailable ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-info", vui.versionSwCheckUpdateAvailable, "status")
-                        SwUpdateOffline ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckOffline, "status")
-                        SwUpdateNotRegistered ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckNotRegistered, "status")
-                        SwUpdateUnsupported ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-warn", vui.versionSwCheckUnsupported, "status")
-                        SwUpdateFailed detail ->
-                            ("tt-version-sw-outcome tt-version-sw-outcome-error", vui.versionSwCheckFailedPrefix <> detail, "alert")
-                    (cls, msgTxt, roleAttr) = outcomeStyle
-                in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
-
-        isBusy :: Bool
-        isBusy = vi.isCheckingSw || vi.isRebuildingCache
-
-        cacheRebuildConfirmView :: View () () ClientState ClientAction
-        cacheRebuildConfirmView =
-            if vi.confirmingCacheRebuild
-                then H.div_ [ HP.class_ "tt-version-rebuild-confirm", HP.role_ "alert" ]
-                    ( [ H.p_ [ HP.class_ "tt-version-rebuild-prompt" ] [ text (ms vui.versionRebuildConfirmPrompt) ] ]
-                        <> [ H.p_ [ HP.class_ "tt-version-rebuild-warn" ] [ text (ms vui.versionRebuildUnsavedWarn) ]
-                           | shouldGuardUnload state
-                           ]
-                        <> [ H.div_ [ HP.class_ "tt-version-rebuild-actions" ]
-                                [ H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-version-cache-rebuild-confirm-btn"
-                                      , HE.onClick (VersionInfoAct ConfirmRebuildAppCache)
-                                      ] <> disabledAttr isBusy
-                                    )
-                                    [ text (ms vui.versionRebuildConfirmAction) ]
-                                , H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-cancel-btn"
-                                    , HE.onClick (VersionInfoAct CancelRebuildAppCache)
-                                    ]
-                                    [ text (ms vui.versionRebuildCancelAction) ]
-                                ]
-                           ]
-                    )
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-
-        cacheRebuildOutcomeView :: View () () ClientState ClientAction
-        cacheRebuildOutcomeView = case vi.cacheRebuildOutcome of
-            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-            Just outcome ->
-                let outcomeStyle :: (Text, Text, Text)
-                    outcomeStyle = case outcome of
-                        CacheRebuildReloaded ->
-                            ("tt-version-rebuild-outcome tt-version-sw-outcome-info", vui.versionRebuildOutcomeReloading, "status")
-                        CacheRebuildOffline ->
-                            ("tt-version-rebuild-outcome tt-version-sw-outcome-warn", vui.versionRebuildOutcomeOffline, "status")
-                        CacheRebuildFailed detail ->
-                            ("tt-version-rebuild-outcome tt-version-sw-outcome-error", vui.versionRebuildOutcomeFailedPrefix <> detail, "alert")
-                    (cls, msgTxt, roleAttr) = outcomeStyle
-                in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
-    in  H.div_
-            [ HP.class_ "tt-modal-backdrop"
-            , HP.role_ "dialog"
-            , HP.aria_ "modal" "true"
-            , HP.aria_ "label" (ms vui.versionModalTitle)
-            ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (VersionInfoAct CloseVersionInfoModal) ] []
-            , H.div_ [ HP.class_ "tt-modal-card tt-version-modal" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms vui.versionModalTitle) ]
-                , H.p_ [ HP.class_ "tt-modal-body tt-version-lead" ] [ text (ms vui.versionModalLead) ]
-                , comparisonBanner
-                , H.section_ [ HP.class_ "tt-version-section" ]
-                    [ H.h3_ [] [ text (ms vui.versionSectionClient) ]
-                    , H.dl_ [ HP.class_ "tt-version-dl" ]
-                        [ renderField vui.versionFieldCommit       clientInfo.commit       False
-                        , renderField vui.versionFieldCommitDate   clientInfo.commitDate   True
-                        , renderField vui.versionFieldBuiltAt      clientInfo.builtAt      True
-                        , renderField vui.versionFieldDeployedAt   clientInfo.deployedAt   True
-                        , renderField vui.versionFieldCacheVersion clientInfo.cacheVersion False
-                        ]
-                    ]
-                , H.section_ [ HP.class_ "tt-version-section" ]
-                    ( [ H.h3_ [] [ text (ms vui.versionSectionServer) ] ] <> serverSectionBody )
-                , H.section_ [ HP.class_ "tt-version-section" ]
-                    [ H.h3_ [] [ text (ms vui.versionSectionSw) ]
-                    , H.dl_ [ HP.class_ "tt-version-dl" ]
-                        [ renderField vui.versionFieldSwState         (Just swStateLabel)   False
-                        , renderField vui.versionFieldSwScope         sw.scope              False
-                        , renderField vui.versionFieldSwPendingUpdate (Just swPendingLabel) False
-                        , H.div_ [ HP.class_ "tt-version-row" ]
-                            [ H.dt_ [ HP.class_ "tt-version-label" ] [ text (ms vui.versionFieldSwCaches) ]
-                            , swCachesView
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-version-sw-actions" ]
-                        [ H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-version-sw-check-btn"
-                              , HE.onClick (VersionInfoAct TriggerSwUpdateCheck)
-                              ] <> disabledAttr isBusy
-                            )
-                            [ text (ms (if vi.isCheckingSw then vui.versionActionCheckingSwUpdate else vui.versionActionCheckSwUpdate)) ]
-                        , H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-cache-rebuild-btn"
-                              , HE.onClick (VersionInfoAct RequestRebuildAppCache)
-                              ] <> disabledAttr (isBusy || vi.confirmingCacheRebuild)
-                            )
-                            [ text (ms (if vi.isRebuildingCache then vui.versionActionRebuildingCache else vui.versionActionRebuildCache)) ]
-                        ]
-                    , cacheRebuildConfirmView
-                    , swOutcomeView
-                    , cacheRebuildOutcomeView
-                    ]
-                , H.div_ [ HP.class_ "tt-modal-actions" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-version-refresh-btn"
-                          , HE.onClick (VersionInfoAct RefreshVersionInfo)
-                          ] <> disabledAttr isBusy
-                        )
-                        [ text (ms vui.versionActionRefresh) ]
-                    , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary"
-                          , textProp "data-modal-close" "true"
-                          , HE.onClick (VersionInfoAct CloseVersionInfoModal)
-                          ] <> disabledAttr vi.isRebuildingCache
-                        )
-                        [ text (ms vui.versionActionClose) ]
-                    ]
-                ]
-            ]
 
 viewExportModal ::
        UiMessages
@@ -1764,669 +1471,6 @@ viewCommandPaletteModal msgs state =
                     ]
                 ]
             ]
-
-viewAccountSettingsModal ::
-       UiMessages
-    -> ClientState
-    -> UserProfile
-    -> AccountSettingsState
-    -> View () () ClientState ClientAction
-viewAccountSettingsModal msgs state userProf acc =
-    let busy :: Bool
-        busy = isAccountSettingsBusy acc
-
-        isOfflineCtx :: Bool
-        isOfflineCtx = state.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
-
-        onlineDisabled :: Bool
-        onlineDisabled = busy || isOfflineCtx
-
-        pUi :: PrefsSyncUiMessages
-        pUi = msgs.prefsSyncUi
-
-        sUi :: AccountStorageUiMessages
-        sUi = msgs.accountStorageUi
-
-        accountIdentityLine :: Text
-        accountIdentityLine =
-            "@"
-                <> toText userProf.username
-                <> " · "
-                <> sUi.accountCreatedAtLabel
-                <> formatLocalTimestamp state.tzOffsetMinutes userProf.createdAt
-    in  H.div_ [ HP.class_ "tt-modal-backdrop", HP.role_ "dialog", HP.aria_ "modal" "true", HP.aria_ "label" (ms msgs.accountSettingsTitle) ]
-            ( [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (AccountSettingsAct ToggleAccountSettings) ] [] | not busy ]
-                <> [ H.div_ [ HP.class_ "tt-modal-card tt-account-modal" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms msgs.accountSettingsTitle) ]
-                , H.p_ [ HP.class_ "tt-modal-body tt-account-identity" ] [ text (ms accountIdentityLine) ]
-                , if isOfflineCtx
-                    then H.div_ [ HP.class_ "tt-banner tt-banner-info tt-account-offline-banner", HP.role_ "status" ]
-                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms sUi.accountOfflineBanner) ] ]
-                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
-                , case acc.panelError of
-                    Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-                    Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-auth-error", HP.role_ "alert" ]
-                        [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms err) ] ]
-                , H.section_ [ HP.class_ "tt-account-section" ]
-                    [ H.h3_ [] [ text (ms msgs.accountProfileSectionTitle) ]
-                    , H.form_
-                        [ HP.class_ "tt-account-form"
-                        , HE.onSubmit (AccountSettingsAct SubmitAccountProfile)
-                        ]
-                        [ H.label_ [ HP.class_ "tt-field" ]
-                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms msgs.authDisplayNameLabel) ]
-                            , H.input_
-                                ( [ HP.type_ "text"
-                                  , HP.name_ "display_name"
-                                  , HP.class_ "tt-input"
-                                  , HP.value_ (ms acc.accountDisplayNameInput)
-                                  , HP.placeholder_ (ms msgs.authDisplayNamePlaceholder)
-                                  , HE.onInput (AccountSettingsAct . InputAccountDisplayName . fromMisoString)
-                                  ] <> disabledAttr onlineDisabled
-                                )
-                            ]
-                        , H.button_
-                            ( [ HP.type_ "submit"
-                              , HP.class_ "tt-btn tt-btn-primary"
-                              ] <> disabledAttr onlineDisabled
-                            )
-                            [ text (ms (if acc.isSavingProfile then msgs.accountSavingProfile else msgs.accountSaveProfile)) ]
-                        ]
-                    ]
-                , H.section_ [ HP.class_ "tt-account-section" ]
-                    [ H.h3_ [] [ text (ms msgs.accountPasswordSectionTitle) ]
-                    , H.form_
-                        [ HP.class_ "tt-account-form"
-                        , HE.onSubmit (AccountSettingsAct SubmitChangePassword)
-                        ]
-                        [ viewPasswordField msgs PasswordFieldConfig
-                            { fieldId      = "tt-account-current-password"
-                            , fieldName    = "current_password"
-                            , labelText    = msgs.accountCurrentPasswordLabel
-                            , fieldValue   = acc.currentPasswordInput
-                            , placeholder  = Nothing
-                            , autoComplete = "current-password"
-                            , isVisible    = acc.showCurrentPassword
-                            , isDisabled   = onlineDisabled
-                            , onInputAct   = AccountSettingsAct . InputCurrentPassword
-                            , onToggleAct  = AccountSettingsAct ToggleCurrentPasswordVisibility
-                            }
-                        , viewPasswordField msgs PasswordFieldConfig
-                            { fieldId      = "tt-account-new-password"
-                            , fieldName    = "new_password"
-                            , labelText    = msgs.accountNewPasswordLabel
-                            , fieldValue   = acc.newPasswordInput
-                            , placeholder  = Nothing
-                            , autoComplete = "new-password"
-                            , isVisible    = acc.showNewPassword
-                            , isDisabled   = onlineDisabled
-                            , onInputAct   = AccountSettingsAct . InputNewPassword
-                            , onToggleAct  = AccountSettingsAct ToggleNewPasswordVisibility
-                            }
-                        , H.span_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.authPasswordHint) ]
-                        , viewPasswordField msgs PasswordFieldConfig
-                            { fieldId      = "tt-account-new-password-confirm"
-                            , fieldName    = "new_password_confirm"
-                            , labelText    = msgs.accountNewPasswordConfirmLabel
-                            , fieldValue   = acc.newPasswordConfirmInput
-                            , placeholder  = Nothing
-                            , autoComplete = "new-password"
-                            , isVisible    = acc.showNewPasswordConfirm
-                            , isDisabled   = onlineDisabled
-                            , onInputAct   = AccountSettingsAct . InputNewPasswordConfirm
-                            , onToggleAct  = AccountSettingsAct ToggleNewPasswordConfirmVisibility
-                            }
-                        , H.button_
-                            ( [ HP.type_ "submit"
-                              , HP.class_ "tt-btn tt-btn-primary"
-                              ] <> disabledAttr onlineDisabled
-                            )
-                            [ text (ms (if acc.isChangingPassword then msgs.accountChangingPassword else msgs.accountChangePassword)) ]
-                        ]
-                    ]
-                , H.section_ [ HP.class_ "tt-account-section tt-account-storage-section" ]
-                    ( viewAccountStorageSection msgs state acc busy isOfflineCtx )
-                , H.section_ [ HP.class_ "tt-account-section tt-account-trash-section" ]
-                    ( viewAccountTrashRetentionSection msgs state acc busy isOfflineCtx )
-                , H.section_ [ HP.class_ "tt-account-section tt-account-sync-section" ]
-                    ( [ H.h3_ [] [ text (ms pUi.syncSectionTitle) ]
-                      , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncSectionDesc) ]
-                      , H.div_ [ HP.class_ "tt-prefs-sync-status-row" ]
-                            [ viewPrefsSyncBadge msgs state True
-                            , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prefs-sync-now-btn"
-                                  , HE.onClick TriggerSyncPreferencesNow
-                                  ] <> disabledAttr (busy || not (canSyncPrefsNow state))
-                                )
-                                [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
-                            ]
-                      ]
-                        <> case state.prefsSync.prefsSyncStatus of
-                            PrefsSyncError errDetail ->
-                                [ H.div_
-                                    [ HP.class_ "tt-prefs-sync-error"
-                                    , HP.role_ "alert"
-                                    ]
-                                    [ text (ms errDetail) ]
-                                ]
-                            _ -> []
-                        <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncOfflineHint) ]
-                           | isOfflineCtx
-                           ]
-                        <> [ H.div_
-                                [ HP.class_ "tt-prefs-sync-display-row"
-                                , HP.role_ "group"
-                                , HP.aria_ "label" (ms pUi.syncDisplayAccountLabel)
-                                ]
-                                [ H.span_ [ HP.class_ "tt-prefs-sync-display-label" ] [ text (ms pUi.syncDisplayAccountLabel) ]
-                                , viewSyncDisplaySegmented pUi state.displaySettings.device.syncDisplaySettings (busy || state.isLoggingOut)
-                                ]
-                           , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncDisplayHint) ]
-                           ]
-                        <> [ H.p_ [ HP.class_ "tt-auth-hint tt-prefs-sync-local-note" ] [ text (ms pUi.syncDisplayLocalOnlyNote) ]
-                           | not state.displaySettings.device.syncDisplaySettings
-                           ]
-                    )
-                , H.section_ [ HP.class_ "tt-account-section tt-account-sessions-section" ]
-                    ( viewAccountSessionsSection msgs state acc busy isOfflineCtx )
-                , H.section_ [ HP.class_ "tt-account-section tt-account-danger-section" ]
-                    ( viewAccountDeleteSection msgs acc busy isOfflineCtx )
-                , H.div_ [ HP.class_ "tt-modal-actions" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary"
-                          , textProp "data-modal-close" "true"
-                          , HE.onClick (AccountSettingsAct ToggleAccountSettings)
-                          ] <> disabledAttr busy
-                        )
-                        [ text (ms msgs.actionDismissError) ]
-                    ]
-                ]
-                ]
-            )
-
-viewAccountSessionsSection ::
-       UiMessages
-    -> ClientState
-    -> AccountSettingsState
-    -> Bool
-    -> Bool
-    -> [View () () ClientState ClientAction]
-viewAccountSessionsSection msgs state acc busy isOffline =
-    let sUi :: AccountStorageUiMessages
-        sUi = msgs.accountStorageUi
-
-        onlineDisabled :: Bool
-        onlineDisabled = busy || isOffline
-
-        hasOtherSessions :: Bool
-        hasOtherSessions = not (all (.isCurrent) acc.activeSessions)
-
-        canRevokeOthers :: Bool
-        canRevokeOthers = not onlineDisabled && (not acc.sessionsLoaded || hasOtherSessions)
-
-        renderIpLine :: ActiveSessionInfo -> [View () () ClientState ClientAction]
-        renderIpLine info = case (info.createdIp, info.lastSeenIp) of
-            (Nothing, Nothing) -> []
-            (Just cip, Nothing) ->
-                [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpCreatedLabel <> cip)) ] ]
-            (Nothing, Just lip) ->
-                [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ] ]
-            (Just cip, Just lip)
-                | cip == lip ->
-                    [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ] ]
-                | otherwise ->
-                    [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpCreatedLabel <> cip)) ]
-                    , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionIpLastSeenLabel <> lip)) ]
-                    ]
-
-        renderSessionItem :: ActiveSessionInfo -> View () () ClientState ClientAction
-        renderSessionItem info =
-            let isRevokingThis :: Bool
-                isRevokingThis = acc.revokingSessionId == Just info.sessionId
-
-                deviceLabel :: Text
-                deviceLabel = fromMaybe sUi.sessionUnknownDevice info.userAgentSummary
-
-                itemCls :: Text
-                itemCls =
-                    if info.isCurrent
-                        then "tt-session-item tt-session-item-current"
-                        else "tt-session-item"
-
-                tzOff :: Int
-                tzOff = state.tzOffsetMinutes
-            in  H.li_ [ HP.class_ (ms itemCls) ]
-                    [ H.div_ [ HP.class_ "tt-session-item-main" ]
-                        [ H.div_ [ HP.class_ "tt-session-item-head" ]
-                            ( [ H.span_ [ HP.class_ "tt-session-device" ] [ text (ms deviceLabel) ] ]
-                                <> [ H.span_ [ HP.class_ "tt-session-current-badge" ] [ text (ms sUi.sessionCurrentBadge) ]
-                                   | info.isCurrent
-                                   ]
-                            )
-                        , H.div_ [ HP.class_ "tt-session-meta" ]
-                            ( [ H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionCreatedLabel <> formatLocalTimestamp tzOff info.createdAt)) ]
-                              , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionLastAccessLabel <> formatLocalTimestamp tzOff info.lastAccessedAt)) ]
-                              , H.span_ [ HP.class_ "tt-session-meta-item" ] [ text (ms (sUi.sessionExpiresLabel <> formatLocalTimestamp tzOff info.expiresAt)) ]
-                              ] <> renderIpLine info
-                            )
-                        ]
-                    , if info.isCurrent
-                        then H.span_ [ HP.class_ "tt-slot-empty" ] []
-                        else H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-btn"
-                              , HE.onClick (AccountSettingsAct (RevokeActiveSession info.sessionId))
-                              ] <> disabledAttr onlineDisabled
-                            )
-                            [ text (ms (if isRevokingThis then sUi.sessionRevokingOne else sUi.sessionRevokeOneAction)) ]
-                    ]
-
-        sessionsBody :: [View () () ClientState ClientAction]
-        sessionsBody
-            | isOffline && not acc.sessionsLoaded =
-                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsOfflineHint) ] ]
-            | acc.isLoadingSessions && null acc.activeSessions =
-                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsLoading) ] ]
-            | acc.sessionsLoaded && null acc.activeSessions =
-                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.sessionsEmpty) ] ]
-            | null acc.activeSessions =
-                []
-            | otherwise =
-                [ H.ul_ [ HP.class_ "tt-sessions-list" ] (map renderSessionItem acc.activeSessions) ]
-
-        revokeOthersControl :: View () () ClientState ClientAction
-        revokeOthersControl =
-            if acc.confirmRevokeOthers
-                then H.div_ [ HP.class_ "tt-modal-actions tt-sessions-confirm-row" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-session-revoke-others-confirm-btn"
-                          , HE.onClick (AccountSettingsAct ConfirmRevokeOtherSessions)
-                          ] <> disabledAttr onlineDisabled
-                        )
-                        [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersConfirm)) ]
-                    , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                          , HE.onClick (AccountSettingsAct CancelRevokeOtherSessions)
-                          ] <> disabledAttr busy
-                        )
-                        [ text (ms msgs.actionCancel) ]
-                    ]
-                else H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-session-revoke-others-btn"
-                      , HE.onClick (AccountSettingsAct RequestRevokeOtherSessions)
-                      ] <> disabledAttr (not canRevokeOthers)
-                    )
-                    [ text (ms (if acc.isRevokingOtherSessions then sUi.sessionRevokingOthers else sUi.sessionRevokeOthersAction)) ]
-
-        revokeAllControl :: View () () ClientState ClientAction
-        revokeAllControl =
-            if acc.confirmRevokeAll
-                then H.div_ [ HP.class_ "tt-modal-actions tt-sessions-confirm-row" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-danger"
-                          , HE.onClick (AccountSettingsAct ConfirmRevokeAllSessions)
-                          ] <> disabledAttr onlineDisabled
-                        )
-                        [ text (ms (if acc.isRevokingSessions then msgs.accountRevokingSessions else msgs.accountConfirmRevokeAll)) ]
-                    , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary"
-                          , HE.onClick (AccountSettingsAct CancelRevokeAllSessions)
-                          ] <> disabledAttr busy
-                        )
-                        [ text (ms msgs.actionCancel) ]
-                    ]
-                else H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-danger"
-                      , HE.onClick (AccountSettingsAct RequestRevokeAllSessions)
-                      ] <> disabledAttr onlineDisabled
-                    )
-                    [ text (ms msgs.accountRevokeAllSessions) ]
-    in  [ H.div_ [ HP.class_ "tt-storage-section-head" ]
-            [ H.h3_ [] [ text (ms msgs.accountSessionsSectionTitle) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-sessions-refresh-btn"
-                  , HE.onClick (AccountSettingsAct RefreshActiveSessions)
-                  ] <> disabledAttr (onlineDisabled || acc.isLoadingSessions)
-                )
-                [ text (ms sUi.sessionsRefreshAction) ]
-            ]
-        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms msgs.accountSessionsHint) ]
-        ]
-            <> case acc.sessionsError of
-                Nothing  -> []
-                Just err ->
-                    [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
-            <> sessionsBody
-            <> [ H.div_ [ HP.class_ "tt-sessions-bulk-actions" ]
-                    [ revokeOthersControl
-                    , revokeAllControl
-                    ]
-               ]
-
-viewAccountDeleteSection ::
-       UiMessages
-    -> AccountSettingsState
-    -> Bool
-    -> Bool
-    -> [View () () ClientState ClientAction]
-viewAccountDeleteSection msgs acc busy isOffline =
-    let sUi :: AccountStorageUiMessages
-        sUi = msgs.accountStorageUi
-
-        onlineDisabled :: Bool
-        onlineDisabled = busy || isOffline
-    in  [ H.h3_ [ HP.class_ "tt-account-danger-title" ] [ text (ms sUi.deleteAccountSectionTitle) ]
-        , H.p_ [ HP.class_ "tt-auth-hint tt-account-danger-warning" ] [ text (ms sUi.deleteAccountWarning) ]
-        ]
-            <> case acc.deleteAccountError of
-                Nothing  -> []
-                Just err ->
-                    [ H.div_ [ HP.class_ "tt-prefs-sync-error tt-account-delete-error", HP.role_ "alert" ]
-                        [ text (ms err) ]
-                    ]
-            <> [ H.div_ [ HP.class_ "tt-account-form" ]
-                    [ viewPasswordField msgs PasswordFieldConfig
-                        { fieldId      = "tt-account-delete-password"
-                        , fieldName    = "delete_account_password"
-                        , labelText    = sUi.deleteAccountPasswordLabel
-                        , fieldValue   = acc.deleteAccountPasswordInput
-                        , placeholder  = Nothing
-                        , autoComplete = "current-password"
-                        , isVisible    = acc.showDeleteAccountPassword
-                        , isDisabled   = onlineDisabled
-                        , onInputAct   = AccountSettingsAct . InputDeleteAccountPassword
-                        , onToggleAct  = AccountSettingsAct ToggleDeleteAccountPasswordVisibility
-                        }
-                    , if acc.confirmDeleteAccount
-                        then H.div_ [ HP.class_ "tt-account-delete-confirm", HP.role_ "alert" ]
-                            [ H.p_ [ HP.class_ "tt-account-delete-confirm-prompt" ] [ text (ms sUi.deleteAccountConfirmPrompt) ]
-                            , H.div_ [ HP.class_ "tt-modal-actions" ]
-                                [ H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-danger tt-account-delete-confirm-btn"
-                                      , HE.onClick (AccountSettingsAct ConfirmDeleteAccount)
-                                      ] <> disabledAttr onlineDisabled
-                                    )
-                                    [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountConfirmAction)) ]
-                                , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-secondary"
-                                      , HE.onClick (AccountSettingsAct CancelDeleteAccount)
-                                      ] <> disabledAttr busy
-                                    )
-                                    [ text (ms msgs.actionCancel) ]
-                                ]
-                            ]
-                        else H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-danger tt-account-delete-request-btn"
-                              , HE.onClick (AccountSettingsAct RequestDeleteAccount)
-                              ] <> disabledAttr onlineDisabled
-                            )
-                            [ text (ms (if acc.isDeletingAccount then sUi.deleteAccountDeleting else sUi.deleteAccountRequestAction)) ]
-                    ]
-               ]
-
-viewAccountStorageSection ::
-       UiMessages
-    -> ClientState
-    -> AccountSettingsState
-    -> Bool
-    -> Bool
-    -> [View () () ClientState ClientAction]
-viewAccountStorageSection msgs _state acc busy isOffline =
-    let sUi :: AccountStorageUiMessages
-        sUi = msgs.accountStorageUi
-
-        progressClassFor :: Int -> Text
-        progressClassFor pct
-            | pct >= 95 = "tt-storage-progress tt-storage-progress-danger"
-            | pct >= 80 = "tt-storage-progress tt-storage-progress-warn"
-            | otherwise = "tt-storage-progress"
-
-        usageBlock :: [View () () ClientState ClientAction]
-        usageBlock = case acc.storageUsage of
-            Nothing
-                | acc.isLoadingStorageUsage ->
-                    [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageLoading) ] ]
-                | isOffline ->
-                    [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.storageOfflineHint) ] ]
-                | otherwise -> []
-            Just usage ->
-                let activeDocs :: Int
-                    activeDocs = nonNegativeIntValue usage.activeDocuments
-
-                    trashedDocs :: Int
-                    trashedDocs = nonNegativeIntValue usage.trashedDocuments
-
-                    maxDocs :: Int
-                    maxDocs = positiveIntValue usage.maxDocumentsPerUser
-
-                    totalDocs :: Int
-                    totalDocs = activeDocs + trashedDocs
-
-                    docsPct :: Int
-                    docsPct = computeQuotaPercent (toInteger totalDocs) (toInteger maxDocs)
-
-                    totalB :: Int64
-                    totalB = nonNegativeInt64Value usage.totalBytes
-
-                    maxTotalB :: Int64
-                    maxTotalB = positiveInt64Value usage.maxTotalStorageBytesPerUser
-
-                    bytesPct :: Int
-                    bytesPct = computeQuotaPercent (toInteger totalB) (toInteger maxTotalB)
-
-                    peakPct :: Int
-                    peakPct = max docsPct bytesPct
-
-                    docsRatioText :: Text
-                    docsRatioText = formatStorageDocsRatio msgs activeDocs trashedDocs maxDocs
-
-                    bytesRatioText :: Text
-                    bytesRatioText =
-                        formatStorageBytes totalB
-                            <> " / "
-                            <> formatStorageBytes maxTotalB
-                            <> " ("
-                            <> Txt.pack (show bytesPct)
-                            <> "%)"
-
-                    quotaAlertBlock :: [View () () ClientState ClientAction]
-                    quotaAlertBlock
-                        | peakPct >= 95 =
-                            [ H.div_ [ HP.class_ "tt-storage-quota-alert tt-storage-quota-danger", HP.role_ "alert" ]
-                                [ text (ms sUi.storageQuotaDanger95) ]
-                            ]
-                        | peakPct >= 80 =
-                            [ H.div_ [ HP.class_ "tt-storage-quota-alert tt-storage-quota-warning", HP.role_ "status" ]
-                                [ text (ms sUi.storageQuotaWarning80) ]
-                            ]
-                        | otherwise = []
-                in  quotaAlertBlock
-                        <> [ H.div_ [ HP.class_ "tt-storage-metric" ]
-                                [ H.div_ [ HP.class_ "tt-storage-metric-head" ]
-                                    [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageDocsLabel) ]
-                                    , H.span_ [ HP.class_ "tt-storage-metric-val" ] [ text (ms docsRatioText) ]
-                                    ]
-                                , H.progress_
-                                    [ HP.class_ (ms (progressClassFor docsPct))
-                                    , HP.value_ (ms (Txt.pack (show docsPct)))
-                                    , HP.max_ "100"
-                                    , HP.aria_ "label" (ms sUi.storageDocsLabel)
-                                    , HP.aria_ "valuetext" (ms docsRatioText)
-                                    ]
-                                    []
-                                ]
-                           , H.div_ [ HP.class_ "tt-storage-metric" ]
-                                [ H.div_ [ HP.class_ "tt-storage-metric-head" ]
-                                    [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageBytesLabel) ]
-                                    , H.span_ [ HP.class_ "tt-storage-metric-val" ] [ text (ms bytesRatioText) ]
-                                    ]
-                                , H.progress_
-                                    [ HP.class_ (ms (progressClassFor bytesPct))
-                                    , HP.value_ (ms (Txt.pack (show bytesPct)))
-                                    , HP.max_ "100"
-                                    , HP.aria_ "label" (ms sUi.storageBytesLabel)
-                                    , HP.aria_ "valuetext" (ms bytesRatioText)
-                                    ]
-                                    []
-                                , H.p_ [ HP.class_ "tt-auth-hint tt-storage-breakdown" ]
-                                    [ text (ms (formatStorageBytesBreakdown msgs (nonNegativeInt64Value usage.activeBytes) (nonNegativeInt64Value usage.trashedBytes) (nonNegativeInt64Value usage.preferencesBytes))) ]
-                                ]
-                           , H.div_ [ HP.class_ "tt-storage-limit-row" ]
-                                [ H.span_ [ HP.class_ "tt-storage-metric-label" ] [ text (ms sUi.storageRevisionsLimitLabel) ]
-                                , H.span_ [ HP.class_ "tt-storage-metric-val" ]
-                                    [ text (ms (formatStorageRevisionLimit msgs (positiveIntValue usage.maxRevisionsPerDocument))) ]
-                                ]
-                           ]
-
-        localCacheCard :: View () () ClientState ClientAction
-        localCacheCard =
-            H.div_ [ HP.class_ "tt-local-cache-card" ]
-                ( [ H.h4_ [ HP.class_ "tt-local-cache-title" ] [ text (ms sUi.localCacheTitle) ] ]
-                    <> case acc.localCacheUsage of
-                        Nothing
-                            | acc.isLoadingLocalCache ->
-                                [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheLoading) ] ]
-                            | otherwise -> []
-                        Just loc ->
-                            [ H.p_ [ HP.class_ "tt-local-cache-summary" ]
-                                [ text (ms (formatLocalCacheSummary msgs loc.cachedDocCount loc.cachedBytes loc.draftCount loc.pendingSaveCount loc.conflictCount)) ]
-                            ]
-                                <> case (loc.browserUsageBytes, loc.browserQuotaBytes) of
-                                    (Just uB, Just qB) | qB > 0 ->
-                                        [ H.p_ [ HP.class_ "tt-auth-hint" ]
-                                            [ text (ms (formatBrowserStorageEstimate msgs uB qB)) ]
-                                        ]
-                                    _ -> []
-                    <> case acc.localCacheError of
-                        Nothing  -> []
-                        Just err ->
-                            [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
-                    <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheSafeNote) ] ]
-                    <> [ H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.localCacheOfflineHint) ] | isOffline ]
-                    <> [ if acc.confirmClearLocalCache
-                            then H.div_ [ HP.class_ "tt-modal-actions tt-local-cache-actions" ]
-                                [ H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-local-cache-confirm-btn"
-                                      , HE.onClick (AccountSettingsAct ConfirmClearLocalCache)
-                                      ] <> disabledAttr (busy || isOffline)
-                                    )
-                                    [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearConfirm)) ]
-                                , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                      , HE.onClick (AccountSettingsAct CancelClearLocalCache)
-                                      ] <> disabledAttr busy
-                                    )
-                                    [ text (ms msgs.actionCancel) ]
-                                ]
-                            else H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-local-cache-clear-btn"
-                                  , HE.onClick (AccountSettingsAct RequestClearLocalCache)
-                                  ] <> disabledAttr (busy || isOffline || acc.isLoadingLocalCache)
-                                )
-                                [ text (ms (if acc.isClearingLocalCache then sUi.localCacheClearing else sUi.localCacheClearAction)) ]
-                       ]
-                )
-    in  [ H.div_ [ HP.class_ "tt-storage-section-head" ]
-            [ H.h3_ [] [ text (ms sUi.storageSectionTitle) ]
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-storage-refresh-btn"
-                  , HE.onClick (AccountSettingsAct RefreshStorageUsage)
-                  ] <> disabledAttr (busy || acc.isLoadingStorageUsage)
-                )
-                [ text (ms sUi.storageRefreshAction) ]
-            ]
-        ]
-            <> case acc.storageUsageError of
-                Nothing  -> []
-                Just err ->
-                    [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
-            <> usageBlock
-            <> [ localCacheCard ]
-
-viewAccountTrashRetentionSection ::
-       UiMessages
-    -> ClientState
-    -> AccountSettingsState
-    -> Bool
-    -> Bool
-    -> [View () () ClientState ClientAction]
-viewAccountTrashRetentionSection msgs state acc busy isOffline =
-    let sUi :: AccountStorageUiMessages
-        sUi = msgs.accountStorageUi
-
-        currentSaved :: Maybe Int
-        currentSaved = case acc.storageUsage of
-            Just usage -> fmap trashRetentionDaysValue usage.trashRetentionDays
-            Nothing    -> state.trashRetentionDays
-
-        presetBtn :: Maybe Int -> Text -> View () () ClientState ClientAction
-        presetBtn mDays labelTxt =
-            let isActive :: Bool
-                isActive = acc.trashRetentionDraft == mDays
-
-                cls :: Text
-                cls = if isActive
-                    then "tt-btn tt-btn-primary tt-btn-compact tt-trash-ret-btn tt-trash-ret-btn-active"
-                    else "tt-btn tt-btn-secondary tt-btn-compact tt-trash-ret-btn"
-            in  H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ (ms cls)
-                      , HP.aria_ "pressed" (if isActive then "true" else "false")
-                      , HE.onClick (AccountSettingsAct (SelectTrashRetentionDays mDays))
-                      ] <> disabledAttr (busy || isOffline)
-                    )
-                    [ text (ms labelTxt) ]
-
-        customChip :: [View () () ClientState ClientAction]
-        customChip = case acc.trashRetentionDraft of
-            Just d | d `notElem` ([7, 30, 90] :: [Int]) ->
-                [ H.span_ [ HP.class_ "tt-trash-ret-custom-badge" ]
-                    [ text (ms (formatTrashRetentionCustomLabel msgs d)) ]
-                ]
-            _ -> []
-    in  [ H.h3_ [] [ text (ms sUi.trashRetentionSectionTitle) ]
-        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms sUi.trashRetentionDesc) ]
-        , H.div_
-            [ HP.class_ "tt-trash-ret-presets"
-            , HP.role_ "group"
-            , HP.aria_ "label" (ms sUi.trashRetentionGroupAria)
-            ]
-            ( [ presetBtn Nothing   sUi.trashRetentionOff
-              , presetBtn (Just 7)  sUi.trashRetention7Days
-              , presetBtn (Just 30) sUi.trashRetention30Days
-              , presetBtn (Just 90) sUi.trashRetention90Days
-              ] <> customChip
-            )
-        ]
-            <> [ H.p_ [ HP.class_ "tt-auth-hint tt-trash-ret-warning" ] [ text (ms sUi.trashRetentionWarning) ]
-               | isJust acc.trashRetentionDraft
-               ]
-            <> [ H.div_ [ HP.class_ "tt-trash-ret-actions" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-trash-ret-save-btn"
-                          , HE.onClick (AccountSettingsAct SubmitTrashRetention)
-                          ] <> disabledAttr (busy || isOffline || acc.trashRetentionDraft == currentSaved)
-                        )
-                        [ text (ms (if acc.isSavingTrashRetention then sUi.trashRetentionSaving else sUi.trashRetentionSaveAction)) ]
-                    ]
-               ]
 
 viewConflictMergeModal ::
        UiMessages

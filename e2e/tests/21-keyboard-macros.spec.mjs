@@ -2,10 +2,12 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
 
 async function getEditorTextAndSelection(page) {
@@ -77,32 +79,6 @@ async function dumpUserExtPrefs(page) {
         };
       })
   );
-}
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 async function clickToolbarMenuAction(page, label) {
@@ -197,10 +173,11 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
         .poll(async () => (await getEditorTextAndSelection(page))?.text)
         .toBe('- **alpha**\nbeta\ngamma\ndelta');
 
-      // 2. Keyboard-only repeat count modal (Ctrl+Alt+Shift+X -> type 2 -> Enter) + Single Undo
+      // 2. Keyboard-only repeat count section inside unified Macro Manager modal (Ctrl+Alt+Shift+X -> type 2 -> Enter) + Single Undo
       await page.keyboard.press('Control+Alt+Shift+KeyX');
-      const repeatModal = page.locator('.tt-macro-repeat-modal');
+      const repeatModal = page.locator('.tt-macro-manager-modal');
       await expect(repeatModal).toBeVisible();
+      await expect(repeatModal.locator('.tt-macro-repeat-section')).toBeVisible();
       const countInput = page.locator('#tt-macro-repeat-count-input');
       await expect(countInput).toBeFocused();
       await countInput.fill('2');
@@ -442,7 +419,7 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
       await playOnceRow.locator('.tt-shortcuts-btn-change').click();
       await page.keyboard.press('Control+Alt+KeyY');
       await expect(playOnceRow).toContainText('Ctrl+Alt+Y');
-      await shortcutsModal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(shortcutsModal).toHaveCount(0);
 
       await setEditorTextAndSelection(page, 'custom1\ncustom2', 0, 0);
@@ -458,7 +435,7 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
       await expect(shortcutsModal.locator('.tt-shortcuts-reset-all-confirm')).toBeVisible();
       await shortcutsModal.locator('.tt-shortcuts-reset-all-confirm-btn').click();
       await expect(shortcutsModal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
-      await shortcutsModal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(shortcutsModal).toHaveCount(0);
 
       // 10. M33 Logout erasure: verify keyboardMacros exist in user_ext_prefs before logout and are erased after logout
@@ -538,9 +515,9 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
       await page.locator('.cm-content').waitFor({ state: 'visible' });
 
       // Enable M28 bottom toolbar (right-handed)
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（右手）' }).click();
-      await closeDisplaySettingsOnViewport(page);
+      const bottomSettings = await openSettingsModal(page, 'display');
+      await bottomSettings.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（右手）' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('html')).toHaveAttribute('data-mobile-toolbar', 'bottom-right');
 
       // Start macro recording from toolbar overflow menu
@@ -576,29 +553,12 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
       await page.locator('.tt-macro-rec-stop-btn').click();
       await expect(recIndicator).toHaveCount(0);
 
-      // Measure Repeat modal at 360px and 320px in compact auto mode
-      await clickToolbarMenuAction(page, '回数指定再生');
-      await expect(page.locator('.tt-macro-repeat-modal')).toBeVisible();
-      const repeat360 = await measureModal(page, '.tt-macro-repeat-modal');
-      expect(repeat360.cardOverflowX).toBeLessThanOrEqual(2);
-      expect(repeat360.inputHeight).toBeGreaterThan(0);
-      expect(repeat360.inputHeight).toBeLessThan(38);
-      expect(repeat360.btnHeight).toBeGreaterThan(0);
-      expect(repeat360.btnHeight).toBeLessThan(36);
-
-      await page.setViewportSize({ width: 320, height: 568 });
-      await page.waitForTimeout(200);
-      const repeat320 = await measureModal(page, '.tt-macro-repeat-modal');
-      expect(repeat320.cardOverflowX).toBeLessThanOrEqual(2);
-
-      await page.setViewportSize({ width: 360, height: 640 });
-      await page.waitForTimeout(200);
-      await page.locator('.tt-macro-repeat-modal').getByRole('button', { name: 'キャンセル' }).click();
-      await expect(page.locator('.tt-macro-repeat-modal')).toHaveCount(0);
-
-      // Measure Manager modal at 360px and 320px in compact auto mode
-      await clickToolbarMenuAction(page, 'マクロ管理');
-      await expect(page.locator('.tt-macro-manager-modal')).toBeVisible();
+      // Measure unified Macro Manager & Repeat modal at 360px and 320px in compact auto mode
+      await clickToolbarMenuAction(page, 'マクロ管理・繰返');
+      const unifiedMacroModal = page.locator('.tt-macro-manager-modal');
+      await expect(unifiedMacroModal).toBeVisible();
+      await expect(unifiedMacroModal.locator('.tt-macro-repeat-section')).toBeVisible();
+      await expect(unifiedMacroModal.locator('#tt-macro-repeat-count-input')).toBeVisible();
       const manager360 = await measureModal(page, '.tt-macro-manager-modal');
       expect(manager360.cardOverflowX).toBeLessThanOrEqual(2);
       expect(manager360.inputHeight).toBeGreaterThan(0);
@@ -613,27 +573,32 @@ test.describe('MT-57: Keyboard Macros — Recording, Multi-Slot, Repeat/Until-En
 
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await page.locator('.tt-macro-manager-modal').getByRole('button', { name: '閉じる' }).click();
-      await expect(page.locator('.tt-macro-manager-modal')).toHaveCount(0);
+      await unifiedMacroModal.getByRole('button', { name: '閉じる' }).click();
+      await expect(unifiedMacroModal).toHaveCount(0);
 
       // Switch to standard layout density -> verify 44px touch targets restore
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
-      await closeDisplaySettingsOnViewport(page);
+      const stdSettings = await openSettingsModal(page, 'display');
+      await stdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
 
-      await clickToolbarMenuAction(page, '回数指定再生');
-      await expect(page.locator('.tt-macro-repeat-modal')).toBeVisible();
-      const repeatStd = await measureModal(page, '.tt-macro-repeat-modal');
-      expect(repeatStd.btnHeight).toBeGreaterThanOrEqual(44);
-      await page.locator('.tt-macro-repeat-modal').getByRole('button', { name: 'キャンセル' }).click();
-      await expect(page.locator('.tt-macro-repeat-modal')).toHaveCount(0);
+      await clickToolbarMenuAction(page, 'マクロ管理・繰返');
+      await expect(unifiedMacroModal).toBeVisible();
+      const managerStd = await measureModal(page, '.tt-macro-manager-modal');
+      expect(managerStd.btnHeight).toBeGreaterThanOrEqual(44);
+      const repeatRunBtnHeight = await page.evaluate(() => {
+        const btn = document.querySelector('#tt-macro-repeat-run-btn');
+        return btn ? btn.getBoundingClientRect().height : 0;
+      });
+      expect(repeatRunBtnHeight).toBeGreaterThanOrEqual(44);
+      await unifiedMacroModal.getByRole('button', { name: '閉じる' }).click();
+      await expect(unifiedMacroModal).toHaveCount(0);
 
       // Restore display settings to defaults (auto density + top toolbar)
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
-      await page.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '上部' }).click();
-      await closeDisplaySettingsOnViewport(page);
+      const restoreSettings = await openSettingsModal(page, 'display');
+      await restoreSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
+      await restoreSettings.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '上部' }).click();
+      await closeSettingsModal(page);
 
       expect(errors.pageErrors).toEqual([]);
       expect(errors.consoleErrors).toEqual([]);

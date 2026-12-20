@@ -5,7 +5,6 @@
 
 module TamaTsuzura.Client.View.Chrome
     ( viewAuthScreen
-    , viewDisplaySettingsBar
     , viewHeader
     , viewHeaderMenuItems
     , viewNotifications
@@ -27,38 +26,33 @@ import qualified Miso.Html.Event                 as HE
 import qualified Miso.Html.Property              as HP
 import           Miso.String                     (MisoString, ms)
 import           TamaTsuzura.Client.App
-    ( AccountSettingsState(..)
-    , AuthFormMode(..)
+    ( AuthFormMode(..)
     , AuthFormState(..)
     , AuthState(..)
     , ClientAction(..)
     , ClientState(..)
     , ConnectionStatus(..)
+    , DraftCenterMergeAction(..)
+    , DraftCenterState(..)
     , MultiImportState(..)
     , NoticePersistence(..)
+    , QuickPaletteState(..)
+    , SettingsTab(..)
     , StatusNotice(..)
     , TemplateAction(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
     , countDraftCenterItems
     , currentAuthSession
-    , currentUserProfile
+    , isSettingsTabOpen
     , isSwrAuthUnconfirmed
     , isSwrPending
-    , DraftCenterState(..)
-    , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
-    , VersionInfoAction(..)
-    , AccountSettingsAction(..)
-    , DraftCenterMergeAction(..)
     )
 import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
     , EditorToolsMessages(..)
-    , PaletteUiMessages(..)
-    , PrefsSyncUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -67,42 +61,30 @@ import           TamaTsuzura.Client.OfflineSync
     ( ConflictKind(..)
     , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
-    , SyncedDisplaySettings(..)
-    , EditorContentWidth(..)
-    , EditorFontFamily(..)
-    , EditorFontSize(..)
-    , EditorLineHeight(..)
-    , IdleAutoSaveInterval(..)
-    , LayoutDensity(..)
-    , MobileToolbarPosition(..)
     , NetworkStatus(..)
     , PendingSyncSave(..)
-    , PreviewWritingDirection(..)
     , SyncConflict(..)
     , SyncStatus(..)
+    , SyncedDisplaySettings(..)
     , ThemeMode(..)
-    , UiLocale(..)
     , computeSyncStatus
     , isMergeableConflict
     )
-import           TamaTsuzura.Client.QuickPalette (PaletteMode(..))
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutId(..)
     , formatTitleWithCustomShortcut
     )
 import           TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
-    , canSyncPrefsNow
     , disabledAttr
     , displayTitle
     , displayUserLabel
-    , isPrefsSyncBusy
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewErrorBanner
     , viewPasswordField
-    , viewPrefsSyncBadge
-    , viewSyncDisplaySegmented
+    , viewSettingsIcon
+    , viewThemeIcon
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -173,6 +155,20 @@ viewAuthScreen msgs allowReg form =
                             [ text (ms submitLabel) ]
                        ]
                 )
+            , H.div_ [ HP.class_ "tt-auth-footer-links" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-auth-settings-link"
+                    , HE.onClick (OpenSettingsModal SettingsTabDisplay)
+                    ]
+                    [ text (ms msgs.editorToolsUi.settingsTabDisplay) ]
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-version-trigger-btn"
+                    , HE.onClick (OpenSettingsModal SettingsTabAbout)
+                    ]
+                    [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
+                ]
             ]
         ]
   where
@@ -260,568 +256,6 @@ viewAuthScreen msgs allowReg form =
                 }
             ]
 
--- | ヘッダ直下の表示設定パネル（テーマ・文字サイズ・密度・詳細執筆設定・バージョン情報）を描画する。
-viewDisplaySettingsBar ::
-       UiMessages
-    -> ClientState
-    -> View () () ClientState ClientAction
-viewDisplaySettingsBar msgs state =
-    if isJust state.publicShareView
-        then H.div_ [ HP.class_ "tt-display-settings-bar tt-public-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
-            [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
-                    [ themeBtn ThemeSystem       msgs.displayThemeSystem
-                    , themeBtn ThemeLight        msgs.displayThemeLight
-                    , themeBtn ThemeDark         msgs.displayThemeDark
-                    , themeBtn ThemeSepia        toolsUi.displayThemeSepia
-                    , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ sizeBtn FontSmall  msgs.displayFontSmall
-                    , sizeBtn FontMedium msgs.displayFontMedium
-                    , sizeBtn FontLarge  msgs.displayFontLarge
-                    , sizeBtn FontXLarge toolsUi.displayFontXLarge
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group tt-display-locale-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLocaleLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLocaleLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
-                    , localeBtn LocaleJa   toolsUi.displayLocaleJa
-                    , localeBtn LocaleEn   toolsUi.displayLocaleEn
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
-                    , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
-                    , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineHeightLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineHeightLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
-                    , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
-                    , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayContentWidthLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayContentWidthLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
-                    , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
-                    ]
-                ]
-            , H.div_ [ HP.class_ "tt-display-setting-group tt-display-vertical-indent-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayVerticalIndentLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayVerticalIndentHint) ]
-                    [ text (ms toolsUi.displayVerticalIndentLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
-                    , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
-                    ]
-                ]
-            ]
-        else H.div_ [ HP.class_ "tt-display-settings-bar", HP.role_ "region", HP.aria_ "label" (ms msgs.actionDisplaySettings) ]
-        ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayThemeLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayThemeLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
-                    [ themeBtn ThemeSystem       msgs.displayThemeSystem
-                    , themeBtn ThemeLight        msgs.displayThemeLight
-                    , themeBtn ThemeDark         msgs.displayThemeDark
-                    , themeBtn ThemeSepia        toolsUi.displayThemeSepia
-                    , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayFontSizeLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayFontSizeLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ sizeBtn FontSmall  msgs.displayFontSmall
-                    , sizeBtn FontMedium msgs.displayFontMedium
-                    , sizeBtn FontLarge  msgs.displayFontLarge
-                    , sizeBtn FontXLarge toolsUi.displayFontXLarge
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-locale-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLocaleLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLocaleLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
-                    , localeBtn LocaleJa   toolsUi.displayLocaleJa
-                    , localeBtn LocaleEn   toolsUi.displayLocaleEn
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms msgs.displayLayoutDensityLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayLayoutDensityLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ densityBtn DensityAuto     msgs.displayDensityAuto
-                    , densityBtn DensityStandard msgs.displayDensityStandard
-                    , densityBtn DensityCompact  msgs.displayDensityCompact
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group tt-mobile-only", HP.role_ "group", HP.aria_ "label" (ms msgs.displayMobileToolbarLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms msgs.displayMobileToolbarLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ toolbarPosBtn ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
-                    , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
-                    , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayInvisiblesLabel) ]
-                [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayInvisiblesLabel) ]
-                , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                    [ invisiblesBtn False toolsUi.displayInvisiblesOff
-                    , invisiblesBtn True  toolsUi.displayInvisiblesOn
-                    ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-advanced-toggle-group" ]
-                [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ (if advancedOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-display-advanced-toggle-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-display-advanced-toggle-btn")
-                    , HP.aria_ "expanded" (if advancedOpen then "true" else "false")
-                    , HE.onClick ToggleDisplayAdvancedSettings
-                    ]
-                    [ text (ms toolsUi.displayAdvancedToggle) ]
-                ]
-          , H.div_ [ HP.class_ "tt-display-setting-group tt-display-version-group" ]
-                [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn"
-                    , HE.onClick (VersionInfoAct OpenVersionInfoModal)
-                    ]
-                    [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
-                ]
-          ]
-            <> [ H.div_
-                    [ HP.class_ "tt-display-advanced-backdrop"
-                    , HE.onClick ToggleDisplayAdvancedSettings
-                    ]
-                    []
-               | advancedOpen
-               ]
-            <> [ H.div_
-                    [ HP.class_ "tt-display-advanced-section"
-                    , HP.role_ "group"
-                    , HP.aria_ "label" (ms toolsUi.displayAdvancedToggle)
-                    ]
-                    [ H.div_ [ HP.class_ "tt-display-advanced-sheet-header" ]
-                        [ H.span_ [ HP.class_ "tt-sheet-handle", HP.aria_ "hidden" "true" ] []
-                        , H.div_ [ HP.class_ "tt-display-advanced-sheet-title-row" ]
-                            [ H.span_ [ HP.class_ "tt-display-advanced-sheet-title" ] [ text (ms toolsUi.displayAdvancedToggle) ]
-                            , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact tt-display-advanced-sheet-close"
-                                , HP.aria_ "label" (ms toolsUi.actionCloseAdvancedSettingsAria)
-                                , textProp "data-sheet-close" "true"
-                                , HE.onClick ToggleDisplayAdvancedSettings
-                                ]
-                                [ text (ms toolsUi.actionCloseAdvancedSettings) ]
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-advanced-body" ]
-                        ( [ H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayFontFamilyLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayFontFamilyLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
-                            , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
-                            , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineHeightLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineHeightLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
-                            , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
-                            , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayContentWidthLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayContentWidthLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
-                            , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineNumbersLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineNumbersLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ lineNumbersBtn True  toolsUi.displayLineNumbersOn
-                            , lineNumbersBtn False toolsUi.displayLineNumbersOff
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayLineWrapLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayLineWrapLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ lineWrapBtn True  toolsUi.displayToggleOn
-                            , lineWrapBtn False toolsUi.displayToggleOff
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayTypewriterAria) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayTypewriterAria) ]
-                            [ text (ms toolsUi.displayTypewriterLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ typewriterBtn False toolsUi.displayToggleOff
-                            , typewriterBtn True  toolsUi.displayToggleOn
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.actionScrollSyncAria) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.actionScrollSyncAria) ]
-                            [ text (ms toolsUi.displayScrollSyncLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ scrollSyncBtn True  toolsUi.displayToggleOn
-                            , scrollSyncBtn False toolsUi.displayToggleOff
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayPreviewWritingLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label" ] [ text (ms toolsUi.displayPreviewWritingLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ previewWritingBtn WritingHorizontal toolsUi.displayWritingHorizontal
-                            , previewWritingBtn WritingVertical   toolsUi.displayWritingVertical
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-remember-view-mode-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayRememberViewModeLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayRememberViewModeHint) ]
-                            [ text (ms toolsUi.displayRememberViewModeLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ rememberViewModeBtn True  toolsUi.displayRememberViewModeOn
-                            , rememberViewModeBtn False toolsUi.displayRememberViewModeOff
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-gfm-breaks-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayMarkdownGfmBreaksLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint) ]
-                            [ text (ms toolsUi.displayMarkdownGfmBreaksLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ gfmBreaksBtn False toolsUi.displayMarkdownGfmBreaksOff
-                            , gfmBreaksBtn True  toolsUi.displayMarkdownGfmBreaksOn
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-vertical-indent-group", HP.role_ "group", HP.aria_ "label" (ms toolsUi.displayVerticalIndentLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms toolsUi.displayVerticalIndentHint) ]
-                            [ text (ms toolsUi.displayVerticalIndentLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
-                            , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
-                            ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-display-setting-group tt-display-idle-autosave-group", HP.role_ "group", HP.aria_ "label" (ms msgs.diffUi.displayIdleAutoSaveLabel) ]
-                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint) ]
-                            [ text (ms msgs.diffUi.displayIdleAutoSaveLabel) ]
-                        , H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                            [ idleAutoSaveBtn IdleAutoSaveOff  msgs.diffUi.displayIdleAutoSaveOff
-                            , idleAutoSaveBtn IdleAutoSave30s  msgs.diffUi.displayIdleAutoSave30s
-                            , idleAutoSaveBtn IdleAutoSave60s  msgs.diffUi.displayIdleAutoSave60s
-                            , idleAutoSaveBtn IdleAutoSave120s msgs.diffUi.displayIdleAutoSave120s
-                            ]
-                        ]
-                    ]
-                        <> ( if isJust (currentUserProfile state)
-                                then
-                                    [ H.div_
-                                        [ HP.class_ "tt-display-setting-group tt-display-sync-group"
-                                        , HP.role_ "group"
-                                        , HP.aria_ "label" (ms pUi.syncDisplayToggleLabel)
-                                        ]
-                                        [ H.span_ [ HP.class_ "tt-display-setting-label", HP.title_ (ms pUi.syncDisplayHint) ]
-                                            [ text (ms pUi.syncDisplayToggleLabel) ]
-                                        , viewSyncDisplaySegmented pUi ds.device.syncDisplaySettings state.isLoggingOut
-                                        ]
-                                    , H.div_
-                                        [ HP.class_ "tt-display-setting-group tt-display-sync-status-group"
-                                        , HP.role_ "group"
-                                        , HP.aria_ "label" (ms pUi.syncStatusLabel)
-                                        ]
-                                        [ viewPrefsSyncBadge msgs state False
-                                        , H.button_
-                                            ( [ HP.type_ "button"
-                                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prefs-sync-now-btn"
-                                              , HE.onClick TriggerSyncPreferencesNow
-                                              ] <> disabledAttr (not (canSyncPrefsNow state))
-                                            )
-                                            [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
-                                        ]
-                                    ]
-                                else []
-                           )
-                        )
-                    ]
-               | advancedOpen
-               ]
-        )
-  where
-    ds :: DisplaySettings
-    ds = state.displaySettings
-
-    advancedOpen :: Bool
-    advancedOpen = state.displayAdvancedOpen
-
-    toolsUi :: EditorToolsMessages
-    toolsUi = msgs.editorToolsUi
-
-    pUi :: PrefsSyncUiMessages
-    pUi = msgs.prefsSyncUi
-
-    themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
-    themeBtn mode labelTxt =
-        let active :: Bool
-            active = ds.synced.theme == mode
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetThemeMode mode)
-                ]
-                [ text (ms labelTxt) ]
-
-    sizeBtn :: EditorFontSize -> Text -> View () () ClientState ClientAction
-    sizeBtn sz labelTxt =
-        let active :: Bool
-            active = ds.synced.fontSize == sz
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetEditorFontSize sz)
-                ]
-                [ text (ms labelTxt) ]
-
-    localeBtn :: UiLocale -> Text -> View () () ClientState ClientAction
-    localeBtn loc labelTxt =
-        let active :: Bool
-            active = ds.synced.locale == loc
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetUiLocale loc)
-                ]
-                [ text (ms labelTxt) ]
-
-    densityBtn :: LayoutDensity -> Text -> View () () ClientState ClientAction
-    densityBtn density labelTxt =
-        let active :: Bool
-            active = ds.device.layoutDensity == density
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetLayoutDensity density)
-                ]
-                [ text (ms labelTxt) ]
-
-    toolbarPosBtn :: MobileToolbarPosition -> Text -> Text -> View () () ClientState ClientAction
-    toolbarPosBtn pos shortTxt fullTxt =
-        let active :: Bool
-            active = ds.device.mobileToolbarPosition == pos
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "label" (ms fullTxt)
-                , HP.title_ (ms fullTxt)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetMobileToolbarPosition pos)
-                ]
-                [ text (ms shortTxt) ]
-
-    invisiblesBtn :: Bool -> Text -> View () () ClientState ClientAction
-    invisiblesBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.synced.showInvisibles == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetShowInvisibles enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    fontFamilyBtn :: EditorFontFamily -> Text -> View () () ClientState ClientAction
-    fontFamilyBtn fam labelTxt =
-        let active :: Bool
-            active = ds.synced.fontFamily == fam
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetEditorFontFamily fam)
-                ]
-                [ text (ms labelTxt) ]
-
-    lineHeightBtn :: EditorLineHeight -> Text -> View () () ClientState ClientAction
-    lineHeightBtn lh labelTxt =
-        let active :: Bool
-            active = ds.synced.lineHeight == lh
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetEditorLineHeight lh)
-                ]
-                [ text (ms labelTxt) ]
-
-    contentWidthBtn :: EditorContentWidth -> Text -> View () () ClientState ClientAction
-    contentWidthBtn widthMode labelTxt =
-        let active :: Bool
-            active = ds.synced.contentWidth == widthMode
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetEditorContentWidth widthMode)
-                ]
-                [ text (ms labelTxt) ]
-
-    lineNumbersBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineNumbersBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.synced.showLineNumbers == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetShowLineNumbers enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    lineWrapBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineWrapBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.synced.lineWrapping == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetLineWrapping enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    typewriterBtn :: Bool -> Text -> View () () ClientState ClientAction
-    typewriterBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.synced.typewriterScroll == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetTypewriterScroll enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    scrollSyncBtn :: Bool -> Text -> View () () ClientState ClientAction
-    scrollSyncBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.synced.scrollSyncEnabled == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetScrollSyncEnabled enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    previewWritingBtn :: PreviewWritingDirection -> Text -> View () () ClientState ClientAction
-    previewWritingBtn dir labelTxt =
-        let active :: Bool
-            active = ds.synced.previewWritingDirection == dir
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetPreviewWritingDirection dir)
-                ]
-                [ text (ms labelTxt) ]
-
-    rememberViewModeBtn :: Bool -> Text -> View () () ClientState ClientAction
-    rememberViewModeBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.rememberDocViewMode == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.title_ (ms toolsUi.displayRememberViewModeHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetRememberDocViewMode enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    gfmBreaksBtn :: Bool -> Text -> View () () ClientState ClientAction
-    gfmBreaksBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.markdownGfmBreaks == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetMarkdownGfmBreaks enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    verticalIndentBtn :: Bool -> Text -> View () () ClientState ClientAction
-    verticalIndentBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.verticalParagraphIndent == enabled
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.title_ (ms toolsUi.displayVerticalIndentHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetVerticalParagraphIndent enabled)
-                ]
-                [ text (ms labelTxt) ]
-
-    idleAutoSaveBtn :: IdleAutoSaveInterval -> Text -> View () () ClientState ClientAction
-    idleAutoSaveBtn interval labelTxt =
-        let active :: Bool
-            active = ds.device.idleAutoSaveInterval == interval
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (SetIdleAutoSaveInterval interval)
-                ]
-                [ text (ms labelTxt) ]
-
 -- | アプリケーション上部ヘッダ（ブランド・接続/同期バッジ・新規作成・メニュー）を描画する。
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
@@ -877,9 +311,55 @@ viewHeader msgs state =
 
     headerPrimaryActions :: [View () () ClientState ClientAction]
     headerPrimaryActions = case state.authState of
-        AuthAuthenticated{} -> [ sidebarToggleButton, createDocButton ]
-        AuthOfflineCached{} -> [ sidebarToggleButton, createDocButton ]
-        _                   -> []
+        AuthAuthenticated{} -> [ sidebarToggleButton, createDocButton, themeCycleButton, settingsButton ]
+        AuthOfflineCached{} -> [ sidebarToggleButton, createDocButton, themeCycleButton, settingsButton ]
+        _                   -> [ themeCycleButton, settingsButton ]
+
+    themeCycleButton :: View () () ClientState ClientAction
+    themeCycleButton =
+        let themeLabel :: Text
+            themeLabel = case state.displaySettings.synced.theme of
+                ThemeSystem       -> msgs.displayThemeSystem
+                ThemeLight        -> msgs.displayThemeLight
+                ThemeDark         -> msgs.displayThemeDark
+                ThemeSepia        -> msgs.editorToolsUi.displayThemeSepia
+                ThemeHighContrast -> msgs.editorToolsUi.displayThemeHighContrast
+
+            ariaLabel :: Text
+            ariaLabel = msgs.editorToolsUi.headerThemeCycleAria <> ": " <> themeLabel
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-header-theme-btn"
+                , HP.aria_ "label" (ms ariaLabel)
+                , HP.title_ (ms ariaLabel)
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick CycleThemeMode
+                ]
+                [ viewThemeIcon
+                , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms themeLabel) ]
+                ]
+
+    settingsButton :: View () () ClientState ClientAction
+    settingsButton =
+        let isOpen :: Bool
+            isOpen = isJust state.settingsModalTab
+
+            btnClass :: Text
+            btnClass =
+                if isOpen
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-header-settings-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-header-settings-btn"
+        in  H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms btnClass)
+                , HP.aria_ "label" (ms msgs.editorToolsUi.settingsActionOpen)
+                , HP.title_ (ms msgs.editorToolsUi.settingsActionOpen)
+                , HP.aria_ "expanded" (if isOpen then "true" else "false")
+                , HE.onClick (OpenSettingsModal SettingsTabDisplay)
+                ]
+                [ viewSettingsIcon
+                , H.span_ [ HP.class_ "tt-label-full" ] [ text (ms msgs.editorToolsUi.settingsActionOpen) ]
+                ]
 
     sidebarToggleButton :: View () () ClientState ClientAction
     sidebarToggleButton =
@@ -936,27 +416,10 @@ viewHeader msgs state =
     isCreatingOrImporting :: Bool
     isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut || isSwrPending state
 
--- | ヘッダおよび狭幅モバイル文書一覧下部メニューで共有するオーバーフロー項目一覧を描画する (M70 Phase 1)。
+-- | ヘッダおよび狭幅モバイル文書一覧下部メニューで共有するオーバーフロー項目一覧を描画する (M70 Phase 1 / M78 RF-UI-02)。
 viewHeaderMenuItems :: UiMessages -> ClientState -> [View () () ClientState ClientAction]
 viewHeaderMenuItems msgs state =
-    displaySettingsToggleBtn : headerSecondaryActions
-  where
-    displaySettingsToggleBtn :: View () () ClientState ClientAction
-    displaySettingsToggleBtn =
-        let cls :: Text
-            cls = if state.displaySettingsOpen
-                then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
-                else "tt-btn tt-btn-secondary tt-btn-compact"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms cls)
-                , HP.aria_ "expanded" (if state.displaySettingsOpen then "true" else "false")
-                , HE.onClick ToggleDisplaySettings
-                ]
-                [ text (ms msgs.actionDisplaySettings) ]
-
-    headerSecondaryActions :: [View () () ClientState ClientAction]
-    headerSecondaryActions = case state.authState of
+    case state.authState of
         AuthAuthenticated session ->
             workspaceHeaderSecondaryButtons session.user False
         AuthOfflineCached profile ->
@@ -964,7 +427,19 @@ viewHeaderMenuItems msgs state =
         AuthChecking ->
             [ reloadOnlyButton True ]
         AuthUnauthenticated form ->
-            [ reloadOnlyButton form.isSubmitting ]
+            [ aboutVersionButton
+            , reloadOnlyButton form.isSubmitting
+            ]
+  where
+    aboutVersionButton :: View () () ClientState ClientAction
+    aboutVersionButton =
+        H.button_
+            [ HP.type_ "button"
+            , HP.class_ (if isSettingsTabOpen SettingsTabAbout state then "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-version-trigger-btn")
+            , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAbout state then "true" else "false")
+            , HE.onClick (OpenSettingsModal SettingsTabAbout)
+            ]
+            [ text (ms msgs.versionUi.actionOpenVersionInfo) ]
 
     templateModalButton :: View () () ClientState ClientAction
     templateModalButton =
@@ -1012,64 +487,20 @@ viewHeaderMenuItems msgs state =
     workspaceHeaderSecondaryButtons :: UserProfile -> Bool -> [View () () ClientState ClientAction]
     workspaceHeaderSecondaryButtons userProf isOfflineAuth =
         [ H.button_
-            ( [ HP.type_ "button"
-              , HP.class_ "tt-user-pill tt-user-pill-btn"
-              , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
-              , HP.aria_ "expanded" (if state.accountSettings.accountModalOpen then "true" else "false")
-              , HE.onClick (AccountSettingsAct ToggleAccountSettings)
-              ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache || isSwrPending state)
-            )
-            [ text (ms (displayUserLabel userProf)) ]
-        , H.button_
             [ HP.type_ "button"
             , HP.class_
-                ( if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeQuickSwitcher
-                    then "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn tt-btn-active"
-                    else "tt-btn tt-btn-secondary tt-btn-compact tt-quick-switcher-trigger-btn"
+                ( if state.quickPalette.commandPaletteOpen
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-launcher-trigger-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-launcher-trigger-btn"
                 )
-            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenQuickSwitcherAria)
-            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.paletteUi.actionOpenQuickSwitcher ScQuickSwitcher))
-            , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeQuickSwitcher then "true" else "false")
+            , HP.aria_ "label" (ms msgs.editorToolsUi.actionUnifiedLauncherAria)
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
+            , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen then "true" else "false")
             , HE.onClick OpenQuickSwitcher
             ]
-            [ text (ms msgs.paletteUi.actionOpenQuickSwitcher) ]
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_
-                ( if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeCommands
-                    then "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn tt-btn-active"
-                    else "tt-btn tt-btn-secondary tt-btn-compact tt-header-palette-btn"
-                )
-            , HP.aria_ "label" (ms msgs.paletteUi.actionOpenCommandPaletteAria)
-            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionCommandPalette ScCommandPalette))
-            , HP.aria_ "expanded" (if state.quickPalette.commandPaletteOpen && state.quickPalette.paletteMode == PaletteModeCommands then "true" else "false")
-            , HE.onClick ToggleCommandPalette
-            ]
-            [ text (ms msgs.actionCommandPalette) ]
+            [ text (ms msgs.editorToolsUi.actionUnifiedLauncher) ]
         , templateModalButton
         , draftCenterButton
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ (if state.extRuntime.extensionsPanelOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
-            , HP.aria_ "expanded" (if state.extRuntime.extensionsPanelOpen then "true" else "false")
-            , HE.onClick ToggleExtensionsPanel
-            ]
-            [ text (ms msgs.actionExtensionsToggle) ]
-        , H.button_
-            [ HP.type_ "button"
-            , HP.class_ (if state.shortcutsModalOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
-            , HP.title_ (ms (formatTitleWithCustomShortcut state.shortcutPlatform state.customShortcuts msgs.actionShortcutsHelp ScShortcutsHelp))
-            , HP.aria_ "expanded" (if state.shortcutsModalOpen then "true" else "false")
-            , HE.onClick ToggleShortcutsModal
-            ]
-            [ text (ms msgs.actionShortcutsHelp) ]
-        , H.button_
-            ( [ HP.type_ "button"
-              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-              , HE.onClick RequestImportDocument
-              ] <> disabledAttr isCreatingOrImporting
-            )
-            [ text (ms importLabel) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
@@ -1077,6 +508,15 @@ viewHeaderMenuItems msgs state =
               ] <> disabledAttr isRefreshing
             )
             [ text (ms msgs.actionReload) ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ (if isSettingsTabOpen SettingsTabAccount state then "tt-user-pill tt-user-pill-btn tt-btn-active" else "tt-user-pill tt-user-pill-btn")
+              , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
+              , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAccount state then "true" else "false")
+              , HE.onClick (OpenSettingsModal SettingsTabAccount)
+              ] <> disabledAttr (state.isLoggingOut || state.versionInfo.isRebuildingCache || isSwrPending state)
+            )
+            [ text (ms (displayUserLabel userProf)) ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
@@ -1101,20 +541,11 @@ viewHeaderMenuItems msgs state =
             )
             [ text (ms msgs.actionReload) ]
 
-    importLabel :: Text
-    importLabel =
-        if state.isImportingDocument
-            then msgs.actionImporting
-            else msgs.actionImport
-
     logoutLabel :: Text
     logoutLabel =
         if state.isLoggingOut
             then msgs.actionLoggingOut
             else msgs.actionLogout
-
-    isCreatingOrImporting :: Bool
-    isCreatingOrImporting = state.isCreatingDocument || state.isImportingDocument || isJust state.duplicatingDocId || state.isLoggingOut || isSwrPending state
 
     isRefreshing :: Bool
     isRefreshing = state.isLoadingDocuments || state.connectionStatus == ConnChecking || state.isLoggingOut

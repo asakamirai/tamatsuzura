@@ -219,7 +219,7 @@ test.describe('MT-81..MT-83: FTS5 Full-Text Search, Snippets, Saved Searches, Pr
       await expect(page.locator('.tt-doc-list')).not.toContainText(`M65 秘伝の設計書 ${shortId}`, { timeout: 10_000 });
 
       // Open Quick Switcher -> search "秘伝" -> finds off-filter docSecret with <mark> highlight!
-      await page.locator('.tt-quick-switcher-trigger-btn').click();
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       const paletteInput = page.locator('#tt-command-palette-input');
       await expect(paletteInput).toBeVisible({ timeout: 10_000 });
       await paletteInput.fill(`秘伝 ${shortId}`);
@@ -234,8 +234,8 @@ test.describe('MT-81..MT-83: FTS5 Full-Text Search, Snippets, Saved Searches, Pr
 
       // Reload and confirm MRU history persisted in IndexedDB (docSecret stays ranked with "最近" badge!)
       await page.reload({ waitUntil: 'domcontentloaded' });
-      await expect(page.locator('.tt-quick-switcher-trigger-btn')).toBeVisible({ timeout: 15_000 });
-      await page.locator('.tt-quick-switcher-trigger-btn').click();
+      await expect(page.locator('.tt-header .tt-launcher-trigger-btn')).toBeVisible({ timeout: 15_000 });
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       await expect(page.locator('#tt-command-palette-listbox')).toContainText(`M65 秘伝の設計書 ${shortId}`, { timeout: 10_000 });
       await expect(page.locator('.tt-palette-badge-recent').first()).toBeVisible();
       await page.keyboard.press('Escape');
@@ -264,7 +264,7 @@ test.describe('MT-81..MT-83: FTS5 Full-Text Search, Snippets, Saved Searches, Pr
       await expect(statusCursorBtn).toContainText('5:1', { timeout: 10_000 });
 
       // '@' heading jump to final heading ("## 終章 銀河の果て")
-      await page.locator('.tt-quick-switcher-trigger-btn').click();
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       await expect(paletteInput).toBeVisible({ timeout: 10_000 });
       await paletteInput.fill('@終章');
       await expect(page.locator('#tt-palette-opt-0')).toContainText('H2', { timeout: 10_000 });
@@ -275,7 +275,7 @@ test.describe('MT-81..MT-83: FTS5 Full-Text Search, Snippets, Saved Searches, Pr
       await expect(statusCursorBtn).toContainText(/53[0-9]:1|54[0-9]:1/, { timeout: 10_000 });
 
       // '>' command prefix from Quick Switcher switches into Command Palette
-      await page.locator('.tt-quick-switcher-trigger-btn').click();
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       await expect(paletteInput).toBeVisible({ timeout: 10_000 });
       await paletteInput.fill('>指定行');
       await expect(page.locator('#tt-palette-opt-0')).toContainText('指定行へジャンプ', { timeout: 10_000 });

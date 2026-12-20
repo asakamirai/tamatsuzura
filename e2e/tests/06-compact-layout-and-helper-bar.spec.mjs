@@ -2,11 +2,14 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   loginViaUi,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -102,32 +105,6 @@ function assertSingleRowWithinViewport(containerRect, buttons, viewportWidth, ma
   ).toBeLessThanOrEqual(2);
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 test.describe('MT-39: Compact Layout Settings, Single-Row Top Menus & Helper Bar Collapse (M26)', () => {
   test('auto compact on 360px/320px touch viewport, density switching & persistence, Markdown helper collapse, and desktop 2-pane consistency', async ({
     browser,
@@ -187,22 +164,22 @@ test.describe('MT-39: Compact Layout Settings, Single-Row Top Menus & Helper Bar
       assertSingleRowWithinViewport(compact320.header, compact320.headerButtons, 320, 48, '320px auto header');
       assertSingleRowWithinViewport(compact320.toolbar, compact320.toolbarButtons, 320, 46, '320px auto toolbar');
 
-      // Back to 360x640 and switch to Standard mode via Display Settings
+      // Back to 360x640 and switch to Standard mode via unified Settings modal
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await openDisplaySettingsOnViewport(page);
-      const layoutGroup = page.locator('.tt-display-settings-bar').getByRole('group', { name: 'レイアウト' });
+      const settingsStd = await openSettingsModal(page, 'display');
+      const layoutGroup = settingsStd.getByRole('group', { name: 'レイアウト' });
       await expect(layoutGroup).toBeVisible();
-      // Verify "レイアウト" group itself fits without horizontal overflow on 360px
+      // Verify "レイアウト" group and Settings modal itself fit without horizontal overflow on 360px
       const settingsOverflow = await page.evaluate(() => {
-        const el = document.querySelector('.tt-display-settings-bar');
+        const el = document.querySelector('.tt-settings-modal');
         return el ? el.scrollWidth - el.clientWidth : 0;
       });
       expect(settingsOverflow).toBeLessThanOrEqual(2);
 
       await layoutGroup.getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       const standard360 = await measureTopChrome(page);
       expect(standard360.densityAttr).toBe('standard');
@@ -219,14 +196,13 @@ test.describe('MT-39: Compact Layout Settings, Single-Row Top Menus & Helper Bar
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard', { timeout: 15_000 });
 
       // 3. Switch back to Auto, collapse Markdown helper bar, verify height drop & persistence
-      await openDisplaySettingsOnViewport(page);
-      await page
-        .locator('.tt-display-settings-bar')
+      const settingsAuto = await openSettingsModal(page, 'display');
+      await settingsAuto
         .getByRole('group', { name: 'レイアウト' })
         .getByRole('button', { name: '自動' })
         .click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       const hideHelperBtn = page
         .locator('.tt-editor-toolbar')
@@ -285,15 +261,13 @@ test.describe('MT-39: Compact Layout Settings, Single-Row Top Menus & Helper Bar
         expect(desktopAutoSave.height).toBeGreaterThanOrEqual(38);
 
         // Manual Compact on 1280px keeps 2-pane + Split tab + hidden 一覧へ, while slimming controls
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-        await desktopPage
-          .locator('.tt-display-settings-bar')
+        const desktopSettings = await openSettingsModal(desktopPage, 'display');
+        await desktopSettings
           .getByRole('group', { name: 'レイアウト' })
           .getByRole('button', { name: 'コンパクト' })
           .click();
         await expect(desktopPage.locator('html')).toHaveAttribute('data-layout-density', 'compact');
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-        await desktopPage.locator('.tt-display-settings-bar').waitFor({ state: 'hidden', timeout: 10_000 });
+        await closeSettingsModal(desktopPage);
 
         await expect(desktopPage.locator('.tt-sidebar')).toBeVisible();
         await expect(desktopPage.getByRole('tab', { name: '分割' })).toBeVisible();
@@ -305,8 +279,9 @@ test.describe('MT-39: Compact Layout Settings, Single-Row Top Menus & Helper Bar
         expect(desktopCompactSave.height).toBeLessThanOrEqual(34);
         expect(desktopCompact.totalHeight).toBeLessThan(desktopAuto.totalHeight - 15);
 
-        // Clean up created test document via UI
-        await desktopPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+        // Clean up created test document via UI (toolbar "..." menu on PC)
+        const desktopMore = await openToolbarMoreMenu(desktopPage);
+        await desktopMore.getByRole('button', { name: 'ゴミ箱へ' }).click();
         await expect(desktopPage.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
         await desktopPage.getByRole('tab', { name: 'ゴミ箱' }).click();
         await desktopPage

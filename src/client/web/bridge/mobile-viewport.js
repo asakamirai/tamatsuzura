@@ -23,7 +23,6 @@ import {
   computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
-  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,
@@ -158,6 +157,9 @@ function computeModalIdentityKey(backdrop) {
       .split(/\s+/)
       .filter((c) => c && c !== "tt-modal-card" && !c.endsWith("-editing"));
     modalTypeClass = classes[0] || "";
+  }
+  if (modalTypeClass === "tt-command-palette" || modalTypeClass === "tt-settings-modal") {
+    return `${ariaLabelledBy}||${modalTypeClass}|`;
   }
   const titleEl =
     card && typeof card.querySelector === "function" ? card.querySelector(".tt-modal-title") : null;
@@ -966,23 +968,6 @@ function initMobileViewportAndFocusBridge() {
           event.preventDefault();
           event.stopPropagation();
           closeTarget.click();
-          if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
-            requestAnimationFrame(() => {
-              if (triggerBtn.isConnected) {
-                triggerBtn.focus();
-              }
-            });
-          }
-          return;
-        }
-      }
-      if (event.key === "Escape" && shouldCloseAdvancedSheetOnEscape(event, document, window.innerWidth < 900)) {
-        const sheetCloseBtn = document.querySelector('.tt-display-advanced-section [data-sheet-close="true"]:not(:disabled)');
-        const triggerBtn = document.querySelector(".tt-display-advanced-toggle-btn");
-        if (sheetCloseBtn && typeof sheetCloseBtn.click === "function") {
-          event.preventDefault();
-          event.stopPropagation();
-          sheetCloseBtn.click();
           if (triggerBtn && typeof triggerBtn.focus === "function" && typeof requestAnimationFrame === "function") {
             requestAnimationFrame(() => {
               if (triggerBtn.isConnected) {

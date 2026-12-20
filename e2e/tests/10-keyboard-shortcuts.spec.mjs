@@ -2,11 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
+  openToolbarMoreMenu,
   setEditorBody,
 } from '../helpers/live.mjs';
 
@@ -72,7 +76,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       auth = await loginOrRegisterShared(page, api, 'm30d');
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
 
-      // 1. Shortcuts Help modal opens via Ctrl+/ even with no document selected, closes via Escape and header button
+      // 1. Shortcuts Help tab opens via Ctrl+/ even with no document selected, closes via Escape and Settings modal
       await page.keyboard.press('Control+Slash');
       const helpModal = page.locator('.tt-shortcuts-modal');
       await expect(helpModal).toBeVisible();
@@ -81,11 +85,9 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await page.keyboard.press('Escape');
       await expect(helpModal).toBeHidden();
 
-      const headerHelpBtn = page.locator('.tt-header').getByRole('button', { name: 'ショートカット' });
-      await expect(headerHelpBtn).toHaveAttribute('title', 'ショートカット (Ctrl+/)');
-      await headerHelpBtn.click();
+      await openSettingsModal(page, 'shortcuts');
       await expect(helpModal).toBeVisible();
-      // Pressing Ctrl+/ again toggles help modal closed
+      // Pressing Ctrl+/ again toggles shortcuts modal closed
       await page.keyboard.press('Control+Slash');
       await expect(helpModal).toBeHidden();
 
@@ -103,9 +105,13 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
         'title',
         'リンク (Ctrl+K)'
       );
-      await expect(page.locator('.tt-editor-toolbar').getByRole('button', { name: 'コマンド' })).toHaveAttribute(
+      await expect(page.locator('.tt-header .tt-launcher-trigger-btn')).toHaveAttribute(
         'title',
-        'コマンド (Ctrl+Shift+P)'
+        '検索・コマンド (Ctrl+Alt+K)'
+      );
+      await expect(page.locator('.tt-editor-toolbar .tt-toolbar-search-btn')).toHaveAttribute(
+        'title',
+        '検索・置換 (Ctrl+F)'
       );
 
       // 3. Inline Markdown formatting + nested ***bold+italic*** + toggle off
@@ -229,10 +235,11 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       expect((await getEditorTextAndSelection(page)).text).toBe('**btnToggle**');
 
       // Focus a non-input button and verify Ctrl+Z / Ctrl+Y still operate on editor safely
-      await headerHelpBtn.focus();
+      const headerSettingsBtn = page.locator('.tt-header .tt-header-settings-btn');
+      await headerSettingsBtn.focus();
       await page.keyboard.press('Control+z');
       expect((await getEditorTextAndSelection(page)).text).toBe('btnToggle');
-      await headerHelpBtn.focus();
+      await headerSettingsBtn.focus();
       await page.keyboard.press('Control+y');
       expect((await getEditorTextAndSelection(page)).text).toBe('**btnToggle**');
 
@@ -266,8 +273,7 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       expect((await getEditorTextAndSelection(page)).text).toBe('**btnToggle**');
 
       // 13. Plain text guard: Markdown formatting shortcuts disabled; preview toggle (M67 Phase 1), indent/undo/save/help work
-      const metaBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' });
-      await metaBtn.click();
+      await openInspectorTab(page, 'organize');
       const formatSelect = page.locator('.tt-metadata-panel select.tt-select');
       await expect(formatSelect).toBeVisible();
       await formatSelect.selectOption('plain_text');
@@ -295,12 +301,13 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
 
       // Switch back to Markdown, save, then move to Trash and verify read-only guard
       await formatSelect.selectOption('markdown');
-      await metaBtn.click();
+      await closeInspector(page);
       await setEditorBody(page, 'Readonly Markdown Check');
       await page.keyboard.press('Control+s');
       await expect(page.locator('.tt-state-saved')).toBeVisible({ timeout: 15_000 });
 
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+      const trashMore = await openToolbarMoreMenu(page);
+      await trashMore.getByRole('button', { name: 'ゴミ箱へ' }).click();
       await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();
@@ -402,13 +409,13 @@ test.describe('MT-44: Standard Keyboard Shortcuts on Desktop & Narrow Viewports 
       await page.keyboard.press('Escape');
       await expect(page.locator('.tt-command-palette')).toBeHidden();
 
-      // Shortcuts help modal on narrow 360px viewport: visible, single-column grid, header not squashed
+      // Shortcuts help tab in Settings modal on narrow 360px viewport: visible, single-column grid, header not squashed
       await page.keyboard.press('Control+Slash');
       const helpModal = page.locator('.tt-shortcuts-modal');
       await expect(helpModal).toBeVisible();
       const modalMetrics = await page.evaluate(() => {
-        const modal = document.querySelector('.tt-shortcuts-modal');
-        const header = document.querySelector('.tt-shortcuts-header');
+        const modal = document.querySelector('.tt-settings-modal');
+        const header = document.querySelector('.tt-settings-header');
         const grid = document.querySelector('.tt-shortcuts-grid');
         return {
           modalRight: modal ? modal.getBoundingClientRect().right : 999,

@@ -3,10 +3,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
@@ -28,70 +31,16 @@ async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
   await page.waitForTimeout(350);
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  await page.locator('.tt-header').waitFor({ state: 'visible', timeout: 10_000 });
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
-async function ensureAdvancedDisplayOpen(page) {
-  await openDisplaySettingsOnViewport(page);
-  const adv = page.locator('.tt-display-advanced-section');
-  if (!(await adv.isVisible().catch(() => false))) {
-    await page.locator('.tt-display-advanced-toggle-btn').click();
-    await adv.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-}
-
-async function setDisplayOption(page, groupLabel, buttonLabel, { advanced = false, closeAfter = false } = {}) {
-  if (advanced) {
-    await ensureAdvancedDisplayOpen(page);
-  } else {
-    await openDisplaySettingsOnViewport(page);
-  }
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel(groupLabel, { exact: true })
+async function setDisplayOption(page, groupLabel, buttonLabel, { closeAfter = false } = {}) {
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: groupLabel, exact: true })
     .getByRole('button', { name: buttonLabel, exact: true })
     .click();
   await page.waitForTimeout(180);
   if (closeAfter) {
-    await closeDisplaySettingsOnViewport(page);
+    await closeSettingsModal(page);
   }
-}
-
-async function clickToolbarAction(page, label) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: label, exact: true });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-    return;
-  }
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  await page
-    .locator('.tt-overflow-panel.tt-overflow-open')
-    .getByRole('button', { name: label, exact: true })
-    .click();
 }
 
 test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Vertical Standalone HTML Export (M49)', () => {
@@ -257,14 +206,14 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         const fullVerticalHeight = await page.evaluate(
           () => document.querySelector('.tt-md-preview-vertical')?.getBoundingClientRect().height || 0
         );
-        await setDisplayOption(page, '本文幅', '読書幅', { advanced: true, closeAfter: true });
+        await setDisplayOption(page, '本文幅', '読書幅', { closeAfter: true });
         const readableVerticalHeight = await page.evaluate(
           () => document.querySelector('.tt-md-preview-vertical')?.getBoundingClientRect().height || 0
         );
         expect(fullVerticalHeight).toBeGreaterThan(700);
         expect(readableVerticalHeight).toBeLessThanOrEqual(650);
         expect(readableVerticalHeight).toBeLessThan(fullVerticalHeight - 40);
-        await setDisplayOption(page, '本文幅', '全幅', { advanced: true, closeAfter: true });
+        await setDisplayOption(page, '本文幅', '全幅', { closeAfter: true });
         await page.setViewportSize({ width: 1280, height: 800 });
 
         // 6. Verify dark mode & @media print emulation while vertical writing is active
@@ -299,10 +248,10 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         await page.emulateMedia({ media: 'screen' });
         await setDisplayOption(page, 'テーマ', '自動', { closeAfter: true });
 
-        // Also exercise the Advanced Display Bar 'プレビュー組版' entry point (toggle horizontal -> vertical)
-        await setDisplayOption(page, 'プレビュー組版', '横書き', { advanced: true });
+        // Also exercise the Settings modal Display tab 'プレビュー組版' entry point (toggle horizontal -> vertical)
+        await setDisplayOption(page, 'プレビュー組版', '横書き');
         await expect(page.locator('.tt-vertical-preview-btn')).toHaveAttribute('aria-pressed', 'false');
-        await setDisplayOption(page, 'プレビュー組版', '縦書き', { advanced: true, closeAfter: true });
+        await setDisplayOption(page, 'プレビュー組版', '縦書き', { closeAfter: true });
         await expect(page.locator('.tt-vertical-preview-btn')).toHaveAttribute('aria-pressed', 'true');
 
         // 7. Save document & verify previewWritingDirection persists across reload
@@ -368,7 +317,8 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
         await expect(scrollSyncBtn).toHaveAttribute('aria-pressed', 'true');
 
         // 9. Vertical standalone HTML export: verify modal option, downloaded HTML contents, and rendered layout/print contrast
-        await clickToolbarAction(page, '形式変換出力');
+        const exportMenu = await openToolbarMoreMenu(page);
+        await exportMenu.locator('.tt-toolbar-export-btn').click();
         await expect(page.locator('.tt-export-modal')).toBeVisible();
         await page.locator('.tt-export-modal select').first().selectOption('html');
         const writingSelect = page.locator('.tt-export-html-writing-select');
@@ -504,18 +454,21 @@ test.describe('MT-63: Vertical Markdown Preview (writing-mode: vertical-rl) & Ve
             expect(mobileCheck.tableWidth).toBeLessThanOrEqual(vp.width);
           }
 
-          // Open Display Settings bar on 320x568 while vertical preview is active: verify preview pane is NOT clipped by workspace
-          await openDisplaySettingsOnViewport(mobilePage);
-          const withBarOpen = await mobilePage.evaluate(() => {
+          // Open unified Settings modal on 320x568 while vertical preview is active: verify preview pane is NOT clipped by workspace and modal fits 320px
+          await openSettingsModal(mobilePage, 'display');
+          const withSettingsOpen = await mobilePage.evaluate(() => {
             const ws = document.querySelector('.tt-workspace-preview');
             const pane = document.querySelector('.tt-preview-pane');
+            const modal = document.querySelector('.tt-settings-modal');
             return {
               wsHeight: ws ? ws.getBoundingClientRect().height : 0,
               paneHeight: pane ? pane.getBoundingClientRect().height : 0,
+              modalOverflowX: modal ? modal.scrollWidth - modal.clientWidth : 999,
             };
           });
-          expect(withBarOpen.wsHeight).toBeGreaterThanOrEqual(withBarOpen.paneHeight - 2);
-          expect(withBarOpen.paneHeight).toBeGreaterThanOrEqual(220);
+          expect(withSettingsOpen.wsHeight).toBeGreaterThanOrEqual(withSettingsOpen.paneHeight - 2);
+          expect(withSettingsOpen.paneHeight).toBeGreaterThanOrEqual(220);
+          expect(withSettingsOpen.modalOverflowX).toBeLessThanOrEqual(2);
 
           // Standard density on 360x640 restores >= 44px touch target on .tt-vertical-preview-btn
           await mobilePage.setViewportSize({ width: 360, height: 640 });

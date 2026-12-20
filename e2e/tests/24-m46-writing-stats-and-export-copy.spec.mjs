@@ -2,10 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
@@ -27,51 +30,19 @@ async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
   await page.waitForTimeout(260);
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setLayoutDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト')
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト' })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(200);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function openExportModalOnViewport(page) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '形式変換出力' });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-  } else {
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-    await page.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '形式変換出力' }).click();
-  }
+  const menu = await openToolbarMoreMenu(page);
+  await menu.getByRole('button', { name: 'エクスポート・変換' }).click();
   await expect(page.locator('.tt-export-modal')).toBeVisible({ timeout: 10_000 });
 }
 

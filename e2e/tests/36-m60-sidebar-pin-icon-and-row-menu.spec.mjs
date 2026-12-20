@@ -2,57 +2,33 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
+  closeToolbarMoreMenu,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function setTheme(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('テーマ', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'テーマ', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(150);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 test.describe('MT-72: Sidebar Pin Icon, Deduplicated Pin Indicator & Row Action Menu (M60)', () => {
@@ -215,7 +191,7 @@ test.describe('MT-72: Sidebar Pin Icon, Deduplicated Pin Indicator & Row Action 
       expect(pinGeom.pinSvgWidth).toBeGreaterThan(8);
 
       // 4. Quick Switcher still shows the pinned badge (with inline SVG pin icon) since it has no toggle button
-      await page.locator('.tt-list-quick-switcher-btn').click();
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
       const quickPinnedBadge = page.locator('.tt-command-palette-item', { hasText: doc3.title }).locator('.tt-palette-badge-pinned');
       await expect(quickPinnedBadge).toBeVisible();
       await expect(quickPinnedBadge).toContainText('ピン留め');
@@ -223,12 +199,15 @@ test.describe('MT-72: Sidebar Pin Icon, Deduplicated Pin Indicator & Row Action 
       await page.keyboard.press('Escape');
       await expect(page.locator('.tt-command-palette')).toHaveCount(0);
 
-      // 5. Open doc3 -> editor toolbar pin button has SVG pin icon + label; direct 1-click unpin via sidebar pin icon works
+      // 5. Open doc3 -> editor toolbar "…" menu pin button has SVG pin icon + label; direct 1-click unpin via sidebar pin icon works
       await pinnedRow3.locator('.tt-doc-select-btn').click();
       await page.locator('.cm-content').waitFor({ state: 'visible' });
-      const toolbarPinBtn = page.locator('.tt-toolbar-pin-btn');
+      const moreMenu = await openToolbarMoreMenu(page);
+      const toolbarPinBtn = moreMenu.locator('.tt-toolbar-pin-btn');
+      await expect(toolbarPinBtn).toBeVisible();
       await expect(toolbarPinBtn).toHaveAttribute('aria-pressed', 'true');
       await expect(toolbarPinBtn.locator('svg')).toHaveCount(1);
+      await closeToolbarMoreMenu(page);
 
       await pinnedRow3.locator('.tt-doc-pin-btn-active').click();
       await expect(page.locator('.tt-toast')).toContainText('ピン留めを解除しました');

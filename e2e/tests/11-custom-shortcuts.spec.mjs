@@ -2,11 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
 
 async function getEditorTextAndSelection(page) {
@@ -68,9 +70,8 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       createdDocId = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.currentDocId || null);
       await page.locator('.tt-title-input').fill('M31 カスタムショートカット検証');
 
-      // 1. Open shortcuts modal in clean view-first mode (no reset-all or extension section initially)
-      const headerHelpBtn = page.locator('.tt-header').getByRole('button', { name: 'ショートカット' });
-      await headerHelpBtn.click();
+      // 1. Open shortcuts tab inside unified Settings modal in clean view-first mode (no reset-all or extension section initially)
+      await openSettingsModal(page, 'shortcuts');
       const modal = page.locator('.tt-shortcuts-modal');
       await expect(modal).toBeVisible();
       await expect(modal.locator('.tt-shortcuts-edit-toggle')).toBeVisible();
@@ -112,7 +113,7 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       await expect(indentRow.locator('.tt-shortcuts-badge-fixed')).toBeVisible();
 
       // 7. Close modal and verify remapped Bold, remapped Undo (no stale Ctrl+Z), and fixed Tab indent
-      await modal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(modal).toBeHidden();
 
       await expect(page.locator('.tt-md-helper-bar').getByRole('button', { name: '太字' })).toHaveAttribute(
@@ -152,7 +153,7 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       // 8. Conflict warning + overwrite (Italic takes Ctrl+Shift+B from Bold),
       //    assign extension command ruby-tools/strip-ruby -> Ctrl+Shift+R,
       //    and disable builtin:shortcuts_help (Mod+/)
-      await headerHelpBtn.click();
+      await openSettingsModal(page, 'shortcuts');
       await expect(modal).toBeVisible();
       await modal.locator('.tt-shortcuts-edit-toggle').click();
 
@@ -174,11 +175,10 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       await helpRow.locator('.tt-shortcuts-btn-disable').click();
       await expect(helpRow).toContainText('無効');
 
-      await modal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(modal).toBeHidden();
 
       // Empty-key fallback on disabled buttons: no empty parens "()"
-      await expect(headerHelpBtn).toHaveAttribute('title', 'ショートカット');
       await expect(page.locator('.tt-md-helper-bar').getByRole('button', { name: '太字' })).toHaveAttribute(
         'title',
         '太字'
@@ -234,24 +234,30 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
 
       await page.reload({ waitUntil: 'domcontentloaded' });
       await expect(page.locator('.tt-cm-host .cm-content')).toBeVisible({ timeout: 20000 });
-      await expect(headerHelpBtn).toHaveAttribute('title', 'ショートカット');
+      await expect(page.locator('.tt-md-helper-bar').getByRole('button', { name: '太字' })).toHaveAttribute(
+        'title',
+        '太字'
+      );
       await expect(page.locator('.tt-md-helper-bar').getByRole('button', { name: '斜体' })).toHaveAttribute(
         'title',
         '斜体 (Ctrl+Shift+B)'
       );
 
-      // Re-open via header button (recovery path when Ctrl+/ is disabled) and reset all (confirming inline prompt)
-      await headerHelpBtn.click();
+      // Re-open via unified Settings modal (recovery path when Ctrl+/ is disabled) and reset all (confirming inline prompt)
+      await openSettingsModal(page, 'shortcuts');
       await expect(modal).toBeVisible();
       await modal.locator('.tt-shortcuts-reset-all').click();
       await expect(modal.locator('.tt-shortcuts-reset-all-confirm')).toBeVisible();
       await modal.locator('.tt-shortcuts-reset-all-confirm-btn').click();
       await expect(modal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
-      await modal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(modal).toBeHidden();
 
       // Defaults restored: Ctrl+/ reopens modal, Ctrl+B bolds again
-      await expect(headerHelpBtn).toHaveAttribute('title', 'ショートカット (Ctrl+/)');
+      await expect(page.locator('.tt-md-helper-bar').getByRole('button', { name: '太字' })).toHaveAttribute(
+        'title',
+        '太字 (Ctrl+B)'
+      );
       await page.keyboard.press('Control+Slash');
       await expect(modal).toBeVisible();
       await page.keyboard.press('Escape');
@@ -298,18 +304,15 @@ test.describe('MT-45: Customizable Keyboard Shortcuts & Extension Bindings (M31)
       const auth = await loginOrRegisterShared(page, api, 'm31m');
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
 
-      // Open header menu -> shortcuts modal
-      const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-      await expect(menuBtn).toBeVisible();
-      await menuBtn.click();
-      await page.locator('.tt-header').getByRole('button', { name: 'ショートカット' }).click();
+      // Open unified Settings modal -> Shortcuts tab on narrow touch viewport
+      await openSettingsModal(page, 'shortcuts');
 
       const modal = page.locator('.tt-shortcuts-modal');
       await expect(modal).toBeVisible();
       await expect(modal.locator('.tt-shortcuts-edit-toggle')).toHaveCount(0);
       await expect(modal.locator('.tt-shortcuts-reset-all')).toHaveCount(0);
       await expect(modal.locator('.tt-shortcuts-ext-section')).toHaveCount(0);
-      await modal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(modal).toBeHidden();
 
       expect(errors.pageErrors).toEqual([]);

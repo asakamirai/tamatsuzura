@@ -45,8 +45,7 @@
     border-bottom: 1px solid var(--tt-border);
   }
 
-  .tt-history-open .tt-workspace,
-  .tt-extensions-open .tt-workspace {
+  .tt-history-open .tt-workspace {
     display: none;
   }
 
@@ -160,6 +159,7 @@
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-scroll {
+      order: 1;
       flex: 1 1 auto;
       min-height: 0;
       display: flex;
@@ -173,6 +173,7 @@
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock {
+      order: 2;
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
@@ -183,13 +184,32 @@
       padding-bottom: env(safe-area-inset-bottom, 0px);
     }
 
+    :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock > .tt-md-helper-bar,
+    :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock > .tt-kb-quick-actions {
+      order: 1;
+    }
+
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock .tt-md-helper-bar {
       border-bottom: 1px solid var(--tt-border);
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-editor-bottom-dock .tt-editor-toolbar {
+      order: 2;
       border-bottom: none;
       background: transparent;
+    }
+
+    :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-toolbar-back-btn {
+      order: 1;
+    }
+
+    :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-toolbar-group-nav {
+      order: 2;
+      margin-left: 0;
+    }
+
+    :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-toolbar-group-thumb {
+      order: 3;
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-bottom .tt-undo-redo-pair {
@@ -202,12 +222,16 @@
 
     :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-editor-toolbar {
       flex-direction: row;
-      justify-content: space-between;
+      justify-content: flex-start;
     }
 
     :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-nav,
     :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
       flex-direction: row;
+    }
+
+    :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
+      margin-left: auto;
     }
 
     :root[data-mobile-toolbar="bottom-right"] .tt-editor-shell-bottom .tt-toolbar-group-thumb .tt-toolbar-inline {
@@ -220,12 +244,17 @@
 
     :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-editor-toolbar {
       flex-direction: row-reverse;
-      justify-content: space-between;
+      justify-content: flex-start;
     }
 
     :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-nav,
     :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
       flex-direction: row-reverse;
+    }
+
+    :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-thumb {
+      margin-right: auto;
+      margin-left: 0;
     }
 
     :root[data-mobile-toolbar="bottom-left"] .tt-editor-shell-bottom .tt-toolbar-group-thumb .tt-toolbar-inline {
@@ -262,6 +291,7 @@
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom > .tt-sidebar-main {
+      order: 0;
       flex: 1 1 auto;
       min-height: 0;
       display: flex;
@@ -279,6 +309,7 @@
     }
 
     :root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom .tt-list-bottom-dock {
+      order: 1;
       flex-shrink: 0;
       position: relative;
       z-index: auto;
@@ -371,11 +402,14 @@
   }
 
   @media (min-width: 900px) {
+    .tt-workspace.tt-workspace-has-inspector,
     .tt-workspace.tt-workspace-has-outline {
       min-height: 0;
       overflow: hidden;
     }
 
+    .tt-workspace.tt-workspace-has-inspector > .tt-cm-pane,
+    .tt-workspace.tt-workspace-has-inspector > .tt-preview-pane,
     .tt-workspace.tt-workspace-has-outline > .tt-cm-pane,
     .tt-workspace.tt-workspace-has-outline > .tt-preview-pane {
       min-height: 0;
@@ -383,6 +417,7 @@
   }
 
   @media (max-width: 899px) {
+    .tt-workspace.tt-workspace-has-inspector,
     .tt-workspace.tt-workspace-has-outline {
       flex-direction: column;
     }
@@ -714,7 +749,6 @@
 @layer utilities {
   @media (max-width: 899px) {
     :root[data-keyboard-open="true"] .tt-pane-editor .tt-header,
-    :root[data-keyboard-open="true"] .tt-pane-editor .tt-display-settings-bar,
     :root[data-keyboard-open="true"] .tt-pane-editor .tt-statusbar {
       display: none;
     }
@@ -723,6 +757,10 @@
       max-height: 24%;
       overflow-y: auto;
       flex-shrink: 0;
+    }
+
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-inspector-drawer {
+      max-height: min(32dvh, 175px);
     }
 
     :root[data-keyboard-open="true"] .tt-pane-editor .tt-metadata-panel {
@@ -734,8 +772,7 @@
     }
 
     :root[data-keyboard-open="true"] .tt-pane-list .tt-header,
-    :root[data-keyboard-open="true"] .tt-pane-list .tt-display-settings-bar,
-    :root[data-keyboard-open="true"] .tt-pane-list .tt-sidebar > .tt-segmented,
+    :root[data-keyboard-open="true"] .tt-pane-list .tt-sidebar .tt-sidebar-tabs-bar,
     :root[data-keyboard-open="true"] .tt-pane-list .tt-sidebar .tt-list-header,
     :root[data-keyboard-open="true"] .tt-pane-list .tt-sidebar .tt-trash-bulk-bar,
     :root[data-keyboard-open="true"] .tt-pane-list .tt-list-bottom-dock {
@@ -754,10 +791,10 @@
   }
 
   .tt-app-zen .tt-header,
-  .tt-app-zen .tt-display-settings-bar,
   .tt-app-zen .tt-sidebar,
   .tt-app-zen .tt-list-bottom-dock,
   .tt-app-zen .tt-editor-toolbar,
+  .tt-app-zen .tt-editor-dock,
   .tt-app-zen .tt-editor-bottom-dock,
   .tt-app-zen .tt-md-helper-bar,
   .tt-app-zen .tt-statusbar,
@@ -832,6 +869,7 @@
       padding-right: 0.28rem;
     }
 
+    :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-back-btn,
     :root[data-keyboard-open="true"][data-keyboard-target="editor"]:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-editor-shell-accessory-ready .tt-editor-bottom-dock .tt-toolbar-group-nav {
       display: none;
     }

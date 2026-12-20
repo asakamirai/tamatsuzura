@@ -93,6 +93,33 @@
     min-height: 0;
   }
 
+  /* Single-DOM editor scroll & dock ordering (M78 RF-UI-04):
+     Default (top / desktop): dock on top (order 1: toolbar -> md-helper), scroll below (order 2). */
+  .tt-editor-scroll {
+    order: 2;
+    flex: 1 1 auto;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .tt-editor-dock {
+    order: 1;
+    flex-shrink: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tt-editor-dock > .tt-editor-toolbar {
+    order: 1;
+  }
+
+  .tt-editor-dock > .tt-md-helper-bar,
+  .tt-editor-dock > .tt-kb-quick-actions {
+    order: 2;
+  }
+
   .tt-editor-toolbar {
     display: flex;
     flex-wrap: wrap;
@@ -104,12 +131,39 @@
     border-bottom: 1px solid var(--tt-border);
   }
 
+  .tt-toolbar-back-btn {
+    order: 0;
+  }
+
   .tt-toolbar-group,
   .tt-toolbar-inline {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     gap: 0.4rem;
+  }
+
+  .tt-toolbar-group-thumb {
+    order: 1;
+    flex-direction: row-reverse;
+  }
+
+  .tt-toolbar-group-nav {
+    order: 2;
+    margin-left: auto;
+  }
+
+  .tt-undo-redo-pair {
+    display: inline-flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.3rem;
+  }
+
+  .tt-inspector-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
   }
 
   .tt-mode-switch {
@@ -768,33 +822,6 @@
     text-underline-offset: 2px;
   }
 
-  .tt-stats-speed-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    margin-top: 0.55rem;
-    padding-top: 0.55rem;
-    border-top: 1px solid var(--tt-border);
-  }
-
-  .tt-stats-speed-label {
-    font-size: 0.78rem;
-    color: var(--tt-muted);
-  }
-
-  .tt-stats-speed-presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.25rem;
-  }
-
-  .tt-stats-speed-btn {
-    min-height: 26px;
-    padding: 0.1rem 0.45rem;
-    font-size: 0.74rem;
-  }
-
   .tt-wikilink-menu {
     position: fixed;
     z-index: var(--tt-z-popover);
@@ -864,6 +891,10 @@
     .tt-editor-shell {
       flex: 1;
       min-height: 0;
+      overflow: hidden;
+    }
+
+    .tt-editor-scroll {
       overflow-y: auto;
       -webkit-overflow-scrolling: touch;
     }
@@ -873,7 +904,7 @@
     .tt-md-helper-bar,
     .tt-search-panel,
     .tt-statusbar,
-    .tt-editor-shell > .tt-banner {
+    .tt-editor-scroll > .tt-banner {
       flex-shrink: 0;
     }
 
@@ -971,7 +1002,7 @@
     }
   }
 
-  @media (min-width: 900px) and (pointer: fine) {
+  @media (min-width: 900px) and (pointer: fine), (min-width: 900px) and (pointer: none) {
     .tt-macro-rec-stop-btn,
     .tt-macro-replay-cancel-btn {
       min-height: 24px;
@@ -996,7 +1027,7 @@
     }
   }
 
-  @media (min-width: 900px) and (pointer: fine) {
+  @media (min-width: 900px) and (pointer: fine), (min-width: 900px) and (pointer: none) {
     .tt-editor-toolbar {
       padding: 0.4rem 0.65rem;
       gap: 0.32rem 0.4rem;

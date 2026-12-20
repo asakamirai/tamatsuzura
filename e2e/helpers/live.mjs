@@ -529,7 +529,8 @@ export async function createNewDocumentViaUi(page) {
   const isOffline = await page.locator('.tt-badge-offline').isVisible().catch(() => false);
   if (isOffline) {
     await newBtn.click();
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ローカル削除' }).waitFor({
+    await page.locator('.tt-title-input').waitFor({ state: 'visible', timeout: 15_000 });
+    await page.locator('.tt-editor-toolbar .tt-toolbar-more-btn').waitFor({
       state: 'visible',
       timeout: 15_000,
     });
@@ -582,4 +583,125 @@ export async function saveDocumentViaUi(page) {
 
 export async function waitForDraftSaved(page) {
   await expect(page.locator('.tt-statusbar')).toContainText('ドラフト退避済み', { timeout: 10_000 });
+}
+
+/**
+ * Open the unified tabbed Settings modal (M78 RF-UI-01) and switch to the requested tab
+ * ('display' | 'extensions' | 'shortcuts' | 'account' | 'about').
+ */
+export async function openSettingsModal(page, tab = 'display') {
+  const modal = page.locator('.tt-settings-modal');
+  if (!(await modal.isVisible().catch(() => false))) {
+    const headerBtn = page.locator('.tt-header .tt-header-settings-btn');
+    if (await headerBtn.isVisible().catch(() => false)) {
+      await headerBtn.click();
+    } else {
+      const authFooterBtn = page.locator('.tt-auth-footer-links button').first();
+      await authFooterBtn.click();
+    }
+    await modal.waitFor({ state: 'visible', timeout: 10_000 });
+  }
+  if (tab) {
+    const tabBtn = modal.locator(`#tt-settings-tab-${tab}`);
+    if (await tabBtn.isVisible().catch(() => false)) {
+      const selected = await tabBtn.getAttribute('aria-selected');
+      if (selected !== 'true') {
+        await tabBtn.click();
+      }
+    }
+    await modal.locator(`#tt-settings-panel-${tab}`).waitFor({ state: 'visible', timeout: 10_000 });
+  }
+  return modal;
+}
+
+/**
+ * Close the unified tabbed Settings modal if it is currently open.
+ */
+export async function closeSettingsModal(page) {
+  const modal = page.locator('.tt-settings-modal');
+  if (!(await modal.isVisible().catch(() => false))) {
+    return;
+  }
+  await modal.locator('[data-modal-close="true"]').click();
+  await modal.waitFor({ state: 'hidden', timeout: 10_000 });
+}
+
+/**
+ * Open the structured editor toolbar "…" dropdown menu (visible on both desktop and mobile, M78 RF-UI-02).
+ */
+export async function openToolbarMoreMenu(page) {
+  const panel = page.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open');
+  if (await panel.isVisible().catch(() => false)) {
+    return panel;
+  }
+  await page.locator('.tt-editor-toolbar .tt-toolbar-more-btn').click();
+  await panel.waitFor({ state: 'visible', timeout: 10_000 });
+  return panel;
+}
+
+/**
+ * Close the editor toolbar "…" dropdown menu if open.
+ */
+export async function closeToolbarMoreMenu(page) {
+  const panel = page.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open');
+  if (!(await panel.isVisible().catch(() => false))) {
+    return;
+  }
+  const backdrop = page.locator('.tt-editor-toolbar .tt-overflow-backdrop');
+  if (await backdrop.isVisible().catch(() => false)) {
+    await backdrop.click({ position: { x: 10, y: 10 } });
+  } else {
+    await page.locator('.tt-editor-toolbar .tt-toolbar-more-btn').click();
+  }
+  await panel.waitFor({ state: 'hidden', timeout: 10_000 });
+}
+
+/**
+ * Open the unified Document Inspector drawer (M78 RF-UI-03) and select the requested tab
+ * ('outline' | 'organize' | 'diagnostics').
+ */
+export async function openInspectorTab(page, tab = 'outline') {
+  const drawer = page.locator('.tt-inspector-drawer');
+  if (!(await drawer.isVisible().catch(() => false))) {
+    const directBtn = page.locator('.tt-editor-toolbar > .tt-toolbar-group-nav > .tt-inspector-toggle-btn');
+    if (await directBtn.isVisible().catch(() => false)) {
+      await directBtn.click();
+    } else {
+      const menu = await openToolbarMoreMenu(page);
+      const tabTriggerMap = {
+        outline: '.tt-outline-toggle-btn',
+        organize: '.tt-metadata-toggle-btn',
+        diagnostics: '.tt-lint-toggle-btn',
+      };
+      const preferredSel = tabTriggerMap[tab] || '.tt-outline-toggle-btn';
+      const preferredBtn = menu.locator(preferredSel);
+      if (await preferredBtn.isVisible().catch(() => false)) {
+        await preferredBtn.click();
+      } else {
+        await menu.locator('.tt-metadata-toggle-btn, .tt-outline-toggle-btn, .tt-lint-toggle-btn').first().click();
+      }
+    }
+    await drawer.waitFor({ state: 'visible', timeout: 10_000 });
+  }
+  if (tab) {
+    const tabBtn = drawer.locator(`#tt-inspector-tab-${tab}`);
+    const selected = await tabBtn.getAttribute('aria-selected');
+    if (selected !== 'true') {
+      await tabBtn.click();
+    }
+    await drawer.locator(`#tt-inspector-panel-${tab}`).waitFor({ state: 'visible', timeout: 10_000 });
+  }
+  return drawer;
+}
+
+/**
+ * Close the Document Inspector drawer if open.
+ */
+export async function closeInspector(page) {
+  const drawer = page.locator('.tt-inspector-drawer');
+  if (!(await drawer.isVisible().catch(() => false))) {
+    return;
+  }
+  await drawer.locator('.tt-inspector-close-btn').click();
+  await drawer.waitFor({ state: 'hidden', timeout: 10_000 });
 }

@@ -25,6 +25,8 @@ module TamaTsuzura.Client.State
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , SettingsTab(..)
+    , InspectorTab(..)
     , computeQuotaPercent
     , computeTrashRemainingDays
     , ServerVersionLoadState(..)
@@ -647,11 +649,36 @@ instance Show AuthFormState where
             <> "}"
 #endif
 
--- | アカウント設定モーダル (表示名変更・パスワード変更・全端末セッション失効) の状態。
+-- | 統合設定モーダル（M78 RF-UI-01）のタブ識別子。
+-- M79 の @ActiveModal@ 直和型収束を見据えた単一排他状態として設計している。
+data SettingsTab
+    = SettingsTabDisplay
+      -- ^ 表示・執筆設定（外観・エディタ・プレビュー・執筆統計速度）
+    | SettingsTabExtensions
+      -- ^ 同梱拡張機能の有効化・パラメータ・保存前フック・クイックバー管理
+    | SettingsTabShortcuts
+      -- ^ キーボードショートカット一覧・カスタマイズ・JSON 入出力
+    | SettingsTabAccount
+      -- ^ アカウント設定・マルチ端末設定同期・ストレージ使用量・セッション管理・退会
+    | SettingsTabAbout
+      -- ^ アプリ情報・ビルドバージョン・Service Worker 診断・キャッシュ再構築
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | 共通文書インスペクタドロワー（M78 RF-UI-03）のタブ識別子。
+-- 3 系統の文書コンテキスト補助 UI を単一 @Maybe InspectorTab@ へ排他統合する。
+data InspectorTab
+    = InspectorOutline
+      -- ^ ライブアウトライン（Markdown 見出し一覧・章別文字数・現在位置強調）
+    | InspectorOrganize
+      -- ^ 整理・バックリンク（形式・フォルダ・タグ候補チップ・バックリンク一覧）
+    | InspectorDiagnostics
+      -- ^ 校正診断（診断結果一覧・ジャンプ・個別／一括 Quick Fix）
+    deriving (Eq, Ord, Enum, Bounded)
+
+-- | アカウント設定タブ (表示名変更・パスワード変更・全端末セッション失効) の状態。
+-- モーダル開閉自体は 'ClientState.settingsModalTab' が管理する (M78 RF-UI-01)。
 data AccountSettingsState = AccountSettingsState
-    { accountModalOpen        :: !Bool
-      -- ^ アカウント設定モーダルを表示中か
-    , accountDisplayNameInput :: !Text
+    { accountDisplayNameInput :: !Text
       -- ^ 表示名の編集入力値
     , currentPasswordInput    :: !Text
       -- ^ 現在のパスワード入力値
@@ -727,9 +754,7 @@ data AccountSettingsState = AccountSettingsState
 #ifndef WASM
 instance Show AccountSettingsState where
     show acc =
-        "AccountSettingsState {accountModalOpen = "
-            <> show acc.accountModalOpen
-            <> ", accountDisplayNameInput = "
+        "AccountSettingsState {accountDisplayNameInput = "
             <> show acc.accountDisplayNameInput
             <> ", currentPasswordInput = \"<redacted>\", newPasswordInput = \"<redacted>\", newPasswordConfirmInput = \"<redacted>\""
             <> ", showCurrentPassword = "
@@ -799,8 +824,7 @@ instance Show AccountSettingsState where
 -- | 既定の閉じたアカウント設定状態。
 emptyAccountSettingsState :: AccountSettingsState
 emptyAccountSettingsState = AccountSettingsState
-    { accountModalOpen        = False
-    , accountDisplayNameInput = ""
+    { accountDisplayNameInput = ""
     , currentPasswordInput    = ""
     , newPasswordInput        = ""
     , newPasswordConfirmInput = ""
@@ -895,11 +919,9 @@ compareClientAndServerVersion clientInfo serverInfo =
             (_, Just True)           -> VersionMismatchDeploy
             _                        -> VersionMatch
 
--- | 「バージョン情報」モーダルの状態。
+-- | アプリ情報・Service Worker 診断タブの状態。開閉自体は 'ClientState.settingsModalTab' が管理する (M78 RF-UI-01)。
 data VersionInfoModalState = VersionInfoModalState
-    { modalOpen              :: !Bool
-      -- ^ モーダルを表示中か
-    , clientBuildInfo        :: !Ffi.ClientBuildInfo
+    { clientBuildInfo        :: !Ffi.ClientBuildInfo
       -- ^ HTML @\<meta\>@ タグから読み取ったクライアントビルド・デプロイ情報
     , serverState            :: !ServerVersionLoadState
       -- ^ @GET /api/system/version@ の取得状態
@@ -922,8 +944,7 @@ data VersionInfoModalState = VersionInfoModalState
 -- | 既定の閉じた 'VersionInfoModalState'。
 emptyVersionInfoModalState :: VersionInfoModalState
 emptyVersionInfoModalState = VersionInfoModalState
-    { modalOpen              = False
-    , clientBuildInfo        = Ffi.emptyClientBuildInfo
+    { clientBuildInfo        = Ffi.emptyClientBuildInfo
     , serverState            = ServerVersionIdle
     , swStatus               = Ffi.emptyServiceWorkerStatus
     , isCheckingSw           = False
@@ -1781,18 +1802,16 @@ data MacroUiState = MacroUiState
       -- ^ 協調リプレイ世代番号 (単調増加)
     , macroActiveReplayId   :: !(Maybe Int)
       -- ^ 現在進行中のリプレイセッション ID
-    , macroRepeatModalOpen  :: !Bool
-      -- ^ 回数指定 / 末尾まで再生モーダルを開いているか
     , macroRepeatSlotId     :: !MacroSlotId
-      -- ^ 回数指定モーダルで選択中のスロット ID
+      -- ^ マクロ管理モーダル内の繰り返し再生セクションで選択中のスロット ID
     , macroRepeatCountInput :: !Text
       -- ^ 回数入力欄の生文字列
     , macroRepeatUntilEnd   :: !Bool
       -- ^ 「末尾 (最終行) まで繰り返す」チェック状態
     , macroRepeatError      :: !(Maybe Text)
-      -- ^ 回数指定モーダル内のバリデーションエラー
+      -- ^ 繰り返し再生フォーム内のバリデーションエラー
     , macroManagerModalOpen :: !Bool
-      -- ^ マクロ管理・スロット切替モーダルを開いているか
+      -- ^ マクロ管理・繰り返し再生モーダルを開いているか
     , macroNewSlotName      :: !Text
       -- ^ 新規名前付きスロット保存欄の入力値
     , macroRenamingSlotId   :: !(Maybe MacroSlotId)
@@ -1815,7 +1834,6 @@ emptyMacroUiState = MacroUiState
     , macroRecordingSlot       = Nothing
     , macroReplaySeq           = 0
     , macroActiveReplayId      = Nothing
-    , macroRepeatModalOpen     = False
     , macroRepeatSlotId        = quickSlotId
     , macroRepeatCountInput    = "1"
     , macroRepeatUntilEnd      = False
@@ -2184,8 +2202,10 @@ data ClientState = ClientState
       -- ^ エディタで Undo 可能か
     , canRedo                      :: !Bool
       -- ^ エディタで Redo 可能か
-    , metadataPanelOpen            :: !Bool
-      -- ^ フォルダ・タグ・形式の整理パネルを開いているか
+    , inspectorTab                 :: !(Maybe InspectorTab)
+      -- ^ 共通文書インスペクタ（アウトライン／整理・バックリンク／校正診断）の現在アクティブタブ ('Nothing' で閉鎖、M78 RF-UI-03)
+    , lastInspectorTab             :: !InspectorTab
+      -- ^ インスペクタ再オープン時に復元する直近タブ
     , searchPanel                  :: !SearchPanelState
       -- ^ エディタ内検索・置換パネルの状態
     , revisionHistory              :: !RevisionHistoryState
@@ -2214,10 +2234,8 @@ data ClientState = ClientState
       -- ^ テーマ・エディタ文字サイズの表示設定
     , guestDisplaySettings         :: !DisplaySettings
       -- ^ 未ログイン状態でのゲスト基準表示設定 (ログアウト・アカウント切替時の同期設定分離・復元用)
-    , displaySettingsOpen          :: !Bool
-      -- ^ 表示設定バーを展開中か
-    , displayAdvancedOpen          :: !Bool
-      -- ^ 表示設定バー内の詳細執筆設定（書体・行間・本文幅・行番号・折り返し・タイプライター）を展開中か
+    , settingsModalTab             :: !(Maybe SettingsTab)
+      -- ^ 統合設定モーダル（表示・執筆／拡張機能／ショートカット／アカウント・同期／アプリ情報）の現在アクティブタブ ('Nothing' で閉鎖、M78 RF-UI-01)
     , zenModeActive                :: !Bool
       -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
     , headerMenuOpen               :: !Bool
@@ -2260,8 +2278,6 @@ data ClientState = ClientState
       -- ^ ゴミ箱残り日数表示の基準 UTC 時刻 (ストレージ使用量取得またはゴミ箱タブ遷移時に更新)
     , exportModalOpen              :: !Bool
       -- ^ 形式変換エクスポートモーダルを開いているか
-    , shortcutsModalOpen           :: !Bool
-      -- ^ キーボードショートカット一覧ヘルプモーダルを開いているか
     , shortcutEditor               :: !ShortcutEditorState
       -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
     , shortcutsTransferError       :: !(Maybe Text)
@@ -2404,7 +2420,8 @@ initialClientStateWithBase initBasePath exts =
             , writingStats                 = emptyWritingStatsState
             , canUndo                      = False
             , canRedo                      = False
-            , metadataPanelOpen            = False
+            , inspectorTab                 = Nothing
+            , lastInspectorTab             = InspectorOutline
             , searchPanel                  = emptySearchPanelState
             , revisionHistory              = emptyRevisionHistoryState
             , extRuntime                   = initialExtensionRuntimeState catalog
@@ -2419,8 +2436,7 @@ initialClientStateWithBase initBasePath exts =
             , tzOffsetMinutes              = 0
             , displaySettings              = defaultDisplaySettings
             , guestDisplaySettings         = defaultDisplaySettings
-            , displaySettingsOpen          = False
-            , displayAdvancedOpen          = False
+            , settingsModalTab             = Nothing
             , zenModeActive                = False
             , headerMenuOpen               = False
             , listBottomMenuOpen           = False
@@ -2442,7 +2458,6 @@ initialClientStateWithBase initBasePath exts =
             , trashRetentionDays           = Nothing
             , trashNowUtc                  = Nothing
             , exportModalOpen              = False
-            , shortcutsModalOpen           = False
             , shortcutEditor               = emptyShortcutEditorState
             , shortcutsTransferError       = Nothing
             , exportOptions                = defaultExportConversionOptions
@@ -2974,6 +2989,8 @@ deriving instance Show NoticePersistence
 deriving instance Show StatusNotice
 deriving instance Show ConnectionStatus
 deriving instance Show AuthFormMode
+deriving instance Show SettingsTab
+deriving instance Show InspectorTab
 deriving instance Show ServerVersionLoadState
 deriving instance Show VersionComparison
 deriving instance Show VersionInfoModalState

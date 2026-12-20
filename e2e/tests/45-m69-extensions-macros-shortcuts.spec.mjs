@@ -2,48 +2,29 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
 async function openExtensionsPanel(page) {
-  const panel = page.locator('.tt-ext-panel');
-  if (await panel.isVisible().catch(() => false)) {
-    return panel;
-  }
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '拡張機能' });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-  } else {
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-    await page.locator('.tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '拡張機能' }).click();
-  }
+  const modal = await openSettingsModal(page, 'extensions');
+  const panel = modal.locator('.tt-ext-panel');
   await expect(panel).toBeVisible({ timeout: 10_000 });
   return panel;
 }
 
 async function closeExtensionsPanel(page) {
-  const panel = page.locator('.tt-ext-panel');
-  if (!(await panel.isVisible().catch(() => false))) {
-    return;
-  }
-  await panel.getByRole('button', { name: '閉じる' }).click();
-  await expect(panel).toBeHidden({ timeout: 10_000 });
+  await closeSettingsModal(page);
 }
 
 async function openHeaderShortcutsModal(page) {
-  const header = page.locator('.tt-header');
-  const menuBtn = header.getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await header.getByRole('button', { name: 'ショートカット' }).click();
-  const modal = page.locator('.tt-shortcuts-modal');
-  await expect(modal).toBeVisible({ timeout: 10_000 });
-  return modal;
+  return await openSettingsModal(page, 'shortcuts');
 }
 
 async function measureOverflowX(page, selector) {
@@ -154,15 +135,15 @@ test.describe('MT-92..MT-94: ExtensionApi v2, Bundled Extensions, Quick Bar Pinn
       await expect(quickBar).toContainText('行頭一字下げ');
       await expect(quickBar).toContainText('一字下げを解除');
 
-      // Verify Diagnostics Panel & CodeMirror squiggle highlights & Apply All Quick Fixes
-      const lintPanel = page.locator('.tt-lint-panel');
+      // Verify Diagnostics Panel (inside Document Inspector) & CodeMirror squiggle highlights & Apply All Quick Fixes
+      const lintPanel = page.locator('.tt-inspector-drawer .tt-lint-panel');
       await expect(lintPanel).toBeVisible({ timeout: 10_000 });
       await expect(lintPanel.locator('.tt-lint-item')).toHaveCount(3);
       await expect(page.locator('.tt-cm-lint-warning, .tt-cm-lint-info, .tt-cm-lint-error').first()).toBeVisible();
       await lintPanel.locator('.tt-lint-fix-all-btn').click();
       await expect(page.locator('.cm-content')).toContainText('見られるし食べられる。できるし、できるし、できる。');
       await expect(lintPanel.locator('.tt-lint-item')).toHaveCount(0);
-      await lintPanel.locator('.tt-lint-close-btn').click();
+      await closeInspector(page);
 
       // Verify Format on Save trims trailing spaces on save
       await saveDocumentViaUi(page);
@@ -297,7 +278,7 @@ test.describe('MT-92..MT-94: ExtensionApi v2, Bundled Extensions, Quick Bar Pinn
       await scModal.locator('.tt-shortcuts-reverse-clear').click();
       await expect(scModal.locator('.tt-shortcuts-reverse-banner')).toHaveCount(0);
 
-      await scModal.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(page);
       await expect(scModal).toHaveCount(0);
 
       // Verify direct macro slot shortcut (F8) replays macro in editor
@@ -331,16 +312,16 @@ test.describe('MT-92..MT-94: ExtensionApi v2, Bundled Extensions, Quick Bar Pinn
       const scMobile = await openHeaderShortcutsModal(mobilePage);
       await expect(scMobile.locator('.tt-shortcuts-edit-toggle')).toHaveCount(0);
       await expect(scMobile.locator('.tt-shortcuts-ext-kbd-enable')).toBeVisible();
-      expect((await measureOverflowX(mobilePage, '.tt-shortcuts-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(mobilePage, '.tt-settings-modal-shortcuts')).cardOverflowX).toBeLessThanOrEqual(2);
 
       await mobilePage.setViewportSize({ width: 320, height: 568 });
       await mobilePage.waitForTimeout(150);
-      expect((await measureOverflowX(mobilePage, '.tt-shortcuts-modal')).cardOverflowX).toBeLessThanOrEqual(2);
+      expect((await measureOverflowX(mobilePage, '.tt-settings-modal-shortcuts')).cardOverflowX).toBeLessThanOrEqual(2);
 
       // Opt-in external keyboard unlocks shortcut editing on narrow touch viewport
       await scMobile.locator('.tt-shortcuts-ext-kbd-enable').click();
       await expect(scMobile.locator('.tt-shortcuts-edit-toggle')).toBeVisible();
-      await scMobile.locator('[data-modal-close="true"]').click();
+      await closeSettingsModal(mobilePage);
 
       expect(mobileErrors.pageErrors).toEqual([]);
       expect(mobileErrors.consoleErrors).toEqual([]);

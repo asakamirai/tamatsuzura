@@ -77,7 +77,7 @@ import           TamaTsuzura.Client.App
     , validateRevisionMetaInputs
     , canUseSideBySideDiff
     , currentUserId
-    , VersionInfoModalState(..)
+    , SettingsTab(..)
     , statusNoticeMessage
     , draftFromDocument
     , emptyAuthFormState
@@ -1829,7 +1829,7 @@ spec = do
 
             -- 4. Modal mutual exclusion via hasBlockingModalOpen
             let stOtherModal :: ClientState
-                stOtherModal = stMetaDirty { versionInfo = stMetaDirty.versionInfo { modalOpen = True } }
+                stOtherModal = stMetaDirty { settingsModalTab = Just SettingsTabAbout }
             (stBlockedOpen, _) <- runActionQueue env [RevisionDiffAct OpenDiffBeforeSaveModal] stOtherModal
             stBlockedOpen.diffBeforeSave.diffModalOpen `shouldBe` False
             (stBlockedBackup, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stMetaModal

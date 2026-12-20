@@ -1,4 +1,4 @@
-/* Top application header, user pill, display settings bar, mobile display advanced bottom sheet, and authentication forms. */
+/* Top application header, user pill, segmented display controls, and authentication forms. */
 
 @layer components {
   .tt-header {
@@ -113,6 +113,29 @@
     padding: 2rem 1.25rem;
   }
 
+  .tt-auth-footer-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem 0.75rem;
+    padding-top: 0.7rem;
+    border-top: 1px solid var(--tt-border);
+  }
+
+  .tt-header-theme-btn,
+  .tt-header-settings-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.32rem;
+  }
+
+  .tt-header-theme-btn .tt-icon svg,
+  .tt-header-settings-btn .tt-icon svg {
+    width: 1em;
+    height: 1em;
+  }
+
   .tt-user-pill-btn:focus-visible {
     outline: 2px solid var(--tt-focus-ring);
     outline-offset: 2px;
@@ -135,18 +158,6 @@
 
   .tt-display-theme-segmented {
     flex-wrap: wrap;
-  }
-
-  .tt-display-settings-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem 0.9rem;
-    padding: 0.45rem 0.875rem;
-    background: var(--tt-surface-subtle);
-    border-bottom: 1px solid var(--tt-border);
-    font-size: 0.82rem;
-    flex-shrink: 0;
   }
 
   .tt-display-setting-group {
@@ -182,34 +193,6 @@
     border-color: var(--tt-primary);
   }
 
-  .tt-display-version-group {
-    margin-left: auto;
-  }
-
-  .tt-display-advanced-backdrop,
-  .tt-display-advanced-sheet-header {
-    display: none;
-  }
-
-  .tt-display-advanced-body {
-    display: contents;
-  }
-
-  .tt-display-advanced-section {
-    flex: 1 0 100%;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 0.45rem 0.9rem;
-    padding-top: 0.45rem;
-    margin-top: 0.15rem;
-    border-top: 1px dashed var(--tt-border);
-  }
-
-  .tt-display-sync-status-group {
-    gap: 0.35rem;
-  }
-
   .tt-header-draft-center-btn {
     display: inline-flex;
     align-items: center;
@@ -238,6 +221,11 @@
       gap: 0.28rem;
     }
 
+    .tt-header-theme-btn .tt-label-full,
+    .tt-header-settings-btn .tt-label-full {
+      display: none;
+    }
+
     .tt-overflow-panel .tt-user-pill {
       width: 100%;
       max-width: none;
@@ -247,11 +235,6 @@
     .tt-user-pill-btn {
       min-height: 44px;
       min-width: 44px;
-    }
-
-    .tt-display-settings-bar {
-      padding: 0.35rem 0.5rem;
-      gap: 0.35rem 0.65rem;
     }
 
     .tt-display-setting-group {
@@ -271,98 +254,7 @@
     }
   }
 
-  @media (max-width: 600px) {
-    .tt-display-version-group {
-      margin-left: 0;
-    }
-  }
-
-  @media (max-width: 899px) {
-    .tt-display-settings-bar {
-      max-height: calc(var(--tt-viewport-height, 100dvh) - 64px);
-      overflow-y: auto;
-      -webkit-overflow-scrolling: touch;
-    }
-
-    .tt-display-advanced-backdrop {
-      display: block;
-      position: fixed;
-      inset: 0;
-      z-index: var(--tt-z-sheet-backdrop);
-      background: rgba(15, 23, 42, 0.42);
-    }
-
-    .tt-display-advanced-section {
-      position: fixed;
-      left: 0;
-      right: 0;
-      bottom: 0;
-      z-index: var(--tt-z-sheet);
-      margin-top: 0;
-      padding: 0.45rem 0.85rem calc(0.75rem + env(safe-area-inset-bottom, 0px));
-      max-height: min(76dvh, calc(var(--tt-viewport-height, 100dvh) - 48px));
-      background: var(--tt-surface);
-      border-top: 1px solid var(--tt-border);
-      border-radius: 14px 14px 0 0;
-      box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.26);
-      display: flex;
-      flex-direction: column;
-      flex-wrap: nowrap;
-      align-items: stretch;
-      gap: 0.45rem;
-      overflow: hidden;
-    }
-
-    .tt-display-advanced-sheet-header {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 0.25rem;
-      flex-shrink: 0;
-      padding-bottom: 0.35rem;
-      border-bottom: 1px solid var(--tt-border);
-    }
-
-    .tt-sheet-handle {
-      width: 36px;
-      height: 4px;
-      border-radius: 999px;
-      background: var(--tt-border);
-    }
-
-    .tt-display-advanced-sheet-title-row {
-      width: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 0.5rem;
-    }
-
-    .tt-display-advanced-sheet-title {
-      font-size: 0.92rem;
-      font-weight: 700;
-      color: var(--tt-text);
-    }
-
-    .tt-display-advanced-body {
-      display: flex;
-      flex-direction: column;
-      align-items: stretch;
-      gap: 0.55rem;
-      flex: 1 1 auto;
-      min-height: 0;
-      overflow-y: auto;
-      -webkit-overflow-scrolling: touch;
-      padding-top: 0.1rem;
-    }
-
-    .tt-display-advanced-body .tt-display-setting-group {
-      justify-content: space-between;
-      width: 100%;
-    }
-  }
-
-  @media (min-width: 900px) and (pointer: fine) {
+  @media (min-width: 900px) and (pointer: fine), (min-width: 900px) and (pointer: none) {
     .tt-header {
       padding: 0.45rem 0.75rem;
       gap: 0.35rem 0.55rem;
@@ -407,12 +299,12 @@
     padding: 0.1rem 0.4rem;
   }
 
-  :root[data-effective-density="compact"] .tt-display-settings-bar .tt-segmented {
+  :root[data-effective-density="compact"] .tt-settings-display-tab .tt-segmented {
     padding: 0.16rem;
     border-radius: 8px;
   }
 
-  :root[data-effective-density="compact"] .tt-display-settings-bar .tt-seg-btn {
+  :root[data-effective-density="compact"] .tt-settings-display-tab .tt-seg-btn {
     min-height: var(--tt-ctrl-h);
     min-width: 32px;
     padding: 0.12rem 0.42rem;
@@ -502,27 +394,12 @@
     align-items: center;
   }
 
-  :root[data-effective-density="compact"] .tt-display-settings-bar {
-    padding: var(--tt-bar-py) var(--tt-bar-px);
-    gap: 0.22rem 0.45rem;
-    font-size: var(--tt-ctrl-font);
-  }
-
   :root[data-effective-density="compact"] .tt-display-setting-group {
     gap: 0.24rem;
   }
 
   :root[data-effective-density="compact"] .tt-display-setting-label {
     font-size: 0.72rem;
-  }
-
-  :root[data-effective-density="compact"] .tt-display-settings-bar .tt-btn,
-  :root[data-effective-density="compact"] .tt-display-settings-bar .tt-btn-compact {
-    min-height: var(--tt-ctrl-h);
-    min-width: auto;
-    padding: 0.12rem 0.48rem;
-    font-size: var(--tt-ctrl-font);
-    border-radius: var(--tt-ctrl-radius);
   }
 
   :root[data-effective-density="compact"] .tt-auth-shell {
@@ -610,11 +487,6 @@
   }
 
   @media (max-width: 359px) {
-    :root[data-effective-density="compact"] .tt-display-settings-bar {
-      padding: 0.18rem 0.35rem;
-      gap: 0.18rem 0.35rem;
-    }
-
     :root[data-effective-density="compact"] .tt-auth-shell {
       padding: 0.45rem 0.35rem 0.9rem;
     }
@@ -639,34 +511,6 @@
       min-width: 2.6rem;
       padding: 0.16rem 0.4rem;
       font-size: var(--tt-ctrl-font);
-    }
-  }
-
-  @media (min-width: 900px) {
-    :root[data-effective-density="compact"] .tt-display-advanced-section {
-      gap: 0.25rem 0.55rem;
-      padding-top: 0.3rem;
-    }
-  }
-
-  @media (max-width: 899px) {
-    :root[data-effective-density="compact"] .tt-display-advanced-section {
-      padding: 0.38rem 0.65rem calc(0.55rem + env(safe-area-inset-bottom, 0px));
-      gap: 0.32rem;
-    }
-
-    :root[data-effective-density="compact"] .tt-display-advanced-body {
-      gap: 0.36rem;
-    }
-  }
-}
-
-@layer utilities {
-  @media (max-width: 899px) {
-    @media (forced-colors: active) {
-      .tt-sheet-handle {
-        border: 1px solid CanvasText;
-      }
     }
   }
 }

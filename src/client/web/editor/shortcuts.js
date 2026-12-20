@@ -604,7 +604,7 @@ export const shortcutMethods = {
     const hasCommandPaletteModal = Boolean(typeof document !== "undefined" && document.querySelector(".tt-command-palette"));
     const editorShellEl = typeof document !== "undefined" ? document.querySelector(".tt-editor-shell") : null;
     const hasVisibleEditorShell = Boolean(editorShellEl && editorShellEl.offsetParent !== null);
-    const hasSidePanelOpen = Boolean(typeof document !== "undefined" && document.querySelector(".tt-history-open, .tt-extensions-open"));
+    const hasSidePanelOpen = Boolean(typeof document !== "undefined" && document.querySelector(".tt-history-open"));
     const isAuthenticatedUi = Boolean(typeof document !== "undefined" && document.querySelector(".tt-app:not(.tt-app-auth)"));
 
     const initialSelectionQuery = () => {

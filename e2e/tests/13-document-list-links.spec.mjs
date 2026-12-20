@@ -4,10 +4,10 @@ import {
   attachErrorCollectors,
   createNewDocumentViaUi,
   getBaseUrl,
-  getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
   waitForDraftSaved,
@@ -112,13 +112,35 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       ]);
       const tabAErrors = attachErrorCollectors(newTabA);
       try {
-        await newTabA.waitForLoadState('domcontentloaded');
-        await newTabA.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
-        await expect(newTabA.locator('.tt-title-input')).toHaveValue('M34 リンク文書A', { timeout: 20_000 });
-        expect(await getEditorBody(newTabA)).toContain('M34 文書Aの本文');
-        expect(new URL(newTabA.url()).pathname).toBe(`${basePath}/documents/${idA}`);
+        await newTabA.bringToFront();
+        // Under COOP: same-origin + Chromium 136, Playwright 1.52 may keep newTab.url() cached as
+        // "about:blank" on Control+Click new tabs even after the tab fully navigates and renders;
+        // polling newTab.evaluate() observes the real navigated window/DOM directly.
+        await expect
+          .poll(
+            () =>
+              newTabA
+                .evaluate(() => ({
+                  pathname: window.location.pathname,
+                  hasShell: Boolean(document.querySelector('.tt-shell')),
+                  title: document.querySelector('.tt-title-input')?.value || '',
+                  body:
+                    globalThis.__tamatsuzura?.editor?.view?.state?.doc?.toString() ||
+                    document.querySelector('.cm-content')?.textContent ||
+                    '',
+                }))
+                .catch(() => null),
+            { timeout: 30_000 }
+          )
+          .toEqual({
+            pathname: `${basePath}/documents/${idA}`,
+            hasShell: true,
+            title: 'M34 リンク文書A',
+            body: expect.stringContaining('M34 文書Aの本文'),
+          });
 
         // Source tab must NOT show unsaved modal, must NOT navigate, and must retain unsaved edit & SPA state
+        await page.bringToFront();
         await expect(page.locator('.tt-modal-card')).toHaveCount(0);
         expect(new URL(page.url()).pathname).toBe(`${basePath}/documents/${idB}`);
         await expect(page.locator('.tt-title-input')).toHaveValue('M34 リンク文書B (未保存)');
@@ -142,7 +164,8 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       // 4. Trashed document row is also an anchor with sibling quick actions and opens read-only in a new tab
       await rowB.click();
       await expect(page.locator('.tt-title-input')).toHaveValue('M34 リンク文書B', { timeout: 15_000 });
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+      const overflowPanel = await openToolbarMoreMenu(page);
+      await overflowPanel.getByRole('button', { name: 'ゴミ箱へ' }).click();
       await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();
@@ -167,12 +190,28 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       ]);
       const tabTrashErrors = attachErrorCollectors(newTabTrash);
       try {
-        await newTabTrash.waitForLoadState('domcontentloaded');
-        await newTabTrash.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
-        await expect(newTabTrash.locator('.tt-title-input')).toHaveValue('M34 リンク文書B', { timeout: 20_000 });
-        await expect(newTabTrash.locator('.tt-banner-warn')).toContainText('ゴミ箱', { timeout: 10_000 });
-        expect(new URL(newTabTrash.url()).pathname).toBe(`${basePath}/documents/${idB}`);
+        await newTabTrash.bringToFront();
+        await expect
+          .poll(
+            () =>
+              newTabTrash
+                .evaluate(() => ({
+                  pathname: window.location.pathname,
+                  hasShell: Boolean(document.querySelector('.tt-shell')),
+                  title: document.querySelector('.tt-title-input')?.value || '',
+                  warnBanner: document.querySelector('.tt-banner-warn')?.textContent || '',
+                }))
+                .catch(() => null),
+            { timeout: 30_000 }
+          )
+          .toEqual({
+            pathname: `${basePath}/documents/${idB}`,
+            hasShell: true,
+            title: 'M34 リンク文書B',
+            warnBanner: expect.stringContaining('ゴミ箱'),
+          });
         // Source tab stays on trash list with no selection mutation
+        await page.bringToFront();
         await expect(page.getByRole('tab', { name: 'ゴミ箱' })).toHaveAttribute('aria-selected', 'true');
         expect(tabTrashErrors.pageErrors).toEqual([]);
         expect(tabTrashErrors.consoleErrors).toEqual([]);

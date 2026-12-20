@@ -56,6 +56,7 @@ import           TamaTsuzura.Client.App
     , EditorViewMode(..)
     , FilterState(..)
     , FolderSuggestionItem(..)
+    , InspectorTab(..)
     , MergeCompareBaseline(..)
     , MergePreviewBaseline(..)
     , MergeSession(..)
@@ -66,6 +67,7 @@ import           TamaTsuzura.Client.App
     , PendingNavigation(..)
     , SearchPanelState(..)
     , PendingSearchJump(..)
+    , SettingsTab(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
     , TemplateAction(..)
@@ -1130,9 +1132,9 @@ spec = do
             authBase <- mkAuthenticatedState
             let activeSt :: ClientState
                 activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
-                    { metadataPanelOpen = True
-                    , availableFolders  = [fWork]
-                    , availableTags     = [tMemo, tIdea]
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [fWork]
+                    , availableTags    = [tMemo, tIdea]
                     }
             -- Folder select -> dirty + draft meta persisted
             (s1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) activeSt
@@ -1156,9 +1158,9 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
                 trashedSt :: ClientState
                 trashedSt = (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
-                    { metadataPanelOpen = True
-                    , availableFolders  = [fWork]
-                    , availableTags     = [tMemo, tIdea]
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [fWork]
+                    , availableTags    = [tMemo, tIdea]
                     }
             writeIORef savedDraftsRef []
             (sTr1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) trashedSt
@@ -1169,9 +1171,9 @@ spec = do
             -- Unselected document also ignores both suggestion actions
             let noDocSt :: ClientState
                 noDocSt = authBase
-                    { metadataPanelOpen = True
-                    , availableFolders  = [fWork]
-                    , availableTags     = [tMemo]
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [fWork]
+                    , availableTags    = [tMemo]
                     }
             (sNo1, _) <- runUpdateStep env (SelectDraftFolderSuggestion fWork) noDocSt
             (sNo2, _) <- runUpdateStep env (ToggleDraftTagSuggestion tMemo) sNo1
@@ -1188,10 +1190,10 @@ spec = do
             authBase <- mkAuthenticatedState
             let activeSt :: ClientState
                 activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
-                    { metadataPanelOpen = True
-                    , availableFolders  = [fWork, fDiary]
-                    , availableTags     = [tMemo, tIdea]
-                    , draft             = withDraftTags "メモ" (withDraftFolder "work/notes" (draftFromDocument doc))
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [fWork, fDiary]
+                    , availableTags    = [tMemo, tIdea]
+                    , draft            = withDraftTags "メモ" (withDraftFolder "work/notes" (draftFromDocument doc))
                     }
                 activeHtml :: Text
                 activeHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () activeSt (viewClient jaMessages activeSt)))
@@ -1227,9 +1229,9 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
                 trashedSt :: ClientState
                 trashedSt = (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
-                    { metadataPanelOpen = True
-                    , availableFolders  = [fWork]
-                    , availableTags     = [tMemo]
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [fWork]
+                    , availableTags    = [tMemo]
                     }
                 trashedHtml :: Text
                 trashedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () trashedSt (viewClient jaMessages trashedSt)))
@@ -3384,7 +3386,7 @@ spec = do
                     { selectedDocument    = Just docMd
                     , draft               = draftFromDocument docMd
                     , mobilePane          = PaneList
-                    , extRuntime = baseSt.extRuntime { extensionsPanelOpen = True }
+                    , settingsModalTab    = Just SettingsTabExtensions
                     , quickPalette = baseSt.quickPalette
                         { commandPaletteOpen  = True
                         , paletteMode         = PaletteModeQuickSwitcher
@@ -3397,7 +3399,7 @@ spec = do
             (stMobAfter, _) <- runActionQueue envMock [PaletteConfirmSelection] stMobHead
             stMobAfter.quickPalette.commandPaletteOpen `shouldBe` False
             stMobAfter.mobilePane `shouldBe` PaneEditor
-            stMobAfter.extRuntime.extensionsPanelOpen `shouldBe` False
+            stMobAfter.settingsModalTab `shouldBe` Nothing
             stMobAfter.quickPalette.quickSwitcherDocs `shouldBe` []
             stMobAfter.quickPalette.quickSwitcherReqSeq `shouldSatisfy` (> 3)
             stMobAfter.quickPalette.quickSwitcherDebSeq `shouldSatisfy` (> 4)

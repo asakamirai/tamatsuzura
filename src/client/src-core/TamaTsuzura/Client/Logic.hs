@@ -188,6 +188,8 @@ import           TamaTsuzura.Client.State
     , currentUserId
     , MobilePane(..)
     , EditorViewMode(..)
+    , SettingsTab(..)
+    , InspectorTab(..)
     , FilterState(..)
     , filterStateToOfflineFilter
     , EditorDraft(..)
@@ -1192,10 +1194,10 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
                         , extRuntime = state.extRuntime
-                            { extensionsPanelOpen     = False
-                            , lintDiagnostics         = []
-                            , lintPanelOpen           = False
+                            { lintDiagnostics         = []
                             , lastLintCommand         = Nothing
                             , extParamPrompt          = Nothing
                             }
@@ -1232,10 +1234,10 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
                         , extRuntime = state.extRuntime
-                            { extensionsPanelOpen     = False
-                            , lintDiagnostics         = []
-                            , lintPanelOpen           = False
+                            { lintDiagnostics         = []
                             , lastLintCommand         = Nothing
                             , extParamPrompt          = Nothing
                             }
@@ -1273,10 +1275,10 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
                         , extRuntime = state.extRuntime
-                            { extensionsPanelOpen     = False
-                            , lintDiagnostics         = []
-                            , lintPanelOpen           = False
+                            { lintDiagnostics         = []
                             , lastLintCommand         = Nothing
                             , extParamPrompt          = Nothing
                             }
@@ -1313,10 +1315,10 @@ applyDocumentLoaded msgs reqId result state
                         , canUndo                 = False
                         , canRedo                 = False
                         , revisionHistory         = resetRevisionHistory state.revisionHistory
+                        , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                        , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
                         , extRuntime = state.extRuntime
-                            { extensionsPanelOpen     = False
-                            , lintDiagnostics         = []
-                            , lintPanelOpen           = False
+                            { lintDiagnostics         = []
                             , lastLintCommand         = Nothing
                             , extParamPrompt          = Nothing
                             }
@@ -1431,10 +1433,10 @@ applyDocumentCreated _ (Right doc) state =
             , canUndo                 = False
             , canRedo                 = False
             , revisionHistory         = resetRevisionHistory state.revisionHistory
+            , settingsModalTab        = if state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+            , inspectorTab            = if state.inspectorTab == Just InspectorDiagnostics then Nothing else state.inspectorTab
             , extRuntime = state.extRuntime
-                { extensionsPanelOpen     = False
-                , lintDiagnostics         = []
-                , lintPanelOpen           = False
+                { lintDiagnostics         = []
                 , lastLintCommand         = Nothing
                 , extParamPrompt          = Nothing
                 }
@@ -1713,10 +1715,10 @@ applyDocumentSoftDeleted msgs targetId result state = case result of
                 , canUndo             = not wasSelected && state.canUndo
                 , canRedo             = not wasSelected && state.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
+                , settingsModalTab    = if wasSelected && state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                , inspectorTab        = if wasSelected then Nothing else state.inspectorTab
                 , extRuntime = state.extRuntime
-                    { extensionsPanelOpen = not wasSelected && state.extRuntime.extensionsPanelOpen
-                    , lintDiagnostics     = if wasSelected then [] else state.extRuntime.lintDiagnostics
-                    , lintPanelOpen       = not wasSelected && state.extRuntime.lintPanelOpen
+                    { lintDiagnostics     = if wasSelected then [] else state.extRuntime.lintDiagnostics
                     , extParamPrompt      = if wasSelected then Nothing else state.extRuntime.extParamPrompt
                     }
                 , diffBeforeSave      = if wasSelected then closeDiffBeforeSaveState state.diffBeforeSave else state.diffBeforeSave
@@ -1821,7 +1823,8 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case result of
                 , canUndo                = not wasSelected && state.canUndo
                 , canRedo                = not wasSelected && state.canRedo
                 , revisionHistory        = if wasSelected then resetRevisionHistory state.revisionHistory else state.revisionHistory
-                , extRuntime = state.extRuntime { extensionsPanelOpen    = not wasSelected && state.extRuntime.extensionsPanelOpen }
+                , settingsModalTab       = if wasSelected && state.settingsModalTab == Just SettingsTabExtensions then Nothing else state.settingsModalTab
+                , inspectorTab           = if wasSelected then Nothing else state.inspectorTab
                 , mobilePane             = if wasSelected then PaneList else state.mobilePane
                 , lastError              = Nothing
                 }

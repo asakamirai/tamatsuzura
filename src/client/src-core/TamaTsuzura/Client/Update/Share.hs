@@ -604,7 +604,7 @@ handlePublicExit env = do
     st <- get
     modify $ \ s -> s
         { publicShareView              = Nothing
-        , displaySettingsOpen          = False
+        , settingsModalTab             = Nothing
         , routing = s.routing
             { pendingDeepLinkDocId         = Nothing
             , suppressInitialDraftAutoOpen = False

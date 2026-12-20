@@ -2,37 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
   setEditorBody,
 } from '../helpers/live.mjs';
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
 
 async function clickHeaderMenuAction(page, locatorFn) {
   await page.locator('.tt-header').getByRole('button', { name: 'メニュー' }).click();
@@ -107,11 +83,10 @@ test.describe('MT-56: Compact Modal Dialogs — Shared Shell & All Specialized M
       await openApp(page);
       await expect(page.locator('.tt-doc-list')).toContainText('00-M42 モーダル検証文書');
 
-      // 1. Version Info Modal (360px & 320px)
-      await openDisplaySettingsOnViewport(page);
-      await page.locator('.tt-display-settings-bar .tt-version-trigger-btn').click();
+      // 1. Unified Settings Modal -> About (Version Info) tab (360px & 320px)
+      await openSettingsModal(page, 'about');
       await expect(page.locator('.tt-version-modal')).toBeVisible();
-      const verCompact360 = await measureModal(page, '.tt-version-modal');
+      const verCompact360 = await measureModal(page, '.tt-settings-modal');
       expect(verCompact360.cardOverflowX).toBeLessThanOrEqual(2);
       expect(verCompact360.backdropPadLeft).toBeLessThanOrEqual(10);
       expect(verCompact360.cardPadLeft).toBeLessThanOrEqual(14);
@@ -121,35 +96,35 @@ test.describe('MT-56: Compact Modal Dialogs — Shared Shell & All Specialized M
 
       await page.setViewportSize({ width: 320, height: 568 });
       await page.waitForTimeout(200);
-      const verCompact320 = await measureModal(page, '.tt-version-modal');
+      const verCompact320 = await measureModal(page, '.tt-settings-modal');
       expect(verCompact320.cardOverflowX).toBeLessThanOrEqual(2);
       expect(verCompact320.cardWidth).toBeGreaterThanOrEqual(305);
 
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await page.locator('.tt-version-modal').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-version-modal')).toHaveCount(0);
 
-      // 2. Account Settings Modal
+      // 2. Unified Settings Modal -> Account tab via header menu user pill
       await clickHeaderMenuAction(page, (panel) => panel.locator('.tt-user-pill-btn'));
       await expect(page.locator('.tt-account-modal')).toBeVisible();
-      const acctCompact = await measureModal(page, '.tt-account-modal');
+      const acctCompact = await measureModal(page, '.tt-settings-modal');
       expect(acctCompact.cardOverflowX).toBeLessThanOrEqual(2);
       expect(acctCompact.inputHeight).toBeGreaterThan(0);
       expect(acctCompact.inputHeight).toBeLessThan(38);
       expect(acctCompact.btnHeight).toBeGreaterThan(0);
       expect(acctCompact.btnHeight).toBeLessThan(36);
-      await page.locator('.tt-account-modal').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-account-modal')).toHaveCount(0);
 
-      // 3. Keyboard Shortcuts Modal (verify subtitle margin: 0 & compact label font-size)
-      await clickHeaderMenuAction(page, (panel) => panel.getByRole('button', { name: 'ショートカット' }));
+      // 3. Unified Settings Modal -> Keyboard Shortcuts tab (verify subtitle margin: 0 & compact label font-size)
+      await openSettingsModal(page, 'shortcuts');
       await expect(page.locator('.tt-shortcuts-modal')).toBeVisible();
       const shortcutsCompact = await page.evaluate(() => {
-        const card = document.querySelector('.tt-shortcuts-modal');
+        const card = document.querySelector('.tt-settings-modal');
         const sub = document.querySelector('.tt-shortcuts-subtitle');
         const label = document.querySelector('.tt-shortcuts-label');
-        const btn = document.querySelector('.tt-shortcuts-modal .tt-btn');
+        const btn = document.querySelector('.tt-settings-modal .tt-btn');
         return {
           cardOverflowX: card ? card.scrollWidth - card.clientWidth : 0,
           subMarginBottom: sub ? parseFloat(window.getComputedStyle(sub).marginBottom) : -1,
@@ -163,15 +138,15 @@ test.describe('MT-56: Compact Modal Dialogs — Shared Shell & All Specialized M
       expect(shortcutsCompact.labelFontSize).toBeLessThanOrEqual(13);
       expect(shortcutsCompact.btnHeight).toBeGreaterThan(0);
       expect(shortcutsCompact.btnHeight).toBeLessThan(36);
-      await page.locator('.tt-shortcuts-modal').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-shortcuts-modal')).toHaveCount(0);
 
       // Open document to test editor-scoped modals
       await page.locator(`.tt-doc-select-btn[href$="/documents/${docId}"]`).click();
       await page.locator('.cm-content').waitFor({ state: 'visible' });
 
-      // 4. Command Palette Modal
-      await clickToolbarMenuAction(page, 'コマンド');
+      // 4. Unified Launcher / Command Palette Modal
+      await clickHeaderMenuAction(page, (panel) => panel.locator('.tt-launcher-trigger-btn'));
       await expect(page.locator('.tt-command-palette')).toBeVisible();
       const paletteCompact = await measureModal(page, '.tt-command-palette');
       expect(paletteCompact.cardOverflowX).toBeLessThanOrEqual(2);
@@ -182,8 +157,8 @@ test.describe('MT-56: Compact Modal Dialogs — Shared Shell & All Specialized M
       await page.locator('.tt-command-palette').getByRole('button', { name: '閉じる' }).click();
       await expect(page.locator('.tt-command-palette')).toHaveCount(0);
 
-      // 5. Export Conversion Modal
-      await clickToolbarMenuAction(page, '形式変換出力');
+      // 5. Export Conversion Modal (Track 1 unified export)
+      await clickToolbarMenuAction(page, 'エクスポート・変換');
       await expect(page.locator('.tt-export-modal')).toBeVisible();
       const exportCompact = await measureModal(page, '.tt-export-modal');
       expect(exportCompact.cardOverflowX).toBeLessThanOrEqual(2);
@@ -237,19 +212,31 @@ test.describe('MT-56: Compact Modal Dialogs — Shared Shell & All Specialized M
       await expect(page.locator('.tt-merge-modal')).toHaveCount(0);
 
       // 8. Standard mode 44px touch target & wider chrome restoration
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      const stdSettings = await openSettingsModal(page, 'display');
+      await stdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
 
-      await page.locator('.tt-display-settings-bar .tt-version-trigger-btn').click();
+      await openSettingsModal(page, 'about');
       await expect(page.locator('.tt-version-modal')).toBeVisible();
-      const verStandard = await measureModal(page, '.tt-version-modal');
+      const verStandard = await measureModal(page, '.tt-settings-modal');
       expect(verStandard.btnHeight).toBeGreaterThanOrEqual(44);
       expect(verStandard.backdropPadLeft).toBeGreaterThan(verCompact360.backdropPadLeft + 4);
-      expect(verStandard.cardPadLeft).toBeGreaterThan(verCompact360.cardPadLeft + 4);
-      await page.locator('.tt-version-modal').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-version-modal')).toHaveCount(0);
-      await closeDisplaySettingsOnViewport(page);
+
+      await clickToolbarMenuAction(page, 'エクスポート・変換');
+      await expect(page.locator('.tt-export-modal')).toBeVisible();
+      const exportStandard = await measureModal(page, '.tt-export-modal');
+      expect(exportStandard.btnHeight).toBeGreaterThanOrEqual(44);
+      expect(exportStandard.backdropPadLeft).toBeGreaterThan(exportCompact.backdropPadLeft + 4);
+      expect(exportStandard.cardPadLeft).toBeGreaterThan(exportCompact.cardPadLeft + 4);
+      await page.locator('.tt-export-modal').getByRole('button', { name: 'キャンセル' }).click();
+      await expect(page.locator('.tt-export-modal')).toHaveCount(0);
+
+      const autoSettings = await openSettingsModal(page, 'display');
+      await autoSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
+      await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
+      await closeSettingsModal(page);
 
       expect(errors.pageErrors).toEqual([]);
       expect(errors.consoleErrors).toEqual([]);

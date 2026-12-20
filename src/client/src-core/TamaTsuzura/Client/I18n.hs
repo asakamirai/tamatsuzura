@@ -1913,6 +1913,62 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ Markdown プレビュー脚注戻りリンクの aria-label / title (M70 Phase 3)
     , mdBrokenWikiLinkPrefix          :: !Text
       -- ^ Markdown プレビュー未一致 Wiki リンクの title 接頭辞 (M70 Phase 3)
+    , settingsModalTitle              :: !Text
+      -- ^ 統合設定モーダルのタイトル (M78 RF-UI-01)
+    , settingsTablistAria             :: !Text
+      -- ^ 統合設定モーダルのタブバー aria-label (M78 RF-UI-01)
+    , settingsTabDisplay              :: !Text
+      -- ^ 統合設定タブ: 表示・執筆 (M78 RF-UI-01)
+    , settingsTabExtensions           :: !Text
+      -- ^ 統合設定タブ: 拡張機能 (M78 RF-UI-01)
+    , settingsTabShortcuts            :: !Text
+      -- ^ 統合設定タブ: ショートカット (M78 RF-UI-01)
+    , settingsTabAccount              :: !Text
+      -- ^ 統合設定タブ: アカウント・同期 (M78 RF-UI-01)
+    , settingsTabAbout                :: !Text
+      -- ^ 統合設定タブ: アプリ情報 (M78 RF-UI-01)
+    , settingsSecAppearance           :: !Text
+      -- ^ 設定内見出し: 外観・レイアウト (M78 RF-UI-01)
+    , settingsSecWriting              :: !Text
+      -- ^ 設定内見出し: 執筆・エディタ (M78 RF-UI-01)
+    , settingsSecPreview              :: !Text
+      -- ^ 設定内見出し: プレビュー・執筆統計 (M78 RF-UI-01)
+    , settingsSyncShortcutHint        :: !Text
+      -- ^ 表示タブ内の同期設定ショートカット案内 (M78 RF-UI-01)
+    , settingsSyncShortcutAction      :: !Text
+      -- ^ 表示タブ内からアカウント・同期タブへ移動するボタン (M78 RF-UI-01)
+    , settingsActionOpen              :: !Text
+      -- ^ ヘッダの統合設定ボタンラベル (M78 RF-UI-01)
+    , headerThemeCycleAria            :: !Text
+      -- ^ ヘッダのクイックテーマ切替ボタン aria-label (M78 RF-UI-01)
+    , actionUnifiedLauncher           :: !Text
+      -- ^ 一本化ランチャーボタンラベル (M78 RF-UI-02)
+    , actionUnifiedLauncherAria       :: !Text
+      -- ^ 一本化ランチャーボタン aria-label (M78 RF-UI-02)
+    , actionExportUnified             :: !Text
+      -- ^ 文書単位エクスポート・形式変換統一ボタンラベル (M78 RF-UI-02)
+    , actionBackupImportUnified       :: !Text
+      -- ^ ワークスペース単位バックアップ・取込統一ボタンラベル (M78 RF-UI-02)
+    , inspectorDrawerAria             :: !Text
+      -- ^ 共通文書インスペクタドロワーの aria-label (M78 RF-UI-03)
+    , inspectorToggleLabel            :: !Text
+      -- ^ ツールバーの共通文書インスペクタ開閉ボタンラベル (M78 RF-UI-03)
+    , inspectorTablistAria            :: !Text
+      -- ^ 共通文書インスペクタのタブリスト aria-label (M78 RF-UI-03)
+    , inspectorTabOutline             :: !Text
+      -- ^ 文書インスペクタタブ: アウトライン (M78 RF-UI-03)
+    , inspectorTabOrganize            :: !Text
+      -- ^ 文書インスペクタタブ: 整理・リンク (M78 RF-UI-03)
+    , inspectorTabDiagnostics         :: !Text
+      -- ^ 文書インスペクタタブ: 校正 (M78 RF-UI-03)
+    , inspectorCloseAria              :: !Text
+      -- ^ 文書インスペクタを閉じるボタン aria-label (M78 RF-UI-03)
+    , inspectorOutlinePlainTextHint   :: !Text
+      -- ^ プレーンテキスト文書でアウトラインタブを選択した際の案内 (M78 RF-UI-03)
+    , macroRepeatSectionTitle         :: !Text
+      -- ^ マクロ管理モーダル内へ統合された繰り返し再生セクション見出し (M78 RF-UI-02)
+    , actionMacroManagerUnified       :: !Text
+      -- ^ ツールバーメニューのマクロ管理・繰返再生統一ボタンラベル (M78 RF-UI-02)
     } deriving (Eq)
 
 -- | 文書クイックスイッチャーおよび拡張コマンドパレット用の独立文言レコード。
@@ -4217,6 +4273,34 @@ jaMessages = UiMessages
         , mdFootnotesAria                 = "脚注"
         , mdFootnoteBackAria              = "本文の脚注参照へ戻る"
         , mdBrokenWikiLinkPrefix          = "未一致の文書リンク: "
+        , settingsModalTitle              = "設定"
+        , settingsTablistAria             = "設定カテゴリ"
+        , settingsTabDisplay              = "表示・執筆"
+        , settingsTabExtensions           = "拡張機能"
+        , settingsTabShortcuts            = "ショートカット"
+        , settingsTabAccount              = "アカウント・同期"
+        , settingsTabAbout                = "アプリ情報"
+        , settingsSecAppearance           = "外観・レイアウト"
+        , settingsSecWriting              = "執筆・エディタ"
+        , settingsSecPreview              = "プレビュー・執筆統計"
+        , settingsSyncShortcutHint        = "マルチ端末同期の設定は「アカウント・同期」タブで変更できます。"
+        , settingsSyncShortcutAction      = "同期設定を開く"
+        , settingsActionOpen              = "設定"
+        , headerThemeCycleAria            = "配色テーマを切り替え"
+        , actionUnifiedLauncher           = "検索・コマンド"
+        , actionUnifiedLauncherAria       = "文書クイック切替・コマンドパレットを開く"
+        , actionExportUnified             = "エクスポート・変換"
+        , actionBackupImportUnified       = "バックアップ・取込"
+        , inspectorDrawerAria             = "文書インスペクタ"
+        , inspectorToggleLabel            = "インスペクタ"
+        , inspectorTablistAria            = "文書インスペクタのタブ"
+        , inspectorTabOutline             = "アウトライン"
+        , inspectorTabOrganize            = "整理・リンク"
+        , inspectorTabDiagnostics         = "校正"
+        , inspectorCloseAria              = "文書インスペクタを閉じる"
+        , inspectorOutlinePlainTextHint   = "アウトラインは Markdown 文書で利用できます。"
+        , macroRepeatSectionTitle         = "回数指定・末尾まで繰り返し再生"
+        , actionMacroManagerUnified       = "マクロ管理・繰返"
         }
     , paletteUi = PaletteUiMessages
         { actionOpenQuickSwitcher         = "クイック切替"

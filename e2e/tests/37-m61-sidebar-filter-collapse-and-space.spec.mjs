@@ -2,57 +2,31 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function setTheme(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('テーマ', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'テーマ', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(150);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 function parseRgbChannels(rgbStr) {
@@ -137,17 +111,17 @@ test.describe('MT-73: All-Viewport Collapsible Sidebar Filters, Folder-Tree Unif
         const listWrap = document.querySelector('.tt-doc-list-wrap');
         const listHeader = document.querySelector('.tt-sidebar .tt-list-header');
         const heading = document.querySelector('.tt-sidebar .tt-section-heading');
-        const quickBtn = document.querySelector('.tt-sidebar .tt-list-quick-switcher-btn');
+        const rightBtn = document.querySelector('.tt-sidebar .tt-list-backup-zip-btn');
         const sRect = sidebar.getBoundingClientRect();
         const lRect = listWrap.getBoundingClientRect();
         const lhRect = listHeader.getBoundingClientRect();
         const hRect = heading.getBoundingClientRect();
-        const qRect = quickBtn.getBoundingClientRect();
+        const rRect = rightBtn.getBoundingClientRect();
         return {
           chromeHeight: lRect.top - sRect.top,
           listWrapHeight: lRect.height,
           listHeaderHeight: lhRect.height,
-          listHeaderSingleRow: Math.abs(hRect.top - qRect.top) <= 8,
+          listHeaderSingleRow: Math.abs(hRect.top - rRect.top) <= 8,
           sidebarOverflowX: sidebar.scrollWidth - sidebar.clientWidth,
         };
       });

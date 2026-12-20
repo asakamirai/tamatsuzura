@@ -8,6 +8,7 @@ import {
   loginOrRegisterShared,
   loginViaUi,
   openApp,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   saveSharedTestUser,
   setEditorBody,
@@ -81,8 +82,9 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       await createNewDocumentViaUi(page);
       await page.locator('.tt-title-input').fill('オフライン仮文書');
       await setEditorBody(page, 'ローカルのみの本文');
-      await expect(page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ローカル削除' })).toBeVisible();
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ローカル削除' }).click();
+      const localMoreMenu = await openToolbarMoreMenu(page);
+      await expect(localMoreMenu.getByRole('button', { name: 'ローカル削除' })).toBeVisible();
+      await localMoreMenu.getByRole('button', { name: 'ローカル削除' }).click();
       await expect(page.locator('.tt-modal-card')).toContainText('未同期のローカル文書を削除しますか？');
       await page.locator('.tt-modal-card').getByRole('button', { name: 'ローカルから完全削除' }).click();
       await expect(page.locator('.tt-toast')).toContainText('未同期のローカル文書を削除しました');
@@ -229,7 +231,8 @@ test.describe('MT-8 / MT-9 / MT-10 / MT-12 / MT-17 / MT-20 / MT-25 / MT-27 / MT-
       await loginViaUi(pageOther, creds.username, creds.password);
 
       await page.locator('.tt-user-pill-btn').click();
-      await expect(page.locator('.tt-modal-card')).toContainText('アカウント設定');
+      await expect(page.locator('.tt-settings-modal-account')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('.tt-settings-modal-account')).toContainText('アカウント・同期');
 
       const dispInput = page.locator('.tt-modal-card input[type="text"]').first();
       await dispInput.fill('更新後ユーザー');

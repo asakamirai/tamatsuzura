@@ -2,36 +2,12 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
 
 async function measureSidebarMetrics(page, targetDocId = null) {
   return await page.evaluate((docId) => {
@@ -206,7 +182,7 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
           };
           const res = {
             headerHidden: isHidden('.tt-header'),
-            tabsHidden: isHidden('.tt-sidebar > .tt-segmented'),
+            tabsHidden: isHidden('.tt-sidebar .tt-sidebar-tabs-bar'),
             listHeaderHidden: isHidden('.tt-sidebar .tt-list-header'),
             searchVisible: !isHidden('.tt-search-form'),
             listVisible: !isHidden('.tt-doc-list-wrap'),
@@ -221,9 +197,9 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         expect(kbListState.listVisible).toBe(true);
 
         // 5. Switch to Standard density -> 44px touch targets restored, taller chrome & cards, filters stay collapsible (M61)
-        await openDisplaySettingsOnViewport(page);
-        await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
-        await closeDisplaySettingsOnViewport(page);
+        const stdSettings = await openSettingsModal(page, 'display');
+        await stdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+        await closeSettingsModal(page);
 
         await expect(toggleBtn).toBeVisible();
         await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
@@ -243,9 +219,9 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
 
         // 6. Switch to manual Compact density -> toggle stays collapsed, compact chrome restored
-        await openDisplaySettingsOnViewport(page);
-        await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
-        await closeDisplaySettingsOnViewport(page);
+        const compactSettings = await openSettingsModal(page, 'display');
+        await compactSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
+        await closeSettingsModal(page);
 
         await expect(toggleBtn).toBeVisible();
         await expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
@@ -284,9 +260,9 @@ test.describe('MT-53: Document List Sidebar Compact Display & Collapsible Filter
         const desktopAuto = await measureSidebarMetrics(desktopPage, activeDocId);
 
         // Manual compact on desktop shrinks cards while keeping filter toggle collapsed
-        await openDisplaySettingsOnViewport(desktopPage);
-        await desktopPage.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
-        await closeDisplaySettingsOnViewport(desktopPage);
+        const desktopSettings = await openSettingsModal(desktopPage, 'display');
+        await desktopSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: 'コンパクト' }).click();
+        await closeSettingsModal(desktopPage);
 
         await expect(desktopPage.locator('.tt-filter-toggle-btn')).toBeVisible();
         await expect(desktopPage.locator('.tt-filter-toggle-btn')).toHaveAttribute('aria-expanded', 'false');

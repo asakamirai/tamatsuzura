@@ -2,37 +2,14 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
+  closeToolbarMoreMenu,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
-
-async function openDisplayBar(page, { menuName = 'メニュー', displayName = '表示' } = {}) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return bar;
-  }
-  const header = page.locator('.tt-header');
-  const directDisplay = header.getByRole('button', { name: displayName, exact: true });
-  if (await directDisplay.isVisible().catch(() => false)) {
-    await directDisplay.click();
-  } else {
-    const listDockMenu = page.locator('.tt-list-bottom-dock').getByRole('button', { name: menuName });
-    if (await listDockMenu.isVisible().catch(() => false)) {
-      await listDockMenu.click();
-      await page.locator('.tt-list-bottom-dock .tt-overflow-panel.tt-overflow-open')
-        .getByRole('button', { name: displayName, exact: true })
-        .click();
-    } else {
-      await header.getByRole('button', { name: menuName }).click();
-      await header.locator('.tt-overflow-panel.tt-overflow-open')
-        .getByRole('button', { name: displayName, exact: true })
-        .click();
-    }
-  }
-  await expect(bar).toBeVisible({ timeout: 10_000 });
-  return bar;
-}
 
 test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, and JA/EN i18n (M70)', () => {
   test('verifies M70 Phase 1-3 across desktop, touch mobile (360x640), and fresh en-US browser contexts', async ({ browser }) => {
@@ -118,12 +95,12 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       await expect(page.locator('.cm-content')).toBeVisible({ timeout: 15_000 });
 
       // Phase 2: Switch to Sepia theme + XL font size (20px) and verify theme-color & CSS font size
-      const displayBar = await openDisplayBar(page);
-      await displayBar.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'セピア', exact: true }).click();
+      const displayModal = await openSettingsModal(page, 'display');
+      await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'セピア', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'sepia');
       await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#7a4419');
 
-      await displayBar.getByRole('group', { name: '文字サイズ' }).getByRole('button', { name: 'XL', exact: true }).click();
+      await displayModal.getByRole('group', { name: '文字サイズ' }).getByRole('button', { name: 'XL', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-font-size', 'xlarge');
       const xlFontPx = await page.evaluate(() => {
         const cm = document.querySelector('.cm-editor');
@@ -132,17 +109,18 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       expect(xlFontPx, 'XL editor font size should be 20px').toBeGreaterThanOrEqual(19.5);
 
       // Switch to High-Contrast theme
-      await displayBar.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ハイコントラスト', exact: true }).click();
+      await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ハイコントラスト', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'high-contrast');
       await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#000000');
 
       // Phase 3: Switch UI language live to English and verify chrome + Markdown preview TOC/Footnotes/WikiLink
-      await displayBar.getByRole('group', { name: '言語' }).getByRole('button', { name: 'English', exact: true }).click();
+      await displayModal.getByRole('group', { name: '言語' }).getByRole('button', { name: 'English', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('lang', 'en');
       await expect(page.locator('html')).toHaveAttribute('data-locale', 'en');
-      await expect(displayBar).toContainText('Language');
-      await expect(displayBar).toContainText('High Contrast');
+      await expect(displayModal).toContainText('Language');
+      await expect(displayModal).toContainText('High Contrast');
       await expect(page.locator('.tt-header')).toContainText('Sign out');
+      await closeSettingsModal(page);
 
       // Switch to Split view so Markdown preview renders TOC, Footnotes, and unresolved WikiLink in English
       await page.locator('.tt-editor-toolbar').getByRole('tab', { name: 'Split', exact: true }).click();
@@ -163,12 +141,13 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       await expect(page.locator('.tt-header')).toContainText('Sign out');
 
       // Restore theme=Auto, font=M, language=Auto so mobile ja-JP checks start in Japanese
-      const enBar = await openDisplayBar(page, { menuName: 'Menu', displayName: 'Display' });
-      await enBar.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Auto', exact: true }).click();
-      await enBar.getByRole('group', { name: 'Font size' }).getByRole('button', { name: 'M', exact: true }).click();
-      await enBar.getByRole('group', { name: 'Language' }).getByRole('button', { name: 'Auto', exact: true }).click();
+      const enModal = await openSettingsModal(page, 'display');
+      await enModal.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Auto', exact: true }).click();
+      await enModal.getByRole('group', { name: 'Font size' }).getByRole('button', { name: 'M', exact: true }).click();
+      await enModal.getByRole('group', { name: 'Language' }).getByRole('button', { name: 'Auto', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('lang', 'ja');
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'system');
+      await closeSettingsModal(page);
       // Allow debounced/synced display preference PUT to flush before mobile context opens
       await page.waitForTimeout(800);
 
@@ -188,19 +167,12 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       await openApp(mPage);
       await loginOrRegisterShared(mPage, api, 'm70', auth.creds);
 
-      // Open Display bar and verify mobile Advanced settings bottom sheet opens & closes cleanly
-      const mBar = await openDisplayBar(mPage);
-      const advToggle = mBar.getByRole('button', { name: /詳細設定/ });
-      await expect(advToggle).toBeVisible({ timeout: 10_000 });
-      await advToggle.click();
-      const sheetHeader = mPage.locator('.tt-display-advanced-sheet-header');
-      await expect(sheetHeader).toBeVisible({ timeout: 10_000 });
-      await mPage.locator('.tt-display-advanced-sheet-close').click();
-      await expect(sheetHeader).toBeHidden();
-
-      // Enable Bottom-Right mobile toolbar position from Display bar
-      await mBar.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（右手）', exact: true }).click();
+      // Open unified Settings modal on mobile and enable Bottom-Right mobile toolbar position
+      const mModal = await openSettingsModal(mPage, 'display');
+      await expect(mModal.locator('.tt-settings-section')).toHaveCount(3);
+      await mModal.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（右手）', exact: true }).click();
       await expect(mPage.locator('html')).toHaveAttribute('data-mobile-toolbar', 'bottom-right');
+      await closeSettingsModal(mPage);
 
       // List bottom dock appears with thumb group on right of nav group and zero horizontal overflow
       const listDock = mPage.locator('.tt-list-bottom-dock');
@@ -215,8 +187,10 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       expect(rightBoxes.thumbX, 'Bottom-right thumb group must sit right of nav group').toBeGreaterThan(rightBoxes.navX);
 
       // Switch to Bottom-Left and verify mirror layout (thumb group on left of nav group)
-      await mBar.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（左手）', exact: true }).click();
+      const mModal2 = await openSettingsModal(mPage, 'display');
+      await mModal2.getByRole('group', { name: '操作バー' }).getByRole('button', { name: '下部（左手）', exact: true }).click();
       await expect(mPage.locator('html')).toHaveAttribute('data-mobile-toolbar', 'bottom-left');
+      await closeSettingsModal(mPage);
       const leftBoxes = await mPage.evaluate(() => {
         const nav = document.querySelector('.tt-list-bottom-group-nav')?.getBoundingClientRect();
         const thumb = document.querySelector('.tt-list-bottom-group-thumb')?.getBoundingClientRect();
@@ -229,14 +203,14 @@ test.describe('MT-95..MT-97: Mobile UX, Sepia / High-Contrast Themes + XL Font, 
       await expect(mPage.locator('.cm-content')).toBeVisible({ timeout: 15_000 });
 
       // Structured editor overflow menu contains category headings
-      await mPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-      const openOverflow = mPage.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open');
-      await expect(openOverflow).toBeVisible({ timeout: 10_000 });
+      const openOverflow = await openToolbarMoreMenu(mPage);
       const groupHeadingCount = await openOverflow.locator('.tt-overflow-group-heading').count();
-      expect(groupHeadingCount, 'Structured editor overflow menu should render category headings').toBeGreaterThanOrEqual(3);
+      expect(groupHeadingCount, 'Structured editor overflow menu should render category headings').toBeGreaterThanOrEqual(2);
+      await closeToolbarMoreMenu(mPage);
 
-      // Open Command Palette from overflow menu on touch device -> input must NOT auto-focus
-      await openOverflow.getByRole('button', { name: /コマンド/ }).click();
+      // Open unified launcher from header menu on touch device -> input must NOT auto-focus
+      await mPage.locator('.tt-header').getByRole('button', { name: 'メニュー' }).click();
+      await mPage.locator('.tt-header .tt-launcher-trigger-btn').click();
       const paletteInput = mPage.locator('#tt-command-palette-input');
       await expect(paletteInput).toBeVisible({ timeout: 10_000 });
       await mPage.waitForTimeout(250);

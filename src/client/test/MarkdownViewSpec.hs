@@ -33,7 +33,11 @@ import           TamaTsuzura.Client.Api
     , mkHttpResponse
     )
 import           TamaTsuzura.Client.App
-    ( BacklinksState(..)
+    ( AccountSettingsState(..)
+    , AuthState(..)
+    , BacklinksState(..)
+    , BulkOrganizeState(..)
+    , BulkPanelMode(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
@@ -41,6 +45,7 @@ import           TamaTsuzura.Client.App
     , EditorDraft(..)
     , EditorViewMode(..)
     , FilterState(..)
+    , InspectorTab(..)
     , MergeCompareBaseline(..)
     , MergePreviewBaseline(..)
     , MergeSession(..)
@@ -49,7 +54,12 @@ import           TamaTsuzura.Client.App
     , PendingNavigation(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , SettingsTab(..)
     , StatusNotice(..)
+    , VersionInfoModalState(..)
+    , availableSettingsTabs
+    , emptyAccountSettingsState
+    , emptyBulkOrganizeState
     , applyDocumentCreated
     , applyDocumentSoftDeleted
     , applyDocumentsResult
@@ -94,7 +104,6 @@ import           TamaTsuzura.Client.App
     , DiffRenderSlot(..)
     , DocTimestampsCache(..)
     , ExportModalCache(..)
-    , OutlineState(..)
     , PaletteCandidatesCache(..)
     , PublicShareRenderCache(..)
     , PublicShareViewState(..)
@@ -821,7 +830,7 @@ spec = do
                 , EditorIndentLess
                 ]
                 startState
-            s1.displaySettingsOpen `shouldBe` True
+            s1.settingsModalTab `shouldBe` Just SettingsTabDisplay
             s1.displaySettings `shouldBe` compactCollapsed
             savedList <- readIORef savedDsRef
             savedList `shouldBe`
@@ -837,7 +846,7 @@ spec = do
 
             let htmlActive :: Text
                 htmlActive = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
-            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-settings-bar"
+            htmlActive `shouldSatisfy` Txt.isInfixOf "tt-settings-modal"
             htmlActive `shouldSatisfy` Txt.isInfixOf "tt-display-segmented"
             htmlActive `shouldSatisfy` Txt.isInfixOf "role=\"group\""
             htmlActive `shouldSatisfy` Txt.isInfixOf "aria-label=\"レイアウト\""
@@ -938,8 +947,8 @@ spec = do
             authBase <- mkAuthenticatedState
             let activeSt :: ClientState
                 activeSt = (applyDocumentCreated jaMessages (Right doc) authBase)
-                    { displaySettingsOpen = True
-                    , displaySettings     = defaultDisplaySettings
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , displaySettings  = defaultDisplaySettings
                         { device = defaultDeviceLayoutPrefs
                             { layoutDensity     = DensityCompact
                             , mdHelperCollapsed = False
@@ -1284,7 +1293,7 @@ spec = do
                     }
             authBase <- mkAuthenticatedState
             let st0 :: ClientState
-                st0 = authBase { isNarrowViewport = True, displaySettingsOpen = True }
+                st0 = authBase { isNarrowViewport = True, settingsModalTab = Just SettingsTabDisplay }
             (stRight, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomRight) st0
             stRight.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             (stLeft, _) <- runUpdateStep env (SetMobileToolbarPosition ToolbarBottomLeft) stRight
@@ -1348,10 +1357,10 @@ spec = do
             beforeDock `shouldSatisfy` (not . Txt.isInfixOf "tt-md-helper-bar")
             dockHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-bottom-dock tt-editor-bottom-dock-has-md-helper"
             dockHtml `shouldSatisfy` Txt.isInfixOf "tt-md-helper-bar"
-            let (_, navAndThumb) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-nav" dockHtml
-                (navSlice, thumbSlice) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-thumb" navAndThumb
+            let (_, thumbAndNav) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-thumb" dockHtml
+                (thumbSlice, navSlice) = Txt.breakOn "tt-toolbar-group tt-toolbar-group-nav" thumbAndNav
+            dockHtml `shouldSatisfy` Txt.isInfixOf "aria-label=\"一覧へ\""
             navSlice `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group tt-toolbar-group-nav"
-            navSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"一覧へ\""
             navSlice `shouldSatisfy` Txt.isInfixOf "aria-label=\"その他\""
             navSlice `shouldSatisfy` (not . Txt.isInfixOf "tt-save-btn")
             thumbSlice `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group tt-toolbar-group-thumb"
@@ -1403,20 +1412,18 @@ spec = do
                 historyBottomHtml = renderHtml bottomRightSt
                     { revisionHistory = emptyRevisionHistoryState { isHistoryOpen = True }
                     }
-                extBottomHtml :: Text
-                extBottomHtml = renderHtml bottomRightSt { extRuntime = bottomRightSt.extRuntime { extensionsPanelOpen = True } }
             mapM_
                 (\ html -> do
                     html `shouldSatisfy` Txt.isInfixOf "tt-editor-shell-bottom"
                     html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-shell-accessory-ready")
                 )
-                [trashedBottomHtml, previewBottomHtml, historyBottomHtml, extBottomHtml]
+                [trashedBottomHtml, previewBottomHtml, historyBottomHtml]
             let (_, trashedThumb) = Txt.breakOn "tt-toolbar-group-thumb" trashedBottomHtml
             trashedBottomHtml `shouldSatisfy` Txt.isInfixOf "tt-editor-toolbar-readonly"
             trashedThumb `shouldSatisfy` Txt.isInfixOf "aria-label=\"復元\""
             trashedThumb `shouldSatisfy` Txt.isInfixOf "aria-label=\"完全削除\""
 
-            -- 6. Default ToolbarTop and wide desktop (>= 900px) with ToolbarBottomRight preserve legacy top structure
+            -- 6. Default ToolbarTop and wide desktop (>= 900px) with ToolbarBottomRight share the single DOM structure without tt-editor-shell-bottom (M78 RF-UI-04)
             let topNarrowHtml :: Text
                 topNarrowHtml = renderHtml narrowBase
                 wideDesktopHtml :: Text
@@ -1426,12 +1433,12 @@ spec = do
                     }
             mapM_
                 (\ html -> do
-                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-primary"
-                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-secondary"
+                    html `shouldSatisfy` Txt.isInfixOf "tt-editor-scroll"
+                    html `shouldSatisfy` Txt.isInfixOf "tt-editor-dock"
+                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-thumb"
+                    html `shouldSatisfy` Txt.isInfixOf "tt-toolbar-group-nav"
                     html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-shell-bottom")
-                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-scroll")
-                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-bottom-dock")
-                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-toolbar-group-nav")
+                    html `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-shell-accessory-ready")
                 )
                 [topNarrowHtml, wideDesktopHtml]
 
@@ -1671,9 +1678,9 @@ spec = do
             sampleTag <- expectRight (mkTag "メモ")
             let metaState :: ClientState
                 metaState = (applyDocumentCreated jaMessages (Right doc1) authBase)
-                    { metadataPanelOpen = True
-                    , availableFolders  = [sampleFolder]
-                    , availableTags     = [sampleTag]
+                    { inspectorTab     = Just InspectorOrganize
+                    , availableFolders = [sampleFolder]
+                    , availableTags    = [sampleTag]
                     }
                 metaHtml :: Text
                 metaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () metaState (viewClient jaMessages metaState)))
@@ -1682,7 +1689,7 @@ spec = do
             metaHtml `shouldSatisfy` (not . Txt.isInfixOf "<datalist")
             metaHtml `shouldSatisfy` Txt.isInfixOf "work/notes"
             metaHtml `shouldSatisfy` Txt.isInfixOf "#メモ"
-            metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
+            metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionBackupImportUnified
             formatApiClientError jaMessages (ClientApiError 404 (mkApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
             formatValidationError jaMessages (DocumentValError TitleContainsControlChar)
@@ -1703,7 +1710,7 @@ spec = do
                     (applyDocumentCreated jaMessages (Right doc)
                         (applyHealthResult jaMessages (Right healthOk) authBase))
                         { editorViewMode         = ModeSplit
-                        , metadataPanelOpen      = True
+                        , inspectorTab           = Just InspectorOrganize
                         , searchPanel            = SearchPanelState
                             { isOpen        = True
                             , showReplace   = True
@@ -2879,8 +2886,7 @@ spec = do
             doc <- mkSampleDocument "doc-m49-p1" "縦書き検証"
             let stBase :: ClientState
                 stBase = (applyDocumentCreated jaMessages (Right doc) authBase)
-                    { displaySettingsOpen = True
-                    , displayAdvancedOpen = True
+                    { settingsModalTab = Just SettingsTabDisplay
                     }
 
             -- ModeEdit omits vertical toggle button
@@ -3759,17 +3765,21 @@ spec = do
                         , selectionEnd        = 13
                         }
                     }
-            -- 1. Open stats popover and switch reading speed to 800 cpm
+            -- 1. Open stats popover and switch reading speed to 800 cpm (reading speed controls now live in Settings -> Display tab per M78 RF-UI-01)
             (stStats, _) <- runActionQueue env [ToggleStatsPopover, SetReadingSpeedCpm 800] stInit
             stStats.displaySettings.device.readingSpeedCpm `shouldBe` 800
             stStats.writingStats.cachedWritingStatsSpeed `shouldBe` 800
             let statsHtml :: Text
                 statsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stStats (viewClient jaMessages stStats)))
             statsHtml `shouldSatisfy` Txt.isInfixOf "800字/分"
-            statsHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-speed-row"
+            statsHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-stats-speed-row")
             statsHtml `shouldSatisfy` Txt.isInfixOf "漢字率"
             statsHtml `shouldSatisfy` Txt.isInfixOf "会話文比率"
             statsHtml `shouldSatisfy` Txt.isInfixOf "原稿用紙"
+            let dispHtml :: Text
+                dispHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () (stStats { settingsModalTab = Just SettingsTabDisplay }) (viewClient jaMessages (stStats { settingsModalTab = Just SettingsTabDisplay }))))
+            dispHtml `shouldSatisfy` Txt.isInfixOf "tt-display-reading-speed-group"
+            dispHtml `shouldSatisfy` Txt.isInfixOf "data-reading-speed=\"800\""
 
             -- 2. Export modal persists lastExportOptions, shows preview & site warnings, and supports CopyConvertedRichHtml
             (stExpNarou, _) <- runActionQueue env [ExportModalAct OpenExportModal, ExportModalAct (SetExportTarget ExportNarou), ExportModalAct (SetExportBoutenOption ExportBoutenKakuyomu)] stStats
@@ -4354,10 +4364,11 @@ spec = do
                     , draft             = draftFromDocument docMd
                     , documentSummaries = [toDocumentSummary docMd, toDocumentSummary doc2]
                     , editorViewMode    = ModeSplit
-                    , outline           = authBase.outline { outlinePanelOpen = True }
-                    , extRuntime        = authBase.extRuntime { lintPanelOpen = True, lintDiagnostics = [diag1] }
+                    , inspectorTab      = Just InspectorOutline
+                    , extRuntime        = authBase.extRuntime { lintDiagnostics = [diag1] }
                     }
                 viewEd = viewClient jaMessages stEditor
+                viewEdLint = viewClient jaMessages (stEditor { inspectorTab = Just InspectorDiagnostics })
 
                 stHistory :: ClientState
                 stHistory = stEditor
@@ -4373,13 +4384,13 @@ spec = do
             -- 1. Document list rows keyed by doc ID
             collectKeysByClass "tt-doc-item" viewEd
                 `shouldBe` [Just "key=\"doc:doc-key-1\"", Just "key=\"doc:doc-key-2\""]
-            -- 2. Outline items keyed
+            -- 2. Outline items keyed in unified Document Inspector Outline tab
             let outlineKeys :: [Maybe Text]
                 outlineKeys = collectKeysByClass "tt-outline-li" viewEd
             length outlineKeys `shouldBe` 2
             all isJust outlineKeys `shouldBe` True
-            -- 3. Lint diagnostics keyed
-            collectKeysByClass "tt-lint-item" viewEd
+            -- 3. Lint diagnostics keyed in unified Document Inspector Diagnostics tab
+            collectKeysByClass "tt-lint-item" viewEdLint
                 `shouldBe` [Just "key=\"diag:0:1:1:test-rule\""]
             -- 4. Markdown preview top-level blocks keyed
             let mdKeys :: [Maybe Text]
@@ -4393,4 +4404,164 @@ spec = do
             all isNothing (collectDirectChildKeysByClass "tt-shell" viewEd) `shouldBe` True
             all isNothing (collectDirectChildKeysByClass "tt-workspace" viewEd) `shouldBe` True
             all isNothing (collectKeysByClass "tt-cm-host" viewEd) `shouldBe` True
+
+
+    describe "M78 Phase 3: Unified Settings modal, Document Inspector drawer, rationalized toolbar, and datalist-free bulk folder chips" $ do
+        it "switches Settings tabs cleanly, cycles theme via CycleThemeMode, keeps .tt-cm-pane at invariant child index 1 across all Inspector tabs, and renders bulk folder chips without <datalist>" $ do
+            authBase <- mkAuthenticatedState
+            docMd <- withDocBody (DocumentBody "# 第一章\n本文") <$> mkSampleDocument "doc-m78-p3" "M78統合確認"
+            docPlain <- withDocumentSummary (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
+                <$> mkSampleDocument "doc-m78-plain" "プレーン確認"
+            fNovel <- expectRight (mkFolderPath "novel/ch1")
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+
+            -- 1. availableSettingsTabs adapts to Auth / Unauth / PublicShare
+            availableSettingsTabs authBase
+                `shouldBe` [SettingsTabDisplay, SettingsTabExtensions, SettingsTabShortcuts, SettingsTabAccount, SettingsTabAbout]
+            let unauthSt :: ClientState
+                unauthSt = (initialClientState bundledExtensions) { authState = AuthUnauthenticated emptyAuthFormState }
+            availableSettingsTabs unauthSt `shouldBe` [SettingsTabDisplay, SettingsTabAbout]
+
+            -- 2. OpenSettingsModal -> SwitchSettingsTab -> CycleThemeMode -> CloseSettingsModal
+            (stSet1, _) <- runActionQueue env [OpenSettingsModal SettingsTabDisplay, SwitchSettingsTab SettingsTabExtensions] authBase
+            stSet1.settingsModalTab `shouldBe` Just SettingsTabExtensions
+            (stSet2, _) <- runActionQueue env [CycleThemeMode, CloseSettingsModal] stSet1
+            stSet2.displaySettings.synced.theme `shouldBe` ThemeLight
+            stSet2.settingsModalTab `shouldBe` Nothing
+
+            -- 3. Unified Document Inspector preserves .tt-cm-pane at invariant child index 1 of .tt-workspace across all tabs
+            let hasCls :: Text -> [MisoTypes.Attribute m a] -> Bool
+                hasCls targetCls = any matchAttr
+                  where
+                    matchAttr :: MisoTypes.Attribute m a -> Bool
+                    matchAttr (MisoTypes.ClassList clsList) =
+                        any (\ c -> targetCls `elem` Txt.words (fromMisoString c)) clsList
+                    matchAttr attr =
+                        case Txt.stripPrefix "class=\"" (Txt.pack (show attr)) of
+                            Just rest -> targetCls `elem` Txt.words (Txt.takeWhile (/= '"') rest)
+                            Nothing   -> False
+
+                findWorkspaceChildren :: MisoTypes.View () () ClientState ClientAction -> [[MisoTypes.Attribute ClientState ClientAction]]
+                findWorkspaceChildren (MisoTypes.VNode _ _ attrs children _) =
+                    if hasCls "tt-workspace" attrs
+                        then [cAttrs | MisoTypes.VNode _ _ cAttrs _ _ <- children]
+                        else concatMap findWorkspaceChildren children
+                findWorkspaceChildren _ = []
+
+                stDocBase :: ClientState
+                stDocBase = (applyDocumentCreated jaMessages (Right docMd) authBase)
+                    { availableFolders = [fNovel] }
+            forM_ [Nothing, Just InspectorOutline, Just InspectorOrganize, Just InspectorDiagnostics] $ \ mTab -> do
+                let childAttrsList :: [[MisoTypes.Attribute ClientState ClientAction]]
+                    childAttrsList = findWorkspaceChildren (viewClient jaMessages (stDocBase { inspectorTab = mTab }))
+                length childAttrsList `shouldBe` 4
+                take 1 (drop 1 childAttrsList) `shouldSatisfy` any (hasCls "tt-cm-pane")
+
+            -- 4. ToggleInspector remembers lastInspectorTab on Markdown and falls back from Outline -> Organize on PlainText
+            (stInsp1, _) <- runActionQueue env [OpenInspectorTab InspectorOrganize, ToggleInspector, ToggleInspector] stDocBase
+            stInsp1.inspectorTab `shouldBe` Just InspectorOrganize
+            let stPlainWithLastOutline :: ClientState
+                stPlainWithLastOutline = (applyDocumentCreated jaMessages (Right docPlain) authBase)
+                    { lastInspectorTab = InspectorOutline }
+            (stPlainInsp, _) <- runActionQueue env [ToggleInspector] stPlainWithLastOutline
+            stPlainInsp.inspectorTab `shouldBe` Just InspectorOrganize
+
+            -- 5. Bulk folder move renders inline folder suggestion chips with zero <datalist> and toolbar "..." button is visible on PC too (no tt-mobile-only)
+            let stBulkFolder :: ClientState
+                stBulkFolder = stDocBase
+                    { bulkOrganize = emptyBulkOrganizeState
+                        { bulkSelectMode = True
+                        , selectedDocIds = Set.singleton docMd.id
+                        , activePanel    = BulkPanelMoveFolder
+                        }
+                    }
+                bulkHtml :: Text
+                bulkHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBulkFolder (viewClient jaMessages stBulkFolder)))
+            bulkHtml `shouldSatisfy` (not . Txt.isInfixOf "<datalist")
+            bulkHtml `shouldSatisfy` Txt.isInfixOf "tt-folder-suggestions"
+            bulkHtml `shouldSatisfy` Txt.isInfixOf "novel/ch1"
+            bulkHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-more-btn"
+            bulkHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-mobile-only tt-compact-icon-btn tt-toolbar-more-btn")
+
+            -- 6. OpenExtensionParamPrompt from SettingsTabExtensions closes settingsModalTab so prompt modal is not obscured (C1)
+            let stExtTab :: ClientState
+                stExtTab = stDocBase { settingsModalTab = Just SettingsTabExtensions }
+            (stPrompt, _) <- runActionQueue env [OpenExtensionParamPrompt (ExtensionId "ruby-tools") (CommandId "normalize-ruby")] stExtTab
+            stPrompt.settingsModalTab `shouldBe` Nothing
+            isJust stPrompt.extRuntime.extParamPrompt `shouldBe` True
+
+            -- 7. Busy Settings modal blocks Close/Switch/BrowserPopState/ToggleRevisionHistory/ToggleZenMode/OpenExportModal/ToggleCommandPalette (C2)
+            let stBusyAbout :: ClientState
+                stBusyAbout = stDocBase
+                    { settingsModalTab = Just SettingsTabAbout
+                    , versionInfo      = stDocBase.versionInfo { isRebuildingCache = True }
+                    }
+            (stAfterBusyOps, _) <- runActionQueue env
+                [ CloseSettingsModal
+                , SwitchSettingsTab SettingsTabDisplay
+                , BrowserPopState "/"
+                , RevisionDiffAct ToggleRevisionHistory
+                , ToggleZenMode
+                , ExportModalAct OpenExportModal
+                , ToggleCommandPalette
+                ]
+                stBusyAbout
+            stAfterBusyOps.settingsModalTab `shouldBe` Just SettingsTabAbout
+            stAfterBusyOps.revisionHistory.isHistoryOpen `shouldBe` False
+            stAfterBusyOps.zenModeActive `shouldBe` False
+            stAfterBusyOps.exportModalOpen `shouldBe` False
+            stAfterBusyOps.quickPalette.commandPaletteOpen `shouldBe` False
+
+            -- 8. Active Settings tab re-click is an idempotent no-op preserving typed inputs & fetchSeq (C3), and InspectorOrganize re-click skips redundant backlinks fetch (M2)
+            let stAccTyped :: ClientState
+                stAccTyped = stDocBase
+                    { settingsModalTab = Just SettingsTabAccount
+                    , accountSettings  = emptyAccountSettingsState
+                        { accountDisplayNameInput = "入力中の名前"
+                        , sessionsFetchSeq        = 7
+                        }
+                    }
+            (stAccReclick, _) <- runActionQueue env [SwitchSettingsTab SettingsTabAccount] stAccTyped
+            stAccReclick.accountSettings.accountDisplayNameInput `shouldBe` "入力中の名前"
+            stAccReclick.accountSettings.sessionsFetchSeq `shouldBe` 7
+
+            let stAboutActive :: ClientState
+                stAboutActive = stDocBase
+                    { settingsModalTab = Just SettingsTabAbout
+                    , versionInfo      = stDocBase.versionInfo { fetchSeq = 9 }
+                    }
+            (stAboutReclick, _) <- runActionQueue env [SwitchSettingsTab SettingsTabAbout] stAboutActive
+            stAboutReclick.versionInfo.fetchSeq `shouldBe` 9
+
+            let stOrgOpen :: ClientState
+                stOrgOpen = stDocBase
+                    { inspectorTab   = Just InspectorOrganize
+                    , backlinksState = stDocBase.backlinksState
+                        { backlinksDocId     = Just docMd.id
+                        , backlinksFromCache = False
+                        , backlinksSeq       = 5
+                        }
+                    }
+            (stOrgReclick, _) <- runActionQueue env [OpenInspectorTab InspectorOrganize] stOrgOpen
+            stOrgReclick.backlinksState.backlinksSeq `shouldBe` 5
+
+            -- 9. ARIA: Public Share Settings modal omits dangling role="tabpanel", while Auth Settings & Inspector emit roving tabindex (M4)
+            tokPub <- expectRight (mkShareToken "m78pubtoken1234567890abcdefghijk")
+            let stPubSettings :: ClientState
+                stPubSettings = (initialClientState bundledExtensions)
+                    { publicShareView  = Just (initialPublicShareViewState 1 WritingHorizontal tokPub)
+                    , settingsModalTab = Just SettingsTabDisplay
+                    }
+                pubSettingsHtml :: Text
+                pubSettingsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPubSettings (viewClient jaMessages stPubSettings)))
+                authSettingsHtml :: Text
+                authSettingsHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () (stDocBase { settingsModalTab = Just SettingsTabDisplay }) (viewClient jaMessages (stDocBase { settingsModalTab = Just SettingsTabDisplay }))))
+                inspHtml :: Text
+                inspHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () (stDocBase { inspectorTab = Just InspectorOutline }) (viewClient jaMessages (stDocBase { inspectorTab = Just InspectorOutline }))))
+            pubSettingsHtml `shouldSatisfy` (not . Txt.isInfixOf "role=\"tabpanel\"")
+            authSettingsHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"0\""
+            authSettingsHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"-1\""
+            inspHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"0\""
+            inspHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"-1\""
+
 

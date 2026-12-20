@@ -3,66 +3,28 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  await page.locator('.tt-header').waitFor({ state: 'visible', timeout: 10_000 });
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDisplayOption(page, groupLabel, buttonLabel, { closeAfter = false } = {}) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel(groupLabel, { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: groupLabel, exact: true })
     .getByRole('button', { name: buttonLabel, exact: true })
     .click();
   await page.waitForTimeout(180);
   if (closeAfter) {
-    await closeDisplaySettingsOnViewport(page);
+    await closeSettingsModal(page);
   }
-}
-
-async function clickToolbarAction(page, label) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: label, exact: true });
-  if (await directBtn.isVisible().catch(() => false)) {
-    await directBtn.click();
-    return;
-  }
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  await page
-    .locator('.tt-overflow-panel.tt-overflow-open')
-    .getByRole('button', { name: label, exact: true })
-    .click();
 }
 
 async function inspectPreviewTasks(page) {
@@ -350,7 +312,8 @@ test.describe('MT-71: Markdown Task Checkbox State Visibility (M59)', () => {
 
         // 7. Standalone HTML exports (both horizontal and vertical): verify rendered styles in light, dark OS, and print
         for (const writingOption of ['horizontal', 'vertical']) {
-          await clickToolbarAction(page, '形式変換出力');
+          const exportMenu = await openToolbarMoreMenu(page);
+          await exportMenu.locator('.tt-toolbar-export-btn').click();
           await expect(page.locator('.tt-export-modal')).toBeVisible();
           await page.locator('.tt-export-modal select').first().selectOption('html');
           await page.locator('.tt-export-html-writing-select').selectOption(writingOption);

@@ -35,8 +35,7 @@ import           TamaTsuzura.Client.Api
     , mkHttpResponse
     )
 import           TamaTsuzura.Client.App
-    ( AccountSettingsState(..)
-    , AuthState(..)
+    ( AuthState(..)
     , BackupZipModalState(..)
     , ClientAction(..)
     , ClientEnv(..)
@@ -53,6 +52,7 @@ import           TamaTsuzura.Client.App
     , MobilePane(..)
     , PendingNavigation(..)
     , PrefsSyncStatus(..)
+    , SettingsTab(..)
     , ShortcutEditorOp(..)
     , MacroUiState(..)
     , applyDocumentCreated
@@ -75,7 +75,6 @@ import           TamaTsuzura.Client.App
     , statusNoticeMessage
     , draftFromDocument
     , editorDraftFromStored
-    , emptyAccountSettingsState
     , emptyAuthFormState
     , emptyEditorDraft
     , emptyMacroUiState
@@ -3679,7 +3678,7 @@ spec = do
                         , prefsVersion        = 1
                         }
                     , macroUiState        = emptyMacroUiState { macroManagerModalOpen = True }
-                    , shortcutsModalOpen  = True
+                    , settingsModalTab    = Just SettingsTabShortcuts
                     }
 
             -- 1) Macro export writes JSON spec and displays notice
@@ -3798,7 +3797,7 @@ spec = do
             writeIORef cmdRef []
             writeIORef reqRef []
             (stMobileScOk, _) <- runActionQueue env [ShortcutEditorAct OpImportShortcutsJson]
-                (stMobileScErr { customShortcuts = Map.empty, shortcutsModalOpen = True })
+                (stMobileScErr { customShortcuts = Map.empty, settingsModalTab = Just SettingsTabShortcuts })
             stMobileScOk.shortcutsTransferError `shouldBe` Nothing
             stMobileScOk.customShortcuts `shouldBe` stMobileShortcuts.customShortcuts
             scCmds <- readIORef cmdRef
@@ -3837,60 +3836,67 @@ spec = do
             (stAfterLogoutToggle, _) <- runActionQueue env [SetSyncDisplaySettings False] stLoggingOut
             stAfterLogoutToggle.displaySettings.device.syncDisplaySettings `shouldBe` True
 
-        it "renders sync status, device display separation, and JSON transfer controls across all 4 views while keeping unauthenticated display bar clean" $ do
+        it "renders canonical sync controls in Account tab (without duplicating toggles in Display tab), and JSON transfer controls in Shortcuts/Macros" $ do
             sessionAlice <- mkSampleAuthSession "user-v3" "alicev3" (Just "アリス")
             let renderHtml :: ClientState -> Text
                 renderHtml s =
                     TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
 
-                -- 1) Unauthenticated display settings bar (advanced open) hides sync controls
+                -- 1) Unauthenticated Settings -> Display tab hides sync controls & shortcut
                 stUnauthDisp :: ClientState
                 stUnauthDisp = (initialClientState bundledExtensions)
-                    { authState           = AuthUnauthenticated emptyAuthFormState
-                    , displaySettingsOpen = True
-                    , displayAdvancedOpen = True
+                    { authState        = AuthUnauthenticated emptyAuthFormState
+                    , settingsModalTab = Just SettingsTabDisplay
                     }
                 htmlUnauthDisp :: Text
                 htmlUnauthDisp = renderHtml stUnauthDisp
-            Txt.isInfixOf "tt-display-advanced-section" htmlUnauthDisp `shouldBe` True
-            Txt.isInfixOf "tt-display-sync-group" htmlUnauthDisp `shouldBe` False
-            Txt.isInfixOf "tt-display-sync-status-group" htmlUnauthDisp `shouldBe` False
+            Txt.isInfixOf "tt-settings-display-tab" htmlUnauthDisp `shouldBe` True
+            Txt.isInfixOf "tt-settings-sync-shortcut" htmlUnauthDisp `shouldBe` False
+            Txt.isInfixOf "tt-sync-display-on" htmlUnauthDisp `shouldBe` False
 
-            -- 2) Authenticated display settings bar (advanced open) shows display sync toggle, badge, and manual sync button
+            -- 2) Authenticated Settings -> Display tab shows compact sync status badge + Account tab shortcut ONLY (zero duplicated sync toggles!)
             let stAuthDisp :: ClientState
                 stAuthDisp = (mkAuthenticatedStateFor sessionAlice)
-                    { displaySettingsOpen = True
-                    , displayAdvancedOpen = True
-                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus     = PrefsSyncSynced 3 (Just sampleUtcTime) }
+                    { settingsModalTab = Just SettingsTabDisplay
+                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
                     }
                 htmlAuthDisp :: Text
                 htmlAuthDisp = renderHtml stAuthDisp
-            Txt.isInfixOf "tt-display-sync-group" htmlAuthDisp `shouldBe` True
-            Txt.isInfixOf "tt-sync-display-on" htmlAuthDisp `shouldBe` True
-            Txt.isInfixOf "tt-sync-display-off" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-settings-sync-shortcut" htmlAuthDisp `shouldBe` True
             Txt.isInfixOf "tt-prefs-sync-badge is-synced" htmlAuthDisp `shouldBe` True
             Txt.isInfixOf "v3" htmlAuthDisp `shouldBe` True
-            Txt.isInfixOf "tt-prefs-sync-now-btn" htmlAuthDisp `shouldBe` True
+            Txt.isInfixOf "tt-sync-display-on" htmlAuthDisp `shouldBe` False
+            Txt.isInfixOf "tt-prefs-sync-now-btn" htmlAuthDisp `shouldBe` False
 
-            -- 2b) AuthOfflineCached disables manual sync button and shows offline tag on PrefsSyncPending
-            let stOfflineCachedDisp :: ClientState
-                stOfflineCachedDisp = (initialClientState bundledExtensions)
-                    { authState           = AuthOfflineCached sessionAlice.user
-                    , networkStatus       = NetworkOnline
-                    , displaySettingsOpen = True
-                    , displayAdvancedOpen = True
-                    , prefsSync = (initialClientState bundledExtensions).prefsSync { prefsSyncStatus     = PrefsSyncPending }
+            -- 2b) Settings -> Account tab is the canonical home for sync display toggle & manual sync button, and disables manual sync when offline-cached
+            let stAuthAcc :: ClientState
+                stAuthAcc = (mkAuthenticatedStateFor sessionAlice)
+                    { settingsModalTab = Just SettingsTabAccount
+                    , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncSynced 3 (Just sampleUtcTime) }
                     }
-                htmlOfflineCachedDisp :: Text
-                htmlOfflineCachedDisp = renderHtml stOfflineCachedDisp
-            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlOfflineCachedDisp `shouldBe` True
-            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlAuthDisp `shouldBe` False
-            Txt.isInfixOf ("(" <> jaMessages.prefsSyncUi.syncOfflineTag <> ")") htmlOfflineCachedDisp `shouldBe` True
+                htmlAuthAcc :: Text
+                htmlAuthAcc = renderHtml stAuthAcc
+            Txt.isInfixOf "tt-sync-display-on" htmlAuthAcc `shouldBe` True
+            Txt.isInfixOf "tt-sync-display-off" htmlAuthAcc `shouldBe` True
+            Txt.isInfixOf "tt-prefs-sync-now-btn" htmlAuthAcc `shouldBe` True
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlAuthAcc `shouldBe` False
 
-            -- 3) Account settings modal renders sync section, error detail on PrefsSyncError, and local-only note when syncDisplaySettings = False
+            let stOfflineCachedAcc :: ClientState
+                stOfflineCachedAcc = (initialClientState bundledExtensions)
+                    { authState        = AuthOfflineCached sessionAlice.user
+                    , networkStatus    = NetworkOnline
+                    , settingsModalTab = Just SettingsTabAccount
+                    , prefsSync = (initialClientState bundledExtensions).prefsSync { prefsSyncStatus = PrefsSyncPending }
+                    }
+                htmlOfflineCachedAcc :: Text
+                htmlOfflineCachedAcc = renderHtml stOfflineCachedAcc
+            Txt.isInfixOf ("disabled>" <> jaMessages.prefsSyncUi.syncActionNow <> "</button>") htmlOfflineCachedAcc `shouldBe` True
+            Txt.isInfixOf ("(" <> jaMessages.prefsSyncUi.syncOfflineTag <> ")") htmlOfflineCachedAcc `shouldBe` True
+
+            -- 3) Account settings tab renders sync section, error detail on PrefsSyncError, and local-only note when syncDisplaySettings = False
             let stAccount :: ClientState
                 stAccount = (mkAuthenticatedStateFor sessionAlice)
-                    { accountSettings = emptyAccountSettingsState { accountModalOpen = True }
+                    { settingsModalTab = Just SettingsTabAccount
                     , displaySettings = defaultDisplaySettings { device = defaultDeviceLayoutPrefs { syncDisplaySettings = False } }
                     , prefsSync = (mkAuthenticatedStateFor sessionAlice).prefsSync { prefsSyncStatus = PrefsSyncError "同期競合エラー詳細" }
                     }
@@ -3930,7 +3936,7 @@ spec = do
             -- 5) Shortcuts modal renders JSON transfer bar & transfer error on mobile touch while keeping key-edit boxes hidden
             let stMobileScView :: ClientState
                 stMobileScView = (mkAuthenticatedStateFor sessionAlice)
-                    { shortcutsModalOpen     = True
+                    { settingsModalTab       = Just SettingsTabShortcuts
                     , isNarrowViewport       = True
                     , hasCoarsePointer       = True
                     , shortcutsTransferError = Just "種別不一致テスト"

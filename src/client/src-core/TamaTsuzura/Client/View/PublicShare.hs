@@ -37,19 +37,21 @@ import           TamaTsuzura.Client.OfflineSync
 import           TamaTsuzura.Client.State
     ( ClientState(..)
     , PublicShareViewState(..)
+    , SettingsTab(..)
     , ShareAction(..)
     )
 import           TamaTsuzura.Client.State.Helpers
-    ( resolvePublicShareRender
-    )
-import           TamaTsuzura.Client.View.Chrome
-    ( viewDisplaySettingsBar
+    ( isSettingsTabOpen
+    , resolvePublicShareRender
     )
 import           TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
     , disabledAttr
     , formatLocalTimestamp
     , viewPasswordField
+    )
+import           TamaTsuzura.Client.View.Settings
+    ( viewSettingsModal
     )
 import           TamaTsuzura.Common.Document      (DocumentFormat(..))
 import           TamaTsuzura.Common.Share         (PublicSharedDocument(..))
@@ -67,11 +69,13 @@ viewPublicSharePage msgs state pv =
             ]
             [ text (ms msgs.editorToolsUi.skipToMainContent) ]
         , viewPublicShareHeader msgs state pv
-        , if state.displaySettingsOpen
-            then viewDisplaySettingsBar msgs state
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
         , H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-public-share-main" ]
             [ viewPublicShareContent msgs state pv ]
+        , H.div_ [ HP.class_ "tt-modals" ]
+            [ case state.settingsModalTab of
+                Just tab -> viewSettingsModal msgs state tab
+                Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            ]
         ]
 
 viewPublicShareHeader :: UiMessages -> ClientState -> PublicShareViewState -> View () () ClientState ClientAction
@@ -112,8 +116,8 @@ viewPublicShareHeader msgs state pv =
                   ]
                     <> [ H.button_
                             [ HP.type_ "button"
-                            , HP.class_ (if state.displaySettingsOpen then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact")
-                            , HP.aria_ "expanded" (if state.displaySettingsOpen then "true" else "false")
+                            , HP.class_ (if isSettingsTabOpen SettingsTabDisplay state then "tt-btn tt-btn-secondary tt-btn-compact tt-header-settings-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-header-settings-btn")
+                            , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabDisplay state then "true" else "false")
                             , HE.onClick ToggleDisplaySettings
                             ]
                             [ text (ms msgs.actionDisplaySettings) ]

@@ -188,9 +188,8 @@ import           TamaTsuzura.Client.State
     , AuthFormState(..)
     , emptyAuthFormState
     , AccountSettingsState(..)
-    , emptyAccountSettingsState
     , isAccountSettingsBusy
-    , VersionInfoModalState(..)
+    , SettingsTab(..)
     , AuthState(..)
     , currentAuthSession
     , currentUserProfile
@@ -217,6 +216,9 @@ import           TamaTsuzura.Client.State.Helpers
     , isCurrentDocumentDirty
     , isSwrAuthUnconfirmed
     , isSwrPending
+    , isSettingsModalBusy
+    , closeSettingsModalStateIfIdle
+    , isSettingsTabOpen
     , setAutoDismissNotice
     , clearSelectedDocumentState
     )
@@ -239,8 +241,8 @@ import           TamaTsuzura.Client.Update.Core
     , abortAllTransferHandles
     , withAuthedApi
     , guardAuthResponse
-    , closeVersionInfoIfIdle
     , closeBackupZipIfIdle
+    , toggleSettingsTab
     , finalizeLocalLogout
     , loadUserTemplatesFromServer
     , executeLogout
@@ -410,7 +412,9 @@ handleInitialRouteLoaded env rawPath = do
 handleBrowserPopState :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleBrowserPopState env rawPath = do
     st <- get
-    case parseAppRoute env.router.appBasePath rawPath of
+    if isSettingsModalBusy st
+        then syncBrowserUrl env HistoryReplace (currentAppRoute st)
+        else case parseAppRoute env.router.appBasePath rawPath of
         InvalidDocumentRoute{} -> do
             modify $ \ s -> s
                 { publicShareView      = Nothing
@@ -428,11 +432,9 @@ handleBrowserPopState env rawPath = do
             if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
                 then do
                     syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                    modify $ \ s -> s
-                        { pendingNavigation  = Just (NavPopStateInvalidShared rawPath)
-                        , shortcutsModalOpen = False
-                        , versionInfo        = closeVersionInfoIfIdle s.versionInfo
-                        , backupZip          = closeBackupZipIfIdle s.backupZip
+                    modify $ \ s -> (closeSettingsModalStateIfIdle s)
+                        { pendingNavigation = Just (NavPopStateInvalidShared rawPath)
+                        , backupZip         = closeBackupZipIfIdle s.backupZip
                         }
                 else do
                     when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
@@ -445,11 +447,9 @@ handleBrowserPopState env rawPath = do
                 else if isJust (currentUserProfile st) && isNothing st.publicShareView && isCurrentDocumentDirty st
                     then do
                         syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                        modify $ \ s -> s
-                            { pendingNavigation  = Just (NavPopStateRoute (RouteShared tok))
-                            , shortcutsModalOpen = False
-                            , versionInfo        = closeVersionInfoIfIdle s.versionInfo
-                            , backupZip          = closeBackupZipIfIdle s.backupZip
+                        modify $ \ s -> (closeSettingsModalStateIfIdle s)
+                            { pendingNavigation = Just (NavPopStateRoute (RouteShared tok))
+                            , backupZip         = closeBackupZipIfIdle s.backupZip
                             }
                     else do
                         when (isJust (currentUserProfile st) && isNothing st.publicShareView) $ do
@@ -461,9 +461,8 @@ handleBrowserPopState env rawPath = do
                 mTargetDoc = case targetRoute of
                     RouteDocument docId -> Just docId
                     _                   -> Nothing
-            modify $ \ s -> s
+            modify $ \ s -> (closeSettingsModalStateIfIdle s)
                 { publicShareView              = Nothing
-                , displaySettingsOpen          = False
                 , routing = s.routing
                     { pendingDeepLinkDocId         = mTargetDoc
                     , suppressInitialDraftAutoOpen = False
@@ -517,18 +516,14 @@ handleBrowserPopState env rawPath = do
                             -- popstate 時点でアドレスバーは既に遷移先へ移動済みのため、確認モーダル表示中は
                             -- 現在編集中の文書 URL へ戻し、キャンセル時・リロード時の整合性を保つ。
                             syncBrowserUrl env HistoryReplace (currentAppRoute st)
-                            modify $ \ s -> s
-                                { pendingNavigation  = Just (NavPopStateRoute targetRoute)
-                                , shortcutsModalOpen = False
-                                , versionInfo        = closeVersionInfoIfIdle s.versionInfo
-                                , backupZip          = closeBackupZipIfIdle s.backupZip
+                            modify $ \ s -> (closeSettingsModalStateIfIdle s)
+                                { pendingNavigation = Just (NavPopStateRoute targetRoute)
+                                , backupZip         = closeBackupZipIfIdle s.backupZip
                                 }
                         else do
-                            modify $ \ s -> s
-                                { routing = s.routing { pendingDeepLinkDocId = Nothing }
-                                , shortcutsModalOpen   = False
-                                , versionInfo          = closeVersionInfoIfIdle s.versionInfo
-                                , backupZip            = closeBackupZipIfIdle s.backupZip
+                            modify $ \ s -> (closeSettingsModalStateIfIdle s)
+                                { routing          = s.routing { pendingDeepLinkDocId = Nothing }
+                                , backupZip        = closeBackupZipIfIdle s.backupZip
                                 }
                             case targetRoute of
                                 RouteHome -> do
@@ -1086,53 +1081,10 @@ handleLoggedOut env seqNo eUnit = do
                     , lastError    = Just (formatApiClientError env.messages err)
                     }
 
--- | 'ToggleAccountSettings' アクションを処理する: アカウント設定モーダルの開閉
+-- | 'ToggleAccountSettings' アクションを処理する: 統合設定モーダル（アカウント・同期タブ）を開閉する
 -- オフライン時 (キャッシュ認証含む) もプロフィール・ローカル表示同期・ローカルキャッシュ閲覧のため開けるようにする。
 handleToggleAccountSettings :: ClientEnv -> Effect () () ClientState ClientAction
-handleToggleAccountSettings env = do
-    st <- get
-    if st.accountSettings.accountModalOpen
-        then
-            unless (isAccountSettingsBusy st.accountSettings) $
-                modify $ \ s -> s
-                    { accountSettings = emptyAccountSettingsState
-                        { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
-                        }
-                    }
-        else case currentUserProfile st of
-            Just userProf
-                | not st.isLoggingOut && not st.versionInfo.isRebuildingCache && not (isSwrPending st) -> do
-                let seqNo :: Int
-                    seqNo = st.authSessionSeq
-
-                    nextFetchSeq :: Int
-                    nextFetchSeq = st.accountSettings.sessionsFetchSeq + 1
-
-                    uid :: UserId
-                    uid = userProf.id
-
-                    canFetchOnline :: Bool
-                    canFetchOnline = isJust (currentAuthSession st) && st.networkStatus == NetworkOnline
-                modify $ \ s -> s
-                    { accountSettings = emptyAccountSettingsState
-                        { accountModalOpen        = True
-                        , accountDisplayNameInput = maybe "" toText userProf.displayName
-                        , isLoadingStorageUsage   = canFetchOnline
-                        , isLoadingSessions       = canFetchOnline
-                        , sessionsFetchSeq        = nextFetchSeq
-                        , isLoadingLocalCache     = True
-                        , trashRetentionDraft     = s.trashRetentionDays
-                        }
-                    , shortcutsModalOpen = False
-                    , versionInfo        = closeVersionInfoIfIdle s.versionInfo
-                    }
-                when canFetchOnline $ do
-                    withAuthedApi env $ \ api -> do
-                        now <- env.getCurrentUtcTime
-                        AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
-                    withAuthedApi env (fmap (AccountSettingsAct . ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
-                io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
-            _ -> pure ()
+handleToggleAccountSettings env = toggleSettingsTab env SettingsTabAccount
 
 -- | 'InputAccountDisplayName' アクションを処理する: アカウント設定の表示名入力変更
 handleInputAccountDisplayName :: Text -> Effect () () ClientState ClientAction
@@ -1222,7 +1174,7 @@ handleInputNewPasswordConfirm raw =
 handleToggleCurrentPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleCurrentPasswordVisibility =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
             then s { accountSettings = s.accountSettings { showCurrentPassword = not s.accountSettings.showCurrentPassword } }
             else s
 
@@ -1230,7 +1182,7 @@ handleToggleCurrentPasswordVisibility =
 handleToggleNewPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleNewPasswordVisibility =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
             then s { accountSettings = s.accountSettings { showNewPassword = not s.accountSettings.showNewPassword } }
             else s
 
@@ -1238,7 +1190,7 @@ handleToggleNewPasswordVisibility =
 handleToggleNewPasswordConfirmVisibility :: Effect () () ClientState ClientAction
 handleToggleNewPasswordConfirmVisibility =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
             then s { accountSettings = s.accountSettings { showNewPasswordConfirm = not s.accountSettings.showNewPasswordConfirm } }
             else s
 
@@ -1327,7 +1279,7 @@ handlePasswordChanged env seqNo eRes =
                                 , showNewPassword         = False
                                 , showNewPasswordConfirm  = False
                                 , panelError              = Nothing
-                                , isLoadingSessions       = s.accountSettings.accountModalOpen && s.networkStatus == NetworkOnline
+                                , isLoadingSessions       = isSettingsTabOpen SettingsTabAccount s && s.networkStatus == NetworkOnline
                                 , sessionsFetchSeq        = s.accountSettings.sessionsFetchSeq + 1
                                 , sessionsError           = Nothing
                                 }
@@ -1335,7 +1287,7 @@ handlePasswordChanged env seqNo eRes =
                             & setAutoDismissNotice env.messages.noticePasswordChanged
                         cacheAuthProfileLocally env newSession.user newSession.sessionExpiresAt
                         stAfterPw <- get
-                        when (stAfterPw.accountSettings.accountModalOpen && stAfterPw.networkStatus == NetworkOnline) $
+                        when (isSettingsTabOpen SettingsTabAccount stAfterPw && stAfterPw.networkStatus == NetworkOnline) $
                             withAuthedApi
                                 env
                                 (fmap (AccountSettingsAct . ActiveSessionsLoaded stAfterPw.authSessionSeq stAfterPw.accountSettings.sessionsFetchSeq) . fetchActiveSessions)
@@ -1405,7 +1357,7 @@ handleRefreshStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshStorageUsage env = do
     st <- get
     case currentUserProfile st of
-        Just userProf | st.accountSettings.accountModalOpen -> do
+        Just userProf | isSettingsTabOpen SettingsTabAccount st -> do
             let seqNo :: Int
                 seqNo = st.authSessionSeq
 
@@ -1441,7 +1393,7 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
         case eRes of
             Left err ->
                 modify $ \ s ->
-                    if s.accountSettings.accountModalOpen
+                    if isSettingsTabOpen SettingsTabAccount s
                         then s
                             { accountSettings = s.accountSettings
                                 { isLoadingStorageUsage = False
@@ -1464,7 +1416,7 @@ handleStorageUsageLoaded env seqNo nowUtc eRes =
 
                         nextAcc :: AccountSettingsState
                         nextAcc
-                            | acc.accountModalOpen = acc
+                            | isSettingsTabOpen SettingsTabAccount s = acc
                                 { isLoadingStorageUsage = False
                                 , storageUsage          = Just usage
                                 , storageUsageError     = Nothing
@@ -1487,7 +1439,7 @@ handleLocalCacheUsageLoaded ::
     -> Effect () () ClientState ClientAction
 handleLocalCacheUsageLoaded seqNo eLocal = do
     st <- get
-    when (seqNo == st.authSessionSeq && st.accountSettings.accountModalOpen) $
+    when (seqNo == st.authSessionSeq && isSettingsTabOpen SettingsTabAccount st) $
         modify $ \ s -> case eLocal of
             Left err -> s
                 { accountSettings = s.accountSettings
@@ -1507,7 +1459,7 @@ handleLocalCacheUsageLoaded seqNo eLocal = do
 handleRequestClearLocalCache :: Effect () () ClientState ClientAction
 handleRequestClearLocalCache =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen
+        if isSettingsTabOpen SettingsTabAccount s
             && not (isAccountSettingsBusy s.accountSettings)
             && not (isSwrPending s)
             && isJust (currentAuthSession s)
@@ -1534,7 +1486,7 @@ handleConfirmClearLocalCache env = do
     st <- get
     case currentUserId st of
         Just uid
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline -> do
@@ -1574,12 +1526,12 @@ handleLocalCacheCleared env seqNo eRes = do
                 , accountSettings      = s.accountSettings
                     { isClearingLocalCache = False
                     , localCacheError      = Nothing
-                    , isLoadingLocalCache  = s.accountSettings.accountModalOpen
+                    , isLoadingLocalCache  = isSettingsTabOpen SettingsTabAccount s
                     }
                 }
                 & setAutoDismissNotice env.messages.accountStorageUi.noticeLocalCacheCleared
             case currentUserId st of
-                Just uid | st.accountSettings.accountModalOpen ->
+                Just uid | isSettingsTabOpen SettingsTabAccount st ->
                     io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
                 _ -> pure ()
 
@@ -1587,7 +1539,7 @@ handleLocalCacheCleared env seqNo eRes = do
 handleSelectTrashRetentionDays :: Maybe Int -> Effect () () ClientState ClientAction
 handleSelectTrashRetentionDays mDays =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
             then s
                 { accountSettings = s.accountSettings
                     { trashRetentionDraft = mDays
@@ -1602,7 +1554,7 @@ handleSubmitTrashRetention env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st)
                 && st.networkStatus == NetworkOnline ->
@@ -1676,7 +1628,7 @@ handleRefreshActiveSessions env = do
     st <- get
     case currentAuthSession st of
         Just _
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not st.accountSettings.isLoadingSessions -> do
                 let seqNo :: Int
@@ -1706,7 +1658,7 @@ handleActiveSessionsLoaded env seqNo fetchSeq eRes =
         case eRes of
             Left err ->
                 modify $ \ s ->
-                    if s.accountSettings.accountModalOpen && s.accountSettings.sessionsFetchSeq == fetchSeq
+                    if isSettingsTabOpen SettingsTabAccount s && s.accountSettings.sessionsFetchSeq == fetchSeq
                         then s
                             { accountSettings = s.accountSettings
                                 { isLoadingSessions = False
@@ -1716,7 +1668,7 @@ handleActiveSessionsLoaded env seqNo fetchSeq eRes =
                         else s
             Right res ->
                 modify $ \ s ->
-                    if s.accountSettings.accountModalOpen && s.accountSettings.sessionsFetchSeq == fetchSeq
+                    if isSettingsTabOpen SettingsTabAccount s && s.accountSettings.sessionsFetchSeq == fetchSeq
                         then s
                             { accountSettings = s.accountSettings
                                 { isLoadingSessions = False
@@ -1733,7 +1685,7 @@ handleRevokeActiveSession env sid = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) -> do
@@ -1781,7 +1733,7 @@ handleActiveSessionRevoked env seqNo sid eRes =
 handleRequestRevokeOtherSessions :: Effect () () ClientState ClientAction
 handleRequestRevokeOtherSessions =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen
+        if isSettingsTabOpen SettingsTabAccount s
             && not (isAccountSettingsBusy s.accountSettings)
             && not (isSwrPending s)
             && isJust (currentAuthSession s)
@@ -1808,7 +1760,7 @@ handleConfirmRevokeOtherSessions env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) -> do
@@ -1867,7 +1819,7 @@ handleInputDeleteAccountPassword raw =
 handleToggleDeleteAccountPasswordVisibility :: Effect () () ClientState ClientAction
 handleToggleDeleteAccountPasswordVisibility =
     modify $ \ s ->
-        if s.accountSettings.accountModalOpen && not (isAccountSettingsBusy s.accountSettings)
+        if isSettingsTabOpen SettingsTabAccount s && not (isAccountSettingsBusy s.accountSettings)
             then s { accountSettings = s.accountSettings { showDeleteAccountPassword = not s.accountSettings.showDeleteAccountPassword } }
             else s
 
@@ -1877,7 +1829,7 @@ handleRequestDeleteAccount env = do
     st <- get
     case currentAuthSession st of
         Just _
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) ->
@@ -1913,7 +1865,7 @@ handleConfirmDeleteAccount env = do
     st <- get
     case currentAuthSession st of
         Just session
-            | st.accountSettings.accountModalOpen
+            | isSettingsTabOpen SettingsTabAccount st
                 && st.networkStatus == NetworkOnline
                 && not (isAccountSettingsBusy st.accountSettings)
                 && not (isSwrPending st) ->

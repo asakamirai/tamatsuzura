@@ -278,6 +278,7 @@ import           TamaTsuzura.Client.State
     , currentUserId
     , MobilePane(..)
     , EditorViewMode(..)
+    , InspectorTab(..)
     , ConflictMergeState(..)
     , MergeSession(..)
     , PendingNavigation(..)
@@ -297,6 +298,7 @@ import           TamaTsuzura.Client.State
     , BulkOrganizeState(..)
     , TemplateModalState(..)
     , BacklinksState(..)
+    , MacroUiState(..)
     , ClientState(..)
     , BulkTrashState(..)
     , WritingStatsState(..)
@@ -377,9 +379,9 @@ import           TamaTsuzura.Client.Update.Core
     , loadRevisionListForDocument
     , requestDocumentBacklinks
     , ensureSidebarWorkspaceLoaded
-    , ensureTagsAndFoldersLoaded
     , ensureFullOfflineStoreLoaded
     , schedulePostOpenIdleHydration
+    , openOrToggleInspectorTab
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -1869,25 +1871,9 @@ handleToggleDraftTagSuggestion env tg = do
             syncLocalDraftMetaForCurrentState env
         _ -> pure ()
 
--- | 'ToggleMetadataPanel' アクションを処理する: 整理メタデータパネルの開閉
--- パネルを開いた際、選択中文書のバックリンクが未取得またはオフラインキャッシュからのオンライン復帰済みであれば最新を取得する (M67 Phase 3)。
+-- | 'ToggleMetadataPanel' アクションを処理する: 共通文書インスペクタの整理・リンクタブを開閉する
 handleToggleMetadataPanel :: ClientEnv -> Effect () () ClientState ClientAction
-handleToggleMetadataPanel env = do
-    stBefore <- get
-    let nextOpen :: Bool
-        nextOpen = not stBefore.metadataPanelOpen
-    modify (\ st -> st { metadataPanelOpen = nextOpen, headerMenuOpen = False, listBottomMenuOpen = False, toolbarMenuOpen = False, openDocRowMenuId = Nothing })
-    when nextOpen $ do
-        ensureTagsAndFoldersLoaded env
-        for_ stBefore.selectedDocument $ \ doc ->
-            let needsFetch :: Bool
-                needsFetch =
-                    stBefore.backlinksState.backlinksDocId /= Just doc.id
-                        || (stBefore.backlinksState.backlinksFromCache
-                                && stBefore.networkStatus == NetworkOnline
-                                && isJust (currentAuthSession stBefore)
-                                && not (isLocalDocumentId doc.id))
-            in  when needsFetch (requestDocumentBacklinks env doc)
+handleToggleMetadataPanel env = openOrToggleInspectorTab env InspectorOrganize True
 
 -- | 'SetEditorViewMode' アクションを処理する: 編集 / 分割 / プレビューモードの切替
 -- プレーンテキスト文書や狭幅ビューポートでの 'ModeSplit' 抑止による一時フォールバックでは記憶値を上書きせず、
@@ -1927,6 +1913,7 @@ handleSetEditorViewMode env mode = do
                     Just doc | shouldPersist -> Set.insert doc.id st.viewModeTouchedDocIds
                     _                        -> st.viewModeTouchedDocIds
                 , searchPanel             = if enteredPreviewWithSearch then st.searchPanel { showReplace = False } else st.searchPanel
+                , macroUiState            = if nextMode == ModePreview then st.macroUiState { macroRepeatError = Nothing } else st.macroUiState
                 , headerMenuOpen          = False
                 , listBottomMenuOpen      = False
                 , toolbarMenuOpen         = False
@@ -2223,7 +2210,7 @@ handleDocumentSaved env seqNo docId eDoc =
                             io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                         when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                             loadRevisionListForDocument env doc.id False
-                        when (stAfter.metadataPanelOpen && fmap (.id) stAfter.selectedDocument == Just doc.id) $
+                        when (stAfter.inspectorTab == Just InspectorOrganize && fmap (.id) stAfter.selectedDocument == Just doc.id) $
                             requestDocumentBacklinks env doc
                         reloadTagsAndFolders env
                         flushDirtyCursorsToServer env

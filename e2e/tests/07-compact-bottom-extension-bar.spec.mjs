@@ -2,12 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   loginViaUi,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -74,32 +77,6 @@ async function measureStatusBar(page) {
       actionsOverflowX,
     };
   });
-}
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 test.describe('MT-40: Compact Editor Bottom Status Bar & Collapsible Extension Quick Bar (M27)', () => {
@@ -174,11 +151,11 @@ test.describe('MT-40: Compact Editor Bottom Status Bar & Collapsible Extension Q
       // 3. Switching to Standard while extQuickBarMode is still Auto expands with >=44px touch targets
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(150);
-      await openDisplaySettingsOnViewport(page);
-      const layoutGroup = page.locator('.tt-display-settings-bar').getByRole('group', { name: 'レイアウト' });
+      const settingsStd = await openSettingsModal(page, 'display');
+      const layoutGroup = settingsStd.getByRole('group', { name: 'レイアウト' });
       await layoutGroup.getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       await expect(page.locator('.tt-statusbar.tt-statusbar-ext-expanded')).toBeVisible({ timeout: 10_000 });
       const standard360 = await measureStatusBar(page);
@@ -189,14 +166,13 @@ test.describe('MT-40: Compact Editor Bottom Status Bar & Collapsible Extension Q
       expect(standard360.height - collapsed360.height).toBeGreaterThanOrEqual(45);
 
       // Switch back to Auto -> automatically returns to 1-row collapsed state
-      await openDisplaySettingsOnViewport(page);
-      await page
-        .locator('.tt-display-settings-bar')
+      const settingsAuto = await openSettingsModal(page, 'display');
+      await settingsAuto
         .getByRole('group', { name: 'レイアウト' })
         .getByRole('button', { name: '自動' })
         .click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-statusbar.tt-statusbar-ext-collapsed')).toBeVisible({ timeout: 10_000 });
 
       // 4. Tap toggle to expand on 360x640 -> 1-row non-wrapping horizontal-scroll strip, execute command, persist
@@ -273,15 +249,13 @@ test.describe('MT-40: Compact Editor Bottom Status Bar & Collapsible Extension Q
         expect(desktopAuto.cmdButtons[0].height).toBeGreaterThanOrEqual(34);
 
         // Manual Compact on 1280px keeps bar expanded while slimming heights
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-        await desktopPage
-          .locator('.tt-display-settings-bar')
+        const desktopSettings = await openSettingsModal(desktopPage, 'display');
+        await desktopSettings
           .getByRole('group', { name: 'レイアウト' })
           .getByRole('button', { name: 'コンパクト' })
           .click();
         await expect(desktopPage.locator('html')).toHaveAttribute('data-layout-density', 'compact');
-        await desktopPage.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-        await desktopPage.locator('.tt-display-settings-bar').waitFor({ state: 'hidden', timeout: 10_000 });
+        await closeSettingsModal(desktopPage);
 
         const desktopCompact = await measureStatusBar(desktopPage);
         expect(desktopCompact).not.toBeNull();
@@ -295,8 +269,9 @@ test.describe('MT-40: Compact Editor Bottom Status Bar & Collapsible Extension Q
         await desktopPage.locator('.tt-statusbar').getByRole('button', { name: '拡張クイックバーを表示' }).click();
         await expect(desktopPage.locator('.tt-statusbar .tt-ext-cmd-btn').first()).toBeVisible();
 
-        // Clean up created document via UI
-        await desktopPage.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+        // Clean up created document via UI (toolbar "..." menu on PC)
+        const desktopMore = await openToolbarMoreMenu(desktopPage);
+        await desktopMore.getByRole('button', { name: 'ゴミ箱へ' }).click();
         await expect(desktopPage.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
         await desktopPage.getByRole('tab', { name: 'ゴミ箱' }).click();
         await desktopPage

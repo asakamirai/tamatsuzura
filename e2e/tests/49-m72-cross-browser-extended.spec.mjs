@@ -2,12 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loadSharedSecondaryUser,
   loginOrRegisterShared,
   loginViaUi,
   makeTestUser,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   registerViaUi,
   saveDocumentViaUi,
   saveSharedSecondaryUser,
@@ -15,23 +18,12 @@ import {
 } from '../helpers/live.mjs';
 
 async function openEditorOverflowAndClick(page, buttonSelector) {
-  const editorToolbar = page.locator('.tt-editor-toolbar');
   const btn = page.locator(buttonSelector);
   if (!(await btn.isVisible().catch(() => false))) {
-    await editorToolbar.getByRole('button', { name: 'その他' }).click();
+    await openToolbarMoreMenu(page);
     await expect(btn).toBeVisible({ timeout: 10_000 });
   }
   await btn.click();
-}
-
-async function openDisplayBar(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return bar;
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示', exact: true }).click();
-  await expect(bar).toBeVisible({ timeout: 10_000 });
-  return bar;
 }
 
 test.describe('MT-102 (Extended): Cross-Browser Isolation, Revisions, Trash, Account, Passcode Share & Themes/i18n', () => {
@@ -131,13 +123,8 @@ test.describe('MT-102 (Extended): Cross-Browser Isolation, Revisions, Trash, Acc
       );
       await saveDocumentViaUi(page);
 
-      const historyBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '履歴', exact: true });
-      if (await historyBtn.isVisible().catch(() => false)) {
-        await historyBtn.click();
-      } else {
-        await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-        await page.locator('.tt-editor-toolbar').getByRole('button', { name: /履歴/ }).click();
-      }
+      const moreMenuHist = await openToolbarMoreMenu(page);
+      await moreMenuHist.getByRole('button', { name: '履歴', exact: true }).click();
       const historyPanel = page.locator('.tt-history-panel');
       await expect(historyPanel).toBeVisible({ timeout: 10_000 });
       await expect(historyPanel.locator('.tt-rev-item')).toHaveCount(2, { timeout: 15_000 });
@@ -167,15 +154,15 @@ test.describe('MT-102 (Extended): Cross-Browser Isolation, Revisions, Trash, Acc
       await expect(page.locator('.cm-content')).toBeVisible({ timeout: 15_000 });
 
       // ------------------------------------------------------------------
-      // 4. Account Settings modal (storage usage + active sessions)
+      // 4. Account Settings tab (storage usage + active sessions)
       // ------------------------------------------------------------------
       await page.locator('.tt-user-pill-btn').click();
-      const accModal = page.locator('.tt-account-modal');
+      const accModal = page.locator('.tt-settings-modal-account');
       await expect(accModal).toBeVisible({ timeout: 10_000 });
       await expect(accModal.locator('.tt-account-storage-section')).toBeVisible({ timeout: 10_000 });
       await expect(accModal.locator('.tt-sessions-list > li').first()).toBeVisible({ timeout: 10_000 });
       await expect(accModal.locator('.tt-sessions-list')).toContainText('現在の端末');
-      await accModal.getByRole('button', { name: '閉じる', exact: true }).click();
+      await closeSettingsModal(page);
       await expect(accModal).toBeHidden({ timeout: 10_000 });
 
       // ------------------------------------------------------------------
@@ -242,19 +229,20 @@ test.describe('MT-102 (Extended): Cross-Browser Isolation, Revisions, Trash, Acc
       // ------------------------------------------------------------------
       // 6. Theme (Sepia / High-Contrast) & i18n (EN -> JA roundtrip)
       // ------------------------------------------------------------------
-      const displayBar = await openDisplayBar(page);
-      await displayBar.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'セピア', exact: true }).click();
+      const displayModal = await openSettingsModal(page, 'display');
+      await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'セピア', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'sepia');
 
-      await displayBar.getByRole('group', { name: '言語' }).getByRole('button', { name: 'English', exact: true }).click();
+      await displayModal.getByRole('group', { name: '言語' }).getByRole('button', { name: 'English', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('lang', 'en');
       await expect(page.locator('.tt-header')).toContainText('Sign out');
 
       // Restore defaults cleanly before closing
-      await displayBar.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Auto', exact: true }).click();
-      await displayBar.getByRole('group', { name: 'Language' }).getByRole('button', { name: 'Auto', exact: true }).click();
+      await displayModal.getByRole('group', { name: 'Theme' }).getByRole('button', { name: 'Auto', exact: true }).click();
+      await displayModal.getByRole('group', { name: 'Language' }).getByRole('button', { name: 'Auto', exact: true }).click();
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'system');
       await expect(page.locator('html')).toHaveAttribute('data-locale', 'auto');
+      await closeSettingsModal(page);
 
       expect(pubErrors.pageErrors, `Public share page errors: ${pubErrors.pageErrors.join('\n')}`).toEqual([]);
       expect(pubErrors.consoleErrors, `Public share console errors: ${pubErrors.consoleErrors.join('\n')}`).toEqual([]);

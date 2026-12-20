@@ -2,10 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getEditorBody,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -65,11 +70,12 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
     await redoBtn.click();
     await page.waitForTimeout(250);
 
-    // Metadata panel (folder & tags) + Save
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+    // Metadata panel (folder & tags inside unified Document Inspector) + Save
+    await openInspectorTab(page, 'organize');
     await page.getByPlaceholder('例: work/notes（空欄でルート）').fill('work/weekly');
     await page.getByPlaceholder('例: メモ, アイデア（カンマ区切り）').fill('議事録, 重要');
     await saveDocumentViaUi(page);
+    await closeInspector(page);
 
     // MT-22: Ctrl+S when clean must not issue unnecessary PUT
     let putCount = 0;
@@ -107,7 +113,8 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
 
     // Switch back to Edit mode & test Search/Replace (MT-4)
     await page.getByRole('tab', { name: '編集' }).click();
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: '検索・置換' }).click();
+    await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 10_000 });
+    await page.locator('.tt-editor-toolbar .tt-toolbar-search-btn').click();
     const searchInput = page.getByPlaceholder('検索語を入力');
     await expect(searchInput).toBeVisible();
     await searchInput.fill('重要');
@@ -133,28 +140,27 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
     await expect(listSearch).toHaveValue('');
 
     // MT-13 & MT-21: Display settings (dark mode + theme-color + font size persistence)
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await page.locator('.tt-display-settings-bar').getByRole('button', { name: 'ダーク' }).click();
-    await page.locator('.tt-display-settings-bar').getByRole('button', { name: '大' }).click();
+    const displayModal = await openSettingsModal(page, 'display');
+    await displayModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ダーク', exact: true }).click();
+    await displayModal.getByRole('group', { name: '文字サイズ' }).getByRole('button', { name: '大', exact: true }).click();
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#181f29');
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.locator('.tt-shell').waitFor({ state: 'visible', timeout: 30_000 });
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#181f29');
 
     // Reset theme & font size back to defaults so M54 server-synced prefs do not leak across specs
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await page.locator('.tt-display-settings-bar').getByRole('button', { name: 'ライト' }).click();
+    const resetModal = await openSettingsModal(page, 'display');
+    await resetModal.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ライト', exact: true }).click();
     await expect(page.locator('meta[name="theme-color"]')).toHaveAttribute('content', '#1f5f99');
-    await page
-      .locator('.tt-display-settings-bar')
-      .getByLabel('文字サイズ', { exact: true })
+    await resetModal
+      .getByRole('group', { name: '文字サイズ' })
       .getByRole('button', { name: '標準', exact: true })
       .click();
-    await page
-      .locator('.tt-display-settings-bar')
-      .getByLabel('テーマ', { exact: true })
+    await resetModal
+      .getByRole('group', { name: 'テーマ' })
       .getByRole('button', { name: '自動', exact: true })
       .click();
+    await closeSettingsModal(page);
     await page.waitForTimeout(250);
 
     // MT-21 & MT-35: Narrow mobile viewport checks (ModeSplit fallback, overflow menu, tag/sort filter selects no horizontal overflow)
@@ -197,7 +203,8 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
 
     // MT-30: Unsaved changes trash confirmation modal
     await setEditorBody(page, replacedBody + '\n未保存行');
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+    const trashMore1 = await openToolbarMoreMenu(page);
+    await trashMore1.getByRole('button', { name: 'ゴミ箱へ' }).click();
     await expect(page.locator('.tt-modal-card')).toContainText('未保存の変更があります。ゴミ箱へ移動しますか？');
     await page.locator('.tt-modal-card').getByRole('button', { name: '破棄してゴミ箱へ' }).click();
     await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました');
@@ -211,7 +218,8 @@ test.describe('MT-4 / MT-13 / MT-21 / MT-22 / MT-30 / MT-35 / MT-36: Editor, Mar
 
     await page.getByRole('tab', { name: '文書' }).click();
     await page.locator('.tt-doc-select-btn', { hasText: '議事録テスト' }).click();
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+    const trashMore2 = await openToolbarMoreMenu(page);
+    await trashMore2.getByRole('button', { name: 'ゴミ箱へ' }).click();
     await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました');
     await page.getByRole('tab', { name: 'ゴミ箱' }).click();
     await page.locator('.tt-doc-item', { hasText: '議事録テスト' }).getByRole('button', { name: '完全削除' }).click();

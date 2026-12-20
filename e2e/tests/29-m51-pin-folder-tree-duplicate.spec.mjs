@@ -2,48 +2,25 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
+  closeToolbarMoreMenu,
   getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Duplication (M51)', () => {
@@ -191,17 +168,19 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
         .poll(async () => page.locator('.tt-doc-item .tt-doc-title').allTextContents())
         .toEqual([docRoot.title, docPart1.title, docPart2.title]);
 
-      // 3. Open pinned doc, make dirty edit, toggle unpin from editor toolbar -> dirty body stays untouched!
+      // 3. Open pinned doc, make dirty edit, toggle unpin from editor toolbar "…" menu -> dirty body stays untouched!
       await page.locator('.tt-doc-select-btn', { hasText: docRoot.title }).click();
       await page.locator('.cm-content').waitFor({ state: 'visible' });
       const dirtyBody = '# ルート本文\n未分類の文書内容\n未保存の追記行';
       await setEditorBody(page, dirtyBody);
       await expect(page.locator('.tt-state-unsaved')).toBeVisible();
 
-      const toolbarPinBtn = page.locator('.tt-toolbar-pin-btn');
+      const moreMenuPin = await openToolbarMoreMenu(page);
+      const toolbarPinBtn = moreMenuPin.locator('.tt-toolbar-pin-btn');
       await expect(toolbarPinBtn).toHaveAttribute('aria-pressed', 'true');
       await toolbarPinBtn.click();
-      await expect(toolbarPinBtn).toHaveAttribute('aria-pressed', 'false');
+      await expect(page.locator('.tt-toolbar-pin-btn')).toHaveAttribute('aria-pressed', 'false');
+      await closeToolbarMoreMenu(page);
       expect(await getEditorBody(page)).toBe(dirtyBody);
       await expect(page.locator('.tt-state-unsaved')).toBeVisible();
 
@@ -211,11 +190,12 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       await palInput.fill('ピン留め');
       await expect(page.locator('#tt-palette-opt-0')).toContainText('現在の文書をピン留め／解除');
       await page.keyboard.press('Enter');
-      await expect(toolbarPinBtn).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('.tt-toolbar-pin-btn')).toHaveAttribute('aria-pressed', 'true');
       expect(await getEditorBody(page)).toBe(dirtyBody);
 
       // 4. Document Duplication with unsaved-edit confirmation guard (discard -> duplicate)
-      await page.locator('.tt-toolbar-dup-btn').click();
+      const moreMenuDup = await openToolbarMoreMenu(page);
+      await moreMenuDup.locator('.tt-toolbar-dup-btn').click();
       await expect(page.locator('.tt-modal-card')).toContainText('未保存の変更があります');
       await page.locator('.tt-modal-card').getByRole('button', { name: '変更を破棄して移動' }).click();
       await expect(page.locator('.tt-toast')).toContainText('文書を複製しました');
@@ -249,7 +229,8 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
       await desktopCtx.setOffline(true);
       await page.evaluate(() => window.dispatchEvent(new Event('offline')));
       await expect(page.locator('.tt-badge-offline')).toBeVisible({ timeout: 10_000 });
-      await page.locator('.tt-toolbar-dup-btn').click();
+      const moreMenuOfflineDup = await openToolbarMoreMenu(page);
+      await moreMenuOfflineDup.locator('.tt-toolbar-dup-btn').click();
       await expect(page.locator('.tt-toast')).toContainText('オフラインのためローカルへ文書を複製しました');
       await expect(page.locator('.tt-title-input')).toHaveValue(`${docPart1.title} のコピー`);
 

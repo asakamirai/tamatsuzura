@@ -146,7 +146,6 @@ import           TamaTsuzura.Client.State
     , SavedSearchState(..)
     , QuickPaletteState(..)
     , setRecentDocIds
-    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( draftFromDocument
@@ -160,6 +159,7 @@ import           TamaTsuzura.Client.State.Helpers
     , filterOfflineSummariesForState
     , isCurrentDocumentDirty
     , isSwrPending
+    , closeSettingsModalStateIfIdle
     , hasBlockingModalOpen
     , clearDirtyFlags
     , setAutoDismissNotice
@@ -939,7 +939,7 @@ discardLocalUnsyncedDocument env docId = do
                 , canUndo             = not wasSelected && s.canUndo
                 , canRedo             = not wasSelected && s.canRedo
                 , revisionHistory     = if wasSelected then resetRevisionHistory s.revisionHistory else s.revisionHistory
-                , extRuntime = s.extRuntime { extensionsPanelOpen = not wasSelected && s.extRuntime.extensionsPanelOpen }
+                , inspectorTab        = if wasSelected then Nothing else s.inspectorTab
                 , restoredDraftDocId  = if s.restoredDraftDocId == Just docId then Nothing else s.restoredDraftDocId
                 , staleDraftPrompt   = case s.staleDraftPrompt of
                     Just sd | sd.docId == docId -> Nothing
@@ -1047,38 +1047,41 @@ executeNavigation env nav = case nav of
         when (nextStatus == StatusTrashed) $
             for_ (currentUserId stNav) $ \ uid ->
                 io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stNav.routing.appBasePath) (Just uid) Nothing)
-        modify $ \ s -> clearDirtyFlags s
-            { filterState          = setFilterStatus nextStatus s.filterState
-            , bulkOrganize         =
-                if s.bulkOrganize.isMutating
-                    then emptyBulkOrganizeState { isMutating = True }
-                    else emptyBulkOrganizeState
-            , openingDocumentId    = Nothing
-            , autoOpeningDraftId   = Nothing
-            , routing = s.routing
-                { openingHistoryMode   = Nothing
-                , openingFromDeepLink  = False
-                , pendingDeepLinkDocId = Nothing
-                }
-            , savedSearch = s.savedSearch { pendingSearchJump    = Nothing }
-            , selectedDocument     = Nothing
-            , draft              = emptyEditorDraft
-            , draftSyncState     = DraftSyncIdle
-            , restoredDraftDocId = Nothing
-            , staleDraftPrompt   = Nothing
-            , editorStats        = emptyEditorStats
-            , canUndo             = False
-            , canRedo             = False
-            , revisionHistory     = resetRevisionHistory s.revisionHistory
-            , extRuntime = s.extRuntime { extensionsPanelOpen = False }
-            , quickPalette = s.quickPalette
-                { commandPaletteOpen  = False
-                , commandPaletteQuery = ""
-                }
-            , exportModalOpen     = False
-            , diffBeforeSave      = closeDiffBeforeSaveState s.diffBeforeSave
-            , mobilePane          = PaneList
-            }
+        modify $ \ s ->
+            let base :: ClientState
+                base = closeSettingsModalStateIfIdle (clearDirtyFlags s)
+            in  base
+                    { filterState          = setFilterStatus nextStatus base.filterState
+                    , bulkOrganize         =
+                        if base.bulkOrganize.isMutating
+                            then emptyBulkOrganizeState { isMutating = True }
+                            else emptyBulkOrganizeState
+                    , openingDocumentId    = Nothing
+                    , autoOpeningDraftId   = Nothing
+                    , routing = base.routing
+                        { openingHistoryMode   = Nothing
+                        , openingFromDeepLink  = False
+                        , pendingDeepLinkDocId = Nothing
+                        }
+                    , savedSearch = base.savedSearch { pendingSearchJump = Nothing }
+                    , selectedDocument     = Nothing
+                    , draft                = emptyEditorDraft
+                    , draftSyncState       = DraftSyncIdle
+                    , restoredDraftDocId   = Nothing
+                    , staleDraftPrompt     = Nothing
+                    , editorStats          = emptyEditorStats
+                    , canUndo              = False
+                    , canRedo              = False
+                    , revisionHistory      = resetRevisionHistory base.revisionHistory
+                    , inspectorTab         = Nothing
+                    , quickPalette = base.quickPalette
+                        { commandPaletteOpen  = False
+                        , commandPaletteQuery = ""
+                        }
+                    , exportModalOpen      = False
+                    , diffBeforeSave       = closeDiffBeforeSaveState base.diffBeforeSave
+                    , mobilePane           = PaneList
+                    }
             & clearAutoDismissNotice
         resetEditorForDocumentLeave env
         syncBrowserUrl env HistoryPush RouteHome

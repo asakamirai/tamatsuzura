@@ -142,6 +142,7 @@ import           TamaTsuzura.Client.State
     , currentAuthSession
     , currentUserProfile
     , currentUserId
+    , InspectorTab(..)
     , BulkOrganizeState(..)
     , PendingNavigation(..)
     , FilterState(..)
@@ -160,13 +161,13 @@ import           TamaTsuzura.Client.State
     , WritingStatsState(..)
     , RoutingState(..)
     , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
     ( buildDiffBeforeSaveState
     , computeRevisionDraftDiff
     , isCurrentDocumentDirty
     , isSwrPending
+    , isSettingsModalBusy
     , validateEditorDraft
     , validateRevisionMetaInputs
     , hasBlockingModalOpen
@@ -184,6 +185,7 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorFromCurrentState
     , loadRevisionListForDocument
     , requestDocumentBacklinks
+    , closeSettingsModalIfIdle
     )
 
 -- | 'ToggleRevisionHistory' アクションを処理する: リビジョン履歴パネルの開閉
@@ -199,10 +201,11 @@ handleToggleRevisionHistory env = do
                     then modify $ \ s -> s
                         { revisionHistory = resetRevisionHistory s.revisionHistory
                         }
-                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not (isSwrPending st)) $ do
+                    else when (isJust (currentAuthSession st) && st.networkStatus == NetworkOnline && not (isSwrPending st) && not (isSettingsModalBusy st)) $ do
+                        closeSettingsModalIfIdle
                         modify $ \ s -> s
-                            { extRuntime = s.extRuntime { extensionsPanelOpen = False }
-                            , revisionHistory     = (resetRevisionHistory s.revisionHistory)
+                            { inspectorTab    = Nothing
+                            , revisionHistory = (resetRevisionHistory s.revisionHistory)
                                 { isHistoryOpen = True
                                 , documentId    = Just doc.id
                                 }
@@ -422,7 +425,7 @@ handleOpenDiffBeforeSaveModal = do
                             { commandPaletteOpen  = False
                             , commandPaletteQuery = ""
                             }
-                        , shortcutsModalOpen  = False
+                        , settingsModalTab    = Nothing
                         , exportModalOpen     = False
                         , headerMenuOpen      = False
                         , listBottomMenuOpen  = False
@@ -1010,7 +1013,7 @@ handleRevisionRestored env seqNo docId eDoc =
                         syncEditorFromCurrentState env True
                         when (stAfter.revisionHistory.isHistoryOpen && stAfter.revisionHistory.documentId == Just doc.id) $
                             loadRevisionListForDocument env doc.id False
-                        when stAfter.metadataPanelOpen $
+                        when (stAfter.inspectorTab == Just InspectorOrganize) $
                             requestDocumentBacklinks env doc
                 Left _ -> pure ()
 

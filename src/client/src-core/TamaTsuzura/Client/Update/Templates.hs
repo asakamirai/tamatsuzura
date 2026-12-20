@@ -116,7 +116,7 @@ handleTemplateAction env act = case act of
                     , paletteActiveIndex  = 0
                     }
                 , exportModalOpen     = False
-                , shortcutsModalOpen  = False
+                , settingsModalTab    = Nothing
                 , headerMenuOpen      = False
                 , listBottomMenuOpen  = False
                 , toolbarMenuOpen     = False

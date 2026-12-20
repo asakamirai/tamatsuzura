@@ -1121,7 +1121,7 @@ handleTabEventReceived env ev = do
                         , editorViewMode           = if shouldClearLocalSelected then ModeEdit else s.editorViewMode
                         , splitFallbackSuppressed  = not shouldClearLocalSelected && s.splitFallbackSuppressed
                         , editorStats              = if shouldClearLocalSelected then emptyEditorStats else s.editorStats
-                        , extRuntime = s.extRuntime { extensionsPanelOpen      = not shouldClearLocalSelected && s.extRuntime.extensionsPanelOpen }
+                        , inspectorTab             = if shouldClearLocalSelected then Nothing else s.inspectorTab
                         , mobilePane               = if shouldClearLocalSelected then PaneList else s.mobilePane
                         }
                         & (if matchSelected then setStickyNotice env.messages.noticeOtherTabDeleted else id)
@@ -1232,10 +1232,9 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                         , docViewModes           = Map.delete docId s.docViewModes
                         , viewModeTouchedDocIds  = Set.delete docId s.viewModeTouchedDocIds
                         , writingStats = s.writingStats { writingGoals           = Map.delete docId s.writingStats.writingGoals }
+                        , inspectorTab = Nothing
                         , extRuntime = s.extRuntime
-                            { extensionsPanelOpen = False
-                            , lintDiagnostics     = []
-                            , lintPanelOpen       = False
+                            { lintDiagnostics     = []
                             , extParamPrompt      = Nothing
                             }
                         , mobilePane          = PaneList
@@ -2479,7 +2478,7 @@ handleOpenDraftCenter env = do
                 { commandPaletteOpen      = False
                 , commandPaletteQuery     = ""
                 }
-            , shortcutsModalOpen      = False
+            , settingsModalTab        = Nothing
             , exportModalOpen         = False
             , headerMenuOpen          = False
             , listBottomMenuOpen      = False

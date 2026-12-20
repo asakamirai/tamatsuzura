@@ -7,6 +7,7 @@ import {
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -113,7 +114,8 @@ test.describe('MT-70: Browser Tab Title Synchronization with Open Document Title
       // 7. Soft deleting selected Document B reverts to "TamaTsuzura"; viewing it in trash shows saved title without "*"
       await page.locator('.tt-doc-select-btn', { hasText: titleB }).click();
       await expect(page).toHaveTitle(`${titleB} - TamaTsuzura`, { timeout: 15_000 });
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+      const overflowPanel = await openToolbarMoreMenu(page);
+      await overflowPanel.getByRole('button', { name: 'ゴミ箱へ' }).click();
       await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
       trashedIds.add(idB);
       await expect(page).toHaveTitle('TamaTsuzura', { timeout: 15_000 });

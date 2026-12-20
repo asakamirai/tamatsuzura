@@ -2,11 +2,14 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
   setEditorBody,
 } from '../helpers/live.mjs';
 
@@ -17,32 +20,6 @@ function escapeRegExp(str) {
 function getBasePathPrefix() {
   const u = new URL(getBaseUrl() + '/');
   return u.pathname.replace(/\/+$/, '');
-}
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 async function measureEditorRects(page) {
@@ -180,7 +157,8 @@ test.describe('MT-51: Floating Toast Notifications & Sticky Classification (M36)
         await expect(stickyToastB).toBeVisible();
 
         // Escape closes open modal first while sticky toast remains visible, then 2nd Escape dismisses toast
-        await tabB.locator('.tt-editor-toolbar').getByRole('button', { name: '出力' }).click();
+        const tabBMore = await openToolbarMoreMenu(tabB);
+        await tabBMore.getByRole('button', { name: 'エクスポート・変換' }).click();
         const exportModal = tabB.locator('.tt-modal-backdrop');
         await expect(exportModal).toBeVisible({ timeout: 5_000 });
         await tabB.keyboard.press('Escape');
@@ -215,11 +193,11 @@ test.describe('MT-51: Floating Toast Notifications & Sticky Classification (M36)
         await mobileRow.tap();
         await expect(mobilePage.locator('.tt-title-input')).toHaveValue('M36 トースト検証文書', { timeout: 10_000 });
 
-        await openDisplaySettingsOnViewport(mobilePage);
-        const toolbarGroup = mobilePage.locator('.tt-display-settings-bar').getByRole('group', { name: '操作バー' });
+        const mobileSettings = await openSettingsModal(mobilePage, 'display');
+        const toolbarGroup = mobileSettings.getByRole('group', { name: '操作バー' });
         await expect(toolbarGroup).toBeVisible({ timeout: 10_000 });
         await toolbarGroup.getByRole('button', { name: '下部（右手）' }).click();
-        await closeDisplaySettingsOnViewport(mobilePage);
+        await closeSettingsModal(mobilePage);
         await expect(mobilePage.locator('html')).toHaveAttribute('data-mobile-toolbar', 'bottom-right');
         await expect(mobilePage.locator('.tt-editor-bottom-dock')).toBeVisible({ timeout: 10_000 });
 

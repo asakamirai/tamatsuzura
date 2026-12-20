@@ -172,6 +172,7 @@ import           TamaTsuzura.Client.Macro
     , maxMacroRepeatCount
     , moveMacroStep
     , renameMacroSlot
+    , resolveEffectiveRepeatSlotId
     , sanitizeMacroStore
     , saveMacroAsNewSlot
     , setActiveMacroSlot
@@ -194,7 +195,6 @@ import           TamaTsuzura.Client.OfflineSync
     , OfflineStore(..)
     , PreviewWritingDirection(..)
     , TabSyncEvent(..)
-    , ThemeMode(..)
     , UiLocale(..)
     , UserExtensionPrefs(..)
     , applySyncedDisplaySettings
@@ -333,6 +333,8 @@ import           TamaTsuzura.Client.State
     , EditorViewMode(..)
     , EditorDraft(..)
     , SearchPanelState(..)
+    , SettingsTab(..)
+    , InspectorTab(..)
     , RevisionHistoryState(..)
     , resetRevisionHistory
     , PrefsSyncStatus(..)
@@ -347,7 +349,6 @@ import           TamaTsuzura.Client.State
     , ShareAction(..)
     , ClientState(..)
     , PreviewCacheState(..)
-    , OutlineState(..)
     , WritingStatsState(..)
     , setWritingGoals
     , PrefsSyncState(..)
@@ -377,7 +378,6 @@ import           TamaTsuzura.Client.State.Helpers
     , syncPreviewSearchStatus
     , stepPreviewSearchMatch
     , syncWritingStatsCache
-    , canToggleOutlinePanel
     , canToggleZenMode
     , toggleZenModeState
     , isEditorPaneVisible
@@ -385,6 +385,9 @@ import           TamaTsuzura.Client.State.Helpers
     , shouldAutoFocusModalInput
     , hasBlockingModalOpen
     , isSwrPending
+    , isSettingsModalBusy
+    , closeSettingsModalStateIfIdle
+    , isSettingsTabOpen
     , setSearchQueryText
     , setSearchReplaceText
     , toggleSearchCase
@@ -405,6 +408,8 @@ import           TamaTsuzura.Client.Update.Core
     , ensureDocumentsListLoaded
     , ensureTemplatesLoaded
     , ensureFullOfflineStoreLoaded
+    , toggleSettingsTab
+    , openOrToggleInspectorTab
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( persistCurrentUserPrefs
@@ -559,7 +564,7 @@ handleEditorEventReceived dispatch env evt = case evt of
         when isEligible (dispatch.runActionCore (RunExtensionCommand extId cmdId))
     EvtShortcutKeyRecorded rawChord -> do
         st <- get
-        case (st.shortcutsModalOpen, st.shortcutEditor.reverseLookupActive, st.shortcutEditor.recordingTarget) of
+        case (isSettingsTabOpen SettingsTabShortcuts st, st.shortcutEditor.reverseLookupActive, st.shortcutEditor.recordingTarget) of
             (True, True, _) -> do
                 io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                 case parseKeyChord rawChord of
@@ -651,7 +656,7 @@ handleEditorEventReceived dispatch env evt = case evt of
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
     EvtShortcutRecordUnsupported rawKey -> do
         st <- get
-        when (st.shortcutsModalOpen && (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive)) $
+        when (isSettingsTabOpen SettingsTabShortcuts st && (isJust st.shortcutEditor.recordingTarget || st.shortcutEditor.reverseLookupActive)) $
             modify $ \ s -> s
                 { shortcutEditor = s.shortcutEditor
                     { recordingTarget     = Nothing
@@ -678,7 +683,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                 when (isJust st.selectedDocument
                         && isEditorPaneVisible st
                         && not st.revisionHistory.isHistoryOpen
-                        && not st.extRuntime.extensionsPanelOpen) $ do
+                        && isNothing st.settingsModalTab) $ do
                     let isNarrow :: Bool
                         isNarrow = st.isNarrowViewport || st.isCompactViewport
 
@@ -717,39 +722,12 @@ handleEditorEventReceived dispatch env evt = case evt of
                     when leftPreviewWithSearch (dispatchCurrentSearch env)
                     when shouldRestoreFocus (io_ (env.sendEditorCmd CmdFocus))
             ScToggleOutline ->
-                when (canToggleOutlinePanel st) $
-                    let nextOpen :: Bool
-                        nextOpen = not st.outline.outlinePanelOpen
-                    in  modify (\ s -> s
-                            { outline = s.outline
-                                { outlinePanelOpen        = nextOpen
-                                , hasCachedOutline        = nextOpen && s.outline.hasCachedOutline
-                                , cachedOutlineSource     = if nextOpen then s.outline.cachedOutlineSource else ""
-                                , cachedOutlineHeadings   = if nextOpen then s.outline.cachedOutlineHeadings else []
-                                , cachedOutlineCharCounts = if nextOpen then s.outline.cachedOutlineCharCounts else []
-                                }
-                            , headerMenuOpen          = False
-                            , listBottomMenuOpen      = False
-                            , toolbarMenuOpen         = False
-                            })
+                openOrToggleInspectorTab env InspectorOutline True
             ScToggleZenMode ->
                 when (canToggleZenMode st) $
                     modify toggleZenModeState
             ScShortcutsHelp ->
-                let opening :: Bool
-                    opening = not st.shortcutsModalOpen
-                in  when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $
-                        modify $ \ s -> s
-                            { shortcutsModalOpen  = opening
-                            , quickPalette = s.quickPalette
-                                { commandPaletteOpen  = not opening && s.quickPalette.commandPaletteOpen
-                                , commandPaletteQuery = if opening then "" else s.quickPalette.commandPaletteQuery
-                                }
-                            , exportModalOpen     = not opening && s.exportModalOpen
-                            , headerMenuOpen      = False
-                            , listBottomMenuOpen  = False
-                            , toolbarMenuOpen     = False
-                            }
+                toggleSettingsTab env SettingsTabShortcuts
             ScMacroToggleRecord ->
                 dispatch.runActionCore (MacroAct ToggleMacroRecording)
             ScMacroPlayOnce ->
@@ -1068,20 +1046,22 @@ handleOpenGoToLinePalette :: ClientEnv -> Effect () () ClientState ClientAction
 handleOpenGoToLinePalette env = do
     st <- get
     when (isJust (currentUserProfile st) && isNothing st.publicShareView && isJust st.selectedDocument && not (hasBlockingModalOpen st)) $ do
-        modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
-                { commandPaletteOpen  = True
-                , paletteMode         = PaletteModeQuickSwitcher
-                , commandPaletteQuery = ":"
-                , paletteActiveIndex  = 0
-                }
-            , exportModalOpen     = False
-            , shortcutsModalOpen  = False
-            , headerMenuOpen      = False
-            , listBottomMenuOpen  = False
-            , toolbarMenuOpen     = False
-            , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
-            }
+        modify $ \ s ->
+            let base :: ClientState
+                base = closeSettingsModalStateIfIdle (resetQuickSwitcherSearchState s)
+            in  base
+                    { quickPalette = base.quickPalette
+                        { commandPaletteOpen  = True
+                        , paletteMode         = PaletteModeQuickSwitcher
+                        , commandPaletteQuery = ":"
+                        , paletteActiveIndex  = 0
+                        }
+                    , exportModalOpen     = False
+                    , headerMenuOpen      = False
+                    , listBottomMenuOpen  = False
+                    , toolbarMenuOpen     = False
+                    , writingStats = base.writingStats { statsPopoverOpen    = False }
+                    }
         when (shouldAutoFocusModalInput st) $
             io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
 
@@ -1090,16 +1070,18 @@ handleSetPaletteMode :: ClientEnv -> PaletteMode -> Effect () () ClientState Cli
 handleSetPaletteMode env nextMode = do
     st <- get
     when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $ do
-        modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
-                { commandPaletteOpen  = True
-                , paletteMode         = nextMode
-                , commandPaletteQuery = ""
-                , paletteActiveIndex  = 0
-                }
-            , exportModalOpen     = False
-            , shortcutsModalOpen  = False
-            }
+        modify $ \ s ->
+            let base :: ClientState
+                base = closeSettingsModalStateIfIdle (resetQuickSwitcherSearchState s)
+            in  base
+                    { quickPalette = base.quickPalette
+                        { commandPaletteOpen  = True
+                        , paletteMode         = nextMode
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        }
+                    , exportModalOpen     = False
+                    }
         when (nextMode == PaletteModeQuickSwitcher) $ do
             triggerQuickSwitcherFetch env ""
             when (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st)) $
@@ -1231,7 +1213,6 @@ handleJumpToLineNumber env rawLine = do
                         }
                     , mobilePane          = PaneEditor
                     , revisionHistory     = resetRevisionHistory s.revisionHistory
-                    , extRuntime = (resetQuickSwitcherSearchState s).extRuntime { extensionsPanelOpen = False }
                     , editorStats         = s.editorStats { cursorLine = targetLine, cursorCol = 1 }
                     }
             in  if isPreviewVisible
@@ -1464,14 +1445,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                     AppCmdToggleDesktopSidebar ->
                         dispatch.runAction ToggleDesktopSidebar
                     AppCmdCycleTheme ->
-                        let nextTheme :: ThemeMode
-                            nextTheme = case st.displaySettings.synced.theme of
-                                ThemeSystem       -> ThemeLight
-                                ThemeLight        -> ThemeDark
-                                ThemeDark         -> ThemeSepia
-                                ThemeSepia        -> ThemeHighContrast
-                                ThemeHighContrast -> ThemeSystem
-                        in  dispatch.runAction (SetThemeMode nextTheme)
+                        dispatch.runAction CycleThemeMode
                     AppCmdCycleLocale ->
                         let nextLocale :: UiLocale
                             nextLocale = case st.displaySettings.synced.locale of
@@ -1559,24 +1533,9 @@ handleExecutePaletteMacroSlot dispatch targetSlotId = do
             }
         dispatch.runAction (MacroAct (PlayMacroSlotOnce targetSlotId))
 
--- | 'ToggleExtensionsPanel' アクションを処理する: 拡張機能管理パネルの開閉
-handleToggleExtensionsPanel :: Effect () () ClientState ClientAction
-handleToggleExtensionsPanel = do
-    st <- get
-    when (isJust (currentUserProfile st)) $
-        if st.extRuntime.extensionsPanelOpen
-            then modify $ \ s -> s
-                { extRuntime = s.extRuntime { extensionsPanelOpen = False }
-                , mobilePane          = if isNothing s.selectedDocument then PaneList else s.mobilePane
-                }
-            else modify $ \ s -> s
-                { extRuntime = s.extRuntime { extensionsPanelOpen = True }
-                , headerMenuOpen      = False
-                , listBottomMenuOpen  = False
-                , toolbarMenuOpen     = False
-                , revisionHistory     = resetRevisionHistory s.revisionHistory
-                , mobilePane          = PaneEditor
-                }
+-- | 'ToggleExtensionsPanel' アクションを処理する: 統合設定モーダル（拡張機能タブ）を開閉する (M78 RF-UI-01)
+handleToggleExtensionsPanel :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleExtensionsPanel env = toggleSettingsTab env SettingsTabExtensions
 
 -- | 'ToggleExtensionEnabled' アクションを処理する: 指定した拡張機能の有効・無効を切り替える
 handleToggleExtensionEnabled :: ClientEnv -> ExtensionId -> Effect () () ClientState ClientAction
@@ -1780,20 +1739,24 @@ handleOpenExtensionParamPrompt env extId cmdId = do
                                     { lastError    = Just env.messages.errExtensionUnsupportedFmt
                                     , statusNotice = Nothing
                                     }
-                                else modify $ \ s -> s
-                                    { quickPalette = s.quickPalette
-                                        { commandPaletteOpen  = False
-                                        , commandPaletteQuery = ""
-                                        }
-                                    , extRuntime = s.extRuntime
-                                        { extParamPrompt      = Just ExtensionParamPromptState
-                                        { promptExtId  = extId
-                                        , promptCmdId  = cmdId
-                                        , promptValues = buildInitialPromptValues extId cmdId cmdInfo s
-                                        }
-                                        }
-                                    , lastError           = Nothing
-                                    }
+                                else unless (isSettingsModalBusy st) $
+                                    modify $ \ s ->
+                                        let base :: ClientState
+                                            base = closeSettingsModalStateIfIdle s
+                                        in  base
+                                                { quickPalette = base.quickPalette
+                                                    { commandPaletteOpen  = False
+                                                    , commandPaletteQuery = ""
+                                                    }
+                                                , extRuntime = base.extRuntime
+                                                    { extParamPrompt = Just ExtensionParamPromptState
+                                                        { promptExtId  = extId
+                                                        , promptCmdId  = cmdId
+                                                        , promptValues = buildInitialPromptValues extId cmdId cmdInfo base
+                                                        }
+                                                    }
+                                                , lastError = Nothing
+                                                }
                         _ -> executeExtensionCommandNow env extId cmdId Nothing
         _ -> pure ()
 
@@ -1853,27 +1816,17 @@ handleCancelExtensionParamPrompt :: Effect () () ClientState ClientAction
 handleCancelExtensionParamPrompt =
     modify (\ s -> s { extRuntime = s.extRuntime { extParamPrompt = Nothing } })
 
--- | 'ToggleLintPanel' アクションを処理する: 校正・診断結果パネルの開閉を切り替える (M69 Phase 2)。
-handleToggleLintPanel :: Effect () () ClientState ClientAction
-handleToggleLintPanel =
-    modify $ \ s ->
-        let nextOpen :: Bool
-            nextOpen = not s.extRuntime.lintPanelOpen
-        in  s
-                { extRuntime = s.extRuntime
-                    { lintPanelOpen       = nextOpen
-                    , extensionsPanelOpen = not nextOpen && s.extRuntime.extensionsPanelOpen
-                    }
-                , revisionHistory     = if nextOpen then resetRevisionHistory s.revisionHistory else s.revisionHistory
-                }
+-- | 'ToggleLintPanel' アクションを処理する: 文書インスペクタの校正タブを開閉する (M69 / M78 RF-UI-03)。
+handleToggleLintPanel :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleLintPanel env = openOrToggleInspectorTab env InspectorDiagnostics True
 
 -- | 'ClearLintDiagnostics' アクションを処理する: 校正・診断結果とエディタ波線をクリアする (M69 Phase 2)。
 handleClearLintDiagnostics :: ClientEnv -> Effect () () ClientState ClientAction
 handleClearLintDiagnostics env = do
     modify $ \ s -> s
-        { extRuntime = s.extRuntime
+        { inspectorTab = if s.inspectorTab == Just InspectorDiagnostics then Nothing else s.inspectorTab
+        , extRuntime   = s.extRuntime
             { lintDiagnostics = []
-            , lintPanelOpen   = False
             }
         }
     io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
@@ -1898,7 +1851,6 @@ handleJumpToDiagnostic env idx = do
             modify $ \ s -> s
                 { mobilePane          = PaneEditor
                 , editorViewMode      = nextMode
-                , extRuntime = s.extRuntime { extensionsPanelOpen = False }
                 , revisionHistory     = resetRevisionHistory s.revisionHistory
                 , editorStats         = s.editorStats
                     { cursorLine     = diag.range.line
@@ -1978,7 +1930,7 @@ refreshDiagnosticsAfterQuickFix env = do
             | Set.member extId stNow.extRuntime.enabledExtensions ->
                 case applyExtensionCommandFull env.extensions extId cmdId Nothing stNow of
                     Right res -> do
-                        modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = res.diagnostics, lintPanelOpen = True } })
+                        modify (\ s -> s { inspectorTab = Just InspectorDiagnostics, lastInspectorTab = InspectorDiagnostics, extRuntime = s.extRuntime { lintDiagnostics = res.diagnostics } })
                         io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale res.diagnostics))
                     Left _ -> do
                         modify (\ s -> s { extRuntime = s.extRuntime { lintDiagnostics = [] } })
@@ -2296,13 +2248,23 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                                     { commandPaletteOpen  = False
                                     , commandPaletteQuery = ""
                                     }
+                                , settingsModalTab =
+                                    if isDiagResult && res.nextState.settingsModalTab == Just SettingsTabExtensions
+                                        then Nothing
+                                        else res.nextState.settingsModalTab
+                                , inspectorTab =
+                                    if isDiagResult
+                                        then Just InspectorDiagnostics
+                                        else res.nextState.inspectorTab
+                                , lastInspectorTab =
+                                    if isDiagResult
+                                        then InspectorDiagnostics
+                                        else res.nextState.lastInspectorTab
                                 , extRuntime = res.nextState.extRuntime
-                                    { extensionsPanelOpen = not isDiagResult && res.nextState.extRuntime.extensionsPanelOpen
-                                    , lintDiagnostics     =
+                                    { lintDiagnostics     =
                                     if isDiagResult
                                         then res.diagnostics
                                         else if shouldClearStaleDiags then [] else st.extRuntime.lintDiagnostics
-                                    , lintPanelOpen       = isDiagResult || st.extRuntime.lintPanelOpen
                                     , lastLintCommand     =
                                     if isDiagResult
                                         then Just (extId, cmdId)
@@ -2353,8 +2315,7 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                 && isNothing st.savingDocument
                 && isNothing st.mutatingDocumentId
                 && isNothing st.restoringRevisionDoc
-                && not st.revisionHistory.isHistoryOpen
-                && not st.extRuntime.extensionsPanelOpen ->
+                && not st.revisionHistory.isHistoryOpen ->
                 case toggleTaskListAtLine sourceLine (toText st.draft.body) of
                     Nothing -> pure ()
                     Just nextBody -> do
@@ -2590,28 +2551,35 @@ handleOpenMacroRepeatModal env mSlotId = do
                     { commandPaletteOpen  = False
                     , commandPaletteQuery = ""
                     }
-                , shortcutsModalOpen  = False
+                , settingsModalTab    = Nothing
                 , exportModalOpen     = False
                 , macroUiState        = s.macroUiState
-                    { macroRepeatModalOpen  = True
-                    , macroManagerModalOpen = False
-                    , macroRepeatSlotId     = slotToUse
-                    , macroRepeatCountInput = Txt.pack (show s.macroStore.lastRepeatCount)
-                    , macroRepeatUntilEnd   = s.macroStore.lastRepeatUntilEnd
-                    , macroRepeatError      = Nothing
+                    { macroManagerModalOpen    = True
+                    , macroRepeatSlotId        = slotToUse
+                    , macroRepeatCountInput    = Txt.pack (show s.macroStore.lastRepeatCount)
+                    , macroRepeatUntilEnd      = s.macroStore.lastRepeatUntilEnd
+                    , macroRepeatError         = Nothing
+                    , macroRenamingSlotId      = Nothing
+                    , macroRenameInput         = ""
+                    , macroConfirmDeleteSlotId = Nothing
+                    , macroManagerError        = Nothing
                     }
                 }
             when (shouldAutoFocusModalInput st) $
                 io_ (env.sendEditorCmd CmdFocusMacroRepeatInput)
 
--- | 'CloseMacroRepeatModal' アクションを処理する: 回数指定 / 末尾まで再生モーダルを閉じる
+-- | 'CloseMacroRepeatModal' アクションを処理する: 統合マクロ管理モーダルを閉じる
 handleCloseMacroRepeatModal :: ClientEnv -> Effect () () ClientState ClientAction
 handleCloseMacroRepeatModal env = do
     st <- get
     modify $ \ s -> s
         { macroUiState = s.macroUiState
-            { macroRepeatModalOpen = False
-            , macroRepeatError     = Nothing
+            { macroManagerModalOpen    = False
+            , macroRepeatError         = Nothing
+            , macroRenamingSlotId      = Nothing
+            , macroRenameInput         = ""
+            , macroConfirmDeleteSlotId = Nothing
+            , macroManagerError        = Nothing
             }
         }
     when (shouldAutoFocusModalInput st) $
@@ -2653,6 +2621,8 @@ handleExecuteMacroRepeat env = do
     st <- get
     let ui :: MacroUiMessages
         ui = env.messages.macroUi
+        targetSlotId :: MacroSlotId
+        targetSlotId = resolveEffectiveRepeatSlotId st.macroUiState.macroRepeatSlotId st.macroStore
         mParsedCount :: Maybe Int
         mParsedCount = case readMaybe (Txt.unpack (Txt.strip st.macroUiState.macroRepeatCountInput)) of
             Just n | n >= 1 && n <= maxMacroRepeatCount -> Just n
@@ -2665,12 +2635,13 @@ handleExecuteMacroRepeat env = do
                 { macroStore           = updateLastRepeatPrefs savedCount True s.macroStore
                 , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                 , macroUiState         = s.macroUiState
-                    { macroRepeatModalOpen = False
-                    , macroRepeatError     = Nothing
+                    { macroManagerModalOpen = False
+                    , macroRepeatSlotId     = targetSlotId
+                    , macroRepeatError      = Nothing
                     }
                 }
             persistCurrentUserPrefs env
-            startMacroReplayForSlot env st.macroUiState.macroRepeatSlotId MacroPlayUntilEnd
+            startMacroReplayForSlot env targetSlotId MacroPlayUntilEnd
         else case mParsedCount of
             Nothing ->
                 modify $ \ s -> s
@@ -2683,33 +2654,46 @@ handleExecuteMacroRepeat env = do
                     { macroStore           = updateLastRepeatPrefs cnt False s.macroStore
                     , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
                     , macroUiState         = s.macroUiState
-                        { macroRepeatModalOpen = False
-                        , macroRepeatError     = Nothing
+                        { macroManagerModalOpen = False
+                        , macroRepeatSlotId     = targetSlotId
+                        , macroRepeatError      = Nothing
                         }
                     }
                 persistCurrentUserPrefs env
-                startMacroReplayForSlot env st.macroUiState.macroRepeatSlotId (MacroPlayCount cnt)
+                startMacroReplayForSlot env targetSlotId (MacroPlayCount cnt)
 
--- | 'OpenMacroManagerModal' アクションを処理する: マクロ管理・スロット切替モーダルを開く
+-- | 'OpenMacroManagerModal' アクションを処理する: 統合マクロ管理・繰り返し再生モーダルを開く
 handleOpenMacroManagerModal :: Effect () () ClientState ClientAction
 handleOpenMacroManagerModal = do
     st <- get
     when (isJust (currentUserProfile st) && not (hasBlockingModalOpen st)) $
-        modify $ \ s -> s
-            { quickPalette = s.quickPalette
-                { commandPaletteOpen  = False
-                , commandPaletteQuery = ""
+        let slotToUse :: MacroSlotId
+            slotToUse = case findMacroSlot st.macroStore.activeSlotId st.macroStore of
+                Just _  -> st.macroStore.activeSlotId
+                Nothing -> case find (\ sl -> not (null sl.steps)) st.macroStore.slots of
+                    Just firstNonEmpty -> firstNonEmpty.slotId
+                    Nothing            -> case st.macroStore.slots of
+                        (firstSlot : _) -> firstSlot.slotId
+                        []              -> st.macroStore.activeSlotId
+        in  modify $ \ s -> s
+                { quickPalette = s.quickPalette
+                    { commandPaletteOpen  = False
+                    , commandPaletteQuery = ""
+                    }
+                , settingsModalTab = Nothing
+                , exportModalOpen  = False
+                , macroUiState     = s.macroUiState
+                    { macroManagerModalOpen    = True
+                    , macroRepeatSlotId        = slotToUse
+                    , macroRepeatCountInput    = Txt.pack (show s.macroStore.lastRepeatCount)
+                    , macroRepeatUntilEnd      = s.macroStore.lastRepeatUntilEnd
+                    , macroRepeatError         = Nothing
+                    , macroRenamingSlotId      = Nothing
+                    , macroRenameInput         = ""
+                    , macroConfirmDeleteSlotId = Nothing
+                    , macroManagerError        = Nothing
+                    }
                 }
-            , shortcutsModalOpen  = False
-            , exportModalOpen     = False
-            , macroUiState       = s.macroUiState
-                { macroManagerModalOpen    = True
-                , macroRenamingSlotId      = Nothing
-                , macroRenameInput         = ""
-                , macroConfirmDeleteSlotId = Nothing
-                , macroManagerError        = Nothing
-                }
-            }
 
 -- | 'CloseMacroManagerModal' アクションを処理する: マクロ管理・スロット切替モーダルを閉じる
 handleCloseMacroManagerModal :: Effect () () ClientState ClientAction
@@ -2838,21 +2822,27 @@ handleDeleteMacroSlotAct env sid = do
             st.macroUiState.macroRecording && st.macroUiState.macroRecordingSlot == Just sid
     when deletingRecordingSlot $
         io_ (env.sendEditorCmd CmdMacroCancelRecording)
-    modify $ \ s -> setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted s
-        { macroStore           = deleteMacroSlot sid s.macroStore
-        , customShortcuts      = Map.delete (TargetMacroSlot sid) s.customShortcuts
-        , quickPalette = s.quickPalette { recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.quickPalette.recentCmdKeys }
-        , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
-        , macroUiState         = s.macroUiState
-            { macroRecording           = not deletingRecordingSlot && s.macroUiState.macroRecording
-            , macroStepCount           = if deletingRecordingSlot then 0 else s.macroUiState.macroStepCount
-            , macroActiveRecordId      = if deletingRecordingSlot then Nothing else s.macroUiState.macroActiveRecordId
-            , macroRecordingSlot       = if deletingRecordingSlot then Nothing else s.macroUiState.macroRecordingSlot
-            , macroRenamingSlotId      = if s.macroUiState.macroRenamingSlotId == Just sid then Nothing else s.macroUiState.macroRenamingSlotId
-            , macroConfirmDeleteSlotId = if s.macroUiState.macroConfirmDeleteSlotId == Just sid then Nothing else s.macroUiState.macroConfirmDeleteSlotId
-            , macroManagerError        = Nothing
-            }
-        }
+    modify $ \ s ->
+        let nextStore :: MacroStore
+            nextStore = deleteMacroSlot sid s.macroStore
+            nextRepeatSlotId :: MacroSlotId
+            nextRepeatSlotId = resolveEffectiveRepeatSlotId s.macroUiState.macroRepeatSlotId nextStore
+        in  setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted s
+                { macroStore           = nextStore
+                , customShortcuts      = Map.delete (TargetMacroSlot sid) s.customShortcuts
+                , quickPalette = s.quickPalette { recentCmdKeys        = removeMruItem (PalKeyMacroRunSlot sid) s.quickPalette.recentCmdKeys }
+                , prefsSync = s.prefsSync { userPrefsMutationSeq = s.prefsSync.userPrefsMutationSeq + 1 }
+                , macroUiState         = s.macroUiState
+                    { macroRecording           = not deletingRecordingSlot && s.macroUiState.macroRecording
+                    , macroStepCount           = if deletingRecordingSlot then 0 else s.macroUiState.macroStepCount
+                    , macroActiveRecordId      = if deletingRecordingSlot then Nothing else s.macroUiState.macroActiveRecordId
+                    , macroRecordingSlot       = if deletingRecordingSlot then Nothing else s.macroUiState.macroRecordingSlot
+                    , macroRepeatSlotId        = nextRepeatSlotId
+                    , macroRenamingSlotId      = if s.macroUiState.macroRenamingSlotId == Just sid then Nothing else s.macroUiState.macroRenamingSlotId
+                    , macroConfirmDeleteSlotId = if s.macroUiState.macroConfirmDeleteSlotId == Just sid then Nothing else s.macroUiState.macroConfirmDeleteSlotId
+                    , macroManagerError        = Nothing
+                    }
+                }
     persistCurrentUserPrefs env
     syncEditorShortcuts env
 
@@ -3014,7 +3004,7 @@ handleShortcutsJsonExported env seqNo res = do
             modify $ \ s -> setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported s
                 { shortcutsTransferError = Nothing }
         Left errTxt ->
-            when st.shortcutsModalOpen $
+            when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modify $ \ s -> s
                     { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") }
 
@@ -3022,7 +3012,7 @@ handleShortcutsJsonExported env seqNo res = do
 handleShortcutsJsonFilePicked :: ClientEnv -> Int -> FilePickResult -> Effect () () ClientState ClientAction
 handleShortcutsJsonFilePicked env seqNo pickRes = do
     st <- get
-    when (st.authSessionSeq == seqNo && st.shortcutsModalOpen && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st)) $
+    when (st.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && isJust (currentUserProfile st) && not st.isLoggingOut && not (isSwrPending st)) $
         case pickRes of
             FilePickCancelled -> pure ()
             FilePickError importErr ->
@@ -3055,21 +3045,31 @@ openOrTogglePalette env targetMode = do
         closing = st.quickPalette.commandPaletteOpen && st.quickPalette.paletteMode == targetMode
         opening :: Bool
         opening = not closing
-    when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not (hasBlockingModalOpen st))) $ do
-        modify $ \ s -> (resetQuickSwitcherSearchState s)
-            { quickPalette = (resetQuickSwitcherSearchState s).quickPalette
-                { commandPaletteOpen  = opening
-                , paletteMode         = if opening then targetMode else s.quickPalette.paletteMode
-                , commandPaletteQuery = ""
-                , paletteActiveIndex  = 0
-                }
-            , exportModalOpen     = not opening && s.exportModalOpen
-            , shortcutsModalOpen  = not opening && s.shortcutsModalOpen
-            , headerMenuOpen      = False
-            , listBottomMenuOpen  = False
-            , toolbarMenuOpen     = False
-            , writingStats = (resetQuickSwitcherSearchState s).writingStats { statsPopoverOpen    = False }
-            }
+        blockedByOtherModal :: Bool
+        blockedByOtherModal =
+            if isJust st.settingsModalTab && not (isSettingsModalBusy st)
+                then hasBlockingModalOpen (st { settingsModalTab = Nothing })
+                else hasBlockingModalOpen st
+    when (isJust (currentUserProfile st) && isNothing st.publicShareView && (not opening || not blockedByOtherModal)) $ do
+        modify $ \ s ->
+            let base :: ClientState
+                base =
+                    if opening
+                        then closeSettingsModalStateIfIdle (resetQuickSwitcherSearchState s)
+                        else resetQuickSwitcherSearchState s
+            in  base
+                    { quickPalette = base.quickPalette
+                        { commandPaletteOpen  = opening
+                        , paletteMode         = if opening then targetMode else base.quickPalette.paletteMode
+                        , commandPaletteQuery = ""
+                        , paletteActiveIndex  = 0
+                        }
+                    , exportModalOpen     = not opening && base.exportModalOpen
+                    , headerMenuOpen      = False
+                    , listBottomMenuOpen  = False
+                    , toolbarMenuOpen     = False
+                    , writingStats = base.writingStats { statsPopoverOpen    = False }
+                    }
         when (opening && targetMode == PaletteModeQuickSwitcher) $ do
             triggerQuickSwitcherFetch env ""
             when (st.networkStatus == NetworkOffline || isNothing (currentAuthSession st)) $

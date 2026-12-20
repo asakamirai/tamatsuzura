@@ -6,6 +6,7 @@ import {
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
   setEditorBody,
 } from '../helpers/live.mjs';
 
@@ -16,19 +17,6 @@ function newLiveContext(browser, overrides = {}) {
     extraHTTPHeaders: getExtraHeaders(),
     ...overrides,
   });
-}
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
 }
 
 test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and Wasm Boot/Crash Self-Recovery (M55)', () => {
@@ -299,10 +287,8 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
       const unsavedBody = 'キャッシュ再構築後も IndexedDB に残る未保存ドラフト本文';
       await setEditorBody(page, unsavedBody);
 
-      // Open Version Info modal -> click "キャッシュを再構築" -> verify inline confirm + unsaved warning
-      await openDisplaySettingsOnViewport(page);
-      await page.locator('.tt-display-settings-bar .tt-version-trigger-btn').click();
-      const modal = page.locator('.tt-version-modal');
+      // Open Settings modal -> About tab -> click "キャッシュを再構築" -> verify inline confirm + unsaved warning
+      const modal = await openSettingsModal(page, 'about');
       await expect(modal).toBeVisible({ timeout: 10_000 });
 
       const rebuildBtn = modal.locator('.tt-version-cache-rebuild-btn');
@@ -338,7 +324,7 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
       await rebuildBtn.click();
       await expect(confirmBox).toBeVisible();
       const narrowMetrics = await page.evaluate(() => {
-        const m = document.querySelector('.tt-version-modal');
+        const m = document.querySelector('.tt-settings-modal-about');
         return {
           innerWidth: window.innerWidth,
           docScrollWidth: document.documentElement.scrollWidth,

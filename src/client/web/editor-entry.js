@@ -531,7 +531,7 @@ class TamaTsuzuraEditorManager {
       if (document.querySelector(".tt-modal-backdrop")) {
         return false;
       }
-      if (document.querySelector(".tt-history-open, .tt-extensions-open")) {
+      if (document.querySelector(".tt-history-open")) {
         return false;
       }
     }
@@ -545,7 +545,7 @@ class TamaTsuzuraEditorManager {
     if (document.querySelector(".tt-modal-backdrop")) {
       return false;
     }
-    if (document.querySelector(".tt-history-open, .tt-extensions-open")) {
+    if (document.querySelector(".tt-history-open")) {
       return false;
     }
     const previewPane = document.querySelector(".tt-workspace-preview .tt-preview-pane");

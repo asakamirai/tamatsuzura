@@ -2,36 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
 
 async function clickToolbarMenuAction(page, label) {
   await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
@@ -132,8 +109,9 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
       await page.locator('.tt-search-panel').getByRole('button', { name: '閉じる' }).click();
       await expect(page.locator('.tt-search-panel')).toHaveCount(0);
 
-      // 2. Metadata / Organize panel (completes M35 chips)
-      await clickToolbarMenuAction(page, '整理');
+      // 2. Metadata / Organize panel inside unified Document Inspector (completes M35 chips)
+      await clickToolbarMenuAction(page, '整理・リンク');
+      await expect(page.locator('.tt-inspector-drawer')).toBeVisible();
       await expect(page.locator('.tt-metadata-panel')).toBeVisible();
       const metaCompact = await page.evaluate(() => {
         const panel = document.querySelector('.tt-metadata-panel');
@@ -155,11 +133,11 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
       expect(metaCompact.chipHeight).toBeGreaterThan(0);
       expect(metaCompact.chipHeight).toBeLessThan(36);
 
-      await clickToolbarMenuAction(page, '整理');
+      await closeInspector(page);
       await expect(page.locator('.tt-metadata-panel')).toHaveCount(0);
 
-      // 3. Extensions Management panel (M27 backlog + .tt-select-compact + 320px wrap safety)
-      await clickToolbarMenuAction(page, '拡張機能');
+      // 3. Extensions Management tab inside unified Settings modal (M27 backlog + .tt-select-compact + 320px wrap safety)
+      await openSettingsModal(page, 'extensions');
       await expect(page.locator('.tt-ext-panel')).toBeVisible();
       // Ensure RubyTools (which exposes .tt-select-compact parameter controls) is enabled
       const rubyCard = page.locator('.tt-ext-card', { hasText: 'ルビ・傍点変換' });
@@ -173,7 +151,7 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
         await page.evaluate(() => {
           const panel = document.querySelector('.tt-ext-panel');
           const body = document.querySelector('.tt-ext-panel-body');
-          const closeBtn = document.querySelector('.tt-ext-panel .tt-history-header .tt-btn-xs');
+          const closeBtn = document.querySelector('.tt-settings-modal .tt-settings-close-btn');
           const toggle = document.querySelector('.tt-ext-panel .tt-ext-toggle');
           const cmdBtn = document.querySelector('.tt-ext-panel .tt-ext-cmd-row .tt-btn-xs');
           const compactSelect = document.querySelector('.tt-ext-panel .tt-select-compact');
@@ -207,7 +185,7 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
 
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-ext-panel')).toHaveCount(0);
 
       // 4. Revision History & 2-version Compare panel (360px & 320px)
@@ -249,13 +227,13 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
       const historyCompact320 = await measureHistoryPanel();
       expect(historyCompact320.overflowX).toBeLessThanOrEqual(2);
 
-      // 5. Switch to Standard at 360x640 -> 44px touch targets restored on History & Search panels
+      // 5. Switch to Standard at 360x640 -> 44px touch targets restored on History, Extensions & Search panels
       await page.setViewportSize({ width: 360, height: 640 });
       await page.waitForTimeout(200);
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      const stdSettings = await openSettingsModal(page, 'display');
+      await stdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       const historyStandard = await measureHistoryPanel();
       expect(historyStandard.tabBtnHeight).toBeGreaterThanOrEqual(44);
@@ -266,11 +244,11 @@ test.describe('MT-55: Compact Editor Sub-Panels — Search, Organize, Extensions
       await expect(page.locator('.tt-history-panel')).toHaveCount(0);
 
       // Verify Standard mode preserves 44px touch target on newly defined .tt-select-compact
-      await clickToolbarMenuAction(page, '拡張機能');
+      await openSettingsModal(page, 'extensions');
       await expect(page.locator('.tt-ext-panel')).toBeVisible();
       const extStandard = await measureExtPanel();
       expect(extStandard.compactSelectHeight).toBeGreaterThanOrEqual(44);
-      await page.locator('.tt-ext-panel').getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('.tt-ext-panel')).toHaveCount(0);
 
       await clickToolbarMenuAction(page, '検索・置換');

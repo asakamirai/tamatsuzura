@@ -2,10 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 async function getEditorTextAndSelection(page) {
@@ -41,32 +44,6 @@ async function setEditorTextAndSelection(page, text, anchor, head = anchor) {
     { bodyText: text, selAnchor: anchor, selHead: head }
   );
   await page.waitForTimeout(250);
-}
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 test.describe('MT-59: Editor Core Polish, GFM/Code Highlighting, Copy, PlainText Ruby, Anchors, A11y & Print CSS (M45)', () => {
@@ -297,9 +274,9 @@ test.describe('MT-59: Editor Core Polish, GFM/Code Highlighting, Copy, PlainText
       expect(await page.evaluate(() => window.history.length)).toBe(histLenBeforeBroken);
 
       // 5a. @media print emulation under Dark theme + Desktop ModeSplit (deduplicated preview-only print)
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ダーク' }).click();
-      await closeDisplaySettingsOnViewport(page);
+      const darkSettings = await openSettingsModal(page, 'display');
+      await darkSettings.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: 'ダーク' }).click();
+      await closeSettingsModal(page);
       await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
 
       await page.getByRole('tab', { name: '分割' }).click();
@@ -390,9 +367,9 @@ test.describe('MT-59: Editor Core Polish, GFM/Code Highlighting, Copy, PlainText
       // Restore screen media, viewport, and theme
       await page.emulateMedia({ media: 'screen' });
       await page.setViewportSize({ width: 1280, height: 800 });
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: '自動' }).click();
-      await closeDisplaySettingsOnViewport(page);
+      const autoSettings = await openSettingsModal(page, 'display');
+      await autoSettings.getByRole('group', { name: 'テーマ' }).getByRole('button', { name: '自動' }).click();
+      await closeSettingsModal(page);
 
       // Save MD doc before switching so no unsaved modal appears
       await page.getByRole('tab', { name: '編集' }).click();
@@ -428,13 +405,16 @@ test.describe('MT-59: Editor Core Polish, GFM/Code Highlighting, Copy, PlainText
         .poll(async () => (await getEditorTextAndSelection(page))?.text)
         .toBe('漢字 《《強調》》');
 
-      // Toolbar exposes enabled ルビ / 傍点 actions directly on desktop in PlainText
-      const rubyBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ルビ' });
-      const boutenBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: '傍点' });
+      // Toolbar "..." menu exposes enabled ルビ / 傍点 actions in PlainText on desktop
+      const plainMore = await openToolbarMoreMenu(page);
+      const rubyBtn = plainMore.getByRole('button', { name: 'ルビ' });
+      const boutenBtn = plainMore.getByRole('button', { name: '傍点' });
       await expect(rubyBtn).toBeVisible();
       await expect(rubyBtn).toBeEnabled();
       await expect(boutenBtn).toBeVisible();
       await expect(boutenBtn).toBeEnabled();
+      await page.keyboard.press('Escape');
+      await expect(plainMore).toHaveCount(0);
 
       // Save plain doc cleanly
       await page.keyboard.press('Control+KeyS');

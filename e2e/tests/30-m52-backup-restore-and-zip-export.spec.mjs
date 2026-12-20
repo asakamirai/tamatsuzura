@@ -6,9 +6,11 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
 
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
@@ -76,41 +78,14 @@ function extractZipEntries(buf) {
   return entries;
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Export (M52)', () => {
@@ -181,11 +156,11 @@ test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Exp
       await expect(page.locator('.tt-doc-list')).toContainText(sharedTitle);
       await expect(page.locator('.tt-doc-list')).toContainText(memoTitle);
 
-      // Verify existing 一括保存 button remains intact alongside new 復元・ZIP button
+      // Verify unified Track 2 バックアップ・取込 button is visible in sidebar list header (M78 RF-UI-02)
       const sidebar = page.locator('.tt-sidebar');
-      await expect(sidebar.getByRole('button', { name: '一括保存', exact: true })).toBeVisible();
       const openModalBtn = sidebar.locator('.tt-list-backup-zip-btn');
       await expect(openModalBtn).toBeVisible();
+      await expect(openModalBtn).toContainText('バックアップ・取込');
 
       // 1. Export full active ZIP archive and verify extracted folder hierarchy, deduplication, UTF-8 flag & YAML Frontmatter
       await openModalBtn.click();
@@ -257,10 +232,12 @@ test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Exp
       await sidebar.locator('ul.tt-folder-tree').getByRole('button', { name: /^すべて/ }).click();
       await expect(page.locator('.tt-doc-list')).toContainText(sharedTitle);
 
-      // 3. Export real JSON backup via existing 一括保存 button, isolate our 3 runTag docs, and verify restore roundtrip
+      // 3. Export real JSON backup via unified Backup/Import modal, isolate our 3 runTag docs, and verify restore roundtrip
+      await openModalBtn.click();
+      await expect(modal).toBeVisible();
       const [jsonDownload] = await Promise.all([
         page.waitForEvent('download'),
-        sidebar.getByRole('button', { name: '一括保存', exact: true }).click(),
+        modal.locator('.tt-json-backup-run-btn').click(),
       ]);
       const jsonPath = await jsonDownload.path();
       const fullBackup = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
@@ -281,8 +258,10 @@ test.describe('MT-66: JSON Backup Restore Import & Folder-Hierarchy ZIP Bulk Exp
       const invalidBackupFile = path.join(tmpDir, 'm52-invalid.json');
       fs.writeFileSync(invalidBackupFile, '{ "version": 999, "documents": [] }', 'utf8');
 
-      await openModalBtn.click();
-      await expect(modal).toBeVisible();
+      if (!(await modal.isVisible().catch(() => false))) {
+        await openModalBtn.click();
+        await expect(modal).toBeVisible();
+      }
 
       // 3a. Unsupported backup version is rejected cleanly with visible alert
       const [fcInvalid] = await Promise.all([

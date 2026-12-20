@@ -119,7 +119,7 @@ scripts/cleanup-live-test-users.sh \
 
 ## 3. `docs/MANUAL_TESTS.md` との自動化カバレッジ対応表
 
-`docs/MANUAL_TESTS.md`（MT-1〜MT-104）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
+`docs/MANUAL_TESTS.md`（MT-1〜MT-107）の各項目について、外部テストでの自動化対象・対象外を以下に整理します。備考欄に「一部手動」とある項目は、記載したサブ項目のみ引き続き手動検証対象です。
 
 ### 外部から自動検証可能（本スイートでカバー）
 
@@ -206,6 +206,7 @@ scripts/cleanup-live-test-users.sh \
 | MT-102 | M72 Phase 2 クロスブラウザ主要スモーク E2E（Firefox & WebKit）：Wasm ストリーミング起動・認証・Markdown 編集＆保存・ディープリンク再オープン・縦書き（`writing-mode: vertical-rl`）＋ルビ／縦中横＋ホイール補助・オフライン IndexedDB ドラフト＆オンライン復帰同期・モバイル 390px ビューポート＆`pagehide`＆クリップボードブリッジ・未認証 `/shared/<token>` 閲覧を Firefox / WebKit 双方で自動検証（`48-m72-cross-browser-smoke.spec.mjs`、`--cross-browser-smoke`） | E2E | 実 Apache 2.4＋`tamatsuzura-cgi` 検証（`scripts/verify-cgi-apache.sh`）・ShellCheck・OpenAPI／CSS／JS 静的 Lint（`scripts/lint.sh`）は CI ジョブ（`cgi-apache-verify` / `static-lint`）およびローカルスクリプトで検証 |
 | MT-103 / MT-104 | M73 文書ダイレクト起動高速化統合検証（Chromium / Firefox / WebKit）：モバイル 390×844 での `/documents/<id>` 直接起動時一覧系 API 0 件・先行プリフェッチ単回消費・`.tt-slot-empty` 維持と「一覧へ」遅延取得、PC 1280×840 展開／折りたたみ起動とサイドバー展開・幅リサイズ跨ぎ CodeMirror Undo 維持、SWR キャッシュ即時描画・ダーティ編集保護＆更新通知・CSRF 未確定中ミューテーション抑止・401 多層防御リセット、および `matchMedia("(display-mode: standalone)")` スタブによる PWA スタンドアロン `/` 直接復元＆「一覧へ」クリア・通常ブラウザ複数タブ非干渉（`50-m73-direct-document-launch.spec.mjs`；Firefox / WebKit 実行時は `-- --project=firefox --project=webkit tests/50-m73-direct-document-launch.spec.mjs` を指定） | E2E | iOS Safari / Android Chrome 実機ホーム画面追加 PWA での OS メモリ破棄後再起動体感、低速モバイル実回線での SWR 差し替え UX 評価、およびオフラインキャッシュ起動時の細部確認はクライアント単体テスト（`ApiRoutingSpec`・`OfflineSyncSpec`・`boot-recovery.test.mjs`・`browser-bridge.test.mjs`・`build-assets.test.mjs`）および一部手動で補完 |
 | MT-105 | M77 Phase 3 API 統合ブートストラップ・一括文書取得・弱 `ETag`/`If-None-Match` → `304 Not Modified`・構造化 `ApiError.reason` 検証（`GET /api/workspace/bootstrap` 全件／部分／不正 `include`、`If-None-Match` 304＋`Cache-Control: no-store`＋`X-TamaTsuzura-User-Id`＋空ボディ、`POST /api/documents/batch-fetch`、および 403 `csrf_invalid`／409 `document_not_trashed` の `reason` 契約を `scripts/test-live-api.py` および `scripts/verify-cgi-apache.sh` で自動検証） | API | ブラウザ側 `EtagCache` による再検証および 25 件チャンク `batch-fetch` の実ブラウザ Network パネル目視は単体テスト（`ApiSpec`・`OpenApiContractSpec`・`ApiRoutingSpec`・`BackupTransferSpec`・`browser-bridge.test.mjs`）および一部手動で補完 |
+| MT-106 / MT-107 | M78 CSS `@layer`／密度トークン・IDB v9 独立ストア＆ZIP 遅延ロード・`localStorage` 物理分離・UI 全面合理化統合検証：単一タブ統合設定モーダル（認証 5 タブ・未認証 2 タブ・公開共有閲覧専用・CPM 表示タブ統合・同期設定正本＆1 行ショートカット・Zen 中 `Ctrl+/`→`Escape` 維持）、ヘッダ 1 クリックテーマ循環＆単一統合ランチャー、PC ツールバー構造化 `…` ドロップダウン、2 系統入出力、統合マクロ管理モーダル、共通 3 タブ文書インスペクタドロワー（4 状態跨ぎ CodeMirror Undo 維持）、単一 DOM モバイル下部バー（360px/320px ゼロ横溢れ・利き手切替 Undo 維持）、および `<datalist>` 完全撤去＋一括フォルダ候補チップ（`51-m78-unified-settings-inspector-toolbar.spec.mjs`・共通ヘルパ `e2e/helpers/live.mjs`・既存全 50 スペック追従更新＋Firefox/WebKit スモーク） | E2E | 既存 IndexedDB v8→v9 実機自動移行、オフライン SW 経由 ZIP 動的 `import()`、旧 `localStorage` キー透過吸収、および Windows ハイコントラスト／実機印刷プレビュー目視確認は単体テスト（`client/test/` 393 件・`src/client/web/` 195 件）および一部手動で補完 |
 
 ### 外部からの自動化対象外（引き続き手動検証またはローカル検証）
 

@@ -7,6 +7,8 @@ import {
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openToolbarMoreMenu,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -26,11 +28,13 @@ async function openMetadataPanel(page, { narrow = false } = {}) {
     return panel;
   }
   if (narrow) {
-    const moreBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' });
+    const moreBtn = page.locator('.tt-editor-toolbar .tt-toolbar-more-btn');
     await moreBtn.tap();
-    await page.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open').getByRole('button', { name: '整理' }).tap();
+    const overflow = page.locator('.tt-editor-toolbar .tt-overflow-panel.tt-overflow-open');
+    await overflow.waitFor({ state: 'visible', timeout: 10_000 });
+    await overflow.locator('.tt-metadata-toggle-btn').tap();
   } else {
-    await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+    await openInspectorTab(page, 'organize');
   }
   await expect(panel).toBeVisible({ timeout: 10_000 });
   return panel;
@@ -191,7 +195,8 @@ test.describe('MT-50: Custom Metadata Folder/Tag Suggestion UI (PC & Mobile) (M3
       expect(persistedTags).toContain('新規M35タグ');
 
       // 3. Read-only trashed document hides suggestion groups
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'ゴミ箱へ' }).click();
+      const trashMore = await openToolbarMoreMenu(page);
+      await trashMore.getByRole('button', { name: 'ゴミ箱へ' }).click();
       await expect(page.locator('.tt-toast')).toContainText('ゴミ箱へ移動しました', { timeout: 10_000 });
 
       await page.getByRole('tab', { name: 'ゴミ箱' }).click();

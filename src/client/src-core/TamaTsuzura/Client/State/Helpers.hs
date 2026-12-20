@@ -113,6 +113,11 @@ module TamaTsuzura.Client.State.Helpers
     , toggleZenModeState
     , isEditorPaneVisible
     , isEditorEditableForMacro
+    , isSettingsTabOpen
+    , isInspectorTabOpen
+    , isSettingsModalBusy
+    , closeSettingsModalStateIfIdle
+    , availableSettingsTabs
     , hasBlockingModalOpen
     , setDraftTitle
     , setDraftBody
@@ -386,6 +391,9 @@ import           TamaTsuzura.Client.State
     , AuthFormState(..)
     , AccountSettingsState(..)
     , emptyAccountSettingsState
+    , isAccountSettingsBusy
+    , SettingsTab(..)
+    , InspectorTab(..)
     , VersionInfoModalState(..)
     , emptyVersionInfoModalState
     , AuthState(..)
@@ -796,10 +804,12 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
-    , metadataPanelOpen            = False
+    , inspectorTab                 = Nothing
+    , lastInspectorTab             = InspectorOutline
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extRuntime                   = resetExtensionRuntimeState state.extRuntime
+    , settingsModalTab             = Nothing
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
@@ -815,7 +825,6 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
     , prefsSync                    = resetPrefsSyncState state.prefsSync
     , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
-    , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
     , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
@@ -1494,13 +1503,10 @@ shouldAutoFocusEditorOnOpen state = case state.selectedDocument of
             && not state.hasCoarsePointer
             && state.editorViewMode /= ModePreview
             && not state.revisionHistory.isHistoryOpen
-            && not state.extRuntime.extensionsPanelOpen
             && not state.searchPanel.isOpen
             && not state.quickPalette.commandPaletteOpen
             && not state.exportModalOpen
-            && not state.shortcutsModalOpen
-            && not state.accountSettings.accountModalOpen
-            && not state.versionInfo.modalOpen
+            && isNothing state.settingsModalTab
             && not state.backupZip.backupModalOpen
             && not state.diffBeforeSave.diffModalOpen
             && not state.bulkTrash.confirmEmptyTrash
@@ -2007,7 +2013,7 @@ syncPreviewCache state
     needsPreview = state.editorViewMode /= ModeEdit
 
     needsOutline :: Bool
-    needsOutline = state.outline.outlinePanelOpen
+    needsOutline = isJust state.inspectorTab && state.draft.format == FormatMarkdown
 
     previewStale :: Bool
     previewStale =
@@ -2123,7 +2129,6 @@ canRunEditableHelper st =
         && isEditorPaneVisible st
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
-        && not st.extRuntime.extensionsPanelOpen
 
 -- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
 canRunMarkdownHelper :: ClientState -> Bool
@@ -2139,7 +2144,7 @@ canFoldMarkdownEditor st =
         && isEditorPaneVisible st
         && st.editorViewMode /= ModePreview
         && not st.revisionHistory.isHistoryOpen
-        && not st.extRuntime.extensionsPanelOpen
+        && isNothing st.settingsModalTab
 
 -- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
 -- 編集・分割・プレビューの全モードおよびゴミ箱内の読み取り専用 Markdown 文書で許可する。
@@ -2149,34 +2154,35 @@ canToggleOutlinePanel st =
         && st.draft.format == FormatMarkdown
         && isEditorPaneVisible st
         && not st.revisionHistory.isHistoryOpen
-        && not st.extRuntime.extensionsPanelOpen
+        && isNothing st.settingsModalTab
 
 -- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
--- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴／拡張パネル展開時は解除する。
+-- Markdown / プレーンテキスト双方で利用でき、文書未選択・一覧ペイン・履歴展開・設定モーダル処理中時は抑止する。
 canToggleZenMode :: ClientState -> Bool
 canToggleZenMode st =
     isJust st.selectedDocument
         && isEditorPaneVisible st
         && not st.revisionHistory.isHistoryOpen
-        && not st.extRuntime.extensionsPanelOpen
+        && not (isSettingsModalBusy st)
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
 -- ツールバーボタン ('ToggleZenMode') とショートカット ('EvtBuiltinShortcut ScToggleZenMode') で単一ソース化し、
--- 突入時は競合する表示バー・整理パネル・統計ポップオーバー・オーバーフローメニューを閉じる。
+-- 突入時は競合する設定モーダル・文書インスペクタ・統計ポップオーバー・オーバーフローメニューを閉じる。
 toggleZenModeState :: ClientState -> ClientState
 toggleZenModeState s =
     let nextZen :: Bool
         nextZen = not s.zenModeActive
-    in  s
-            { zenModeActive       = nextZen
-            , displaySettingsOpen = not nextZen && s.displaySettingsOpen
-            , displayAdvancedOpen = not nextZen && s.displayAdvancedOpen
-            , metadataPanelOpen   = not nextZen && s.metadataPanelOpen
-            , writingStats = s.writingStats { statsPopoverOpen    = not nextZen && s.writingStats.statsPopoverOpen }
-            , headerMenuOpen      = False
-            , listBottomMenuOpen  = False
-            , toolbarMenuOpen     = False
-            , openDocRowMenuId    = Nothing
+
+        base :: ClientState
+        base = if nextZen then closeSettingsModalStateIfIdle s else s
+    in  base
+            { zenModeActive      = nextZen
+            , inspectorTab       = if nextZen then Nothing else base.inspectorTab
+            , writingStats       = base.writingStats { statsPopoverOpen = not nextZen && base.writingStats.statsPopoverOpen }
+            , headerMenuOpen     = False
+            , listBottomMenuOpen = False
+            , toolbarMenuOpen    = False
+            , openDocRowMenuId   = Nothing
             }
 
 -- | 現在の画面幅・モバイルペイン選択状態でエディタペインが画面上に表示されているかを判定する。
@@ -2192,21 +2198,74 @@ isEditorEditableForMacro stNow = case stNow.selectedDocument of
             && isEditorPaneVisible stNow
             && stNow.editorViewMode /= ModePreview
             && not stNow.revisionHistory.isHistoryOpen
-            && not stNow.extRuntime.extensionsPanelOpen
             && isNothing stNow.savingDocument
             && isNothing stNow.mutatingDocumentId
             && isNothing stNow.restoringRevisionDoc
     Nothing ->
         False
 
+-- | 統合設定モーダルが指定タブで開かれているかを判定する (M78 RF-UI-01)。
+isSettingsTabOpen :: SettingsTab -> ClientState -> Bool
+isSettingsTabOpen tab st = st.settingsModalTab == Just tab
+
+-- | 共通文書インスペクタが指定タブで開かれているかを判定する (M78 RF-UI-03)。
+isInspectorTabOpen :: InspectorTab -> ClientState -> Bool
+isInspectorTabOpen tab st = st.inspectorTab == Just tab
+
+-- | 統合設定モーダル内で中断不可な処理（アカウント変更・キャッシュ再構築等）が進行中かを判定する。
+isSettingsModalBusy :: ClientState -> Bool
+isSettingsModalBusy st =
+    isAccountSettingsBusy st.accountSettings || st.versionInfo.isRebuildingCache
+
+-- | 進行中のアカウント変更・キャッシュ再構築がない場合のみ統合設定モーダルを閉じ、
+-- パスワード入力値や確認ステップ等の一時状態を安全に初期化する (M78 RF-UI-01)。
+closeSettingsModalStateIfIdle :: ClientState -> ClientState
+closeSettingsModalStateIfIdle s
+    | isSettingsModalBusy s = s
+    | isNothing s.settingsModalTab = s
+    | otherwise = s
+        { settingsModalTab = Nothing
+        , accountSettings  = emptyAccountSettingsState
+            { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
+            }
+        , versionInfo      = s.versionInfo
+            { isCheckingSw           = False
+            , confirmingCacheRebuild = False
+            , isRebuildingCache      = False
+            , fetchSeq               = s.versionInfo.fetchSeq + 1
+            }
+        }
+
+-- | 現在の認証・公開共有コンテキストで利用可能な統合設定モーダルタブ一覧を返す。
+availableSettingsTabs :: ClientState -> [SettingsTab]
+availableSettingsTabs st
+    | isJust st.publicShareView = [SettingsTabDisplay]
+    | otherwise = case st.authState of
+        AuthAuthenticated{} ->
+            [ SettingsTabDisplay
+            , SettingsTabExtensions
+            , SettingsTabShortcuts
+            , SettingsTabAccount
+            , SettingsTabAbout
+            ]
+        AuthOfflineCached{} ->
+            [ SettingsTabDisplay
+            , SettingsTabExtensions
+            , SettingsTabShortcuts
+            , SettingsTabAccount
+            , SettingsTabAbout
+            ]
+        _ ->
+            [ SettingsTabDisplay
+            , SettingsTabAbout
+            ]
+
 -- | 背景キーボード操作やショートカット実行を抑止すべきモーダルダイアログが開いているかを判定する。
 hasBlockingModalOpen :: ClientState -> Bool
 hasBlockingModalOpen st =
-    st.accountSettings.accountModalOpen
-        || st.versionInfo.modalOpen
+    isJust st.settingsModalTab
         || st.backupZip.backupModalOpen
         || st.diffBeforeSave.diffModalOpen
-        || st.macroUiState.macroRepeatModalOpen
         || st.macroUiState.macroManagerModalOpen
         || isJust st.conflictMerge
         || isJust st.pendingNavigation
@@ -2332,10 +2391,12 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
-    , metadataPanelOpen            = False
+    , inspectorTab                 = Nothing
+    , lastInspectorTab             = InspectorOutline
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extRuntime                   = resetExtensionRuntimeState state.extRuntime
+    , settingsModalTab             = Nothing
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
@@ -2351,7 +2412,6 @@ resetWorkspaceForOfflineCached profile mNotice state =
     , prefsSync                    = resetPrefsSyncState state.prefsSync
     , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
-    , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
     , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
@@ -2481,10 +2541,12 @@ resetWorkspaceForAuthenticated session mNotice state =
     , writingStats                 = resetWritingStatsState state.writingStats
     , canUndo                      = False
     , canRedo                      = False
-    , metadataPanelOpen            = False
+    , inspectorTab                 = Nothing
+    , lastInspectorTab             = InspectorOutline
     , searchPanel                  = emptySearchPanelState
     , revisionHistory              = resetRevisionHistory state.revisionHistory
     , extRuntime                   = resetExtensionRuntimeState state.extRuntime
+    , settingsModalTab             = Nothing
     , headerMenuOpen               = False
     , listBottomMenuOpen           = False
     , toolbarMenuOpen              = False
@@ -2500,7 +2562,6 @@ resetWorkspaceForAuthenticated session mNotice state =
     , prefsSync                    = resetPrefsSyncState state.prefsSync
     , quickPalette                 = resetQuickPaletteState state.quickPalette
     , exportModalOpen              = False
-    , shortcutsModalOpen           = False
     , shortcutEditor               = emptyShortcutEditorState
     , shortcutsTransferError       = Nothing
     , pendingNavigation            = Nothing
@@ -2761,10 +2822,10 @@ clearSelectedDocumentState s = clearDirtyFlags s
     , restoredDraftDocId       = Nothing
     , staleDraftPrompt         = Nothing
     , revisionHistory          = resetRevisionHistory s.revisionHistory
+    , settingsModalTab         = if s.settingsModalTab == Just SettingsTabExtensions then Nothing else s.settingsModalTab
+    , inspectorTab             = Nothing
     , extRuntime = s.extRuntime
-        { extensionsPanelOpen      = False
-        , lintDiagnostics          = []
-        , lintPanelOpen            = False
+        { lintDiagnostics          = []
         , lastLintCommand          = Nothing
         , extParamPrompt           = Nothing
         }

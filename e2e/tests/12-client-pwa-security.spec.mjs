@@ -390,10 +390,11 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       const docId = docs.documents[0].id;
       createdIds.push(docId);
 
-      // Run bundled TOC extension via command palette and check escaping + preview safety
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'コマンド' }).click();
-      await expect(page.locator('.tt-modal-card')).toBeVisible();
-      await page.locator('.tt-modal-card').getByRole('button', { name: /目次 \(TOC\)/ }).click();
+      // Run bundled TOC extension via unified launcher -> Commands tab and check escaping + preview safety
+      await page.locator('.tt-header .tt-launcher-trigger-btn').click();
+      await expect(page.locator('.tt-command-palette')).toBeVisible();
+      await page.locator('.tt-command-palette').getByRole('tab', { name: 'コマンド' }).click();
+      await page.locator('.tt-command-palette').getByRole('button', { name: /目次 \(TOC\)/ }).click();
       await expect.poll(async () => getEditorBody(page), { timeout: 10_000 }).toContain('<!-- TOC -->');
       const bodyWithToc = await getEditorBody(page);
       expect(bodyWithToc).toContain('\\]');

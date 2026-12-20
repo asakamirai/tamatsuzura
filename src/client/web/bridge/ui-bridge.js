@@ -8,6 +8,7 @@ class TamaTsuzuraUiBridge {
     this.previewScrollRafOuter = 0;
     this.previewScrollRafInner = 0;
     this.suppressNextPaletteInputFocus = false;
+    this.paletteFocusRequestSeq = 0;
   }
 
   isTouchTextFocusSuppressed() {
@@ -91,6 +92,7 @@ class TamaTsuzuraUiBridge {
   }
 
   focusCommandPaletteInput() {
+    const seq = ++this.paletteFocusRequestSeq;
     if (this.suppressNextPaletteInputFocus) {
       this.suppressNextPaletteInputFocus = false;
       return;
@@ -102,6 +104,17 @@ class TamaTsuzuraUiBridge {
       return;
     }
     const tryFocusPalette = (remainingAttempts) => {
+      if (seq !== this.paletteFocusRequestSeq) {
+        return;
+      }
+      if (this.suppressNextPaletteInputFocus) {
+        this.suppressNextPaletteInputFocus = false;
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (activeEl && typeof activeEl.closest === "function" && activeEl.closest(".tt-palette-tabs")) {
+        return;
+      }
       const el = document.getElementById("tt-command-palette-input");
       if (el && typeof el.focus === "function") {
         el.focus();

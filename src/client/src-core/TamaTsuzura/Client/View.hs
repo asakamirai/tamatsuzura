@@ -37,7 +37,6 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.View.Chrome
     ( viewAuthScreen
-    , viewDisplaySettingsBar
     , viewHeader
     , viewNoticeToast
     , viewNotifications
@@ -70,9 +69,6 @@ viewClient msgs state = case state.publicShareView of
                 ]
                 [ text (ms msgs.editorToolsUi.skipToMainContent) ]
             , viewHeader msgs state
-            , if state.displaySettingsOpen
-                then viewDisplaySettingsBar msgs state
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
             , viewNotifications msgs state
             , viewMainBody msgs state
             , viewModals msgs state

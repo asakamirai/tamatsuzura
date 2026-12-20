@@ -2,48 +2,28 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getEditorBody,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
   setEditorBody,
 } from '../helpers/live.mjs';
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDensity(page, label) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel('レイアウト', { exact: true })
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: 'レイアウト', exact: true })
     .getByRole('button', { name: label, exact: true })
     .click();
   await page.waitForTimeout(180);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
+}
+
+async function openMobileLauncher(page) {
+  await page.locator('.tt-header').getByRole('button', { name: 'メニュー' }).click();
+  await page.locator('.tt-header .tt-overflow-panel.tt-overflow-open .tt-launcher-trigger-btn').click();
 }
 
 test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)', () => {
@@ -112,12 +92,9 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await openApp(page);
       await expect(page.locator('.tt-doc-list')).toContainText('M50 銀河鉄道の夜');
 
-      // 1. Launch triggers visible even with no document selected
-      await expect(page.locator('.tt-quick-switcher-trigger-btn')).toBeVisible();
-      await expect(page.locator('.tt-header-palette-btn')).toBeVisible();
-      await expect(page.locator('.tt-list-quick-switcher-btn')).toBeVisible();
-      await expect(page.locator('.tt-empty-quick-switcher-btn')).toBeVisible();
-      await expect(page.locator('.tt-empty-command-palette-btn')).toBeVisible();
+      // 1. Unified launcher triggers visible even with no document selected (M78 RF-UI-02)
+      await expect(page.locator('.tt-header .tt-launcher-trigger-btn')).toBeVisible();
+      await expect(page.locator('.tt-empty-launcher-btn')).toBeVisible();
 
       // 2. Launch Command Palette via Ctrl+Shift+P with NO document selected & inspect ARIA 1.2 combobox/listbox
       await page.keyboard.press('Control+Shift+KeyP');
@@ -153,8 +130,8 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await expect(palette).toHaveCount(0);
       await expect.poll(async () => page.evaluate(() => document.documentElement.dataset.theme)).toBe('light');
 
-      // Cycle twice more (light -> dark -> system) via Ctrl+Shift+P so default state is restored
-      for (const expectedTheme of ['dark', 'system']) {
+      // Cycle remaining themes (light -> dark -> sepia -> high-contrast -> system) via Ctrl+Shift+P so default state is restored
+      for (const expectedTheme of ['dark', 'sepia', 'high-contrast', 'system']) {
         await page.keyboard.press('Control+Shift+KeyP');
         await expect(palette).toBeVisible();
         // Command MRU puts recently executed "配色テーマを切替" at index 0 immediately
@@ -373,7 +350,8 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await page.keyboard.press('Control+Alt+Shift+KeyM');
       await expect(macroMgr).toBeVisible();
       const slotCard = macroMgr.locator('.tt-macro-slot-card, li').filter({ hasText: '挨拶定型文' }).first();
-      await slotCard.getByRole('button', { name: '削除' }).click();
+      await slotCard.locator('.tt-macro-delete-btn').click();
+      await slotCard.locator('.tt-macro-delete-confirm-btn').click();
       await macroMgr.getByRole('button', { name: '閉じる' }).click();
 
       // Revert dirty macro insertion cleanly so offline switch doesn't trigger dirty prompt
@@ -404,8 +382,8 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await loginOrRegisterShared(mPage, api, 'm50');
       await expect(mPage.locator('.tt-doc-list')).toContainText('M50 銀河鉄道の夜');
 
-      // 1-tap Quick Switcher button directly on mobile list view
-      await mPage.locator('.tt-list-quick-switcher-btn').click();
+      // Launch unified Quick Switcher from mobile header menu (M78 RF-UI-02)
+      await openMobileLauncher(mPage);
       const mPalette = mPage.locator('.tt-command-palette');
       await expect(mPalette).toBeVisible();
 
@@ -438,7 +416,7 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await mPage.locator('.tt-editor-toolbar').getByRole('button', { name: '一覧へ' }).click();
       await expect(mPage.locator('.tt-pane-list')).toBeVisible();
       await expect.poll(() => new URL(mPage.url()).pathname).not.toContain(doc1.id);
-      await mPage.locator('.tt-list-quick-switcher-btn').click();
+      await openMobileLauncher(mPage);
       await expect(mPalette).toBeVisible();
       await expect(mPalette.locator('#tt-palette-opt-0')).toContainText('M50 銀河鉄道の夜');
       await expect(mPalette.locator('#tt-palette-opt-0 .tt-palette-badge-current')).toBeVisible();
@@ -449,8 +427,7 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
 
       // Standard density on 360x640 touch retains >= 44px touch targets on tabs & options
       await setDensity(mPage, '標準');
-      await mPage.locator('.tt-header').getByRole('button', { name: 'メニュー' }).click();
-      await mPage.locator('.tt-header .tt-overflow-panel.tt-overflow-open .tt-quick-switcher-trigger-btn').click();
+      await openMobileLauncher(mPage);
       await expect(mPalette).toBeVisible();
       const mStandard360 = await mPage.evaluate(() => {
         const tab = document.querySelector('.tt-palette-tab');
@@ -469,9 +446,9 @@ test.describe('MT-64: Document Quick Switcher & Expanded Command Palette (M50)',
       await setDensity(mPage, '自動');
       await mPage.setViewportSize({ width: 320, height: 568 });
       await mPage.waitForTimeout(200);
-      await mPage.locator('.tt-header').getByRole('button', { name: 'メニュー' }).click();
-      await mPage.locator('.tt-header .tt-overflow-panel.tt-overflow-open .tt-header-palette-btn').click();
+      await openMobileLauncher(mPage);
       await expect(mPalette).toBeVisible();
+      await mPalette.getByRole('tab', { name: 'コマンド' }).click();
       const mCmd320 = await mPage.evaluate(() => {
         const card = document.querySelector('.tt-command-palette');
         return {

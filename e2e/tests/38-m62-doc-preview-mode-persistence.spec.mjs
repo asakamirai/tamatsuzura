@@ -2,11 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
   saveDocumentViaUi,
   setEditorBody,
 } from '../helpers/live.mjs';
@@ -48,37 +52,6 @@ async function readDocViewModesFromIdb(page) {
         };
       })
   );
-}
-
-async function openAdvancedDisplaySettings(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-    if (await menuBtn.isVisible().catch(() => false)) {
-      await menuBtn.click();
-    }
-    await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-    await bar.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  const advancedSection = bar.locator('.tt-display-advanced-section');
-  if (!(await advancedSection.isVisible().catch(() => false))) {
-    await bar.locator('.tt-display-advanced-toggle-btn').click();
-    await advancedSection.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-  return bar;
-}
-
-async function closeDisplaySettingsBar(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 
 test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)', () => {
@@ -142,11 +115,11 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       const idP = new URL(page.url()).pathname.match(docPathRe)[1];
       createdIds.push(idP);
       await page.locator('.tt-title-input').fill(titleP);
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+      await openInspectorTab(page, 'organize');
       await page.locator('.tt-metadata-panel select').selectOption('plain_text');
       await setEditorBody(page, 'プレーンテキスト本文P');
       await saveDocumentViaUi(page);
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+      await closeInspector(page);
 
       // 2. Switch Doc A -> Split, Doc B -> Preview; verify Doc C remains Edit and IDB stores only explicit switches
       await page.locator('.tt-doc-select-btn', { hasText: titleA }).click();
@@ -281,13 +254,13 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 15_000 });
 
       //    (b) temporarily switching Doc A's draft format to PlainText and back to Markdown keeps Split active (M67 Phase 1)
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+      await openInspectorTab(page, 'organize');
       await page.locator('.tt-metadata-panel select').selectOption('plain_text');
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
       await expect(page.locator('.tt-preview-pane')).toContainText('分割プレビュー記憶の本文A');
       await page.locator('.tt-metadata-panel select').selectOption('markdown');
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
-      await page.locator('.tt-editor-toolbar').getByRole('button', { name: '整理' }).click();
+      await closeInspector(page);
 
       //    (c) narrowing viewport (< 900px) falls back Split -> Edit without overwriting IDB, widening restores Split
       await page.setViewportSize({ width: 700, height: 800 });
@@ -299,17 +272,17 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
       await expect(page.locator('.tt-preview-pane')).toContainText('分割プレビュー記憶の本文A');
 
-      // 6. Device-local ON/OFF setting in advanced display settings:
+      // 6. Device-local ON/OFF setting in unified Settings modal (Display tab):
       //    OFF ("常に編集") opens remembered docs in Edit without destroying stored records; ON restores them
-      const bar = await openAdvancedDisplaySettings(page);
-      const rememberGroup = bar.locator('.tt-display-remember-view-mode-group');
+      const modal = await openSettingsModal(page, 'display');
+      const rememberGroup = modal.locator('.tt-display-remember-view-mode-group');
       await expect(rememberGroup).toBeVisible();
       await expect(rememberGroup.getByRole('button', { name: '記憶する' })).toHaveAttribute('aria-pressed', 'true');
       await rememberGroup.getByRole('button', { name: '常に編集' }).click();
       await expect(rememberGroup.getByRole('button', { name: '常に編集' })).toHaveAttribute('aria-pressed', 'true');
       const lsOff = await page.evaluate(() => JSON.parse(localStorage.getItem('tamatsuzura_device_layout_prefs') || '{}'));
       expect(lsOff.rememberDocViewMode).toBe(false);
-      await closeDisplaySettingsBar(page);
+      await closeSettingsModal(page);
 
       // Confirm toggling rememberDocViewMode OFF does not push it to server preferences
       const prefsAfterToggleRes = await api.request('GET', '/api/auth/preferences');
@@ -335,12 +308,12 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.locator('.tt-workspace-edit')).toBeVisible({ timeout: 15_000 });
 
       // Turn ON ("記憶する") again -> reopening Doc A and Doc B restores preserved Split & Preview
-      const barReopen = await openAdvancedDisplaySettings(page);
-      await barReopen.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '記憶する' }).click();
+      const modalReopen = await openSettingsModal(page, 'display');
+      await modalReopen.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '記憶する' }).click();
       await expect(
-        barReopen.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '記憶する' })
+        modalReopen.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '記憶する' })
       ).toHaveAttribute('aria-pressed', 'true');
-      await closeDisplaySettingsBar(page);
+      await closeSettingsModal(page);
 
       await page.locator('.tt-doc-select-btn', { hasText: titleA }).click();
       await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 15_000 });
@@ -452,14 +425,15 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
         const mSnapAfterSplitFallback = await readDocViewModesFromIdb(mPage);
         expect(mSnapAfterSplitFallback.items.find((r) => r.docId === idA)?.viewMode).toBe('split');
 
-        // Verify zero horizontal overflow when advanced display settings bar is open on 360px
-        const mBar = await openAdvancedDisplaySettings(mPage);
-        await expect(mBar.locator('.tt-display-remember-view-mode-group')).toBeVisible();
+        // Verify zero horizontal overflow when Settings modal (Display tab) is open on 360px
+        const mModal = await openSettingsModal(mPage, 'display');
+        await expect(mModal.locator('.tt-display-remember-view-mode-group')).toBeVisible();
         const overflow = await mPage.evaluate(() => ({
           scrollWidth: document.documentElement.scrollWidth,
           clientWidth: document.documentElement.clientWidth,
         }));
         expect(overflow.scrollWidth).toBeLessThanOrEqual(overflow.clientWidth);
+        await closeSettingsModal(mPage);
 
         expect(mobileErrors.pageErrors).toEqual([]);
         expect(mobileErrors.consoleErrors).toEqual([]);
@@ -468,9 +442,9 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       }
 
       // 9. Logout clears doc_view_modes in IndexedDB while preserving device-local rememberDocViewMode in localStorage
-      const barBeforeLogout = await openAdvancedDisplaySettings(page);
-      await barBeforeLogout.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '常に編集' }).click();
-      await closeDisplaySettingsBar(page);
+      const modalBeforeLogout = await openSettingsModal(page, 'display');
+      await modalBeforeLogout.locator('.tt-display-remember-view-mode-group').getByRole('button', { name: '常に編集' }).click();
+      await closeSettingsModal(page);
 
       await page.locator('.tt-header').getByRole('button', { name: 'ログアウト' }).click();
       await page.locator('.tt-auth-card:not(.tt-auth-checking)').waitFor({ state: 'visible', timeout: 20_000 });

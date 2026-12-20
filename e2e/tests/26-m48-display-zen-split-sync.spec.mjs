@@ -2,10 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
@@ -27,75 +30,29 @@ async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
   await page.waitForTimeout(350);
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  await page.locator('.tt-header').waitFor({ state: 'visible', timeout: 10_000 });
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const sheetClose = page.locator('.tt-display-advanced-sheet-close');
-  if (await sheetClose.isVisible().catch(() => false)) {
-    await sheetClose.click();
-    await sheetClose.waitFor({ state: 'hidden', timeout: 10_000 });
-  }
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
-async function ensureAdvancedDisplayOpen(page) {
-  await openDisplaySettingsOnViewport(page);
-  const adv = page.locator('.tt-display-advanced-section');
-  if (!(await adv.isVisible().catch(() => false))) {
-    await page.locator('.tt-display-advanced-toggle-btn').click();
-    await adv.waitFor({ state: 'visible', timeout: 10_000 });
-  }
-}
-
-async function setDisplayOption(page, groupLabel, buttonLabel, { advanced = false, closeAfter = false } = {}) {
-  if (advanced) {
-    await ensureAdvancedDisplayOpen(page);
-  } else {
-    await openDisplaySettingsOnViewport(page);
-  }
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel(groupLabel, { exact: true })
+async function setDisplayOption(page, groupLabel, buttonLabel, { closeAfter = false } = {}) {
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: groupLabel, exact: true })
     .getByRole('button', { name: buttonLabel, exact: true })
     .click();
   await page.waitForTimeout(180);
   if (closeAfter) {
-    await closeDisplaySettingsOnViewport(page);
+    await closeSettingsModal(page);
   }
 }
 
 async function clickToolbarAction(page, label) {
-  const directBtn = page.locator('.tt-editor-toolbar').getByRole('button', { name: label, exact: true });
+  const directBtn = page
+    .locator('.tt-editor-toolbar > .tt-toolbar-group-nav > button')
+    .filter({ hasText: new RegExp(`^${label}$`) })
+    .first();
   if (await directBtn.isVisible().catch(() => false)) {
     await directBtn.click();
     return;
   }
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  await page
-    .locator('.tt-overflow-panel.tt-overflow-open')
-    .getByRole('button', { name: label, exact: true })
-    .click();
+  const menu = await openToolbarMoreMenu(page);
+  await menu.getByRole('button', { name: label, exact: true }).click();
 }
 
 test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Collapse, Split Resize & Bidirectional Scroll Sync (M48)', () => {
@@ -177,19 +134,17 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       expect(baselineMetrics.cmFontSize).toBeGreaterThanOrEqual(15);
       expect(Math.abs(baselineMetrics.cmFontSize - baselineMetrics.prevFontSize)).toBeLessThanOrEqual(1);
 
-      // 2. Writing typography & editor behavior options inside the collapsible Advanced accordion
-      await openDisplaySettingsOnViewport(page);
-      await expect(page.locator('.tt-display-advanced-section')).toHaveCount(0);
-      await page.locator('.tt-display-advanced-toggle-btn').click();
-      await expect(page.locator('.tt-display-advanced-section')).toBeVisible();
+      // 2. Writing typography & editor behavior options inside the unified Settings modal (Display tab)
+      const settingsModal = await openSettingsModal(page, 'display');
+      await expect(settingsModal.locator('.tt-settings-display-tab')).toBeVisible();
 
-      await setDisplayOption(page, '文字サイズ', '大', { advanced: true });
-      await setDisplayOption(page, '書体', '明朝', { advanced: true });
-      await setDisplayOption(page, '行間', '広め', { advanced: true });
-      await setDisplayOption(page, '本文幅', '読書幅', { advanced: true });
-      await setDisplayOption(page, '行番号', '非表示', { advanced: true });
-      await setDisplayOption(page, '折り返し', 'OFF', { advanced: true });
-      await setDisplayOption(page, 'タイプライタースクロール', 'ON', { advanced: true, closeAfter: true });
+      await setDisplayOption(page, '文字サイズ', '大');
+      await setDisplayOption(page, '書体', '明朝');
+      await setDisplayOption(page, '行間', '広め');
+      await setDisplayOption(page, '本文幅', '読書幅');
+      await setDisplayOption(page, '行番号', '非表示');
+      await setDisplayOption(page, '折り返し', 'OFF');
+      await setDisplayOption(page, 'タイプライタースクロール', 'ON', { closeAfter: true });
 
       const styledMetrics = await page.evaluate(() => {
         const root = document.documentElement;
@@ -255,19 +210,19 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       });
 
       // Re-enable wrapping so readable-width max-width constraint applies cleanly, then verify & reset typography defaults
-      await setDisplayOption(page, '折り返し', 'ON', { advanced: true });
+      await setDisplayOption(page, '折り返し', 'ON');
       const readableMaxWidth = await page.evaluate(() => {
         const cm = document.querySelector('.cm-content');
         return cm ? getComputedStyle(cm).maxWidth : 'none';
       });
       expect(readableMaxWidth).not.toBe('none');
 
-      await setDisplayOption(page, '文字サイズ', '標準', { advanced: true });
-      await setDisplayOption(page, '書体', '等幅', { advanced: true });
-      await setDisplayOption(page, '行間', '標準', { advanced: true });
-      await setDisplayOption(page, '本文幅', '全幅', { advanced: true });
-      await setDisplayOption(page, '行番号', '表示', { advanced: true });
-      await setDisplayOption(page, 'タイプライタースクロール', 'OFF', { advanced: true, closeAfter: true });
+      await setDisplayOption(page, '文字サイズ', '標準');
+      await setDisplayOption(page, '書体', '等幅');
+      await setDisplayOption(page, '行間', '標準');
+      await setDisplayOption(page, '本文幅', '全幅');
+      await setDisplayOption(page, '行番号', '表示');
+      await setDisplayOption(page, 'タイプライタースクロール', 'OFF', { closeAfter: true });
       await expect(page.locator('.cm-lineNumbers')).toHaveCount(1);
 
       // Re-pin mount token after reload
@@ -337,7 +292,7 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
       await page.keyboard.press('Control+Alt+KeyZ');
       await expect(page.locator('.tt-app.tt-app-zen')).toBeVisible();
       await page.keyboard.press('Control+Slash');
-      const shortcutsModal = page.locator('.tt-shortcuts-modal');
+      const shortcutsModal = page.locator('.tt-settings-modal-shortcuts');
       await expect(shortcutsModal).toBeVisible();
       await expect(shortcutsModal).toContainText('集中（Zen）モードの切替');
       await expect(shortcutsModal).toContainText('Ctrl+Alt+Z');
@@ -615,32 +570,38 @@ test.describe('MT-62: Writing Typography, Editor Options, Zen Mode, Sidebar Coll
         await mobilePage.locator('.cm-content').waitFor({ state: 'visible', timeout: 20_000 });
         await expect(mobilePage.locator('[data-split-resizer="true"]')).toHaveCount(0);
 
-        // Expand Advanced display settings bar on 360x640 and 320x568: scrollable with zero horizontal overflow
-        await ensureAdvancedDisplayOpen(mobilePage);
+        // Open unified Settings modal (Display tab) on 360x640 and 320x568: scrollable with zero horizontal overflow
+        await openSettingsModal(mobilePage, 'display');
         const bar360 = await mobilePage.evaluate(() => {
-          const bar = document.querySelector('.tt-display-settings-bar');
+          const modal = document.querySelector('.tt-settings-modal');
+          const body = document.querySelector('.tt-settings-body');
           return {
-            overflowX: bar ? bar.scrollWidth - bar.clientWidth : 0,
-            height: bar ? bar.getBoundingClientRect().height : 0,
+            overflowX: modal ? modal.scrollWidth - modal.clientWidth : 999,
+            bodyOverflowX: body ? body.scrollWidth - body.clientWidth : 999,
+            height: modal ? modal.getBoundingClientRect().height : 0,
             viewportH: window.innerHeight,
           };
         });
         expect(bar360.overflowX).toBeLessThanOrEqual(2);
-        expect(bar360.height).toBeLessThanOrEqual(bar360.viewportH - 50);
+        expect(bar360.bodyOverflowX).toBeLessThanOrEqual(2);
+        expect(bar360.height).toBeLessThanOrEqual(bar360.viewportH);
 
         await mobilePage.setViewportSize({ width: 320, height: 568 });
         await mobilePage.waitForTimeout(200);
         const bar320 = await mobilePage.evaluate(() => {
-          const bar = document.querySelector('.tt-display-settings-bar');
+          const modal = document.querySelector('.tt-settings-modal');
+          const body = document.querySelector('.tt-settings-body');
           return {
-            overflowX: bar ? bar.scrollWidth - bar.clientWidth : 0,
-            height: bar ? bar.getBoundingClientRect().height : 0,
+            overflowX: modal ? modal.scrollWidth - modal.clientWidth : 999,
+            bodyOverflowX: body ? body.scrollWidth - body.clientWidth : 999,
+            height: modal ? modal.getBoundingClientRect().height : 0,
             viewportH: window.innerHeight,
           };
         });
         expect(bar320.overflowX).toBeLessThanOrEqual(2);
-        expect(bar320.height).toBeLessThanOrEqual(bar320.viewportH - 50);
-        await closeDisplaySettingsOnViewport(mobilePage);
+        expect(bar320.bodyOverflowX).toBeLessThanOrEqual(2);
+        expect(bar320.height).toBeLessThanOrEqual(bar320.viewportH);
+        await closeSettingsModal(mobilePage);
 
         // Enter Zen mode on 320x568 (auto-compact): compact label "集中解除" visible, slim height, no search overlap
         await clickToolbarAction(mobilePage, '集中');

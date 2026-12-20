@@ -29,6 +29,8 @@ module TamaTsuzura.Client.App
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , SettingsTab(..)
+    , InspectorTab(..)
     , computeQuotaPercent
     , computeTrashRemainingDays
     , AuthState(..)
@@ -227,6 +229,10 @@ module TamaTsuzura.Client.App
     , resolveStateLocale
     , resolveStateMessages
     , isEditorEditableForMacro
+    , isSettingsTabOpen
+    , isInspectorTabOpen
+    , isSettingsModalBusy
+    , availableSettingsTabs
     , shouldAutoFocusEditorOnOpen
     , lookupClampedCursorPosition
     , currentDocWritingGoal
@@ -497,6 +503,8 @@ import           TamaTsuzura.Client.State
     , AccountSettingsState(..)
     , emptyAccountSettingsState
     , isAccountSettingsBusy
+    , SettingsTab(..)
+    , InspectorTab(..)
     , computeQuotaPercent
     , computeTrashRemainingDays
     , ServerVersionLoadState(..)
@@ -734,6 +742,10 @@ import           TamaTsuzura.Client.State.Helpers
     , canToggleZenMode
     , isEditorPaneVisible
     , isEditorEditableForMacro
+    , isSettingsTabOpen
+    , isInspectorTabOpen
+    , isSettingsModalBusy
+    , availableSettingsTabs
     , hasBlockingModalOpen
     , sameSelectedDocumentLightweight
     , diffContextCode
@@ -830,12 +842,11 @@ updateClient rawEnv action = do
                                 }
                             , backlinksState          = resetBacklinksState s.backlinksState
                             }
-                when stAfterDocCheck.metadataPanelOpen $
+                when (stAfterDocCheck.inspectorTab == Just InspectorOrganize) $
                     for_ stAfterDocCheck.selectedDocument (UpdateCore.requestDocumentBacklinks env)
             when ( ( not (isEditorPaneVisible stAfterDocCheck)
                         || hasBlockingModalOpen stAfterDocCheck
                         || stAfterDocCheck.quickPalette.commandPaletteOpen
-                        || stAfterDocCheck.shortcutsModalOpen
                         || stAfterDocCheck.exportModalOpen
                         || stAfterDocCheck.headerMenuOpen
                         || stAfterDocCheck.listBottomMenuOpen
@@ -852,13 +863,6 @@ updateClient rawEnv action = do
                 when (isJust stAfterDocCheck.macroUiState.macroActiveReplayId) $ do
                     modify (\ s -> s { macroUiState = s.macroUiState { macroActiveReplayId = Nothing } })
                     io_ (env.sendEditorCmd CmdMacroCancelReplay)
-                when stAfterDocCheck.macroUiState.macroRepeatModalOpen $
-                    modify $ \ s -> s
-                        { macroUiState = s.macroUiState
-                            { macroRepeatModalOpen = False
-                            , macroRepeatError     = Nothing
-                            }
-                        }
             let docMetaChanged :: Bool
                 docMetaChanged =
                     not (sameSelectedDocumentLightweight stAfterDocCheck.selectedDocument st0.selectedDocument)
@@ -894,7 +898,7 @@ updateClient rawEnv action = do
             stAfter <- get
             case action of
                 EditorEventReceived EvtBodyChanged{}
-                    | (stAfter.editorViewMode == ModeSplit || (stAfter.outline.outlinePanelOpen && stAfter.draft.format == FormatMarkdown))
+                    | (stAfter.editorViewMode == ModeSplit || (isJust stAfter.inspectorTab && stAfter.draft.format == FormatMarkdown))
                         && isJust stAfter.selectedDocument -> do
                         let nextSeq :: Int
                             nextSeq = stAfter.previewCache.previewDebounceSeq + 1
@@ -955,7 +959,6 @@ updateClient rawEnv action = do
                     stFinal0.filterState.status /= StatusTrashed
                         && not (hasBlockingModalOpen stFinal0)
                         && not stFinal0.quickPalette.commandPaletteOpen
-                        && not stFinal0.shortcutsModalOpen
                         && not stFinal0.exportModalOpen
                         && not stFinal0.headerMenuOpen
                         && not stFinal0.listBottomMenuOpen
@@ -975,7 +978,9 @@ updateClient rawEnv action = do
         modify (\ s -> s { diffBeforeSave = closeDiffBeforeSaveState s.diffBeforeSave })
     stFinal <- get
     let closedShortcutsModal :: Bool
-        closedShortcutsModal = st0.shortcutsModalOpen && not stFinal.shortcutsModalOpen
+        closedShortcutsModal =
+            isSettingsTabOpen SettingsTabShortcuts st0
+                && not (isSettingsTabOpen SettingsTabShortcuts stFinal)
 
         lostCustomizeCapability :: Bool
         lostCustomizeCapability =
@@ -1001,7 +1006,7 @@ updateClient rawEnv action = do
                 }
             }
         io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-    when (not stFinal.shortcutsModalOpen && isJust stFinal.shortcutsTransferError) $
+    when (not (isSettingsTabOpen SettingsTabShortcuts stFinal) && isJust stFinal.shortcutsTransferError) $
         modify (\ s -> s { shortcutsTransferError = Nothing })
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
@@ -1123,9 +1128,21 @@ updateClientCore env action = case action of
     SetSyncDisplaySettings a1 ->
         UpdateDisplay.handleSetSyncDisplaySettings env a1
     ToggleDisplaySettings ->
-        UpdateDisplay.handleToggleDisplaySettings
-    ToggleDisplayAdvancedSettings ->
-        UpdateDisplay.handleToggleDisplayAdvancedSettings
+        UpdateDisplay.handleToggleDisplaySettings env
+    OpenSettingsModal a1 ->
+        UpdateDisplay.handleOpenSettingsModal env a1
+    SwitchSettingsTab a1 ->
+        UpdateDisplay.handleSwitchSettingsTab env a1
+    CloseSettingsModal ->
+        UpdateDisplay.handleCloseSettingsModal
+    CycleThemeMode ->
+        UpdateDisplay.handleCycleThemeMode env
+    ToggleInspector ->
+        UpdateDisplay.handleToggleInspector env
+    OpenInspectorTab a1 ->
+        UpdateDisplay.handleOpenInspectorTab env a1
+    CloseInspector ->
+        UpdateDisplay.handleCloseInspector
     ToggleHeaderMenu ->
         UpdateDisplay.handleToggleHeaderMenu
     ToggleListBottomMenu ->
@@ -1199,7 +1216,7 @@ updateClientCore env action = case action of
     UnfoldAllEditor ->
         UpdateDisplay.handleUnfoldAllEditor env
     ToggleOutlinePanel ->
-        UpdateDisplay.handleToggleOutlinePanel
+        UpdateDisplay.handleToggleOutlinePanel env
     CloseOutlinePanel ->
         UpdateDisplay.handleCloseOutlinePanel
     JumpToOutlineHeading a1 a2 ->
@@ -1231,7 +1248,7 @@ updateClientCore env action = case action of
     InsertLinkSnippet ->
         UpdateDisplay.handleInsertLinkSnippet env
     ToggleShortcutsModal ->
-        UpdateDisplay.handleToggleShortcutsModal
+        UpdateDisplay.handleToggleShortcutsModal env
     CloseShortcutsModal ->
         UpdateDisplay.handleCloseShortcutsModal
     ShortcutEditorAct a1 ->
@@ -1451,7 +1468,7 @@ updateClientCore env action = case action of
     DocumentPermanentlyDeleted a1 a2 a3 ->
         UpdateDocs.handleDocumentPermanentlyDeleted env a1 a2 a3
     ToggleExtensionsPanel ->
-        UpdateEditor.handleToggleExtensionsPanel
+        UpdateEditor.handleToggleExtensionsPanel env
     ToggleExtensionEnabled a1 ->
         UpdateEditor.handleToggleExtensionEnabled env a1
     UpdateExtensionParam a1 a2 a3 a4 ->
@@ -1473,7 +1490,7 @@ updateClientCore env action = case action of
     CancelExtensionParamPrompt ->
         UpdateEditor.handleCancelExtensionParamPrompt
     ToggleLintPanel ->
-        UpdateEditor.handleToggleLintPanel
+        UpdateEditor.handleToggleLintPanel env
     ClearLintDiagnostics ->
         UpdateEditor.handleClearLintDiagnostics env
     JumpToDiagnostic a1 ->

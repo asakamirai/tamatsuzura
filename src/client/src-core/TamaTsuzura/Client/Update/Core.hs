@@ -37,6 +37,12 @@ module TamaTsuzura.Client.Update.Core
     , closeVersionInfoState
     , closeVersionInfoIfIdle
     , closeBackupZipIfIdle
+    , determineServerVersionState
+    , openOrSwitchSettingsTab
+    , toggleSettingsTab
+    , closeSettingsModalIfIdle
+    , openOrToggleInspectorTab
+    , closeInspectorState
     , finalizeLocalLogout
     , executeLogout
     , syncLocalDraftForCurrentState
@@ -100,8 +106,11 @@ import           TamaTsuzura.Client.Api
     , clearApiClientEtagCache
     , createDocument
     , createDocumentWithIdempotencyKey
+    , fetchActiveSessions
     , fetchHealth
     , fetchPublicSharedDocument
+    , fetchStorageUsage
+    , fetchSystemVersion
     , fetchWorkspaceBootstrap
     , getCurrentUser
     , getDocument
@@ -212,6 +221,7 @@ import           TamaTsuzura.Common.Revision     (RevisionDetail(..), RevisionNo
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
+    , DocumentFormat(..)
     , DocumentId
     , DocumentLifecycle(..)
     , DocumentSummary(..)
@@ -242,9 +252,11 @@ import           TamaTsuzura.ExtensionApi
     )
 
 import           TamaTsuzura.Client.Action
-    ( ClientAction(..)
-    , RevisionDiffAction(..)
+    ( AccountSettingsAction(..)
+    , ClientAction(..)
     , DraftCenterMergeAction(..)
+    , RevisionDiffAction(..)
+    , VersionInfoAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applySessionExpired
@@ -255,6 +267,12 @@ import           TamaTsuzura.Client.State
     , ClientEnv(..)
     , ConnectionStatus(..)
     , emptyAuthFormState
+    , AccountSettingsState(..)
+    , emptyAccountSettingsState
+    , SettingsTab(..)
+    , InspectorTab(..)
+    , ServerVersionLoadState(..)
+    , SystemDiagnosticsClient(..)
     , VersionInfoModalState(..)
     , AuthState(..)
     , currentAuthSession
@@ -292,6 +310,7 @@ import           TamaTsuzura.Client.State
     , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
+    , OutlineState(..)
     , ExtensionRuntimeState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -312,6 +331,12 @@ import           TamaTsuzura.Client.State.Helpers
     , isCurrentDocumentDirty
     , shouldRenderListPane
     , isSwrPending
+    , isSettingsModalBusy
+    , closeSettingsModalStateIfIdle
+    , isSettingsTabOpen
+    , availableSettingsTabs
+    , hasBlockingModalOpen
+    , isEditorPaneVisible
     , filterDraftsForOwner
     , syncDirtyFlagsKeepPending
     , syncAllDirtyFlags
@@ -1049,21 +1074,207 @@ isOfflineLogoutContext st =
             AuthOfflineCached{} -> True
             _                   -> False
 
--- | バージョン情報モーダルの表示状態と一時メッセージを閉鎖状態へリセットする。
+-- | バージョン情報タブの表示状態と一時メッセージを閉鎖状態へリセットする。
 closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
 closeVersionInfoState vi = vi
-    { modalOpen              = False
-    , isCheckingSw           = False
+    { isCheckingSw           = False
     , confirmingCacheRebuild = False
     , isRebuildingCache      = False
     , fetchSeq               = vi.fetchSeq + 1
     }
 
--- | キャッシュ再構築処理が進行中でない場合のみバージョン情報モーダルを閉じる。
+-- | キャッシュ再構築処理が進行中でない場合のみバージョン情報タブ状態をリセットする。
 closeVersionInfoIfIdle :: VersionInfoModalState -> VersionInfoModalState
 closeVersionInfoIfIdle vi
     | vi.isRebuildingCache = vi
     | otherwise            = closeVersionInfoState vi
+
+-- | 現在の認証・ネットワーク状態からサーバ側バージョン情報の初期読込状態を判定する。
+determineServerVersionState :: ClientState -> ServerVersionLoadState
+determineServerVersionState st
+    | st.networkStatus == NetworkOffline = ServerVersionOffline
+    | otherwise = case st.authState of
+        AuthAuthenticated{} -> ServerVersionLoading
+        AuthOfflineCached{} -> ServerVersionOffline
+        _                   -> ServerVersionUnauthenticated
+
+-- | 統合設定モーダルを指定タブで開く、または開いているモーダル内でタブを切り替える (M78 RF-UI-01)。
+-- タブ切替時に旧タブの一時状態（パスワード表示・二段階確認等）を安全にリセットし、
+-- アカウント・同期タブやアプリ情報タブへの遷移時は必要なオンデマンド取得を自動発火する。
+openOrSwitchSettingsTab :: ClientEnv -> SettingsTab -> Effect () () ClientState ClientAction
+openOrSwitchSettingsTab env targetTab = do
+    st <- get
+    let allowed :: Bool
+        allowed = targetTab `elem` availableSettingsTabs st
+
+        blockedByOtherModal :: Bool
+        blockedByOtherModal = isNothing st.settingsModalTab && hasBlockingModalOpen st
+
+        blockedByAccountGuard :: Bool
+        blockedByAccountGuard =
+            targetTab == SettingsTabAccount
+                && (st.isLoggingOut || isSwrPending st || isNothing (currentUserProfile st))
+    when (allowed && st.settingsModalTab /= Just targetTab && not blockedByOtherModal && not blockedByAccountGuard && not (isSettingsModalBusy st)) $ do
+        let leavingAccount :: Bool
+            leavingAccount = st.settingsModalTab == Just SettingsTabAccount && targetTab /= SettingsTabAccount
+
+            leavingAbout :: Bool
+            leavingAbout = st.settingsModalTab == Just SettingsTabAbout && targetTab /= SettingsTabAbout
+        when leavingAccount $
+            modify $ \ s -> s
+                { accountSettings = emptyAccountSettingsState
+                    { sessionsFetchSeq = s.accountSettings.sessionsFetchSeq + 1
+                    }
+                }
+        when leavingAbout $
+            modify (\ s -> s { versionInfo = closeVersionInfoIfIdle s.versionInfo })
+        modify $ \ s -> s
+            { settingsModalTab   = Just targetTab
+            , zenModeActive      = targetTab /= SettingsTabExtensions && s.zenModeActive
+            , revisionHistory    =
+                if targetTab == SettingsTabExtensions
+                    then resetRevisionHistory s.revisionHistory
+                    else s.revisionHistory
+            , headerMenuOpen     = False
+            , listBottomMenuOpen = False
+            , toolbarMenuOpen    = False
+            , openDocRowMenuId   = Nothing
+            , quickPalette       = s.quickPalette { commandPaletteOpen = False }
+            , exportModalOpen    = False
+            }
+        case targetTab of
+            SettingsTabAccount -> do
+                stNow <- get
+                for_ (currentUserProfile stNow) $ \ userProf -> do
+                    let seqNo :: Int
+                        seqNo = stNow.authSessionSeq
+
+                        nextFetchSeq :: Int
+                        nextFetchSeq = stNow.accountSettings.sessionsFetchSeq + 1
+
+                        uid :: UserId
+                        uid = userProf.id
+
+                        canFetchOnline :: Bool
+                        canFetchOnline = isJust (currentAuthSession stNow) && stNow.networkStatus == NetworkOnline
+                    modify $ \ s -> s
+                        { accountSettings = emptyAccountSettingsState
+                            { accountDisplayNameInput = maybe "" toText userProf.displayName
+                            , isLoadingStorageUsage   = canFetchOnline
+                            , isLoadingSessions       = canFetchOnline
+                            , sessionsFetchSeq        = nextFetchSeq
+                            , isLoadingLocalCache     = True
+                            , trashRetentionDraft     = s.trashRetentionDays
+                            }
+                        }
+                    when canFetchOnline $ do
+                        withAuthedApi env $ \ api -> do
+                            now <- env.getCurrentUtcTime
+                            AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+                        withAuthedApi env (fmap (AccountSettingsAct . ActiveSessionsLoaded seqNo nextFetchSeq) . fetchActiveSessions)
+                    io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
+            SettingsTabAbout -> do
+                stNow <- get
+                let nextFetchSeq :: Int
+                    nextFetchSeq = stNow.versionInfo.fetchSeq + 1
+
+                    initialServerState :: ServerVersionLoadState
+                    initialServerState = determineServerVersionState stNow
+
+                    shouldFetchServer :: Bool
+                    shouldFetchServer = initialServerState == ServerVersionLoading
+                modify $ \ s -> s
+                    { versionInfo = s.versionInfo
+                        { serverState            = initialServerState
+                        , isCheckingSw           = False
+                        , swCheckOutcome         = Nothing
+                        , confirmingCacheRebuild = False
+                        , isRebuildingCache      = False
+                        , cacheRebuildOutcome    = Nothing
+                        , fetchSeq               = nextFetchSeq
+                        }
+                    }
+                io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+                when shouldFetchServer $
+                    withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult stNow.authSessionSeq nextFetchSeq) . fetchSystemVersion)
+            _ -> pure ()
+
+-- | 統合設定モーダルを指定タブでトグル開閉する（同一タブが開いていれば閉じ、別タブ／閉鎖中ならそのタブを開く）。
+toggleSettingsTab :: ClientEnv -> SettingsTab -> Effect () () ClientState ClientAction
+toggleSettingsTab env targetTab = do
+    st <- get
+    if st.settingsModalTab == Just targetTab
+        then closeSettingsModalIfIdle
+        else openOrSwitchSettingsTab env targetTab
+
+-- | 進行中のアカウント変更・キャッシュ再構築がない場合のみ統合設定モーダルを閉じて一時状態を初期化する。
+closeSettingsModalIfIdle :: Effect () () ClientState ClientAction
+closeSettingsModalIfIdle = modify closeSettingsModalStateIfIdle
+
+-- | 共通文書インスペクタドロワーを閉じた状態へ純粋遷移する（アウトラインキャッシュも解放）。
+closeInspectorState :: ClientState -> ClientState
+closeInspectorState s = s
+    { inspectorTab = Nothing
+    , outline      = s.outline
+        { hasCachedOutline        = False
+        , cachedOutlineSource     = ""
+        , cachedOutlineHeadings   = []
+        , cachedOutlineCharCounts = []
+        }
+    }
+
+-- | 共通文書インスペクタドロワーを指定タブで開く／切り替える（@toggleIfSame == True@ で同一タブ再押下時に閉じる）。
+openOrToggleInspectorTab :: ClientEnv -> InspectorTab -> Bool -> Effect () () ClientState ClientAction
+openOrToggleInspectorTab env targetTab toggleIfSame = do
+    st <- get
+    let settingsAllowsInspector :: Bool
+        settingsAllowsInspector =
+            isNothing st.settingsModalTab
+                || (targetTab == InspectorDiagnostics && isSettingsTabOpen SettingsTabExtensions st)
+
+        blockedByOtherModal :: Bool
+        blockedByOtherModal =
+            isSettingsModalBusy st
+                || hasBlockingModalOpen (st { settingsModalTab = Nothing })
+
+        canOpen :: Bool
+        canOpen =
+            isJust st.selectedDocument
+                && isEditorPaneVisible st
+                && not st.revisionHistory.isHistoryOpen
+                && not blockedByOtherModal
+                && settingsAllowsInspector
+                && (not toggleIfSame || targetTab /= InspectorOutline || st.draft.format == FormatMarkdown)
+    when canOpen $
+        if toggleIfSame && st.inspectorTab == Just targetTab
+            then modify $ \ s -> (closeInspectorState s)
+                { headerMenuOpen     = False
+                , listBottomMenuOpen = False
+                , toolbarMenuOpen    = False
+                , openDocRowMenuId   = Nothing
+                }
+            else unless (not toggleIfSame && st.inspectorTab == Just targetTab) $ do
+                when (isSettingsTabOpen SettingsTabExtensions st) closeSettingsModalIfIdle
+                modify $ \ s -> s
+                    { inspectorTab       = Just targetTab
+                    , lastInspectorTab   = targetTab
+                    , headerMenuOpen     = False
+                    , listBottomMenuOpen = False
+                    , toolbarMenuOpen    = False
+                    , openDocRowMenuId   = Nothing
+                    }
+                when (targetTab == InspectorOrganize) $ do
+                    ensureTagsAndFoldersLoaded env
+                    for_ st.selectedDocument $ \ doc -> do
+                        stNow <- get
+                        let needsFetch :: Bool
+                            needsFetch =
+                                stNow.backlinksState.backlinksDocId /= Just doc.id
+                                    || (stNow.backlinksState.backlinksFromCache
+                                            && stNow.networkStatus == NetworkOnline
+                                            && isJust (currentAuthSession stNow)
+                                            && not (isLocalDocumentId doc.id))
+                        when needsFetch (requestDocumentBacklinks env doc)
 
 -- | バックアップ復元・ZIP 出力がいずれも進行中でない場合のみバックアップ／ZIP モーダルを閉じる。
 closeBackupZipIfIdle :: BackupZipModalState -> BackupZipModalState
@@ -1372,10 +1583,9 @@ applyConflictToEditor env baseDoc conflict = do
                 , canUndo                 = False
                 , canRedo                 = False
                 , revisionHistory         = resetRevisionHistory s.revisionHistory
+                , inspectorTab            = Nothing
                 , extRuntime = s.extRuntime
-                    { extensionsPanelOpen     = False
-                    , lintDiagnostics         = []
-                    , lintPanelOpen           = False
+                    { lintDiagnostics         = []
                     , lastLintCommand         = Nothing
                     , extParamPrompt          = Nothing
                     }
@@ -1995,31 +2205,31 @@ enterPublicShareRoute env token = do
 
         initDir :: PreviewWritingDirection
         initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
-    modify $ \ s -> (clearSelectedDocumentState s)
-        { publicShareView              = Just (initialPublicShareViewState nextSeq initDir token)
-        , openingDocumentId            = Nothing
-        , autoOpeningDraftId           = Nothing
-        , routing = (clearSelectedDocumentState s).routing
-            { openingHistoryMode           = Nothing
-            , openingFromDeepLink          = False
-            , pendingDeepLinkDocId         = Nothing
-            , pendingRouteError            = Nothing
-            , suppressInitialDraftAutoOpen = True
-            }
-        , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump            = Nothing }
-        , lastError                    = Nothing
-        , headerMenuOpen               = False
-        , listBottomMenuOpen           = False
-        , toolbarMenuOpen              = False
-        , openDocRowMenuId             = Nothing
-        , displaySettingsOpen          = False
-        , shortcutsModalOpen           = False
-        , quickPalette = (clearSelectedDocumentState s).quickPalette { commandPaletteOpen           = False }
-        , exportModalOpen              = False
-        , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
-        , backupZip                    = closeBackupZipIfIdle s.backupZip
-        , shareModal                   = resetDocumentShareModalState s.shareModal
-        }
+    modify $ \ s ->
+        let base :: ClientState
+            base = closeSettingsModalStateIfIdle (clearSelectedDocumentState s)
+        in  base
+                { publicShareView              = Just (initialPublicShareViewState nextSeq initDir token)
+                , openingDocumentId            = Nothing
+                , autoOpeningDraftId           = Nothing
+                , routing = base.routing
+                    { openingHistoryMode           = Nothing
+                    , openingFromDeepLink          = False
+                    , pendingDeepLinkDocId         = Nothing
+                    , pendingRouteError            = Nothing
+                    , suppressInitialDraftAutoOpen = True
+                    }
+                , savedSearch = base.savedSearch { pendingSearchJump = Nothing }
+                , lastError                    = Nothing
+                , headerMenuOpen               = False
+                , listBottomMenuOpen           = False
+                , toolbarMenuOpen              = False
+                , openDocRowMenuId             = Nothing
+                , quickPalette = base.quickPalette { commandPaletteOpen = False }
+                , exportModalOpen              = False
+                , backupZip                    = closeBackupZipIfIdle base.backupZip
+                , shareModal                   = resetDocumentShareModalState base.shareModal
+                }
     io (ShareAct . ShareActPublicLoaded nextSeq token <$> fetchPublicSharedDocument env.apiClient token)
 
 -- | 不正な @/shared/...@ ルートへ遷移し、未存在／無効リンク画面を表示する (M71 Phase 3)。
@@ -2031,31 +2241,31 @@ enterInvalidPublicShareRoute = do
 
         initDir :: PreviewWritingDirection
         initDir = maybe st.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) st.publicShareView
-    modify $ \ s -> (clearSelectedDocumentState s)
-        { publicShareView              = Just (notFoundPublicShareViewState nextSeq initDir)
-        , openingDocumentId            = Nothing
-        , autoOpeningDraftId           = Nothing
-        , routing = (clearSelectedDocumentState s).routing
-            { openingHistoryMode           = Nothing
-            , openingFromDeepLink          = False
-            , pendingDeepLinkDocId         = Nothing
-            , pendingRouteError            = Nothing
-            , suppressInitialDraftAutoOpen = True
-            }
-        , savedSearch = (clearSelectedDocumentState s).savedSearch { pendingSearchJump            = Nothing }
-        , lastError                    = Nothing
-        , headerMenuOpen               = False
-        , listBottomMenuOpen           = False
-        , toolbarMenuOpen              = False
-        , openDocRowMenuId             = Nothing
-        , displaySettingsOpen          = False
-        , shortcutsModalOpen           = False
-        , quickPalette = (clearSelectedDocumentState s).quickPalette { commandPaletteOpen           = False }
-        , exportModalOpen              = False
-        , versionInfo                  = closeVersionInfoIfIdle s.versionInfo
-        , backupZip                    = closeBackupZipIfIdle s.backupZip
-        , shareModal                   = resetDocumentShareModalState s.shareModal
-        }
+    modify $ \ s ->
+        let base :: ClientState
+            base = closeSettingsModalStateIfIdle (clearSelectedDocumentState s)
+        in  base
+                { publicShareView              = Just (notFoundPublicShareViewState nextSeq initDir)
+                , openingDocumentId            = Nothing
+                , autoOpeningDraftId           = Nothing
+                , routing = base.routing
+                    { openingHistoryMode           = Nothing
+                    , openingFromDeepLink          = False
+                    , pendingDeepLinkDocId         = Nothing
+                    , pendingRouteError            = Nothing
+                    , suppressInitialDraftAutoOpen = True
+                    }
+                , savedSearch = base.savedSearch { pendingSearchJump = Nothing }
+                , lastError                    = Nothing
+                , headerMenuOpen               = False
+                , listBottomMenuOpen           = False
+                , toolbarMenuOpen              = False
+                , openDocRowMenuId             = Nothing
+                , quickPalette = base.quickPalette { commandPaletteOpen = False }
+                , exportModalOpen              = False
+                , backupZip                    = closeBackupZipIfIdle base.backupZip
+                , shareModal                   = resetDocumentShareModalState base.shareModal
+                }
 
 -- | 文書ダイレクト起動完了後にアイドル補完を発火させるまでの猶予時間 (ミリ秒)。
 -- 編集開始直後の初期クリティカルパスと競合させずに設定同期や軽量キュー確認を行うための遅延値。

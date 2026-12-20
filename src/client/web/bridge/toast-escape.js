@@ -82,37 +82,6 @@ function shouldCloseOverflowMenuOnEscape(
   );
 }
 
-function shouldCloseAdvancedSheetOnEscape(
-  event,
-  rootDoc = typeof document !== "undefined" ? document : null,
-  isNarrowViewport = typeof window !== "undefined" ? window.innerWidth < 900 : false
-) {
-  if (
-    !isNarrowViewport ||
-    !event ||
-    !rootDoc ||
-    event.key !== "Escape" ||
-    event.defaultPrevented ||
-    event.isComposing ||
-    event.keyCode === 229
-  ) {
-    return false;
-  }
-  if (typeof rootDoc.querySelector !== "function") {
-    return false;
-  }
-  if (
-    rootDoc.querySelector(".tt-modal-backdrop") ||
-    rootDoc.querySelector('[data-shortcut-recording="true"]') ||
-    rootDoc.querySelector(".tt-overflow-panel.tt-overflow-open") ||
-    rootDoc.querySelector(".tt-doc-row-menu-panel.tt-doc-row-menu-open") ||
-    rootDoc.querySelector(".tt-stats-popover")
-  ) {
-    return false;
-  }
-  return Boolean(rootDoc.querySelector('.tt-display-advanced-section [data-sheet-close="true"]:not(:disabled)'));
-}
-
 function shouldDismissToastOnEscape(
   event,
   rootDoc = typeof document !== "undefined" ? document : null
@@ -387,7 +356,6 @@ export {
   computeTreeKeyboardAction,
   isToastFocused,
   isToastHovered,
-  shouldCloseAdvancedSheetOnEscape,
   shouldCloseOverflowMenuOnEscape,
   shouldCloseStatsPopoverOnEscape,
   shouldDismissToastOnEscape,

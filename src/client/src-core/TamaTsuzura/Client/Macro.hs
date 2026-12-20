@@ -18,6 +18,7 @@ module TamaTsuzura.Client.Macro
       -- * UI ロケール別ステップ整形
     , formatMacroStepJapanese
     , formatMacroStepLocalized
+    , resolveEffectiveRepeatSlotId
       -- re-export
     , maxMacroSlots
     , maxMacroSteps
@@ -447,6 +448,18 @@ formatMacroStepLocalized isEn step
                     <> [ if useEn then "Word" else "単語" | snap.wholeWord ]
                     <> [ if useEn then "Regex" else "正規表現" | snap.useRegex ]
         in  if null flags then "" else " [" <> Txt.intercalate "/" flags <> "]"
+
+-- | 統合マクロ管理・繰り返し再生モーダルで選択中の対象スロット ID を実在スロットへ安全に解決する。
+-- Update 層と View 層で単一ソースを共有し、スロット削除や同期置換直後でも表示と実行対象を一致させる。
+resolveEffectiveRepeatSlotId :: MacroSlotId -> MacroStore -> MacroSlotId
+resolveEffectiveRepeatSlotId rawSlotId store =
+    case findMacroSlot rawSlotId store of
+        Just _  -> rawSlotId
+        Nothing -> case findMacroSlot store.activeSlotId store of
+            Just _  -> store.activeSlotId
+            Nothing -> case store.slots of
+                (firstSlot : _) -> firstSlot.slotId
+                []              -> rawSlotId
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM

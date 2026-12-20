@@ -2,37 +2,13 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeSettingsModal,
   getExtraHeaders,
   loginOrRegisterShared,
   makeTestUser,
   openApp,
+  openSettingsModal,
 } from '../helpers/live.mjs';
-
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
 
 async function openAccountModalOnViewport(page) {
   const pillBtn = page.locator('.tt-header .tt-user-pill-btn');
@@ -44,7 +20,8 @@ async function openAccountModalOnViewport(page) {
     await expect(panel).toBeVisible();
     await panel.locator('.tt-user-pill-btn').click();
   }
-  await expect(page.locator('.tt-modal-card')).toContainText('アカウント設定');
+  await expect(page.locator('.tt-settings-modal-account')).toBeVisible({ timeout: 10_000 });
+  await expect(page.locator('.tt-account-modal')).toBeVisible({ timeout: 10_000 });
 }
 
 test.describe('MT-58: Password Visibility Toggle across Auth & Account Forms (M44)', () => {
@@ -172,9 +149,10 @@ test.describe('MT-58: Password Visibility Toggle across Auth & Account Forms (M4
       }
 
       // Standard density restores >= 44px touch targets on auth password toggle & input
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      const authStdSettings = await openSettingsModal(page, 'display');
+      await authStdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
+      await closeSettingsModal(page);
       const authStandard = await page.evaluate(() => {
         const input = document.querySelector('#tt-auth-password');
         const btn = document.querySelector('.tt-auth-form .tt-password-toggle-btn');
@@ -186,9 +164,10 @@ test.describe('MT-58: Password Visibility Toggle across Auth & Account Forms (M4
       expect(authStandard.inputHeight).toBeGreaterThanOrEqual(44);
       expect(authStandard.btnHeight).toBeGreaterThanOrEqual(44);
 
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
+      const authAutoSettings = await openSettingsModal(page, 'display');
+      await authAutoSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       // Enter key in password input submits form (does not trigger toggle) and resets visibility to masked.
       // Use a per-run unique nonexistent username so repeated live runs never accumulate login:<user>:<ip> 429 limits.
@@ -335,22 +314,22 @@ test.describe('MT-58: Password Visibility Toggle across Auth & Account Forms (M4
       await expect(modal).toHaveCount(0);
 
       // Standard density restores >= 44px touch targets inside account modal
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
+      const accStdSettings = await openSettingsModal(page, 'display');
+      await accStdSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '標準' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'standard');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       await openAccountModalOnViewport(page);
       const accStandard = await measureModalPw();
       expect(accStandard.inputHeight).toBeGreaterThanOrEqual(44);
       expect(accStandard.btnHeight).toBeGreaterThanOrEqual(44);
-      await modal.getByRole('button', { name: '閉じる' }).click();
+      await closeSettingsModal(page);
 
       // Restore Auto density before finishing
-      await openDisplaySettingsOnViewport(page);
-      await page.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
+      const accAutoSettings = await openSettingsModal(page, 'display');
+      await accAutoSettings.getByRole('group', { name: 'レイアウト' }).getByRole('button', { name: '自動' }).click();
       await expect(page.locator('html')).toHaveAttribute('data-layout-density', 'auto');
-      await closeDisplaySettingsOnViewport(page);
+      await closeSettingsModal(page);
 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);

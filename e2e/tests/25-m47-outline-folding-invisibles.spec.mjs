@@ -2,10 +2,15 @@ import { test, expect } from '@playwright/test';
 import {
   LiveApiClient,
   attachErrorCollectors,
+  closeInspector,
+  closeSettingsModal,
   createNewDocumentViaUi,
   getExtraHeaders,
   loginOrRegisterShared,
   openApp,
+  openInspectorTab,
+  openSettingsModal,
+  openToolbarMoreMenu,
 } from '../helpers/live.mjs';
 
 async function setEditorBodyAndCursor(page, text, cursorPos = 0) {
@@ -44,41 +49,14 @@ async function moveCursorToLine(page, lineNumber) {
   await page.waitForTimeout(220);
 }
 
-async function openDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (await bar.isVisible().catch(() => false)) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'visible', timeout: 10_000 });
-}
-
-async function closeDisplaySettingsOnViewport(page) {
-  const bar = page.locator('.tt-display-settings-bar');
-  if (!(await bar.isVisible().catch(() => false))) {
-    return;
-  }
-  const menuBtn = page.locator('.tt-header').getByRole('button', { name: 'メニュー' });
-  if (await menuBtn.isVisible().catch(() => false)) {
-    await menuBtn.click();
-  }
-  await page.locator('.tt-header').getByRole('button', { name: '表示' }).click();
-  await bar.waitFor({ state: 'hidden', timeout: 10_000 });
-}
-
 async function setDisplayOption(page, groupLabel, buttonLabel) {
-  await openDisplaySettingsOnViewport(page);
-  await page
-    .locator('.tt-display-settings-bar')
-    .getByLabel(groupLabel)
+  const modal = await openSettingsModal(page, 'display');
+  await modal
+    .getByRole('group', { name: groupLabel })
     .getByRole('button', { name: buttonLabel, exact: true })
     .click();
   await page.waitForTimeout(200);
-  await closeDisplaySettingsOnViewport(page);
+  await closeSettingsModal(page);
 }
 
 async function clickToolbarAction(page, label) {
@@ -87,11 +65,8 @@ async function clickToolbarAction(page, label) {
     await directBtn.click();
     return;
   }
-  await page.locator('.tt-editor-toolbar').getByRole('button', { name: 'その他' }).click();
-  await page
-    .locator('.tt-overflow-panel.tt-overflow-open')
-    .getByRole('button', { name: label, exact: true })
-    .click();
+  const menu = await openToolbarMoreMenu(page);
+  await menu.getByRole('button', { name: label, exact: true }).click();
 }
 
 test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace Toggle (M47)', () => {
@@ -156,11 +131,11 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
         }
       });
 
-      // 2. Open Live Outline via toolbar button and verify heading extraction, hierarchy, and DOM stability
-      await clickToolbarAction(page, 'アウトライン');
-      const outlinePanel = page.locator('.tt-outline-panel');
+      // 2. Open Live Outline inside unified Document Inspector and verify heading extraction, hierarchy, and DOM stability
+      const inspector = await openInspectorTab(page, 'outline');
+      const outlinePanel = inspector.locator('.tt-outline-panel');
       await expect(outlinePanel).toBeVisible();
-      await expect(outlinePanel.locator('.tt-outline-count')).toHaveText('4');
+      await expect(inspector.locator('#tt-inspector-tab-outline .tt-inspector-tab-badge')).toHaveText('4');
 
       const outlineItems = await outlinePanel.locator('.tt-outline-item').evaluateAll((btns) =>
         btns.map((b) => ({
@@ -335,7 +310,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
       await expect(page.locator('.tt-workspace-preview')).toBeVisible();
       await expect(page.locator('[data-preview-expand-all="true"]')).toBeVisible();
 
-      await clickToolbarAction(page, 'アウトライン');
+      await openInspectorTab(page, 'outline');
       await expect(page.locator('.tt-outline-panel')).toBeVisible();
 
       // Clicking early heading '# 冒頭見出し' keeps the 250-block cap active
@@ -364,21 +339,29 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
       await expect(page.locator('.tt-workspace-edit')).toBeVisible();
       await setEditorBodyAndCursor(page, sampleMd, 0);
 
-      // 8. PlainText format hides Outline & Folding controls/gutter while preserving invisible whitespace toggle
-      await clickToolbarAction(page, '整理');
+      // 8. PlainText format disables Outline headings & Folding controls/gutter while preserving invisible whitespace toggle
+      await openInspectorTab(page, 'organize');
       await page.locator('#tt-meta-format-select').selectOption('plain_text');
       await expect(page.locator('.tt-outline-panel')).toHaveCount(0);
-      await expect(page.locator('.tt-outline-toggle-btn')).toHaveCount(0);
       await expect(page.locator('.tt-fold-all-btn')).toHaveCount(0);
       await expect(page.locator('.cm-foldGutter')).toHaveCount(0);
+
+      // Switching to Outline tab in PlainText displays empty hint without headings or badge
+      await openInspectorTab(page, 'outline');
+      await expect(page.locator('.tt-outline-panel .tt-outline-empty')).toContainText(
+        'アウトラインは Markdown 文書で利用できます。'
+      );
+      await expect(page.locator('.tt-outline-item')).toHaveCount(0);
+      await expect(page.locator('#tt-inspector-tab-outline .tt-inspector-tab-badge')).toHaveCount(0);
 
       await setDisplayOption(page, '不可視文字', '表示');
       await expect(page.locator('.tt-inv-fullwidth-space').first()).toBeVisible();
       await setDisplayOption(page, '不可視文字', '非表示');
 
       // Switch back to Markdown (document matches last saved state cleanly -> already saved)
+      await openInspectorTab(page, 'organize');
       await page.locator('#tt-meta-format-select').selectOption('markdown');
-      await clickToolbarAction(page, '整理');
+      await closeInspector(page);
       await expect(page.locator('.tt-state-saved')).toBeVisible({ timeout: 15_000 });
 
       // 9. Mobile narrow (360x640 & 320x568, hasTouch: true) compact, standard 44px, and M28 bottom toolbar checks
@@ -400,6 +383,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
         await mobilePage.locator('.cm-content').waitFor({ state: 'visible', timeout: 20_000 });
 
         await clickToolbarAction(mobilePage, 'アウトライン');
+        await expect(mobilePage.locator('.tt-inspector-drawer')).toBeVisible();
         await expect(mobilePage.locator('.tt-outline-panel')).toBeVisible();
 
         for (const vp of [
@@ -410,20 +394,20 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
           await mobilePage.waitForTimeout(220);
 
           const compactMetrics = await mobilePage.evaluate(() => {
-            const panel = document.querySelector('.tt-outline-panel');
-            const item = panel ? panel.querySelector('.tt-outline-item') : null;
-            const closeBtn = panel ? panel.querySelector('.tt-outline-close-btn') : null;
+            const drawer = document.querySelector('.tt-inspector-drawer');
+            const item = drawer ? drawer.querySelector('.tt-outline-item') : null;
+            const closeBtn = drawer ? drawer.querySelector('.tt-outline-close-btn') : null;
             return {
               docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-              panelOverflow: panel ? panel.scrollWidth - panel.clientWidth : 999,
-              panelHeight: panel ? panel.getBoundingClientRect().height : 999,
+              panelOverflow: drawer ? drawer.scrollWidth - drawer.clientWidth : 999,
+              panelHeight: drawer ? drawer.getBoundingClientRect().height : 999,
               itemH: item ? item.getBoundingClientRect().height : 0,
               closeH: closeBtn ? closeBtn.getBoundingClientRect().height : 999,
             };
           });
           expect(compactMetrics.docOverflow).toBeLessThanOrEqual(2);
           expect(compactMetrics.panelOverflow).toBeLessThanOrEqual(2);
-          expect(compactMetrics.panelHeight).toBeLessThanOrEqual(210);
+          expect(compactMetrics.panelHeight).toBeLessThanOrEqual(280);
           expect(compactMetrics.itemH).toBeGreaterThan(0);
           expect(compactMetrics.itemH).toBeLessThan(38);
           expect(compactMetrics.closeH).toBeLessThan(38);
@@ -438,7 +422,7 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
         await setDisplayOption(mobilePage, 'レイアウト', '標準');
         const stdMetrics = await mobilePage.evaluate(() => {
           const item = document.querySelector('.tt-outline-panel .tt-outline-item');
-          const closeBtn = document.querySelector('.tt-outline-panel .tt-outline-close-btn');
+          const closeBtn = document.querySelector('.tt-inspector-drawer .tt-outline-close-btn');
           return {
             itemH: item ? item.getBoundingClientRect().height : 0,
             closeH: closeBtn ? closeBtn.getBoundingClientRect().height : 0,
@@ -447,25 +431,25 @@ test.describe('MT-61: Live Outline Panel, Code Folding & Invisible Whitespace To
         expect(stdMetrics.itemH).toBeGreaterThanOrEqual(44);
         expect(stdMetrics.closeH).toBeGreaterThanOrEqual(44);
 
-        // M28 Bottom Toolbar compatibility with open Outline panel at 360x640
+        // M28 Bottom Toolbar compatibility with open Outline inspector at 360x640
         await setDisplayOption(mobilePage, 'レイアウト', '自動');
         await setDisplayOption(mobilePage, '操作バー', '下部（右手）');
         await expect(mobilePage.locator('.tt-editor-bottom-dock')).toBeVisible();
         const bottomMetrics = await mobilePage.evaluate(() => {
-          const panel = document.querySelector('.tt-outline-panel');
+          const drawer = document.querySelector('.tt-inspector-drawer');
           const dock = document.querySelector('.tt-editor-bottom-dock');
-          const panelRect = panel ? panel.getBoundingClientRect() : null;
+          const drawerRect = drawer ? drawer.getBoundingClientRect() : null;
           const dockRect = dock ? dock.getBoundingClientRect() : null;
           return {
             docOverflow: document.documentElement.scrollWidth - window.innerWidth,
-            overlap: Boolean(panelRect && dockRect && panelRect.bottom > dockRect.top + 1),
+            overlap: Boolean(drawerRect && dockRect && drawerRect.bottom > dockRect.top + 1),
           };
         });
         expect(bottomMetrics.docOverflow).toBeLessThanOrEqual(2);
         expect(bottomMetrics.overlap).toBe(false);
 
-        // Close outline via close button and restore top toolbar
-        await mobilePage.locator('.tt-outline-panel .tt-outline-close-btn').click();
+        // Close outline via inspector close button and restore top toolbar
+        await closeInspector(mobilePage);
         await expect(mobilePage.locator('.tt-outline-panel')).toHaveCount(0);
         await setDisplayOption(mobilePage, '操作バー', '上部（標準）');
 
