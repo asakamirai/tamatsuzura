@@ -15,7 +15,100 @@ const VALID_LOCALES = new Set(["auto", "ja", "en"]);
 const MIN_SPLIT_RATIO_PERCENT = 20;
 const MAX_SPLIT_RATIO_PERCENT = 80;
 const DEFAULT_SPLIT_RATIO_PERCENT = 50;
+const EFFECTIVE_DENSITY_MEDIA_QUERY = "(max-width: 600px)";
 let lastAppliedThemeSetting = "system";
+let lastAppliedLayoutDensity = "auto";
+let effectiveDensityBoundWindow = null;
+let effectiveDensityMediaQueryList = null;
+let effectiveDensityChangeHandler = null;
+
+function resolveEffectiveDensity(layoutDensity, isCompactViewport) {
+  if (layoutDensity === "compact") {
+    return "compact";
+  }
+  if (layoutDensity === "standard") {
+    return "standard";
+  }
+  return isCompactViewport ? "compact" : "standard";
+}
+
+function isCompactDensityViewport() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  try {
+    return Boolean(window.matchMedia(EFFECTIVE_DENSITY_MEDIA_QUERY).matches);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function syncEffectiveDensityAttribute(layoutDensity, isCompactOverride) {
+  const isCompact =
+    typeof isCompactOverride === "boolean" ? isCompactOverride : isCompactDensityViewport();
+  const effective = resolveEffectiveDensity(layoutDensity, isCompact);
+  if (typeof document !== "undefined" && document.documentElement && document.documentElement.dataset) {
+    document.documentElement.dataset.effectiveDensity = effective;
+  }
+  return effective;
+}
+
+function detachEffectiveDensityMediaListener() {
+  const prevMq = effectiveDensityMediaQueryList;
+  const prevHandler = effectiveDensityChangeHandler;
+  effectiveDensityBoundWindow = null;
+  effectiveDensityMediaQueryList = null;
+  effectiveDensityChangeHandler = null;
+  if (prevMq && prevHandler) {
+    try {
+      if (typeof prevMq.removeEventListener === "function") {
+        prevMq.removeEventListener("change", prevHandler);
+      } else if (typeof prevMq.removeListener === "function") {
+        prevMq.removeListener(prevHandler);
+      }
+    } catch (_err) {
+      // Ignore detach errors on stale or mocked MediaQueryList instances
+    }
+  }
+}
+
+function ensureEffectiveDensityMediaListener() {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  if (effectiveDensityBoundWindow === window && effectiveDensityChangeHandler) {
+    return true;
+  }
+  detachEffectiveDensityMediaListener();
+  try {
+    const mq = window.matchMedia(EFFECTIVE_DENSITY_MEDIA_QUERY);
+    if (!mq) {
+      return false;
+    }
+    const handler = (ev) => {
+      const matches = ev && typeof ev.matches === "boolean" ? ev.matches : Boolean(mq.matches);
+      syncEffectiveDensityAttribute(lastAppliedLayoutDensity, matches);
+    };
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", handler);
+    } else if (typeof mq.addListener === "function") {
+      mq.addListener(handler);
+    } else {
+      return false;
+    }
+    effectiveDensityBoundWindow = window;
+    effectiveDensityMediaQueryList = mq;
+    effectiveDensityChangeHandler = handler;
+    return true;
+  } catch (_err) {
+    return false;
+  }
+}
+
+function resetEffectiveDensityListenerForTest() {
+  detachEffectiveDensityMediaListener();
+  lastAppliedLayoutDensity = "auto";
+}
 
 function clampSplitRatioPercent(raw) {
   if (typeof raw === "boolean" || raw === null || raw === undefined) {
@@ -420,10 +513,14 @@ function updateThemeColorMeta(theme) {
   if (typeof document === "undefined") {
     return;
   }
-  const prefersDark =
-    typeof window !== "undefined" &&
-    typeof window.matchMedia === "function" &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches;
+  let prefersDark = false;
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    try {
+      prefersDark = Boolean(window.matchMedia("(prefers-color-scheme: dark)").matches);
+    } catch (_err) {
+      prefersDark = false;
+    }
+  }
   let color = LIGHT_THEME_COLOR;
   if (theme === "sepia") {
     color = SEPIA_THEME_COLOR;
@@ -606,7 +703,10 @@ function applyDisplaySettingsToDom(settings) {
   document.documentElement.dataset.lineNumbers = normalized.showLineNumbers ? "true" : "false";
   document.documentElement.dataset.lineWrap = normalized.lineWrapping ? "true" : "false";
   document.documentElement.dataset.typewriterScroll = normalized.typewriterScroll ? "true" : "false";
+  lastAppliedLayoutDensity = normalized.layoutDensity;
   document.documentElement.dataset.layoutDensity = normalized.layoutDensity;
+  syncEffectiveDensityAttribute(normalized.layoutDensity);
+  ensureEffectiveDensityMediaListener();
   document.documentElement.dataset.mobileToolbar = normalized.mobileToolbarPosition;
   document.documentElement.dataset.showInvisibles = normalized.showInvisibles ? "true" : "false";
   document.documentElement.dataset.sidebarCollapsed = normalized.sidebarCollapsed ? "true" : "false";
@@ -1199,6 +1299,7 @@ function getLastAppliedThemeSetting() {
 
 export {
   DEFAULT_SPLIT_RATIO_PERCENT,
+  EFFECTIVE_DENSITY_MEDIA_QUERY,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   applyDisplaySettingsToDom,
@@ -1212,6 +1313,7 @@ export {
   computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   emitSplitRatioChanged,
+  ensureEffectiveDensityMediaListener,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
   getCachedPreviewSourceBlocks,
@@ -1229,12 +1331,15 @@ export {
   readBrowserLocale,
   readDisplaySettingsFromStorage,
   readGuestDisplaySettingsFromStorage,
+  resetEffectiveDensityListenerForTest,
   resetVerticalWheelListenerForTest,
+  resolveEffectiveDensity,
   resolveEffectiveLocale,
   scheduleEditorToPreviewScrollSync,
   schedulePreviewToEditorScrollSync,
   scrollPreviewToAnchorById,
   scrubSyncedDisplaySettingsToGuest,
+  syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
   updateThemeColorMeta,
 };

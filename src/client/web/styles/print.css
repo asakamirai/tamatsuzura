@@ -1,0 +1,386 @@
+/* Dedicated @media print styles: theme token reset to print-safe light palette,
+ * vertical print support, and minimal unlayered CodeMirror 6 print overrides.
+ */
+
+@layer print {
+  @media print {
+    :root,
+    :root[data-theme],
+    :root:not([data-theme]) {
+      color-scheme: light;
+      --tt-on-light: initial;
+      --tt-on-dark: ;
+      --tt-bg: #ffffff;
+      --tt-surface: #ffffff;
+      --tt-surface-subtle: #f8fafc;
+      --tt-surface-muted: #f1f5f9;
+      --tt-surface-muted-text: #000000;
+      --tt-border: #cbd5e1;
+      --tt-text: #000000;
+      --tt-muted: #334155;
+      --tt-primary: #1e3a8a;
+      --tt-primary-hover: #1e3a8a;
+      --tt-primary-text: #1e3a8a;
+      --tt-primary-soft: #f1f5f9;
+      --tt-primary-border: #94a3b8;
+      --tt-focus-ring: #1e3a8a;
+      --tt-ok-bg: #ffffff;
+      --tt-ok-text: #14532d;
+      --tt-ok-border: #334155;
+      --tt-warn-bg: #ffffff;
+      --tt-warn-text: #713f12;
+      --tt-warn-border: #334155;
+      --tt-err-bg: #ffffff;
+      --tt-err-text: #7f1d1d;
+      --tt-err-border: #334155;
+      --tt-diff-add-bg: #ffffff;
+      --tt-diff-add-text: #14532d;
+      --tt-diff-add-inline-bg: #e2e8f0;
+      --tt-diff-del-bg: #ffffff;
+      --tt-diff-del-text: #881337;
+      --tt-diff-del-inline-bg: #e2e8f0;
+      --tt-cm-search-bg: #fef08a;
+      --tt-cm-search-border: #713f12;
+      --tt-cm-search-selected-bg: #fde047;
+      --tt-cm-search-selected-text: #000000;
+      --tt-cm-search-selected-border: #000000;
+      --tt-cm-active-line: transparent;
+      --tt-syn-heading: #111827;
+      --tt-syn-link: #1e3a8a;
+      --tt-syn-meta: #475569;
+      --tt-syn-keyword: #4c1d95;
+      --tt-syn-type: #0e7490;
+      --tt-syn-string: #7f1d1d;
+      --tt-syn-literal: #14532d;
+      --tt-syn-comment: #475569;
+      --tt-syn-code: #0f172a;
+      --tt-code-syn-keyword: #4c1d95;
+      --tt-code-syn-type: #0e7490;
+      --tt-code-syn-string: #7f1d1d;
+      --tt-code-syn-literal: #14532d;
+      --tt-code-syn-comment: #475569;
+      --tt-code-syn-meta: #334155;
+      --tt-code-syn-diff-add: #14532d;
+      --tt-code-syn-diff-del: #881337;
+      --tt-callout-note-bg: #ffffff;
+      --tt-callout-note-border: #334155;
+      --tt-callout-tip-bg: #ffffff;
+      --tt-callout-tip-border: #334155;
+      --tt-callout-important-bg: #ffffff;
+      --tt-callout-important-border: #334155;
+      --tt-callout-warning-bg: #ffffff;
+      --tt-callout-warning-border: #334155;
+      --tt-callout-caution-bg: #ffffff;
+      --tt-callout-caution-border: #334155;
+      --tt-task-checked-bg: #15803d;
+      --tt-task-checked-border: #15803d;
+      --tt-task-checked-mark: #ffffff;
+      --tt-task-unchecked-bg: #ffffff;
+      --tt-task-unchecked-border: #334155;
+      --tt-task-checked-text: #475569;
+    }
+
+    html,
+    body,
+    .tt-app,
+    .tt-shell,
+    .tt-editor-pane,
+    .tt-editor-shell,
+    .tt-editor-scroll,
+    .tt-workspace,
+    .tt-cm-pane,
+    .tt-cm-host,
+    .tt-cm-inner,
+    .tt-preview-pane,
+    .tt-md-code-block,
+    .tt-md-table-wrap {
+      height: auto;
+      min-height: 0;
+      max-height: none;
+      overflow: visible;
+      position: static;
+      background: var(--tt-bg);
+      color: var(--tt-text);
+      box-shadow: none;
+    }
+
+    .tt-app,
+    :root[data-vv-offset="true"] .tt-app {
+      transform: none;
+    }
+
+    .tt-header,
+    .tt-display-settings-bar,
+    .tt-sidebar,
+    .tt-list-bottom-dock,
+    .tt-notifications,
+    .tt-editor-toolbar,
+    .tt-editor-bottom-dock,
+    .tt-md-helper-bar,
+    .tt-statusbar,
+    .tt-banner,
+    .tt-toast-region,
+    .tt-search-panel,
+    .tt-outline-panel,
+    .tt-metadata-panel,
+    .tt-history-panel,
+    .tt-ext-panel,
+    .tt-modal-backdrop,
+    .tt-truncate-actions,
+    .tt-md-code-copy-btn,
+    .tt-md-code-header-nolang,
+    .tt-stats-popover-layer,
+    .tt-zen-exit-btn,
+    .tt-split-resizer,
+    #tt-sw-update-banner,
+    .tt-inv-newline {
+      display: none;
+    }
+
+    .tt-inv-space,
+    .tt-inv-tab,
+    .tt-inv-fullwidth-space,
+    .tt-inv-trailing {
+      background: none;
+      box-shadow: none;
+      border: none;
+    }
+
+    .tt-app,
+    .tt-shell,
+    .tt-editor-pane,
+    .tt-pane-list .tt-editor-pane,
+    .tt-pane-editor .tt-editor-pane,
+    .tt-editor-shell,
+    .tt-editor-scroll,
+    .tt-workspace {
+      display: block;
+      width: 100%;
+      padding: 0;
+      margin: 0;
+      border: none;
+    }
+
+    /* Keep truncation warning visible if user triggers browser Ctrl+P without expanding all blocks */
+    .tt-truncate-bar {
+      display: block;
+      margin-top: 1rem;
+      padding: 0.5rem 0.75rem;
+      border: 1px dashed var(--tt-muted);
+      background: var(--tt-bg);
+      color: var(--tt-text);
+      font-size: 0.85rem;
+      break-inside: avoid;
+    }
+
+    /* In Split mode, print the rendered Markdown preview once instead of duplicating raw + preview */
+    .tt-workspace-split .tt-cm-pane {
+      display: none;
+    }
+
+    .tt-workspace-split .tt-preview-pane,
+    .tt-workspace-preview .tt-preview-pane,
+    .tt-workspace-edit .tt-cm-pane {
+      display: block;
+      width: 100%;
+      padding: 0;
+      border: none;
+    }
+
+    .tt-app-zen .tt-doc-header-fields {
+      display: block;
+    }
+
+    .tt-doc-header-fields {
+      border: none;
+      padding: 0 0 0.5rem 0;
+      margin: 0 0 0.75rem 0;
+      border-bottom: 1px solid var(--tt-border);
+      background: transparent;
+    }
+
+    .tt-title-input {
+      border: none;
+      padding: 0;
+      background: transparent;
+      color: var(--tt-text);
+      font-size: 1.45rem;
+      font-weight: 700;
+    }
+
+    .tt-md-preview {
+      max-width: none;
+      color: var(--tt-text);
+    }
+
+    .tt-md-preview a {
+      color: var(--tt-text);
+    }
+
+    .tt-md-task-box {
+      background-color: var(--tt-task-unchecked-bg);
+      border-color: var(--tt-task-unchecked-border);
+      opacity: 1;
+      transition: none;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    .tt-md-task-box:checked,
+    .tt-md-task-box-checked {
+      background-color: var(--tt-task-checked-bg);
+      border-color: var(--tt-task-checked-border);
+    }
+
+    .tt-md-task-box::before {
+      background-color: var(--tt-task-checked-mark);
+      transition: none;
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    .tt-md-task-item-checked > .tt-md-task-text,
+    .tt-md-task-item-checked > p {
+      color: var(--tt-task-checked-text);
+    }
+
+    .tt-md-quote {
+      background: var(--tt-surface-subtle);
+      color: #1f2937;
+      border-left-color: var(--tt-muted);
+    }
+
+    .tt-md-table th {
+      background: var(--tt-surface-muted);
+      color: var(--tt-text);
+    }
+
+    .tt-md-code-block {
+      background: var(--tt-surface-subtle);
+      border: 1px solid var(--tt-border);
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    .tt-md-code-header {
+      background: var(--tt-surface-muted);
+      border-bottom: 1px solid var(--tt-border);
+    }
+
+    .tt-md-code-lang {
+      color: var(--tt-muted);
+    }
+
+    .tt-md-pre,
+    .tt-md-inline-code {
+      background: var(--tt-surface-subtle);
+      color: var(--tt-text);
+      border-width: 1px;
+      border-color: var(--tt-border);
+      white-space: pre-wrap;
+      word-break: break-word;
+      overflow: visible;
+    }
+
+    .tt-md-code-block .tt-md-pre {
+      border: none;
+    }
+
+    .tt-md-preview h1,
+    .tt-md-preview h2,
+    .tt-md-preview h3,
+    .tt-md-preview h4,
+    .tt-md-preview h5,
+    .tt-md-preview h6 {
+      color: var(--tt-text);
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    .tt-md-quote,
+    .tt-md-table tr,
+    .tt-md-preview img {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    /* Vertical writing preview print layout */
+    :root[data-preview-writing="vertical"] .tt-preview-pane,
+    .tt-public-share-article-vertical .tt-public-share-preview {
+      writing-mode: vertical-rl;
+      -webkit-writing-mode: vertical-rl;
+      overflow: visible;
+      width: auto;
+      height: auto;
+      max-height: none;
+      padding: 0;
+    }
+
+    :root[data-preview-writing="vertical"] .tt-preview-content-wrap,
+    :root[data-preview-writing="vertical"] .tt-md-preview.tt-md-preview-vertical,
+    .tt-public-share-article-vertical .tt-md-preview.tt-md-preview-vertical {
+      inline-size: auto;
+      min-inline-size: 0;
+      max-inline-size: none;
+      max-height: none;
+    }
+
+    :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-quote,
+    .tt-public-share-article-vertical .tt-md-preview-vertical .tt-md-quote {
+      border-left: none;
+      border-top: 4px solid var(--tt-muted);
+    }
+
+    :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-code-block,
+    :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-table-wrap,
+    :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-frontmatter,
+    :root[data-preview-writing="vertical"] .tt-md-preview-vertical .tt-md-toc,
+    .tt-public-share-article-vertical .tt-md-preview-vertical .tt-md-code-block,
+    .tt-public-share-article-vertical .tt-md-preview-vertical .tt-md-table-wrap,
+    .tt-public-share-article-vertical .tt-md-preview-vertical .tt-md-frontmatter,
+    .tt-public-share-article-vertical .tt-md-preview-vertical .tt-md-toc {
+      max-width: 100%;
+      max-height: none;
+      overflow: visible;
+    }
+  }
+}
+
+/* Unlayered @media print overrides strictly for runtime-injected CodeMirror 6 (style-mod)
+ * and JS inline-styled autocomplete menus so print output always wins cleanly.
+ */
+@media print {
+  .tt-cm-host .cm-editor,
+  .tt-cm-host .cm-scroller {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    position: static !important;
+    background: var(--tt-bg);
+    color: var(--tt-text);
+    box-shadow: none;
+  }
+
+  .tt-cm-host .cm-gutters,
+  .tt-cm-host .cm-cursor,
+  .tt-cm-host .cm-dropCursor,
+  .tt-wikilink-menu {
+    display: none !important;
+  }
+
+  .tt-cm-host .cm-activeLine {
+    background: transparent;
+  }
+
+  :root[data-typewriter-scroll="true"] .cm-content {
+    padding-top: 0;
+    padding-bottom: 0;
+  }
+
+  :root[data-content-width="readable"]:not([data-line-wrap="false"]) .cm-content {
+    max-width: none;
+    margin-left: 0;
+    margin-right: 0;
+  }
+}

@@ -83,7 +83,7 @@ Warp サーバ (`tamatsuzura-server`) および CGI バイナリ (`tamatsuzura-c
 M56 で大規模ファイルを責務別の非循環モジュール群へ分割しています。新規機能追加や不具合修正時は以下の責務単位で配置してください。
 
 - **Web フロントエンド (`src/client/web/`)**:
-  - **CSS**: `styles.css` をエントリポイントとし、`styles/` 配下の 15 モジュール（`tokens` / `layout` / `list` / `editor` / `preview` / `revisions` / `modals` / `responsive` / `compact-editor` / `compact-sidebar-chrome` / `compact-panels-modals` / `macros-print-stats` / `writing-modes` / `navigation-organize` / `backup-diff-sync`）をカスケード順 `@import` で読み込み、`esbuild` で単一ファイルへ結合・minify します。
+  - **CSS**: `styles.css` をエントリポイントとして `@layer tokens, base, components, layout, density, utilities, print;` を宣言し、`styles/` 配下の 13 責務別モジュール（`tokens` / `base` / `layout` / `components/{buttons,header,sidebar,editor,preview,inspector,diff,modals,public-share}` / `print`）を `@import` で読み込み、`esbuild` で単一ファイルへ結合・minify します（CodeMirror 6 `.cm-*` の画面上書きのみ `style-mod` 共存のため意図的に無層維持）。
   - **JS ブリッジ**: `browser-bridge.js` は `bridge/` 配下の 8 モジュール（`db` / `toast-escape` / `layout-scroll` / `mobile-viewport` / `draft-storage` / `file-transfer` / `offline-store` / `diagnostics`）を再エクスポートし、`build-assets.mjs` の `esbuild` バンドル（`./zip-writer.js` のみ外部維持）へ統合します。
   - **CodeMirror 6 エディタ**: `editor-entry.js` は `editor/` 配下の 5 モジュール（`extensions` / `scroll-cursor` / `shortcuts` / `macro-runner` / `commands`）を組み合わせます。
   - **JS 単体テスト**: `scripts/test.sh` および `pnpm --dir src/client/web test` は `src/client/web/` 配下の `*.test.mjs` をサブディレクトリ含め再帰的に探索実行します（`node_modules` 除外）。

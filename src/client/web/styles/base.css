@@ -1,0 +1,263 @@
+/* Base resets, document typography defaults, boot/crash recovery overlay, keyframes, and reduced-motion utilities. */
+
+@layer base {
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--tt-bg);
+    color: var(--tt-text);
+    font-family: -apple-system, BlinkMacSystemFont, "Hiragino Kaku Gothic ProN", "Hiragino Sans", "Yu Gothic", "Noto Sans JP", sans-serif;
+    line-height: 1.6;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  .tt-boot-screen {
+    max-width: 640px;
+    margin: 2rem auto;
+    padding: 1.5rem;
+    background: var(--tt-surface);
+    border: 1px solid var(--tt-border);
+    border-radius: var(--tt-radius);
+  }
+
+  .tt-boot-phase {
+    margin: 0 0 0.75rem;
+    font-weight: 600;
+    color: var(--tt-text);
+  }
+
+  .tt-boot-progress-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .tt-boot-progress {
+    width: 100%;
+    height: 0.65rem;
+    accent-color: var(--tt-primary);
+  }
+
+  .tt-boot-detail {
+    margin: 0;
+    min-height: 1.25em;
+    font-size: 0.85rem;
+    color: var(--tt-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tt-boot-error {
+    border-color: var(--tt-err-text);
+    background: var(--tt-err-bg);
+    color: var(--tt-err-text);
+  }
+
+  .tt-boot-error-host {
+    margin: 0;
+    padding: 0;
+  }
+
+  .tt-recovery-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: var(--tt-z-recovery);
+    display: flex;
+    flex-direction: column;
+    padding: max(1rem, env(safe-area-inset-top, 0px)) max(0.75rem, env(safe-area-inset-right, 0px)) max(1rem, env(safe-area-inset-bottom, 0px)) max(0.75rem, env(safe-area-inset-left, 0px));
+    background: rgba(15, 23, 42, 0.72);
+    overflow-y: auto;
+  }
+
+  .tt-recovery-overlay .tt-recovery-card {
+    width: 100%;
+    max-width: 640px;
+    margin: auto;
+  }
+
+  .tt-recovery-heading {
+    margin: 0 0 0.65rem;
+    font-size: 1.15rem;
+    line-height: 1.4;
+  }
+
+  .tt-recovery-detail {
+    margin: 0 0 0.75rem;
+    font-size: 0.92rem;
+    line-height: 1.55;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .tt-recovery-draft-note {
+    margin: 0 0 1rem;
+    padding: 0.55rem 0.75rem;
+    border-radius: 6px;
+    background: var(--tt-surface);
+    color: var(--tt-text);
+    border: 1px solid var(--tt-border);
+    font-size: 0.85rem;
+    line-height: 1.45;
+  }
+
+  .tt-recovery-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+  }
+
+  .tt-recovery-status {
+    margin: 0.65rem 0 0;
+    min-height: 1.2em;
+    font-size: 0.86rem;
+    line-height: 1.4;
+    word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .tt-recovery-status:empty {
+    display: none;
+  }
+
+  .tt-app {
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .tt-skip-link {
+    position: fixed;
+    top: -100px;
+    left: 0.75rem;
+    z-index: var(--tt-z-skip-link);
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+    padding: 0.45rem 0.9rem;
+    border-radius: 8px;
+    background: var(--tt-primary);
+    color: #ffffff;
+    font-size: 0.92rem;
+    font-weight: 600;
+    text-decoration: none;
+    box-shadow: var(--tt-toast-shadow);
+  }
+
+  .tt-skip-link:focus,
+  .tt-skip-link:focus-visible {
+    top: max(0.5rem, env(safe-area-inset-top, 0px));
+    outline: 3px solid var(--tt-focus-ring);
+    outline-offset: 2px;
+  }
+
+  @media (min-width: 900px) {
+    .tt-app {
+      height: 100dvh;
+      overflow: hidden;
+    }
+  }
+
+  @media (max-width: 899px) {
+    html,
+    body {
+      overflow: hidden;
+    }
+
+    .tt-app {
+      height: var(--tt-viewport-height, 100dvh);
+      min-height: 0;
+      overflow: hidden;
+    }
+  }
+
+  @media (max-width: 600px) {
+    .tt-boot-screen {
+      margin: 1rem 0.75rem;
+      padding: 1rem;
+    }
+  }
+
+  @keyframes tt-toast-in {
+    from {
+    opacity: 0;
+    transform: translateY(6px);
+    }
+    to {
+    opacity: 1;
+    transform: translateY(0);
+    }
+  }
+
+  @keyframes tt-toast-in-top {
+    from {
+    opacity: 0;
+    transform: translateY(-6px);
+    }
+    to {
+    opacity: 1;
+    transform: translateY(0);
+    }
+  }
+}
+
+@layer components {
+  .tt-recovery-actions .tt-btn {
+    min-height: 44px;
+  }
+}
+
+@layer density {
+  :root[data-effective-density="compact"] .tt-boot-screen {
+    margin: 0.85rem auto;
+    padding: 0.9rem 1rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-recovery-overlay .tt-recovery-card {
+    max-width: 640px;
+    margin: auto;
+  }
+
+  @media (max-width: 899px) {
+    :root[data-effective-density="compact"] .tt-boot-screen {
+      max-width: min(640px, calc(100% - 1rem));
+      margin: 0.75rem auto;
+      padding: 0.8rem 0.85rem;
+    }
+  }
+
+  @media (max-width: 600px) {
+    :root:not([data-effective-density]) .tt-boot-screen {
+      max-width: min(640px, calc(100% - 1rem));
+      margin: 0.75rem auto;
+      padding: 0.8rem 0.85rem;
+    }
+  }
+}
+
+@layer utilities {
+  .tt-slot-empty:empty {
+    display: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms;
+      animation-iteration-count: 1;
+      transition-duration: 0.01ms;
+      scroll-behavior: auto;
+    }
+
+    .tt-toast,
+    .tt-state-saved {
+      animation: none;
+      transition: none;
+    }
+  }
+}

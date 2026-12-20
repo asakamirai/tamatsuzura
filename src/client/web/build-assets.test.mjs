@@ -113,7 +113,21 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.writeFile(path.join(webSrcDir, "icons/icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>".repeat(5));
       await fs.writeFile(path.join(webSrcDir, "icons/icon-192.png"), Buffer.from([137, 80, 78, 71]));
       await fs.writeFile(path.join(webSrcDir, "icons/icon-512.png"), Buffer.from([137, 80, 78, 71]));
-      await fs.writeFile(path.join(webSrcDir, "styles.css"), "/* comment */\nbody { margin: 0; padding: 0; }\n".repeat(10));
+      await fs.writeFile(
+        path.join(webSrcDir, "styles.css"),
+        "@layer tokens, base, components, layout, density, utilities, print;\n" +
+          '@import "./styles/tokens.css";\n@import "./styles/components/buttons.css";\n' +
+          "@layer base { body { margin: 0; padding: 0; } }\n".repeat(8)
+      );
+      await fs.mkdir(path.join(webSrcDir, "styles", "components"), { recursive: true });
+      await fs.writeFile(
+        path.join(webSrcDir, "styles", "tokens.css"),
+        "@layer tokens { :root { --tt-ctrl-h: 44px; } :root[data-effective-density=\"compact\"] { --tt-ctrl-h: 28px; } }\n"
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "styles", "components", "buttons.css"),
+        "@layer components { .tt-btn { min-height: var(--tt-ctrl-h); } }\n".repeat(4)
+      );
       await fs.writeFile(path.join(webSrcDir, "editor-entry.js"), "export const editorReady = true;\n");
       await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter {}\n".repeat(4));
       await fs.writeFile(path.join(webSrcDir, "wasi-shim.js"), "export class BrowserWasiShim {}\n".repeat(4));

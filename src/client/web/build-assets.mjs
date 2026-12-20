@@ -344,7 +344,7 @@ export async function buildWebAssets({
       Buffer.from(editorBuild.outputFiles[0].contents)
     );
 
-    // 3d. CSS bundle (resolves styles/*.css @import modules in exact cascade order)
+    // 3d. CSS bundle (resolves styles/**/*.css @import modules and @layer cascade cleanly)
     const cssBuild = await esbuild.build({
       entryPoints: [path.join(webSrcDir, "styles.css")],
       bundle: true,

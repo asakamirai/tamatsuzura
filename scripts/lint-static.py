@@ -210,7 +210,10 @@ def check_css(errors: List[str]) -> None:
 
     entry_text = entry_css.read_text(encoding="utf-8")
     entry_no_comments = re.sub(r"/\*.*?\*/", " ", entry_text, flags=re.DOTALL)
-    imported_rel = re.findall(r'@import\s+["\']([^"\']+)["\']\s*;', entry_no_comments)
+    imported_rel = re.findall(
+        r'@import\s+["\']([^"\']+)["\'](?:\s+layer(?:\([^)]*\))?)?\s*;',
+        entry_no_comments,
+    )
     imported_files: Set[Path] = set()
     for rel in imported_rel:
         target = (web_dir / rel).resolve()
@@ -219,7 +222,7 @@ def check_css(errors: List[str]) -> None:
         else:
             imported_files.add(target)
 
-    style_modules = sorted(p.resolve() for p in styles_dir.glob("*.css"))
+    style_modules = sorted(p.resolve() for p in styles_dir.rglob("*.css"))
     for mod in style_modules:
         if mod not in imported_files:
             errors.append(f"Orphaned CSS module not imported by styles.css: {mod.relative_to(ROOT_DIR)}")

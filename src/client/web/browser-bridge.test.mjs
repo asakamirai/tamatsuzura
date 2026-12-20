@@ -18,6 +18,7 @@ import {
   DISPLAY_SETTINGS_STORAGE_KEY,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
+  EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_SPLIT_RATIO_PERCENT,
@@ -50,6 +51,7 @@ import {
   createBootPrefetchController,
   createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
+  ensureEffectiveDensityMediaListener,
   estimateCachedDocBytes,
   extractPreviewAnchorTargetId,
   findPreviewClickJumpLine,
@@ -78,9 +80,11 @@ import {
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
+  resetEffectiveDensityListenerForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
   resolveBootPrefetchTarget,
+  resolveEffectiveDensity,
   resolveEffectiveLocale,
   resolveMergeModalShortcutSelector,
   savePwaLastOpenedDoc,
@@ -95,6 +99,7 @@ import {
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   startBootPrefetch,
+  syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
   toCachedDocSummary,
 } from "./browser-bridge.js";
@@ -3365,10 +3370,18 @@ describe("M63 Phase 3: WAI-ARIA keyboard helpers and CSS token / a11y invariants
     const stylesDir = path.join(webDir, "styles");
     const cssFiles = [
       "tokens.css",
+      "base.css",
       "layout.css",
-      "macros-print-stats.css",
-      "navigation-organize.css",
-      "writing-modes.css",
+      "components/buttons.css",
+      "components/header.css",
+      "components/sidebar.css",
+      "components/editor.css",
+      "components/preview.css",
+      "components/inspector.css",
+      "components/diff.css",
+      "components/modals.css",
+      "components/public-share.css",
+      "print.css",
     ];
     for (const file of cssFiles) {
       const css = fs.readFileSync(path.join(stylesDir, file), "utf8");
@@ -3387,21 +3400,21 @@ describe("M63 Phase 3: WAI-ARIA keyboard helpers and CSS token / a11y invariants
     assert.ok(tokensCss.includes("--tt-cm-search-selected-text:"));
     assert.ok(tokensCss.includes("@media (prefers-contrast: more)"));
 
-    const layoutCss = fs.readFileSync(path.join(stylesDir, "layout.css"), "utf8");
-    assert.ok(layoutCss.includes(".tt-skip-link"));
-    assert.ok(layoutCss.includes(":focus-visible"));
-    assert.ok(layoutCss.includes("prefers-reduced-motion: reduce"));
-    assert.ok(layoutCss.includes("transition-duration: 0.01ms !important"));
-
-    const macrosCss = fs.readFileSync(path.join(stylesDir, "macros-print-stats.css"), "utf8");
-    assert.equal(macrosCss.includes("min-height: 22px"), false);
-    assert.ok(macrosCss.includes(":root:not([data-theme])"));
-    const navCss = fs.readFileSync(path.join(stylesDir, "navigation-organize.css"), "utf8");
-    assert.equal(navCss.includes("width: 22px;\n  height: 22px;"), false);
-    const writingCss = fs.readFileSync(path.join(stylesDir, "writing-modes.css"), "utf8");
-    assert.ok(writingCss.includes(".tt-fold-marker:focus-visible"));
-    assert.equal(writingCss.includes("width: 13px"), false);
-    for (const file of ["layout.css", "list.css", "editor.css", "macros-print-stats.css", "writing-modes.css", "navigation-organize.css"]) {
+    const baseCss = fs.readFileSync(path.join(stylesDir, "base.css"), "utf8");
+    const buttonsCss = fs.readFileSync(path.join(stylesDir, "components/buttons.css"), "utf8");
+    const editorCss = fs.readFileSync(path.join(stylesDir, "components/editor.css"), "utf8");
+    const sidebarCss = fs.readFileSync(path.join(stylesDir, "components/sidebar.css"), "utf8");
+    const printCss = fs.readFileSync(path.join(stylesDir, "print.css"), "utf8");
+    assert.ok(baseCss.includes(".tt-skip-link"));
+    assert.ok(buttonsCss.includes(":focus-visible"));
+    assert.ok(baseCss.includes("prefers-reduced-motion: reduce"));
+    assert.ok(baseCss.includes("transition-duration: 0.01ms;"));
+    assert.equal(editorCss.includes("min-height: 22px"), false);
+    assert.ok(printCss.includes(":root:not([data-theme])"));
+    assert.equal(sidebarCss.includes("width: 22px;\n  height: 22px;"), false);
+    assert.ok(editorCss.includes(".tt-fold-marker:focus-visible"));
+    assert.equal(editorCss.includes("width: 13px"), false);
+    for (const file of cssFiles) {
       const css = fs.readFileSync(path.join(stylesDir, file), "utf8");
       const focusBlocks = css.match(/[^{}]*:focus-visible[^{]*\{[^}]*\}/g) || [];
       for (const block of focusBlocks) {
@@ -4191,21 +4204,22 @@ describe("M70 Phase 1: Touch modal auto-focus suppression, mobile advanced sheet
   it("enforces desktop invariance and keyboard-open hiding in M70 Phase 1 CSS modules", () => {
     const webDir = path.dirname(fileURLToPath(import.meta.url));
     const stylesDir = path.join(webDir, "styles");
-    const responsiveCss = fs.readFileSync(path.join(stylesDir, "responsive.css"), "utf8");
-    const compactEditorCss = fs.readFileSync(path.join(stylesDir, "compact-editor.css"), "utf8");
-    const compactSidebarCss = fs.readFileSync(path.join(stylesDir, "compact-sidebar-chrome.css"), "utf8");
-    const writingCss = fs.readFileSync(path.join(stylesDir, "writing-modes.css"), "utf8");
-    const modalsCss = fs.readFileSync(path.join(stylesDir, "modals.css"), "utf8");
+    const buttonsCss = fs.readFileSync(path.join(stylesDir, "components/buttons.css"), "utf8");
+    const editorCss = fs.readFileSync(path.join(stylesDir, "components/editor.css"), "utf8");
+    const layoutCss = fs.readFileSync(path.join(stylesDir, "layout.css"), "utf8");
+    const sidebarCss = fs.readFileSync(path.join(stylesDir, "components/sidebar.css"), "utf8");
+    const headerCss = fs.readFileSync(path.join(stylesDir, "components/header.css"), "utf8");
+    const modalsCss = fs.readFileSync(path.join(stylesDir, "components/modals.css"), "utf8");
 
-    assert.ok(responsiveCss.includes(".tt-overflow-group-heading,\n.tt-overflow-divider {\n  display: none;\n}"));
-    assert.ok(compactEditorCss.includes(".tt-kb-accessory-only,\n.tt-kb-quick-actions {\n  display: none;\n}"));
-    assert.ok(compactEditorCss.includes(':root[data-layout-density="compact"] .tt-kb-quick-actions .tt-md-helper-btn'));
-    assert.ok(compactSidebarCss.includes(':root[data-keyboard-open="true"] .tt-pane-list .tt-list-bottom-dock'));
-    assert.ok(compactSidebarCss.includes("overflow: visible;"));
-    assert.ok(compactSidebarCss.includes(".tt-list-bottom-filter-badge {\n    border: 1px solid ButtonText;"));
-    assert.ok(writingCss.includes(".tt-display-advanced-backdrop,\n.tt-display-advanced-sheet-header {\n  display: none;\n}"));
-    assert.ok(writingCss.includes(".tt-sheet-handle {\n      border: 1px solid CanvasText;"));
-    assert.ok(modalsCss.includes(".tt-modal-card:focus-visible {\n  outline: 2px solid var(--tt-focus-ring);"));
+    assert.match(buttonsCss, /\.tt-overflow-group-heading,\s*\.tt-overflow-divider\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(editorCss, /\.tt-kb-accessory-only,\s*\.tt-kb-quick-actions\s*\{\s*display:\s*none;\s*\}/);
+    assert.ok(editorCss.includes(':root[data-effective-density="compact"] .tt-kb-quick-actions .tt-md-helper-btn'));
+    assert.ok(layoutCss.includes(':root[data-keyboard-open="true"] .tt-pane-list .tt-list-bottom-dock'));
+    assert.ok(sidebarCss.includes("overflow: visible;"));
+    assert.match(sidebarCss, /\.tt-list-bottom-filter-badge\s*\{\s*border:\s*1px solid ButtonText;/);
+    assert.match(headerCss, /\.tt-display-advanced-backdrop,\s*\.tt-display-advanced-sheet-header\s*\{\s*display:\s*none;\s*\}/);
+    assert.match(headerCss, /\.tt-sheet-handle\s*\{\s*border:\s*1px solid CanvasText;/);
+    assert.match(modalsCss, /\.tt-modal-card:focus-visible\s*\{\s*outline:\s*2px solid var\(--tt-focus-ring\);/);
   });
 });
 
@@ -4265,7 +4279,7 @@ describe("M70 Phase 2: Sepia/High-Contrast themes, XL font size, and WCAG contra
     const marker = `:root[data-theme="${themeName}"] {`;
     const start = css.indexOf(marker);
     assert.ok(start >= 0, `Missing ${marker} block in tokens.css`);
-    const end = css.indexOf("\n}", start);
+    const end = css.indexOf("}", start);
     assert.ok(end > start, `Unterminated ${marker} block in tokens.css`);
     const block = css.slice(start, end);
     const vars = {};
@@ -4340,11 +4354,12 @@ describe("M70 Phase 2: Sepia/High-Contrast themes, XL font size, and WCAG contra
     const webDir = path.dirname(fileURLToPath(import.meta.url));
     const stylesDir = path.join(webDir, "styles");
     const tokensCss = fs.readFileSync(path.join(stylesDir, "tokens.css"), "utf8");
-    const previewCss = fs.readFileSync(path.join(stylesDir, "preview.css"), "utf8");
-    const listCss = fs.readFileSync(path.join(stylesDir, "list.css"), "utf8");
-    const printCss = fs.readFileSync(path.join(stylesDir, "macros-print-stats.css"), "utf8");
+    const previewCss = fs.readFileSync(path.join(stylesDir, "components/preview.css"), "utf8");
+    const headerCss = fs.readFileSync(path.join(stylesDir, "components/header.css"), "utf8");
+    const buttonsCss = fs.readFileSync(path.join(stylesDir, "components/buttons.css"), "utf8");
+    const printCss = fs.readFileSync(path.join(stylesDir, "print.css"), "utf8");
 
-    assert.ok(tokensCss.includes(':root[data-font-size="xlarge"] {\n  --tt-editor-font-size: 20px;\n}'));
+    assert.match(tokensCss, /:root\[data-font-size="xlarge"\]\s*\{\s*--tt-editor-font-size:\s*20px;\s*\}/);
 
     const verifyThemeContrast = (themeName, minRatio, codeBgHex) => {
       const v = extractThemeVars(tokensCss, themeName);
@@ -4432,11 +4447,11 @@ describe("M70 Phase 2: Sepia/High-Contrast themes, XL font size, and WCAG contra
     // Verify print reset & forced-colors / focus-visible safety invariants
     assert.ok(previewCss.includes(':root[data-theme="sepia"] .tt-md-pre'));
     assert.ok(previewCss.includes(':root[data-theme="high-contrast"] .tt-md-pre'));
-    assert.ok(listCss.includes(".tt-display-theme-segmented {\n  flex-wrap: wrap;\n}"));
-    assert.ok(listCss.includes(':root[data-theme="high-contrast"] .tt-seg-btn-active {\n  box-shadow: inset 0 0 0 2px var(--tt-border);\n}'));
-    assert.ok(listCss.includes('.tt-seg-btn-active,\n  :root[data-theme="high-contrast"] .tt-seg-btn-active {\n    border: 2px solid ButtonText;\n    box-shadow: none;\n  }'));
+    assert.match(headerCss, /\.tt-display-theme-segmented\s*\{\s*flex-wrap:\s*wrap;\s*\}/);
+    assert.match(buttonsCss, /:root\[data-theme="high-contrast"\] \.tt-seg-btn-active\s*\{\s*box-shadow:\s*inset 0 0 0 2px var\(--tt-border\);\s*\}/);
+    assert.match(buttonsCss, /\.tt-seg-btn-active,\s*:root\[data-theme="high-contrast"\] \.tt-seg-btn-active\s*\{\s*border:\s*2px solid ButtonText;\s*box-shadow:\s*none;\s*\}/);
     assert.ok(printCss.includes(":root[data-theme],"));
-    assert.ok(printCss.includes(".tt-md-code-block .tt-md-pre {\n    border: none !important;\n  }"));
+    assert.match(printCss, /\.tt-md-code-block \.tt-md-pre\s*\{\s*border:\s*none;\s*\}/);
   });
 });
 
@@ -4503,17 +4518,17 @@ describe("M70 Phase 3: UI locale normalization, browser detection, DOM lang sync
 
     // M70 Phase 1 CSS specificity guard: bottom-dock sidebar flex rule must stay scoped to .tt-pane-list
     // so .tt-pane-editor .tt-sidebar { display: none } is never overridden on narrow mobile viewports.
-    const compactSidebarCss = fs.readFileSync(
-      path.join(path.dirname(fileURLToPath(import.meta.url)), "styles/compact-sidebar-chrome.css"),
+    const layoutCss = fs.readFileSync(
+      path.join(path.dirname(fileURLToPath(import.meta.url)), "styles/layout.css"),
       "utf8"
     );
     assert.ok(
-      compactSidebarCss.includes(
+      layoutCss.includes(
         ':root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-pane-list .tt-sidebar.tt-sidebar-bottom'
       )
     );
     assert.ok(
-      !compactSidebarCss.includes(
+      !layoutCss.includes(
         ':root:is([data-mobile-toolbar="bottom-right"], [data-mobile-toolbar="bottom-left"]) .tt-sidebar.tt-sidebar-bottom {'
       )
     );
@@ -5170,5 +5185,193 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     assert.ok(fakeGlobal.__tamatsuzuraBootPrefetch);
     fakeGlobal.__tamatsuzuraBootPrefetch.discardAll();
     assert.equal(await fakeGlobal.__tamatsuzuraBootPrefetch.consume("/api/documents/doc-start", "GET", {}), null);
+  });
+});
+
+describe("M78 Phase 1 (RF-WEB-01 / RF-WEB-02): effective density, CSS @layer, breakpoints, z-index tokens, and print.css", () => {
+  it("resolves data-effective-density cleanly and tracks matchMedia('(max-width: 600px)') change events", () => {
+    assert.equal(EFFECTIVE_DENSITY_MEDIA_QUERY, "(max-width: 600px)");
+    assert.equal(resolveEffectiveDensity("auto", true), "compact");
+    assert.equal(resolveEffectiveDensity("auto", false), "standard");
+    assert.equal(resolveEffectiveDensity("compact", false), "compact");
+    assert.equal(resolveEffectiveDensity("compact", true), "compact");
+    assert.equal(resolveEffectiveDensity("standard", true), "standard");
+    assert.equal(resolveEffectiveDensity("standard", false), "standard");
+
+    const prevDoc = globalThis.document;
+    const prevWin = globalThis.window;
+    const dataset = {};
+    let mqMatches = false;
+    let changeListener = null;
+    const fakeMq = {
+      get matches() {
+        return mqMatches;
+      },
+      addEventListener(type, fn) {
+        if (type === "change") changeListener = fn;
+      },
+      removeEventListener(type, fn) {
+        if (type === "change" && changeListener === fn) changeListener = null;
+      },
+    };
+    globalThis.document = {
+      documentElement: { dataset },
+      querySelector: () => null,
+    };
+    globalThis.window = {
+      matchMedia: (q) => (q === "(max-width: 600px)" ? fakeMq : { matches: false }),
+    };
+    resetEffectiveDensityListenerForTest();
+    try {
+      applyDisplaySettingsToDom({ layoutDensity: "auto" });
+      assert.equal(dataset.layoutDensity, "auto");
+      assert.equal(dataset.effectiveDensity, "standard");
+      assert.ok(typeof changeListener === "function");
+
+      // Viewport crosses <= 600px -> auto switches to compact
+      mqMatches = true;
+      changeListener({ matches: true });
+      assert.equal(dataset.effectiveDensity, "compact");
+
+      // Explicit standard ignores narrow viewport
+      applyDisplaySettingsToDom({ layoutDensity: "standard" });
+      assert.equal(dataset.effectiveDensity, "standard");
+      changeListener({ matches: true });
+      assert.equal(dataset.effectiveDensity, "standard");
+
+      // Explicit compact stays compact on wide viewport
+      mqMatches = false;
+      applyDisplaySettingsToDom({ layoutDensity: "compact" });
+      assert.equal(dataset.effectiveDensity, "compact");
+      changeListener({ matches: false });
+      assert.equal(dataset.effectiveDensity, "compact");
+
+      // Direct helper sync
+      assert.equal(syncEffectiveDensityAttribute("auto", true), "compact");
+      assert.equal(dataset.effectiveDensity, "compact");
+      assert.equal(ensureEffectiveDensityMediaListener(), true);
+
+      // Repeated calls on the same window do not re-attach even when matchMedia returns a fresh object each call
+      resetEffectiveDensityListenerForTest();
+      let attachCount = 0;
+      let detachCount = 0;
+      globalThis.window = {
+        matchMedia: () => ({
+          matches: false,
+          addEventListener(type) {
+            if (type === "change") attachCount += 1;
+          },
+          removeEventListener(type) {
+            if (type === "change") detachCount += 1;
+          },
+        }),
+      };
+      applyDisplaySettingsToDom({ layoutDensity: "auto" });
+      applyDisplaySettingsToDom({ layoutDensity: "compact" });
+      applyDisplaySettingsToDom({ layoutDensity: "standard" });
+      assert.equal(attachCount, 1);
+      assert.equal(detachCount, 0);
+
+      // Legacy addListener / removeListener fallback (older Safari/mocks)
+      resetEffectiveDensityListenerForTest();
+      assert.equal(detachCount, 1);
+      let legacyListener = null;
+      globalThis.window = {
+        matchMedia: () => ({
+          matches: true,
+          addListener(fn) {
+            legacyListener = fn;
+          },
+          removeListener(fn) {
+            if (legacyListener === fn) legacyListener = null;
+          },
+        }),
+      };
+      applyDisplaySettingsToDom({ layoutDensity: "auto" });
+      assert.equal(dataset.effectiveDensity, "compact");
+      assert.ok(typeof legacyListener === "function");
+      legacyListener({ matches: false });
+      assert.equal(dataset.effectiveDensity, "standard");
+
+      // Absent or throwing window.matchMedia degrades gracefully to standard
+      resetEffectiveDensityListenerForTest();
+      assert.equal(legacyListener, null);
+      globalThis.window = {
+        matchMedia() {
+          throw new Error("matchMedia unavailable");
+        },
+      };
+      applyDisplaySettingsToDom({ layoutDensity: "auto" });
+      assert.equal(dataset.effectiveDensity, "standard");
+      assert.equal(ensureEffectiveDensityMediaListener(), false);
+    } finally {
+      resetEffectiveDensityListenerForTest();
+      globalThis.document = prevDoc;
+      globalThis.window = prevWin;
+    }
+  });
+
+  it("enforces @layer order, zero legacy data-layout-density, 3 breakpoints, z-index tokens, unlayered .cm-*, and print.css invariants", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const entryCss = fs.readFileSync(path.join(webDir, "styles.css"), "utf8");
+    assert.ok(entryCss.includes("@layer tokens, base, components, layout, density, utilities, print;"));
+
+    const stylesDir = path.join(webDir, "styles");
+    const allModules = [
+      "tokens.css",
+      "base.css",
+      "layout.css",
+      "components/buttons.css",
+      "components/header.css",
+      "components/sidebar.css",
+      "components/editor.css",
+      "components/preview.css",
+      "components/inspector.css",
+      "components/diff.css",
+      "components/modals.css",
+      "components/public-share.css",
+      "print.css",
+    ];
+    for (const rel of allModules) {
+      assert.ok(entryCss.includes(`@import "./styles/${rel}";`), `styles.css must import ${rel}`);
+      const css = fs.readFileSync(path.join(stylesDir, rel), "utf8");
+      assert.equal(css.includes("data-layout-density"), false, `${rel} must use data-effective-density`);
+      assert.equal(css.includes(".tt-macro-step-more"), false, `${rel} must not contain dead .tt-macro-step-more`);
+      if (rel !== "print.css") {
+        assert.equal(css.includes("!important"), false, `${rel} must have zero !important before @layer print`);
+      }
+      for (const m of css.matchAll(/@media[^{]*\((?:min|max)-width:\s*(\d+)px\)/g)) {
+        const px = Number(m[1]);
+        assert.ok(
+          [359, 600, 899, 900].includes(px),
+          `${rel} contains non-canonical @media width breakpoint ${px}px`
+        );
+      }
+      for (const m of css.matchAll(/z-index:\s*([^;]+);/g)) {
+        const val = m[1].trim();
+        assert.ok(
+          val === "auto" || val === "0" || val.startsWith("var(--tt-z-"),
+          `${rel} has untokenized z-index: ${val}`
+        );
+      }
+    }
+
+    // Verify tokens.css defines density & z-index tokens and pre-JS narrow default
+    const tokensCss = fs.readFileSync(path.join(stylesDir, "tokens.css"), "utf8");
+    assert.ok(tokensCss.includes("--tt-ctrl-h:"));
+    assert.ok(tokensCss.includes("--tt-z-modal:"));
+    assert.ok(tokensCss.includes(':root[data-effective-density="compact"]'));
+    assert.ok(tokensCss.includes(":root:not([data-effective-density])"));
+
+    // Verify CodeMirror 6 screen overrides stay outside @layer in components/editor.css
+    const editorCss = fs.readFileSync(path.join(stylesDir, "components/editor.css"), "utf8");
+    const lastLayerIdx = editorCss.lastIndexOf("@layer ");
+    const cmIdx = editorCss.indexOf(".cm-foldGutter");
+    assert.ok(cmIdx > lastLayerIdx, ".cm-* screen overrides must remain unlayered after @layer blocks");
+
+    // Verify print.css drastically reduces !important (<= 10)
+    const printCss = fs.readFileSync(path.join(stylesDir, "print.css"), "utf8");
+    const printImportantCount = (printCss.match(/!important/g) || []).length;
+    assert.ok(printImportantCount <= 10, `Expected <= 10 !important in print.css, got ${printImportantCount}`);
   });
 });
