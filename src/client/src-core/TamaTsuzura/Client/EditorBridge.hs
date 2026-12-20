@@ -1390,8 +1390,8 @@ data MenuFocusTarget
 
 -- | 'MenuFocusTarget' の種別名を JS ワイヤ形式の文字列へ変換する。
 menuFocusTargetToText :: MenuFocusTarget -> Text
-menuFocusTargetToText FocusStatsTrigger          = "stats"
-menuFocusTargetToText FocusHeaderOverflowTrigger = "header"
+menuFocusTargetToText FocusStatsTrigger              = "stats"
+menuFocusTargetToText FocusHeaderOverflowTrigger     = "header"
 menuFocusTargetToText FocusEditorOverflowTrigger     = "toolbar"
 menuFocusTargetToText FocusListBottomOverflowTrigger = "listBottom"
 menuFocusTargetToText FocusDocRowMenuTrigger{}       = "docRow"

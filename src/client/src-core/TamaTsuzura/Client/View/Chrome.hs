@@ -98,6 +98,7 @@ import           TamaTsuzura.Client.View.Common
     , disabledAttr
     , displayTitle
     , displayUserLabel
+    , emptySlot
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewErrorBanner
@@ -122,7 +123,7 @@ viewAuthScreen msgs allowReg form =
                     [ modeTab AuthModeLogin    msgs.authTabLogin
                     , modeTab AuthModeRegister msgs.authTabRegister
                     ]
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
             , H.h2_ [ HP.class_ "tt-auth-heading" ] [ text (ms headingText) ]
             , H.p_ [ HP.class_ "tt-auth-lead" ] [ text (ms leadText) ]
             , viewFormError form.formError
@@ -229,7 +230,7 @@ viewAuthScreen msgs allowReg form =
                 [ text (ms labelText) ]
 
     viewFormError :: Maybe Text -> View () () ClientState ClientAction
-    viewFormError Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    viewFormError Nothing = emptySlot
     viewFormError (Just errMsg) =
         H.div_ [ HP.class_ "tt-banner tt-banner-error tt-auth-error", HP.role_ "alert" ]
             [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms errMsg) ] ]
@@ -643,7 +644,7 @@ viewNotifications :: UiMessages -> ClientState -> View () () ClientState ClientA
 viewNotifications msgs state =
     H.div_ [ HP.class_ "tt-notifications" ]
         ( [ if isJust (conflictMergeMaybe state)
-                then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                then emptySlot
                 else viewErrorBanner msgs state.device.lastError
           , viewMultiImportProgressBanner msgs state
           , viewOfflineCacheBanner msgs state
@@ -690,8 +691,8 @@ viewMultiImportProgressBanner msgs state = case state.session of
                         ]
                         []
                     ]
-        _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
-    _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        _ -> emptySlot
+    _ -> emptySlot
 
 viewOfflineCacheBanner :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewOfflineCacheBanner msgs state = case state.session of
@@ -699,7 +700,7 @@ viewOfflineCacheBanner msgs state = case state.session of
         H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
             [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.offlineCacheBanner) ] ]
     _ ->
-        H.div_ [ HP.class_ "tt-slot-empty" ] []
+        emptySlot
 
 viewSyncConflictBanner ::
        UiMessages

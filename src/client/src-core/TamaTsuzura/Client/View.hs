@@ -51,6 +51,7 @@ import           TamaTsuzura.Client.View.Chrome
 import           TamaTsuzura.Client.View.Common
     ( displayTitle
     , displayUserLabel
+    , emptySlot
     , formatIsoTimestampLocal
     , formatLocalTimestamp
     , formatSearchMatchCounter
@@ -91,7 +92,7 @@ viewClient msgs state = case state.session of
                     , HE.onClick (DisplayAct ExitZenMode)
                     ]
                     (viewAdaptiveLabel msgs.editorToolsUi.actionExitZenMode msgs.editorToolsUi.actionExitZenModeCompact)
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
             ]
   where
     isZenMode :: Bool
@@ -121,7 +122,7 @@ viewMainBody msgs state = case state.session of
     SessionUnauthenticated form _ _ ->
         viewAuthScreen msgs state.device.registrationEnabled form
     SessionPublicShare{} ->
-        H.div_ [ HP.class_ "tt-slot-empty" ] []
+        emptySlot
     SessionWorkspace{} ->
         H.div_ [ HP.class_ "tt-shell" ]
             [ if shouldRenderListPane state

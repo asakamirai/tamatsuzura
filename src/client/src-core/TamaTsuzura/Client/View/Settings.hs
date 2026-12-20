@@ -15,8 +15,7 @@ import qualified Data.Set                           as Set
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import           Miso
-    ( Attribute
-    , Checked(..)
+    ( Checked(..)
     , View
     , text
     , textProp
@@ -113,11 +112,16 @@ import           TamaTsuzura.Client.OfflineSync
     )
 import           TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
+    , SegmentedOption(..)
     , canSyncPrefsNow
     , disabledAttr
+    , emptySlot
     , formatIsoTimestampLocal
     , formatLocalTimestamp
     , isPrefsSyncBusy
+    , modalShell
+    , segmentedControl
+    , segmentedOption
     , toTextFromMiso
     , viewPasswordField
     , viewPrefsSyncBadge
@@ -165,43 +169,39 @@ viewSettingsModal ::
     -> SettingsTab
     -> View () () ClientState ClientAction
 viewSettingsModal msgs state requestedTab =
-    H.div_
-        [ HP.class_ "tt-modal-backdrop tt-settings-modal-backdrop"
-        , HP.role_ "dialog"
-        , HP.aria_ "modal" "true"
-        , HP.aria_ "label" (ms modalHeading)
-        ]
-        [ H.div_ scrimAttrs []
-        , H.div_ [ HP.class_ (ms modalCardClass) ]
-            [ H.div_ [ HP.class_ "tt-settings-header" ]
-                [ H.h2_ [ HP.class_ "tt-modal-title tt-settings-title" ]
-                    [ text (ms modalHeading) ]
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-close-btn"
-                      , textProp "data-modal-close" "true"
-                      , HE.onClick (DisplayAct CloseSettingsModal)
-                      ] <> disabledAttr isBusy
-                    )
-                    [ text (ms msgs.actionDismissError) ]
-                ]
-            , if hasTabs
-                then H.div_
-                    [ HP.class_ "tt-settings-tabs"
-                    , HP.role_ "tablist"
-                    , HP.aria_ "label" (ms toolsUi.settingsTablistAria)
-                    ]
-                    (map renderTabButton tabs)
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
-            , H.div_
-                ( [ HP.id_ (ms ("tt-settings-panel-" <> tabKey activeTab))
-                  , HP.class_ (ms ("tt-settings-body tt-settings-body-" <> tabKey activeTab))
-                  ]
-                    <> [ HP.role_ "tabpanel" | hasTabs ]
-                    <> [ HP.aria_ "labelledby" (ms ("tt-settings-tab-" <> tabKey activeTab)) | hasTabs ]
+    modalShell
+        "tt-settings-modal-backdrop"
+        modalHeading
+        (if isBusy then Nothing else Just (DisplayAct CloseSettingsModal))
+        modalCardExtraClass
+        [ H.div_ [ HP.class_ "tt-settings-header" ]
+            [ H.h2_ [ HP.class_ "tt-modal-title tt-settings-title" ]
+                [ text (ms modalHeading) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-close-btn"
+                  , textProp "data-modal-close" "true"
+                  , HE.onClick (DisplayAct CloseSettingsModal)
+                  ] <> disabledAttr isBusy
                 )
-                [ renderTabBody activeTab ]
+                [ text (ms msgs.actionDismissError) ]
             ]
+        , if hasTabs
+            then H.div_
+                [ HP.class_ "tt-settings-tabs"
+                , HP.role_ "tablist"
+                , HP.aria_ "label" (ms toolsUi.settingsTablistAria)
+                ]
+                (map renderTabButton tabs)
+            else emptySlot
+        , H.div_
+            ( [ HP.id_ (ms ("tt-settings-panel-" <> tabKey activeTab))
+              , HP.class_ (ms ("tt-settings-body tt-settings-body-" <> tabKey activeTab))
+              ]
+                <> [ HP.role_ "tabpanel" | hasTabs ]
+                <> [ HP.aria_ "labelledby" (ms ("tt-settings-tab-" <> tabKey activeTab)) | hasTabs ]
+            )
+            [ renderTabBody activeTab ]
         ]
   where
     toolsUi :: EditorToolsMessages
@@ -228,14 +228,9 @@ viewSettingsModal msgs state requestedTab =
         | isPublicShareSession state = msgs.actionDisplaySettings
         | otherwise                  = toolsUi.settingsModalTitle
 
-    scrimAttrs :: [Attribute ClientState ClientAction]
-    scrimAttrs =
-        HP.class_ "tt-modal-scrim"
-            : [ HE.onClick (DisplayAct CloseSettingsModal) | not isBusy ]
-
-    modalCardClass :: Text
-    modalCardClass =
-        "tt-modal-card tt-settings-modal tt-settings-modal-" <> tabKey activeTab
+    modalCardExtraClass :: Text
+    modalCardExtraClass =
+        "tt-settings-modal tt-settings-modal-" <> tabKey activeTab
 
     tabKey :: SettingsTab -> Text
     tabKey SettingsTabDisplay    = "display"
@@ -286,12 +281,12 @@ viewSettingsModal msgs state requestedTab =
         viewDisplayTabContent msgs state
     renderTabBody SettingsTabExtensions = case workspaceMaybe state of
         Just ws -> viewExtensionsTabContent msgs state ws
-        Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        Nothing -> emptySlot
     renderTabBody SettingsTabShortcuts =
         viewShortcutsTabContent msgs state
     renderTabBody SettingsTabAccount = case (currentUserProfile state, workspaceMaybe state) of
         (Just userProf, Just ws) -> viewAccountTabContent msgs state ws userProf ws.accountSettings
-        _                        -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        _                        -> emptySlot
     renderTabBody SettingsTabAbout =
         viewAboutTabContent msgs state
 
@@ -304,53 +299,53 @@ viewDisplayTabContent msgs state
         H.div_ [ HP.class_ "tt-settings-display-tab tt-settings-display-public" ]
             [ H.section_ [ HP.class_ "tt-settings-section" ]
                 [ settingGroup msgs.displayThemeLabel "tt-display-setting-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
-                        [ themeBtn ThemeSystem       msgs.displayThemeSystem
-                        , themeBtn ThemeLight        msgs.displayThemeLight
-                        , themeBtn ThemeDark         msgs.displayThemeDark
-                        , themeBtn ThemeSepia        toolsUi.displayThemeSepia
-                        , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
+                    (segmentedControl "tt-segmented tt-display-segmented tt-display-theme-segmented"
+                        [ themeOpt ThemeSystem       msgs.displayThemeSystem
+                        , themeOpt ThemeLight        msgs.displayThemeLight
+                        , themeOpt ThemeDark         msgs.displayThemeDark
+                        , themeOpt ThemeSepia        toolsUi.displayThemeSepia
+                        , themeOpt ThemeHighContrast toolsUi.displayThemeHighContrast
                         ]
                     )
                 , settingGroup msgs.displayFontSizeLabel "tt-display-setting-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ sizeBtn FontSmall  msgs.displayFontSmall
-                        , sizeBtn FontMedium msgs.displayFontMedium
-                        , sizeBtn FontLarge  msgs.displayFontLarge
-                        , sizeBtn FontXLarge toolsUi.displayFontXLarge
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ sizeOpt FontSmall  msgs.displayFontSmall
+                        , sizeOpt FontMedium msgs.displayFontMedium
+                        , sizeOpt FontLarge  msgs.displayFontLarge
+                        , sizeOpt FontXLarge toolsUi.displayFontXLarge
                         ]
                     )
                 , settingGroup toolsUi.displayLocaleLabel "tt-display-setting-group tt-display-locale-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
-                        , localeBtn LocaleJa   toolsUi.displayLocaleJa
-                        , localeBtn LocaleEn   toolsUi.displayLocaleEn
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ localeOpt LocaleAuto toolsUi.displayLocaleAuto
+                        , localeOpt LocaleJa   toolsUi.displayLocaleJa
+                        , localeOpt LocaleEn   toolsUi.displayLocaleEn
                         ]
                     )
                 , settingGroup toolsUi.displayFontFamilyLabel "tt-display-setting-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
-                        , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
-                        , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ fontFamilyOpt FontFamilyMono  toolsUi.displayFontMono
+                        , fontFamilyOpt FontFamilySans  toolsUi.displayFontSans
+                        , fontFamilyOpt FontFamilySerif toolsUi.displayFontSerif
                         ]
                     )
                 , settingGroup toolsUi.displayLineHeightLabel "tt-display-setting-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
-                        , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
-                        , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ lineHeightOpt LineHeightTight   toolsUi.displayLineHeightTight
+                        , lineHeightOpt LineHeightNormal  toolsUi.displayLineHeightNormal
+                        , lineHeightOpt LineHeightRelaxed toolsUi.displayLineHeightRelaxed
                         ]
                     )
                 , settingGroup toolsUi.displayContentWidthLabel "tt-display-setting-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
-                        , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ contentWidthOpt ContentWidthFull     toolsUi.displayWidthFull
+                        , contentWidthOpt ContentWidthReadable toolsUi.displayWidthReadable
                         ]
                     )
                 , settingGroupWithHint toolsUi.displayVerticalIndentLabel toolsUi.displayVerticalIndentHint "tt-display-setting-group tt-display-vertical-indent-group"
-                    (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                        [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
-                        , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
+                    (segmentedControl "tt-segmented tt-display-segmented"
+                        [ verticalIndentOpt False toolsUi.displayVerticalIndentOff
+                        , verticalIndentOpt True  toolsUi.displayVerticalIndentOn
                         ]
                     )
                 ]
@@ -361,33 +356,33 @@ viewDisplayTabContent msgs state
                     [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms toolsUi.settingsSecAppearance) ]
                     , H.div_ [ HP.class_ "tt-settings-group-list" ]
                         [ settingGroup msgs.displayThemeLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-display-theme-segmented" ]
-                                [ themeBtn ThemeSystem       msgs.displayThemeSystem
-                                , themeBtn ThemeLight        msgs.displayThemeLight
-                                , themeBtn ThemeDark         msgs.displayThemeDark
-                                , themeBtn ThemeSepia        toolsUi.displayThemeSepia
-                                , themeBtn ThemeHighContrast toolsUi.displayThemeHighContrast
+                            (segmentedControl "tt-segmented tt-display-segmented tt-display-theme-segmented"
+                                [ themeOpt ThemeSystem       msgs.displayThemeSystem
+                                , themeOpt ThemeLight        msgs.displayThemeLight
+                                , themeOpt ThemeDark         msgs.displayThemeDark
+                                , themeOpt ThemeSepia        toolsUi.displayThemeSepia
+                                , themeOpt ThemeHighContrast toolsUi.displayThemeHighContrast
                                 ]
                             )
                         , settingGroup toolsUi.displayLocaleLabel "tt-display-setting-group tt-display-locale-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ localeBtn LocaleAuto toolsUi.displayLocaleAuto
-                                , localeBtn LocaleJa   toolsUi.displayLocaleJa
-                                , localeBtn LocaleEn   toolsUi.displayLocaleEn
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ localeOpt LocaleAuto toolsUi.displayLocaleAuto
+                                , localeOpt LocaleJa   toolsUi.displayLocaleJa
+                                , localeOpt LocaleEn   toolsUi.displayLocaleEn
                                 ]
                             )
                         , settingGroup msgs.displayLayoutDensityLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ densityBtn DensityAuto     msgs.displayDensityAuto
-                                , densityBtn DensityStandard msgs.displayDensityStandard
-                                , densityBtn DensityCompact  msgs.displayDensityCompact
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ densityOpt DensityAuto     msgs.displayDensityAuto
+                                , densityOpt DensityStandard msgs.displayDensityStandard
+                                , densityOpt DensityCompact  msgs.displayDensityCompact
                                 ]
                             )
                         , settingGroup msgs.displayMobileToolbarLabel "tt-display-setting-group tt-mobile-only"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ toolbarPosBtn ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
-                                , toolbarPosBtn ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
-                                , toolbarPosBtn ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ toolbarPosOpt ToolbarTop         msgs.displayToolbarTop         msgs.displayToolbarTopFull
+                                , toolbarPosOpt ToolbarBottomRight msgs.displayToolbarBottomRight msgs.displayToolbarBottomRightFull
+                                , toolbarPosOpt ToolbarBottomLeft  msgs.displayToolbarBottomLeft  msgs.displayToolbarBottomLeftFull
                                 ]
                             )
                         ]
@@ -396,63 +391,63 @@ viewDisplayTabContent msgs state
                     [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms toolsUi.settingsSecWriting) ]
                     , H.div_ [ HP.class_ "tt-settings-group-list" ]
                         [ settingGroup msgs.displayFontSizeLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ sizeBtn FontSmall  msgs.displayFontSmall
-                                , sizeBtn FontMedium msgs.displayFontMedium
-                                , sizeBtn FontLarge  msgs.displayFontLarge
-                                , sizeBtn FontXLarge toolsUi.displayFontXLarge
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ sizeOpt FontSmall  msgs.displayFontSmall
+                                , sizeOpt FontMedium msgs.displayFontMedium
+                                , sizeOpt FontLarge  msgs.displayFontLarge
+                                , sizeOpt FontXLarge toolsUi.displayFontXLarge
                                 ]
                             )
                         , settingGroup toolsUi.displayFontFamilyLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ fontFamilyBtn FontFamilyMono  toolsUi.displayFontMono
-                                , fontFamilyBtn FontFamilySans  toolsUi.displayFontSans
-                                , fontFamilyBtn FontFamilySerif toolsUi.displayFontSerif
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ fontFamilyOpt FontFamilyMono  toolsUi.displayFontMono
+                                , fontFamilyOpt FontFamilySans  toolsUi.displayFontSans
+                                , fontFamilyOpt FontFamilySerif toolsUi.displayFontSerif
                                 ]
                             )
                         , settingGroup toolsUi.displayLineHeightLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ lineHeightBtn LineHeightTight   toolsUi.displayLineHeightTight
-                                , lineHeightBtn LineHeightNormal  toolsUi.displayLineHeightNormal
-                                , lineHeightBtn LineHeightRelaxed toolsUi.displayLineHeightRelaxed
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ lineHeightOpt LineHeightTight   toolsUi.displayLineHeightTight
+                                , lineHeightOpt LineHeightNormal  toolsUi.displayLineHeightNormal
+                                , lineHeightOpt LineHeightRelaxed toolsUi.displayLineHeightRelaxed
                                 ]
                             )
                         , settingGroup toolsUi.displayContentWidthLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ contentWidthBtn ContentWidthFull     toolsUi.displayWidthFull
-                                , contentWidthBtn ContentWidthReadable toolsUi.displayWidthReadable
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ contentWidthOpt ContentWidthFull     toolsUi.displayWidthFull
+                                , contentWidthOpt ContentWidthReadable toolsUi.displayWidthReadable
                                 ]
                             )
                         , settingGroup toolsUi.displayLineNumbersLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ lineNumbersBtn True  toolsUi.displayLineNumbersOn
-                                , lineNumbersBtn False toolsUi.displayLineNumbersOff
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ lineNumbersOpt True  toolsUi.displayLineNumbersOn
+                                , lineNumbersOpt False toolsUi.displayLineNumbersOff
                                 ]
                             )
                         , settingGroup toolsUi.displayLineWrapLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ lineWrapBtn True  toolsUi.displayToggleOn
-                                , lineWrapBtn False toolsUi.displayToggleOff
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ lineWrapOpt True  toolsUi.displayToggleOn
+                                , lineWrapOpt False toolsUi.displayToggleOff
                                 ]
                             )
                         , settingGroupWithAria toolsUi.displayTypewriterLabel toolsUi.displayTypewriterAria "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ typewriterBtn False toolsUi.displayToggleOff
-                                , typewriterBtn True  toolsUi.displayToggleOn
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ typewriterOpt False toolsUi.displayToggleOff
+                                , typewriterOpt True  toolsUi.displayToggleOn
                                 ]
                             )
                         , settingGroup toolsUi.displayInvisiblesLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ invisiblesBtn False toolsUi.displayInvisiblesOff
-                                , invisiblesBtn True  toolsUi.displayInvisiblesOn
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ invisiblesOpt False toolsUi.displayInvisiblesOff
+                                , invisiblesOpt True  toolsUi.displayInvisiblesOn
                                 ]
                             )
                         , settingGroupWithHint msgs.diffUi.displayIdleAutoSaveLabel msgs.diffUi.displayIdleAutoSaveHint "tt-display-setting-group tt-display-idle-autosave-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ idleAutoSaveBtn IdleAutoSaveOff  msgs.diffUi.displayIdleAutoSaveOff
-                                , idleAutoSaveBtn IdleAutoSave30s  msgs.diffUi.displayIdleAutoSave30s
-                                , idleAutoSaveBtn IdleAutoSave60s  msgs.diffUi.displayIdleAutoSave60s
-                                , idleAutoSaveBtn IdleAutoSave120s msgs.diffUi.displayIdleAutoSave120s
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ idleAutoSaveOpt IdleAutoSaveOff  msgs.diffUi.displayIdleAutoSaveOff
+                                , idleAutoSaveOpt IdleAutoSave30s  msgs.diffUi.displayIdleAutoSave30s
+                                , idleAutoSaveOpt IdleAutoSave60s  msgs.diffUi.displayIdleAutoSave60s
+                                , idleAutoSaveOpt IdleAutoSave120s msgs.diffUi.displayIdleAutoSave120s
                                 ]
                             )
                         ]
@@ -461,38 +456,38 @@ viewDisplayTabContent msgs state
                     [ H.h3_ [ HP.class_ "tt-settings-section-title" ] [ text (ms toolsUi.settingsSecPreview) ]
                     , H.div_ [ HP.class_ "tt-settings-group-list" ]
                         [ settingGroup toolsUi.displayPreviewWritingLabel "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ previewWritingBtn WritingHorizontal toolsUi.displayWritingHorizontal
-                                , previewWritingBtn WritingVertical   toolsUi.displayWritingVertical
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ previewWritingOpt WritingHorizontal toolsUi.displayWritingHorizontal
+                                , previewWritingOpt WritingVertical   toolsUi.displayWritingVertical
                                 ]
                             )
                         , settingGroupWithHint toolsUi.displayVerticalIndentLabel toolsUi.displayVerticalIndentHint "tt-display-setting-group tt-display-vertical-indent-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ verticalIndentBtn False toolsUi.displayVerticalIndentOff
-                                , verticalIndentBtn True  toolsUi.displayVerticalIndentOn
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ verticalIndentOpt False toolsUi.displayVerticalIndentOff
+                                , verticalIndentOpt True  toolsUi.displayVerticalIndentOn
                                 ]
                             )
                         , settingGroupWithHint toolsUi.displayScrollSyncLabel toolsUi.actionScrollSyncAria "tt-display-setting-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ scrollSyncBtn True  toolsUi.displayToggleOn
-                                , scrollSyncBtn False toolsUi.displayToggleOff
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ scrollSyncOpt True  toolsUi.displayToggleOn
+                                , scrollSyncOpt False toolsUi.displayToggleOff
                                 ]
                             )
                         , settingGroupWithHint toolsUi.displayMarkdownGfmBreaksLabel toolsUi.displayMarkdownGfmBreaksHint "tt-display-setting-group tt-display-gfm-breaks-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ gfmBreaksBtn False toolsUi.displayMarkdownGfmBreaksOff
-                                , gfmBreaksBtn True  toolsUi.displayMarkdownGfmBreaksOn
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ gfmBreaksOpt False toolsUi.displayMarkdownGfmBreaksOff
+                                , gfmBreaksOpt True  toolsUi.displayMarkdownGfmBreaksOn
                                 ]
                             )
                         , settingGroupWithHint toolsUi.displayRememberViewModeLabel toolsUi.displayRememberViewModeHint "tt-display-setting-group tt-display-remember-view-mode-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented" ]
-                                [ rememberViewModeBtn True  toolsUi.displayRememberViewModeOn
-                                , rememberViewModeBtn False toolsUi.displayRememberViewModeOff
+                            (segmentedControl "tt-segmented tt-display-segmented"
+                                [ rememberViewModeOpt True  toolsUi.displayRememberViewModeOn
+                                , rememberViewModeOpt False toolsUi.displayRememberViewModeOff
                                 ]
                             )
                         , settingGroup statsUi.statsSpeedLabel "tt-display-setting-group tt-display-reading-speed-group"
-                            (H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-stats-speed-presets" ]
-                                (map speedPresetBtn [400, 500, 600, 800])
+                            (segmentedControl "tt-segmented tt-display-segmented tt-stats-speed-presets"
+                                (map speedPresetOpt [400, 500, 600, 800])
                             )
                         ]
                     ]
@@ -548,133 +543,82 @@ viewDisplayTabContent msgs state
             , control
             ]
 
-    segBtn :: Bool -> ClientAction -> Text -> View () () ClientState ClientAction
-    segBtn active act labelTxt =
-        H.button_
-            [ HP.type_ "button"
-            , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-            , HP.aria_ "pressed" (if active then "true" else "false")
-            , HE.onClick act
-            ]
-            [ text (ms labelTxt) ]
+    titledOpt :: Text -> Bool -> ClientAction -> Text -> SegmentedOption
+    titledOpt hintTxt active act labelTxt =
+        (segmentedOption labelTxt active act)
+            { segExtraAttrs = [ HP.title_ (ms hintTxt) ]
+            }
 
-    themeBtn :: ThemeMode -> Text -> View () () ClientState ClientAction
-    themeBtn mode = segBtn (ds.synced.theme == mode) (DisplayAct (SetThemeMode mode))
+    themeOpt :: ThemeMode -> Text -> SegmentedOption
+    themeOpt mode lbl = segmentedOption lbl (ds.synced.theme == mode) (DisplayAct (SetThemeMode mode))
 
-    sizeBtn :: EditorFontSize -> Text -> View () () ClientState ClientAction
-    sizeBtn sz = segBtn (ds.synced.fontSize == sz) (DisplayAct (SetEditorFontSize sz))
+    sizeOpt :: EditorFontSize -> Text -> SegmentedOption
+    sizeOpt sz lbl = segmentedOption lbl (ds.synced.fontSize == sz) (DisplayAct (SetEditorFontSize sz))
 
-    localeBtn :: UiLocale -> Text -> View () () ClientState ClientAction
-    localeBtn loc = segBtn (ds.synced.locale == loc) (DisplayAct (SetUiLocale loc))
+    localeOpt :: UiLocale -> Text -> SegmentedOption
+    localeOpt loc lbl = segmentedOption lbl (ds.synced.locale == loc) (DisplayAct (SetUiLocale loc))
 
-    densityBtn :: LayoutDensity -> Text -> View () () ClientState ClientAction
-    densityBtn density = segBtn (ds.device.layoutDensity == density) (DisplayAct (SetLayoutDensity density))
+    densityOpt :: LayoutDensity -> Text -> SegmentedOption
+    densityOpt density lbl = segmentedOption lbl (ds.device.layoutDensity == density) (DisplayAct (SetLayoutDensity density))
 
-    toolbarPosBtn :: MobileToolbarPosition -> Text -> Text -> View () () ClientState ClientAction
-    toolbarPosBtn pos shortTxt fullTxt =
-        let active :: Bool
-            active = ds.device.mobileToolbarPosition == pos
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                , HP.aria_ "label" (ms fullTxt)
+    toolbarPosOpt :: MobileToolbarPosition -> Text -> Text -> SegmentedOption
+    toolbarPosOpt pos shortTxt fullTxt =
+        (segmentedOption shortTxt (ds.device.mobileToolbarPosition == pos) (DisplayAct (SetMobileToolbarPosition pos)))
+            { segExtraAttrs =
+                [ HP.aria_ "label" (ms fullTxt)
                 , HP.title_ (ms fullTxt)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (DisplayAct (SetMobileToolbarPosition pos))
                 ]
-                [ text (ms shortTxt) ]
+            }
 
-    invisiblesBtn :: Bool -> Text -> View () () ClientState ClientAction
-    invisiblesBtn enabled = segBtn (ds.synced.showInvisibles == enabled) (DisplayAct (SetShowInvisibles enabled))
+    invisiblesOpt :: Bool -> Text -> SegmentedOption
+    invisiblesOpt enabled lbl = segmentedOption lbl (ds.synced.showInvisibles == enabled) (DisplayAct (SetShowInvisibles enabled))
 
-    fontFamilyBtn :: EditorFontFamily -> Text -> View () () ClientState ClientAction
-    fontFamilyBtn fam = segBtn (ds.synced.fontFamily == fam) (DisplayAct (SetEditorFontFamily fam))
+    fontFamilyOpt :: EditorFontFamily -> Text -> SegmentedOption
+    fontFamilyOpt fam lbl = segmentedOption lbl (ds.synced.fontFamily == fam) (DisplayAct (SetEditorFontFamily fam))
 
-    lineHeightBtn :: EditorLineHeight -> Text -> View () () ClientState ClientAction
-    lineHeightBtn lh = segBtn (ds.synced.lineHeight == lh) (DisplayAct (SetEditorLineHeight lh))
+    lineHeightOpt :: EditorLineHeight -> Text -> SegmentedOption
+    lineHeightOpt lh lbl = segmentedOption lbl (ds.synced.lineHeight == lh) (DisplayAct (SetEditorLineHeight lh))
 
-    contentWidthBtn :: EditorContentWidth -> Text -> View () () ClientState ClientAction
-    contentWidthBtn widthMode = segBtn (ds.synced.contentWidth == widthMode) (DisplayAct (SetEditorContentWidth widthMode))
+    contentWidthOpt :: EditorContentWidth -> Text -> SegmentedOption
+    contentWidthOpt widthMode lbl = segmentedOption lbl (ds.synced.contentWidth == widthMode) (DisplayAct (SetEditorContentWidth widthMode))
 
-    lineNumbersBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineNumbersBtn enabled = segBtn (ds.synced.showLineNumbers == enabled) (DisplayAct (SetShowLineNumbers enabled))
+    lineNumbersOpt :: Bool -> Text -> SegmentedOption
+    lineNumbersOpt enabled lbl = segmentedOption lbl (ds.synced.showLineNumbers == enabled) (DisplayAct (SetShowLineNumbers enabled))
 
-    lineWrapBtn :: Bool -> Text -> View () () ClientState ClientAction
-    lineWrapBtn enabled = segBtn (ds.synced.lineWrapping == enabled) (DisplayAct (SetLineWrapping enabled))
+    lineWrapOpt :: Bool -> Text -> SegmentedOption
+    lineWrapOpt enabled lbl = segmentedOption lbl (ds.synced.lineWrapping == enabled) (DisplayAct (SetLineWrapping enabled))
 
-    typewriterBtn :: Bool -> Text -> View () () ClientState ClientAction
-    typewriterBtn enabled = segBtn (ds.synced.typewriterScroll == enabled) (DisplayAct (SetTypewriterScroll enabled))
+    typewriterOpt :: Bool -> Text -> SegmentedOption
+    typewriterOpt enabled lbl = segmentedOption lbl (ds.synced.typewriterScroll == enabled) (DisplayAct (SetTypewriterScroll enabled))
 
-    scrollSyncBtn :: Bool -> Text -> View () () ClientState ClientAction
-    scrollSyncBtn enabled = segBtn (ds.synced.scrollSyncEnabled == enabled) (DisplayAct (SetScrollSyncEnabled enabled))
+    scrollSyncOpt :: Bool -> Text -> SegmentedOption
+    scrollSyncOpt enabled lbl = segmentedOption lbl (ds.synced.scrollSyncEnabled == enabled) (DisplayAct (SetScrollSyncEnabled enabled))
 
-    previewWritingBtn :: PreviewWritingDirection -> Text -> View () () ClientState ClientAction
-    previewWritingBtn dir = segBtn (ds.synced.previewWritingDirection == dir) (DisplayAct (SetPreviewWritingDirection dir))
+    previewWritingOpt :: PreviewWritingDirection -> Text -> SegmentedOption
+    previewWritingOpt dir lbl = segmentedOption lbl (ds.synced.previewWritingDirection == dir) (DisplayAct (SetPreviewWritingDirection dir))
 
-    rememberViewModeBtn :: Bool -> Text -> View () () ClientState ClientAction
-    rememberViewModeBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.rememberDocViewMode == enabled
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                , HP.title_ (ms toolsUi.displayRememberViewModeHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (DisplayAct (SetRememberDocViewMode enabled))
-                ]
-                [ text (ms labelTxt) ]
+    rememberViewModeOpt :: Bool -> Text -> SegmentedOption
+    rememberViewModeOpt enabled =
+        titledOpt toolsUi.displayRememberViewModeHint (ds.device.rememberDocViewMode == enabled) (DisplayAct (SetRememberDocViewMode enabled))
 
-    gfmBreaksBtn :: Bool -> Text -> View () () ClientState ClientAction
-    gfmBreaksBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.markdownGfmBreaks == enabled
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                , HP.title_ (ms toolsUi.displayMarkdownGfmBreaksHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (DisplayAct (SetMarkdownGfmBreaks enabled))
-                ]
-                [ text (ms labelTxt) ]
+    gfmBreaksOpt :: Bool -> Text -> SegmentedOption
+    gfmBreaksOpt enabled =
+        titledOpt toolsUi.displayMarkdownGfmBreaksHint (ds.device.markdownGfmBreaks == enabled) (DisplayAct (SetMarkdownGfmBreaks enabled))
 
-    verticalIndentBtn :: Bool -> Text -> View () () ClientState ClientAction
-    verticalIndentBtn enabled labelTxt =
-        let active :: Bool
-            active = ds.device.verticalParagraphIndent == enabled
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                , HP.title_ (ms toolsUi.displayVerticalIndentHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (DisplayAct (SetVerticalParagraphIndent enabled))
-                ]
-                [ text (ms labelTxt) ]
+    verticalIndentOpt :: Bool -> Text -> SegmentedOption
+    verticalIndentOpt enabled =
+        titledOpt toolsUi.displayVerticalIndentHint (ds.device.verticalParagraphIndent == enabled) (DisplayAct (SetVerticalParagraphIndent enabled))
 
-    idleAutoSaveBtn :: IdleAutoSaveInterval -> Text -> View () () ClientState ClientAction
-    idleAutoSaveBtn interval labelTxt =
-        let active :: Bool
-            active = ds.device.idleAutoSaveInterval == interval
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if active then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn")
-                , HP.title_ (ms msgs.diffUi.displayIdleAutoSaveHint)
-                , HP.aria_ "pressed" (if active then "true" else "false")
-                , HE.onClick (DisplayAct (SetIdleAutoSaveInterval interval))
-                ]
-                [ text (ms labelTxt) ]
+    idleAutoSaveOpt :: IdleAutoSaveInterval -> Text -> SegmentedOption
+    idleAutoSaveOpt interval =
+        titledOpt msgs.diffUi.displayIdleAutoSaveHint (ds.device.idleAutoSaveInterval == interval) (DisplayAct (SetIdleAutoSaveInterval interval))
 
-    speedPresetBtn :: Int -> View () () ClientState ClientAction
-    speedPresetBtn spd =
-        let isCur :: Bool
-            isCur = speedCpm == spd
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (if isCur then "tt-seg-btn tt-seg-btn-active tt-stats-speed-btn" else "tt-seg-btn tt-stats-speed-btn")
-                , HP.aria_ "pressed" (if isCur then "true" else "false")
-                , textProp "data-reading-speed" (ms (Txt.pack (show spd)))
-                , HE.onClick (DisplayAct (SetReadingSpeedCpm spd))
-                ]
-                [ text (ms (Txt.pack (show spd) <> statsUi.statsSpeedUnit)) ]
+    speedPresetOpt :: Int -> SegmentedOption
+    speedPresetOpt spd =
+        (segmentedOption (Txt.pack (show spd) <> statsUi.statsSpeedUnit) (speedCpm == spd) (DisplayAct (SetReadingSpeedCpm spd)))
+            { segExtraClass = "tt-stats-speed-btn"
+            , segExtraAttrs = [ textProp "data-reading-speed" (ms (Txt.pack (show spd))) ]
+            }
 
 -- | 「拡張機能」タブ本体を描画する (旧フルペイン tt-ext-panel を統合設定モーダルへ集約)。
 viewExtensionsTabContent ::
@@ -695,7 +639,7 @@ viewExtensionsTabContent msgs state ws =
             else if readOnly
                 then H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
                     [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsTrashedHint) ] ]
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
         , H.div_ [ HP.class_ "tt-ext-panel-body" ]
             [ viewQuickBarConfigSection
             , H.ul_ [ HP.class_ "tt-ext-list" ]
@@ -838,7 +782,7 @@ viewExtensionsTabContent msgs state ws =
                 , if isEnabled
                     then H.div_ [ HP.class_ "tt-ext-commands" ]
                         (map (viewCommandRow extId) entry.commands)
-                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                    else emptySlot
                 ]
 
     viewCommandRow :: ExtensionId -> ExtensionCommandInfo -> View () () ClientState ClientAction
@@ -1029,9 +973,9 @@ viewAccountTabContent msgs state ws userProf acc =
             , if isOfflineCtx
                 then H.div_ [ HP.class_ "tt-banner tt-banner-info tt-account-offline-banner", HP.role_ "status" ]
                     [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms sUi.accountOfflineBanner) ] ]
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
             , case acc.panelError of
-                Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Nothing  -> emptySlot
                 Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-auth-error", HP.role_ "alert" ]
                     [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms err) ] ]
             , H.section_ [ HP.class_ "tt-account-section" ]
@@ -1691,7 +1635,7 @@ viewAboutTabContent msgs state =
         comparisonBanner :: View () () ClientState ClientAction
         comparisonBanner = case vi.serverState of
             ServerVersionLoaded srv -> case compareClientAndServerVersion clientInfo srv of
-                VersionNotComparable -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                VersionNotComparable -> emptySlot
                 VersionMatch ->
                     H.div_ [ HP.class_ "tt-version-status-box tt-version-status-match", HP.role_ "status" ]
                         [ text (ms vui.versionMatchBadge) ]
@@ -1704,7 +1648,7 @@ viewAboutTabContent msgs state =
                 VersionMismatchBoth ->
                     H.div_ [ HP.class_ "tt-version-status-box tt-version-status-mismatch", HP.role_ "alert" ]
                         [ text (ms vui.versionMismatchBothWarn) ]
-            _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            _ -> emptySlot
 
         serverSectionBody :: [View () () ClientState ClientAction]
         serverSectionBody = case vi.serverState of
@@ -1755,7 +1699,7 @@ viewAboutTabContent msgs state =
 
         swOutcomeView :: View () () ClientState ClientAction
         swOutcomeView = case vi.swCheckOutcome of
-            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Nothing -> emptySlot
             Just outcome ->
                 let outcomeStyle :: (Text, Text, Text)
                     outcomeStyle = case outcome of
@@ -1802,11 +1746,11 @@ viewAboutTabContent msgs state =
                                 ]
                            ]
                     )
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
 
         cacheRebuildOutcomeView :: View () () ClientState ClientAction
         cacheRebuildOutcomeView = case vi.cacheRebuildOutcome of
-            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Nothing -> emptySlot
             Just outcome ->
                 let outcomeStyle :: (Text, Text, Text)
                     outcomeStyle = case outcome of

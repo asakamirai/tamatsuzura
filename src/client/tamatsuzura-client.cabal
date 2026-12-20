@@ -49,6 +49,13 @@ library client-core
     TamaTsuzura.Client.Action.CoreActions
     TamaTsuzura.Client.Action.SubActions
     TamaTsuzura.Client.Logic
+    TamaTsuzura.Client.Markdown.Ast
+    TamaTsuzura.Client.Markdown.Outline
+    TamaTsuzura.Client.Markdown.Parser
+    TamaTsuzura.Client.Markdown.Parser.Inline
+    TamaTsuzura.Client.Markdown.Render.Html
+    TamaTsuzura.Client.Markdown.Render.Miso
+    TamaTsuzura.Client.Markdown.Render.Novel
     TamaTsuzura.Client.State
     TamaTsuzura.Client.State.Helpers
     TamaTsuzura.Client.State.Primitives
@@ -73,6 +80,13 @@ library client-core
     TamaTsuzura.Client.View.Editor
     TamaTsuzura.Client.View.List
     TamaTsuzura.Client.View.Modals
+    TamaTsuzura.Client.View.Modals.BackupZip
+    TamaTsuzura.Client.View.Modals.Confirm
+    TamaTsuzura.Client.View.Modals.DraftCenter
+    TamaTsuzura.Client.View.Modals.ExportPrompt
+    TamaTsuzura.Client.View.Modals.Merge
+    TamaTsuzura.Client.View.Modals.Palette
+    TamaTsuzura.Client.View.Modals.ShareTemplate
     TamaTsuzura.Client.View.Modals.Tools
     TamaTsuzura.Client.View.PublicShare
     TamaTsuzura.Client.View.Settings

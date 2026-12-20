@@ -58,7 +58,6 @@ import           Data.Map.Strict (Map)
 import qualified Data.Map.Strict as Map
 import           Data.Maybe      (fromMaybe, isJust)
 import           Data.Set        (Set)
-import qualified Data.Set        as Set
 import           Data.String     (IsString(..))
 import           Data.Text       (Text)
 import qualified Data.Text       as Txt
@@ -315,21 +314,26 @@ lruFilter p cache =
             }
 
 -- | 既存エントリを優先して外部マップの不足エントリを容量上限内でマージする（一括読込復元用）。
+-- 新規取り込み分はコールドエントリ (@accessOrder = 0@) として追加し、既存のアクセス順位を保ったまま追い出し優先度を下げる。
 lruUnionMissing :: forall k v. Ord k => LruCache k v -> Map k v -> LruCache k v
 lruUnionMissing cache extra =
-    let missing :: [(k, v)]
-        missing = Map.toList (Map.difference extra cache.entries)
+    let remainingSlots :: Int
+        remainingSlots = max 0 (max 1 cache.capacity - Map.size cache.entries)
 
-        existingKeys :: Set k
-        existingKeys = Map.keysSet cache.entries
-    in  foldl'
-            (\ acc (k, v) ->
-                if Map.size acc.entries >= max 1 acc.capacity
-                    then acc
-                    else lruInsert (`Set.member` existingKeys) k v acc
-            )
-            cache
-            missing
+        toAdd :: [(k, v)]
+        toAdd = take remainingSlots (Map.toList (Map.difference extra cache.entries))
+
+        addMap :: Map k v
+        addMap = Map.fromList toAdd
+
+        addOrder :: Map k Int
+        addOrder = Map.fromList (map (\ (k, _) -> (k, 0)) toAdd)
+    in  if null toAdd
+            then cache
+            else cache
+                { entries     = Map.union cache.entries addMap
+                , accessOrder = Map.union cache.accessOrder addOrder
+                }
 
 -- | 既存の 'Map' から指定容量の 'LruCache' を構築する（テスト・一括読込用）。
 lruFromMap :: Ord k => Int -> Map k v -> LruCache k v

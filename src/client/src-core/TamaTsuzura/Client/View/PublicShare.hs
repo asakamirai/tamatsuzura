@@ -52,6 +52,7 @@ import           TamaTsuzura.Client.State.Helpers
 import           TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
     , disabledAttr
+    , emptySlot
     , formatLocalTimestamp
     , viewPasswordField
     )
@@ -79,7 +80,7 @@ viewPublicSharePage msgs state pv =
         , H.div_ [ HP.class_ "tt-modals" ]
             [ case settingsModalTabMaybe state of
                 Just tab -> viewSettingsModal msgs state tab
-                Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Nothing  -> emptySlot
             ]
         ]
 
@@ -189,12 +190,12 @@ viewPasscodeGate msgs state gate =
             [ H.h1_ [ HP.class_ "tt-public-share-card-title" ] [ text (ms sUi.publicPasscodeTitle) ]
             , H.p_ [ HP.class_ "tt-public-share-card-desc" ] [ text (ms sUi.publicPasscodeLead) ]
             , case gate.expiresAt of
-                Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Nothing -> emptySlot
                 Just expTs ->
                     H.p_ [ HP.class_ "tt-public-share-meta-note" ]
                         [ text (ms (sUi.publicExpiresLabel <> formatLocalTimestamp state.device.tzOffsetMinutes expTs)) ]
             , case gate.unlockError of
-                Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                Nothing -> emptySlot
                 Just errTxt ->
                     H.div_ [ HP.class_ "tt-banner tt-banner-error tt-public-passcode-error", HP.role_ "alert" ]
                         [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms errTxt) ] ]

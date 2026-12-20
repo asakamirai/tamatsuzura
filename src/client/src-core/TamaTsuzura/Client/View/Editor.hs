@@ -153,6 +153,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Client.View.Common
     ( disabledAttr
     , displayTitle
+    , emptySlot
     , formatSearchMatchCounter
     , toTextFromMiso
     , viewAdaptiveLabel
@@ -181,7 +182,7 @@ import           TamaTsuzura.ExtensionApi
 -- | エディタペイン（ツールバー・検索・履歴・共通インスペクタ・CodeMirror/プレビュー・ステータスバー）を描画する。
 viewEditorPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewEditorPane msgs state = case workspaceMaybe state of
-    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Nothing -> emptySlot
     Just ws ->
         H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-editor-pane" ]
             [ case selectedDocumentMaybe state of
@@ -293,18 +294,18 @@ viewActiveEditor msgs state ws doc =
         | readOnly =
             H.div_ [ HP.class_ "tt-banner tt-banner-warn", HP.role_ "status" ]
                 [ H.span_ [] [ text (ms msgs.trashReadOnlyBanner) ] ]
-        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise = emptySlot
 
     searchPanelSlot :: View () () ClientState ClientAction
     searchPanelSlot
         | ws.searchPanel.isOpen =
             viewSearchPanel msgs ws.searchPanel readOnly (ws.editorViewMode == ModePreview)
-        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise = emptySlot
 
     historyPanelSlot :: View () () ClientState ClientAction
     historyPanelSlot
         | ws.revisionHistory.isHistoryOpen = viewRevisionHistoryPanel msgs state doc readOnly
-        | otherwise                        = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise                        = emptySlot
 
     kbAccessoryButtons :: [View () () ClientState ClientAction]
     kbAccessoryButtons =
@@ -342,7 +343,7 @@ viewActiveEditor msgs state ws doc =
                 ]
                 kbAccessoryButtons
         | otherwise =
-            H.div_ [ HP.class_ "tt-slot-empty" ] []
+            emptySlot
 
 viewDraftRecoveryBanner ::
        UiMessages
@@ -393,7 +394,7 @@ viewDraftRecoveryBanner msgs ws doc readOnly =
                             ]
                         ]
                 | otherwise ->
-                    H.div_ [ HP.class_ "tt-slot-empty" ] []
+                    emptySlot
 
 -- | エディタツールバーを単一 DOM ツリーで描画する (M78 RF-UI-02 / RF-UI-04)。
 -- PC では 7〜8 個の主要アクション + 構造化「…」メニューを常設し、
@@ -1209,7 +1210,7 @@ viewMetadataPanel msgs state ws readOnly =
     viewSuggestionGroup :: Text -> Text -> [View () () ClientState ClientAction] -> View () () ClientState ClientAction
     viewSuggestionGroup cls ariaLabel items =
         if null items
-            then H.div_ [ HP.class_ "tt-slot-empty" ] []
+            then emptySlot
             else H.div_
                 [ HP.class_ (ms cls)
                 , HP.role_ "group"
@@ -1321,7 +1322,7 @@ viewSearchPanel msgs sp readOnly isPreviewMode =
                     ]
                     [ text (ms msgs.searchReplaceAllLabel) ]
                 ]
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            else emptySlot
         ]
   where
     toggleBtnClass :: Bool -> Text
@@ -1518,7 +1519,7 @@ viewEditorWorkspace msgs state ws readOnly =
         , H.div_ [ HP.class_ "tt-preview-pane" ]
             [ if shouldRenderPreview
                 then viewMarkdownContent
-                else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                else emptySlot
             ]
         ]
   where
@@ -1530,7 +1531,7 @@ viewEditorWorkspace msgs state ws readOnly =
     inspectorDrawerSlot :: View () () ClientState ClientAction
     inspectorDrawerSlot = case activeInspector of
         Just tab -> viewDocumentInspector msgs state ws readOnly tab
-        Nothing  -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        Nothing  -> emptySlot
 
     splitResizerSlot :: View () () ClientState ClientAction
     splitResizerSlot
@@ -1552,7 +1553,7 @@ viewEditorWorkspace msgs state ws readOnly =
                     ]
                     [ H.span_ [ HP.class_ "tt-split-resizer-grip", HP.aria_ "hidden" "true" ] [] ]
         | otherwise =
-            H.div_ [ HP.class_ "tt-slot-empty" ] []
+            emptySlot
 
     workspaceClass :: Text
     workspaceClass =
@@ -2118,7 +2119,7 @@ viewEditorStatusBar msgs state ws readOnly =
 
 viewWritingStatsPopover :: UiMessages -> ClientState -> WorkspaceState -> View () () ClientState ClientAction
 viewWritingStatsPopover msgs state ws
-    | not (isStatsPopoverOpen state) = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    | not (isStatsPopoverOpen state) = emptySlot
     | otherwise =
         H.div_ [ HP.class_ "tt-stats-popover-layer" ]
             [ H.div_
@@ -2381,7 +2382,7 @@ viewExtensionQuickActions ::
     -> View () () ClientState ClientAction
 viewExtensionQuickActions msgs ws readOnly enabledCommands isExpanded =
     case enabledCommands of
-        []   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        []   -> emptySlot
         cmds ->
             H.div_ [ HP.class_ (ms barClass) ]
                 ( toggleButton

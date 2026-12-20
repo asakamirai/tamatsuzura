@@ -708,7 +708,6 @@ buildForkDocumentRequest untitledLabel suffixPrefix suffixSuffix noteSuffix doc 
         , snapshotLabel = Nothing
         }
 
--- | 現在のセッションまたは公開共有遷移前の認証状態から所有ユーザー ID を取り出す。
 -- | 現在のワークスペースまたは公開共有遷移前の認証スナップショットから所有者 'UserId' を取り出す。
 sessionOrPriorUserId :: SessionState -> Maybe UserId
 sessionOrPriorUserId (SessionWorkspace mode _)                 = Just (authModeUserId mode)

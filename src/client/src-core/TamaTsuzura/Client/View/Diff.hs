@@ -18,8 +18,7 @@ import           Data.Maybe
 import           Data.Text                      (Text)
 import qualified Data.Text                      as Txt
 import           Miso
-    ( Attribute
-    , View
+    ( View
     , text
     , textProp
     )
@@ -72,9 +71,14 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.OfflineSync (NetworkStatus(..))
 import           TamaTsuzura.Client.View.Common
-    ( disabledAttr
+    ( SegmentedOption(..)
+    , disabledAttr
     , displayTitle
+    , emptySlot
     , formatLocalTimestamp
+    , modalShell
+    , segmentedControlWithAttrs
+    , segmentedOption
     , toTextFromMiso
     )
 import           TamaTsuzura.Common.Diff
@@ -125,7 +129,7 @@ viewRevisionHistoryPanel ::
     -> Bool
     -> View () () ClientState ClientAction
 viewRevisionHistoryPanel msgs state doc readOnly = case workspaceMaybe state of
-    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Nothing -> emptySlot
     Just ws -> viewRevisionHistoryPanelWs msgs state ws doc readOnly
 
 viewRevisionHistoryPanelWs ::
@@ -309,7 +313,7 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
                         , if isCurrent
                             then H.span_ [ HP.class_ "tt-rev-current-badge" ]
                                 [ text (ms msgs.historyCurrentBadge) ]
-                            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                            else emptySlot
                         , viewLineStatsPills (nonNegativeIntValue summary.addedLines) (nonNegativeIntValue summary.removedLines)
                         , H.span_ [ HP.class_ "tt-rev-time" ]
                             [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes summary.createdAt)) ]
@@ -570,11 +574,11 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
                     , if titleChanged
                         then H.span_ [ HP.class_ "tt-doc-draft-badge" ]
                             [ text (ms msgs.historyCompareTitleChanged) ]
-                        else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                        else emptySlot
                     , if fmtChanged
                         then H.span_ [ HP.class_ "tt-doc-sync-badge" ]
                             [ text (ms msgs.historyCompareFmtChanged) ]
-                        else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                        else emptySlot
                     , H.button_
                         [ HP.type_ "button"
                         , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-diff-refresh-btn"
@@ -1063,33 +1067,21 @@ viewDiffControlsBar msgs state mExtraControl =
         isFallbackActive :: Bool
         isFallbackActive = withWorkspaceOr DiffModeUnified (.diffViewMode) state == DiffModeSideBySide && not sbsAllowed
 
-        modeBtn :: DiffDisplayMode -> Text -> Bool -> Maybe Text -> View () () ClientState ClientAction
-        modeBtn mode labelTxt isDisabled mTitle =
-            let isActive :: Bool
-                isActive = effMode == mode
-
-                cls :: Text
-                cls = if isActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-
-                titleAttrs :: [Attribute ClientState ClientAction]
-                titleAttrs = maybe [] (\ t -> [ HP.title_ (ms t) ]) mTitle
-            in  H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ (ms cls)
-                      , HP.aria_ "pressed" (if isActive then "true" else "false")
-                      , HE.onClick (RevisionDiffAct (SetDiffDisplayMode mode))
-                      ] <> titleAttrs <> disabledAttr isDisabled
-                    )
-                    [ text (ms labelTxt) ]
+        modeOpt :: DiffDisplayMode -> Text -> Bool -> Maybe Text -> SegmentedOption
+        modeOpt mode labelTxt isDisabled mTitle =
+            (segmentedOption labelTxt (effMode == mode) (RevisionDiffAct (SetDiffDisplayMode mode)))
+                { segDisabled   = isDisabled
+                , segExtraAttrs = maybe [] (\ t -> [ HP.title_ (ms t) ]) mTitle
+                }
     in  H.div_ [ HP.class_ "tt-diff-controls" ]
             ( [ H.div_ [ HP.class_ "tt-diff-controls-left" ]
-                    ( [ H.div_
-                            [ HP.class_ "tt-segmented tt-diff-mode-switch"
-                            , HP.role_ "group"
+                    ( [ segmentedControlWithAttrs
+                            "tt-segmented tt-diff-mode-switch"
+                            [ HP.role_ "group"
                             , HP.aria_ "label" (ms dUi.diffModeGroupAria)
                             ]
-                            [ modeBtn DiffModeUnified    dUi.diffModeUnifiedLabel    False Nothing
-                            , modeBtn DiffModeSideBySide dUi.diffModeSideBySideLabel (not sbsAllowed)
+                            [ modeOpt DiffModeUnified    dUi.diffModeUnifiedLabel    False Nothing
+                            , modeOpt DiffModeSideBySide dUi.diffModeSideBySideLabel (not sbsAllowed)
                                 (if sbsAllowed then Nothing else Just dUi.diffModeSbsDisabledTitle)
                             ]
                       ]
@@ -1109,7 +1101,7 @@ viewDiffBeforeSaveModal ::
     -> Document
     -> View () () ClientState ClientAction
 viewDiffBeforeSaveModal msgs state doc = case workspaceMaybe state of
-    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Nothing -> emptySlot
     Just ws -> viewDiffBeforeSaveModalWs msgs state ws doc
 
 viewDiffBeforeSaveModalWs ::
@@ -1252,94 +1244,86 @@ viewDiffBeforeSaveModalWs msgs state ws doc =
                 H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.saveDiffBodyUnchanged) ]
             | otherwise =
                 viewCachedParsedDiff msgs state DiffSlotSaveDiff (mkSaveDiffKey state) ds.saveDiffLineLimit (RevisionDiffAct . ExpandDiffBeforeSave) (Just contextSelector) ds.saveDiffParsed
-    in  H.div_
-            [ HP.class_ "tt-modal-backdrop"
-            , HP.role_ "dialog"
-            , HP.aria_ "modal" "true"
-            , HP.aria_ "label" (ms dUi.saveDiffModalTitle)
-            ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal) ] []
-            , H.div_ [ HP.class_ "tt-modal-card tt-save-diff-modal" ]
-                [ H.div_ [ HP.class_ "tt-save-diff-header" ]
-                    [ H.div_ [ HP.class_ "tt-save-diff-title-group" ]
-                        [ H.h2_ [ HP.class_ "tt-modal-title" ]
-                            [ text (ms (dUi.saveDiffModalTitle <> " — " <> displayTitle msgs doc.title)) ]
-                        , H.div_ [ HP.class_ "tt-save-diff-stats" ]
-                            [ H.span_ [ HP.class_ "tt-rev-num" ]
-                                [ text (ms ("r" <> toText doc.revision)) ]
-                            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
-                                [ text (ms ("+" <> Txt.pack (show ds.saveDiffAddedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
-                            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
-                                [ text (ms ("-" <> Txt.pack (show ds.saveDiffRemovedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
-                            ]
+    in  modalShell "" dUi.saveDiffModalTitle (Just (RevisionDiffAct CloseDiffBeforeSaveModal)) "tt-save-diff-modal"
+            [ H.div_ [ HP.class_ "tt-save-diff-header" ]
+                [ H.div_ [ HP.class_ "tt-save-diff-title-group" ]
+                    [ H.h2_ [ HP.class_ "tt-modal-title" ]
+                        [ text (ms (dUi.saveDiffModalTitle <> " — " <> displayTitle msgs doc.title)) ]
+                    , H.div_ [ HP.class_ "tt-save-diff-stats" ]
+                        [ H.span_ [ HP.class_ "tt-rev-num" ]
+                            [ text (ms ("r" <> toText doc.revision)) ]
+                        , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
+                            [ text (ms ("+" <> Txt.pack (show ds.saveDiffAddedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
+                        , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
+                            [ text (ms ("-" <> Txt.pack (show ds.saveDiffRemovedCount) <> " " <> dUi.diffStatsLinesUnit)) ]
                         ]
-                    , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
-                        , textProp "data-modal-close" "true"
-                        , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
-                        ]
-                        [ text (ms msgs.actionDismissError) ]
                     ]
-                , H.p_ [ HP.class_ "tt-modal-body tt-save-diff-lead" ] [ text (ms leadText) ]
-                , case ds.saveDiffValidation of
-                    Nothing   -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                    Just vErr ->
-                        H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
-                            [ text (ms (formatValidationError msgs vErr)) ]
-                , H.div_ [ HP.class_ "tt-save-diff-body" ]
-                    ( [ H.div_ [ HP.class_ "tt-save-diff-meta" ]
-                            ( H.div_ [ HP.class_ "tt-save-diff-meta-heading" ] [ text (ms dUi.saveDiffMetaHeading) ]
-                            : metaChangeRows
-                            )
-                      | hasMetaChanges
-                      ]
-                        <> [ bodyDiffSection ]
-                    )
-                , if ds.saveDiffContentChanged
-                    then
-                        H.div_ [ HP.class_ "tt-save-diff-rev-meta" ]
-                            [ H.label_ [ HP.class_ "tt-field" ]
-                                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.saveDiffLabelLabel) ]
-                                , H.input_
-                                    [ HP.type_ "text"
-                                    , HP.class_ "tt-input tt-save-diff-label-input"
-                                    , HP.value_ (ms ds.saveDiffLabelInput)
-                                    , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
-                                    , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
-                                    , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveLabel . toTextFromMiso)
-                                    ]
-                                ]
-                            , H.label_ [ HP.class_ "tt-field" ]
-                                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.saveDiffNoteLabel) ]
-                                , H.input_
-                                    [ HP.type_ "text"
-                                    , HP.class_ "tt-input tt-save-diff-note-input"
-                                    , HP.value_ (ms ds.saveDiffNoteInput)
-                                    , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
-                                    , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
-                                    , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveNote . toTextFromMiso)
-                                    ]
-                                ]
-                            ]
-                    else if hasChanges
-                        then H.p_ [ HP.class_ "tt-rev-hint tt-save-diff-meta-only-hint" ]
-                            [ text (ms dUi.saveDiffMetaOnlyNoRevHint) ]
-                        else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                , H.div_ [ HP.class_ "tt-modal-actions tt-save-diff-actions" ]
-                    [ H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-secondary"
-                        , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
-                        ]
-                        [ text (ms msgs.actionCancel) ]
-                    , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-save-diff-submit-btn"
-                          , HE.onClick (RevisionDiffAct SaveFromDiffBeforeSave)
-                          ] <> disabledAttr (not hasChanges || isJust ds.saveDiffValidation || isBusy)
+                , H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs"
+                    , textProp "data-modal-close" "true"
+                    , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
+                    ]
+                    [ text (ms msgs.actionDismissError) ]
+                ]
+            , H.p_ [ HP.class_ "tt-modal-body tt-save-diff-lead" ] [ text (ms leadText) ]
+            , case ds.saveDiffValidation of
+                Nothing   -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+                Just vErr ->
+                    H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
+                        [ text (ms (formatValidationError msgs vErr)) ]
+            , H.div_ [ HP.class_ "tt-save-diff-body" ]
+                ( [ H.div_ [ HP.class_ "tt-save-diff-meta" ]
+                        ( H.div_ [ HP.class_ "tt-save-diff-meta-heading" ] [ text (ms dUi.saveDiffMetaHeading) ]
+                        : metaChangeRows
                         )
-                        [ text (ms saveBtnLabel) ]
+                  | hasMetaChanges
+                  ]
+                    <> [ bodyDiffSection ]
+                )
+            , if ds.saveDiffContentChanged
+                then
+                    H.div_ [ HP.class_ "tt-save-diff-rev-meta" ]
+                        [ H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.saveDiffLabelLabel) ]
+                            , H.input_
+                                [ HP.type_ "text"
+                                , HP.class_ "tt-input tt-save-diff-label-input"
+                                , HP.value_ (ms ds.saveDiffLabelInput)
+                                , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
+                                , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
+                                , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveLabel . toTextFromMiso)
+                                ]
+                            ]
+                        , H.label_ [ HP.class_ "tt-field" ]
+                            [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.saveDiffNoteLabel) ]
+                            , H.input_
+                                [ HP.type_ "text"
+                                , HP.class_ "tt-input tt-save-diff-note-input"
+                                , HP.value_ (ms ds.saveDiffNoteInput)
+                                , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
+                                , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
+                                , HE.onInput (RevisionDiffAct . SetDiffBeforeSaveNote . toTextFromMiso)
+                                ]
+                            ]
+                        ]
+                else if hasChanges
+                    then H.p_ [ HP.class_ "tt-rev-hint tt-save-diff-meta-only-hint" ]
+                        [ text (ms dUi.saveDiffMetaOnlyNoRevHint) ]
+                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
+            , H.div_ [ HP.class_ "tt-modal-actions tt-save-diff-actions" ]
+                [ H.button_
+                    [ HP.type_ "button"
+                    , HP.class_ "tt-btn tt-btn-secondary"
+                    , HE.onClick (RevisionDiffAct CloseDiffBeforeSaveModal)
                     ]
+                    [ text (ms msgs.actionCancel) ]
+                , H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-primary tt-save-diff-submit-btn"
+                      , HE.onClick (RevisionDiffAct SaveFromDiffBeforeSave)
+                      ] <> disabledAttr (not hasChanges || isJust ds.saveDiffValidation || isBusy)
+                    )
+                    [ text (ms saveBtnLabel) ]
                 ]
             ]

@@ -83,7 +83,12 @@ import           TamaTsuzura.Client.Shortcuts
     , shortcutCatalogWithCustom
     , shortcutLabel
     )
-import           TamaTsuzura.Client.View.Common (disabledAttr, toTextFromMiso)
+import           TamaTsuzura.Client.View.Common
+    ( disabledAttr
+    , emptySlot
+    , modalShell
+    , toTextFromMiso
+    )
 import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.ExtensionApi
     ( CommandId
@@ -98,7 +103,7 @@ viewShortcutsTabContent ::
     -> ClientState
     -> View () () ClientState ClientAction
 viewShortcutsTabContent msgs state = case workspaceMaybe state of
-    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Nothing -> emptySlot
     Just ws -> viewShortcutsTabContentWs msgs state ws
 
 viewShortcutsTabContentWs ::
@@ -853,7 +858,7 @@ macroSlotDisplayName ui slot
     | otherwise                            = toText slot.slotId
 
 viewMacroModalError :: Maybe Text -> View () () ClientState ClientAction
-viewMacroModalError Nothing    = H.div_ [ HP.class_ "tt-slot-empty" ] []
+viewMacroModalError Nothing    = emptySlot
 viewMacroModalError (Just err) =
     H.div_ [ HP.class_ "tt-macro-error", HP.role_ "alert" ] [ text (ms err) ]
 
@@ -863,7 +868,7 @@ viewMacroManagerModal ::
     -> ClientState
     -> View () () ClientState ClientAction
 viewMacroManagerModal msgs state = case workspaceMaybe state of
-    Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+    Nothing -> emptySlot
     Just ws -> viewMacroManagerModalWs msgs state ws
 
 viewMacroManagerModalWs ::
@@ -978,7 +983,7 @@ viewMacroManagerModalWs msgs state ws =
                                 [ text (ms ui.repeatActionRun) ]
                             ]
                         , if hasRepeatSteps
-                            then H.div_ [ HP.class_ "tt-slot-empty" ] []
+                            then emptySlot
                             else H.p_ [ HP.class_ "tt-macro-empty-hint", HP.role_ "status" ]
                                 [ text (ms ui.noticeReplayEmpty) ]
                         ]
@@ -1186,85 +1191,77 @@ viewMacroManagerModalWs msgs state ws =
                            | isConfirmingDelete
                            ]
                     )
-    in  H.div_
-            [ HP.class_ "tt-modal-backdrop"
-            , HP.role_ "dialog"
-            , HP.aria_ "modal" "true"
-            , HP.aria_ "label" (ms ui.managerModalTitle)
-            ]
-            [ H.div_ [ HP.class_ "tt-modal-scrim", HE.onClick (MacroAct CloseMacroManagerModal) ] []
-            , H.div_ [ HP.class_ "tt-modal-card tt-macro-manager-modal" ]
-                ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.managerModalTitle) ]
-                  , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
-                  , viewMacroModalError msUi.macroManagerError
-                  ]
-                    <> [ H.div_ [ HP.class_ "tt-macro-replay-banner", HP.role_ "status" ]
-                            [ H.span_ [] [ text (ms ui.replayingIndicatorLabel) ]
-                            , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-macro-replay-cancel-btn"
-                                , HE.onClick (MacroAct CancelMacroReplay)
-                                ]
-                                [ text (ms ui.actionCancelReplay) ]
+    in  modalShell "" ui.managerModalTitle (Just (MacroAct CloseMacroManagerModal)) "tt-macro-manager-modal"
+            ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms ui.managerModalTitle) ]
+              , H.p_ [ HP.class_ "tt-modal-body tt-macro-modal-lead" ] [ text (ms ui.managerModalLead) ]
+              , viewMacroModalError msUi.macroManagerError
+              ]
+                <> [ H.div_ [ HP.class_ "tt-macro-replay-banner", HP.role_ "status" ]
+                        [ H.span_ [] [ text (ms ui.replayingIndicatorLabel) ]
+                        , H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-macro-replay-cancel-btn"
+                            , HE.onClick (MacroAct CancelMacroReplay)
                             ]
-                       | isJust msUi.macroActiveReplayId
-                       ]
-                    <> [ H.div_
-                            [ HP.class_ "tt-prefs-transfer-bar"
-                            , HP.role_ "group"
-                            , HP.aria_ "label" (ms pUi.transferBarAriaMacros)
+                            [ text (ms ui.actionCancelReplay) ]
+                        ]
+                   | isJust msUi.macroActiveReplayId
+                   ]
+                <> [ H.div_
+                        [ HP.class_ "tt-prefs-transfer-bar"
+                        , HP.role_ "group"
+                        , HP.aria_ "label" (ms pUi.transferBarAriaMacros)
+                        ]
+                        [ H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-export-btn"
+                              , HE.onClick (MacroAct ExportMacrosJson)
+                              ] <> disabledAttr (null slots || ws.isLoggingOut)
+                            )
+                            [ text (ms pUi.actionExportMacrosJson) ]
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-import-btn"
+                              , HE.onClick (MacroAct RequestImportMacrosJson)
+                              ] <> disabledAttr (isJust msUi.macroActiveReplayId || ws.isLoggingOut)
+                            )
+                            [ text (ms pUi.actionImportMacrosJson) ]
+                        ]
+                   | isJust (currentUserProfile state)
+                   ]
+                <> repeatPlaybackSection
+                <> [ H.form_
+                        [ HP.class_ "tt-macro-save-form"
+                        , boolProp "noValidate" True
+                        , HE.onSubmit (MacroAct SaveActiveMacroAsNewSlot)
+                        ]
+                        [ H.input_
+                            [ HP.id_ "tt-macro-new-slot-input"
+                            , HP.type_ "text"
+                            , HP.class_ "tt-input"
+                            , HP.value_ (ms msUi.macroNewSlotName)
+                            , HP.placeholder_ (ms ui.managerSaveNewPlaceholder)
+                            , HP.aria_ "label" (ms ui.managerSaveNewTitle)
+                            , HE.onInput (MacroAct . UpdateMacroNewSlotName . toTextFromMiso)
                             ]
-                            [ H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-export-btn"
-                                  , HE.onClick (MacroAct ExportMacrosJson)
-                                  ] <> disabledAttr (null slots || ws.isLoggingOut)
-                                )
-                                [ text (ms pUi.actionExportMacrosJson) ]
-                            , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-macro-import-btn"
-                                  , HE.onClick (MacroAct RequestImportMacrosJson)
-                                  ] <> disabledAttr (isJust msUi.macroActiveReplayId || ws.isLoggingOut)
-                                )
-                                [ text (ms pUi.actionImportMacrosJson) ]
+                        , H.button_
+                            ( [ HP.type_ "submit"
+                              , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
+                              ] <> disabledAttr (not hasActiveSteps)
+                            )
+                            [ text (ms ui.managerActionSaveNew) ]
+                        ]
+                   , if null slots
+                        then H.p_ [ HP.class_ "tt-macro-empty-hint" ] [ text (ms ui.managerEmptyNotice) ]
+                        else H.ul_ [ HP.class_ "tt-macro-slot-list" ] (map renderSlotCard slots)
+                   , H.div_ [ HP.class_ "tt-modal-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary"
+                            , textProp "data-modal-close" "true"
+                            , HE.onClick (MacroAct CloseMacroManagerModal)
                             ]
-                       | isJust (currentUserProfile state)
-                       ]
-                    <> repeatPlaybackSection
-                    <> [ H.form_
-                            [ HP.class_ "tt-macro-save-form"
-                            , boolProp "noValidate" True
-                            , HE.onSubmit (MacroAct SaveActiveMacroAsNewSlot)
-                            ]
-                            [ H.input_
-                                [ HP.id_ "tt-macro-new-slot-input"
-                                , HP.type_ "text"
-                                , HP.class_ "tt-input"
-                                , HP.value_ (ms msUi.macroNewSlotName)
-                                , HP.placeholder_ (ms ui.managerSaveNewPlaceholder)
-                                , HP.aria_ "label" (ms ui.managerSaveNewTitle)
-                                , HE.onInput (MacroAct . UpdateMacroNewSlotName . toTextFromMiso)
-                                ]
-                            , H.button_
-                                ( [ HP.type_ "submit"
-                                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact"
-                                  ] <> disabledAttr (not hasActiveSteps)
-                                )
-                                [ text (ms ui.managerActionSaveNew) ]
-                            ]
-                       , if null slots
-                            then H.p_ [ HP.class_ "tt-macro-empty-hint" ] [ text (ms ui.managerEmptyNotice) ]
-                            else H.ul_ [ HP.class_ "tt-macro-slot-list" ] (map renderSlotCard slots)
-                       , H.div_ [ HP.class_ "tt-modal-actions" ]
-                            [ H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ "tt-btn tt-btn-secondary"
-                                , textProp "data-modal-close" "true"
-                                , HE.onClick (MacroAct CloseMacroManagerModal)
-                                ]
-                                [ text (ms ui.managerActionClose) ]
-                            ]
-                       ]
-                )
-            ]
+                            [ text (ms ui.managerActionClose) ]
+                        ]
+                   ]
+            )

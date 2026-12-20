@@ -106,6 +106,7 @@ import           TamaTsuzura.Client.View.Chrome (viewHeaderMenuItems)
 import           TamaTsuzura.Client.View.Common
     ( disabledAttr
     , displayTitle
+    , emptySlot
     , toTextFromMiso
     , viewAdaptiveLabel
     , viewDuplicateIcon
@@ -214,7 +215,7 @@ viewListPaneWorkspace msgs state authMode ws =
             ]
         , if ws.bulkOrganize.bulkSelectMode
             then viewBulkActionBar msgs state authMode ws
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            else emptySlot
         , if ws.filterState.status == StatusTrashed
             && not (null ws.documentSummaries)
             && isJust (authModeSession authMode)
@@ -267,7 +268,7 @@ viewListPaneWorkspace msgs state authMode ws =
                                     else []
                                )
                         )
-            else H.div_ [ HP.class_ "tt-slot-empty" ] []
+            else emptySlot
         , viewDocumentListBody msgs state authMode ws
         ]
 
@@ -816,7 +817,7 @@ viewListFilters msgs state authMode ws =
                                        )
                                 )
                             ]
-                _ -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+                _ -> emptySlot
         in  H.div_ [ HP.class_ "tt-folder-tree-wrap" ]
                 [ H.ul_
                     [ HP.class_ "tt-folder-tree"
@@ -833,7 +834,7 @@ viewListFilters msgs state authMode ws =
     viewTagManagerSection :: View () () ClientState ClientAction
     viewTagManagerSection
         | flt.status == StatusTrashed || not (isJust (authModeSession authMode) && state.device.networkStatus == NetworkOnline) || null ws.availableTags =
-            H.div_ [ HP.class_ "tt-slot-empty" ] []
+            emptySlot
         | otherwise =
             let oUi :: OrganizeUiMessages
                 oUi = msgs.organizeUi
@@ -984,7 +985,7 @@ viewListFilters msgs state authMode ws =
 
     viewSavedSearchesStrip :: View () () ClientState ClientAction
     viewSavedSearchesStrip
-        | null ws.savedSearch.savedSearches = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | null ws.savedSearch.savedSearches = emptySlot
         | otherwise =
             let oUi :: OrganizeUiMessages
                 oUi = msgs.organizeUi
@@ -1281,7 +1282,7 @@ viewListFilters msgs state authMode ws =
                                 ]
                            ]
                     )
-        | otherwise = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | otherwise = emptySlot
 
 viewDocumentListBody ::
        UiMessages
@@ -1332,7 +1333,7 @@ viewDocumentListBody msgs state authMode ws
                             )
                             [ text (ms loadMoreLabel) ]
                         ]
-                    else H.div_ [ HP.class_ "tt-slot-empty" ] []
+                    else emptySlot
                 ]
   where
     emptyMessage :: Text
@@ -1471,7 +1472,7 @@ viewBulkActionBar msgs state authMode ws =
 
     viewInlinePanel :: View () () ClientState ClientAction
     viewInlinePanel = case bo.activePanel of
-        BulkPanelNone -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        BulkPanelNone -> emptySlot
         BulkPanelMoveFolder ->
             H.div_ [ HP.class_ "tt-bulk-inline-panel" ]
                 [ H.form_
@@ -1663,9 +1664,9 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
 
     viewRowSearchHit :: View () () ClientState ClientAction
     viewRowSearchHit
-        | not hasPositiveSearch = H.div_ [ HP.class_ "tt-slot-empty" ] []
+        | not hasPositiveSearch = emptySlot
         | otherwise = case Map.lookup summary.id ws.savedSearch.listSearchMatches of
-            Nothing -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+            Nothing -> emptySlot
             Just matchInfo ->
                 let oUi :: OrganizeUiMessages
                     oUi = msgs.organizeUi
@@ -1747,7 +1748,7 @@ viewDocumentRow msgs state authMode ws rowIdx totalRows summary =
 
     viewRowTags :: DocumentSummary -> View () () ClientState ClientAction
     viewRowTags item = case tagSetToList item.tags of
-        []   -> H.div_ [ HP.class_ "tt-slot-empty" ] []
+        []   -> emptySlot
         tags -> H.div_ [ HP.class_ "tt-tag-chips" ]
             (map (\ t -> H.span_ [ HP.class_ "tt-tag-chip" ] [ text (ms ("#" <> toText t)) ]) tags)
 

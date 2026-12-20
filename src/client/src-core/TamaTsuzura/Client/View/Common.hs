@@ -5,6 +5,13 @@
 
 module TamaTsuzura.Client.View.Common
     ( PasswordFieldConfig(..)
+    , SegmentedOption(..)
+    , emptySlot
+    , modalShell
+    , modalShellWithAttrs
+    , segmentedOption
+    , segmentedControl
+    , segmentedControlWithAttrs
     , viewPasswordField
     , viewAdaptiveLabel
     , viewPinIcon
@@ -84,6 +91,126 @@ import           TamaTsuzura.Common.Auth        (UserProfile(..))
 import           TamaTsuzura.Common.Document    (DocumentTitle, FolderPath)
 import           TamaTsuzura.Common.Text        (ToText(..))
 
+-- | Miso の VDOM 子要素インデックスを安定維持するための空ブロックプレースホルダを描画する。
+-- @id@ や @aria-hidden@ を伴う固定ランドマークスロットには使用しない。
+emptySlot :: View () () ClientState ClientAction
+emptySlot = H.div_ [ HP.class_ "tt-slot-empty" ] []
+
+-- | モーダルダイアログ共通シェル（@.tt-modal-backdrop@ / @.tt-modal-scrim@ / @.tt-modal-card@）を描画する。
+-- @extraBackdropCls@ / @extraCardCls@ は空文字なら基本クラスのみ、非空なら空白区切りで付与する。
+-- @mScrimCloseAction@ が @Just act@ の場合は背景スクリム押下で @act@ を発火し、@Nothing@ 時はクリックを無効化する。
+modalShell ::
+       Text
+    -> Text
+    -> Maybe ClientAction
+    -> Text
+    -> [View () () ClientState ClientAction]
+    -> View () () ClientState ClientAction
+modalShell extraBackdropCls ariaLabel mScrimCloseAction extraCardCls =
+    modalShellWithAttrs
+        extraBackdropCls
+        [ HP.role_ "dialog"
+        , HP.aria_ "modal" "true"
+        , HP.aria_ "label" (ms ariaLabel)
+        ]
+        mScrimCloseAction
+        extraCardCls
+        []
+
+-- | バックドロップまたはカードへ追加属性（@aria-labelledby@ / @id@ / @aria-describedby@ 等）を付与できるモーダル共通シェル。
+modalShellWithAttrs ::
+       Text
+    -> [Attribute ClientState ClientAction]
+    -> Maybe ClientAction
+    -> Text
+    -> [Attribute ClientState ClientAction]
+    -> [View () () ClientState ClientAction]
+    -> View () () ClientState ClientAction
+modalShellWithAttrs extraBackdropCls extraBackdropAttrs mScrimCloseAction extraCardCls extraCardAttrs cardChildren =
+    H.div_
+        (HP.class_ (ms backdropCls) : extraBackdropAttrs)
+        [ H.div_ scrimAttrs []
+        , H.div_ (HP.class_ (ms cardCls) : extraCardAttrs) cardChildren
+        ]
+  where
+    backdropCls :: Text
+    backdropCls = joinClasses "tt-modal-backdrop" extraBackdropCls
+
+    cardCls :: Text
+    cardCls = joinClasses "tt-modal-card" extraCardCls
+
+    scrimAttrs :: [Attribute ClientState ClientAction]
+    scrimAttrs =
+        HP.class_ "tt-modal-scrim"
+            : maybe [] (\ act -> [HE.onClick act]) mScrimCloseAction
+
+-- | セグメント切替コントロール ('segmentedControl') の各選択肢設定。
+data SegmentedOption = SegmentedOption
+    { segLabel      :: !Text
+      -- ^ ボタン内に表示するラベル文字列
+    , segIsActive   :: !Bool
+      -- ^ 現在選択中の状態（@tt-seg-btn-active@ と @aria-pressed="true"@ を付与）
+    , segAction     :: !ClientAction
+      -- ^ クリック時に発火するアクション
+    , segExtraClass :: !Text
+      -- ^ @tt-seg-btn@ へ追加するクラス名（空文字なら付与しない）
+    , segDisabled   :: !Bool
+      -- ^ @disabled@ 属性を付与するか
+    , segExtraAttrs :: ![Attribute ClientState ClientAction]
+      -- ^ @aria-label@ / @title@ / @data-*@ 等の追加属性（@aria-pressed@ の直前に配置）
+    }
+
+-- | 標準的なセグメント選択肢（追加クラスなし・有効・追加属性なし）を構築する。
+segmentedOption :: Text -> Bool -> ClientAction -> SegmentedOption
+segmentedOption lbl active act = SegmentedOption
+    { segLabel      = lbl
+    , segIsActive   = active
+    , segAction     = act
+    , segExtraClass = ""
+    , segDisabled   = False
+    , segExtraAttrs = []
+    }
+
+-- | セグメント切替ボタングループ (@\<div class=\"...\"\>@ + @tt-seg-btn@ 群) を描画する。
+segmentedControl ::
+       Text
+    -> [SegmentedOption]
+    -> View () () ClientState ClientAction
+segmentedControl containerCls = segmentedControlWithAttrs containerCls []
+
+-- | 追加コンテナ属性（@role=\"group\"@, @aria-label@ 等）付きのセグメント切替ボタングループを描画する。
+segmentedControlWithAttrs ::
+       Text
+    -> [Attribute ClientState ClientAction]
+    -> [SegmentedOption]
+    -> View () () ClientState ClientAction
+segmentedControlWithAttrs containerCls containerAttrs opts =
+    H.div_ (HP.class_ (ms containerCls) : containerAttrs) (map renderOption opts)
+  where
+    renderOption :: SegmentedOption -> View () () ClientState ClientAction
+    renderOption opt =
+        let baseCls :: Text
+            baseCls = if opt.segIsActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+
+            btnCls :: Text
+            btnCls = joinClasses baseCls opt.segExtraClass
+        in  H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms btnCls)
+                  ]
+                    <> opt.segExtraAttrs
+                    <> [ HP.aria_ "pressed" (if opt.segIsActive then "true" else "false")
+                       , HE.onClick opt.segAction
+                       ]
+                    <> disabledAttr opt.segDisabled
+                )
+                [ text (ms opt.segLabel) ]
+
+joinClasses :: Text -> Text -> Text
+joinClasses base extra
+    | Txt.null extra = base
+    | otherwise      = base <> " " <> extra
+
 -- | ユーザー設定マルチ端末同期が現在実行中かを判定する。
 isPrefsSyncBusy :: ClientState -> Bool
 isPrefsSyncBusy = withWorkspaceOr False $ \ ws ->
@@ -152,25 +279,17 @@ viewSyncDisplaySegmented ::
     -> Bool
     -> View () () ClientState ClientAction
 viewSyncDisplaySegmented pUi syncEnabled isDisabled =
-    H.div_ [ HP.class_ "tt-segmented tt-display-segmented tt-sync-display-segmented" ]
-        [ mkBtn True  "tt-sync-display-on"  pUi.syncDisplayOn
-        , mkBtn False "tt-sync-display-off" pUi.syncDisplayOff
+    segmentedControl
+        "tt-segmented tt-display-segmented tt-sync-display-segmented"
+        [ (segmentedOption pUi.syncDisplayOn syncEnabled (DisplayAct (SetSyncDisplaySettings True)))
+            { segExtraClass = "tt-sync-display-on"
+            , segDisabled   = isDisabled
+            }
+        , (segmentedOption pUi.syncDisplayOff (not syncEnabled) (DisplayAct (SetSyncDisplaySettings False)))
+            { segExtraClass = "tt-sync-display-off"
+            , segDisabled   = isDisabled
+            }
         ]
-  where
-    mkBtn :: Bool -> Text -> Text -> View () () ClientState ClientAction
-    mkBtn val extraCls labelTxt =
-        let active :: Bool
-            active = syncEnabled == val
-            cls :: Text
-            cls = if active then "tt-seg-btn tt-seg-btn-active " <> extraCls else "tt-seg-btn " <> extraCls
-        in  H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ (ms cls)
-                  , HP.aria_ "pressed" (if active then "true" else "false")
-                  , HE.onClick (DisplayAct (SetSyncDisplaySettings val))
-                  ] <> disabledAttr isDisabled
-                )
-                [ text (ms labelTxt) ]
 
 -- | 標準表示用の通常ラベルとコンパクト表示用の短縮／記号ラベルを併置する。
 -- CSS メディアクエリおよび @data-layout-density@ だけで即座に切り替えるため両方を描画し、
@@ -316,7 +435,7 @@ viewSettingsIcon =
 
 -- | エラーメッセージバナー（閉じるボタン付き）を描画する。
 viewErrorBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction
-viewErrorBanner _ Nothing = H.div_ [ HP.class_ "tt-slot-empty" ] []
+viewErrorBanner _ Nothing = emptySlot
 viewErrorBanner msgs (Just errText) =
     H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
         [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms errText) ]
@@ -337,7 +456,7 @@ viewFolderSuggestionChips ::
     -> (FolderPath -> ClientAction)
     -> View () () ClientState ClientAction
 viewFolderSuggestionChips ariaLabel items onSelect
-    | null items = H.div_ [ HP.class_ "tt-slot-empty" ] []
+    | null items = emptySlot
     | otherwise  =
         H.div_
             [ HP.class_ "tt-suggestion-list tt-folder-suggestions"
