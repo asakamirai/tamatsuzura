@@ -43,11 +43,8 @@ module TamaTsuzura.Common.Preferences
     , maxScrollTopValue
       -- * 純粋バリデーション・正規化・3-way マージ
     , encodeUserPreferencesCanonicalText
-    , validateUserPreferencesPayloadV
     , validateUserPreferencesPayload
-    , validateUpdateUserPreferencesRequestV
     , validateUpdateUserPreferencesRequest
-    , validateBatchUpsertCursorsRequestV
     , validateBatchUpsertCursorsRequest
     , mergeSyncedDisplaySettings
     , mergeUserPreferencesPayload
@@ -115,9 +112,6 @@ import           TamaTsuzura.Common.Preferences.Validation
     , mergeUserPreferencesPayload
     , minWritingGoalValue
     , validateBatchUpsertCursorsRequest
-    , validateBatchUpsertCursorsRequestV
     , validateUpdateUserPreferencesRequest
-    , validateUpdateUserPreferencesRequestV
     , validateUserPreferencesPayload
-    , validateUserPreferencesPayloadV
     )

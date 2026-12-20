@@ -4,14 +4,17 @@ info:
   description: |
     TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-    All 2xx authenticated responses (except session-revoking endpoints `/api/auth/logout`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`)
+    All 2xx and 304 Not Modified authenticated responses (except session-revoking endpoints `/api/auth/logout`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`)
     include `X-TamaTsuzura-User-Id` so multi-tab clients can detect cross-user session switches before caching or rendering responses.
-  version: 0.9.0
+    All API responses carry `Cache-Control: no-store`; eligible GET endpoints emit weak `ETag` headers and support `If-None-Match` conditional validation (`304 Not Modified`).
+  version: 0.10.0
 tags:
   - name: health
     description: Server health check
   - name: system
     description: Authenticated deployment version and build metadata diagnostics
+  - name: workspace
+    description: Aggregated authenticated workspace bootstrap (minimizes CGI roundtrips on initial load)
   - name: auth
     description: User registration, login, logout, profile/password management, and session control
   - name: documents
@@ -74,6 +77,65 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/workspace/bootstrap:
+    get:
+      tags:
+        - workspace
+      summary: Retrieve aggregated initial workspace data in a single transaction
+      description: |
+        Returns up to 7 workspace sections (`documents`, `tags`, `folders`, `templates`, `preferences`,
+        `cursors`, `storage_usage`) inside a single SQLite read-only snapshot transaction so CGI deployments
+        can boot the workspace in one HTTP request instead of seven parallel requests.
+        Omit `include` to fetch all 7 sections, or pass a comma-separated subset such as `documents,tags,folders`.
+        Supports weak `ETag` and `If-None-Match` (`304 Not Modified`) while keeping `Cache-Control: no-store`.
+      operationId: getWorkspaceBootstrap
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: include
+          in: query
+          description: Comma-separated subset of workspace sections to include (defaults to all 7 sections).
+          required: false
+          schema:
+            type: string
+            example: documents,tags,folders
+        - name: status
+          in: query
+          description: Document lifecycle filter applied to `documents`, `tags`, and `folders` sections (`active`, `trashed`, or `all`). Defaults to `active`.
+          required: false
+          schema:
+            $ref: '#/components/schemas/DocumentStatusFilter'
+        - name: limit
+          in: query
+          description: Maximum number of document summaries to return in the `documents` section (1..200). Defaults to 50.
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
+      responses:
+        '200':
+          description: Aggregated workspace bootstrap sections
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceBootstrapResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/auth/register:
     post:
       tags:
@@ -115,6 +177,8 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/login:
     post:
@@ -155,6 +219,8 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/logout:
     post:
@@ -180,6 +246,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/me:
     get:
@@ -209,6 +277,8 @@ paths:
                 $ref: '#/components/schemas/AuthSessionResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/profile:
     put:
@@ -246,6 +316,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/password:
     put:
@@ -290,6 +362,8 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/sessions:
     get:
@@ -412,6 +486,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/auth/account:
     delete:
@@ -543,16 +619,22 @@ paths:
       operationId: getUserPreferences
       security:
         - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Current user preferences (or version 0 empty defaults)
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/UserPreferencesResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '500':
@@ -709,11 +791,7 @@ paths:
           description: Logical combinator when filtering with `tags` (`and` = all tags must match, `or` = any tag matches). Defaults to `and`.
           required: false
           schema:
-            type: string
-            enum:
-              - and
-              - or
-            default: and
+            $ref: '#/components/schemas/TagFilterMode'
         - name: untagged
           in: query
           description: |
@@ -792,20 +870,27 @@ paths:
             type: integer
             minimum: 0
             default: 0
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Matching document summaries and total count
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/DocumentListResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     post:
       tags:
@@ -854,6 +939,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/batch:
     post:
@@ -893,6 +980,50 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/documents/batch-fetch:
+    post:
+      tags:
+        - documents
+      summary: Batch-fetch up to 50 owned documents with an 8 MiB response body budget
+      description: |
+        Fetches full document bodies for up to 50 requested document IDs owned by the authenticated user
+        inside a single read-only SQLite transaction. Non-existent or foreign-owned IDs are reported in
+        `missing_ids` without leaking existence of other users' documents. When cumulative body bytes
+        would exceed the 8 MiB per-response memory budget (after returning at least one matching document),
+        remaining IDs are returned in `truncated_ids` so the caller can fetch them in a follow-up batch.
+      operationId: batchFetchDocuments
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BatchFetchDocumentsRequest'
+      responses:
+        '200':
+          description: Batch-fetched documents with missing and budget-truncated ID lists
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BatchFetchDocumentsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}:
     parameters:
@@ -906,25 +1037,34 @@ paths:
         Returns the full document including body when owned by the authenticated user.
         Accessing another user's document returns `404 Not Found` to avoid disclosing document existence.
         Trashed documents are also retrievable so users can preview them before restoring or permanently deleting.
+        Supports weak `ETag` and `If-None-Match` (`304 Not Modified`).
       operationId: getDocument
       security:
         - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Full document
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/Document'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     put:
       tags:
@@ -972,6 +1112,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     delete:
       tags:
@@ -1002,6 +1144,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/pin:
     parameters:
@@ -1049,6 +1193,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/restore:
     parameters:
@@ -1085,6 +1231,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/permanent:
     parameters:
@@ -1120,6 +1268,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/share:
     parameters:
@@ -1153,6 +1303,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     post:
       tags:
@@ -1199,6 +1351,8 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
     delete:
       tags:
@@ -1226,6 +1380,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/public/shared/{token}:
     parameters:
@@ -1254,6 +1410,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/public/shared/{token}/unlock:
     parameters:
@@ -1295,6 +1453,8 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '429':
           $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/backlinks:
     parameters:
@@ -1329,6 +1489,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/revisions:
     parameters:
@@ -1393,6 +1555,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/revisions/{revision}:
     parameters:
@@ -1440,6 +1604,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/revisions/{revision}/metadata:
     parameters:
@@ -1486,6 +1652,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/revisions/{revision}/restore:
     parameters:
@@ -1535,6 +1703,8 @@ paths:
           $ref: '#/components/responses/Conflict'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/documents/{id}/revisions/compare:
     get:
@@ -1589,6 +1759,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/tags:
     get:
@@ -1609,20 +1781,27 @@ paths:
           required: false
           schema:
             $ref: '#/components/schemas/DocumentStatusFilter'
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Sorted list of distinct tags used by the authenticated user's documents for the requested status
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/TagListResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     delete:
       tags:
         - metadata
@@ -1658,6 +1837,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/tags/rename:
     post:
@@ -1695,6 +1876,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/tags/{tag}:
     delete:
@@ -1730,6 +1913,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/folders:
     get:
@@ -1750,20 +1935,27 @@ paths:
           required: false
           schema:
             $ref: '#/components/schemas/DocumentStatusFilter'
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Sorted distinct folders and document counts for the requested lifecycle status
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/FolderListResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/folders/rename:
     post:
@@ -1802,6 +1994,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/folders/delete:
     post:
@@ -1840,6 +2034,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/templates:
     get:
@@ -1851,18 +2047,26 @@ paths:
       operationId: listTemplates
       security:
         - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
           description: Document template list
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/TemplateListResponse'
+        '304':
+          $ref: '#/components/responses/NotModified'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     post:
       tags:
         - templates
@@ -1898,6 +2102,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
   /api/templates/{id}:
     parameters:
@@ -1939,6 +2145,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     delete:
       tags:
         - templates
@@ -1964,6 +2172,8 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
 
 components:
   securitySchemes:
@@ -2024,8 +2234,23 @@ components:
       description: 1-based monotonically increasing revision number within the document
       schema:
         $ref: '#/components/schemas/RevisionNumber'
+    IfNoneMatchHeader:
+      name: If-None-Match
+      in: header
+      required: false
+      description: Weak ETag validator from a previous response (RFC 9110 §13.1.2)
+      schema:
+        type: string
+        example: 'W/"0123456789abcdef0123456789abcdef"'
 
   responses:
+    NotModified:
+      description: "Resource representation matches `If-None-Match` (empty body; `Cache-Control: no-store` is preserved)"
+      headers:
+        ETag:
+          $ref: '#/components/headers/ETagHeader'
+        X-TamaTsuzura-User-Id:
+          $ref: '#/components/headers/AuthUserId'
     BadRequest:
       description: Validation or malformed request error
       content:
@@ -2083,9 +2308,14 @@ components:
 
   headers:
     AuthUserId:
-      description: Authenticated user ID for 2xx authenticated responses (omitted on logout, revoke-all, account deletion, and unauthenticated responses)
+      description: Authenticated user ID for 2xx and 304 Not Modified authenticated responses (omitted on logout, revoke-all, account deletion, and unauthenticated responses)
       schema:
         $ref: '#/components/schemas/UserId'
+    ETagHeader:
+      description: Weak entity tag (`W/"<hex>"`) for conditional GET revalidation via `If-None-Match`
+      schema:
+        type: string
+        example: 'W/"0123456789abcdef0123456789abcdef"'
 
   schemas:
     HealthStatus:
@@ -2368,7 +2598,7 @@ components:
           type: integer
           minimum: 1
           description: Server-configured maximum total documents (active + trashed) per user
-          example: 2000
+          example: 5000
         active_bytes:
           type: integer
           format: int64
@@ -2398,12 +2628,12 @@ components:
           format: int64
           minimum: 1
           description: Server-configured maximum total storage bytes per user
-          example: 104857600
+          example: 268435456
         max_revisions_per_document:
           type: integer
           minimum: 1
           description: Server-configured maximum revision history entries per document
-          example: 1000
+          example: 5000
         trash_retention_days:
           type: integer
           nullable: true
@@ -3092,6 +3322,13 @@ components:
         to_folder:
           $ref: '#/components/schemas/FolderPath'
 
+    TagFilterMode:
+      type: string
+      default: and
+      enum:
+        - and
+        - or
+
     FolderDeleteMode:
       type: string
       enum:
@@ -3721,6 +3958,72 @@ components:
         passcode:
           $ref: '#/components/schemas/SharePasscode'
 
+    BootstrapSection:
+      type: string
+      enum:
+        - documents
+        - tags
+        - folders
+        - templates
+        - preferences
+        - cursors
+        - storage_usage
+
+    WorkspaceBootstrapResponse:
+      type: object
+      description: Aggregated workspace bootstrap payload; sections not requested in `include` are omitted.
+      properties:
+        documents:
+          $ref: '#/components/schemas/DocumentListResponse'
+        tags:
+          $ref: '#/components/schemas/TagListResponse'
+        folders:
+          $ref: '#/components/schemas/FolderListResponse'
+        templates:
+          $ref: '#/components/schemas/TemplateListResponse'
+        preferences:
+          $ref: '#/components/schemas/UserPreferencesResponse'
+        cursors:
+          $ref: '#/components/schemas/CursorPositionsResponse'
+        storage_usage:
+          $ref: '#/components/schemas/StorageUsageResponse'
+
+    BatchFetchDocumentsRequest:
+      type: object
+      required:
+        - document_ids
+      properties:
+        document_ids:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/DocumentId'
+          description: Ordered list of up to 50 document IDs to fetch (duplicates are deduplicated preserving first occurrence)
+
+    BatchFetchDocumentsResponse:
+      type: object
+      required:
+        - documents
+        - missing_ids
+        - truncated_ids
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/Document'
+          description: Full documents returned within the 8 MiB response budget, in requested ID order
+        missing_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentId'
+          description: Requested document IDs that do not exist or are not owned by the authenticated user
+        truncated_ids:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentId'
+          description: Existing owned document IDs deferred due to the 8 MiB cumulative body response budget
+
     ApiErrorCode:
       type: string
       enum:
@@ -3735,6 +4038,32 @@ components:
         - internal_error
         - service_unavailable
 
+    ApiErrorReason:
+      type: string
+      description: Machine-readable fine-grained error reason accompanying `ApiError.error` so clients never depend on English `message` substrings.
+      enum:
+        - revision_conflict
+        - updated_at_conflict
+        - document_in_trash
+        - document_not_trashed
+        - document_id_already_exists
+        - preferences_version_conflict
+        - username_already_exists
+        - user_id_already_exists
+        - cannot_revoke_current_session
+        - payload_too_large
+        - quota_documents_exceeded
+        - quota_revisions_exceeded
+        - quota_storage_exceeded
+        - quota_preferences_exceeded
+        - quota_templates_exceeded
+        - rewind_memory_limit_exceeded
+        - csrf_invalid
+        - origin_mismatch
+        - registration_closed
+        - not_acceptable
+        - unsupported_media_type
+
     ApiError:
       type: object
       required:
@@ -3743,6 +4072,8 @@ components:
       properties:
         error:
           $ref: '#/components/schemas/ApiErrorCode'
+        reason:
+          $ref: '#/components/schemas/ApiErrorReason'
         message:
           type: string
           example: Document title must not contain control characters

@@ -26,6 +26,8 @@ library
     TamaTsuzura.Common.Api.Error
     TamaTsuzura.Common.Api.Organize
     TamaTsuzura.Common.Api.Query
+    TamaTsuzura.Common.Api.Raw
+    TamaTsuzura.Common.Api.Workspace
     TamaTsuzura.Common.Auth
     TamaTsuzura.Common.Diff
     TamaTsuzura.Common.Diff.Types

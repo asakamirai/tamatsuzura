@@ -19,6 +19,9 @@ import           Data.Time.Clock            (UTCTime(..), secondsToDiffTime)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , BatchFetchDocumentsRequest(..)
+    , BatchFetchDocumentsResponse(..)
     , DocumentBatchAction(..)
     , DocumentBatchRequest(..)
     , DocumentBatchResponse(..)
@@ -36,6 +39,8 @@ import           TamaTsuzura.Common.Api
     , emptySystemVersionInfo
     , healthOk
     , isDescendantFolderPath
+    , mkApiError
+    , mkApiErrorWithReason
     , mkSearchQuery
     , mkSimpleFolderListResponse
     , mkSimpleTagListResponse
@@ -138,7 +143,6 @@ import           TamaTsuzura.Common.Preferences
     , validateBatchUpsertCursorsRequest
     , validateUpdateUserPreferencesRequest
     , validateUserPreferencesPayload
-    , validateUserPreferencesPayloadV
     )
 import           TamaTsuzura.Common.Quantity
     ( ConflictIndex
@@ -410,7 +414,8 @@ spec = do
 
             -- Negative base_version rejected
             case validateUpdateUserPreferencesRequest (UpdateUserPreferencesRequest (Just (-1)) emptyUserPreferencesPayload) of
-                Left err -> do
+                Left vErr -> do
+                    let err = validationErrorToApiError vErr
                     err.code `shouldBe` ErrValidation
                     err.field `shouldBe` Just "base_version"
                 Right _ -> fail "Expected negative base_version rejection"
@@ -475,8 +480,10 @@ spec = do
                 oversized :: UserPreferencesPayload
                 oversized = emptyUserPreferencesPayload { keyboardMacros = Just oversizedMacros }
             case validateUserPreferencesPayload oversized of
-                Left err -> do
+                Left vErr -> do
+                    let err = validationErrorToApiError vErr
                     err.code `shouldBe` ErrPayloadTooLarge
+                    err.reason `shouldBe` Just ReasonPayloadTooLarge
                     err.field `shouldBe` Just "preferences"
                 Right _  -> fail "Expected ErrPayloadTooLarge for >256 KiB preferences"
 
@@ -759,7 +766,8 @@ spec = do
             -- PUT validation enforces unified 64-char limit (maxMacroNameLength)
             validateMacroStore legacyStore `shouldSatisfy` isLeft
             case validateUserPreferencesPayload (emptyUserPreferencesPayload { keyboardMacros = Just legacyStore }) of
-                Left err -> do
+                Left vErr -> do
+                    let err = validationErrorToApiError vErr
                     err.code `shouldBe` ErrValidation
                     err.field `shouldBe` Just "keyboard_macros"
                 Right _ -> expectationFailure "Expected >64-char macro slot name to fail validation"
@@ -934,8 +942,11 @@ spec = do
             checkEncodingEq (DocumentListResponse [toDocumentSummary doc] (clampNonNegativeInt 1) (Map.singleton docId (SearchMatchInfo "hit" onePositiveInt (Just onePositiveInt))))
             checkEncodingEq (DocumentListResponse [] zeroNonNegativeInt Map.empty)
             checkEncodingEq (SearchMatchInfo "hit" onePositiveInt Nothing)
-            checkEncodingEq (ApiError ErrValidation "invalid" (Just "title"))
-            checkEncodingEq (ApiError ErrNotFound "not found" Nothing)
+            checkEncodingEq (mkApiError ErrValidation "invalid" (Just "title"))
+            checkEncodingEq (mkApiError ErrNotFound "not found" Nothing)
+            checkEncodingEq (mkApiErrorWithReason ErrConflict ReasonDocumentInTrash "in trash" (Just "deleted_at"))
+            checkEncodingEq (BatchFetchDocumentsRequest [docId])
+            checkEncodingEq (BatchFetchDocumentsResponse [doc] [] [])
             checkEncodingEq healthOk
             checkEncodingEq emptySystemVersionInfo
             checkEncodingEq (mkSimpleTagListResponse (tagSetToList ts))
@@ -1226,12 +1237,12 @@ spec = do
                     searchTermRaw term `shouldBe` "  Alpha設定  "
                     searchTermNormalized term `shouldBe` "  alpha設定  "
 
-            -- validateUserPreferencesPayloadV returns structured PreferencesValError mapped identically to ApiError
+            -- validateUserPreferencesPayload returns structured PreferencesValError mapped identically to ApiError
             let tooManyExts :: UserPreferencesPayload
                 tooManyExts = emptyUserPreferencesPayload
                     { enabledExtensions = [Txt.pack ("ext-" <> show i) | i <- [1 .. maxEnabledExtensionsCount + 1]]
                     }
-            case validateUserPreferencesPayloadV tooManyExts of
+            case validateUserPreferencesPayload tooManyExts of
                 Left err@(PreferencesValError (PreferencesFieldInvalid fld _)) -> do
                     fld `shouldBe` "enabled_extensions"
                     validationErrorField err `shouldBe` "enabled_extensions"

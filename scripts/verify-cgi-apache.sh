@@ -242,7 +242,58 @@ assert_contains_ci "${WORK_DIR}/cgi-badcfg.out" '"error"\s*:\s*"internal_error"'
 assert_contains_ci "${WORK_DIR}/cgi-badcfg.out.stderr" '"event"\s*:\s*"cgi_config_error"' "direct CGI bad config JSONL stderr event"
 assert_contains_ci "${WORK_DIR}/cgi-badcfg.out.stderr" '"level"\s*:\s*"error"' "direct CGI bad config JSONL stderr level"
 
-echo "    [PASS] Direct CGI/1.1 execution checks passed (5/5)."
+# 1f. M77 Phase 3: Authenticated GET /api/workspace/bootstrap -> ETag -> HTTP_IF_NONE_MATCH -> 304 + POST /api/documents/batch-fetch
+cgi_cookie="$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:/ {sub(/^Set-Cookie:[ \t]*/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "${WORK_DIR}/cgi-register.out")"
+cgi_csrf="$(python3 -c 'import json, sys; raw = open(sys.argv[1], "rb").read(); sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"; print(json.loads(raw.split(sep, 1)[1])["csrf_token"])' "${WORK_DIR}/cgi-register.out")"
+[ -n "${cgi_cookie}" ] || die "Failed to extract session cookie from direct CGI register response"
+[ -n "${cgi_csrf}" ] || die "Failed to extract CSRF token from direct CGI register response"
+
+run_direct_cgi "${WORK_DIR}/cgi-boot-200.out" "" \
+  REQUEST_METHOD="GET" \
+  SCRIPT_NAME="/api.cgi" \
+  PATH_INFO="/api/workspace/bootstrap" \
+  QUERY_STRING="" \
+  HTTP_COOKIE="${cgi_cookie}" \
+  TAMATSUZURA_COOKIE_SECURE="never"
+assert_contains_ci "${WORK_DIR}/cgi-boot-200.out" '^Status:\s*200\b' "direct CGI bootstrap 200"
+assert_contains_ci "${WORK_DIR}/cgi-boot-200.out" '^ETag:\s*W/"' "direct CGI bootstrap weak ETag"
+assert_contains_ci "${WORK_DIR}/cgi-boot-200.out" '^Cache-Control:\s*no-store' "direct CGI bootstrap no-store"
+assert_contains_ci "${WORK_DIR}/cgi-boot-200.out" '^X-TamaTsuzura-User-Id:\s*\S+' "direct CGI bootstrap user header"
+cgi_etag="$(awk 'BEGIN{IGNORECASE=1} /^ETag:/ {sub(/^ETag:[ \t]*/,""); gsub(/\r/,""); print; exit}' "${WORK_DIR}/cgi-boot-200.out")"
+[ -n "${cgi_etag}" ] || die "Failed to extract ETag from direct CGI bootstrap response"
+
+run_direct_cgi "${WORK_DIR}/cgi-boot-304.out" "" \
+  REQUEST_METHOD="GET" \
+  SCRIPT_NAME="/api.cgi" \
+  PATH_INFO="/api/workspace/bootstrap" \
+  QUERY_STRING="" \
+  HTTP_COOKIE="${cgi_cookie}" \
+  HTTP_IF_NONE_MATCH="${cgi_etag}" \
+  TAMATSUZURA_COOKIE_SECURE="never"
+assert_contains_ci "${WORK_DIR}/cgi-boot-304.out" '^Status:\s*304\b' "direct CGI bootstrap 304"
+assert_contains_ci "${WORK_DIR}/cgi-boot-304.out" '^ETag:\s*W/"' "direct CGI bootstrap 304 ETag"
+assert_contains_ci "${WORK_DIR}/cgi-boot-304.out" '^Cache-Control:\s*no-store' "direct CGI bootstrap 304 no-store"
+assert_contains_ci "${WORK_DIR}/cgi-boot-304.out" '^X-TamaTsuzura-User-Id:\s*\S+' "direct CGI bootstrap 304 user header"
+cgi_304_body_len="$(python3 -c 'import sys; raw = open(sys.argv[1], "rb").read(); sep = b"\r\n\r\n" if b"\r\n\r\n" in raw else b"\n\n"; print(len(raw.split(sep, 1)[1]))' "${WORK_DIR}/cgi-boot-304.out")"
+[ "${cgi_304_body_len}" = "0" ] || die "Expected empty body on direct CGI 304 response, got ${cgi_304_body_len} bytes"
+
+bf_body='{"document_ids":["missing-cgi-doc-1"]}'
+run_direct_cgi "${WORK_DIR}/cgi-batch-fetch.out" "${bf_body}" \
+  REQUEST_METHOD="POST" \
+  SCRIPT_NAME="/api.cgi" \
+  PATH_INFO="/api/documents/batch-fetch" \
+  QUERY_STRING="" \
+  CONTENT_TYPE="application/json" \
+  CONTENT_LENGTH="${#bf_body}" \
+  HTTP_HOST="127.0.0.1" \
+  HTTP_ORIGIN="http://127.0.0.1" \
+  HTTP_COOKIE="${cgi_cookie}" \
+  HTTP_X_CSRF_TOKEN="${cgi_csrf}" \
+  TAMATSUZURA_COOKIE_SECURE="never"
+assert_contains_ci "${WORK_DIR}/cgi-batch-fetch.out" '^Status:\s*200\b' "direct CGI batch-fetch 200"
+assert_contains_ci "${WORK_DIR}/cgi-batch-fetch.out" '"missing_ids"\s*:\s*\["missing-cgi-doc-1"\]' "direct CGI batch-fetch missing_ids"
+
+echo "    [PASS] Direct CGI/1.1 execution checks passed (6/6)."
 
 # Locate apache2 binary (include /usr/sbin fallback for non-root Debian/Ubuntu PATHs)
 APACHE_BIN="$(command -v apache2 || command -v httpd || true)"
@@ -461,6 +512,44 @@ fetch_http "api-reg" -X POST \
   "http://127.0.0.1:${PORT}/editor/api/auth/register"
 assert_status "api-reg" "201" "POST /editor/api/auth/register via Apache CGI"
 assert_contains_ci "${WORK_DIR}/api-reg.hdr" '^Set-Cookie:\s*tamatsuzura_session=.*Secure' "CGI Set-Cookie Secure"
+
+# 2d2. M77 Phase 3: Apache CGI forwards If-None-Match -> 304 Not Modified with ETag + Cache-Control: no-store + X-TamaTsuzura-User-Id
+apache_cookie="$(awk 'BEGIN{IGNORECASE=1} /^Set-Cookie:/ {sub(/^Set-Cookie:[ \t]*/,""); sub(/;.*/,""); gsub(/\r/,""); print; exit}' "${WORK_DIR}/api-reg.hdr")"
+apache_csrf="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["csrf_token"])' "${WORK_DIR}/api-reg.body")"
+fetch_http "api-boot-200" \
+  -H "Host: example.com" \
+  -H "X-Forwarded-Proto: https" \
+  -H "Cookie: ${apache_cookie}" \
+  "http://127.0.0.1:${PORT}/editor/api/workspace/bootstrap"
+assert_status "api-boot-200" "200" "GET /editor/api/workspace/bootstrap via Apache CGI"
+assert_contains_ci "${WORK_DIR}/api-boot-200.hdr" '^ETag:\s*W/"' "Apache CGI bootstrap ETag"
+assert_contains_ci "${WORK_DIR}/api-boot-200.hdr" '^Cache-Control:\s*no-store' "Apache CGI bootstrap no-store"
+apache_etag="$(awk 'BEGIN{IGNORECASE=1} /^ETag:/ {sub(/^ETag:[ \t]*/,""); gsub(/\r/,""); print; exit}' "${WORK_DIR}/api-boot-200.hdr")"
+[ -n "${apache_etag}" ] || die "Failed to extract ETag from Apache CGI bootstrap response"
+
+fetch_http "api-boot-304" \
+  -H "Host: example.com" \
+  -H "X-Forwarded-Proto: https" \
+  -H "Cookie: ${apache_cookie}" \
+  -H "If-None-Match: ${apache_etag}" \
+  "http://127.0.0.1:${PORT}/editor/api/workspace/bootstrap"
+assert_status "api-boot-304" "304" "GET /editor/api/workspace/bootstrap If-None-Match 304 via Apache CGI"
+assert_contains_ci "${WORK_DIR}/api-boot-304.hdr" '^ETag:\s*W/"' "Apache CGI 304 ETag"
+assert_contains_ci "${WORK_DIR}/api-boot-304.hdr" '^Cache-Control:\s*no-store' "Apache CGI 304 no-store"
+assert_contains_ci "${WORK_DIR}/api-boot-304.hdr" '^X-TamaTsuzura-User-Id:\s*\S+' "Apache CGI 304 user header"
+[ ! -s "${WORK_DIR}/api-boot-304.body" ] || die "Expected empty body on Apache CGI 304 response"
+
+fetch_http "api-batch-fetch" -X POST \
+  -H "Host: example.com" \
+  -H "X-Forwarded-Proto: https" \
+  -H "Origin: https://example.com" \
+  -H "Cookie: ${apache_cookie}" \
+  -H "X-CSRF-Token: ${apache_csrf}" \
+  -H "Content-Type: application/json" \
+  --data '{"document_ids":["missing-apache-doc-1"]}' \
+  "http://127.0.0.1:${PORT}/editor/api/documents/batch-fetch"
+assert_status "api-batch-fetch" "200" "POST /editor/api/documents/batch-fetch via Apache CGI"
+assert_contains_ci "${WORK_DIR}/api-batch-fetch.body" '"missing_ids"\s*:\s*\["missing-apache-doc-1"\]' "Apache CGI batch-fetch missing_ids"
 
 # 2e. Direct api.cgi & sensitive files blocked (403)
 for blocked_path in \

@@ -24,6 +24,7 @@ module TamaTsuzura.Server.Storage.Trash
       -- * 使用量サマリ・ゴミ箱保持期間設定
     , getUserStorageUsageSummary
     , getUserStorageUsageSummaryAt
+    , readStorageUsageSummaryInTx
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
     ) where

@@ -120,6 +120,7 @@ import           TamaTsuzura.Client.View              (viewClient)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , mkApiError
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , UpdateDocumentRequest(..)
@@ -289,6 +290,7 @@ spec = do
                     { baseUrl        = defaultApiBaseUrl
                     , transport      = HttpTransport (\ _ -> pure (Right fixed))
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
             eList <- listDocumentRevisions (mkClient (mkHttpResponse 200 (encodeStrict listRes))) doc.id Nothing Nothing
             eList `shouldBe` Right listRes
@@ -712,10 +714,10 @@ spec = do
                 page2 = RevisionListResponse { revisions = [toRevisionSummary detail1], total = clampNonNegativeInt 2 }
 
                 conflictErr :: ApiError
-                conflictErr = ApiError ErrConflict "base_revision mismatch" Nothing
+                conflictErr = mkApiError ErrConflict "base_revision mismatch" Nothing
 
                 unauthErr :: ApiError
-                unauthErr = ApiError ErrUnauthorized "session expired" Nothing
+                unauthErr = mkApiError ErrUnauthorized "session expired" Nothing
 
             let pageHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 pageHandler req
@@ -1125,7 +1127,7 @@ spec = do
             htmlCompare `shouldSatisfy` Txt.isInfixOf jaMessages.historyCompareFmtChanged
 
             -- 401 on RevisionsCompared expires session
-            (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared 1 6 doc.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))) sPicked
+            (sExpiredCmp, _) <- runUpdateStep envCmp (RevisionDiffAct (RevisionsCompared 1 6 doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))) sPicked
             case sExpiredCmp.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
@@ -1206,7 +1208,7 @@ spec = do
             sSavedOther.syncConflicts `shouldBe` Map.empty
 
             -- 401 on ConflictMergeLoaded expires session
-            (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
+            (sExpiredMerge, _) <- runUpdateStep envClean (DraftCenterMergeAct (ConflictMergeLoaded 1 1 doc.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) (Right baseDet))) sLoading
             case sExpiredMerge.authState of
                 AuthUnauthenticated{} -> pure ()
                 other                 -> expectationFailure ("Expected AuthUnauthenticated, got: " <> show other)
@@ -1407,12 +1409,12 @@ spec = do
                     , pendingSaves = Map.singleton docBase.id localPending
                     }
             (sKind404, _) <- runUpdateStep envNoop
-                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing))))
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing))))
                 syncingForKind
             fmap (.kind) (Map.lookup docBase.id sKind404.syncConflicts) `shouldBe` Just ConflictServerNotFound
 
             (sKind413, _) <- runUpdateStep envNoop
-                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (ApiError ErrPayloadTooLarge "too big" Nothing))))
+                (SyncItemCompleted authBase.authSessionSeq docBase.id (Left (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too big" Nothing))))
                 syncingForKind
             fmap (.kind) (Map.lookup docBase.id sKind413.syncConflicts) `shouldBe` Just ConflictPermanentRejected
             (sPermOpen, _) <- runUpdateStep envNoop (DraftCenterMergeAct (OpenConflictMerge docBase.id)) sKind413

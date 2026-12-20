@@ -7,6 +7,7 @@
 module TamaTsuzura.Server.Storage.Templates
     ( -- * 文書テンプレート CRUD 永続化 (所有者分離・上限保護・使用量計上)
       listUserTemplates
+    , listUserTemplatesInTx
     , createUserTemplate
     , createUserTemplateWith
     , updateUserTemplate
@@ -146,18 +147,24 @@ listUserTemplates ::
     -> UserId
     -> IO (Either StorageError TemplateListResponse)
 listUserTemplates handle ownerId =
-    runReadTx handle $ do
-        rows <- txQuery
-            "SELECT id, name, title_template, body_template, format, folder, tags_json, created_at, updated_at\
-            \ FROM document_templates\
-            \ WHERE owner_id = ?\
-            \ ORDER BY updated_at DESC, id ASC"
-            (Only (toText ownerId))
-            :: StorageTx 'ReadOnly [TemplateDbRow]
-        items <- txLiftEither (traverse decodeTemplateRow rows)
-        pure TemplateListResponse
-            { tplItems = items
-            }
+    runReadTx handle (listUserTemplatesInTx ownerId)
+
+-- | 読み取り専用トランザクション内で指定ユーザー所有の文書テンプレート一覧を取得する。
+listUserTemplatesInTx ::
+       UserId
+    -> StorageTx 'ReadOnly TemplateListResponse
+listUserTemplatesInTx ownerId = do
+    rows <- txQuery
+        "SELECT id, name, title_template, body_template, format, folder, tags_json, created_at, updated_at\
+        \ FROM document_templates\
+        \ WHERE owner_id = ?\
+        \ ORDER BY updated_at DESC, id ASC"
+        (Only (toText ownerId))
+        :: StorageTx 'ReadOnly [TemplateDbRow]
+    items <- txLiftEither (traverse decodeTemplateRow rows)
+    pure TemplateListResponse
+        { tplItems = items
+        }
 
 -- | 新しい UUIDv4 の 'TemplateId' と現在時刻で指定ユーザー所有のテンプレートを作成する。
 createUserTemplate ::

@@ -73,8 +73,8 @@ import           Miso.FFI              (asyncCallback1)
 -- HTTP 4xx/5xx も含めてサーバが返したレスポンス本文を失わずに上位 API クライアント層へ渡すため、
 -- ネットワーク失敗と HTTP レスポンス受信を明確に分離して表現する。
 data RawFetchResult
-    = RawFetchOk !Int !(Maybe Text) !ByteString
-      -- ^ HTTP レスポンスを受信した (HTTP ステータスコード, 任意の @X-TamaTsuzura-User-Id@ ヘッダ値, UTF-8 レスポンス本文)
+    = RawFetchOk !Int !(Maybe Text) !(Maybe Text) !ByteString
+      -- ^ HTTP レスポンスを受信した (HTTP ステータスコード, 任意の @X-TamaTsuzura-User-Id@ ヘッダ値, 任意の @ETag@ ヘッダ値, UTF-8 レスポンス本文)
     | RawFetchFailed !Text
       -- ^ ネットワーク切断・CORS/TLS 失敗・JS 実行時エラー等によりレスポンスを得られなかった
     deriving (Eq)
@@ -101,6 +101,7 @@ data FetchJsPayload = FetchJsPayload
     { ok         :: !Bool
     , status     :: !(Maybe Int)
     , authUserId :: !(Maybe Text)
+    , etag       :: !(Maybe Text)
     , body       :: !(Maybe Text)
     , errMsg     :: !(Maybe Text)
     } deriving (Eq)
@@ -111,6 +112,7 @@ instance FromJSON FetchJsPayload where
             <$> obj Aeson..:  "ok"
             <*> obj Aeson..:? "status"
             <*> obj Aeson..:? "authUserId"
+            <*> obj Aeson..:? "etag"
             <*> obj Aeson..:? "body"
             <*> obj Aeson..:? "error"
 
@@ -143,8 +145,11 @@ decodeFetchResultJson rawJson =
                         bodyText = fromMaybe "" payload.body
 
                         mAuthUid :: Maybe Text
-                        mAuthUid = normalizeAuthUserIdHeader payload.authUserId
-                    in  RawFetchOk sc mAuthUid (TxtEnc.encodeUtf8 bodyText)
+                        mAuthUid = normalizeHeaderValue payload.authUserId
+
+                        mEtag :: Maybe Text
+                        mEtag = normalizeHeaderValue payload.etag
+                    in  RawFetchOk sc mAuthUid mEtag (TxtEnc.encodeUtf8 bodyText)
             | otherwise ->
                 let detail :: Text
                     detail = fromMaybe "Network request failed" payload.errMsg
@@ -187,11 +192,32 @@ encodeFetchMetaJson methodName reqHeaders timeoutMsVal =
         }
 
 -- | JSFFI から返却される軽量テキストエンベロープ
--- (@OK2\\n<status>\\n<authUserId>\\n<body>@ / 後方互換 @OK\\n<status>\\n<body>@ / @ERR\\n<message>@) を
+-- (@OK3\\n<status>\\n<authUserId>\\n<etag>\\n<body>@ / 後方互換 @OK2\\n...@ / @OK\\n...@ / @ERR\\n<message>@) を
 -- 'RawFetchResult' へ純粋にデコードする。
 -- レスポンス本文全体を @JSON.stringify@ で二重エスケープせずに受け渡すことで、32-bit Wasm のピークメモリを削減する。
 decodeFetchEnvelope :: Text -> RawFetchResult
 decodeFetchEnvelope rawText
+    | Just rest <- Txt.stripPrefix "OK3\n" rawText =
+        let (statusLine, afterStatus) = Txt.breakOn "\n" rest
+        in  case (readMaybe (Txt.unpack statusLine), Txt.stripPrefix "\n" afterStatus) of
+                (Just sc, Just afterStatusLine) ->
+                    let (uidLine, afterUid) = Txt.breakOn "\n" afterStatusLine
+                    in  case Txt.stripPrefix "\n" afterUid of
+                            Just afterUidLine ->
+                                let (etagLine, afterEtag) = Txt.breakOn "\n" afterUidLine
+                                in  case Txt.stripPrefix "\n" afterEtag of
+                                        Just bodyText ->
+                                            RawFetchOk
+                                                sc
+                                                (normalizeHeaderValue (Just uidLine))
+                                                (normalizeHeaderValue (Just etagLine))
+                                                (TxtEnc.encodeUtf8 bodyText)
+                                        Nothing ->
+                                            RawFetchFailed "Malformed JSFFI fetch etag header envelope"
+                            Nothing ->
+                                RawFetchFailed "Malformed JSFFI fetch auth header envelope"
+                _ ->
+                    RawFetchFailed "Malformed JSFFI fetch status envelope"
     | Just rest <- Txt.stripPrefix "OK2\n" rawText =
         let (statusLine, afterStatus) = Txt.breakOn "\n" rest
         in  case (readMaybe (Txt.unpack statusLine), Txt.stripPrefix "\n" afterStatus) of
@@ -199,7 +225,7 @@ decodeFetchEnvelope rawText
                     let (uidLine, afterUid) = Txt.breakOn "\n" afterStatusLine
                     in  case Txt.stripPrefix "\n" afterUid of
                             Just bodyText ->
-                                RawFetchOk sc (normalizeAuthUserIdHeader (Just uidLine)) (TxtEnc.encodeUtf8 bodyText)
+                                RawFetchOk sc (normalizeHeaderValue (Just uidLine)) Nothing (TxtEnc.encodeUtf8 bodyText)
                             Nothing ->
                                 RawFetchFailed "Malformed JSFFI fetch auth header envelope"
                 _ ->
@@ -208,7 +234,7 @@ decodeFetchEnvelope rawText
         let (statusLine, afterStatus) = Txt.breakOn "\n" rest
         in  case (readMaybe (Txt.unpack statusLine), Txt.stripPrefix "\n" afterStatus) of
                 (Just sc, Just bodyText) ->
-                    RawFetchOk sc Nothing (TxtEnc.encodeUtf8 bodyText)
+                    RawFetchOk sc Nothing Nothing (TxtEnc.encodeUtf8 bodyText)
                 _ ->
                     RawFetchFailed "Malformed JSFFI fetch status envelope"
     | Just errText <- Txt.stripPrefix "ERR\n" rawText =
@@ -216,14 +242,14 @@ decodeFetchEnvelope rawText
     | otherwise =
         RawFetchFailed "Malformed JSFFI fetch envelope"
 
-normalizeAuthUserIdHeader :: Maybe Text -> Maybe Text
-normalizeAuthUserIdHeader mRaw = case fmap Txt.strip mRaw of
+normalizeHeaderValue :: Maybe Text -> Maybe Text
+normalizeHeaderValue mRaw = case fmap Txt.strip mRaw of
     Just trimmed | not (Txt.null trimmed) -> Just trimmed
     _                                     -> Nothing
 
 #ifdef WASM
 foreign import javascript safe
-    "(async () => { const meta = JSON.parse($2); if (meta.method === 'GET' && !$3 && globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.consume === 'function') { try { const prefetched = await globalThis.__tamatsuzuraBootPrefetch.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK2\\n' + res.status + '\\n' + authUserId + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
+    "(async () => { const meta = JSON.parse($2); if (meta.method === 'GET' && !$3 && globalThis.__tamatsuzuraBootPrefetch && typeof globalThis.__tamatsuzuraBootPrefetch.consume === 'function') { try { const prefetched = await globalThis.__tamatsuzuraBootPrefetch.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); const etag = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('ETag') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK3\\n' + res.status + '\\n' + authUserId + '\\n' + etag + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe

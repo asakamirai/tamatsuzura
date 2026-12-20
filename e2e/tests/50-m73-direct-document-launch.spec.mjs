@@ -44,6 +44,38 @@ function countApiCalls(calls, method, exactPath) {
   return calls.filter((c) => c.method === method && c.path === exactPath).length;
 }
 
+function bootstrapIncludesSection(rawUrl, section) {
+  try {
+    const u = new URL(rawUrl);
+    const inc = u.searchParams.get('include');
+    if (!inc) return true;
+    return inc
+      .split(',')
+      .map((s) => s.trim())
+      .includes(section);
+  } catch {
+    return false;
+  }
+}
+
+function isSidebarListFetchCall(call) {
+  if (call.method !== 'GET') return false;
+  if (call.path === '/api/documents') return true;
+  return call.path === '/api/workspace/bootstrap' && bootstrapIncludesSection(call.url, 'documents');
+}
+
+function isPrefsFetchCall(call) {
+  if (call.method !== 'GET') return false;
+  if (call.path === '/api/auth/preferences') return true;
+  return call.path === '/api/workspace/bootstrap' && bootstrapIncludesSection(call.url, 'preferences');
+}
+
+function countBootstrapSectionCalls(calls, section) {
+  return calls.filter(
+    (c) => c.method === 'GET' && c.path === '/api/workspace/bootstrap' && bootstrapIncludesSection(c.url, section)
+  ).length;
+}
+
 async function dismissSwBannerIfVisible(page) {
   const laterBtn = page.locator('.tt-sw-update-banner').getByRole('button', { name: 'あとで' });
   if (await laterBtn.isVisible().catch(() => false)) {
@@ -206,6 +238,11 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
 
       // Snapshot API calls taken up to full document-editable state
       const callsBeforeList = mobileApiCalls.slice();
+      expect(callsBeforeList.filter(isSidebarListFetchCall)).toHaveLength(0);
+      expect(countBootstrapSectionCalls(callsBeforeList, 'tags')).toBe(0);
+      expect(countBootstrapSectionCalls(callsBeforeList, 'folders')).toBe(0);
+      expect(countBootstrapSectionCalls(callsBeforeList, 'templates')).toBe(0);
+      expect(countBootstrapSectionCalls(callsBeforeList, 'storage_usage')).toBe(0);
       expect(countApiCalls(callsBeforeList, 'GET', '/api/documents')).toBe(0);
       expect(countApiCalls(callsBeforeList, 'GET', '/api/tags')).toBe(0);
       expect(countApiCalls(callsBeforeList, 'GET', '/api/folders')).toBe(0);
@@ -216,9 +253,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       const mobileDocIdx = callsBeforeList.findIndex(
         (c) => c.method === 'GET' && c.path === `/api/documents/${docAId}`
       );
-      const mobilePrefsIdx = callsBeforeList.findIndex(
-        (c) => c.method === 'GET' && c.path === '/api/auth/preferences'
-      );
+      const mobilePrefsIdx = callsBeforeList.findIndex(isPrefsFetchCall);
       expect(mobileDocIdx).toBeGreaterThanOrEqual(0);
       expect(mobilePrefsIdx === -1 || mobilePrefsIdx > mobileDocIdx).toBe(true);
       // JS prefetch one-shot handoff: no duplicate auth or doc fetches
@@ -229,14 +264,15 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       await expect(mobilePage.locator('aside.tt-sidebar')).toHaveCount(0);
       await expect(mobilePage.locator('#tt-doc-sidebar.tt-slot-empty')).toHaveCount(1);
 
-      // Click ReturnToList ("一覧へ") -> lazy list/tags/folders fetch fires now
+      // Click ReturnToList ("一覧へ") -> lazy list/tags/folders fetch fires now (consolidated via M77 bootstrap)
       await dismissSwBannerIfVisible(mobilePage);
       await Promise.all([
         mobilePage.waitForResponse(
-          (res) =>
-            res.request().method() === 'GET' &&
-            normalizeApiPath(res.url(), baseUrl) === '/api/documents' &&
-            res.status() === 200,
+          (res) => {
+            if (res.request().method() !== 'GET' || res.status() !== 200) return false;
+            const p = normalizeApiPath(res.url(), baseUrl);
+            return p === '/api/documents' || (p === '/api/workspace/bootstrap' && bootstrapIncludesSection(res.url(), 'documents'));
+          },
           { timeout: 15_000 }
         ),
         mobilePage.locator('button[aria-label="一覧へ"]').click(),
@@ -244,9 +280,15 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       await expect(mobilePage.locator('aside.tt-sidebar')).toBeVisible({ timeout: 15_000 });
       await expect(mobilePage.locator('aside.tt-sidebar')).toContainText(docATitle);
       await expect(mobilePage.locator('aside.tt-sidebar')).toContainText(docBTitle);
-      expect(countApiCalls(mobileApiCalls, 'GET', '/api/documents')).toBeGreaterThanOrEqual(1);
-      expect(countApiCalls(mobileApiCalls, 'GET', '/api/tags')).toBeGreaterThanOrEqual(1);
-      expect(countApiCalls(mobileApiCalls, 'GET', '/api/folders')).toBeGreaterThanOrEqual(1);
+      const usedBootstrapForSidebar = countBootstrapSectionCalls(mobileApiCalls, 'documents') >= 1;
+      if (usedBootstrapForSidebar) {
+        expect(countBootstrapSectionCalls(mobileApiCalls, 'tags')).toBeGreaterThanOrEqual(1);
+        expect(countBootstrapSectionCalls(mobileApiCalls, 'folders')).toBeGreaterThanOrEqual(1);
+      } else {
+        expect(countApiCalls(mobileApiCalls, 'GET', '/api/documents')).toBeGreaterThanOrEqual(1);
+        expect(countApiCalls(mobileApiCalls, 'GET', '/api/tags')).toBeGreaterThanOrEqual(1);
+        expect(countApiCalls(mobileApiCalls, 'GET', '/api/folders')).toBeGreaterThanOrEqual(1);
+      }
 
       await mobilePage.close();
       expect(mobileErrors.pageErrors).toEqual([]);
@@ -271,9 +313,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       const firstDocIdx = desktopExpandedCalls.findIndex(
         (c) => c.method === 'GET' && c.path === `/api/documents/${docAId}`
       );
-      const firstListIdx = desktopExpandedCalls.findIndex(
-        (c) => c.method === 'GET' && c.path === '/api/documents'
-      );
+      const firstListIdx = desktopExpandedCalls.findIndex(isSidebarListFetchCall);
       expect(firstDocIdx).toBeGreaterThanOrEqual(0);
       expect(firstListIdx).toBeGreaterThan(firstDocIdx);
       expect(countApiCalls(desktopExpandedCalls, 'GET', '/api/health')).toBe(0);
@@ -301,6 +341,9 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       await expect(desktopCollapsedPage.locator('.tt-badge-online')).toBeVisible({ timeout: 15_000 });
       await desktopCollapsedPage.waitForTimeout(300);
 
+      expect(desktopCollapsedCalls.filter(isSidebarListFetchCall)).toHaveLength(0);
+      expect(countBootstrapSectionCalls(desktopCollapsedCalls, 'tags')).toBe(0);
+      expect(countBootstrapSectionCalls(desktopCollapsedCalls, 'folders')).toBe(0);
       expect(countApiCalls(desktopCollapsedCalls, 'GET', '/api/documents')).toBe(0);
       expect(countApiCalls(desktopCollapsedCalls, 'GET', '/api/tags')).toBe(0);
       expect(countApiCalls(desktopCollapsedCalls, 'GET', '/api/folders')).toBe(0);
@@ -319,10 +362,11 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
 
       await Promise.all([
         desktopCollapsedPage.waitForResponse(
-          (res) =>
-            res.request().method() === 'GET' &&
-            normalizeApiPath(res.url(), baseUrl) === '/api/documents' &&
-            res.status() === 200,
+          (res) => {
+            if (res.request().method() !== 'GET' || res.status() !== 200) return false;
+            const p = normalizeApiPath(res.url(), baseUrl);
+            return p === '/api/documents' || (p === '/api/workspace/bootstrap' && bootstrapIncludesSection(res.url(), 'documents'));
+          },
           { timeout: 15_000 }
         ),
         desktopCollapsedPage.locator('.tt-sidebar-toggle-btn').click(),
@@ -585,6 +629,11 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
         .toContain(`/documents/${docAId}`);
 
       const pwaBootCalls = pwaRelaunchCalls.slice();
+      expect(pwaBootCalls.filter(isSidebarListFetchCall)).toHaveLength(0);
+      expect(countBootstrapSectionCalls(pwaBootCalls, 'tags')).toBe(0);
+      expect(countBootstrapSectionCalls(pwaBootCalls, 'folders')).toBe(0);
+      expect(countBootstrapSectionCalls(pwaBootCalls, 'templates')).toBe(0);
+      expect(countBootstrapSectionCalls(pwaBootCalls, 'storage_usage')).toBe(0);
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/documents')).toBe(0);
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/tags')).toBe(0);
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/folders')).toBe(0);
@@ -594,9 +643,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       const pwaDocIdx = pwaBootCalls.findIndex(
         (c) => c.method === 'GET' && c.path === `/api/documents/${docAId}`
       );
-      const pwaPrefsIdx = pwaBootCalls.findIndex(
-        (c) => c.method === 'GET' && c.path === '/api/auth/preferences'
-      );
+      const pwaPrefsIdx = pwaBootCalls.findIndex(isPrefsFetchCall);
       expect(pwaDocIdx).toBeGreaterThanOrEqual(0);
       expect(pwaPrefsIdx === -1 || pwaPrefsIdx > pwaDocIdx).toBe(true);
       await expect(pwaRelaunchPage.locator('aside.tt-sidebar')).toHaveCount(0);

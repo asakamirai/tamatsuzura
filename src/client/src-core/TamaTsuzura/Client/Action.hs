@@ -37,6 +37,7 @@ module TamaTsuzura.Client.Action
 
 import           Data.Map.Strict                 (Map)
 import           Data.Maybe                      (isJust, isNothing)
+import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
@@ -164,10 +165,12 @@ import           TamaTsuzura.Client.Shortcuts
     , ShortcutPlatform(..)
     )
 import           TamaTsuzura.Common.Api
-    ( CreateDocumentRequest(..)
+    ( BootstrapSection
+    , CreateDocumentRequest(..)
     , DocumentBatchAction(..)
     , DocumentBatchResponse(..)
     , DocumentListResponse(..)
+    , WorkspaceBootstrapResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
@@ -792,6 +795,8 @@ data ClientAction
       -- ^ @GET /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 結果)
     | ServerCursorPositionsSaved !Int !UserId !(Map DocumentId (Int, Int, UTCTime)) !(Either ApiClientError BatchUpsertCursorsResponse)
       -- ^ @PUT /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 送信スナップショット, 結果)
+    | WorkspaceBootstrapLoaded !Int !Int !Int !UserId !DocumentStatusFilter !(Set BootstrapSection) !UTCTime !(Either ApiClientError WorkspaceBootstrapResponse)
+      -- ^ @GET /api/workspace/bootstrap@ 統合ブートストラップ応答受信 (認証世代, 一覧世代, テンプレート世代, ユーザー ID, ステータス絞込, 要求セクション集合, 取得 UTC 時刻, 結果)
     | TriggerSyncPreferencesNow
       -- ^ ユーザー設定・カーソル位置のサーバ同期を手動トリガする
     | BootCachedAuthScrubChecked !Int !(Maybe UserId) !(Maybe DocumentId)
@@ -1794,6 +1799,7 @@ requiresPendingBodyFlush action = case action of
     ServerUserPreferencesSaved{}                   -> False
     ServerCursorPositionsLoaded{}                  -> False
     ServerCursorPositionsSaved{}                   -> False
+    WorkspaceBootstrapLoaded{}                     -> False
     TriggerSyncPreferencesNow                      -> False
     BootCachedAuthScrubChecked{}                   -> False
     PwaStandaloneDetected{}                        -> False
@@ -2142,6 +2148,7 @@ mayAffectPreview action = case action of
     ServerUserPreferencesSaved{}                        -> True
     ServerCursorPositionsLoaded{}                       -> True
     ServerCursorPositionsSaved{}                        -> True
+    WorkspaceBootstrapLoaded{}                          -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
     PwaStandaloneDetected{}                             -> False
@@ -2476,6 +2483,7 @@ mayAffectWritingStats action = case action of
     ServerUserPreferencesSaved{}                    -> True
     ServerCursorPositionsLoaded{}                   -> True
     ServerCursorPositionsSaved{}                    -> True
+    WorkspaceBootstrapLoaded{}                      -> True
     TriggerSyncPreferencesNow                       -> True
     BootCachedAuthScrubChecked{}                    -> True
     PwaStandaloneDetected{}                         -> False
@@ -2803,6 +2811,7 @@ shouldCloseOverflowMenus action = case action of
     ServerUserPreferencesSaved{}                    -> False
     ServerCursorPositionsLoaded{}                   -> False
     ServerCursorPositionsSaved{}                    -> False
+    WorkspaceBootstrapLoaded{}                      -> False
     TriggerSyncPreferencesNow                       -> False
     BootCachedAuthScrubChecked{}                    -> False
     PwaStandaloneDetected{}                         -> False
@@ -3152,6 +3161,7 @@ mayChangeSelectedDocument action = case action of
     ServerUserPreferencesSaved{}                        -> True
     ServerCursorPositionsLoaded{}                       -> True
     ServerCursorPositionsSaved{}                        -> True
+    WorkspaceBootstrapLoaded{}                          -> True
     TriggerSyncPreferencesNow                           -> False
     BootCachedAuthScrubChecked{}                        -> False
     PwaStandaloneDetected{}                             -> False
@@ -3473,6 +3483,7 @@ mayAffectDocLinkCandidates action = case action of
     ServerUserPreferencesSaved{}        -> True
     ServerCursorPositionsLoaded{}       -> True
     ServerCursorPositionsSaved{}        -> True
+    WorkspaceBootstrapLoaded{}          -> True
     TriggerSyncPreferencesNow           -> False
     BootCachedAuthScrubChecked{}        -> False
     PwaStandaloneDetected{}             -> False

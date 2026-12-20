@@ -22,17 +22,21 @@ import qualified Data.Vault.Lazy                              as Vault
 import           Servant                                      (Handler, Header, Headers, IsSecure(..), NoContent(..), Server, (:<|>)(..))
 import qualified Servant
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
-    , validationErrorToApiError
+    ( ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , mkApiErrorWithReason
+    )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawLoginRequest
+    , RawRegisterRequest
+    , validateRawLoginRequest
+    , validateRawRegisterRequest
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , LoginRequest(..)
-    , RegisterRequest
     , UserProfile(..)
     , ValidatedRegisterRequest(..)
-    , validateRegisterRequest
     )
 import           TamaTsuzura.Common.Text                      (ToText(..))
 import           TamaTsuzura.Server.Api
@@ -78,6 +82,7 @@ import           TamaTsuzura.Server.Handler.Common
     , logStderrText
     , loginUserFailureThreshold
     , runStorage
+    , validateRawOrThrow
     , withAuthRateLimit
     )
 import           TamaTsuzura.Server.Handler.Preferences       (authPreferencesHandlers)
@@ -123,16 +128,13 @@ handleRegister ::
     -> Maybe RawCookieHeader
     -> Vault.Vault
     -> Maybe RawUserAgentHeader
-    -> RegisterRequest
+    -> RawRegisterRequest
     -> Handler (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
-handleRegister authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req = do
+handleRegister authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr rawReq = do
     case authCfg.registrationPolicy of
         RegistrationClosed ->
-            Servant.throwError $ apiErrorToServerError ApiError
-                { code    = ErrForbidden
-                , message = "User registration is currently disabled"
-                , field   = Nothing
-                }
+            Servant.throwError $ apiErrorToServerError $
+                mkApiErrorWithReason ErrForbidden ReasonRegistrationClosed "User registration is currently disabled" Nothing
         RegistrationOpen -> pure ()
 
     let mClientIp :: Maybe Text
@@ -149,11 +151,7 @@ handleRegister authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req
             , releaseKeysOnOk = []
             }
 
-    validatedReq <-
-        either
-            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
-            pure
-            (validateRegisterRequest req)
+    validatedReq <- validateRawOrThrow validateRawRegisterRequest rawReq
 
     pwHash <- withAuthRateLimit storageRunner registerPlan $ do
         mExisting <- runStorage storageRunner (`getUserByUsername` validatedReq.username)
@@ -205,9 +203,10 @@ handleLogin ::
     -> Maybe RawCookieHeader
     -> Vault.Vault
     -> Maybe RawUserAgentHeader
-    -> LoginRequest
+    -> RawLoginRequest
     -> Handler (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
-handleLogin authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr req = do
+handleLogin authCfg storageRunner isSec mCookieHdr reqVault mUserAgentHdr rawReq = do
+    req <- validateRawOrThrow validateRawLoginRequest rawReq
     let mClientIp :: Maybe Text
         mClientIp = lookupClientIpFromVault reqVault
 

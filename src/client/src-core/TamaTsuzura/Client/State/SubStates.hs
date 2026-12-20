@@ -217,26 +217,29 @@ emptyBridgeSyncState = BridgeSyncState
 
 -- | 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態。
 data BulkExportState = BulkExportState
-    { isBulkExporting    :: !Bool
+    { isBulkExporting           :: !Bool
       -- ^ 全文書一括エクスポート実行中フラグ
-    , bulkExportSeq      :: !Int
+    , bulkExportSeq             :: !Int
       -- ^ 一括エクスポートのキャンセル・世代管理用単調増加番号
-    , bulkExportProgress :: !(Maybe (Int, Int))
+    , bulkExportProgress        :: !(Maybe (Int, Int))
       -- ^ 一括エクスポートの進捗 (完了件数, 総件数)
-    , bulkExportHandle   :: !(Maybe Int)
+    , bulkExportHandle          :: !(Maybe Int)
       -- ^ 進行中のストリーミング一括エクスポート JS ハンドル (キャンセル・異常終了時の解放用)
-    , bulkExportOptions  :: !(Bool, Bool)
+    , bulkExportOptions         :: !(Bool, Bool)
       -- ^ 実行中 JSON 一括エクスポート開始時に確定した @(includeTrashed, includeRevisions)@ オプション (M68 Phase 2)
+    , bulkBatchFetchUnsupported :: !Bool
+      -- ^ 進行中の一括エクスポートで @POST /api/documents/batch-fetch@ が 404 を返したため単一取得へ固定フォールバック中か (M77 RF-API-04)
     } deriving (Eq)
 
 -- | 初期状態の 'BulkExportState'。
 emptyBulkExportState :: BulkExportState
 emptyBulkExportState = BulkExportState
-    { isBulkExporting    = False
-    , bulkExportSeq      = 0
-    , bulkExportProgress = Nothing
-    , bulkExportHandle   = Nothing
-    , bulkExportOptions  = (False, False)
+    { isBulkExporting           = False
+    , bulkExportSeq             = 0
+    , bulkExportProgress        = Nothing
+    , bulkExportHandle          = Nothing
+    , bulkExportOptions         = (False, False)
+    , bulkBatchFetchUnsupported = False
     }
 
 -- | 進行中の一括エクスポート世代番号を進めて安全初期化する。

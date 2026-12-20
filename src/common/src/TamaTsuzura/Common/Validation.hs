@@ -15,6 +15,8 @@ module TamaTsuzura.Common.Validation
     , maxListLimit
     , defaultListLimit
     , maxBatchDocumentIds
+    , maxBatchFetchDocumentIds
+    , maxBatchFetchResponseBytes
     , maxTemplateIdLength
     , maxTemplateNameLength
     , maxTemplateTitleLength
@@ -108,6 +110,15 @@ defaultListLimit = 50
 -- 共有ホスティング CGI のタイムアウト・SQLite バインド上限・32-bit Wasm メモリ制約を保護する。
 maxBatchDocumentIds :: Int
 maxBatchDocumentIds = 200
+
+-- | 文書一括取得 API (@POST /api/documents/batch-fetch@) で 1 リクエストに指定できる文書 ID の最大件数。
+maxBatchFetchDocumentIds :: Int
+maxBatchFetchDocumentIds = 50
+
+-- | 文書一括取得 API (@POST /api/documents/batch-fetch@) で 1 レスポンスに収める本文累積バイト上限 (8 MiB)。
+-- 共有ホスティング CGI および 32-bit Wasm のピークメモリを安全に抑える。
+maxBatchFetchResponseBytes :: Int
+maxBatchFetchResponseBytes = 8 * 1024 * 1024
 
 -- | 文書テンプレート ID の最大文字数。
 maxTemplateIdLength :: Int
@@ -310,12 +321,22 @@ data QueryValidationError
       -- ^ 文書一括操作の対象文書 ID 件数が上限を超えている (実際値, 上限)
     | EmptyBatchTags
       -- ^ 文書一括タグ操作の対象タグ集合が空である
+    | InvalidBatchAction !Text
+      -- ^ 未知の文書一括操作アクション名が指定された
+    | MissingBatchField !Text !Text
+      -- ^ 指定された一括操作アクションに必要なフィールドが欠落している (フィールド名, アクション名)
     | FolderRenameSamePath !Text
       -- ^ フォルダリネームの変更前と変更後が同一パスである
     | FolderRenameIntoDescendant !Text !Text
       -- ^ フォルダを自身の配下 (子孫パス) へリネームしようとした (変更前, 変更後)
+    | InvalidFolderDeleteMode !Text
+      -- ^ 未知のフォルダ削除モードが指定された
     | TagRenameSameName !Text
       -- ^ タグリネームの変更前と変更後が同一タグ名である
+    | EmptyBootstrapInclude
+      -- ^ @GET /api/workspace/bootstrap@ の @include@ クエリが空である
+    | InvalidBootstrapInclude !Text
+      -- ^ @GET /api/workspace/bootstrap@ の @include@ に未知のセクション名が指定された
     deriving (Eq)
 
 instance ToText QueryValidationError where
@@ -339,12 +360,22 @@ instance ToText QueryValidationError where
         "Batch document_ids count " <> showInt actual <> " exceeds maximum " <> showInt limit
     toText EmptyBatchTags =
         "Batch tags must not be empty"
+    toText (InvalidBatchAction raw) =
+        "Invalid batch action: " <> raw
+    toText (MissingBatchField fld act) =
+        "Missing required field \"" <> fld <> "\" for batch action \"" <> act <> "\""
     toText (FolderRenameSamePath path) =
         "Folder rename source and destination are identical: " <> path
     toText (FolderRenameIntoDescendant src dst) =
         "Cannot rename folder \"" <> src <> "\" into its own descendant \"" <> dst <> "\""
+    toText (InvalidFolderDeleteMode raw) =
+        "Invalid folder delete mode: " <> raw <> " (expected \"move_to_root\" or \"trash_documents\")"
     toText (TagRenameSameName name) =
         "Tag rename source and destination are identical: " <> name
+    toText EmptyBootstrapInclude =
+        "Bootstrap include parameter must specify at least one section"
+    toText (InvalidBootstrapInclude raw) =
+        "Invalid bootstrap include section: " <> raw <> " (expected documents, tags, folders, templates, preferences, cursors, or storage_usage)"
 
 instance Show QueryValidationError where
     show = Txt.unpack . toText
@@ -548,6 +579,8 @@ data ShareValidationError
       -- ^ 公開共有パスコードに NUL 文字が含まれている
     | ShareExpiryInPast
       -- ^ 公開共有リンクの有効期限が現在時刻以前である
+    | SharePasscodeClearConflict
+      -- ^ @passcode@ と @clear_passcode=true@ が同時指定された
     deriving (Eq)
 
 instance ToText ShareValidationError where
@@ -569,6 +602,8 @@ instance ToText ShareValidationError where
         "Share passcode must not contain NUL characters"
     toText ShareExpiryInPast =
         "Share expiration timestamp must be in the future"
+    toText SharePasscodeClearConflict =
+        "Cannot specify both passcode and clear_passcode=true"
 
 instance Show ShareValidationError where
     show = Txt.unpack . toText
@@ -662,9 +697,14 @@ queryErrorField NegativeListOffset{}          = "offset"
 queryErrorField EmptyBatchDocuments           = "document_ids"
 queryErrorField TooManyBatchDocuments{}       = "document_ids"
 queryErrorField EmptyBatchTags                = "tags"
+queryErrorField InvalidBatchAction{}          = "action"
+queryErrorField (MissingBatchField fld _)     = fld
 queryErrorField FolderRenameSamePath{}        = "to_folder"
 queryErrorField FolderRenameIntoDescendant{}  = "to_folder"
+queryErrorField InvalidFolderDeleteMode{}     = "mode"
 queryErrorField TagRenameSameName{}           = "to_tag"
+queryErrorField EmptyBootstrapInclude         = "include"
+queryErrorField InvalidBootstrapInclude{}     = "include"
 
 authErrorField :: AuthValidationError -> Text
 authErrorField EmptyUserId                    = "user_id"
@@ -720,6 +760,7 @@ shareErrorField SharePasscodeTooShort{}       = "passcode"
 shareErrorField SharePasscodeTooLong{}        = "passcode"
 shareErrorField SharePasscodeContainsNullChar = "passcode"
 shareErrorField ShareExpiryInPast             = "expires_at"
+shareErrorField SharePasscodeClearConflict    = "clear_passcode"
 
 preferencesErrorField :: PreferencesValidationError -> Text
 preferencesErrorField PreferencesPayloadTooLarge{}     = "preferences"

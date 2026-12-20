@@ -11,6 +11,7 @@ import qualified Data.Aeson                as Aeson
 import           Data.Either               (isLeft)
 import qualified Data.Map.Strict           as Map
 import           Data.Maybe                (isNothing)
+import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
 import           Data.Time.Calendar        (fromGregorian)
@@ -18,6 +19,9 @@ import           Data.Time.Clock           (UTCTime(..), secondsToDiffTime)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , BatchFetchDocumentsRequest(..)
+    , BootstrapSection(..)
     , CreateDocumentRequest(..)
     , DeleteFolderRequest(..)
     , DocumentBatchAction(..)
@@ -42,32 +46,55 @@ import           TamaTsuzura.Common.Api
     , TagMutationResponse(..)
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest(..)
+    , WorkspaceBootstrapResponse(..)
+    , allBootstrapSections
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , defaultDocumentSortOrder
     , emptyFolderListResponse
     , emptySystemVersionInfo
     , emptyTagListResponse
+    , emptyWorkspaceBootstrapResponse
+    , fieldValidationFailureToApiError
     , healthOk
     , isDescendantFolderPath
     , listLimitValue
     , listOffsetValue
     , matchesDocumentStatus
+    , mkApiError
+    , mkApiErrorWithReason
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
     , mkSimpleFolderListResponse
     , mkSimpleTagListResponse
     , parseApiErrorCode
+    , parseApiErrorReason
+    , parseBootstrapIncludeParam
     , parseDocumentSortOrder
     , parseDocumentStatusFilter
     , parseFolderDeleteMode
+    , validateBatchFetchDocumentsRequest
     , validateCreateDocumentRequest
     , validateDocumentBatchRequest
     , validateRenameFolderRequest
     , validateRenameTagRequest
     , validateUpdateDocumentRequest
     , validationErrorToApiError
+    )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawBatchFetchDocumentsRequest
+    , RawCreateDocumentRequest
+    , RawDocumentBatchRequest
+    , RawRegisterRequest
+    , RawUpdateDocumentRequest
+    , RawUpsertDocumentShareRequest
+    , validateRawBatchFetchDocumentsRequest
+    , validateRawCreateDocumentRequest
+    , validateRawDocumentBatchRequest
+    , validateRawRegisterRequest
+    , validateRawUpdateDocumentRequest
+    , validateRawUpsertDocumentShareRequest
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -575,11 +602,7 @@ spec = do
             parseApiErrorCode "unknown" `shouldSatisfy` isLeft
 
             let noFieldErr :: ApiError
-                noFieldErr = ApiError
-                    { code    = ErrNotFound
-                    , message = "Document not found"
-                    , field   = Nothing
-                    }
+                noFieldErr = mkApiError ErrNotFound "Document not found" Nothing
                 fieldErr :: ApiError
                 fieldErr = validationErrorToApiError (DocumentValError TitleContainsControlChar)
                 tooLargeErr :: ApiError
@@ -973,4 +996,91 @@ spec = do
             Aeson.decode (Aeson.encode delReq) `shouldBe` Just delReq
             Txt.pack (show delReq) `shouldSatisfy` (not . Txt.isInfixOf "super-secret-delete-pw")
             Txt.pack (show delReq) `shouldSatisfy` Txt.isInfixOf "<redacted>"
+
+    describe "M77 Phase 3 (RF-API-01/02/04): ApiErrorReason, Raw 2-stage DTOs, WorkspaceBootstrap & BatchFetch" $ do
+        it "roundtrips every ApiErrorReason and keeps ApiError FromJSON forward-compatible with unknown reasons" $ do
+            let allReasons :: [ApiErrorReason]
+                allReasons = [minBound .. maxBound]
+            length allReasons `shouldBe` 21
+            mapM_
+                (\ r -> do
+                    parseApiErrorReason (toText r) `shouldBe` Right r
+                    Aeson.decode (Aeson.encode r) `shouldBe` Just r
+                )
+                allReasons
+            parseApiErrorReason "unknown_future_reason" `shouldSatisfy` isLeft
+            let errWithReason :: ApiError
+                errWithReason = mkApiErrorWithReason ErrConflict ReasonDocumentInTrash "in trash" (Just "deleted_at")
+            Aeson.decode (Aeson.encode errWithReason) `shouldBe` Just errWithReason
+            let errNoReason :: ApiError
+                errNoReason = mkApiError ErrNotFound "not found" Nothing
+            Aeson.toJSON errNoReason `shouldBe` Aeson.object
+                [ "error"   Aeson..= ("not_found" :: Text)
+                , "message" Aeson..= ("not found" :: Text)
+                ]
+            -- Forward compatibility: unknown future reason degrades cleanly to Nothing
+            let futureJson = "{\"error\":\"conflict\",\"reason\":\"future_new_reason\",\"message\":\"future\",\"field\":\"x\"}"
+            Aeson.decode futureJson `shouldBe` Just ApiError
+                { code    = ErrConflict
+                , reason  = Nothing
+                , message = "future"
+                , field   = Just "x"
+                }
+
+        it "reports exact ApiError.field via 2-stage Raw*Request validation across domain errors" $ do
+            -- Invalid format in RawCreateDocumentRequest -> field = "format"
+            rawCreateBadFmt <- either fail pure (Aeson.eitherDecode "{\"title\":\"ok\",\"body\":\"\",\"format\":\"rtf\",\"tags\":[]}" :: Either String RawCreateDocumentRequest)
+            case validateRawCreateDocumentRequest rawCreateBadFmt of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "format"
+                Right _ -> expectationFailure "Expected format validation failure"
+            -- Invalid base_revision (0) in RawUpdateDocumentRequest -> field = "base_revision"
+            rawUpdBadRev <- either fail pure (Aeson.eitherDecode "{\"title\":\"ok\",\"body\":\"\",\"format\":\"markdown\",\"tags\":[],\"base_revision\":0}" :: Either String RawUpdateDocumentRequest)
+            case validateRawUpdateDocumentRequest rawUpdBadRev of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "base_revision"
+                Right _ -> expectationFailure "Expected base_revision validation failure"
+            -- Invalid username in RawRegisterRequest -> field = "username"
+            rawRegBadUser <- either fail pure (Aeson.eitherDecode "{\"username\":\"a\",\"password\":\"valid-password-123\"}" :: Either String RawRegisterRequest)
+            case validateRawRegisterRequest rawRegBadUser of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "username"
+                Right _ -> expectationFailure "Expected username validation failure"
+            -- Conflicting passcode + clear_passcode in RawUpsertDocumentShareRequest -> field = "passcode"
+            let sampleNow :: UTCTime
+                sampleNow = UTCTime (fromGregorian 2026 12 20) (secondsToDiffTime 0)
+            rawShareConflict <- either fail pure (Aeson.eitherDecode "{\"passcode\":\"secret123\",\"clear_passcode\":true}" :: Either String RawUpsertDocumentShareRequest)
+            case validateRawUpsertDocumentShareRequest sampleNow rawShareConflict of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "clear_passcode"
+                Right _ -> expectationFailure "Expected passcode clear conflict"
+            -- Invalid batch action in RawDocumentBatchRequest -> field = "action"
+            rawBatchBadAct <- either fail pure (Aeson.eitherDecode "{\"document_ids\":[\"doc-1\"],\"action\":\"explode\"}" :: Either String RawDocumentBatchRequest)
+            case validateRawDocumentBatchRequest rawBatchBadAct of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "action"
+                Right _ -> expectationFailure "Expected action validation failure"
+            -- Empty document_ids in RawBatchFetchDocumentsRequest -> field = "document_ids"
+            rawFetchEmpty <- either fail pure (Aeson.eitherDecode "{\"document_ids\":[]}" :: Either String RawBatchFetchDocumentsRequest)
+            case validateRawBatchFetchDocumentsRequest rawFetchEmpty of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "document_ids"
+                Right _ -> expectationFailure "Expected empty document_ids validation failure"
+
+        it "parses BootstrapSection include lists, roundtrips WorkspaceBootstrapResponse, and validates BatchFetchDocumentsRequest" $ do
+            parseBootstrapIncludeParam "documents,tags,folders"
+                `shouldBe` Right (Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders])
+            parseBootstrapIncludeParam "" `shouldSatisfy` isLeft
+            parseBootstrapIncludeParam "documents,bogus" `shouldSatisfy` isLeft
+            Set.size allBootstrapSections `shouldBe` 7
+            let partialResp :: WorkspaceBootstrapResponse
+                partialResp = emptyWorkspaceBootstrapResponse
+                    { tags    = Just emptyTagListResponse
+                    , folders = Just emptyFolderListResponse
+                    }
+            Aeson.decode (Aeson.encode partialResp) `shouldBe` Just partialResp
+            Aeson.toJSON emptyWorkspaceBootstrapResponse `shouldBe` Aeson.object []
+
+            Right d1 <- pure (mkDocumentId "doc-bf-1")
+            Right d2 <- pure (mkDocumentId "doc-bf-2")
+            validateBatchFetchDocumentsRequest (BatchFetchDocumentsRequest [d1, d2, d1])
+                `shouldBe` Right (BatchFetchDocumentsRequest [d1, d2])
+            validateBatchFetchDocumentsRequest (BatchFetchDocumentsRequest []) `shouldSatisfy` isLeft
+            tooManyIds <- either (fail . show) pure $
+                traverse (\ i -> mkDocumentId ("doc-bf-" <> Txt.pack (show i))) ([1 .. 51] :: [Int])
+            validateBatchFetchDocumentsRequest (BatchFetchDocumentsRequest tooManyIds) `shouldSatisfy` isLeft
 

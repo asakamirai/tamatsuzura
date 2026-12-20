@@ -21,15 +21,28 @@ module TamaTsuzura.Client.Api
     , resolveAppBasePath
     , csrfHeaderName
     , authUserIdHeaderName
+    , ifNoneMatchHeaderName
     , HttpMethod(..)
     , HttpRequest(..)
     , HttpResponse(..)
     , mkHttpResponse
     , HttpTransport(..)
     , browserFetchTransport
+    , EtagCache
+    , maxEtagCacheEntries
+    , maxEtagCacheEntryBytes
+    , maxEtagCacheTotalBytes
+    , newEtagCache
+    , clearEtagCache
     , ApiClient(..)
     , defaultApiClient
+    , defaultApiClientWithEtagCache
     , withExpectedUserId
+    , withEtagCache
+    , clearApiClientEtagCache
+    , withIfNoneMatchHeader
+    , ConditionalResponse(..)
+    , parseConditionalJsonResponse
       -- * クライアントエラー型
     , ApiClientError(..)
     , isUnauthorizedError
@@ -56,6 +69,8 @@ module TamaTsuzura.Client.Api
     , buildUpdateUserPreferencesRequest
     , buildListUserCursorPositionsRequest
     , buildUpsertUserCursorPositionsRequest
+    , buildWorkspaceBootstrapRequest
+    , buildBatchFetchDocumentsRequest
     , buildListDocumentsRequest
     , buildCreateDocumentRequest
     , buildCreateDocumentRequestWithKey
@@ -114,6 +129,8 @@ module TamaTsuzura.Client.Api
     , updateUserPreferences
     , fetchUserCursorPositions
     , upsertUserCursorPositions
+    , fetchWorkspaceBootstrap
+    , batchFetchDocuments
       -- * 文書 REST API クライアント操作
     , fetchHealth
     , fetchSystemVersion
@@ -157,6 +174,8 @@ module TamaTsuzura.Client.Api
     , restoreDocumentRevision
     ) where
 
+import           Control.Applicative           ((<|>))
+import           Control.Monad                 (when)
 import           Data.Aeson                    (FromJSON, ToJSON)
 import qualified Data.Aeson                    as Aeson
 import           Data.Bits                     (shiftR, (.&.))
@@ -165,7 +184,12 @@ import qualified Data.ByteString               as BS
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
 import           Data.Either                   (isRight)
+import           Data.IORef                    (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import           Data.Map.Strict               (Map)
+import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (fromMaybe)
+import           Data.Set                      (Set)
+import qualified Data.Set                      as Set
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
@@ -174,6 +198,9 @@ import           TamaTsuzura.Client.Ffi        (RawFetchResult(..), fetchRaw)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , BatchFetchDocumentsRequest(..)
+    , BatchFetchDocumentsResponse
+    , BootstrapSection
     , CreateDocumentRequest
     , DeleteFolderRequest
     , DocumentBatchRequest
@@ -195,10 +222,13 @@ import           TamaTsuzura.Common.Api
     , TagMutationResponse
     , UpdateDocumentPinRequest(..)
     , UpdateDocumentRequest
+    , WorkspaceBootstrapResponse
+    , allBootstrapSections
     , defaultDocumentSortOrder
     , defaultListLimitValue
     , defaultListOffsetValue
     , defaultTagFilterMode
+    , validateBatchFetchDocumentsRequest
     , validateCreateDocumentRequest
     , validateDocumentBatchRequest
     , validateRenameFolderRequest
@@ -427,15 +457,37 @@ data HttpResponse = HttpResponse
       -- ^ 生レスポンスボディ (UTF-8)
     , authUserId :: !(Maybe Text)
       -- ^ サーバが返却した @X-TamaTsuzura-User-Id@ ヘッダ値 (未付与時は 'Nothing')
+    , etag       :: !(Maybe Text)
+      -- ^ サーバが返却した @ETag@ ヘッダ値 (未付与時は 'Nothing')
     } deriving (Eq)
 
--- | @X-TamaTsuzura-User-Id@ ヘッダなしの標準 'HttpResponse' を構築する。
+-- | @X-TamaTsuzura-User-Id@ / @ETag@ ヘッダなしの標準 'HttpResponse' を構築する。
 mkHttpResponse :: Int -> ByteString -> HttpResponse
 mkHttpResponse code rawBody = HttpResponse
     { statusCode = code
     , body       = rawBody
     , authUserId = Nothing
+    , etag       = Nothing
     }
+
+-- | 条件付き GET で送信する @If-None-Match@ ヘッダ名。
+ifNoneMatchHeaderName :: Text
+ifNoneMatchHeaderName = "If-None-Match"
+
+-- | 既存 'HttpRequest' に @If-None-Match@ ヘッダを付与する。
+withIfNoneMatchHeader :: Text -> HttpRequest -> HttpRequest
+withIfNoneMatchHeader etagVal req =
+    let withoutOld :: [(Text, Text)]
+        withoutOld = filter (\ (k, _) -> Txt.toLower k /= "if-none-match") req.headers
+    in  req { headers = withoutOld <> [(ifNoneMatchHeaderName, etagVal)] }
+
+-- | 条件付き GET (@If-None-Match@) の結果を表す抽象型。
+data ConditionalResponse a
+    = ConditionalModified !a !(Maybe Text)
+      -- ^ @200 OK@ 等で最新データを受信した (解析済み DTO, サーバ返却 @ETag@)
+    | ConditionalNotModified
+      -- ^ @304 Not Modified@ でクライアント側保持データの最新性が確認された
+    deriving (Eq)
 
 -- | HTTP 通信を実行する差し替え可能なトランスポート抽象。
 -- 本番 (Wasm) では 'browserFetchTransport' を使用し、自動テストではモックや WAI 接続を注入する。
@@ -449,14 +501,61 @@ browserFetchTransport :: HttpTransport
 browserFetchTransport = HttpTransport $ \ req -> do
     rawRes <- fetchRaw req.url (toText req.method) req.headers req.body
     pure $ case rawRes of
-        RawFetchOk code mAuthUid bytes -> Right HttpResponse
+        RawFetchOk code mAuthUid mEtag bytes -> Right HttpResponse
             { statusCode = code
             , body       = bytes
             , authUserId = mAuthUid
+            , etag       = mEtag
             }
         RawFetchFailed msg -> Left msg
 
--- | ベース URL・トランスポート・期待ユーザー ID を束ねた API クライアントハンドル。
+-- | ユーザー分離・有界インメモリ ETag キャッシュの最大エントリ件数 (32-bit Wasm メモリ保護)。
+maxEtagCacheEntries :: Int
+maxEtagCacheEntries = 32
+
+-- | 単一レスポンス本文を ETag キャッシュに格納する上限バイト数 (512 KiB)。
+-- 巨大文書 (数 MiB) はキャッシュせず、通常の一覧・bootstrap・中規模文書のみ条件付き GET 化する。
+maxEtagCacheEntryBytes :: Int
+maxEtagCacheEntryBytes = 512 * 1024
+
+-- | ETag キャッシュ全体の総保持バイト数上限 (4 MiB)。
+maxEtagCacheTotalBytes :: Int
+maxEtagCacheTotalBytes = 4 * 1024 * 1024
+
+data EtagCacheEntry = EtagCacheEntry
+    { etagValue   :: !Text
+    , bodyBytes   :: !ByteString
+    , authUserId  :: !(Maybe Text)
+    , lastUsedSeq :: !Int
+    }
+
+data EtagCacheState = EtagCacheState
+    { entries    :: !(Map (UserId, Text) EtagCacheEntry)
+    , totalBytes :: !Int
+    , accessSeq  :: !Int
+    }
+
+emptyEtagCacheState :: EtagCacheState
+emptyEtagCacheState = EtagCacheState
+    { entries    = Map.empty
+    , totalBytes = 0
+    , accessSeq  = 0
+    }
+
+-- | ユーザー分離・LRU 有界のインメモリ ETag レスポンスキャッシュ (M77 RF-API-04)。
+-- @Cache-Control: no-store@ によりブラウザ HTTP キャッシュが保持しない認証済み GET 応答の
+-- @ETag@ と生ボディをメモリ内に安全保持し、@If-None-Match@ → @304 Not Modified@ による転送量削減を実現する。
+newtype EtagCache = EtagCache (IORef EtagCacheState)
+
+-- | 空の有界インメモリ 'EtagCache' を生成する。
+newEtagCache :: IO EtagCache
+newEtagCache = EtagCache <$> newIORef emptyEtagCacheState
+
+-- | 'EtagCache' の全エントリを即時破棄する (ログアウト・セッション失効・アカウント切替時)。
+clearEtagCache :: EtagCache -> IO ()
+clearEtagCache (EtagCache ref) = writeIORef ref emptyEtagCacheState
+
+-- | ベース URL・トランスポート・期待ユーザー ID・任意 ETag キャッシュを束ねた API クライアントハンドル。
 data ApiClient = ApiClient
     { baseUrl        :: !ApiBaseUrl
       -- ^ API 接続先ベース URL
@@ -464,19 +563,36 @@ data ApiClient = ApiClient
       -- ^ HTTP 送信トランスポート
     , expectedUserId :: !(Maybe UserId)
       -- ^ 認証済み API 応答の @X-TamaTsuzura-User-Id@ 照合対象ユーザー ID ('Nothing' の場合は照合しない)
+    , etagCache      :: !(Maybe EtagCache)
+      -- ^ 認証済み GET 用の任意インメモリ有界 ETag キャッシュ ('Nothing' の場合は条件付き GET 自動付与を行わない)
     }
 
--- | ブラウザ Fetch トランスポートを用いる標準の 'ApiClient' を構築する。
+-- | ブラウザ Fetch トランスポートを用いる標準の 'ApiClient' を構築する (純粋生成・ETag キャッシュなし)。
 defaultApiClient :: ApiBaseUrl -> ApiClient
 defaultApiClient base = ApiClient
     { baseUrl        = base
     , transport      = browserFetchTransport
     , expectedUserId = Nothing
+    , etagCache      = Nothing
     }
+
+-- | ブラウザ Fetch トランスポートと有界インメモリ 'EtagCache' を備えた本番用 'ApiClient' を構築する。
+defaultApiClientWithEtagCache :: ApiBaseUrl -> IO ApiClient
+defaultApiClientWithEtagCache base = do
+    cache <- newEtagCache
+    pure (withEtagCache cache (defaultApiClient base))
 
 -- | 既存の 'ApiClient' へ認証済み応答の期待ユーザー ID 照合を設定したハンドルを返す。
 withExpectedUserId :: Maybe UserId -> ApiClient -> ApiClient
 withExpectedUserId mUid client = client { expectedUserId = mUid }
+
+-- | 既存の 'ApiClient' へ有界インメモリ 'EtagCache' を装着したハンドルを返す。
+withEtagCache :: EtagCache -> ApiClient -> ApiClient
+withEtagCache cache client = client { etagCache = Just cache }
+
+-- | 'ApiClient' に装着された 'EtagCache' を全消去する (未装着時は無操作)。
+clearApiClientEtagCache :: ApiClient -> IO ()
+clearApiClientEtagCache client = maybe (pure ()) clearEtagCache client.etagCache
 
 -- | API クライアント呼び出しで発生しうる失敗理由。
 data ApiClientError
@@ -796,6 +912,58 @@ buildUpsertUserCursorPositionsRequest ::
 buildUpsertUserCursorPositionsRequest base csrf req = HttpRequest
     { method  = MethodPut
     , url     = endpointUrl base "/api/auth/preferences/cursors"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody req)
+    }
+
+-- | @GET /api/workspace/bootstrap@ の統合ブートストラップリクエストを構築する (M77 RF-API-04)。
+buildWorkspaceBootstrapRequest ::
+       ApiBaseUrl
+    -> Set BootstrapSection
+    -> Maybe DocumentStatusFilter
+    -> Maybe ListLimit
+    -> HttpRequest
+buildWorkspaceBootstrapRequest base sections mStatus mLimit =
+    let includePair :: [(Text, Text)]
+        includePair
+            | sections == allBootstrapSections || Set.null sections = []
+            | otherwise =
+                [("include", Txt.intercalate "," (map toText (Set.toAscList sections)))]
+
+        statusPair :: [(Text, Text)]
+        statusPair = case mStatus of
+            Just st | st /= StatusActive -> [("status", toText st)]
+            _                            -> []
+
+        limitPair :: [(Text, Text)]
+        limitPair = case mLimit of
+            Just lim | lim /= defaultListLimitValue -> [("limit", toText lim)]
+            _                                       -> []
+
+        pairs :: [(Text, Text)]
+        pairs = includePair <> statusPair <> limitPair
+
+        qs :: Text
+        qs = case pairs of
+            [] -> ""
+            ps -> "?" <> Txt.intercalate "&"
+                (map (\ (k, v) -> percentEncodeQueryComponent k <> "=" <> percentEncodeQueryComponent v) ps)
+    in  HttpRequest
+            { method  = MethodGet
+            , url     = endpointUrl base ("/api/workspace/bootstrap" <> qs)
+            , headers = acceptJsonHeaders
+            , body    = Nothing
+            }
+
+-- | @POST /api/documents/batch-fetch@ の一括文書取得リクエストを CSRF ヘッダ付きで構築する (M77 RF-API-04)。
+buildBatchFetchDocumentsRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> BatchFetchDocumentsRequest
+    -> HttpRequest
+buildBatchFetchDocumentsRequest base csrf req = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/documents/batch-fetch"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
     }
@@ -1289,6 +1457,21 @@ parseNoContentResponse res
     | res.statusCode == 204 = Right ()
     | otherwise             = Left (classifyErrorResponse res)
 
+-- | 条件付き GET レスポンス (@expectedStatus@ または @304 Not Modified@) を解析する。
+parseConditionalJsonResponse ::
+       FromJSON a
+    => Int
+    -> HttpResponse
+    -> Either ApiClientError (ConditionalResponse a)
+parseConditionalJsonResponse expectedStatus res
+    | res.statusCode == 304 = Right ConditionalNotModified
+    | res.statusCode == expectedStatus =
+        case Aeson.eitherDecodeStrict' res.body of
+            Left errMsg -> Left (ClientDecodeError (Txt.pack errMsg))
+            Right val   -> Right (ConditionalModified val res.etag)
+    | otherwise =
+        Left (classifyErrorResponse res)
+
 -- | 新規ユーザー登録 (@POST /api/auth/register@) を実行する。
 registerUser :: ApiClient -> RegisterRequest -> IO (Either ApiClientError AuthSessionResponse)
 registerUser client req =
@@ -1750,27 +1933,197 @@ unlockPublicSharedDocument client token req =
         (buildUnlockPublicSharedDocumentRequest client.baseUrl token req)
         (parseJsonResponse 200)
 
+-- | ワークスペース統合ブートストラップ (@GET /api/workspace/bootstrap@) を実行する (M77 RF-API-04)。
+fetchWorkspaceBootstrap ::
+       ApiClient
+    -> Set BootstrapSection
+    -> Maybe DocumentStatusFilter
+    -> Maybe ListLimit
+    -> IO (Either ApiClientError WorkspaceBootstrapResponse)
+fetchWorkspaceBootstrap client sections mStatus mLimit =
+    executeRequest
+        client
+        (buildWorkspaceBootstrapRequest client.baseUrl sections mStatus mLimit)
+        (parseJsonResponse 200)
+
+-- | 指定文書 ID 群を一括取得 (@POST /api/documents/batch-fetch@) する (M77 RF-API-04)。
+batchFetchDocuments ::
+       ApiClient
+    -> CsrfToken
+    -> [DocumentId]
+    -> IO (Either ApiClientError BatchFetchDocumentsResponse)
+batchFetchDocuments client csrf docIds =
+    case validateBatchFetchDocumentsRequest BatchFetchDocumentsRequest { documentIds = docIds } of
+        Left vErr -> pure (Left (ClientValidationError vErr))
+        Right req -> executeRequest
+            client
+            (buildBatchFetchDocumentsRequest client.baseUrl csrf req)
+            (parseJsonResponse 200)
+
 executeRequest ::
        ApiClient
     -> HttpRequest
     -> (HttpResponse -> Either ApiClientError a)
     -> IO (Either ApiClientError a)
 executeRequest client httpReq parser = do
-    eRaw <- client.transport.sendRequest httpReq
-    pure $ case eRaw of
-        Left netErr -> Left (ClientNetworkError netErr)
-        Right res   -> case checkResponseAuthOwner client.expectedUserId res of
-            Left mismatchErr -> Left mismatchErr
-            Right ()         -> parser res
+    let hasExplicitIfNoneMatch :: Bool
+        hasExplicitIfNoneMatch =
+            any (\ (k, _) -> Txt.toLower k == "if-none-match") httpReq.headers
+
+        isReadOnlyPost :: Bool
+        isReadOnlyPost =
+            httpReq.method == MethodPost
+                && "/api/documents/batch-fetch" `Txt.isSuffixOf` httpReq.url
+    case (httpReq.method, client.etagCache, client.expectedUserId) of
+        (MethodGet, Just cache, Just uid) | not hasExplicitIfNoneMatch -> do
+            mCached <- lookupEtagCache cache uid httpReq.url
+            let outgoingReq :: HttpRequest
+                outgoingReq = maybe httpReq (\ entry -> withIfNoneMatchHeader entry.etagValue httpReq) mCached
+            eRaw <- client.transport.sendRequest outgoingReq
+            case eRaw of
+                Left netErr -> pure (Left (ClientNetworkError netErr))
+                Right res -> case checkResponseAuthOwner client.expectedUserId res of
+                    Left mismatchErr -> do
+                        clearEtagCache cache
+                        pure (Left mismatchErr)
+                    Right () ->
+                        case (res.statusCode, mCached) of
+                            (304, Just cached) -> do
+                                let refreshedEtag :: Text
+                                    refreshedEtag = fromMaybe cached.etagValue res.etag
+                                touchEtagCache cache uid httpReq.url refreshedEtag
+                                let synthRes :: HttpResponse
+                                    synthRes = HttpResponse
+                                        { statusCode = 200
+                                        , body       = cached.bodyBytes
+                                        , authUserId = res.authUserId <|> cached.authUserId
+                                        , etag       = Just refreshedEtag
+                                        }
+                                pure (parser synthRes)
+                            (200, _) -> do
+                                case res.etag of
+                                    Just newEtag | BS.length res.body <= maxEtagCacheEntryBytes ->
+                                        storeEtagCache cache uid httpReq.url newEtag res.body res.authUserId
+                                    _ ->
+                                        deleteEtagCacheEntry cache uid httpReq.url
+                                pure (parser res)
+                            (401, _) -> do
+                                clearEtagCache cache
+                                pure (parser res)
+                            (sc, _) | sc == 404 || sc == 403 -> do
+                                deleteEtagCacheEntry cache uid httpReq.url
+                                pure (parser res)
+                            _ ->
+                                pure (parser res)
+        _ -> do
+            eRaw <- client.transport.sendRequest httpReq
+            when (httpReq.method /= MethodGet && not isReadOnlyPost) $
+                maybe (pure ()) clearEtagCache client.etagCache
+            case eRaw of
+                Left netErr -> pure (Left (ClientNetworkError netErr))
+                Right res -> case checkResponseAuthOwner client.expectedUserId res of
+                    Left mismatchErr -> do
+                        maybe (pure ()) clearEtagCache client.etagCache
+                        pure (Left mismatchErr)
+                    Right () -> do
+                        when (res.statusCode == 401) $
+                            maybe (pure ()) clearEtagCache client.etagCache
+                        pure (parser res)
   where
     checkResponseAuthOwner :: Maybe UserId -> HttpResponse -> Either ApiClientError ()
     checkResponseAuthOwner (Just expectedUid) res
-        | res.statusCode >= 200 && res.statusCode < 300 =
+        | (res.statusCode >= 200 && res.statusCode < 300) || res.statusCode == 304 =
             case fmap Txt.strip res.authUserId of
                 Just actualUid | not (Txt.null actualUid) && actualUid /= toText expectedUid ->
                     Left (ClientAuthMismatch actualUid)
                 _ -> Right ()
     checkResponseAuthOwner _ _ = Right ()
+
+lookupEtagCache :: EtagCache -> UserId -> Text -> IO (Maybe EtagCacheEntry)
+lookupEtagCache (EtagCache ref) uid url = do
+    st <- readIORef ref
+    pure (Map.lookup (uid, url) st.entries)
+
+touchEtagCache :: EtagCache -> UserId -> Text -> Text -> IO ()
+touchEtagCache (EtagCache ref) uid url refreshedEtag =
+    atomicModifyIORef' ref $ \ st ->
+        let nextSeq :: Int
+            nextSeq = st.accessSeq + 1
+
+            updateEntry :: EtagCacheEntry -> EtagCacheEntry
+            updateEntry e = e { etagValue = refreshedEtag, lastUsedSeq = nextSeq }
+        in  ( st
+                { entries   = Map.adjust updateEntry (uid, url) st.entries
+                , accessSeq = nextSeq
+                }
+            , ()
+            )
+
+deleteEtagCacheEntry :: EtagCache -> UserId -> Text -> IO ()
+deleteEtagCacheEntry (EtagCache ref) uid url =
+    atomicModifyIORef' ref $ \ st ->
+        case Map.lookup (uid, url) st.entries of
+            Nothing -> (st, ())
+            Just old ->
+                ( st
+                    { entries    = Map.delete (uid, url) st.entries
+                    , totalBytes = max 0 (st.totalBytes - BS.length old.bodyBytes)
+                    }
+                , ()
+                )
+
+storeEtagCache :: EtagCache -> UserId -> Text -> Text -> ByteString -> Maybe Text -> IO ()
+storeEtagCache (EtagCache ref) uid url newEtag bodyBs mAuthUid =
+    atomicModifyIORef' ref $ \ st ->
+        let nextSeq :: Int
+            nextSeq = st.accessSeq + 1
+
+            oldBytes :: Int
+            oldBytes = maybe 0 (BS.length . (.bodyBytes)) (Map.lookup (uid, url) st.entries)
+
+            newEntry :: EtagCacheEntry
+            newEntry = EtagCacheEntry
+                { etagValue   = newEtag
+                , bodyBytes   = bodyBs
+                , authUserId  = mAuthUid
+                , lastUsedSeq = nextSeq
+                }
+
+            inserted :: EtagCacheState
+            inserted = EtagCacheState
+                { entries    = Map.insert (uid, url) newEntry st.entries
+                , totalBytes = max 0 (st.totalBytes - oldBytes) + BS.length bodyBs
+                , accessSeq  = nextSeq
+                }
+        in  (evictEtagCache inserted, ())
+
+evictEtagCache :: EtagCacheState -> EtagCacheState
+evictEtagCache st
+    | Map.size st.entries <= maxEtagCacheEntries && st.totalBytes <= maxEtagCacheTotalBytes =
+        st
+    | otherwise =
+        case oldestEntry st.entries of
+            Nothing -> st { totalBytes = 0 }
+            Just (victimKey, victimEntry) ->
+                let nextState :: EtagCacheState
+                    nextState = st
+                        { entries    = Map.delete victimKey st.entries
+                        , totalBytes = max 0 (st.totalBytes - BS.length victimEntry.bodyBytes)
+                        }
+                in  evictEtagCache nextState
+  where
+    oldestEntry :: Map (UserId, Text) EtagCacheEntry -> Maybe ((UserId, Text), EtagCacheEntry)
+    oldestEntry = Map.foldlWithKey' pickOlder Nothing
+
+    pickOlder ::
+           Maybe ((UserId, Text), EtagCacheEntry)
+        -> (UserId, Text)
+        -> EtagCacheEntry
+        -> Maybe ((UserId, Text), EtagCacheEntry)
+    pickOlder Nothing k e = Just (k, e)
+    pickOlder best@(Just (_, prev)) k e
+        | e.lastUsedSeq < prev.lastUsedSeq = Just (k, e)
+        | otherwise                        = best
 
 classifyErrorResponse :: HttpResponse -> ApiClientError
 classifyErrorResponse res
@@ -1818,4 +2171,5 @@ encodeJsonBody = LazyBS.toStrict . Aeson.encode
 #ifndef WASM
 deriving instance Show HttpRequest
 deriving instance Show HttpResponse
+deriving instance Show a => Show (ConditionalResponse a)
 #endif

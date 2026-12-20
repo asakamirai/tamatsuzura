@@ -15,6 +15,7 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleBulkExportStreamStarted
     , handleBulkExportPageLoaded
     , handleBulkExportDocLoaded
+    , handleBulkExportBatchLoaded
     , handleBulkExportDocRevisionsLoaded
     , handleBulkExportDocRevisionDetailLoaded
     , handleBulkExportDocAppended
@@ -29,6 +30,7 @@ module TamaTsuzura.Client.Update.BackupExport
     , handleZipExportPageLoaded
     , handleZipExportStreamStarted
     , handleZipExportDocLoaded
+    , handleZipExportBatchLoaded
     , handleZipExportDocAppended
     , handleOfflineZipExportLoaded
     , handleOfflineZipExportStreamStarted
@@ -96,6 +98,7 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
+    , batchFetchDocuments
     , createDocument
     , getDocument
     , getDocumentRevision
@@ -109,6 +112,7 @@ import           TamaTsuzura.Client.BackupZip
     , BackupRestoreConflictPolicy(..)
     , BackupRestorePlan(..)
     , ParsedZipArchive(..)
+    , ZipEntrySpec
     , ZipExportScope(..)
     , ZipImportCandidate(..)
     , ZipImportPlan(..)
@@ -183,6 +187,8 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
+    , ApiErrorCode(..)
+    , BatchFetchDocumentsResponse(..)
     , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
@@ -333,10 +339,11 @@ handleRequestBulkExport env = do
                         }
                 modify $ \ s -> s
                     { bulkExport = s.bulkExport
-                        { isBulkExporting    = True
-                        , bulkExportSeq      = nextExportSeq
-                        , bulkExportProgress = Just (0, 0)
-                        , bulkExportOptions  = (incTrashed, incRevs)
+                        { isBulkExporting           = True
+                        , bulkExportSeq             = nextExportSeq
+                        , bulkExportProgress        = Just (0, 0)
+                        , bulkExportOptions         = (incTrashed, incRevs)
+                        , bulkBatchFetchUnsupported = False
                         }
                     , lastError          = Nothing
                     , statusNotice       = Nothing
@@ -350,10 +357,11 @@ handleRequestBulkExport env = do
                     nextExportSeq = st.bulkExport.bulkExportSeq + 1
                 modify $ \ s -> s
                     { bulkExport = s.bulkExport
-                        { isBulkExporting    = True
-                        , bulkExportSeq      = nextExportSeq
-                        , bulkExportProgress = Just (0, 0)
-                        , bulkExportOptions  = (incTrashed, False)
+                        { isBulkExporting           = True
+                        , bulkExportSeq             = nextExportSeq
+                        , bulkExportProgress        = Just (0, 0)
+                        , bulkExportOptions         = (incTrashed, False)
+                        , bulkBatchFetchUnsupported = False
                         }
                     , lastError          = Nothing
                     , statusNotice       = Nothing
@@ -621,6 +629,94 @@ handleBulkExportDocLoaded env seqNo exportSeq handle doneCnt totalCnt remaining 
                             Nothing -> doc
                     appendOrFetchBulkExportRevisions env seqNo exportSeq handle doneCnt totalCnt remaining localOnlyPending effectiveDoc
 
+-- | 'BulkExportBatchLoaded' アクションを処理する: 一括エクスポート用の複数文書一括取得結果 (M77 RF-API-04)。
+-- 取得できた文書を逐次ストリームへ追記し、@missing_ids@ は安全にスキップ、@truncated_ids@ は次チャンクへ再投入する。
+-- 旧サーバ (404) のみ単一 @GET /api/documents/{id}@ へ自動フォールバックする。
+handleBulkExportBatchLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> [DocumentSummary]
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either ApiClientError BatchFetchDocumentsResponse
+    -> Effect () () ClientState ClientAction
+handleBulkExportBatchLoaded env seqNo exportSeq handle doneCnt totalCnt batchTargets afterBatch localOnlyPending eBatch =
+    guardAuthResponse env seqNo eBatch $ do
+        st <- get
+        if not (st.bulkExport.isBulkExporting && st.bulkExport.bulkExportSeq == exportSeq)
+            then io_ (env.fileTransfer.abortBulkExport handle)
+            else case eBatch of
+                Left apiErr
+                    | isBatchFetchNotFoundError apiErr
+                    , firstSum : restTargets <- batchTargets -> do
+                        modify $ \ s -> s
+                            { bulkExport = s.bulkExport
+                                { bulkBatchFetchUnsupported = True
+                                }
+                            }
+                        withAuthedApi env $ \ api ->
+                            BackupZipAct . BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt (restTargets <> afterBatch) localOnlyPending
+                                <$> getDocument api firstSum.id
+                    | otherwise -> do
+                        modify $ \ s -> s
+                            { bulkExport = s.bulkExport
+                                { isBulkExporting    = False
+                                , bulkExportProgress = Nothing
+                                , bulkExportHandle   = Nothing
+                                , bulkExportOptions  = (False, False)
+                                }
+                            , lastError          = Just (formatApiClientError env.messages apiErr)
+                            }
+                        io_ (env.fileTransfer.abortBulkExport handle)
+                Right batchRes -> do
+                    let truncatedSet :: Set DocumentId
+                        truncatedSet = Set.fromList batchRes.truncatedIds
+
+                        missingSet :: Set DocumentId
+                        missingSet = Set.fromList batchRes.missingIds
+
+                        truncatedSummaries :: [DocumentSummary]
+                        truncatedSummaries = filter (\ sm -> Set.member sm.id truncatedSet) batchTargets
+
+                        missingCount :: Int
+                        missingCount = length (filter (\ sm -> Set.member sm.id missingSet) batchTargets)
+                    case (batchRes.documents, truncatedSummaries) of
+                        ([], firstTrunc : restTrunc) ->
+                            -- 万一サーバ側で 0 件返却＋切り詰めが発生しても単一取得へフォールバックして進捗を保証する
+                            withAuthedApi env $ \ api ->
+                                BackupZipAct . BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt (restTrunc <> afterBatch) localOnlyPending
+                                    <$> getDocument api firstTrunc.id
+                        _ -> do
+                            let uidMay :: Maybe UserId
+                                uidMay = currentUserId st
+
+                                effectiveDocs :: [Document]
+                                effectiveDocs = map (overlayOwnedPending uidMay st.pendingSaves) batchRes.documents
+
+                                nextDoneCnt :: Int
+                                nextDoneCnt = doneCnt + length effectiveDocs
+
+                                nextTotalCnt :: Int
+                                nextTotalCnt = max nextDoneCnt (totalCnt - missingCount)
+
+                                nextRemaining :: [DocumentSummary]
+                                nextRemaining = truncatedSummaries <> afterBatch
+                            io $ do
+                                eAppended <- appendBatchDocs handle effectiveDocs
+                                pure (BackupZipAct (BulkExportDocAppended seqNo exportSeq handle nextDoneCnt nextTotalCnt nextRemaining localOnlyPending eAppended))
+  where
+    appendBatchDocs :: Int -> [Document] -> IO (Either Text ())
+    appendBatchDocs _ [] = pure (Right ())
+    appendBatchDocs h (d : ds) = do
+        eRes <- env.fileTransfer.appendBulkExportDocWithRevisions h d Nothing
+        case eRes of
+            Left err -> pure (Left err)
+            Right () -> appendBatchDocs h ds
+
 -- | 'BulkExportDocRevisionsLoaded' アクションを処理する: 完全 JSON バックアップ用の単一文書リビジョン一覧取得結果 (M68 Phase 2)
 handleBulkExportDocRevisionsLoaded ::
        ClientEnv
@@ -851,10 +947,11 @@ handleRequestZipExport env = do
                     firstQuery = buildZipListQuery effectiveScope st.filterState defaultListOffsetValue
                 modify $ \ s -> s
                     { backupZip    = s.backupZip
-                        { isZipExporting    = True
-                        , zipExportSeq      = nextZipSeq
-                        , zipExportProgress = Just (0, 0)
-                        , zipExportError    = Nothing
+                        { isZipExporting           = True
+                        , zipExportSeq             = nextZipSeq
+                        , zipExportProgress        = Just (0, 0)
+                        , zipExportError           = Nothing
+                        , zipBatchFetchUnsupported = False
                         }
                     , lastError    = Nothing
                     , statusNotice = Nothing
@@ -868,10 +965,11 @@ handleRequestZipExport env = do
                     trimmedQuery = Txt.strip st.filterState.searchInput
                 modify $ \ s -> s
                     { backupZip    = s.backupZip
-                        { isZipExporting    = True
-                        , zipExportSeq      = nextZipSeq
-                        , zipExportProgress = Just (0, 0)
-                        , zipExportError    = Nothing
+                        { isZipExporting           = True
+                        , zipExportSeq             = nextZipSeq
+                        , zipExportProgress        = Just (0, 0)
+                        , zipExportError           = Nothing
+                        , zipBatchFetchUnsupported = False
                         }
                     , lastError    = Nothing
                     , statusNotice = Nothing
@@ -1007,6 +1105,93 @@ handleZipExportDocLoaded env seqNo zipSeq handle doneCnt totalCnt usedPaths rema
 
                         (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
                     io (BackupZipAct . ZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed remaining localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
+
+-- | 'ZipExportBatchLoaded' アクションを処理する: ZIP 出力用の複数文書一括取得結果 (M77 RF-API-04)。
+handleZipExportBatchLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Int
+    -> Set Text
+    -> [DocumentSummary]
+    -> [DocumentSummary]
+    -> [PendingSyncSave]
+    -> Either ApiClientError BatchFetchDocumentsResponse
+    -> Effect () () ClientState ClientAction
+handleZipExportBatchLoaded env seqNo zipSeq handle doneCnt totalCnt usedPaths batchTargets afterBatch localOnlyPending eBatch =
+    guardAuthResponse env seqNo eBatch $ do
+        st <- get
+        if not (st.backupZip.isZipExporting && st.backupZip.zipExportSeq == zipSeq)
+            then io_ (env.fileTransfer.abortZipExport handle)
+            else case eBatch of
+                Left apiErr
+                    | isBatchFetchNotFoundError apiErr
+                    , firstSum : restTargets <- batchTargets -> do
+                        modify $ \ s -> s
+                            { backupZip = s.backupZip
+                                { zipBatchFetchUnsupported = True
+                                }
+                            }
+                        withAuthedApi env $ \ api ->
+                            BackupZipAct . ZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths (restTargets <> afterBatch) localOnlyPending
+                                <$> getDocument api firstSum.id
+                    | otherwise -> do
+                        modify $ \ s -> s
+                            { backupZip = s.backupZip
+                                { isZipExporting    = False
+                                , zipExportProgress = Nothing
+                                , zipExportHandle   = Nothing
+                                , zipExportError    = Just (formatApiClientError env.messages apiErr)
+                                }
+                            }
+                        io_ (env.fileTransfer.abortZipExport handle)
+                Right batchRes -> do
+                    let truncatedSet :: Set DocumentId
+                        truncatedSet = Set.fromList batchRes.truncatedIds
+
+                        missingSet :: Set DocumentId
+                        missingSet = Set.fromList batchRes.missingIds
+
+                        truncatedSummaries :: [DocumentSummary]
+                        truncatedSummaries = filter (\ sm -> Set.member sm.id truncatedSet) batchTargets
+
+                        missingCount :: Int
+                        missingCount = length (filter (\ sm -> Set.member sm.id missingSet) batchTargets)
+                    case (batchRes.documents, truncatedSummaries) of
+                        ([], firstTrunc : restTrunc) ->
+                            withAuthedApi env $ \ api ->
+                                BackupZipAct . ZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths (restTrunc <> afterBatch) localOnlyPending
+                                    <$> getDocument api firstTrunc.id
+                        _ -> do
+                            let uidMay :: Maybe UserId
+                                uidMay = currentUserId st
+
+                                effectiveDocs :: [Document]
+                                effectiveDocs = map (overlayOwnedPending uidMay st.pendingSaves) batchRes.documents
+
+                                nextDoneCnt :: Int
+                                nextDoneCnt = doneCnt + length effectiveDocs
+
+                                nextTotalCnt :: Int
+                                nextTotalCnt = max nextDoneCnt (totalCnt - missingCount)
+
+                                nextRemaining :: [DocumentSummary]
+                                nextRemaining = truncatedSummaries <> afterBatch
+
+                                (entrySpecs, nextUsed) = prepareZipBatchEntries usedPaths effectiveDocs
+                            io $ do
+                                eAppended <- appendZipEntries handle entrySpecs
+                                pure (BackupZipAct (ZipExportDocAppended seqNo zipSeq handle nextDoneCnt nextTotalCnt nextUsed nextRemaining localOnlyPending eAppended))
+  where
+    appendZipEntries :: Int -> [ZipEntrySpec] -> IO (Either Text ())
+    appendZipEntries _ [] = pure (Right ())
+    appendZipEntries h (spec : specs) = do
+        eRes <- env.fileTransfer.appendZipExportEntry h spec
+        case eRes of
+            Left err -> pure (Left err)
+            Right () -> appendZipEntries h specs
 
 -- | 'ZipExportDocAppended' アクションを処理する: ZIP 出力用の単一エントリ追記結果
 handleZipExportDocAppended ::
@@ -2836,6 +3021,57 @@ stepBulkExportRevisionDetail env seqNo exportSeq handle doneCnt totalCnt effecti
         BackupZipAct . BulkExportDocRevisionDetailLoaded seqNo exportSeq handle doneCnt totalCnt effectiveDoc remaining localOnlyPending accDetails restRevNums
             <$> getDocumentRevision api effectiveDoc.id revNum
 
+-- | オンライン一括エクスポート (@POST /api/documents/batch-fetch@) で 1 リクエストにまとめる最大文書件数。
+-- サーバ上限 (50 件) と 32-bit Wasm のピークメモリ負荷のバランスを取り 25 件とする (M77 RF-API-04)。
+exportBatchFetchChunkSize :: Int
+exportBatchFetchChunkSize = 25
+
+isBatchFetchNotFoundError :: ApiClientError -> Bool
+isBatchFetchNotFoundError (ClientApiError 404 _)                             = True
+isBatchFetchNotFoundError (ClientApiError _ ApiError { code = ErrNotFound }) = True
+isBatchFetchNotFoundError (ClientHttpError 404 _)                            = True
+isBatchFetchNotFoundError _                                                  = False
+
+overlayOwnedPending :: Maybe UserId -> Map DocumentId PendingSyncSave -> Document -> Document
+overlayOwnedPending uidMay pendingMap doc =
+    case uidMay >>= \ uid -> findOwnedPendingSave uid doc.id pendingMap of
+        Just ps -> overlayPendingSaveOnDocument ps doc
+        Nothing -> doc
+
+prepareZipBatchEntries :: Set Text -> [Document] -> ([ZipEntrySpec], Set Text)
+prepareZipBatchEntries initialUsed = go initialUsed []
+  where
+    go :: Set Text -> [ZipEntrySpec] -> [Document] -> ([ZipEntrySpec], Set Text)
+    go used acc [] = (reverse acc, used)
+    go used acc (d : ds) =
+        let (spec, nextUsed) = prepareZipEntry used d
+        in  go nextUsed (spec : acc) ds
+
+takeUncachedExportBatch ::
+       Bool
+    -> Maybe UserId
+    -> Map DocumentId CachedDocument
+    -> Int
+    -> [DocumentSummary]
+    -> ([DocumentSummary], [DocumentSummary])
+takeUncachedExportBatch checkOwner uidMay cachedDocs maxCount = go maxCount []
+  where
+    go :: Int -> [DocumentSummary] -> [DocumentSummary] -> ([DocumentSummary], [DocumentSummary])
+    go 0 acc rest = (reverse acc, rest)
+    go _ acc []   = (reverse acc, [])
+    go n acc (sm : rest)
+        | isCacheFresh sm = (reverse acc, sm : rest)
+        | otherwise       = go (n - 1) (sm : acc) rest
+
+    isCacheFresh :: DocumentSummary -> Bool
+    isCacheFresh sm = case Map.lookup sm.id cachedDocs of
+        Just cd ->
+            (not checkOwner || Just cd.ownerId == uidMay)
+                && cd.document.revision == sm.revision
+                && cd.document.updatedAt == sm.updatedAt
+                && cd.document.deletedAt == sm.deletedAt
+        Nothing -> False
+
 stepBulkExportBodyFetch ::
        ClientEnv
     -> Int
@@ -2879,7 +3115,16 @@ stepBulkExportBodyFetch env seqNo exportSeq handle doneCnt totalCnt remaining lo
                                 effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
                             in  appendOrFetchBulkExportRevisions env seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending effectiveDoc
                     _ ->
-                        withAuthedApi env (\ api -> BackupZipAct . BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument api summary.id)
+                        let (_, incRevs) = st.bulkExport.bulkExportOptions
+                        in  case (not incRevs && not st.bulkExport.bulkBatchFetchUnsupported, currentAuthSession st) of
+                                (True, Just session) ->
+                                    let (batchTargets, afterBatch) =
+                                            takeUncachedExportBatch False uidMay st.cachedDocuments exportBatchFetchChunkSize (summary : rest)
+                                    in  withAuthedApi env $ \ api ->
+                                            BackupZipAct . BulkExportBatchLoaded seqNo exportSeq handle doneCnt totalCnt batchTargets afterBatch localOnlyPending
+                                                <$> batchFetchDocuments api session.csrfToken (map (.id) batchTargets)
+                                _ ->
+                                    withAuthedApi env (\ api -> BackupZipAct . BulkExportDocLoaded seqNo exportSeq handle doneCnt totalCnt rest localOnlyPending <$> getDocument api summary.id)
   where
     appendPendingDocs :: Int -> [PendingSyncSave] -> IO (Either Text ())
     appendPendingDocs _ [] = pure (Right ())
@@ -3201,7 +3446,15 @@ stepZipExportBodyFetch env seqNo zipSeq handle doneCnt totalCnt usedPaths remain
                                 (entrySpec, nextUsed) = prepareZipEntry usedPaths effectiveDoc
                             in  io (BackupZipAct . ZipExportDocAppended seqNo zipSeq handle (doneCnt + 1) totalCnt nextUsed rest localOnlyPending <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
                     _ ->
-                        withAuthedApi env (\ api -> BackupZipAct . ZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths rest localOnlyPending <$> getDocument api summary.id)
+                        case (not st.backupZip.zipBatchFetchUnsupported, currentAuthSession st) of
+                            (True, Just session) ->
+                                let (batchTargets, afterBatch) =
+                                        takeUncachedExportBatch True uidMay st.cachedDocuments exportBatchFetchChunkSize (summary : rest)
+                                in  withAuthedApi env $ \ api ->
+                                        BackupZipAct . ZipExportBatchLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths batchTargets afterBatch localOnlyPending
+                                            <$> batchFetchDocuments api session.csrfToken (map (.id) batchTargets)
+                            _ ->
+                                withAuthedApi env (\ api -> BackupZipAct . ZipExportDocLoaded seqNo zipSeq handle doneCnt totalCnt usedPaths rest localOnlyPending <$> getDocument api summary.id)
 
 stepOfflineZipExport ::
        ClientEnv
@@ -3909,6 +4162,8 @@ handleBackupZipAction env action = case action of
         handleBulkExportPageLoaded env a1 a2 a3 a4
     BulkExportDocLoaded a1 a2 a3 a4 a5 a6 a7 a8 ->
         handleBulkExportDocLoaded env a1 a2 a3 a4 a5 a6 a7 a8
+    BulkExportBatchLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
+        handleBulkExportBatchLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9
     BulkExportDocAppended a1 a2 a3 a4 a5 a6 a7 a8 ->
         handleBulkExportDocAppended env a1 a2 a3 a4 a5 a6 a7 a8
     BulkExportStreamStarted a1 a2 a3 a4 a5 ->
@@ -3947,6 +4202,8 @@ handleBackupZipAction env action = case action of
         handleZipExportStreamStarted env a1 a2 a3 a4 a5 a6
     ZipExportDocLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
         handleZipExportDocLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9
+    ZipExportBatchLoaded a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 ->
+        handleZipExportBatchLoaded env a1 a2 a3 a4 a5 a6 a7 a8 a9 a10
     ZipExportDocAppended a1 a2 a3 a4 a5 a6 a7 a8 a9 ->
         handleZipExportDocAppended env a1 a2 a3 a4 a5 a6 a7 a8 a9
     OfflineZipExportLoaded a1 a2 a3 a4 a5 ->

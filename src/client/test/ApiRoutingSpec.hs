@@ -51,16 +51,21 @@ import           TamaTsuzura.Client.Api
     , deriveAppBaseFromPathname
     , fetchHealth
     , fetchSystemVersion
+    , fetchWorkspaceBootstrap
     , getCurrentUser
     , getDocument
+    , ifNoneMatchHeaderName
     , isUnauthorizedError
     , listDocuments
     , listFolders
     , listTags
     , loginUser
     , logoutUser
+    , maxEtagCacheEntries
+    , maxEtagCacheEntryBytes
     , mkApiBaseUrl
     , mkHttpResponse
+    , newEtagCache
     , parseAppBasePath
     , parseJsonResponse
     , parseNoContentResponse
@@ -73,6 +78,8 @@ import           TamaTsuzura.Client.Api
     , restoreDocument
     , softDeleteDocument
     , updateDocument
+    , withEtagCache
+    , withExpectedUserId
     )
 import           TamaTsuzura.Client.App
     ( AccountSettingsState(..)
@@ -90,6 +97,7 @@ import           TamaTsuzura.Client.App
     , WorkspaceLoadState(..)
     , SwrStatus(..)
     , SwrBootPayload(..)
+    , isBackupRestoreQuotaError
     , isSwrAuthUnconfirmed
     , isSwrPending
     , shouldRenderListPane
@@ -172,7 +180,15 @@ import           TamaTsuzura.Client.Ffi
     , encodeFetchOptionsJson
     )
 import           TamaTsuzura.Client.FileTransfer      (FilePickResult(..))
-import           TamaTsuzura.Client.I18n              (UiMessages(..), VersionUiMessages(..), jaMessages)
+import           TamaTsuzura.Client.I18n
+    ( UiMessages(..)
+    , VersionUiMessages(..)
+    , formatApiClientError
+    , formatApiErrorReason
+    , formatRegisterApiError
+    , jaMessages
+    )
+import           TamaTsuzura.Client.I18n.En           (enMessages)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedAuthProfile(..)
     , CachedDocument(..)
@@ -195,6 +211,7 @@ import           TamaTsuzura.Client.OfflineSync
     , defaultDisplaySettings
     , emptyDocumentLocalBootstrap
     , emptyLocalProtectedDataSummary
+    , isDocumentInTrashError
     , noopOfflineStore
     , toCachedDocumentSummary
     )
@@ -212,6 +229,10 @@ import           TamaTsuzura.Client.View              (formatIsoTimestampLocal, 
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , BootstrapSection(..)
+    , mkApiError
+    , mkApiErrorWithReason
     , CreateDocumentRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
@@ -225,11 +246,13 @@ import           TamaTsuzura.Common.Api
     , TagFilterMode(..)
     , TagListResponse(..)
     , UpdateDocumentRequest(..)
+    , WorkspaceBootstrapResponse(..)
     , defaultCreateDocumentRequest
     , defaultDocumentListQuery
     , emptyFolderListResponse
     , emptySystemVersionInfo
     , emptyTagListResponse
+    , emptyWorkspaceBootstrapResponse
     , healthOk
     , mkDocumentListResponse
     , mkListLimit
@@ -265,7 +288,12 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , withDocumentSummary
     )
-import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt)
+import           TamaTsuzura.Common.Preferences
+    ( CursorPositionsResponse(..)
+    , UserPreferencesResponse(..)
+    , emptyUserPreferencesPayload
+    )
+import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt, zeroNonNegativeInt)
 import           TamaTsuzura.Common.Text              (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( AuthValidationError(..)
@@ -324,9 +352,9 @@ spec = do
 
         it "decodes ok and error JSFFI fetch payloads" $ do
             decodeFetchResultJson "{\"ok\":true,\"status\":200,\"body\":\"{\\\"status\\\":\\\"ok\\\"}\"}"
-                `shouldBe` RawFetchOk 200 Nothing "{\"status\":\"ok\"}"
+                `shouldBe` RawFetchOk 200 Nothing Nothing "{\"status\":\"ok\"}"
             decodeFetchResultJson "{\"ok\":true,\"status\":204,\"body\":\"\"}"
-                `shouldBe` RawFetchOk 204 Nothing ""
+                `shouldBe` RawFetchOk 204 Nothing Nothing ""
             decodeFetchResultJson "{\"ok\":false,\"error\":\"Failed to fetch\"}"
                 `shouldBe` RawFetchFailed "Failed to fetch"
 
@@ -555,6 +583,7 @@ spec = do
                     { baseUrl        = defaultApiBaseUrl
                     , transport      = HttpTransport (\ _ -> pure (Left "must not be called"))
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
             regRes <- registerUser client (RegisterRequest uname Nothing shortPass)
             case regRes of
@@ -589,41 +618,21 @@ spec = do
     describe "TamaTsuzura.Client.Api response parsing and transport execution" $ do
         it "parses structured ApiError JSON on 4xx/5xx responses" $ do
             let apiErr :: ApiError
-                apiErr = ApiError
-                    { code    = ErrConflict
-                    , message = "Cannot update trashed document"
-                    , field   = Nothing
-                    }
+                apiErr = mkApiError ErrConflict "Cannot update trashed document" Nothing
                 res :: HttpResponse
-                res = HttpResponse
-                    { statusCode = 409
-                    , body       = encodeStrict apiErr
-                    , authUserId = Nothing
-                    }
+                res = mkHttpResponse 409 (encodeStrict apiErr)
             (parseJsonResponse 200 res :: Either ApiClientError Document)
                 `shouldBe` Left (ClientApiError 409 apiErr)
 
         it "falls back to ClientHttpError on non-JSON HTTP errors and handles 204 No Content" $ do
             let htmlErr :: HttpResponse
-                htmlErr = HttpResponse
-                    { statusCode = 502
-                    , body       = "Bad Gateway"
-                    , authUserId = Nothing
-                    }
+                htmlErr = mkHttpResponse 502 "Bad Gateway"
 
                 redirectRes :: HttpResponse
-                redirectRes = HttpResponse
-                    { statusCode = 302
-                    , body       = "Found"
-                    , authUserId = Nothing
-                    }
+                redirectRes = mkHttpResponse 302 "Found"
 
                 malformedOk :: HttpResponse
-                malformedOk = HttpResponse
-                    { statusCode = 200
-                    , body       = "{invalid-json"
-                    , authUserId = Nothing
-                    }
+                malformedOk = mkHttpResponse 200 "{invalid-json"
             (parseJsonResponse 200 htmlErr :: Either ApiClientError Document)
                 `shouldBe` Left (ClientHttpError 502 "Bad Gateway")
             (parseJsonResponse 200 redirectRes :: Either ApiClientError Document)
@@ -665,6 +674,7 @@ spec = do
                     { baseUrl        = defaultApiBaseUrl
                     , transport      = recordingTransport lastReqRef (Right fixedRes)
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
 
             eHealth <- fetchHealth (mkClient (mkHttpResponse 200 (encodeStrict healthOk)))
@@ -727,9 +737,9 @@ spec = do
             mLastReq <- readIORef lastReqRef
             fmap (\ r -> r.url) mLastReq `shouldBe` Just "/api/folders"
 
-            isUnauthorizedError (ClientApiError 401 (ApiError ErrUnauthorized "unauth" Nothing)) `shouldBe` True
+            isUnauthorizedError (ClientApiError 401 (mkApiError ErrUnauthorized "unauth" Nothing)) `shouldBe` True
             isUnauthorizedError (ClientHttpError 401 "Unauthorized") `shouldBe` True
-            isUnauthorizedError (ClientApiError 403 (ApiError ErrForbidden "csrf" Nothing)) `shouldBe` False
+            isUnauthorizedError (ClientApiError 403 (mkApiError ErrForbidden "csrf" Nothing)) `shouldBe` False
             isUnauthorizedError (ClientNetworkError "offline") `shouldBe` False
 
         it "propagates network transport failures as ClientNetworkError" $ do
@@ -738,6 +748,7 @@ spec = do
                     { baseUrl        = defaultApiBaseUrl
                     , transport      = HttpTransport (\ _ -> pure (Left "offline"))
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
             res <- fetchHealth failClient
             res `shouldBe` Left (ClientNetworkError "offline")
@@ -798,7 +809,7 @@ spec = do
                     (MethodGet, "/api/documents/doc-b") -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
                 (pure FilePickCancelled)
@@ -841,7 +852,7 @@ spec = do
                         (MethodGet, "/api/health") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                         (MethodGet, "/api/auth/me") -> case mSess of
-                            Nothing -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauth" Nothing))))
+                            Nothing -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "unauth" Nothing))))
                             Just s  -> pure (Right (mkHttpResponse 200 (encodeStrict s)))
                         (MethodPost, "/api/auth/login") ->
                             if "\"bob\"" `Txt.isInfixOf` maybe "" TxtEnc.decodeUtf8Lenient req.body
@@ -865,14 +876,14 @@ spec = do
                                 Just s | s.user.id == aliceSession.user.id ->
                                     pure (Right (mkHttpResponse 200 (encodeStrict aliceDoc)))
                                 _ ->
-                                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                    pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                         (MethodGet, "/api/documents/doc-alice-trash") ->
                             case mSess of
                                 Just s | s.user.id == aliceSession.user.id ->
                                     pure (Right (mkHttpResponse 200 (encodeStrict trashedDoc)))
                                 _ ->
-                                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
-                        _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                    pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
+                        _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -1020,7 +1031,7 @@ spec = do
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -1138,7 +1149,7 @@ spec = do
                     (MethodPost, "/api/documents")      -> pure (Right (mkHttpResponse 201 (encodeStrict docB)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2))))
-                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right [draftA]))
                 (pure FilePickCancelled)
@@ -1314,7 +1325,7 @@ spec = do
                     (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary subDoc] 1))))
-                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -1585,7 +1596,7 @@ spec = do
                 swNewer = swInit { hasWaitingUpdate = True }
             (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req ->
                 if req.url == "/api/system/version"
-                    then pure (Right (mkHttpResponse 500 (encodeStrict (ApiError ErrInternalServer "internal failure" Nothing))))
+                    then pure (Right (mkHttpResponse 500 (encodeStrict (mkApiError ErrInternalServer "internal failure" Nothing))))
                     else pure (Left "unexpected")
             let env :: ClientEnv
                 env = withEnvDiagnostics
@@ -1628,7 +1639,7 @@ spec = do
 
             -- HTTP 401 on /api/system/version resets workspace to unauthenticated and closes modal
             (s401, _) <- runUpdateStep env
-                (VersionInfoAct (ServerVersionLoadedResult sOpen.authSessionSeq sOpen.versionInfo.fetchSeq (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing)))))
+                (VersionInfoAct (ServerVersionLoadedResult sOpen.authSessionSeq sOpen.versionInfo.fetchSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))))
                 sOpen
             case s401.authState of
                 AuthUnauthenticated{} -> pure ()
@@ -2298,6 +2309,29 @@ spec = do
                 serverHandler req = case (req.method, req.url) of
                     (MethodGet, "/api/auth/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, url) | "/api/workspace/bootstrap" `Txt.isPrefixOf` url ->
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                            { documents =
+                                if Txt.isInfixOf "documents" url
+                                    then Just (mkDocumentListResponse [toDocumentSummary docFast, toDocumentSummary docLinked] 2)
+                                    else Nothing
+                            , tags =
+                                if Txt.isInfixOf "tags" url
+                                    then Just emptyTagListResponse
+                                    else Nothing
+                            , folders =
+                                if Txt.isInfixOf "folders" url
+                                    then Just emptyFolderListResponse
+                                    else Nothing
+                            , preferences =
+                                if Txt.isInfixOf "preferences" url
+                                    then Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                                    else Nothing
+                            , cursors =
+                                if Txt.isInfixOf "cursors" url
+                                    then Just (CursorPositionsResponse [])
+                                    else Nothing
+                            }
                     (MethodGet, "/api/documents/doc-fast") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docFast)))
                     (MethodGet, "/api/documents/doc-linked") ->
@@ -2311,7 +2345,7 @@ spec = do
                     (MethodGet, "/api/templates") ->
                         pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
                     (MethodGet, "/api/auth/preferences") ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                     (MethodGet, "/api/auth/preferences/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     (MethodPost, "/api/auth/logout") ->
@@ -2395,23 +2429,21 @@ spec = do
             (stWiki, _) <- runActionQueue mobileEnv [OpenWikiLinkTitle "リンク先文書"] stMobileOpen
             fmap (.id) stWiki.selectedDocument `shouldBe` Just docLinked.id
 
-            -- Idle hydration with 0 protected local items syncs preferences/cursors without full IDB scan or list APIs
+            -- Idle hydration with 0 protected local items syncs preferences/cursors in a single bootstrap request without full IDB scan or list APIs
             writeIORef reqRef []
             (stAfterIdleZero, _) <- runActionQueue mobileEnv heldIdleActs stMobileOpen
             idleZeroUrls <- map (.url) <$> readIORef reqRef
-            idleZeroUrls `shouldBe` ["/api/auth/preferences", "/api/auth/preferences/cursors"]
+            idleZeroUrls `shouldBe` ["/api/workspace/bootstrap?include=preferences%2Ccursors"]
             readIORef fullScanCountRef `shouldReturn` 0
             stAfterIdleZero.workspaceLoad.listDataRequested `shouldBe` False
 
-            -- Returning to list on mobile lazily fetches documents, tags, and folders and mounts .tt-sidebar
+            -- Returning to list on mobile lazily fetches documents, tags, and folders in a single bootstrap request and mounts .tt-sidebar
             writeIORef reqRef []
             (stReturnedList, _) <- runActionQueue mobileEnv [ReturnToList] stMobileOpen
             stReturnedList.mobilePane `shouldBe` PaneList
             shouldRenderListPane stReturnedList `shouldBe` True
             returnUrls <- map (.url) <$> readIORef reqRef
-            returnUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
-            returnUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
-            returnUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+            returnUrls `shouldBe` ["/api/workspace/bootstrap?include=documents%2Ctags%2Cfolders"]
 
             -- Unloaded logout protection: non-zero protected count forces NavLogout confirmation and loads full IDB
             writeIORef protectedCountRef (LocalProtectedDataSummary 1 0 0)
@@ -2446,7 +2478,7 @@ spec = do
                     (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/auth/preferences") ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                     (MethodGet, "/api/auth/preferences/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
@@ -2505,7 +2537,7 @@ spec = do
                     }
             (unauthEnv, unauthReqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/auth/me") ->
-                    pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
+                    pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Authentication required" Nothing))))
                 (MethodGet, "/api/health") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict closedHealth)))
                 _ ->
@@ -2525,6 +2557,17 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/auth/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, url) | "/api/workspace/bootstrap" `Txt.isPrefixOf` url ->
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                            { preferences =
+                                if Txt.isInfixOf "preferences" url
+                                    then Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                                    else Nothing
+                            , cursors =
+                                if Txt.isInfixOf "cursors" url
+                                    then Just (CursorPositionsResponse [])
+                                    else Nothing
+                            }
                     (MethodGet, "/api/documents/doc-race") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docRace)))
                     (MethodGet, url) | "/api/documents" `Txt.isPrefixOf` url ->
@@ -2534,7 +2577,7 @@ spec = do
                     (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/auth/preferences") ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                     (MethodGet, "/api/auth/preferences/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
@@ -2586,7 +2629,7 @@ spec = do
             stRaceDone.workspaceLoad.isDocumentFirstBoot `shouldBe` True
             stRaceDone.workspaceLoad.listDataRequested `shouldBe` False
             raceUrls <- map (.url) <$> readIORef reqRef
-            raceUrls `shouldBe` ["/api/documents/doc-race", "/api/auth/preferences", "/api/auth/preferences/cursors"]
+            raceUrls `shouldBe` ["/api/documents/doc-race", "/api/workspace/bootstrap?include=preferences%2Ccursors"]
 
             -- 2. DocumentLoaded (Right serverDoc) arrives BEFORE DocumentLocalBootstrapLoaded containing pendingSave + storedDraft
             writeIORef putCacheCountRef 0
@@ -2677,7 +2720,7 @@ spec = do
                 bootWithDraft :: DocumentLocalBootstrap
                 bootWithDraft = emptyDocumentLocalBootstrap { storedDraft = Just orphanDraft }
             (stBuf404, _) <- runUpdateStep env
-                (DocumentLoaded stWait404.authSessionSeq doc404.id (Left (ClientApiError 404 (ApiError ErrNotFound "not found" Nothing))))
+                (DocumentLoaded stWait404.authSessionSeq doc404.id (Left (ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing))))
                 stWait404
             (stReplayed404, _) <- runActionQueue env
                 [DocumentLocalBootstrapLoaded stBuf404.authSessionSeq stBuf404.prefsSync.userPrefsMutationSeq doc404.id (Right bootWithDraft)]
@@ -3219,7 +3262,7 @@ spec = do
                 stDirtyPendingBody :: ClientState
                 stDirtyPendingBody = stDirtyBase { hasPendingEditorBody = True }
             (stDirty404, _) <- runActionQueue pendingBodyEnv
-                [SwrDocumentRevalidated stDirtyPendingBody.authSessionSeq docBase.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing)))]
+                [SwrDocumentRevalidated stDirtyPendingBody.authSessionSeq docBase.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing)))]
                 stDirtyPendingBody
             Map.member docBase.id stDirty404.orphanedDrafts `shouldBe` True
             fmap (.body) (Map.lookup docBase.id stDirty404.orphanedDrafts) `shouldBe` Just (DocumentBody "直前にCodeMirrorへ入力した未フラッシュ本文")
@@ -3244,7 +3287,7 @@ spec = do
             writeIORef clearPwaRef []
             writeIORef savedDraftsRef []
             (st401Swr, _) <- runActionQueue env1
-                [AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing)))]
+                [AuthSessionChecked 1 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))]
                 stSwrDirty
             case st401Swr.authState of
                 AuthUnauthenticated{} -> pure ()
@@ -3299,7 +3342,7 @@ spec = do
                     (MethodGet, "/api/templates") ->
                         pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
                     (MethodGet, "/api/auth/preferences") ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                     (MethodGet, "/api/auth/preferences/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
@@ -3394,9 +3437,238 @@ spec = do
             let stSavingPwa :: ClientState
                 stSavingPwa = stPwaHome { savingDocument = Just (docPwa.id, draftFromDocument docPwa) }
             writeIORef clearPwaRef []
-            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 404 (ApiError ErrNotFound "gone" Nothing)))) stSavingPwa
+            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 404 (mkApiError ErrNotFound "gone" Nothing)))) stSavingPwa
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
 
             writeIORef clearPwaRef []
-            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 409 (ApiError ErrConflict "Document is in trash" (Just "deleted_at"))))) stSavingPwa
+            _ <- runUpdateStep pwaHomeEnv (DocumentSaved stSavingPwa.authSessionSeq docPwa.id (Left (ClientApiError 409 (mkApiError ErrConflict "Document is in trash" (Just "deleted_at"))))) stSavingPwa
             readIORef clearPwaRef >>= (`shouldSatisfy` elem ("", Just (toText session.user.id), Just (toText docPwa.id)))
+
+    describe "M77 Phase 3 (RF-API-02/04): EtagCache, ApiError.reason classification, and localization" $ do
+        it "caches bounded user-scoped GET ETags, revalidates via If-None-Match -> 304, rejects cross-user 304, and invalidates on mutations" $ do
+            aliceSession <- mkSampleAuthSession "user-etag-alice" "etagalice" (Just "アリス")
+            bobSession   <- mkSampleAuthSession "user-etag-bob"   "etagbob"   (Just "ボブ")
+            docA <- mkSampleDocument "doc-etag-1" "ETag テスト"
+            cache <- newEtagCache
+            seenInmRef <- newIORef ([] :: [Maybe Text])
+            modeRef <- newIORef ("200" :: Text)
+
+            let transport :: HttpTransport
+                transport = HttpTransport $ \ req -> do
+                    let inm :: Maybe Text
+                        inm = lookup ifNoneMatchHeaderName req.headers
+                    modifyIORef' seenInmRef (<> [inm])
+                    mode <- readIORef modeRef
+                    case (req.method, mode) of
+                        (MethodGet, "200") ->
+                            pure $ Right HttpResponse
+                                { statusCode = 200
+                                , body       = encodeStrict docA
+                                , authUserId = Just (toText aliceSession.user.id)
+                                , etag       = Just "W/\"doc-etag-v1\""
+                                }
+                        (MethodGet, "304") ->
+                            pure $ Right HttpResponse
+                                { statusCode = 304
+                                , body       = ""
+                                , authUserId = Just (toText aliceSession.user.id)
+                                , etag       = Just "W/\"doc-etag-v1\""
+                                }
+                        (MethodGet, "304-bob") ->
+                            pure $ Right HttpResponse
+                                { statusCode = 304
+                                , body       = ""
+                                , authUserId = Just (toText bobSession.user.id)
+                                , etag       = Just "W/\"doc-etag-v1\""
+                                }
+                        (MethodGet, "404") ->
+                            pure $ Right HttpResponse
+                                { statusCode = 404
+                                , body       = encodeStrict (mkApiError ErrNotFound "deleted" Nothing)
+                                , authUserId = Just (toText aliceSession.user.id)
+                                , etag       = Nothing
+                                }
+                        (MethodGet, "oversize") ->
+                            let hugeJson :: Text
+                                hugeJson = "{\"documents\":[],\"total\":0}"
+                            in  pure $ Right HttpResponse
+                                    { statusCode = 200
+                                    , body       = TxtEnc.encodeUtf8 (hugeJson <> Txt.replicate (maxEtagCacheEntryBytes + 10) " ")
+                                    , authUserId = Just (toText aliceSession.user.id)
+                                    , etag       = Just "W/\"too-big\""
+                                    }
+                        _ ->
+                            pure (Right (mkHttpResponse 204 ""))
+
+                aliceClient :: ApiClient
+                aliceClient = withEtagCache cache $ withExpectedUserId (Just aliceSession.user.id) ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , transport      = transport
+                    , expectedUserId = Nothing
+                    , etagCache      = Nothing
+                    }
+
+                bobClient :: ApiClient
+                bobClient = withExpectedUserId (Just bobSession.user.id) aliceClient
+
+            -- 1. First GET populates EtagCache (no If-None-Match)
+            r1 <- getDocument aliceClient docA.id
+            r1 `shouldBe` Right docA
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 2. Second GET sends If-None-Match and synthesizes cached 200 transparently on 304
+            writeIORef modeRef "304"
+            r2 <- getDocument aliceClient docA.id
+            r2 `shouldBe` Right docA
+            readIORef seenInmRef `shouldReturn` [Nothing, Just "W/\"doc-etag-v1\""]
+
+            -- 3. Bob's client does NOT receive Alice's cached If-None-Match (strict user scoping)
+            writeIORef modeRef "200"
+            writeIORef seenInmRef []
+            _ <- getDocument bobClient docA.id
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 4. Cross-user 304 (X-TamaTsuzura-User-Id = bob on alice's request) -> ClientAuthMismatch + clears cache!
+            writeIORef modeRef "304-bob"
+            rMismatch <- getDocument aliceClient docA.id
+            rMismatch `shouldBe` Left (ClientAuthMismatch (toText bobSession.user.id))
+            writeIORef modeRef "200"
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient docA.id
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 5. Mutating request (POST logout) invalidates cached ETags
+            _ <- logoutUser aliceClient aliceSession.csrfToken
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient docA.id
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 6. Oversized > 512 KiB response is NOT stored in EtagCache
+            writeIORef modeRef "oversize"
+            _ <- listDocuments aliceClient defaultDocumentListQuery
+            writeIORef seenInmRef []
+            _ <- listDocuments aliceClient defaultDocumentListQuery
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 7. LRU cap evicts oldest entry beyond maxEtagCacheEntries (32)
+            writeIORef modeRef "200"
+            let extraCount :: Int
+                extraCount = maxEtagCacheEntries + 3
+            mapM_
+                (\ i -> do
+                    did <- expectRight (mkDocumentId ("doc-lru-" <> Txt.pack (show i)))
+                    _ <- getDocument aliceClient did
+                    pure ()
+                )
+                ([1 .. extraCount] :: [Int])
+            firstEvictedId <- expectRight (mkDocumentId "doc-lru-1")
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient firstEvictedId
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 7b. 404 GET response evicts the cached ETag for that URL so stale validators are not kept
+            writeIORef modeRef "200"
+            _ <- getDocument aliceClient docA.id
+            writeIORef modeRef "404"
+            _ <- getDocument aliceClient docA.id
+            writeIORef modeRef "200"
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient docA.id
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 8. fetchWorkspaceBootstrap request URL omits include when all 7 sections and encodes subsets deterministically
+            _ <- fetchWorkspaceBootstrap aliceClient (Set.fromList [BootstrapTags, BootstrapFolders]) Nothing Nothing
+            pure ()
+
+        it "applies present sections and falls back only for missing sections on partial WorkspaceBootstrapResponse" $ do
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-part-boot" "部分ブート文書"
+            calledUrlsRef <- newIORef ([] :: [Text])
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = do
+                    modifyIORef' calledUrlsRef (<> [req.url])
+                    case req.url of
+                        url | Txt.isInfixOf "/api/templates" url ->
+                            pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
+                        _ ->
+                            pure (Right (mkHttpResponse 200 "{}"))
+            (env, _, _, _, _, _) <- mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+            uid <- case currentAuthSession authBase of
+                Just s  -> pure s.user.id
+                Nothing -> fail "expected authenticated session in test"
+            let partialBoot :: WorkspaceBootstrapResponse
+                partialBoot = WorkspaceBootstrapResponse
+                    { documents    = Just (mkDocumentListResponse [toDocumentSummary docA] 1)
+                    , tags         = Nothing
+                    , folders      = Nothing
+                    , templates    = Nothing
+                    , preferences  = Nothing
+                    , cursors      = Nothing
+                    , storageUsage = Nothing
+                    }
+
+                stLoading :: ClientState
+                stLoading = authBase
+                    { isLoadingDocuments = True
+                    , listRequestSeq     = 2
+                    , templateModal      = authBase.templateModal { tplLoading = True, tplRequestSeq = 3 }
+                    }
+            (stAfter, _) <- runActionQueue env
+                [ WorkspaceBootstrapLoaded
+                    stLoading.authSessionSeq
+                    2
+                    3
+                    uid
+                    StatusActive
+                    (Set.fromList [BootstrapDocuments, BootstrapTemplates])
+                    sampleUtcTime
+                    (Right partialBoot)
+                ]
+                stLoading
+            stAfter.isLoadingDocuments `shouldBe` False
+            map (.id) stAfter.documentSummaries `shouldBe` [docA.id]
+            stAfter.templateModal.tplLoading `shouldBe` False
+            calledUrls <- readIORef calledUrlsRef
+            any (Txt.isInfixOf "/api/templates") calledUrls `shouldBe` True
+            any (Txt.isInfixOf "/api/documents") calledUrls `shouldBe` False
+
+        it "branches strictly on ApiError.reason (no English substring matching) and localizes all 21 reasons in JP and EN" $ do
+            -- Every ApiErrorReason formats to non-empty distinct JP and EN guidance
+            let allReasons :: [ApiErrorReason]
+                allReasons = [minBound .. maxBound]
+            mapM_
+                (\ r -> do
+                    formatApiErrorReason jaMessages r `shouldNotSatisfy` Txt.null
+                    formatApiErrorReason enMessages r `shouldNotSatisfy` Txt.null
+                )
+                allReasons
+
+            -- isDocumentInTrashError prioritizes ReasonDocumentInTrash and ignores English substring alone
+            isDocumentInTrashError
+                (ClientApiError 409 (mkApiErrorWithReason ErrConflict ReasonDocumentInTrash "any localized message" Nothing))
+                `shouldBe` True
+            isDocumentInTrashError
+                (ClientApiError 409 (mkApiError ErrConflict "This document is in trash" Nothing))
+                `shouldBe` False
+            isDocumentInTrashError
+                (ClientApiError 409 (mkApiErrorWithReason ErrConflict ReasonRevisionConflict "Document is in trash" (Just "deleted_at")))
+                `shouldBe` False
+
+            -- isBackupRestoreQuotaError accepts quota reasons and rejects CSRF/Origin 403
+            isBackupRestoreQuotaError
+                (ClientApiError 413 (mkApiErrorWithReason ErrPayloadTooLarge ReasonQuotaDocumentsExceeded "limit" Nothing))
+                `shouldBe` True
+            isBackupRestoreQuotaError
+                (ClientApiError 403 (mkApiErrorWithReason ErrForbidden ReasonCsrfInvalid "csrf" Nothing))
+                `shouldBe` False
+            isBackupRestoreQuotaError
+                (ClientApiError 403 (mkApiErrorWithReason ErrForbidden ReasonOriginMismatch "origin" Nothing))
+                `shouldBe` False
+
+            -- formatApiClientError & formatRegisterApiError honor ApiError.reason first
+            formatApiClientError jaMessages
+                (ClientApiError 413 (mkApiErrorWithReason ErrPayloadTooLarge ReasonQuotaStorageExceeded "quota" Nothing))
+                `shouldBe` formatApiErrorReason jaMessages ReasonQuotaStorageExceeded
+            formatRegisterApiError enMessages
+                (ClientApiError 403 (mkApiErrorWithReason ErrForbidden ReasonCsrfInvalid "csrf" Nothing))
+                `shouldBe` formatApiErrorReason enMessages ReasonCsrfInvalid

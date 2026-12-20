@@ -25,6 +25,8 @@ library
     TamaTsuzura.Server.Admin.Cli
     TamaTsuzura.Server.Admin.Handlers
     TamaTsuzura.Server.Api
+    TamaTsuzura.Server.Api.ETag
+    TamaTsuzura.Server.Api.Params
     TamaTsuzura.Server.App
     TamaTsuzura.Server.Auth.Cookie
     TamaTsuzura.Server.Auth.Crypto
@@ -40,6 +42,7 @@ library
     TamaTsuzura.Server.Handler.Revision
     TamaTsuzura.Server.Handler.Share
     TamaTsuzura.Server.Handler.Template
+    TamaTsuzura.Server.Handler.Workspace
     TamaTsuzura.Server.Logging
     TamaTsuzura.Server.Middleware.AuthContext
     TamaTsuzura.Server.Middleware.BodyLimit
@@ -74,6 +77,7 @@ library
     TamaTsuzura.Server.Storage.Tx
     TamaTsuzura.Server.Storage.Types
     TamaTsuzura.Server.Storage.Usage
+    TamaTsuzura.Server.Storage.Workspace
     TamaTsuzura.Server.TextUtil
   build-depends:
       aeson              >= 2.1     && < 2.3
@@ -151,6 +155,7 @@ test-suite tamatsuzura-server-test
     AuthCryptoSpec
     AuthStorageSpec
     IntegrationSpec
+    OpenApiContractSpec
     RevisionSpec
     StaticSpec
     StorageSpec

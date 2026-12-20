@@ -18,14 +18,19 @@ import qualified Data.Text                         as Txt
 import qualified Data.Vault.Lazy                   as Vault
 import           Servant                           (Handler, Server, (:<|>)(..))
 import qualified Servant
-import           TamaTsuzura.Common.Api            (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api            (ApiErrorCode(..), mkApiError)
+import           TamaTsuzura.Common.Api.Raw
+    ( RawUnlockSharedDocumentRequest
+    , validateRawUnlockSharedDocumentRequest
+    )
 import           TamaTsuzura.Common.Share
     ( PublicSharedDocument(..)
     , PublicSharedDocumentResponse(..)
+    , ShareToken
     , UnlockSharedDocumentRequest(..)
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
-import           TamaTsuzura.Server.Api            (PublicApi, apiErrorToServerError)
+import           TamaTsuzura.Server.Api            (PublicApi, ShareTokenParam(..), apiErrorToServerError)
 import           TamaTsuzura.Server.Auth.Crypto
     ( hashSharePasscodeWithSalt
     , hashShareTokenForRateLimit
@@ -38,9 +43,9 @@ import           TamaTsuzura.Server.Handler.Common
     , argon2IpBurstSpec
     , argon2ShareBurstSpec
     , dummyTimingSalt
-    , parseShareTokenOrThrow
     , runStorage
     , shareUnlockTokenFailureThreshold
+    , validateRawOrThrow
     , withAuthRateLimit
     )
 import           TamaTsuzura.Server.Logging        (lookupClientIpFromVault)
@@ -48,19 +53,18 @@ import           TamaTsuzura.Server.Storage        (StorageError(..), StorageRun
 import           TamaTsuzura.Server.Storage.Auth   (BackoffLimitKey(..), rateLimitIpBucket)
 import           TamaTsuzura.Server.Storage.Share  (PublicShareLookup(..), lookupPublicShareByToken)
 
--- | @/api/public/shares/:token@ の Servant サーバー定義。
+-- | @/api/public/shared/:token@ の Servant サーバー定義。
 publicHandlers :: AuthSessionConfig -> StorageRunner -> Server PublicApi
-publicHandlers authCfg storageRunner rawToken =
-    handleGetPublicSharedDocument storageRunner rawToken
-        :<|> handleUnlockPublicSharedDocument authCfg storageRunner rawToken
+publicHandlers authCfg storageRunner (ShareTokenParam token) =
+    handleGetPublicSharedDocument storageRunner token
+        :<|> handleUnlockPublicSharedDocument authCfg storageRunner token
 
--- | @GET /api/public/shares/:token@ — 公開共有文書を取得する (パスコード保護時はロック応答)。
+-- | @GET /api/public/shared/:token@ — 公開共有文書を取得する (パスコード保護時はロック応答)。
 handleGetPublicSharedDocument ::
        StorageRunner
-    -> Text
+    -> ShareToken
     -> Handler PublicSharedDocumentResponse
-handleGetPublicSharedDocument storageRunner rawToken = do
-    token <- parseShareTokenOrThrow rawToken
+handleGetPublicSharedDocument storageRunner token = do
     mLookup <- runStorage storageRunner (`lookupPublicShareByToken` token)
     case mLookup of
         Nothing ->
@@ -69,16 +73,16 @@ handleGetPublicSharedDocument storageRunner rawToken = do
             Just _  -> pure (ShareLocked lookupRec.document.expiresAt)
             Nothing -> pure (ShareUnlocked lookupRec.document)
 
--- | @POST /api/public/shares/:token/unlock@ — パスコード検証後に公開共有文書を返却する。
+-- | @POST /api/public/shared/:token/unlock@ — パスコード検証後に公開共有文書を返却する。
 handleUnlockPublicSharedDocument ::
        AuthSessionConfig
     -> StorageRunner
-    -> Text
+    -> ShareToken
     -> Vault.Vault
-    -> UnlockSharedDocumentRequest
+    -> RawUnlockSharedDocumentRequest
     -> Handler PublicSharedDocumentResponse
-handleUnlockPublicSharedDocument authCfg storageRunner rawToken reqVault req = do
-    token <- parseShareTokenOrThrow rawToken
+handleUnlockPublicSharedDocument authCfg storageRunner token reqVault rawReq = do
+    req <- validateRawOrThrow validateRawUnlockSharedDocumentRequest rawReq
     let mClientIp :: Maybe Text
         mClientIp = lookupClientIpFromVault reqVault
 
@@ -112,11 +116,8 @@ handleUnlockPublicSharedDocument authCfg storageRunner rawToken reqVault req = d
                 if verifySharePasscode req.passcode storedHash
                     then pure (ShareUnlocked lookupRec.document)
                     else
-                        Servant.throwError $ apiErrorToServerError ApiError
-                            { code    = ErrUnauthorized
-                            , message = "Invalid passcode"
-                            , field   = Just "passcode"
-                            }
+                        Servant.throwError $ apiErrorToServerError $
+                            mkApiError ErrUnauthorized "Invalid passcode" (Just "passcode")
             _ -> do
                 let dummyHashResult = hashSharePasscodeWithSalt authCfg.passwordHashParams dummyTimingSalt req.passcode
                 _ <- liftIO $ evaluate $ case dummyHashResult of

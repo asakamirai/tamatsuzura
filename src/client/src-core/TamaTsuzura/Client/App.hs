@@ -341,10 +341,24 @@ import           Control.Monad.State.Class              (get)
 import           Data.Foldable                          (for_)
 import qualified Data.Map.Strict                        as Map
 import           Data.Maybe                             (isJust, isNothing)
+import           Data.Set                               (Set)
+import qualified Data.Set                               as Set
 import           Data.Text                              (Text)
 import qualified Data.Text                              as Txt
 import           Data.Time.Clock                        (UTCTime)
 import           Miso                                   (App, Component(..), Effect, View, component, io, io_, modify)
+import           TamaTsuzura.Client.Api
+    ( ApiClientError(..)
+    , fetchStorageUsage
+    , fetchUserCursorPositions
+    , fetchUserPreferences
+    , isAuthMismatchError
+    , isUnauthorizedError
+    , listDocuments
+    , listFoldersWithStatus
+    , listTagsWithStatus
+    , listTemplates
+    )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
     , StoredDraft(..)
@@ -381,7 +395,13 @@ import           TamaTsuzura.Client.Routing
     , popStateSub
     )
 import           TamaTsuzura.Common.Api
-    ( DocumentStatusFilter(..)
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , BootstrapSection(..)
+    , DocumentListQuery(..)
+    , DocumentStatusFilter(..)
+    , WorkspaceBootstrapResponse(..)
+    , defaultDocumentListQuery
     )
 import           TamaTsuzura.Common.Auth
     ( UserId
@@ -1645,6 +1665,8 @@ updateClientCore env action = case action of
         UpdatePrefs.handleServerCursorPositionsLoaded env a1 a2 a3
     ServerCursorPositionsSaved a1 a2 a3 a4 ->
         UpdatePrefs.handleServerCursorPositionsSaved env a1 a2 a3 a4
+    WorkspaceBootstrapLoaded a1 a2 a3 a4 a5 a6 a7 a8 ->
+        handleWorkspaceBootstrapLoaded env a1 a2 a3 a4 a5 a6 a7 a8
     TriggerSyncPreferencesNow ->
         UpdatePrefs.handleTriggerSyncPreferencesNow env
     BootCachedAuthScrubChecked a1 a2 a3 ->
@@ -1725,6 +1747,135 @@ updateClientCore env action = case action of
         { runAction     = updateClient env
         , runActionCore = updateClientCore env
         }
+
+-- | @GET /api/workspace/bootstrap@ の統合応答を受信し、要求した各セクションを既存の個別ハンドラへ
+-- 同期反映する (M77 RF-API-04)。旧サーバ (404) のみ個別 API 呼び出しへフォールバックする。
+handleWorkspaceBootstrapLoaded ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> UserId
+    -> DocumentStatusFilter
+    -> Set BootstrapSection
+    -> UTCTime
+    -> Either ApiClientError WorkspaceBootstrapResponse
+    -> Effect () () ClientState ClientAction
+handleWorkspaceBootstrapLoaded env authSeq listSeq tplSeq uid statusFilter requestedSections now eRes = do
+    st <- get
+    when (st.authSessionSeq == authSeq && isJust (currentAuthSession st)) $
+        case eRes of
+            Left err
+                | isAuthMismatchError err ->
+                    UpdateCore.handleAuthUserMismatch env
+                | isUnauthorizedError err ->
+                    UpdateCore.handleSessionExpired env
+                | isNotFoundBootstrapError err ->
+                    fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter requestedSections
+                | otherwise ->
+                    dispatchBootstrapError env authSeq listSeq tplSeq uid statusFilter requestedSections now err
+            Right bootRes -> do
+                when (Set.member BootstrapDocuments requestedSections) $
+                    for_ bootRes.documents $ \ docsRes ->
+                        UpdateDocs.handleDocumentsLoaded env authSeq listSeq (Right docsRes)
+                when (Set.member BootstrapTags requestedSections) $
+                    for_ bootRes.tags $ \ tagsRes ->
+                        UpdateDocs.handleTagsLoaded env authSeq statusFilter (Right tagsRes)
+                when (Set.member BootstrapFolders requestedSections) $
+                    for_ bootRes.folders $ \ foldersRes ->
+                        UpdateDocs.handleFoldersLoaded env authSeq statusFilter (Right foldersRes)
+                when (Set.member BootstrapTemplates requestedSections) $
+                    for_ bootRes.templates $ \ tplRes ->
+                        UpdateTemplates.handleTemplatesLoaded env authSeq tplSeq (Right tplRes)
+                when (Set.member BootstrapPreferences requestedSections) $
+                    for_ bootRes.preferences $ \ prefsRes ->
+                        UpdatePrefs.handleServerUserPreferencesLoaded env authSeq uid (Right prefsRes)
+                when (Set.member BootstrapCursors requestedSections) $
+                    for_ bootRes.cursors $ \ cursorsRes ->
+                        UpdatePrefs.handleServerCursorPositionsLoaded env authSeq uid (Right cursorsRes)
+                when (Set.member BootstrapStorageUsage requestedSections) $
+                    for_ bootRes.storageUsage $ \ usageRes ->
+                        UpdateAuth.handleAccountSettingsAction env (StorageUsageLoaded authSeq now (Right usageRes))
+                let missingSections :: Set BootstrapSection
+                    missingSections = Set.filter (isNothingSection bootRes) requestedSections
+                unless (Set.null missingSections) $
+                    fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter missingSections
+  where
+    isNotFoundBootstrapError :: ApiClientError -> Bool
+    isNotFoundBootstrapError (ClientApiError 404 _)                             = True
+    isNotFoundBootstrapError (ClientApiError _ ApiError { code = ErrNotFound }) = True
+    isNotFoundBootstrapError (ClientHttpError 404 _)                            = True
+    isNotFoundBootstrapError _                                                  = False
+
+    isNothingSection :: WorkspaceBootstrapResponse -> BootstrapSection -> Bool
+    isNothingSection res BootstrapDocuments    = isNothing res.documents
+    isNothingSection res BootstrapTags         = isNothing res.tags
+    isNothingSection res BootstrapFolders      = isNothing res.folders
+    isNothingSection res BootstrapTemplates    = isNothing res.templates
+    isNothingSection res BootstrapPreferences  = isNothing res.preferences
+    isNothingSection res BootstrapCursors      = isNothing res.cursors
+    isNothingSection res BootstrapStorageUsage = isNothing res.storageUsage
+
+fallbackLegacyBootstrapRequests ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> UserId
+    -> DocumentStatusFilter
+    -> Set BootstrapSection
+    -> Effect () () ClientState ClientAction
+fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter sections = do
+    when (Set.member BootstrapDocuments sections) $
+        UpdateCore.withAuthedApi env $ \ api ->
+            let query :: DocumentListQuery
+                query = case defaultDocumentListQuery of
+                    DocumentListQuery _ tf ff fmt pin srch srt lim off ->
+                        DocumentListQuery statusFilter tf ff fmt pin srch srt lim off
+            in  DocumentsLoaded authSeq listSeq <$> listDocuments api query
+    when (Set.member BootstrapTags sections) $
+        UpdateCore.withAuthedApi env $ \ api ->
+            TagsLoaded authSeq statusFilter <$> listTagsWithStatus api statusFilter
+    when (Set.member BootstrapFolders sections) $
+        UpdateCore.withAuthedApi env $ \ api ->
+            FoldersLoaded authSeq statusFilter <$> listFoldersWithStatus api statusFilter
+    when (Set.member BootstrapTemplates sections) $
+        UpdateCore.withAuthedApi env (fmap (TemplatesLoaded authSeq tplSeq) . listTemplates)
+    when (Set.member BootstrapPreferences sections) $
+        UpdateCore.withAuthedApi env (fmap (ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
+    when (Set.member BootstrapCursors sections) $
+        UpdateCore.withAuthedApi env (fmap (ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
+    when (Set.member BootstrapStorageUsage sections) $
+        UpdateCore.withAuthedApi env $ \ api -> do
+            ts <- env.getCurrentUtcTime
+            AccountSettingsAct . StorageUsageLoaded authSeq ts <$> fetchStorageUsage api
+
+dispatchBootstrapError ::
+       ClientEnv
+    -> Int
+    -> Int
+    -> Int
+    -> UserId
+    -> DocumentStatusFilter
+    -> Set BootstrapSection
+    -> UTCTime
+    -> ApiClientError
+    -> Effect () () ClientState ClientAction
+dispatchBootstrapError env authSeq listSeq tplSeq uid statusFilter sections now err = do
+    when (Set.member BootstrapDocuments sections) $
+        UpdateDocs.handleDocumentsLoaded env authSeq listSeq (Left err)
+    when (Set.member BootstrapTags sections) $
+        UpdateDocs.handleTagsLoaded env authSeq statusFilter (Left err)
+    when (Set.member BootstrapFolders sections) $
+        UpdateDocs.handleFoldersLoaded env authSeq statusFilter (Left err)
+    when (Set.member BootstrapTemplates sections) $
+        UpdateTemplates.handleTemplatesLoaded env authSeq tplSeq (Left err)
+    when (Set.member BootstrapPreferences sections) $
+        UpdatePrefs.handleServerUserPreferencesLoaded env authSeq uid (Left err)
+    when (Set.member BootstrapCursors sections) $
+        UpdatePrefs.handleServerCursorPositionsLoaded env authSeq uid (Left err)
+    when (Set.member BootstrapStorageUsage sections) $
+        UpdateAuth.handleAccountSettingsAction env (StorageUsageLoaded authSeq now (Left err))
 
 -- | ビュー関数と依存環境を束ねてトップレベル Miso 'App' コンポーネントを構築する。
 -- マウント直後に 'Initialize' を発火し、CodeMirror 6 ブリッジおよび IndexedDB ストレージブリッジのイベント購読を登録する。

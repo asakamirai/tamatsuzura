@@ -38,7 +38,7 @@ import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
 import           Data.Time.Format              (defaultTimeLocale, formatTime)
 import           Data.Time.LocalTime           (minutesToTimeZone, utcToZonedTime)
-import           TamaTsuzura.Common.Api        (CreateDocumentRequest(..))
+import           TamaTsuzura.Common.Api.Documents (CreateDocumentRequest(..))
 import           TamaTsuzura.Common.Document
     ( DocumentBody(..)
     , DocumentFormat(..)

@@ -65,11 +65,29 @@ module TamaTsuzura.Common.Api
     , RenameTagRequest(..)
     , validateRenameTagRequest
     , TagMutationResponse(..)
+      -- * ワークスペース統合・一括取得 DTO (M77 RF-API-04)
+    , BootstrapSection(..)
+    , allBootstrapSections
+    , parseBootstrapSection
+    , parseBootstrapIncludeParam
+    , WorkspaceBootstrapResponse(..)
+    , emptyWorkspaceBootstrapResponse
+    , BatchFetchDocumentsRequest(..)
+    , validateBatchFetchDocumentsRequest
+    , BatchFetchDocumentsResponse(..)
       -- * 共通エラーレスポンス
     , ApiErrorCode(..)
     , parseApiErrorCode
+    , ApiErrorReason(..)
+    , parseApiErrorReason
     , ApiError(..)
+    , mkApiError
+    , mkApiErrorWithReason
     , validationErrorToApiError
+    , FieldValidationFailure(..)
+    , mkFieldValidationFailure
+    , withFieldOverride
+    , fieldValidationFailureToApiError
       -- re-export
     , isDescendantFolderPath
     ) where
@@ -95,8 +113,27 @@ import           TamaTsuzura.Common.Api.Documents
 import           TamaTsuzura.Common.Api.Error
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , FieldValidationFailure(..)
+    , fieldValidationFailureToApiError
+    , mkApiError
+    , mkApiErrorWithReason
+    , mkFieldValidationFailure
     , parseApiErrorCode
+    , parseApiErrorReason
     , validationErrorToApiError
+    , withFieldOverride
+    )
+import           TamaTsuzura.Common.Api.Workspace
+    ( BatchFetchDocumentsRequest(..)
+    , BatchFetchDocumentsResponse(..)
+    , BootstrapSection(..)
+    , WorkspaceBootstrapResponse(..)
+    , allBootstrapSections
+    , emptyWorkspaceBootstrapResponse
+    , parseBootstrapIncludeParam
+    , parseBootstrapSection
+    , validateBatchFetchDocumentsRequest
     )
 import           TamaTsuzura.Common.Api.Organize
     ( DeleteFolderRequest(..)

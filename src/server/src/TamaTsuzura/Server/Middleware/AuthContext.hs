@@ -35,7 +35,13 @@ import qualified Network.Wai                      as Wai
 import qualified Servant
 import           Servant.Server.Experimental.Auth (AuthHandler, mkAuthHandler)
 import           System.IO.Unsafe                 (unsafePerformIO)
-import           TamaTsuzura.Common.Api           (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api
+    ( ApiError(..)
+    , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , mkApiError
+    , mkApiErrorWithReason
+    )
 import           TamaTsuzura.Common.Auth          (CsrfToken, mkCsrfToken)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Api
@@ -202,7 +208,7 @@ authContextMiddleware authCfg runner app req respond =
 
             statusCodeVal :: Int
             statusCodeVal = Http.statusCode (Wai.responseStatus withCookie)
-        in  if policy.emitAuthUserIdHeader && statusCodeVal >= 200 && statusCodeVal < 300
+        in  if policy.emitAuthUserIdHeader && ((statusCodeVal >= 200 && statusCodeVal < 300) || statusCodeVal == 304)
                 then
                     let hasUserHdr :: Bool
                         hasUserHdr = any (\ (name, _) -> name == authUserIdResponseHeaderName) (Wai.responseHeaders withCookie)
@@ -332,18 +338,12 @@ lookupAll key = foldr collect []
         | otherwise = acc
 
 unauthorizedError :: ApiError
-unauthorizedError = ApiError
-    { code    = ErrUnauthorized
-    , message = "Authentication required"
-    , field   = Nothing
-    }
+unauthorizedError =
+    mkApiError ErrUnauthorized "Authentication required" Nothing
 
 invalidCsrfError :: ApiError
-invalidCsrfError = ApiError
-    { code    = ErrForbidden
-    , message = "Invalid or missing CSRF token"
-    , field   = Nothing
-    }
+invalidCsrfError =
+    mkApiErrorWithReason ErrForbidden ReasonCsrfInvalid "Invalid or missing CSRF token" Nothing
 
 logIfInternalErrorIO :: StorageError -> IO ()
 logIfInternalErrorIO storageErr =

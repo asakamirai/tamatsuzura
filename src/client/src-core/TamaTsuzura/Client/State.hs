@@ -343,6 +343,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
@@ -1891,10 +1892,12 @@ data BackupZipModalState = BackupZipModalState
       -- ^ 復元実行中に発生した先頭エラー (キャンセル中断時のレポート引き継ぎ用)
     , restoreReport          :: !(Maybe BackupRestoreReport)
       -- ^ 直近の復元完了・中断レポート
-    , backupIncludeTrashed   :: !Bool
+    , backupIncludeTrashed     :: !Bool
       -- ^ JSON バックアップ出力へゴミ箱内文書も含めるか (オプトイン、既定 'False'; M68 Phase 2)
-    , backupIncludeRevisions :: !Bool
+    , backupIncludeRevisions   :: !Bool
       -- ^ JSON バックアップ出力へリビジョン履歴も含めるか (オプトイン・オンライン専用、既定 'False'; M68 Phase 2)
+    , zipBatchFetchUnsupported :: !Bool
+      -- ^ 進行中の ZIP 出力で @POST /api/documents/batch-fetch@ が 404 を返したため単一取得へ固定フォールバック中か (M77 RF-API-04)
     } deriving (Eq)
 
 -- | バックアップ復元・ZIP 一括出力モーダルの初期状態。
@@ -1921,8 +1924,9 @@ initialBackupZipModalState = BackupZipModalState
     , restoreLiveCounts      = (0, 0, 0)
     , restoreFirstError      = Nothing
     , restoreReport          = Nothing
-    , backupIncludeTrashed   = False
-    , backupIncludeRevisions = False
+    , backupIncludeTrashed     = False
+    , backupIncludeRevisions   = False
+    , zipBatchFetchUnsupported = False
     }
 
 -- | 認証状態切替・ログアウト時に進行中の世代番号をインクリメントして状態を安全初期化する。
@@ -1933,10 +1937,24 @@ resetBackupZipModalState bz = initialBackupZipModalState
     , restoreSeq         = bz.restoreSeq + 1
     }
 
--- | API エラーがサーバ側クォータ (文書数上限・容量上限: HTTP 403 / 413) 到達かどうかを判定する。
+-- | API エラーがサーバ側クォータ (文書数上限・容量上限・ペイロード上限等) 到達かどうかを判定する。
+-- @ApiError.reason@ がある場合は機械判読理由で厳密判定し (CSRF 403 等を誤検知しない)、
+-- @reason@ 未付与の旧サーバ／テストモックのみ従来の 403/413 判定へフォールバックする (M77 RF-API-02)。
 isBackupRestoreQuotaError :: ApiClientError -> Bool
 isBackupRestoreQuotaError (ClientApiError status apiErr) =
-    status == 403 || status == 413 || apiErr.code == ErrForbidden || apiErr.code == ErrPayloadTooLarge
+    case apiErr.reason of
+        Just ReasonQuotaDocumentsExceeded   -> True
+        Just ReasonQuotaStorageExceeded     -> True
+        Just ReasonQuotaRevisionsExceeded   -> True
+        Just ReasonQuotaTemplatesExceeded   -> True
+        Just ReasonQuotaPreferencesExceeded -> True
+        Just ReasonPayloadTooLarge          -> True
+        Just _                              -> False
+        Nothing                             ->
+            status == 403
+                || status == 413
+                || apiErr.code == ErrForbidden
+                || apiErr.code == ErrPayloadTooLarge
 isBackupRestoreQuotaError (ClientHttpError status _) =
     status == 403 || status == 413
 isBackupRestoreQuotaError _ = False

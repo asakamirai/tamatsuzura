@@ -239,8 +239,8 @@ import           TamaTsuzura.Client.Shortcuts
     )
 import           TamaTsuzura.Client.View              (viewClient)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
     , CreateDocumentRequest(..)
     , DocumentListResponse(..)
     , DocumentStatusFilter(..)
@@ -580,7 +580,7 @@ spec = do
                         if req.method == MethodGet && req.url == "/api/documents/doc-recover"
                             then pure (Right (mkHttpResponse 200 (encodeStrict doc)))
                             else if req.method == MethodGet && req.url == "/api/documents/doc-deleted-remote"
-                                then pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                                then pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                                 else if req.method == MethodPost && req.url == "/api/documents"
                                     then pure (Right (mkHttpResponse 201 (encodeStrict recoveredDoc)))
                                     else pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
@@ -1461,9 +1461,9 @@ spec = do
             -- 1. decodeStoreWriteJson & isPermanentSyncError pure checks
             decodeStoreWriteJson "pending_saves" "{\"ok\":true}" `shouldBe` Right ()
             decodeStoreWriteJson "pending_saves" "{\"ok\":false,\"error\":\"quota\"}" `shouldBe` Left "quota"
-            isPermanentSyncError (ClientApiError 413 (ApiError ErrPayloadTooLarge "too large" Nothing)) `shouldBe` True
-            isPermanentSyncError (ClientApiError 500 (ApiError ErrInternalServer "boom" Nothing)) `shouldBe` False
-            isPermanentSyncError (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)) `shouldBe` False
+            isPermanentSyncError (ClientApiError 413 (mkApiError ErrPayloadTooLarge "too large" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientApiError 500 (mkApiError ErrInternalServer "boom" Nothing)) `shouldBe` False
+            isPermanentSyncError (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing)) `shouldBe` False
 
             -- 2. beforeunload guard transitions on dirty edit -> offline save, and surfaces IndexedDB write failure
             uid <- mkSampleUserId "user-alice"
@@ -1589,8 +1589,8 @@ spec = do
             Map.null sRecovered.pendingSaves `shouldBe` True
 
             -- 7. Boundary checks for isPermanentSyncError and safe IndexedDB delete ordering on putSyncConflict failure
-            isPermanentSyncError (ClientApiError 400 (ApiError ErrValidation "bad" Nothing)) `shouldBe` True
-            isPermanentSyncError (ClientApiError 403 (ApiError ErrForbidden "denied" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientApiError 400 (mkApiError ErrValidation "bad" Nothing)) `shouldBe` True
+            isPermanentSyncError (ClientApiError 403 (mkApiError ErrForbidden "denied" Nothing)) `shouldBe` True
             isPermanentSyncError (ClientHttpError 408 "timeout") `shouldBe` False
             isPermanentSyncError (ClientHttpError 429 "rate limited") `shouldBe` False
 
@@ -1610,7 +1610,7 @@ spec = do
                     , pendingSaves = Map.singleton doc1.id p1
                     }
             (sConflictFail, _) <- runActionQueue envFailConflict
-                [SyncItemCompleted authBase.authSessionSeq doc1.id (Left (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)))]
+                [SyncItemCompleted authBase.authSessionSeq doc1.id (Left (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing)))]
                 syncingForConflict
             readIORef delPendingOnFailRef `shouldReturn` []
             sConflictFail.lastError `shouldSatisfy` isJust
@@ -1991,7 +1991,7 @@ spec = do
                 (MethodGet, "/api/folders") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
-                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
 
             -- 1. Open v1 on smartphone, return to list, then update to v2 on PC
             let s0 :: ClientState
@@ -2137,7 +2137,7 @@ spec = do
             -- 6. Server 404 on clean refresh clears deleted document and returns to list
             (envNotFound, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodGet, "/api/documents/doc-reopen-off-1") ->
-                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "Document not found" Nothing))))
                 (MethodGet, "/api/documents") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                 _ ->
@@ -2189,7 +2189,7 @@ spec = do
                 (MethodGet, "/api/folders") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                 _ ->
-                    pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                    pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
 
             -- 1. AuthOfflineCached -> AuthSessionRevalidated with empty pendingSaves refreshes clean selected document
             let sOfflineCached :: ClientState
@@ -2316,7 +2316,7 @@ spec = do
             sRestoredDraft.restoredDraftDocId `shouldBe` Just docA.id
             sRestoredDraft.staleDraftPrompt `shouldBe` Nothing
 
-            (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "Document not found" Nothing)))))
+            (env404WithDraft, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "Document not found" Nothing)))))
             (sOrphaned404, _) <- runActionQueue env404WithDraft [RequestOpenDocument docA.id] sTrashedWithDraft
             sOrphaned404.selectedDocument `shouldBe` Nothing
             Map.member docA.id sOrphaned404.orphanedDrafts `shouldBe` True
@@ -2609,11 +2609,8 @@ spec = do
                         cnt <- readIORef conflictCountRef
                         writeIORef conflictCountRef (cnt + 1)
                         if cnt == 0
-                            then pure $ Right $ mkHttpResponse 409 $ encodeStrict $ ApiError
-                                { code    = ErrConflict
-                                , message = "Version conflict"
-                                , field   = Just "base_version"
-                                }
+                            then pure $ Right $ mkHttpResponse 409 $ encodeStrict $
+                                mkApiError ErrConflict "Version conflict" (Just "base_version")
                             else case req.body >>= Aeson.decodeStrict' of
                                 Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                     pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
@@ -2646,11 +2643,8 @@ spec = do
             (always409Env, always409ReqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
                     (MethodPut, "/api/auth/preferences") ->
-                        pure $ Right $ mkHttpResponse 409 $ encodeStrict $ ApiError
-                            { code    = ErrConflict
-                            , message = "Persistent conflict"
-                            , field   = Just "base_version"
-                            }
+                        pure $ Right $ mkHttpResponse 409 $ encodeStrict $
+                            mkApiError ErrConflict "Persistent conflict" (Just "base_version")
                     (MethodGet, "/api/auth/preferences") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict remoteEditedV2)))
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
@@ -2958,7 +2952,7 @@ spec = do
                     , guestDisplaySettings = guestBaselineDs
                     }
             (stBoot401, _) <- runActionQueue env
-                [ AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Expired" Nothing))) ]
+                [ AuthSessionChecked 1 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing))) ]
                 bootCheckingWithUserA
             stBoot401.displaySettings.theme `shouldBe` ThemeLight
             stBoot401.displaySettings.fontFamily `shouldBe` FontFamilyMono
@@ -2978,7 +2972,7 @@ spec = do
                     , guestDisplaySettings = guestDarkDs
                     }
             (stGuest401, _) <- runActionQueue env
-                [ AuthSessionChecked 1 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Unauth" Nothing))) ]
+                [ AuthSessionChecked 1 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Unauth" Nothing))) ]
                 bootGuest
             stGuest401.displaySettings.theme `shouldBe` ThemeDark
             let stUserBFromGuest :: ClientState
@@ -3016,7 +3010,7 @@ spec = do
                     , guestDisplaySettings = guestBaselineDs
                     }
             (stMid401, _) <- runActionQueue env
-                [ DocumentsLoaded 1 0 (Left (ClientApiError 401 (ApiError ErrUnauthorized "Expired" Nothing))) ]
+                [ DocumentsLoaded 1 0 (Left (ClientApiError 401 (mkApiError ErrUnauthorized "Expired" Nothing))) ]
                 stAuthUserA
             stMid401.displaySettings.theme `shouldBe` ThemeLight
             stMid401.displaySettings.mobileToolbarPosition `shouldBe` ToolbarBottomRight

@@ -62,6 +62,7 @@ import           TamaTsuzura.Server.Handler.Health            (handleHealth, han
 import           TamaTsuzura.Server.Handler.Organize          (foldersHandlers, tagsHandlers)
 import           TamaTsuzura.Server.Handler.PublicShare       (publicHandlers)
 import           TamaTsuzura.Server.Handler.Template          (templatesHandlers)
+import           TamaTsuzura.Server.Handler.Workspace         (workspaceHandlers)
 import           TamaTsuzura.Server.Logging                   (structuredAccessLogMiddleware, writeLogLineStderr)
 import           TamaTsuzura.Server.Middleware.AuthContext
     ( authContextMiddleware
@@ -234,6 +235,7 @@ serverHandlers :: SystemVersionInfo -> AuthSessionConfig -> StorageRunner -> Ser
 serverHandlers versionInfo authCfg storageRunner =
     handleHealth authCfg storageRunner
         :<|> handleSystemVersion versionInfo
+        :<|> workspaceHandlers storageRunner
         :<|> authHandlers authCfg storageRunner
         :<|> documentsHandlers authCfg storageRunner
         :<|> tagsHandlers storageRunner

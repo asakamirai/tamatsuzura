@@ -38,12 +38,9 @@ import           TamaTsuzura.Client.Api
     , createDocument
     , fetchStorageUsage
     , fetchUserCursorPositions
-    , fetchUserPreferences
+    , fetchWorkspaceBootstrap
     , getCurrentUser
     , getDocument
-    , listDocuments
-    , listFoldersWithStatus
-    , listTagsWithStatus
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -96,10 +93,11 @@ import           TamaTsuzura.Client.Routing
     , HistoryMode(..)
     )
 import           TamaTsuzura.Common.Api
-    ( CreateDocumentRequest(..)
+    ( BootstrapSection(..)
+    , CreateDocumentRequest(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
-    , defaultDocumentListQuery
+    , allBootstrapSections
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -114,8 +112,8 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Text         (ToText(..))
 
 import           TamaTsuzura.Client.Action
-    ( ClientAction(..)
-    , AccountSettingsAction(..)
+    ( AccountSettingsAction(..)
+    , ClientAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
@@ -138,6 +136,7 @@ import           TamaTsuzura.Client.State
     , closeDiffBeforeSaveState
     , BulkOrganizeState(..)
     , emptyBulkOrganizeState
+    , TemplateModalState(..)
     , ClientState(..)
     , BulkTrashState(..)
     , WritingStatsState(..)
@@ -177,7 +176,6 @@ import           TamaTsuzura.Client.Update.Core
     , currentAppRoute
     , enterInvalidPublicShareRoute
     , createLocalOfflineDocumentWithFolder
-    , loadUserTemplatesFromServer
     , executeCreateFromTemplate
     , executeDuplicateDocument
     , executeForkFromRevision
@@ -529,8 +527,13 @@ handlePostOpenIdleHydrationFired env seqNo = do
                             else s.prefsSync
                     }
                 when shouldPullPrefs $
-                    withAuthedApi env (fmap (ServerUserPreferencesLoaded seqNo uid) . fetchUserPreferences)
-                withAuthedApi env (fmap (ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
+                    withAuthedApi env $ \ api -> do
+                        now <- env.getCurrentUtcTime
+                        let sections = Set.fromList [BootstrapPreferences, BootstrapCursors]
+                        WorkspaceBootstrapLoaded seqNo st.listRequestSeq st.templateModal.tplRequestSeq uid st.filterState.status sections now
+                            <$> fetchWorkspaceBootstrap api sections Nothing Nothing
+                unless shouldPullPrefs $
+                    withAuthedApi env (fmap (ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
             when (not st.workspaceLoad.fullOfflineStoreLoaded && not st.workspaceLoad.fullOfflineStoreLoading) $
                 io (BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
 
@@ -953,18 +956,29 @@ discardLocalUnsyncedDocument env docId = do
         resetEditorForDocumentLeave env
         syncBrowserUrl env HistoryReplace RouteHome
 
--- | 認証確立後に文書一覧・タグ・フォルダ・オフラインストア・ドラフト・設定・カーソル位置を一括読み込みする。
+-- | 認証確立後に文書一覧・タグ・フォルダ・テンプレート・オフラインストア・ドラフト・設定・カーソル位置・容量を一括読み込みする。
+-- サーバ側取得は @GET /api/workspace/bootstrap@ の単一リクエストへ集約する (M77 RF-API-04)。
 loadAuthenticatedWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 loadAuthenticatedWorkspace env = do
     st <- get
-    case currentAuthSession st of
-        Nothing -> pure ()
-        Just _ -> do
+    case (currentAuthSession st, currentUserId st) of
+        (Just _, Just uid) -> do
             let authSeq :: Int
                 authSeq = st.authSessionSeq
 
                 nextListSeq :: Int
                 nextListSeq = st.listRequestSeq + 1
+
+                nextTplSeq :: Int
+                nextTplSeq = st.templateModal.tplRequestSeq + 1
+
+                isOnline :: Bool
+                isOnline = st.networkStatus == NetworkOnline
+
+                sections :: Set.Set BootstrapSection
+                sections
+                    | isOnline  = allBootstrapSections
+                    | otherwise = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
             modify $ \ s -> s
                 { listRequestSeq         = nextListSeq
                 , isLoadingDocuments     = True
@@ -972,37 +986,37 @@ loadAuthenticatedWorkspace env = do
                 , draftsLoading          = True
                 , cursorPositionsLoading = True
                 , docViewModesLoading    = True
-                , prefsSync              = s.prefsSync { prefsLocalLoading = True }
+                , templateModal          =
+                    if isOnline
+                        then s.templateModal { tplLoading = True, tplRequestSeq = nextTplSeq }
+                        else s.templateModal
+                , prefsSync              = s.prefsSync
+                    { prefsLocalLoading = True
+                    , prefsSyncStatus   = if isOnline then PrefsSyncSyncing else s.prefsSync.prefsSyncStatus
+                    }
                 , workspaceLoad          = s.workspaceLoad
                     { workspaceBootstrapped    = True
                     , listDataRequested        = True
                     , tagsFoldersRequested     = True
-                    , templatesRequested       = True
+                    , templatesRequested       = isOnline || s.workspaceLoad.templatesRequested
                     , fullOfflineStoreLoading  = True
-                    , serverPrefsSyncRequested = s.networkStatus == NetworkOnline || s.workspaceLoad.serverPrefsSyncRequested
+                    , serverPrefsSyncRequested = isOnline || s.workspaceLoad.serverPrefsSyncRequested
                     , bgHydrationScheduled     = True
                     }
                 }
-            withAuthedApi env (\ api -> DocumentsLoaded authSeq nextListSeq <$> listDocuments api defaultDocumentListQuery)
-            withAuthedApi env (\ api -> TagsLoaded authSeq st.filterState.status <$> listTagsWithStatus api st.filterState.status)
-            withAuthedApi env (\ api -> FoldersLoaded authSeq st.filterState.status <$> listFoldersWithStatus api st.filterState.status)
-            loadUserTemplatesFromServer env
-            for_ (currentUserId st) $ \ uid -> do
-                io $ do
-                    eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
-                    ePending   <- env.offlineStore.listPendingSaves uid
-                    OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
-                io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
-                io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
-                io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-                io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-                when (st.networkStatus == NetworkOnline) $ do
-                    modify (\ s -> s { prefsSync = s.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
-                    withAuthedApi env (fmap (ServerUserPreferencesLoaded authSeq uid) . fetchUserPreferences)
-                    withAuthedApi env (fmap (ServerCursorPositionsLoaded authSeq uid) . fetchUserCursorPositions)
-                    withAuthedApi env $ \ api -> do
-                        now <- env.getCurrentUtcTime
-                        AccountSettingsAct . StorageUsageLoaded authSeq now <$> fetchStorageUsage api
+            withAuthedApi env $ \ api -> do
+                now <- env.getCurrentUtcTime
+                WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid st.filterState.status sections now
+                    <$> fetchWorkspaceBootstrap api sections (Just st.filterState.status) Nothing
+            io $ do
+                eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
+                ePending   <- env.offlineStore.listPendingSaves uid
+                OfflineSummariesLoaded authSeq eSummaries ePending <$> env.offlineStore.listSyncConflicts uid
+            io (DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
+            io (CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
+            io (DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
+            io (UserExtensionPrefsLoaded authSeq st.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+        _ -> pure ()
 
 -- | 未保存変更の確認を経た遷移要求 ('PendingNavigation') を実際の文書切替・作成・複製・ログアウト等へ実行する。
 executeNavigation :: ClientEnv -> PendingNavigation -> Effect () () ClientState ClientAction

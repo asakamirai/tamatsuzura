@@ -5069,7 +5069,11 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
         fetchCalls.push({ url, init });
         return {
           status: 200,
-          headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }),
+          headers: new Headers(
+            url.endsWith("/me")
+              ? { "X-TamaTsuzura-User-Id": "user-alice" }
+              : { "X-TamaTsuzura-User-Id": "user-alice", ETag: 'W/"doc42-v1"' }
+          ),
           text: async () => (url.endsWith("/me") ? '{"user":{"id":"user-alice"}}' : '{"id":"doc-42"}'),
         };
       },
@@ -5081,7 +5085,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       assert.equal(c.init.cache, "no-store");
     }
     const authEnv1 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
-    assert.equal(authEnv1, 'OK2\n200\nuser-alice\n{"user":{"id":"user-alice"}}');
+    assert.equal(authEnv1, 'OK3\n200\nuser-alice\n\n{"user":{"id":"user-alice"}}');
     // Strictly one-shot: second consume returns null
     const authEnv2 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
     assert.equal(authEnv2, null);
@@ -5089,7 +5093,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     assert.equal(await ctrl.consume("/editor/api/documents/doc-42", "POST", {}), null);
     assert.equal(await ctrl.consume("/editor/api/documents/doc-42", "GET", { "X-CSRF-Token": "tok" }), null);
     const docEnv = await ctrl.consume("/editor/api/documents/doc-42", "GET", { Accept: "application/json" });
-    assert.equal(docEnv, 'OK2\n200\nuser-alice\n{"id":"doc-42"}');
+    assert.equal(docEnv, 'OK3\n200\nuser-alice\nW/"doc42-v1"\n{"id":"doc-42"}');
 
     // 401 on /api/auth/me immediately discards pending doc prefetch
     let docAborted = false;
@@ -5107,7 +5111,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       },
     });
     const env401 = await ctrl401.consume("/editor/api/auth/me", "GET", {});
-    assert.ok(env401.startsWith("OK2\n401\n"));
+    assert.ok(env401.startsWith("OK3\n401\n"));
     assert.equal(docAborted, true);
     assert.equal(await ctrl401.consume("/editor/api/documents/doc-42", "GET", {}), null);
 

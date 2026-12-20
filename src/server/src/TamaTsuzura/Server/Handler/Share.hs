@@ -18,13 +18,15 @@ import           Data.Time.Clock                              (getCurrentTime)
 import qualified Data.Vault.Lazy                              as Vault
 import           Servant                                      (Handler, NoContent(..), Server, (:<|>)(..))
 import qualified Servant
-import           TamaTsuzura.Common.Api                       (validationErrorToApiError)
+import           TamaTsuzura.Common.Api.Raw
+    ( RawUpsertDocumentShareRequest
+    , validateRawUpsertDocumentShareRequest
+    )
 import           TamaTsuzura.Common.Auth                      (UserId, UserProfile(..))
+import           TamaTsuzura.Common.Document                  (DocumentId)
 import           TamaTsuzura.Common.Share
     ( DocumentShareStatusResponse
-    , UpsertDocumentShareRequest
     , ValidatedUpsertDocumentShareRequest(..)
-    , validateUpsertDocumentShareRequest
     )
 import           TamaTsuzura.Common.Text                      (ToText(..))
 import           TamaTsuzura.Server.Api
@@ -40,8 +42,8 @@ import           TamaTsuzura.Server.Handler.Common
     , argon2IpBurstSpec
     , argon2UserBurstSpec
     , logStderrText
-    , parseIdOrThrow
     , runStorage
+    , validateRawOrThrow
     , withAuthRateLimit
     )
 import           TamaTsuzura.Server.Logging                   (lookupClientIpFromVault)
@@ -56,43 +58,37 @@ import           TamaTsuzura.Server.Storage.Share
     )
 
 -- | @/api/documents/:id/share@ の Servant サーバー定義。
-documentShareHandlers :: AuthSessionConfig -> StorageRunner -> Text -> Server DocumentShareApi
-documentShareHandlers authCfg storageRunner rawId =
-    handleGetDocumentShare storageRunner rawId
-        :<|> handleUpsertDocumentShare authCfg storageRunner rawId
-        :<|> handleDeleteDocumentShare storageRunner rawId
+documentShareHandlers :: AuthSessionConfig -> StorageRunner -> DocumentId -> Server DocumentShareApi
+documentShareHandlers authCfg storageRunner docId =
+    handleGetDocumentShare storageRunner docId
+        :<|> handleUpsertDocumentShare authCfg storageRunner docId
+        :<|> handleDeleteDocumentShare storageRunner docId
 
 -- | @GET /api/documents/:id/share@ — 文書の共有設定状態を取得する。
 handleGetDocumentShare ::
        StorageRunner
-    -> Text
+    -> DocumentId
     -> SessionAuthContext
     -> Handler DocumentShareStatusResponse
-handleGetDocumentShare storageRunner rawId sessionCtx = do
+handleGetDocumentShare storageRunner docId sessionCtx = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
-    docId <- parseIdOrThrow rawId
     runStorage storageRunner (\ handle -> getDocumentShareStatus handle ownerId docId)
 
--- | @PUT /api/documents/:id/share@ — 文書の公開共有リンクを作成または更新する。
+-- | @POST /api/documents/:id/share@ — 文書の公開共有リンクを作成または更新する。
 handleUpsertDocumentShare ::
        AuthSessionConfig
     -> StorageRunner
-    -> Text
+    -> DocumentId
     -> CsrfVerifiedSession
     -> Vault.Vault
-    -> UpsertDocumentShareRequest
+    -> RawUpsertDocumentShareRequest
     -> Handler DocumentShareStatusResponse
-handleUpsertDocumentShare authCfg storageRunner rawId csrfSession reqVault rawReq = do
+handleUpsertDocumentShare authCfg storageRunner docId csrfSession reqVault rawReq = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
-    docId <- parseIdOrThrow rawId
     now <- liftIO getCurrentTime
-    req <-
-        either
-            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
-            pure
-            (validateUpsertDocumentShareRequest now rawReq)
+    req <- validateRawOrThrow (validateRawUpsertDocumentShareRequest now) rawReq
     passcodeUpdate <- case req.passcodeUpdate of
         SetPasscode pc -> do
             let mClientIp :: Maybe Text
@@ -140,12 +136,11 @@ handleUpsertDocumentShare authCfg storageRunner rawId csrfSession reqVault rawRe
 -- | @DELETE /api/documents/:id/share@ — 文書の公開共有リンクを無効化する。
 handleDeleteDocumentShare ::
        StorageRunner
-    -> Text
+    -> DocumentId
     -> CsrfVerifiedSession
     -> Handler NoContent
-handleDeleteDocumentShare storageRunner rawId csrfSession = do
+handleDeleteDocumentShare storageRunner docId csrfSession = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
-    docId <- parseIdOrThrow rawId
     () <- runStorage storageRunner (\ handle -> deleteDocumentShare handle ownerId docId)
     pure NoContent

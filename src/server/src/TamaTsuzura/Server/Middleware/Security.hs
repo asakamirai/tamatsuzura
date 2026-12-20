@@ -38,7 +38,12 @@ import qualified Data.Text                       as Txt
 import qualified Data.Text.Encoding              as TxtEnc
 import qualified Network.HTTP.Types              as Http
 import qualified Network.Wai                     as Wai
-import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api
+    ( ApiError
+    , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , mkApiErrorWithReason
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Server.Api
     ( ApiRoutePolicy(..)
@@ -407,8 +412,5 @@ lookupAll key = foldr collect []
         | otherwise = acc
 
 forbiddenError :: Text -> ApiError
-forbiddenError msg = ApiError
-    { code    = ErrForbidden
-    , message = msg
-    , field   = Nothing
-    }
+forbiddenError msg =
+    mkApiErrorWithReason ErrForbidden ReasonOriginMismatch msg Nothing

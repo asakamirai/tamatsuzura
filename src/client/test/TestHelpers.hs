@@ -347,6 +347,7 @@ mkFullMockClientEnv handler listDraftsIo pickFileIo = do
             { baseUrl        = defaultApiBaseUrl
             , transport      = transport
             , expectedUserId = Nothing
+            , etagCache      = Nothing
             }
 
         storage :: DraftStorage

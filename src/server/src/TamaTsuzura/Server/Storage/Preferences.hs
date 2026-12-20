@@ -7,12 +7,14 @@
 module TamaTsuzura.Server.Storage.Preferences
     ( -- * ユーザー設定同期永続化 (所有者分離・楽観ロック)
       getUserPreferences
+    , getUserPreferencesInTx
     , upsertUserPreferences
     , upsertUserPreferencesAt
     , upsertUserPreferencesCanonical
     , upsertUserPreferencesCanonicalAt
       -- * 文書別カーソル位置同期永続化 (所有者分離・LWW・LRU 上限)
     , listUserCursorPositions
+    , listUserCursorPositionsInTx
     , upsertUserCursorPositions
     , upsertUserCursorPositionsAt
     ) where
@@ -116,7 +118,14 @@ getUserPreferences ::
        StorageHandle
     -> UserId
     -> IO (Either StorageError UserPreferencesResponse)
-getUserPreferences handle uid = runReadTx handle $ do
+getUserPreferences handle uid =
+    runReadTx handle (getUserPreferencesInTx uid)
+
+-- | 読み取り専用トランザクション内で指定ユーザーの同期設定を取得する。
+getUserPreferencesInTx ::
+       UserId
+    -> StorageTx 'ReadOnly UserPreferencesResponse
+getUserPreferencesInTx uid = do
     mRow <- txQueryOptional
         ("user_preferences for user: " <> toText uid)
         "SELECT preferences_json, version, updated_at\
@@ -248,7 +257,14 @@ listUserCursorPositions ::
        StorageHandle
     -> UserId
     -> IO (Either StorageError CursorPositionsResponse)
-listUserCursorPositions handle uid = runReadTx handle $ do
+listUserCursorPositions handle uid =
+    runReadTx handle (listUserCursorPositionsInTx uid)
+
+-- | 読み取り専用トランザクション内で指定ユーザーの文書別カーソル位置一覧を取得する。
+listUserCursorPositionsInTx ::
+       UserId
+    -> StorageTx 'ReadOnly CursorPositionsResponse
+listUserCursorPositionsInTx uid = do
     rows <- txQuery
         "SELECT document_id, cursor_offset, scroll_top, updated_at\
         \ FROM user_cursor_positions\

@@ -262,8 +262,9 @@ import           TamaTsuzura.Client.View
     , viewClient
     )
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
+    , BatchFetchDocumentsResponse(..)
     , DocumentBatchResponse(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
@@ -1465,6 +1466,8 @@ spec = do
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-2" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc2))))
+                        (MethodPost, u) | Txt.isSuffixOf "/api/documents/batch-fetch" u ->
+                            pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (BatchFetchDocumentsResponse [doc1, doc2] [] [])))))
                         (MethodPost, u) | Txt.isSuffixOf "/api/documents/batch" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (DocumentBatchResponse [trashedDoc1.id] [])))))
                         (MethodPost, u) | Txt.isSuffixOf "/restore" u ->
@@ -1648,7 +1651,7 @@ spec = do
             metaHtml `shouldSatisfy` Txt.isInfixOf "work/notes"
             metaHtml `shouldSatisfy` Txt.isInfixOf "#メモ"
             metaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionBulkExport
-            formatApiClientError jaMessages (ClientApiError 404 (ApiError ErrNotFound "missing" Nothing))
+            formatApiClientError jaMessages (ClientApiError 404 (mkApiError ErrNotFound "missing" Nothing))
                 `shouldBe` jaMessages.errNotFoundMessage
             formatValidationError jaMessages (DocumentValError TitleContainsControlChar)
                 `shouldSatisfy` Txt.isInfixOf jaMessages.errValidationPrefix
@@ -1979,7 +1982,7 @@ spec = do
             (sCancelled, _) <- runActionQueue envAbort [BackupZipAct CancelBulkExport] sExporting
             sCancelled.bulkExport.bulkExportHandle `shouldBe` Nothing
             readIORef abortedRef >>= (`shouldBe` [42])
-            (sExpired, _) <- runActionQueue envAbort [BackupZipAct (BulkExportDocLoaded 1 0 99 0 1 [] [] (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))] (authState0 { bulkExport = authState0.bulkExport { isBulkExporting = True, bulkExportHandle = Just 99 } })
+            (sExpired, _) <- runActionQueue envAbort [BackupZipAct (BulkExportDocLoaded 1 0 99 0 1 [] [] (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))] (authState0 { bulkExport = authState0.bulkExport { isBulkExporting = True, bulkExportHandle = Just 99 } })
             sExpired.bulkExport.bulkExportHandle `shouldBe` Nothing
             readIORef abortedRef >>= (`shouldBe` [42, 99])
 
@@ -2060,7 +2063,9 @@ spec = do
                     (\ req ->
                         if Txt.isInfixOf "/api/documents?" req.url
                             then pure (Right (mkHttpResponse 200 (encodeStrict pageResp)))
-                            else pure (Right (mkHttpResponse 200 (encodeStrict srvDoc)))
+                            else if Txt.isSuffixOf "/api/documents/batch-fetch" req.url
+                                then pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse [srvDoc] [] []))))
+                                else pure (Right (mkHttpResponse 200 (encodeStrict srvDoc)))
                     )
                     (pure (Right []))
                     (pure FilePickCancelled)

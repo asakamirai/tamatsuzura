@@ -1,8 +1,14 @@
+{-# LANGUAGE AllowAmbiguousTypes   #-}
 {-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE FlexibleContexts      #-}
+{-# LANGUAGE FlexibleInstances     #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE PolyKinds             #-}
+{-# LANGUAGE ScopedTypeVariables   #-}
+{-# LANGUAGE TypeApplications      #-}
 {-# LANGUAGE TypeFamilies          #-}
 {-# LANGUAGE TypeOperators         #-}
 
@@ -19,6 +25,7 @@ module TamaTsuzura.Server.Api
     , TamaTsuzuraApi
     , AuthApi
     , AuthPreferencesApi
+    , WorkspaceApi
     , DocumentsApi
     , DocumentByIdApi
     , DocumentShareApi
@@ -30,6 +37,10 @@ module TamaTsuzura.Server.Api
     , TemplatesApi
     , TemplateByIdApi
     , tamaTsuzuraApiProxy
+      -- * Servant 型レベルルートイントロスペクション (OpenAPI 契約検証用、M77 RF-API-03)
+    , ApiRouteSpec(..)
+    , HasApiRoutes(..)
+    , collectApiRoutes
       -- * ルート属性表 (単一真実源)
     , RouteAuthMode(..)
     , RouteBodyLimitClass(..)
@@ -37,7 +48,21 @@ module TamaTsuzura.Server.Api
     , isApiPathSegments
     , normalizedRequestPathSegments
     , resolveApiRoutePolicy
-      -- * リクエストパラメータ検証
+      -- * ドメイン型付きパラメータ・クエリ検証 (re-export)
+    , DocumentIdParam(..)
+    , TemplateIdParam(..)
+    , SessionIdParam(..)
+    , ShareTokenParam(..)
+    , RevisionNumberParam(..)
+    , TagParam(..)
+    , DocumentStatusParam(..)
+    , DiffContextParam(..)
+    , QueryRecord
+    , ParseQueryRecord(..)
+    , DocumentListQueryTag
+    , RevisionListQueryTag
+    , CompareRevisionsQueryTag
+    , WorkspaceBootstrapQueryTag
     , RawDocumentListQuery(..)
     , emptyRawDocumentListQuery
     , parseDocumentListQuery
@@ -48,6 +73,9 @@ module TamaTsuzura.Server.Api
     , parseRevisionListQuery
     , CompareRevisionsQuery(..)
     , parseCompareRevisionsQuery
+    , WorkspaceBootstrapQuery(..)
+    , defaultWorkspaceBootstrapQuery
+    , parseWorkspaceBootstrapQuery
     , parseDiffContextParam
     , parseFoldersStatusQuery
     , parseDocumentIdParam
@@ -62,16 +90,14 @@ module TamaTsuzura.Server.Api
     , apiErrorFormatters
     ) where
 
-import           Data.Aeson                       (encode)
-import           Data.Bifunctor                   (first)
 import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString                  as BS
-import qualified Data.ByteString.Char8            as BS8
-import qualified Data.Char                        as Char
+import           Data.Kind                        (Type)
 import           Data.Proxy                       (Proxy(..))
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import qualified Data.Text.Encoding               as TxtEnc
+import           GHC.TypeLits                     (KnownNat, KnownSymbol, Symbol, natVal, symbolVal)
 import qualified Network.HTTP.Types               as Http
 import qualified Network.Wai                      as Wai
 import           Servant
@@ -90,6 +116,7 @@ import           Servant
     , PostCreated
     , Put
     , QueryParam
+    , ReflectMethod(..)
     , ReqBody
     , ServerError(..)
     , StdMethod(DELETE, POST)
@@ -101,120 +128,112 @@ import           Servant
     )
 import           Servant.Server.Experimental.Auth (AuthServerData)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
-    , CreateDocumentRequest
-    , DeleteFolderRequest
-    , DocumentBatchRequest
+    ( ApiErrorCode(..)
+    , BatchFetchDocumentsResponse
     , DocumentBatchResponse
-    , DocumentListQuery(..)
+    , DocumentListQuery
     , DocumentListResponse
-    , DocumentSortOrder
-    , DocumentStatusFilter
-    , FolderFilter(..)
     , FolderListResponse
     , FolderMutationResponse
     , HealthStatus
-    , ListLimit
-    , ListOffset
-    , RenameFolderRequest
-    , RenameTagRequest
-    , SearchQuery
     , SystemVersionInfo
-    , TagFilter(..)
-    , TagFilterMode(..)
     , TagListResponse
     , TagMutationResponse
     , UpdateDocumentPinRequest
-    , UpdateDocumentRequest
-    , defaultDocumentSortOrder
-    , defaultDocumentStatusFilter
-    , defaultListLimitValue
-    , defaultListOffsetValue
-    , defaultTagFilterMode
-    , mkListLimit
-    , mkListOffset
-    , mkSearchQuery
-    , parseDocumentSortOrder
-    , parseDocumentStatusFilter
-    , parseTagFilterMode
-    , validationErrorToApiError
+    , WorkspaceBootstrapResponse
+    , mkApiError
+    )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawBatchFetchDocumentsRequest
+    , RawBatchUpsertCursorsRequest
+    , RawChangePasswordRequest
+    , RawCreateDocumentRequest
+    , RawDeleteAccountRequest
+    , RawDeleteFolderRequest
+    , RawDocumentBatchRequest
+    , RawLoginRequest
+    , RawRegisterRequest
+    , RawRenameFolderRequest
+    , RawRenameTagRequest
+    , RawRestoreRevisionRequest
+    , RawUnlockSharedDocumentRequest
+    , RawUpdateDocumentRequest
+    , RawUpdateProfileRequest
+    , RawUpdateRevisionMetadataRequest
+    , RawUpdateUserPreferencesRequest
+    , RawUpsertDocumentShareRequest
+    , RawUpsertTemplateRequest
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse
     , AuthSessionResponse
-    , ChangePasswordRequest
-    , DeleteAccountRequest
-    , LoginRequest
-    , RegisterRequest
     , RevokeSessionsResponse
-    , SessionId
     , StorageUsageResponse
-    , UpdateProfileRequest
     , UpdateTrashRetentionRequest
     , UserProfile
-    , mkSessionId
     )
-import           TamaTsuzura.Common.Diff          (defaultContextLines)
 import           TamaTsuzura.Common.DocLink       (BacklinksResponse)
-import           TamaTsuzura.Common.Document
-    ( Document
-    , DocumentFormat
-    , DocumentId
-    , DocumentSummary
-    , FolderPath
-    , RevisionNumber
-    , Tag
-    , mkDocumentId
-    , mkFolderPath
-    , mkRevisionNumber
-    , mkTag
-    , mkTagSet
-    , parseDocumentFormat
-    )
+import           TamaTsuzura.Common.Document      (Document, DocumentSummary)
 import           TamaTsuzura.Common.Preferences
-    ( BatchUpsertCursorsRequest
-    , BatchUpsertCursorsResponse
+    ( BatchUpsertCursorsResponse
     , CursorPositionsResponse
-    , UpdateUserPreferencesRequest
     , UserPreferencesResponse
     )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest
-    , RevisionCompareResponse
+    ( RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
     , RevisionSummary
-    , UpdateRevisionMetadataRequest
     )
 import           TamaTsuzura.Common.Share
     ( DocumentShareStatusResponse
     , PublicSharedDocumentResponse
-    , ShareToken
-    , UnlockSharedDocumentRequest
-    , UpsertDocumentShareRequest
-    , mkShareToken
     )
-import           TamaTsuzura.Common.Template
-    ( DocumentTemplate
-    , TemplateId
-    , TemplateListResponse
-    , UpsertTemplateRequest
-    , mkTemplateId
-    )
-import           TamaTsuzura.Common.Validation
-    ( maxDiffContextLines
-    , maxListLimit
-    , minDiffContextLines
-    , minListLimit
-    , minRevisionNumber
+import           TamaTsuzura.Common.Template      (DocumentTemplate, TemplateListResponse)
+import           TamaTsuzura.Server.Api.Params
+    ( CompareRevisionsQuery(..)
+    , CompareRevisionsQueryTag
+    , DiffContextParam(..)
+    , DocumentIdParam(..)
+    , DocumentListQueryTag
+    , DocumentStatusParam(..)
+    , ParseQueryRecord(..)
+    , QueryRecord
+    , RawDocumentListQuery(..)
+    , RawRevisionListQuery(..)
+    , RevisionListQuery(..)
+    , RevisionListQueryTag
+    , RevisionNumberParam(..)
+    , SessionIdParam(..)
+    , ShareTokenParam(..)
+    , TagParam(..)
+    , TemplateIdParam(..)
+    , WorkspaceBootstrapQuery(..)
+    , WorkspaceBootstrapQueryTag
+    , apiErrorHttpStatus
+    , apiErrorToServerError
+    , decodeTaggedFieldError
+    , defaultRevisionListQuery
+    , defaultWorkspaceBootstrapQuery
+    , emptyRawDocumentListQuery
+    , emptyRawRevisionListQuery
+    , extractAesonErrorField
+    , jsonContentType
+    , parseCompareRevisionsQuery
+    , parseDiffContextParam
+    , parseDocumentIdParam
+    , parseDocumentListQuery
+    , parseFoldersStatusQuery
+    , parseRevisionListQuery
+    , parseRevisionNumberParam
+    , parseSessionIdParam
+    , parseShareTokenParam
+    , parseTemplateIdParam
+    , parseWorkspaceBootstrapQuery
     )
 import           TamaTsuzura.Server.Storage.Auth  (AuthenticatedSession)
-import           Text.Read                        (readMaybe)
 
 -- | Servant 'AuthProtect' 用の独自認証方式タグ。
--- 型レベル文字列 (@Symbol@) を直接タグに用いると 'AuthServerData' が孤立型族インスタンス
--- (@-Worphans@) となるため、本モジュール固有の昇格データ型を用いる。
 data AuthScheme
     = CookieSession
       -- ^ 読み取り専用エンドポイント向け Cookie セッション認証
@@ -228,15 +247,12 @@ type SessionAuth = AuthProtect 'CookieSession
 type SessionCsrfAuth = AuthProtect 'CookieSessionCsrf
 
 -- | 読み取り専用認証 ('SessionAuth') を通過したセッションコンテキスト。
--- 'CsrfVerifiedSession' と別型に分離することで、Servant の 'Context' 解決を一意にしつつ
--- 状態変更ハンドラでの CSRF 検証漏れをコンパイル時に防止する。
 newtype SessionAuthContext = SessionAuthContext
     { authenticated :: AuthenticatedSession
       -- ^ SQLite で検証済みのセッションおよび所有ユーザープロフィール
     } deriving (Eq, Show)
 
 -- | Cookie セッション認証および @X-CSRF-Token@ 照合 ('SessionCsrfAuth') を通過したセッションコンテキスト。
--- すべての状態変更エンドポイントハンドラは本型を引数に要求することで CSRF 検証を型レベルで強制する。
 newtype CsrfVerifiedSession = CsrfVerifiedSession
     { authenticated :: AuthenticatedSession
       -- ^ SQLite で検証済みかつ CSRF 照合済みのセッションおよび所有ユーザープロフィール
@@ -246,11 +262,8 @@ type instance AuthServerData SessionAuth     = SessionAuthContext
 type instance AuthServerData SessionCsrfAuth = CsrfVerifiedSession
 
 -- | @Cookie@ ヘッダを UTF-8 検証で 400 にせず生のバイト列のまま受け取るための薄いラッパ。
--- 同一オリジン上の無関係な第三者 Cookie に非 UTF-8 値が含まれていても、ログイン・新規登録が
--- 誤って 400 Bad Request にならないようにするために用いる。
 newtype RawCookieHeader = RawCookieHeader
     { unWrap :: ByteString
-      -- ^ 生の @Cookie@ ヘッダ値バイト列
     } deriving (Eq, Show)
 
 instance FromHttpApiData RawCookieHeader where
@@ -258,11 +271,8 @@ instance FromHttpApiData RawCookieHeader where
     parseHeader   = Right . RawCookieHeader
 
 -- | @User-Agent@ ヘッダを UTF-8 検証で 400 にせず生のバイト列のまま受け取るための薄いラッパ。
--- 非標準バイト列を含むクライアント UA であってもログイン・新規登録・パスワード変更を阻害せず、
--- ハンドラ側で安全にデコード・サニタイズ要約する。
 newtype RawUserAgentHeader = RawUserAgentHeader
     { unWrap :: ByteString
-      -- ^ 生の @User-Agent@ ヘッダ値バイト列
     } deriving (Eq, Show)
 
 instance FromHttpApiData RawUserAgentHeader where
@@ -279,6 +289,8 @@ type TamaTsuzuraApi
                   :> "version"
                   :> SessionAuth
                   :> Get '[JSON] SystemVersionInfo
+           :<|> "workspace"
+                  :> WorkspaceApi
            :<|> "auth"
                   :> AuthApi
            :<|> "documents"
@@ -293,6 +305,14 @@ type TamaTsuzuraApi
                   :> PublicApi
            )
 
+-- | ワークスペース統合取得 (@/api/workspace/...@) の Servant 型定義 (M77 RF-API-04)。
+type WorkspaceApi
+    = "bootstrap"
+        :> SessionAuth
+        :> QueryRecord WorkspaceBootstrapQueryTag WorkspaceBootstrapQuery
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] WorkspaceBootstrapResponse)
+
 -- | 認証・セッション管理 (@/api/auth/...@) の Servant 型定義。
 type AuthApi
     =      "register"
@@ -300,14 +320,14 @@ type AuthApi
         :> Header "Cookie" RawCookieHeader
         :> Vault
         :> Header "User-Agent" RawUserAgentHeader
-        :> ReqBody '[JSON] RegisterRequest
+        :> ReqBody '[JSON] RawRegisterRequest
         :> PostCreated '[JSON] (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
       :<|> "login"
         :> IsSecure
         :> Header "Cookie" RawCookieHeader
         :> Vault
         :> Header "User-Agent" RawUserAgentHeader
-        :> ReqBody '[JSON] LoginRequest
+        :> ReqBody '[JSON] RawLoginRequest
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text, Header "X-TamaTsuzura-User-Id" Text] AuthSessionResponse)
       :<|> "logout"
         :> SessionCsrfAuth
@@ -318,14 +338,14 @@ type AuthApi
         :> Get '[JSON] AuthSessionResponse
       :<|> "profile"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] UpdateProfileRequest
+        :> ReqBody '[JSON] RawUpdateProfileRequest
         :> Put '[JSON] UserProfile
       :<|> "password"
         :> SessionCsrfAuth
         :> IsSecure
         :> Vault
         :> Header "User-Agent" RawUserAgentHeader
-        :> ReqBody '[JSON] ChangePasswordRequest
+        :> ReqBody '[JSON] RawChangePasswordRequest
         :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "sessions"
         :> SessionAuth
@@ -340,14 +360,14 @@ type AuthApi
         :> IsSecure
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
       :<|> "sessions"
-        :> Capture "sessionId" Text
+        :> Capture "sessionId" SessionIdParam
         :> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
       :<|> "account"
         :> SessionCsrfAuth
         :> IsSecure
         :> Vault
-        :> ReqBody '[JSON] DeleteAccountRequest
+        :> ReqBody '[JSON] RawDeleteAccountRequest
         :> Verb 'DELETE 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
       :<|> "storage-usage"
         :> SessionAuth
@@ -362,53 +382,47 @@ type AuthApi
 -- | ユーザー設定・文書別カーソル位置同期 (@/api/auth/preferences...@) の Servant 型定義。
 type AuthPreferencesApi
     =      SessionAuth
-        :> Get '[JSON] UserPreferencesResponse
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] UserPreferencesResponse)
       :<|> SessionCsrfAuth
-        :> ReqBody '[JSON] UpdateUserPreferencesRequest
+        :> ReqBody '[JSON] RawUpdateUserPreferencesRequest
         :> Put '[JSON] UserPreferencesResponse
       :<|> "cursors"
         :> SessionAuth
         :> Get '[JSON] CursorPositionsResponse
       :<|> "cursors"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] BatchUpsertCursorsRequest
+        :> ReqBody '[JSON] RawBatchUpsertCursorsRequest
         :> Put '[JSON] BatchUpsertCursorsResponse
 
 -- | 文書コレクション配下 (@/api/documents...@) の Servant 型定義。
 type DocumentsApi
     =      SessionAuth
-        :> QueryParam "status" Text
-        :> QueryParam "tag" Text
-        :> QueryParam "tags" Text
-        :> QueryParam "tag_mode" Text
-        :> QueryParam "untagged" Text
-        :> QueryParam "folder" Text
-        :> QueryParam "include_subfolders" Text
-        :> QueryParam "unfoldered" Text
-        :> QueryParam "format" Text
-        :> QueryParam "pinned" Text
-        :> QueryParam "q" Text
-        :> QueryParam "sort" Text
-        :> QueryParam "limit" Text
-        :> QueryParam "offset" Text
-        :> Get '[JSON] DocumentListResponse
+        :> QueryRecord DocumentListQueryTag DocumentListQuery
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] DocumentListResponse)
       :<|> SessionCsrfAuth
         :> Header "Idempotency-Key" Text
-        :> ReqBody '[JSON] CreateDocumentRequest
+        :> ReqBody '[JSON] RawCreateDocumentRequest
         :> PostCreated '[JSON] Document
       :<|> "batch"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] DocumentBatchRequest
+        :> ReqBody '[JSON] RawDocumentBatchRequest
         :> Post '[JSON] DocumentBatchResponse
-      :<|> Capture "id" Text
+      :<|> "batch-fetch"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawBatchFetchDocumentsRequest
+        :> Post '[JSON] BatchFetchDocumentsResponse
+      :<|> Capture "id" DocumentIdParam
         :> DocumentByIdApi
 
 -- | 単一文書リソース (@/api/documents/{id}...@) の Servant 型定義。
 type DocumentByIdApi
     =      SessionAuth
-        :> Get '[JSON] Document
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] Document)
       :<|> SessionCsrfAuth
-        :> ReqBody '[JSON] UpdateDocumentRequest
+        :> ReqBody '[JSON] RawUpdateDocumentRequest
         :> Put '[JSON] Document
       :<|> "pin"
         :> SessionCsrfAuth
@@ -430,103 +444,101 @@ type DocumentByIdApi
       :<|> "revisions"
         :> DocumentRevisionsApi
 
--- | 単一文書の公開共有設定リソース (@/api/documents/{id}/share@) の Servant 型定義 (M71 Phase 3)。
+-- | 単一文書の公開共有設定リソース (@/api/documents/{id}/share@) の Servant 型定義。
 type DocumentShareApi
     =      SessionAuth
         :> Get '[JSON] DocumentShareStatusResponse
       :<|> SessionCsrfAuth
         :> Vault
-        :> ReqBody '[JSON] UpsertDocumentShareRequest
+        :> ReqBody '[JSON] RawUpsertDocumentShareRequest
         :> Post '[JSON] DocumentShareStatusResponse
       :<|> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
 
--- | 未認証公開共有閲覧リソース (@/api/public/shared/{token}...@) の Servant 型定義 (M71 Phase 3)。
+-- | 未認証公開共有閲覧リソース (@/api/public/shared/{token}...@) の Servant 型定義。
 type PublicApi
     = "shared"
-        :> Capture "token" Text
+        :> Capture "token" ShareTokenParam
         :> (    Get '[JSON] PublicSharedDocumentResponse
            :<|> "unlock"
                   :> Vault
-                  :> ReqBody '[JSON] UnlockSharedDocumentRequest
+                  :> ReqBody '[JSON] RawUnlockSharedDocumentRequest
                   :> Post '[JSON] PublicSharedDocumentResponse
            )
 
 -- | 単一文書のリビジョン履歴リソース (@/api/documents/{id}/revisions...@) の Servant 型定義。
 type DocumentRevisionsApi
     =      SessionAuth
-        :> QueryParam "named_only" Text
-        :> QueryParam "q" Text
-        :> QueryParam "limit" Text
-        :> QueryParam "offset" Text
+        :> QueryRecord RevisionListQueryTag RevisionListQuery
         :> Get '[JSON] RevisionListResponse
       :<|> "compare"
         :> SessionAuth
-        :> QueryParam "from" Text
-        :> QueryParam "to" Text
-        :> QueryParam "context" Text
+        :> QueryRecord CompareRevisionsQueryTag CompareRevisionsQuery
         :> Get '[JSON] RevisionCompareResponse
-      :<|> Capture "revision" Text
+      :<|> Capture "revision" RevisionNumberParam
         :> DocumentRevisionByNumberApi
 
 -- | 特定リビジョンリソース (@/api/documents/{id}/revisions/{revision}...@) の Servant 型定義。
 type DocumentRevisionByNumberApi
     =      SessionAuth
-        :> QueryParam "context" Text
+        :> QueryParam "context" DiffContextParam
         :> Get '[JSON] RevisionDetail
       :<|> "metadata"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] UpdateRevisionMetadataRequest
+        :> ReqBody '[JSON] RawUpdateRevisionMetadataRequest
         :> Put '[JSON] RevisionSummary
       :<|> "restore"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] RestoreRevisionRequest
+        :> ReqBody '[JSON] RawRestoreRevisionRequest
         :> Post '[JSON] Document
 
--- | タグ管理 (@/api/tags...@) の Servant 型定義 (M66)。
+-- | タグ管理 (@/api/tags...@) の Servant 型定義。
 type TagsApi
     =      SessionAuth
-        :> QueryParam "status" Text
-        :> Get '[JSON] TagListResponse
+        :> QueryParam "status" DocumentStatusParam
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] TagListResponse)
       :<|> "rename"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] RenameTagRequest
+        :> ReqBody '[JSON] RawRenameTagRequest
         :> Post '[JSON] TagMutationResponse
       :<|> SessionCsrfAuth
-        :> QueryParam "tag" Text
+        :> QueryParam "tag" TagParam
         :> Delete '[JSON] TagMutationResponse
-      :<|> Capture "tag" Text
+      :<|> Capture "tag" TagParam
         :> SessionCsrfAuth
         :> Delete '[JSON] TagMutationResponse
 
--- | フォルダ管理 (@/api/folders...@) の Servant 型定義 (M66)。
+-- | フォルダ管理 (@/api/folders...@) の Servant 型定義。
 type FoldersApi
     =      SessionAuth
-        :> QueryParam "status" Text
-        :> Get '[JSON] FolderListResponse
+        :> QueryParam "status" DocumentStatusParam
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] FolderListResponse)
       :<|> "rename"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] RenameFolderRequest
+        :> ReqBody '[JSON] RawRenameFolderRequest
         :> Post '[JSON] FolderMutationResponse
       :<|> "delete"
         :> SessionCsrfAuth
-        :> ReqBody '[JSON] DeleteFolderRequest
+        :> ReqBody '[JSON] RawDeleteFolderRequest
         :> Post '[JSON] FolderMutationResponse
 
--- | 文書テンプレート管理 (@/api/templates...@) の Servant 型定義 (M66 Phase 3)。
+-- | 文書テンプレート管理 (@/api/templates...@) の Servant 型定義。
 type TemplatesApi
     =      SessionAuth
-        :> Get '[JSON] TemplateListResponse
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] TemplateListResponse)
       :<|> SessionCsrfAuth
-        :> ReqBody '[JSON] UpsertTemplateRequest
+        :> ReqBody '[JSON] RawUpsertTemplateRequest
         :> PostCreated '[JSON] DocumentTemplate
-      :<|> Capture "id" Text
+      :<|> Capture "id" TemplateIdParam
         :> TemplateByIdApi
 
--- | 単一文書テンプレートリソース (@/api/templates/{id}@) の Servant 型定義 (M66 Phase 3)。
+-- | 単一文書テンプレートリソース (@/api/templates/{id}@) の Servant 型定義。
 type TemplateByIdApi
     =      SessionCsrfAuth
-        :> ReqBody '[JSON] UpsertTemplateRequest
+        :> ReqBody '[JSON] RawUpsertTemplateRequest
         :> Put '[JSON] DocumentTemplate
       :<|> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
@@ -556,29 +568,109 @@ data RouteBodyLimitClass
     | BodyLimitCursor
       -- ^ カーソル位置バッチ同期用の上限 (64 KiB)
     | BodyLimitBatch
-      -- ^ 文書一括操作用の上限 (64 KiB)
+      -- ^ 文書一括操作・一括取得用の上限 (64 KiB)
     | BodyLimitTemplate
       -- ^ 文書テンプレート作成・更新用の上限 (256 KiB)
     deriving (Eq, Show)
 
--- | ミドルウェア横断で共有する API ルート属性 (単一真実源、M75 RF-SRV-03)。
--- ボディ上限・認証要否・スライディング延長・@X-TamaTsuzura-User-Id@ 付与・公開 @X-Robots-Tag@ を
--- 'TamaTsuzuraApi' の定義直下で一元管理し、複数ミドルウェア間のパス判定乖離を防ぐ。
+-- | ミドルウェア横断で共有する API ルート属性 (単一真実源)。
 data ApiRoutePolicy = ApiRoutePolicy
     { authMode             :: !RouteAuthMode
-      -- ^ 当該 (HTTP メソッド, パス) に対する認証ゲート種別
     , bodyLimitClass       :: !RouteBodyLimitClass
-      -- ^ リクエストボディ上限区分
     , slidingExtension     :: !Bool
-      -- ^ 認証通過時にスライディングセッション延長を行うか (セッション破棄・ローテーション系は 'False')
     , emitAuthUserIdHeader :: !Bool
-      -- ^ 認証済み 2xx 応答へ @X-TamaTsuzura-User-Id@ を付与するか (ログアウト・全失効・退会は 'False')
     , publicRobotsNoIndex  :: !Bool
-      -- ^ 未認証公開 API として @X-Robots-Tag: noindex, nofollow@ を付与するか
     } deriving (Eq, Show)
 
+-- | Servant API 型定義から自動抽出される 1 エンドポイントの契約仕様 (M77 RF-API-03)。
+data ApiRouteSpec = ApiRouteSpec
+    { routeMethod       :: !Text
+      -- ^ 大文字 HTTP メソッド (@"GET"@, @"POST"@, @"PUT"@, @"DELETE"@)
+    , routePathSegments :: ![Text]
+      -- ^ パスセグメント列 (キャプチャは @"{id}"@ 形式)
+    , routeQueryParams  :: ![Text]
+      -- ^ 宣言済みクエリパラメータ名一覧
+    , routeAuthMode     :: !RouteAuthMode
+      -- ^ Servant 型上の認証要件
+    , routeSuccessCode  :: !Int
+      -- ^ 正常応答 HTTP ステータスコード (@200@ / @201@ / @204@)
+    , routeHasETag      :: !Bool
+      -- ^ @If-None-Match@ / @ETag@ 条件付き GET に対応するか
+    } deriving (Eq, Show)
+
+-- | Servant API 型から全エンドポイントの契約仕様を型レベルで走査・収集するクラス。
+class HasApiRoutes (api :: Type) where
+    apiRoutesOf :: Proxy api -> [ApiRouteSpec]
+
+instance (HasApiRoutes a, HasApiRoutes b) => HasApiRoutes (a :<|> b) where
+    apiRoutesOf _ = apiRoutesOf (Proxy @a) <> apiRoutesOf (Proxy @b)
+
+instance (KnownSymbol seg, HasApiRoutes rest) => HasApiRoutes ((seg :: Symbol) :> rest) where
+    apiRoutesOf _ =
+        let segTxt :: Text
+            segTxt = Txt.pack (symbolVal (Proxy @seg))
+        in  map (\ r -> r { routePathSegments = segTxt : r.routePathSegments }) (apiRoutesOf (Proxy @rest))
+
+instance (KnownSymbol name, HasApiRoutes rest) => HasApiRoutes (Capture name a :> rest) where
+    apiRoutesOf _ =
+        let capTxt :: Text
+            capTxt = "{" <> Txt.pack (symbolVal (Proxy @name)) <> "}"
+        in  map (\ r -> r { routePathSegments = capTxt : r.routePathSegments }) (apiRoutesOf (Proxy @rest))
+
+instance (KnownSymbol name, HasApiRoutes rest) => HasApiRoutes (QueryParam name a :> rest) where
+    apiRoutesOf _ =
+        let qp :: Text
+            qp = Txt.pack (symbolVal (Proxy @name))
+        in  map (\ r -> r { routeQueryParams = qp : r.routeQueryParams }) (apiRoutesOf (Proxy @rest))
+
+instance (ParseQueryRecord tag a, HasApiRoutes rest) => HasApiRoutes (QueryRecord tag a :> rest) where
+    apiRoutesOf _ =
+        let qps :: [Text]
+            qps = queryRecordParamNames (Proxy @tag)
+        in  map (\ r -> r { routeQueryParams = qps <> r.routeQueryParams }) (apiRoutesOf (Proxy @rest))
+
+instance (KnownSymbol name, HasApiRoutes rest) => HasApiRoutes (Header name a :> rest) where
+    apiRoutesOf _ =
+        let hdrName :: Text
+            hdrName = Txt.pack (symbolVal (Proxy @name))
+            isIfNoneMatch :: Bool
+            isIfNoneMatch = hdrName == "If-None-Match"
+        in  map (\ r -> r { routeHasETag = r.routeHasETag || isIfNoneMatch }) (apiRoutesOf (Proxy @rest))
+
+instance HasApiRoutes rest => HasApiRoutes (ReqBody cts a :> rest) where
+    apiRoutesOf _ = apiRoutesOf (Proxy @rest)
+
+instance HasApiRoutes rest => HasApiRoutes (IsSecure :> rest) where
+    apiRoutesOf _ = apiRoutesOf (Proxy @rest)
+
+instance HasApiRoutes rest => HasApiRoutes (Vault :> rest) where
+    apiRoutesOf _ = apiRoutesOf (Proxy @rest)
+
+instance HasApiRoutes rest => HasApiRoutes (SessionAuth :> rest) where
+    apiRoutesOf _ =
+        map (\ r -> r { routeAuthMode = RouteAuthSession }) (apiRoutesOf (Proxy @rest))
+
+instance HasApiRoutes rest => HasApiRoutes (SessionCsrfAuth :> rest) where
+    apiRoutesOf _ =
+        map (\ r -> r { routeAuthMode = RouteAuthSessionCsrf }) (apiRoutesOf (Proxy @rest))
+
+instance (ReflectMethod method, KnownNat status) => HasApiRoutes (Verb method status cts a) where
+    apiRoutesOf _ =
+        [ ApiRouteSpec
+            { routeMethod       = TxtEnc.decodeLatin1 (reflectMethod (Proxy @method))
+            , routePathSegments = []
+            , routeQueryParams  = []
+            , routeAuthMode     = RouteAuthNone
+            , routeSuccessCode  = fromInteger (natVal (Proxy @status))
+            , routeHasETag      = False
+            }
+        ]
+
+-- | 指定した Servant API 型の全ルート仕様を収集する。
+collectApiRoutes :: HasApiRoutes api => Proxy api -> [ApiRouteSpec]
+collectApiRoutes = apiRoutesOf
+
 -- | パスセグメント列が API 名前空間 (@/api/...@) に属するか判定する。
--- 'TamaTsuzura.Server.Static' と 'TamaTsuzura.Server.App' の双方で同一境界を共有する。
 isApiPathSegments :: [Text] -> Bool
 isApiPathSegments ("api" : _) = True
 isApiPathSegments _           = False
@@ -595,15 +687,16 @@ normalizedRequestPathSegments req =
     in  filter (not . Txt.null) rawSegs
 
 -- | (HTTP メソッド, 正規化パスセグメント列) から当該ルートのミドルウェア属性を解決する。
--- 未一致ルートや許可外メソッドには 'RouteAuthNone' を返し、Servant 本来の 404/405 応答を妨げない。
 resolveApiRoutePolicy :: Http.Method -> [Text] -> ApiRoutePolicy
 resolveApiRoutePolicy method segs = case (method, segs) of
     -- 未認証公開 API (/api/public/*): 全メソッド・全配下に X-Robots-Tag を付与
     (_, "api" : "public" : _) ->
         unauthedPolicy { publicRobotsNoIndex = True }
 
-    -- システム
+    -- システム・ワークスペース統合
     (m, ["api", "system", "version"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "workspace", "bootstrap"]) | m == Http.methodGet ->
         readAuthPolicy
 
     -- 認証・セッション管理
@@ -644,6 +737,8 @@ resolveApiRoutePolicy method segs = case (method, segs) of
     (m, ["api", "documents"]) | m == Http.methodPost ->
         writeAuthPolicy { bodyLimitClass = BodyLimitDocument }
     (m, ["api", "documents", "batch"]) | m == Http.methodPost ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitBatch }
+    (m, ["api", "documents", "batch-fetch"]) | m == Http.methodPost ->
         writeAuthPolicy { bodyLimitClass = BodyLimitBatch }
     (m, ["api", "documents", _]) | m == Http.methodGet ->
         readAuthPolicy
@@ -729,466 +824,33 @@ resolveApiRoutePolicy method segs = case (method, segs) of
         , publicRobotsNoIndex  = False
         }
 
--- | @GET /api/documents@ の未検証クエリパラメータ群。
--- 各パラメータを 'Text' として受け取り、'parseDocumentListQuery' でドメイン型へ検証変換することで
--- どのクエリパラメータが不正であったか (@field@) を厳密な 'ApiError' JSON として返却できる。
-data RawDocumentListQuery = RawDocumentListQuery
-    { rawStatus            :: !(Maybe Text)
-      -- ^ @status@ クエリ文字列
-    , rawTag               :: !(Maybe Text)
-      -- ^ @tag@ クエリ文字列 (単一タグ指定・後方互換)
-    , rawTags              :: !(Maybe Text)
-      -- ^ @tags@ クエリ文字列 (カンマ区切り複数タグ指定)
-    , rawTagMode           :: !(Maybe Text)
-      -- ^ @tag_mode@ クエリ文字列 (@"and"@ または @"or"@、既定 @"and"@)
-    , rawUntagged          :: !(Maybe Text)
-      -- ^ @untagged@ クエリ文字列 (@"true"@ でタグなし文書のみへ絞り込む)
-    , rawFolder            :: !(Maybe Text)
-      -- ^ @folder@ クエリ文字列
-    , rawIncludeSubfolders :: !(Maybe Text)
-      -- ^ @include_subfolders@ クエリ文字列
-    , rawUnfoldered        :: !(Maybe Text)
-      -- ^ @unfoldered@ クエリ文字列 (@"true"@ でルート直下のみへ絞り込む)
-    , rawFormat            :: !(Maybe Text)
-      -- ^ @format@ クエリ文字列 (@"markdown"@ または @"plain_text"@)
-    , rawPinned            :: !(Maybe Text)
-      -- ^ @pinned@ クエリ文字列 (@"true"@ でピン留め文書のみへ絞り込む)
-    , rawSearch            :: !(Maybe Text)
-      -- ^ @q@ クエリ文字列
-    , rawSort              :: !(Maybe Text)
-      -- ^ @sort@ クエリ文字列
-    , rawLimit             :: !(Maybe Text)
-      -- ^ @limit@ クエリ文字列
-    , rawOffset            :: !(Maybe Text)
-      -- ^ @offset@ クエリ文字列
-    } deriving (Eq, Show)
-
--- | 全クエリパラメータ未指定を表す 'RawDocumentListQuery'。
-emptyRawDocumentListQuery :: RawDocumentListQuery
-emptyRawDocumentListQuery = RawDocumentListQuery
-    { rawStatus            = Nothing
-    , rawTag               = Nothing
-    , rawTags              = Nothing
-    , rawTagMode           = Nothing
-    , rawUntagged          = Nothing
-    , rawFolder            = Nothing
-    , rawIncludeSubfolders = Nothing
-    , rawUnfoldered        = Nothing
-    , rawFormat            = Nothing
-    , rawPinned            = Nothing
-    , rawSearch            = Nothing
-    , rawSort              = Nothing
-    , rawLimit             = Nothing
-    , rawOffset            = Nothing
-    }
-
--- | 未検証クエリパラメータ群を検証済み 'DocumentListQuery' へ変換する。
-parseDocumentListQuery :: RawDocumentListQuery -> Either ApiError DocumentListQuery
-parseDocumentListQuery raw = do
-    status            <- parseStatus raw.rawStatus
-    mTag              <- parseTag raw.rawTag
-    multiTags         <- parseTags raw.rawTags
-    tagMode           <- parseTagMode raw.rawTagMode
-    isUntagged        <- parseBoolParam "untagged" raw.rawUntagged
-    tagFilter         <- resolveTagFilter mTag multiTags tagMode isUntagged
-    mFolder           <- parseFolder raw.rawFolder
-    includeSubfolders <- parseBoolParam "include_subfolders" raw.rawIncludeSubfolders
-    isUnfoldered      <- parseBoolParam "unfoldered" raw.rawUnfoldered
-    folderFilter      <- resolveFolderFilter mFolder includeSubfolders isUnfoldered
-    mFormat           <- parseFormat raw.rawFormat
-    isPinnedOnly      <- parseBoolParam "pinned" raw.rawPinned
-    mSearch           <- parseSearch raw.rawSearch
-    sortOrder         <- parseSort raw.rawSort
-    limit             <- parseLimit raw.rawLimit
-    offset            <- parseOffset raw.rawOffset
-    Right DocumentListQuery
-        { status       = status
-        , tagFilter    = tagFilter
-        , folderFilter = folderFilter
-        , formatFilter = mFormat
-        , pinnedOnly   = isPinnedOnly
-        , search       = mSearch
-        , sort         = sortOrder
-        , limit        = limit
-        , offset       = offset
-        }
-  where
-    parseStatus :: Maybe Text -> Either ApiError DocumentStatusFilter
-    parseStatus = parseFoldersStatusQuery
-
-    parseTag :: Maybe Text -> Either ApiError (Maybe Tag)
-    parseTag Nothing  = Right Nothing
-    parseTag (Just s) =
-        fmap Just (first (withField "tag" . validationErrorToApiError) (mkTag s))
-
-    parseTags :: Maybe Text -> Either ApiError [Tag]
-    parseTags Nothing  = Right []
-    parseTags (Just s) =
-        let parts :: [Text]
-            parts = Txt.splitOn "," s
-        in  traverse (first (withField "tags" . validationErrorToApiError) . mkTag) parts
-
-    parseTagMode :: Maybe Text -> Either ApiError TagFilterMode
-    parseTagMode Nothing  = Right defaultTagFilterMode
-    parseTagMode (Just s) = first validationErrorToApiError (parseTagFilterMode s)
-
-    resolveTagFilter :: Maybe Tag -> [Tag] -> TagFilterMode -> Bool -> Either ApiError TagFilter
-    resolveTagFilter mSingle extraTags mode isUntagged =
-        let combined :: [Tag]
-            combined = maybe extraTags (: extraTags) mSingle
-        in  case (combined, isUntagged) of
-                (_ : _, True) -> Left ApiError
-                    { code    = ErrValidation
-                    , message = "Cannot specify both tag/tags and untagged=true"
-                    , field   = Just "untagged"
-                    }
-                ([], True)    -> Right TagFilterUntagged
-                ([], False)   -> Right TagFilterAll
-                (ts, False)   -> do
-                    tagSet <- first (withField "tags" . validationErrorToApiError) (mkTagSet ts)
-                    Right (TagFilterTags tagSet mode)
-
-    parseFormat :: Maybe Text -> Either ApiError (Maybe DocumentFormat)
-    parseFormat Nothing  = Right Nothing
-    parseFormat (Just s) = fmap Just (first validationErrorToApiError (parseDocumentFormat s))
-
-    parseFolder :: Maybe Text -> Either ApiError (Maybe FolderPath)
-    parseFolder Nothing  = Right Nothing
-    parseFolder (Just s) = fmap Just (first validationErrorToApiError (mkFolderPath s))
-
-    parseBoolParam :: Text -> Maybe Text -> Either ApiError Bool
-    parseBoolParam _         Nothing        = Right False
-    parseBoolParam _         (Just "true")  = Right True
-    parseBoolParam _         (Just "false") = Right False
-    parseBoolParam paramName (Just other)   = Left ApiError
-        { code    = ErrValidation
-        , message = "Invalid boolean for " <> paramName <> ": " <> other <> " (expected \"true\" or \"false\")"
-        , field   = Just paramName
-        }
-
-    resolveFolderFilter :: Maybe FolderPath -> Bool -> Bool -> Either ApiError FolderFilter
-    resolveFolderFilter (Just _)  _   True  = Left ApiError
-        { code    = ErrValidation
-        , message = "Cannot specify both folder and unfoldered=true"
-        , field   = Just "unfoldered"
-        }
-    resolveFolderFilter Nothing   _   True  = Right FolderFilterRoot
-    resolveFolderFilter (Just fp) inc False = Right (FolderFilterPath fp inc)
-    resolveFolderFilter Nothing   _   False = Right FolderFilterAll
-
-    parseSearch :: Maybe Text -> Either ApiError (Maybe SearchQuery)
-    parseSearch Nothing  = Right Nothing
-    parseSearch (Just s) = first validationErrorToApiError (mkSearchQuery s)
-
-    parseSort :: Maybe Text -> Either ApiError DocumentSortOrder
-    parseSort Nothing  = Right defaultDocumentSortOrder
-    parseSort (Just s) = first validationErrorToApiError (parseDocumentSortOrder s)
-
-    parseLimit :: Maybe Text -> Either ApiError ListLimit
-    parseLimit = parseListLimitParam
-
-    parseOffset :: Maybe Text -> Either ApiError ListOffset
-    parseOffset = parseListOffsetParam
-
-    withField :: Text -> ApiError -> ApiError
-    withField fieldName err = ApiError
-        { code    = err.code
-        , message = err.message
-        , field   = Just fieldName
-        }
-
--- | @GET /api/folders@ および @GET /api/documents@ 共通の @status@ クエリ検証関数。
-parseFoldersStatusQuery :: Maybe Text -> Either ApiError DocumentStatusFilter
-parseFoldersStatusQuery Nothing  = Right defaultDocumentStatusFilter
-parseFoldersStatusQuery (Just s) = first validationErrorToApiError (parseDocumentStatusFilter s)
-
--- | @GET /api/documents/{id}/revisions@ の未検証クエリパラメータ群。
-data RawRevisionListQuery = RawRevisionListQuery
-    { rawNamedOnly :: !(Maybe Text)
-      -- ^ @named_only@ クエリ文字列 (@"true"@ で名前付きスナップショットのみ)
-    , rawSearch    :: !(Maybe Text)
-      -- ^ @q@ クエリ文字列 (タイトル・メモ・ラベル・リビジョン番号横断検索)
-    , rawLimit     :: !(Maybe Text)
-      -- ^ @limit@ クエリ文字列
-    , rawOffset    :: !(Maybe Text)
-      -- ^ @offset@ クエリ文字列
-    } deriving (Eq, Show)
-
--- | 全クエリパラメータ未指定を表す 'RawRevisionListQuery'。
-emptyRawRevisionListQuery :: RawRevisionListQuery
-emptyRawRevisionListQuery = RawRevisionListQuery
-    { rawNamedOnly = Nothing
-    , rawSearch    = Nothing
-    , rawLimit     = Nothing
-    , rawOffset    = Nothing
-    }
-
--- | リビジョン履歴一覧取得の検証済みクエリ条件。
-data RevisionListQuery = RevisionListQuery
-    { namedOnly :: !Bool
-      -- ^ 名前付きスナップショットのみへ絞り込むか (既定 'False')
-    , search    :: !(Maybe SearchQuery)
-      -- ^ 履歴検索クエリ (既定 'Nothing')
-    , limit     :: !ListLimit
-      -- ^ 1 回の取得件数上限
-    , offset    :: !ListOffset
-      -- ^ 取得開始位置のオフセット
-    } deriving (Eq, Show)
-
--- | パラメータ未指定時の既定リビジョン一覧クエリ条件。
-defaultRevisionListQuery :: RevisionListQuery
-defaultRevisionListQuery = RevisionListQuery
-    { namedOnly = False
-    , search    = Nothing
-    , limit     = defaultListLimitValue
-    , offset    = defaultListOffsetValue
-    }
-
--- | 未検証リビジョン一覧クエリを検証済み 'RevisionListQuery' へ変換する。
-parseRevisionListQuery :: RawRevisionListQuery -> Either ApiError RevisionListQuery
-parseRevisionListQuery raw = do
-    namedOnlyFlag <- parseBoolParam "named_only" raw.rawNamedOnly
-    mSearch       <- parseSearch raw.rawSearch
-    limit         <- parseListLimitParam raw.rawLimit
-    offset        <- parseListOffsetParam raw.rawOffset
-    Right RevisionListQuery
-        { namedOnly = namedOnlyFlag
-        , search    = mSearch
-        , limit     = limit
-        , offset    = offset
-        }
-  where
-    parseBoolParam :: Text -> Maybe Text -> Either ApiError Bool
-    parseBoolParam _         Nothing        = Right False
-    parseBoolParam _         (Just "true")  = Right True
-    parseBoolParam _         (Just "false") = Right False
-    parseBoolParam paramName (Just other)   = Left ApiError
-        { code    = ErrValidation
-        , message = "Invalid boolean for " <> paramName <> ": " <> other <> " (expected \"true\" or \"false\")"
-        , field   = Just paramName
-        }
-
-    parseSearch :: Maybe Text -> Either ApiError (Maybe SearchQuery)
-    parseSearch Nothing  = Right Nothing
-    parseSearch (Just s) = first validationErrorToApiError (mkSearchQuery s)
-
--- | URL パスセグメントの文書 ID を検証して 'DocumentId' へ変換する。
-parseDocumentIdParam :: Text -> Either ApiError DocumentId
-parseDocumentIdParam raw = first validationErrorToApiError (mkDocumentId raw)
-
--- | URL パスセグメントのテンプレート ID を検証して 'TemplateId' へ変換する。
-parseTemplateIdParam :: Text -> Either ApiError TemplateId
-parseTemplateIdParam raw = first validationErrorToApiError (mkTemplateId raw)
-
--- | URL パスセグメントの公開用セッション ID を検証して 'SessionId' へ変換する。
-parseSessionIdParam :: Text -> Either ApiError SessionId
-parseSessionIdParam raw = first validationErrorToApiError (mkSessionId raw)
-
--- | URL パスセグメントの公開共有トークンを検証して 'ShareToken' へ変換する。
-parseShareTokenParam :: Text -> Either ApiError ShareToken
-parseShareTokenParam raw = first validationErrorToApiError (mkShareToken raw)
-
--- | URL パスセグメントのリビジョン番号 (1 以上の整数) を検証して 'RevisionNumber' へ変換する。
-parseRevisionNumberParam :: Text -> Either ApiError RevisionNumber
-parseRevisionNumberParam = parseNamedRevisionNumber "revision"
-
--- | @GET /api/documents/{id}/revisions/compare@ の検証済みクエリパラメータ。
-data CompareRevisionsQuery = CompareRevisionsQuery
-    { fromRevision :: !RevisionNumber
-      -- ^ 比較元リビジョン番号 (1 始まり)
-    , toRevision   :: !RevisionNumber
-      -- ^ 比較先リビジョン番号 (1 始まり)
-    , contextLines :: !Int
-      -- ^ unified diff のコンテキスト行数 (@minDiffContextLines .. maxDiffContextLines@、既定 @defaultContextLines@)
-    } deriving (Eq, Show)
-
--- | @GET /api/documents/{id}/revisions/compare@ のクエリパラメータ (@from@, @to@, 任意 @context@) を検証する。
-parseCompareRevisionsQuery ::
-       Maybe Text
-    -> Maybe Text
-    -> Maybe Text
-    -> Either ApiError CompareRevisionsQuery
-parseCompareRevisionsQuery mFrom mTo mContext = do
-    fromRev <- parseRequired "from" mFrom
-    toRev   <- parseRequired "to" mTo
-    ctx     <- parseDiffContextParam mContext
-    Right CompareRevisionsQuery
-        { fromRevision = fromRev
-        , toRevision   = toRev
-        , contextLines = ctx
-        }
-  where
-    parseRequired :: Text -> Maybe Text -> Either ApiError RevisionNumber
-    parseRequired paramName Nothing       = Left ApiError
-        { code    = ErrValidation
-        , message = "Missing required query parameter: " <> paramName
-        , field   = Just paramName
-        }
-    parseRequired paramName (Just rawVal) = parseNamedRevisionNumber paramName rawVal
-
--- | リビジョン差分 API (@GET .../revisions/{revision}@ / @GET .../revisions/compare@) 共通の
--- 任意 @context@ クエリパラメータ (@0..50@、未指定時は既定 'defaultContextLines') を検証する。
-parseDiffContextParam :: Maybe Text -> Either ApiError Int
-parseDiffContextParam Nothing       = Right defaultContextLines
-parseDiffContextParam (Just rawVal) =
-    parseBoundedInteger
-        "context"
-        rawVal
-        (toInteger minDiffContextLines)
-        (toInteger maxDiffContextLines)
-        contextRangeMessage
-  where
-    contextRangeMessage :: Text -> Text
-    contextRangeMessage rawTxt =
-        "Diff context lines "
-            <> rawTxt
-            <> " is out of range ("
-            <> Txt.pack (show minDiffContextLines)
-            <> ".."
-            <> Txt.pack (show maxDiffContextLines)
-            <> ")"
-
-parseNamedRevisionNumber :: Text -> Text -> Either ApiError RevisionNumber
-parseNamedRevisionNumber paramName raw = do
-    rawInt <- parseBoundedInteger
-        paramName
-        raw
-        (toInteger minRevisionNumber)
-        (toInteger (maxBound :: Int))
-        revisionRangeMessage
-    first (withParamField . validationErrorToApiError) (mkRevisionNumber rawInt)
-  where
-    revisionRangeMessage :: Text -> Text
-    revisionRangeMessage rawVal =
-        "Revision number for "
-            <> paramName
-            <> " must be an integer >= "
-            <> Txt.pack (show minRevisionNumber)
-            <> " within supported range, got "
-            <> rawVal
-
-    withParamField :: ApiError -> ApiError
-    withParamField err = ApiError
-        { code    = err.code
-        , message = err.message
-        , field   = Just paramName
-        }
-
-parseListLimitParam :: Maybe Text -> Either ApiError ListLimit
-parseListLimitParam Nothing  = Right defaultListLimitValue
-parseListLimitParam (Just s) = do
-    rawInt <- parseBoundedInteger "limit" s (toInteger minListLimit) (toInteger maxListLimit) limitRangeMessage
-    first validationErrorToApiError (mkListLimit rawInt)
-  where
-    limitRangeMessage :: Text -> Text
-    limitRangeMessage rawVal =
-        "List limit "
-            <> rawVal
-            <> " is out of range ("
-            <> Txt.pack (show minListLimit)
-            <> ".."
-            <> Txt.pack (show maxListLimit)
-            <> ")"
-
-parseListOffsetParam :: Maybe Text -> Either ApiError ListOffset
-parseListOffsetParam Nothing  = Right defaultListOffsetValue
-parseListOffsetParam (Just s) = do
-    rawInt <- parseBoundedInteger "offset" s 0 (toInteger (maxBound :: Int)) offsetRangeMessage
-    first validationErrorToApiError (mkListOffset rawInt)
-  where
-    offsetRangeMessage :: Text -> Text
-    offsetRangeMessage rawVal =
-        "List offset must be a non-negative integer within supported range, got " <> rawVal
-
--- | REST API の標準 JSON Content-Type ヘッダ値。
-jsonContentType :: ByteString
-jsonContentType = "application/json; charset=utf-8"
-
--- | 'ApiErrorCode' を対応する HTTP ステータスコードへ写像する。
-apiErrorHttpStatus :: ApiErrorCode -> Http.Status
-apiErrorHttpStatus ErrValidation         = Http.status400
-apiErrorHttpStatus ErrUnauthorized       = Http.status401
-apiErrorHttpStatus ErrForbidden          = Http.status403
-apiErrorHttpStatus ErrNotFound           = Http.status404
-apiErrorHttpStatus ErrConflict           = Http.status409
-apiErrorHttpStatus ErrPayloadTooLarge    = Http.status413
-apiErrorHttpStatus ErrRateLimited        = Http.status429
-apiErrorHttpStatus ErrMethodNotAllowed   = Http.status405
-apiErrorHttpStatus ErrInternalServer     = Http.status500
-apiErrorHttpStatus ErrServiceUnavailable = Http.status503
-
--- | 構造化 'ApiError' を Servant の JSON 'ServerError' へ変換する。
-apiErrorToServerError :: ApiError -> ServerError
-apiErrorToServerError apiErr =
-    let status :: Http.Status
-        status = apiErrorHttpStatus apiErr.code
-    in  ServerError
-            { errHTTPCode     = Http.statusCode status
-            , errReasonPhrase = BS8.unpack (Http.statusMessage status)
-            , errBody         = encode apiErr
-            , errHeaders      = [(Http.hContentType, jsonContentType)]
-            }
-
--- | Servant のフレームワーク起因エラー (JSON デコード失敗・404 等) を
+-- | Servant のフレームワーク起因エラー (JSON デコード失敗・URL/クエリパース失敗・404 等) を
 -- OpenAPI 準拠の JSON 'ApiError' 形式で返却するための 'ErrorFormatters'。
+-- 'urlParseErrorFormatter' はドメイン型ラッパの内部フィールドタグを復元して正確な @field@ を返し、
+-- 'bodyParserErrorFormatter' も Aeson のパス情報から可能な限り @field@ を補完する。
 apiErrorFormatters :: ErrorFormatters
 apiErrorFormatters = defaultErrorFormatters
-    { bodyParserErrorFormatter  = formatBadRequest
-    , urlParseErrorFormatter    = formatBadRequest
-    , headerParseErrorFormatter = formatBadRequest
+    { bodyParserErrorFormatter  = formatBodyParseError
+    , urlParseErrorFormatter    = formatUrlParseError
+    , headerParseErrorFormatter = formatHeaderParseError
     , notFoundErrorFormatter    = formatNotFound
     }
   where
-    formatBadRequest :: a -> b -> String -> ServerError
-    formatBadRequest _ _ msg =
-        apiErrorToServerError ApiError
-            { code    = ErrValidation
-            , message = Txt.pack msg
-            , field   = Nothing
-            }
+    formatBodyParseError :: a -> b -> String -> ServerError
+    formatBodyParseError _ _ msg =
+        let msgTxt :: Text
+            msgTxt = Txt.pack msg
+        in  apiErrorToServerError (mkApiError ErrValidation msgTxt (extractAesonErrorField msgTxt))
+
+    formatUrlParseError :: a -> b -> String -> ServerError
+    formatUrlParseError _ _ msg =
+        let (mFld, cleanMsg) = decodeTaggedFieldError (Txt.pack msg)
+        in  apiErrorToServerError (mkApiError ErrValidation cleanMsg mFld)
+
+    formatHeaderParseError :: a -> b -> String -> ServerError
+    formatHeaderParseError _ _ msg =
+        apiErrorToServerError (mkApiError ErrValidation (Txt.pack msg) Nothing)
 
     formatNotFound :: a -> ServerError
     formatNotFound _ =
-        apiErrorToServerError ApiError
-            { code    = ErrNotFound
-            , message = "Endpoint not found"
-            , field   = Nothing
-            }
-
-parseBoundedInteger ::
-       Text
-    -> Text
-    -> Integer
-    -> Integer
-    -> (Text -> Text)
-    -> Either ApiError Int
-parseBoundedInteger paramName raw minVal maxVal mkOutOfRangeMsg =
-    case parseStrictIntegerText raw of
-        Nothing -> Left ApiError
-            { code    = ErrValidation
-            , message = "Invalid integer for " <> paramName <> ": " <> raw
-            , field   = Just paramName
-            }
-        Just val
-            | val < minVal || val > maxVal -> Left ApiError
-                { code    = ErrValidation
-                , message = mkOutOfRangeMsg raw
-                , field   = Just paramName
-                }
-            | otherwise -> Right (fromInteger val)
-
-parseStrictIntegerText :: Text -> Maybe Integer
-parseStrictIntegerText raw
-    | Txt.length raw > maxStrictIntChars = Nothing
-    | otherwise = case Txt.unpack raw of
-        "" -> Nothing
-        '-' : digits
-            | not (null digits) && all Char.isDigit digits -> readMaybe ('-' : digits)
-            | otherwise                                    -> Nothing
-        digits
-            | all Char.isDigit digits -> readMaybe digits
-            | otherwise               -> Nothing
-  where
-    -- 64-bit Int (19 桁 + 符号 1 文字) を大きく超える極長数字列での多倍長整数変換を事前に拒否する
-    maxStrictIntChars :: Int
-    maxStrictIntChars = 20
+        apiErrorToServerError (mkApiError ErrNotFound "Endpoint not found" Nothing)

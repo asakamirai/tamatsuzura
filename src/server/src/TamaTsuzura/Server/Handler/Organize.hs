@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -17,32 +18,38 @@ module TamaTsuzura.Server.Handler.Organize
     ) where
 
 import           Data.Text                         (Text)
-import           Servant                           (Handler, Server, (:<|>)(..))
+import           Servant                           (Handler, Header, Headers, Server, (:<|>)(..))
 import qualified Servant
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
-    , DeleteFolderRequest
+    ( ApiErrorCode(..)
+    , DocumentStatusFilter
     , FolderListResponse
     , FolderMutationResponse
-    , RenameFolderRequest
-    , RenameTagRequest
     , TagListResponse
     , TagMutationResponse
-    , validateRenameFolderRequest
-    , validateRenameTagRequest
-    , validationErrorToApiError
+    , defaultDocumentStatusFilter
+    , mkApiError
+    )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawDeleteFolderRequest
+    , RawRenameFolderRequest
+    , RawRenameTagRequest
+    , validateRawDeleteFolderRequest
+    , validateRawRenameFolderRequest
+    , validateRawRenameTagRequest
     )
 import           TamaTsuzura.Common.Auth           (UserProfile(..))
 import           TamaTsuzura.Server.Api
     ( CsrfVerifiedSession(..)
+    , DocumentStatusParam(..)
     , FoldersApi
     , SessionAuthContext(..)
+    , TagParam(..)
     , TagsApi
     , apiErrorToServerError
-    , parseFoldersStatusQuery
     )
-import           TamaTsuzura.Server.Handler.Common (parseTagParamOrThrow, runStorage)
+import           TamaTsuzura.Server.Api.ETag       (computeJsonETag, respondWithETag)
+import           TamaTsuzura.Server.Handler.Common (runStorage, validateRawOrThrow)
 import           TamaTsuzura.Server.Storage        (StorageRunner)
 import qualified TamaTsuzura.Server.Storage        as Storage
 import           TamaTsuzura.Server.Storage.Auth   (AuthenticatedSession(..))
@@ -62,71 +69,81 @@ foldersHandlers storageRunner =
         :<|> handleRenameFolder storageRunner
         :<|> handleDeleteFolder storageRunner
 
--- | @GET /api/tags@ — ユーザーのタグ一覧と文書件数を取得する。
-handleListTags :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler TagListResponse
-handleListTags storageRunner sessionCtx mRawStatus = do
-    statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
-    runStorage storageRunner (\ handle -> Storage.listTagsWithStatus handle sessionCtx.authenticated.user.id statusFilter)
+-- | @GET /api/tags@ — ユーザーのタグ一覧と文書件数を取得する (ETag / 304 対応)。
+handleListTags ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Maybe DocumentStatusParam
+    -> Maybe Text
+    -> Handler (Headers '[Header "ETag" Text] TagListResponse)
+handleListTags storageRunner sessionCtx mStatusParam mIfNoneMatch = do
+    let statusFilter :: DocumentStatusFilter
+        statusFilter = maybe defaultDocumentStatusFilter (.unWrap) mStatusParam
+    res <- runStorage storageRunner (\ handle -> Storage.listTagsWithStatus handle sessionCtx.authenticated.user.id statusFilter)
+    respondWithETag mIfNoneMatch (computeJsonETag res) res
 
 -- | @POST /api/tags/rename@ — タグ名を一括リネーム／統合する。
 handleRenameTag ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> RenameTagRequest
+    -> RawRenameTagRequest
     -> Handler TagMutationResponse
 handleRenameTag storageRunner csrfSession rawReq = do
-    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateRenameTagRequest rawReq)
+    req <- validateRawOrThrow validateRawRenameTagRequest rawReq
     runStorage storageRunner (\ handle -> Storage.renameTag handle csrfSession.authenticated.user.id req)
 
 -- | @DELETE /api/tags?tag=...@ — クエリパラメータ指定でタグを一括削除する。
 handleDeleteTagQuery ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> Maybe Text
+    -> Maybe TagParam
     -> Handler TagMutationResponse
-handleDeleteTagQuery storageRunner csrfSession mRawTag = do
-    rawTag <- case mRawTag of
+handleDeleteTagQuery storageRunner csrfSession mTagParam = do
+    targetTag <- case mTagParam of
         Nothing ->
-            Servant.throwError $ apiErrorToServerError ApiError
-                { code    = ErrValidation
-                , message = "Query parameter \"tag\" is required"
-                , field   = Just "tag"
-                }
-        Just t -> pure t
-    targetTag <- parseTagParamOrThrow rawTag
+            Servant.throwError $ apiErrorToServerError $
+                mkApiError ErrValidation "Query parameter \"tag\" is required" (Just "tag")
+        Just (TagParam tg) -> pure tg
     runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id targetTag)
 
 -- | @DELETE /api/tags/:tag@ — パスパラメータ指定でタグを一括削除する。
 handleDeleteTagPath ::
        StorageRunner
-    -> Text
+    -> TagParam
     -> CsrfVerifiedSession
     -> Handler TagMutationResponse
-handleDeleteTagPath storageRunner rawTag csrfSession = do
-    targetTag <- parseTagParamOrThrow rawTag
+handleDeleteTagPath storageRunner (TagParam targetTag) csrfSession =
     runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id targetTag)
 
--- | @GET /api/folders@ — ユーザーのフォルダ一覧と文書件数を取得する。
-handleListFolders :: StorageRunner -> SessionAuthContext -> Maybe Text -> Handler FolderListResponse
-handleListFolders storageRunner sessionCtx mRawStatus = do
-    statusFilter <- either (Servant.throwError . apiErrorToServerError) pure (parseFoldersStatusQuery mRawStatus)
-    runStorage storageRunner (\ handle -> Storage.listFolders handle sessionCtx.authenticated.user.id statusFilter)
+-- | @GET /api/folders@ — ユーザーのフォルダ一覧と文書件数を取得する (ETag / 304 対応)。
+handleListFolders ::
+       StorageRunner
+    -> SessionAuthContext
+    -> Maybe DocumentStatusParam
+    -> Maybe Text
+    -> Handler (Headers '[Header "ETag" Text] FolderListResponse)
+handleListFolders storageRunner sessionCtx mStatusParam mIfNoneMatch = do
+    let statusFilter :: DocumentStatusFilter
+        statusFilter = maybe defaultDocumentStatusFilter (.unWrap) mStatusParam
+    res <- runStorage storageRunner (\ handle -> Storage.listFolders handle sessionCtx.authenticated.user.id statusFilter)
+    respondWithETag mIfNoneMatch (computeJsonETag res) res
 
 -- | @POST /api/folders/rename@ — フォルダ名を一括リネームする。
 handleRenameFolder ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> RenameFolderRequest
+    -> RawRenameFolderRequest
     -> Handler FolderMutationResponse
 handleRenameFolder storageRunner csrfSession rawReq = do
-    req <- either (Servant.throwError . apiErrorToServerError . validationErrorToApiError) pure (validateRenameFolderRequest rawReq)
+    req <- validateRawOrThrow validateRawRenameFolderRequest rawReq
     runStorage storageRunner (\ handle -> Storage.renameFolder handle csrfSession.authenticated.user.id req)
 
 -- | @POST /api/folders/delete@ — フォルダ配下文書を未分類へ移動またはゴミ箱へ一括削除する。
 handleDeleteFolder ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> DeleteFolderRequest
+    -> RawDeleteFolderRequest
     -> Handler FolderMutationResponse
-handleDeleteFolder storageRunner csrfSession req =
+handleDeleteFolder storageRunner csrfSession rawReq = do
+    req <- validateRawOrThrow validateRawDeleteFolderRequest rawReq
     runStorage storageRunner (\ handle -> Storage.deleteFolder handle csrfSession.authenticated.user.id req)

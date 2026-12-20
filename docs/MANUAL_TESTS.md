@@ -3012,6 +3012,29 @@
 
 ---
 
+### MT-105: API 統合ブートストラップ・一括文書取得・弱 ETag/304・構造化 `ApiError.reason`（M77 Phase 3）
+
+**確認したいこと**: （1）通常トップ `/` ログイン起動時に従来の 7 本の並列 GET ではなく単一の `GET /api/workspace/bootstrap`（1 リクエスト）で一覧・タグ・フォルダ・テンプレート・設定・カーソル・容量が取得されること、（2）`/documents/<id>` 直接起動後のアイドル補完が `GET /api/workspace/bootstrap?include=preferences,cursors`（1 リクエスト）、サイドバー展開が `GET /api/workspace/bootstrap?include=documents,tags,folders`（1 リクエスト）へ集約されていること、（3）標準 JSON バックアップ出力およびフォルダ階層 ZIP 出力で未キャッシュ文書が `POST /api/documents/batch-fetch`（最大 25 件/チャンク）へバッチ集約されること、（4）認証済み GET 7 エンドポイントで弱 `ETag` が返却され、再検証時に `If-None-Match` → `304 Not Modified`（`Cache-Control: no-store`・`X-TamaTsuzura-User-Id`・空ボディ維持）が機能し、ログアウト／アカウント切替時にクライアント側インメモリ `EtagCache` が破棄されること、ならびに（5）409/413/403 エラー時に `ApiError.reason` に基づく日英ローカライズ文言が表示されること。
+
+**手順**:
+1. **通常起動・サイドバー展開の CGI リクエスト数削減**:
+   - ログイン済み状態で DevTools の Network タブ（Fetch/XHR）を開き、トップ `/` をリロードする。
+   - 確認項目: `GET /api/auth/me` の直後に `GET /api/workspace/bootstrap` が **1 回** だけ発行され、従来の `/api/documents`・`/api/tags`・`/api/folders`・`/api/templates`・`/api/auth/preferences`・`/api/auth/preferences/cursors`・`/api/auth/storage-usage` の 7 並列リクエストが発生しないこと（計 2 本）。
+   - モバイル幅（390×844）で `<base>/documents/<id>` を直接開き、初期表示後にツールバーの **一覧へ** をタップした際、`GET /api/workspace/bootstrap?include=documents%2Ctags%2Cfolders` の **1 回** のみで一覧・タグ・フォルダが読み込まれること。
+2. **一括バックアップ／ZIP エクスポートの `batch-fetch` 集約**:
+   - 複数件（例: 30 件以上）の文書を作成後、DevTools の Network タブを開いた状態で JSON バックアップ出力およびフォルダ階層 ZIP 出力を実行する。
+   - 確認項目: 未キャッシュ文書の取得に個別 `GET /api/documents/<id>` ではなく `POST /api/documents/batch-fetch`（最大 25 件単位）が使用され、全件が欠落なく出力されること。
+3. **弱 `ETag` / `If-None-Match` → `304 Not Modified` と `no-store` 維持**:
+   - DevTools の Network タブで `GET /api/workspace/bootstrap` および `GET /api/documents` のレスポンスヘッダを確認し、`ETag: W/"..."`・`Cache-Control: no-store`・`X-TamaTsuzura-User-Id` が付与されていること。
+   - 同一セッション内で文書一覧再取得や同一文書再表示を行った際、リクエストヘッダに `If-None-Match: W/"..."` が送出され、未変更時は `304 Not Modified`（ボディ 0 バイト・`Cache-Control: no-store`・`X-TamaTsuzura-User-Id` 維持）で正常表示されること。
+   - 続いて文書を 1 件更新・保存した直後の再取得では `200 OK` と新しい `ETag` が返却されること。ログアウト後に別アカウントでログインしても前ユーザーの `ETag` が送信されないこと。
+4. **Apache CGI 環境での `HTTP_IF_NONE_MATCH` 転送と `ApiError.reason` 表示**:
+   - 実 Apache CGI 環境（または `scripts/verify-cgi-apache.sh` / `scripts/test-live-api.sh`）で `If-None-Match` が `304 Not Modified` を返し、`DELETE /api/documents/<activeId>/permanent` の `409` が `reason: "document_not_trashed"`、CSRF 欠落の `403` が `reason: "csrf_invalid"` を返すことを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Api/{Error,Raw,Workspace}.hs`、`src/server/src/TamaTsuzura/Server/{Api,Api/{ETag,Params},Handler/Workspace,Storage/Workspace,Middleware/AuthContext}.hs`、`src/client/src-core/TamaTsuzura/Client/{Api,App,Ffi,I18n,OfflineSync,State,Update/{BackupExport,Core,Nav,Share}}.hs`、`src/client/web/bridge/boot-prefetch.js`、`docs/api/openapi.yaml`、`scripts/{verify-cgi-apache.sh,test-live-api.py}` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

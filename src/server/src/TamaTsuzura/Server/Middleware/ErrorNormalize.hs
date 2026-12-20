@@ -23,7 +23,13 @@ import qualified Data.Text.Encoding                     as TxtEnc
 import           Data.Time.Clock                        (getCurrentTime)
 import qualified Network.HTTP.Types                     as Http
 import qualified Network.Wai                            as Wai
-import           TamaTsuzura.Common.Api                 (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api
+    ( ApiError
+    , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , mkApiError
+    , mkApiErrorWithReason
+    )
 import           TamaTsuzura.Server.Api                 (jsonContentType)
 import           TamaTsuzura.Server.Logging             (formatErrorLogLine, sanitizeLogPath, writeLogLineStderr)
 import           TamaTsuzura.Server.Middleware.Security
@@ -36,11 +42,7 @@ import           TamaTsuzura.Server.TextUtil            (asciiLowerBS)
 
 -- | 汎用 500 Internal Server Error 応答 (クライアントへの内部情報漏洩を遮断)。
 internalServerError :: ApiError
-internalServerError = ApiError
-    { code    = ErrInternalServer
-    , message = "Internal server error"
-    , field   = Nothing
-    }
+internalServerError = mkApiError ErrInternalServer "Internal server error" Nothing
 
 -- | リクエスト処理中の未捕捉同期例外を WAI ミドルウェア層で捕捉し、
 -- ヘッダ未送出時のみ stderr へ構造化 JSONL 記録したうえで JSON HTTP 500 を返却する。
@@ -101,17 +103,17 @@ normalizeErrorResponseMiddleware app req respond =
 
     statusToFallbackApiError :: Http.Status -> ApiError
     statusToFallbackApiError status = case Http.statusCode status of
-        401 -> ApiError { code = ErrUnauthorized,       message = "Authentication required",                             field = Nothing }
-        403 -> ApiError { code = ErrForbidden,          message = "Forbidden",                                           field = Nothing }
-        404 -> ApiError { code = ErrNotFound,           message = "Endpoint not found",                                  field = Nothing }
-        405 -> ApiError { code = ErrMethodNotAllowed,   message = "Method not allowed",                                  field = Nothing }
-        406 -> ApiError { code = ErrValidation,         message = "Not acceptable (only application/json is supported)", field = Nothing }
-        413 -> ApiError { code = ErrPayloadTooLarge,    message = "Request payload too large",                           field = Nothing }
-        415 -> ApiError { code = ErrValidation,         message = "Unsupported media type (expected application/json)",  field = Nothing }
-        503 -> ApiError { code = ErrServiceUnavailable, message = "Service temporarily unavailable",                     field = Nothing }
+        401 -> mkApiError ErrUnauthorized "Authentication required" Nothing
+        403 -> mkApiError ErrForbidden "Forbidden" Nothing
+        404 -> mkApiError ErrNotFound "Endpoint not found" Nothing
+        405 -> mkApiError ErrMethodNotAllowed "Method not allowed" Nothing
+        406 -> mkApiErrorWithReason ErrValidation ReasonNotAcceptable "Not acceptable (only application/json is supported)" Nothing
+        413 -> mkApiErrorWithReason ErrPayloadTooLarge ReasonPayloadTooLarge "Request payload too large" Nothing
+        415 -> mkApiErrorWithReason ErrValidation ReasonUnsupportedMediaType "Unsupported media type (expected application/json)" Nothing
+        503 -> mkApiError ErrServiceUnavailable "Service temporarily unavailable" Nothing
         code
             | code >= 500 -> internalServerError
-            | otherwise   -> ApiError { code = ErrValidation, message = "Bad request", field = Nothing }
+            | otherwise   -> mkApiError ErrValidation "Bad request" Nothing
 
 -- | 構造化 'ApiError' の JSON レスポンスを生成する。
 jsonErrorResponse :: Http.Status -> ApiError -> Wai.Response
@@ -127,12 +129,7 @@ warpBadRequestResponse =
     Wai.responseLBS
         Http.status400
         hardenedErrorHeaders
-        ( Aeson.encode ApiError
-            { code    = ErrValidation
-            , message = "Bad request"
-            , field   = Nothing
-            }
-        )
+        (Aeson.encode (mkApiError ErrValidation "Bad request" Nothing))
 
 -- | Warp の @setOnExceptionResponse@ で使用する構造化 JSON HTTP 500 レスポンス。
 warpExceptionResponse :: SomeException -> Wai.Response

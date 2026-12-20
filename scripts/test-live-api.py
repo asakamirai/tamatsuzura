@@ -2843,6 +2843,87 @@ def _run_authenticated_steps(
 
         run_step(ctx, "Account profile, password change, sessions, revoke-all & self-delete (MT-17/MT-99)", test_account_management)
 
+    # 7b. M77 Phase 3: Workspace bootstrap, ETag / If-None-Match 304, batch-fetch, and ApiError.reason
+    def test_m77_api_enhancements() -> str:
+        c = ctx.new_client()
+        if ctx.existing_username and ctx.existing_password:
+            login_user(ctx, c, ctx.existing_username, ctx.existing_password)
+        else:
+            u_m77 = f"{ctx.run_prefix}m77"
+            p_m77 = "StrongM77LivePassword!2026"
+            r_reg = c.request(
+                "POST",
+                "/api/auth/register",
+                json_body={"username": u_m77, "password": p_m77, "display_name": "M77 Check"},
+            )
+            expect_status(r_reg, 201, "register M77 user")
+            ctx.created_users.append(u_m77)
+            c.csrf_token = r_reg.json().get("csrf_token")
+
+        # Create 1 test doc for batch-fetch & ETag checks
+        r_doc = c.request(
+            "POST",
+            "/api/documents",
+            json_body={"title": "M77 Live Check", "body": "M77 body", "format": "markdown", "tags": ["m77"]},
+            include_csrf=True,
+        )
+        expect_status(r_doc, 201, "create M77 doc")
+        doc_id = r_doc.json()["id"]
+        try:
+            # 1. GET /api/workspace/bootstrap -> 200 + ETag -> If-None-Match -> 304 + Cache-Control: no-store + X-TamaTsuzura-User-Id
+            r_boot = c.request("GET", "/api/workspace/bootstrap")
+            expect_status(r_boot, 200, "GET /api/workspace/bootstrap")
+            boot_json = r_boot.json()
+            for sec in ("documents", "tags", "folders", "templates", "preferences", "cursors", "storage_usage"):
+                expect(sec in boot_json, f"bootstrap missing section {sec!r}")
+            etag = r_boot.headers.get("etag", "")
+            expect(etag.startswith('W/"'), f"expected weak ETag on bootstrap, got {etag!r}")
+            expect("no-store" in r_boot.headers.get("cache-control", "").lower(), "bootstrap missing Cache-Control: no-store")
+
+            r_304 = c.request("GET", "/api/workspace/bootstrap", headers={"If-None-Match": etag})
+            expect_status(r_304, 304, "GET /api/workspace/bootstrap If-None-Match 304")
+            expect(len(r_304.body) == 0, f"expected empty 304 body, got {len(r_304.body)} bytes")
+            expect("no-store" in r_304.headers.get("cache-control", "").lower(), "304 missing Cache-Control: no-store")
+            expect(bool(r_304.headers.get("x-tamatsuzura-user-id", "")), "304 missing X-TamaTsuzura-User-Id")
+
+            # 2. Partial include & invalid include (field = "include")
+            r_part = c.request("GET", "/api/workspace/bootstrap?include=documents,tags")
+            expect_status(r_part, 200, "partial bootstrap")
+            part_json = r_part.json()
+            expect("documents" in part_json and "tags" in part_json and "templates" not in part_json, f"unexpected partial sections: {list(part_json.keys())}")
+            r_bad_inc = c.request("GET", "/api/workspace/bootstrap?include=invalid_sec")
+            expect_status(r_bad_inc, 400, "invalid bootstrap include")
+            expect(r_bad_inc.json().get("field") == "include", f"expected field='include', got {r_bad_inc.json()}")
+
+            # 3. POST /api/documents/batch-fetch
+            r_bf = c.request(
+                "POST",
+                "/api/documents/batch-fetch",
+                json_body={"document_ids": [doc_id, "missing-live-doc-1"]},
+                include_csrf=True,
+            )
+            expect_status(r_bf, 200, "POST /api/documents/batch-fetch")
+            bf_json = r_bf.json()
+            expect([d["id"] for d in bf_json.get("documents", [])] == [doc_id], f"unexpected batch-fetch docs: {bf_json}")
+            expect(bf_json.get("missing_ids") == ["missing-live-doc-1"], f"unexpected missing_ids: {bf_json}")
+            expect(bf_json.get("truncated_ids") == [], f"unexpected truncated_ids: {bf_json}")
+
+            # 4. ApiError.reason verification (403 csrf_invalid, 409 document_not_trashed)
+            r_nocsrf = c.request("POST", "/api/documents", json_body={}, include_csrf=False)
+            expect_status(r_nocsrf, 403, "missing CSRF 403")
+            expect(r_nocsrf.json().get("reason") == "csrf_invalid", f"expected reason='csrf_invalid', got {r_nocsrf.json()}")
+
+            r_perm = c.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
+            expect_status(r_perm, 409, "permanent delete active doc 409")
+            expect(r_perm.json().get("reason") == "document_not_trashed", f"expected reason='document_not_trashed', got {r_perm.json()}")
+            return "bootstrap+ETag/304, batch-fetch, and ApiError.reason ok"
+        finally:
+            if not ctx.keep_docs:
+                c.request("DELETE", f"/api/documents/{doc_id}", include_csrf=True)
+                c.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
+
+    run_step(ctx, "Workspace bootstrap, ETag/304, batch-fetch & ApiError.reason (M77)", test_m77_api_enhancements)
+
     # 8. Optional opt-in brute-force rate limit check (MT-18)
     if ctx.include_rate_limit:
         def test_rate_limit() -> str:

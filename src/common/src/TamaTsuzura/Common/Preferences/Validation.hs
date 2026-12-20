@@ -28,11 +28,8 @@ module TamaTsuzura.Common.Preferences.Validation
     , maxScrollTopValue
       -- * 純粋バリデーション・正規化・3-way マージ
     , encodeUserPreferencesCanonicalText
-    , validateUserPreferencesPayloadV
     , validateUserPreferencesPayload
-    , validateUpdateUserPreferencesRequestV
     , validateUpdateUserPreferencesRequest
-    , validateBatchUpsertCursorsRequestV
     , validateBatchUpsertCursorsRequest
     , mergeSyncedDisplaySettings
     , mergeUserPreferencesPayload
@@ -51,11 +48,7 @@ import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import qualified Data.Text.Foreign                    as TxtForeign
 import qualified Data.Text.Lazy                       as TxtLazy
-import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , TagFilter(..)
-    , validationErrorToApiError
-    )
+import           TamaTsuzura.Common.Api.Query         (TagFilter(..))
 import           TamaTsuzura.Common.Document
     ( DocumentId
     , tagSetSize
@@ -177,10 +170,10 @@ encodeUserPreferencesCanonicalText =
 
 -- | 'UserPreferencesPayload' の構造・件数・文字数・UTF-8 バイト長上限を 'ValidationError' で検証し、
 -- 正規化済みペイロード・正規 JSON テキスト・UTF-8 バイト長を返す。
-validateUserPreferencesPayloadV ::
+validateUserPreferencesPayload ::
        UserPreferencesPayload
     -> Either ValidationError (UserPreferencesPayload, Text, Int)
-validateUserPreferencesPayloadV raw = do
+validateUserPreferencesPayload raw = do
     validExts   <- validateEnabledExtensions raw.enabledExtensions
     validParams <- validateExtensionParams raw.extensionParams
     validShorts <- validateCustomShortcuts raw.customShortcuts
@@ -342,24 +335,17 @@ validateUserPreferencesPayloadV raw = do
             , ssSort         = ss.ssSort
             }
 
--- | 'UserPreferencesPayload' を検証し、失敗時は統一経路 ('validationErrorToApiError') で 'ApiError' を返す。
-validateUserPreferencesPayload ::
-       UserPreferencesPayload
-    -> Either ApiError (UserPreferencesPayload, Text, Int)
-validateUserPreferencesPayload =
-    either (Left . validationErrorToApiError) Right . validateUserPreferencesPayloadV
-
 -- | @PUT /api/auth/preferences@ リクエスト全体を 'ValidationError' で検証し、
 -- 正規化済みリクエスト・正規 JSON テキスト・UTF-8 バイト長を返す。
-validateUpdateUserPreferencesRequestV ::
+validateUpdateUserPreferencesRequest ::
        UpdateUserPreferencesRequest
     -> Either ValidationError (UpdateUserPreferencesRequest, Text, Int)
-validateUpdateUserPreferencesRequestV req = do
+validateUpdateUserPreferencesRequest req = do
     case req.baseVersion of
         Just bv | bv < 0 ->
             Left (prefValidationErr "base_version" "base_version must be non-negative")
         _ -> Right ()
-    (validPayload, canonicalText, byteLen) <- validateUserPreferencesPayloadV req.preferences
+    (validPayload, canonicalText, byteLen) <- validateUserPreferencesPayload req.preferences
     Right
         ( UpdateUserPreferencesRequest
             { baseVersion = req.baseVersion
@@ -369,19 +355,12 @@ validateUpdateUserPreferencesRequestV req = do
         , byteLen
         )
 
--- | @PUT /api/auth/preferences@ リクエスト全体を検証し、失敗時は統一経路で 'ApiError' を返す。
-validateUpdateUserPreferencesRequest ::
-       UpdateUserPreferencesRequest
-    -> Either ApiError (UpdateUserPreferencesRequest, Text, Int)
-validateUpdateUserPreferencesRequest =
-    either (Left . validationErrorToApiError) Right . validateUpdateUserPreferencesRequestV
-
 -- | @PUT /api/auth/preferences/cursors@ バッチリクエストを 'ValidationError' で検証・重複集約する。
 -- 同一 @document_id@ がバッチ内に複数含まれる場合は最も新しい @updated_at@ のエントリを採用する。
-validateBatchUpsertCursorsRequestV ::
+validateBatchUpsertCursorsRequest ::
        BatchUpsertCursorsRequest
     -> Either ValidationError BatchUpsertCursorsRequest
-validateBatchUpsertCursorsRequestV req
+validateBatchUpsertCursorsRequest req
     | length req.cursors > maxCursorSyncBatchSize =
         Left (prefValidationErr "cursors" ("Too many cursor entries in batch (max " <> showInt maxCursorSyncBatchSize <> ")"))
     | otherwise = do
@@ -411,13 +390,6 @@ validateBatchUpsertCursorsRequestV req
     pickNewer incoming existing
         | incoming.updatedAt >= existing.updatedAt = incoming
         | otherwise                                = existing
-
--- | @PUT /api/auth/preferences/cursors@ バッチリクエストを検証し、失敗時は統一経路で 'ApiError' を返す。
-validateBatchUpsertCursorsRequest ::
-       BatchUpsertCursorsRequest
-    -> Either ApiError BatchUpsertCursorsRequest
-validateBatchUpsertCursorsRequest =
-    either (Left . validationErrorToApiError) Right . validateBatchUpsertCursorsRequestV
 
 -- | 共通祖先 ('mBase') を参照して端末共通表示設定の 12 項目をフィールド単位で 3-way マージする。
 -- ローカルのみ変更した項目はローカル値を、サーバのみ変更した項目はサーバ値を採用し、

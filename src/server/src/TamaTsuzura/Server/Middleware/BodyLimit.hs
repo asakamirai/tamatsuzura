@@ -28,7 +28,12 @@ import qualified Data.Text                   as Txt
 import           Data.Word                   (Word8)
 import qualified Network.HTTP.Types          as Http
 import qualified Network.Wai                 as Wai
-import           TamaTsuzura.Common.Api      (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api
+    ( ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , mkApiError
+    , mkApiErrorWithReason
+    )
 import           TamaTsuzura.Server.Api
     ( ApiRoutePolicy(..)
     , RouteBodyLimitClass(..)
@@ -166,23 +171,18 @@ limitRequestBodyMiddleware defaultMaxBytes smallMaxBytes maxNestDepth app req re
             Wai.responseLBS
                 Http.status400
                 [(Http.hContentType, jsonContentType)]
-                ( Aeson.encode ApiError
-                    { code    = ErrValidation
-                    , message = errMsg
-                    , field   = Nothing
-                    }
-                )
+                (Aeson.encode (mkApiError ErrValidation errMsg Nothing))
 
     payloadTooLargeResponse :: Int -> Wai.Response
     payloadTooLargeResponse maxBytes =
         Wai.responseLBS
             Http.status413
             [(Http.hContentType, jsonContentType)]
-            ( Aeson.encode ApiError
-                { code    = ErrPayloadTooLarge
-                , message = "Request body exceeds maximum allowed size (" <> Txt.pack (show maxBytes) <> " bytes)"
-                , field   = Nothing
-                }
+            ( Aeson.encode $ mkApiErrorWithReason
+                ErrPayloadTooLarge
+                ReasonPayloadTooLarge
+                ("Request body exceeds maximum allowed size (" <> Txt.pack (show maxBytes) <> " bytes)")
+                Nothing
             )
 
 stepJsonDepthChunk :: Int -> JsonDepthScanState -> ByteString -> Either Text JsonDepthScanState

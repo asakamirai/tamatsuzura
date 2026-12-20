@@ -86,6 +86,7 @@ import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , changeUserPassword
+    , clearApiClientEtagCache
     , deleteAccount
     , fetchActiveSessions
     , fetchStorageUsage
@@ -636,6 +637,7 @@ handleAuthSessionChecked env seqNo eSession = do
                         appBase = toText stAfterUnauth.routing.appBasePath
                     io $ do
                         discardBootPrefetch
+                        clearApiClientEtagCache env.apiClient
                         env.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
                         eCached <- env.offlineStore.loadCachedAuthProfile
                         env.offlineStore.deleteCachedAuthProfile
@@ -654,7 +656,7 @@ handleAuthSessionChecked env seqNo eSession = do
                         OfflineAuthProfileLoaded seqNo now <$> env.offlineStore.loadCachedAuthProfile
                 | otherwise -> do
                     modify (applyAuthSessionChecked env.messages seqNo (Left err))
-                    io_ discardBootPrefetch
+                    io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
                     ensureHealthFetchedForUnauth env
@@ -687,6 +689,7 @@ handleAuthSessionChecked env seqNo eSession = do
             case ePrevCached of
                 Right (Just prevCap) | prevCap.user.id /= session.user.id -> do
                     discardBootPrefetch
+                    clearApiClientEtagCache clientEnv.apiClient
                     clientEnv.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
                     clientEnv.offlineStore.clearUserCachedDocs prevCap.user.id
                     pure (BootCachedAuthScrubChecked nextAuthSeq (Just prevCap.user.id) Nothing)
@@ -731,6 +734,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                                 }
                         io_ $ do
                             discardBootPrefetch
+                            clearApiClientEtagCache env.apiClient
                             env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.routing.appBasePath) Nothing Nothing
                             env.offlineStore.deleteCachedAuthProfile
                             env.offlineStore.clearUserCachedDocs cached.user.id
@@ -754,7 +758,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                         emptyAuthFormState
                         (Just (formatApiClientError env.messages (ClientNetworkError "offline")))
                         Nothing
-                    io_ discardBootPrefetch
+                    io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncEditorShortcuts env
 
@@ -832,6 +836,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         releaseSyncLockIfHeld env
                         io_ $ do
                             discardBootPrefetch
+                            clearApiClientEtagCache env.apiClient
                             env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
                             env.offlineStore.clearUserCachedDocs cachedUser.id
                         modify $ \ s ->
@@ -982,7 +987,7 @@ handleAuthSubmitted env seqNo submittedMode eSession = do
         modify (applyAuthSubmitted env.messages seqNo submittedMode eSession)
         case eSession of
             Right session -> do
-                io_ discardBootPrefetch
+                io_ (discardBootPrefetch >> clearApiClientEtagCache env.apiClient)
                 when (submittedMode == AuthModeRegister) $ do
                     -- 新規登録直後のユーザーは既存文書を所有しないため、未ログイン時に保持していた
                     -- ディープリンク URL を破棄してルートへ戻し、不要な 404 エラーを防ぐ。

@@ -87,7 +87,8 @@ import           TamaTsuzura.Client.State
     , TemplateAction(..)
     )
 import           TamaTsuzura.Common.Api
-    ( DocumentListResponse(..)
+    ( BatchFetchDocumentsResponse(..)
+    , DocumentListResponse(..)
     , SystemVersionInfo(..)
     )
 import           TamaTsuzura.Common.Auth
@@ -332,6 +333,8 @@ data BackupZipAction
       -- ^ 一括エクスポート用の文書一覧ページ取得結果 (認証世代, 出力世代, 収集済みサマリ, 結果)
     | BulkExportDocLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
       -- ^ 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
+    | BulkExportBatchLoaded !Int !Int !Int !Int !Int ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError BatchFetchDocumentsResponse)
+      -- ^ 一括エクスポート用の複数文書一括取得結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 要求バッチサマリ, 後続サマリ, 未同期ローカル専用文書, 結果)
     | BulkExportDocAppended !Int !Int !Int !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
       -- ^ 一括エクスポート用の単一文書ストリーム追記結果 (認証世代, 出力世代, JSハンドル, 完了件数, 総件数, 残サマリ, 未同期ローカル専用文書, 結果)
     | BulkExportStreamStarted !Int !Int ![DocumentSummary] ![PendingSyncSave] !(Either Text Int)
@@ -370,6 +373,8 @@ data BackupZipAction
       -- ^ ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, 対象サマリ, ローカル専用未同期, 予約パス集合, ハンドル)
     | ZipExportDocLoaded !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError Document)
       -- ^ ZIP 出力用の単一文書本文取得結果
+    | ZipExportBatchLoaded !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![DocumentSummary] ![PendingSyncSave] !(Either ApiClientError BatchFetchDocumentsResponse)
+      -- ^ ZIP 出力用の複数文書一括取得結果 (認証世代, ZIP世代, JSハンドル, 完了件数, 総件数, 予約パス集合, 要求バッチサマリ, 後続サマリ, 未同期ローカル専用文書, 結果)
     | ZipExportDocAppended !Int !Int !Int !Int !Int !(Set Text) ![DocumentSummary] ![PendingSyncSave] !(Either Text ())
       -- ^ ZIP 出力用の単一エントリ追記結果
     | OfflineZipExportLoaded !Int !Int !ZipExportScope !(Maybe (Set DocumentId)) !(Either Text [CachedDocumentSummary])
@@ -830,6 +835,7 @@ backupZipMayAffectWorkspace act = case act of
     CancelBulkExport                     -> False
     BulkExportPageLoaded{}               -> True
     BulkExportDocLoaded{}                -> True
+    BulkExportBatchLoaded{}              -> True
     BulkExportDocAppended{}              -> False
     BulkExportStreamStarted{}            -> False
     OfflineBulkExportLoaded{}            -> False
@@ -849,6 +855,7 @@ backupZipMayAffectWorkspace act = case act of
     ZipExportPageLoaded{}                -> True
     ZipExportStreamStarted{}             -> False
     ZipExportDocLoaded{}                 -> True
+    ZipExportBatchLoaded{}               -> True
     ZipExportDocAppended{}               -> False
     OfflineZipExportLoaded{}             -> False
     OfflineZipExportStreamStarted{}      -> False
@@ -878,6 +885,7 @@ backupZipShouldCloseOverflowMenus act = case act of
     CancelBulkExport                     -> False
     BulkExportPageLoaded{}               -> False
     BulkExportDocLoaded{}                -> False
+    BulkExportBatchLoaded{}              -> False
     BulkExportDocAppended{}              -> False
     BulkExportStreamStarted{}            -> False
     OfflineBulkExportLoaded{}            -> False
@@ -897,6 +905,7 @@ backupZipShouldCloseOverflowMenus act = case act of
     ZipExportPageLoaded{}                -> False
     ZipExportStreamStarted{}             -> False
     ZipExportDocLoaded{}                 -> False
+    ZipExportBatchLoaded{}               -> False
     ZipExportDocAppended{}               -> False
     OfflineZipExportLoaded{}             -> False
     OfflineZipExportStreamStarted{}      -> False
@@ -926,6 +935,7 @@ backupZipMayAffectDocLinkCandidates act = case act of
     CancelBulkExport                     -> False
     BulkExportPageLoaded{}               -> True
     BulkExportDocLoaded{}                -> True
+    BulkExportBatchLoaded{}              -> True
     BulkExportDocAppended{}              -> False
     BulkExportStreamStarted{}            -> False
     OfflineBulkExportLoaded{}            -> False
@@ -945,6 +955,7 @@ backupZipMayAffectDocLinkCandidates act = case act of
     ZipExportPageLoaded{}                -> True
     ZipExportStreamStarted{}             -> False
     ZipExportDocLoaded{}                 -> True
+    ZipExportBatchLoaded{}               -> True
     ZipExportDocAppended{}               -> False
     OfflineZipExportLoaded{}             -> False
     OfflineZipExportStreamStarted{}      -> False

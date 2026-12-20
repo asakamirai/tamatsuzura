@@ -17,7 +17,9 @@ module TamaTsuzura.Server.Storage.Organize
       -- * 整理メタデータ一覧
     , listTags
     , listTagsWithStatus
+    , listTagsWithStatusInTx
     , listFolders
+    , listFoldersInTx
     ) where
 
 import           Control.Monad                        (foldM, forM_, unless, when)
@@ -583,7 +585,15 @@ listTagsWithStatus ::
     -> UserId
     -> DocumentStatusFilter
     -> IO (Either StorageError TagListResponse)
-listTagsWithStatus handle ownerId statusFilter = runReadTx handle $ do
+listTagsWithStatus handle ownerId statusFilter =
+    runReadTx handle (listTagsWithStatusInTx ownerId statusFilter)
+
+-- | 読み取り専用トランザクション内で指定ユーザーのタグ一覧と文書件数を返す。
+listTagsWithStatusInTx ::
+       UserId
+    -> DocumentStatusFilter
+    -> StorageTx 'ReadOnly TagListResponse
+listTagsWithStatusInTx ownerId statusFilter = do
     let statusSql :: Text
         statusSql = case statusFilter of
             StatusActive  -> " AND d.deleted_at IS NULL"
@@ -619,7 +629,12 @@ listTagsWithStatus handle ownerId statusFilter = runReadTx handle $ do
 
 -- | 指定ユーザーの指定ステータス文書で使用されているフォルダパス一覧と件数を返す。
 listFolders :: StorageHandle -> UserId -> DocumentStatusFilter -> IO (Either StorageError FolderListResponse)
-listFolders handle ownerId statusFilter = runReadTx handle $ do
+listFolders handle ownerId statusFilter =
+    runReadTx handle (listFoldersInTx ownerId statusFilter)
+
+-- | 読み取り専用トランザクション内で指定ユーザーのフォルダパス一覧と件数を返す。
+listFoldersInTx :: UserId -> DocumentStatusFilter -> StorageTx 'ReadOnly FolderListResponse
+listFoldersInTx ownerId statusFilter = do
     let statusSql :: Text
         statusSql = case statusFilter of
             StatusActive  -> " AND deleted_at IS NULL"

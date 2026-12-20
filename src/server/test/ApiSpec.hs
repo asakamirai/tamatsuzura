@@ -37,6 +37,8 @@ import qualified System.OsPath                      as OS
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
+    , BatchFetchDocumentsResponse(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
@@ -53,6 +55,7 @@ import           TamaTsuzura.Common.Api
     , TagFilterMode(..)
     , TagListResponse(..)
     , TagMutationResponse(..)
+    , WorkspaceBootstrapResponse(..)
     , defaultDocumentListQuery
     , emptySystemVersionInfo
     , healthOk
@@ -1853,6 +1856,281 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     WaiTest.assertStatus 204 resDel
                     resDelAgain <- sendJsonRequest Http.methodDelete tplPath aliceWrite Nothing
                     WaiTest.assertStatus 404 resDelAgain
+                )
+                app
+
+    it "enforces RF-API-01 field accuracy, RF-API-02 ApiError.reason, RF-API-04 workspace bootstrap, batch-fetch 8 MiB cap, and ETag/304 across endpoints" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m77_alice") app
+            bob <- WaiTest.runSession (registerTestUser "m77_bob") app
+
+            WaiTest.runSession
+                ( do
+                    let aliceRead :: Http.RequestHeaders
+                        aliceRead = [(Http.hCookie, alice.cookie)]
+                        aliceWrite :: Http.RequestHeaders
+                        aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+                        bobWrite :: Http.RequestHeaders
+                        bobWrite = [(Http.hCookie, bob.cookie), (csrfHeaderName, bob.csrf)]
+
+                    -- RF-API-01: 2-stage JSON body validation returns exact ApiError.field
+                    resBadFmt <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite
+                        (Just "{\"title\":\"ok\",\"body\":\"\",\"format\":\"rtf\",\"tags\":[]}")
+                    WaiTest.assertStatus 400 resBadFmt
+                    errBadFmt <- liftDecode resBadFmt :: WaiTest.Session ApiError
+                    liftEq errBadFmt.field (Just "format")
+
+                    resBadTitle <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite
+                        (Just "{\"title\":\"bad\\ntitle\",\"body\":\"\",\"format\":\"markdown\",\"tags\":[]}")
+                    WaiTest.assertStatus 400 resBadTitle
+                    errBadTitle <- liftDecode resBadTitle :: WaiTest.Session ApiError
+                    liftEq errBadTitle.field (Just "title")
+
+                    resBadBatchAct <- sendJsonRequest Http.methodPost "/api/documents/batch" aliceWrite
+                        (Just "{\"document_ids\":[\"doc-1\"],\"action\":\"explode\"}")
+                    WaiTest.assertStatus 400 resBadBatchAct
+                    errBadBatchAct <- liftDecode resBadBatchAct :: WaiTest.Session ApiError
+                    liftEq errBadBatchAct.field (Just "action")
+
+                    resBadReg <- sendJsonRequest Http.methodPost "/api/auth/register" []
+                        (Just "{\"username\":\"a\",\"password\":\"valid-password-123\"}")
+                    WaiTest.assertStatus 400 resBadReg
+                    errBadReg <- liftDecode resBadReg :: WaiTest.Session ApiError
+                    liftEq errBadReg.field (Just "username")
+
+                    resEmptyFetch <- sendJsonRequest Http.methodPost "/api/documents/batch-fetch" aliceWrite
+                        (Just "{\"document_ids\":[]}")
+                    WaiTest.assertStatus 400 resEmptyFetch
+                    errEmptyFetch <- liftDecode resEmptyFetch :: WaiTest.Session ApiError
+                    liftEq errEmptyFetch.field (Just "document_ids")
+
+                    -- RF-API-02: ApiError.reason on 403/406/415/409/413
+                    resNoCsrf <- sendJsonRequest Http.methodPost "/api/documents" aliceRead (Just "{}")
+                    WaiTest.assertStatus 403 resNoCsrf
+                    errNoCsrf <- liftDecode resNoCsrf :: WaiTest.Session ApiError
+                    liftEq errNoCsrf.reason (Just ReasonCsrfInvalid)
+
+                    res406 <- WaiTest.srequest WaiTest.SRequest
+                        { WaiTest.simpleRequest = Wai.defaultRequest
+                            { Wai.requestMethod  = Http.methodGet
+                            , Wai.rawPathInfo    = "/api/documents"
+                            , Wai.pathInfo       = ["api", "documents"]
+                            , Wai.requestHeaders = [(Http.hAccept, "text/plain"), (Http.hCookie, alice.cookie)]
+                            }
+                        , WaiTest.simpleRequestBody = ""
+                        }
+                    WaiTest.assertStatus 406 res406
+                    err406 <- liftDecode res406 :: WaiTest.Session ApiError
+                    liftEq err406.reason (Just ReasonNotAcceptable)
+
+                    res415 <- WaiTest.srequest WaiTest.SRequest
+                        { WaiTest.simpleRequest = Wai.defaultRequest
+                            { Wai.requestMethod  = Http.methodPost
+                            , Wai.rawPathInfo    = "/api/documents"
+                            , Wai.pathInfo       = ["api", "documents"]
+                            , Wai.requestHeaders =
+                                [ (Http.hAccept, "application/json")
+                                , (Http.hContentType, "text/plain")
+                                , (Http.hCookie, alice.cookie)
+                                , (csrfHeaderName, alice.csrf)
+                                ]
+                            }
+                        , WaiTest.simpleRequestBody = "{}"
+                        }
+                    WaiTest.assertStatus 415 res415
+                    err415 <- liftDecode res415 :: WaiTest.Session ApiError
+                    liftEq err415.reason (Just ReasonUnsupportedMediaType)
+
+                    resDupUser <- sendJsonRequest Http.methodPost "/api/auth/register" []
+                        (Just "{\"username\":\"m77_alice\",\"password\":\"valid-password-123\"}")
+                    WaiTest.assertStatus 409 resDupUser
+                    errDupUser <- liftDecode resDupUser :: WaiTest.Session ApiError
+                    liftEq errDupUser.reason (Just ReasonUsernameAlreadyExists)
+
+                    -- Create documents for Alice & Bob
+                    let mkDocBody :: Text -> Text -> LazyBS.ByteString
+                        mkDocBody t b = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= t
+                            , "body"   Aeson..= b
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "folder" Aeson..= ("work/m77" :: Text)
+                            , "tags"   Aeson..= (["m77"] :: [Text])
+                            ]
+                    resDoc1 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just (mkDocBody "M77 Doc 1" "Body 1"))
+                    WaiTest.assertStatus 201 resDoc1
+                    doc1 <- liftDecode resDoc1 :: WaiTest.Session Document
+
+                    resDoc2 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just (mkDocBody "M77 Doc 2" "Body 2"))
+                    WaiTest.assertStatus 201 resDoc2
+                    doc2 <- liftDecode resDoc2 :: WaiTest.Session Document
+
+                    resBobDoc <- sendJsonRequest Http.methodPost "/api/documents" bobWrite (Just (mkDocBody "Bob Secret" "Private"))
+                    WaiTest.assertStatus 201 resBobDoc
+                    bobDoc <- liftDecode resBobDoc :: WaiTest.Session Document
+
+                    -- Permanent delete active doc -> 409 ReasonDocumentNotTrashed
+                    let doc2Path :: ByteString
+                        doc2Path = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc2.id)
+                    resPermAct <- sendJsonRequest Http.methodDelete (doc2Path <> "/permanent") aliceWrite Nothing
+                    WaiTest.assertStatus 409 resPermAct
+                    errPermAct <- liftDecode resPermAct :: WaiTest.Session ApiError
+                    liftEq errPermAct.reason (Just ReasonDocumentNotTrashed)
+
+                    -- Invalid base_revision (0) on PUT -> 400 with field = "base_revision"
+                    resBadBaseRev <- sendJsonRequest Http.methodPut doc2Path aliceWrite
+                        (Just "{\"title\":\"ok\",\"body\":\"ok\",\"format\":\"markdown\",\"tags\":[],\"base_revision\":0}")
+                    WaiTest.assertStatus 400 resBadBaseRev
+                    errBadBaseRev <- liftDecode resBadBaseRev :: WaiTest.Session ApiError
+                    liftEq errBadBaseRev.field (Just "base_revision")
+
+                    -- Share passcode + clear_passcode conflict -> 400 with field = "clear_passcode"
+                    resShareConflict <- sendJsonRequest Http.methodPost (doc2Path <> "/share") aliceWrite
+                        (Just "{\"passcode\":\"secret123\",\"clear_passcode\":true}")
+                    WaiTest.assertStatus 400 resShareConflict
+                    errShareConflict <- liftDecode resShareConflict :: WaiTest.Session ApiError
+                    liftEq errShareConflict.field (Just "clear_passcode")
+
+                    -- Soft-delete doc2 then attempt PUT -> 409 ReasonDocumentInTrash
+                    resTrash2 <- sendJsonRequest Http.methodDelete doc2Path aliceWrite Nothing
+                    WaiTest.assertStatus 200 resTrash2
+                    resEditTrash <- sendJsonRequest Http.methodPut doc2Path aliceWrite
+                        (Just "{\"title\":\"edit\",\"body\":\"x\",\"format\":\"markdown\",\"tags\":[]}")
+                    WaiTest.assertStatus 409 resEditTrash
+                    errEditTrash <- liftDecode resEditTrash :: WaiTest.Session ApiError
+                    liftEq errEditTrash.reason (Just ReasonDocumentInTrash)
+                    -- Restore doc2 for batch-fetch tests
+                    resRest2 <- sendJsonRequest Http.methodPost (doc2Path <> "/restore") aliceWrite Nothing
+                    WaiTest.assertStatus 200 resRest2
+
+                    -- RF-API-04: GET /api/workspace/bootstrap (full, partial, invalid, ETag -> 304 -> cache-bust)
+                    resBootFull <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap" aliceRead Nothing
+                    WaiTest.assertStatus 200 resBootFull
+                    bootFull <- liftDecode resBootFull :: WaiTest.Session WorkspaceBootstrapResponse
+                    liftEq (isJust bootFull.documents) True
+                    liftEq (isJust bootFull.tags) True
+                    liftEq (isJust bootFull.folders) True
+                    liftEq (isJust bootFull.templates) True
+                    liftEq (isJust bootFull.preferences) True
+                    liftEq (isJust bootFull.cursors) True
+                    liftEq (isJust bootFull.storageUsage) True
+                    bootEtag <- case lookup "ETag" (WaiTest.simpleHeaders resBootFull) of
+                        Nothing -> liftIO (expectationFailure "Missing ETag on /api/workspace/bootstrap") >> pure ""
+                        Just et -> pure et
+                    liftEq (BS.isPrefixOf "W/\"" bootEtag) True
+
+                    -- Revalidate with If-None-Match -> 304 Not Modified + ETag + Cache-Control: no-store + X-TamaTsuzura-User-Id
+                    resBoot304 <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap"
+                        (("If-None-Match", bootEtag) : aliceRead) Nothing
+                    WaiTest.assertStatus 304 resBoot304
+                    liftEq (WaiTest.simpleBody resBoot304) ""
+                    liftEq (lookup "ETag" (WaiTest.simpleHeaders resBoot304)) (Just bootEtag)
+                    liftEq (lookup "Cache-Control" (WaiTest.simpleHeaders resBoot304)) (Just "no-store")
+                    liftEq (isJust (lookup "X-TamaTsuzura-User-Id" (WaiTest.simpleHeaders resBoot304))) True
+
+                    -- Partial include returns ONLY requested sections
+                    resBootPart <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap?include=documents,tags,folders" aliceRead Nothing
+                    WaiTest.assertStatus 200 resBootPart
+                    bootPart <- liftDecode resBootPart :: WaiTest.Session WorkspaceBootstrapResponse
+                    liftEq (isJust bootPart.documents) True
+                    liftEq (isJust bootPart.tags) True
+                    liftEq (isJust bootPart.folders) True
+                    liftEq (isJust bootPart.templates) False
+                    liftEq (isJust bootPart.preferences) False
+                    liftEq (isJust bootPart.cursors) False
+                    liftEq (isJust bootPart.storageUsage) False
+
+                    -- Invalid include -> 400 with field = "include"
+                    resBootBad <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap?include=documents,bogus" aliceRead Nothing
+                    WaiTest.assertStatus 400 resBootBad
+                    errBootBad <- liftDecode resBootBad :: WaiTest.Session ApiError
+                    liftEq errBootBad.field (Just "include")
+
+                    -- Verify ETag + 304 on all other 6 ETag GET endpoints
+                    let doc1Path :: ByteString
+                        doc1Path = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc1.id)
+                    mapM_
+                        (\ ep -> do
+                            r200 <- sendJsonRequest Http.methodGet ep aliceRead Nothing
+                            WaiTest.assertStatus 200 r200
+                            et <- case lookup "ETag" (WaiTest.simpleHeaders r200) of
+                                Nothing -> liftIO (expectationFailure ("Missing ETag on " <> BS8.unpack ep)) >> pure ""
+                                Just v  -> pure v
+                            r304 <- sendJsonRequest Http.methodGet ep (("If-None-Match", et) : aliceRead) Nothing
+                            WaiTest.assertStatus 304 r304
+                            liftEq (WaiTest.simpleBody r304) ""
+                            liftEq (lookup "Cache-Control" (WaiTest.simpleHeaders r304)) (Just "no-store")
+                            liftEq (isJust (lookup "X-TamaTsuzura-User-Id" (WaiTest.simpleHeaders r304))) True
+                        )
+                        [ "/api/documents"
+                        , doc1Path
+                        , "/api/tags"
+                        , "/api/folders"
+                        , "/api/templates"
+                        , "/api/auth/preferences"
+                        ]
+
+                    -- Mutating doc1 invalidates old bootstrap ETag -> returns 200 with a fresh ETag
+                    resMut1 <- sendJsonRequest Http.methodPut doc1Path aliceWrite (Just (mkDocBody "M77 Doc 1 Updated" "Body 1b"))
+                    WaiTest.assertStatus 200 resMut1
+                    resBootAfterMut <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap"
+                        (("If-None-Match", bootEtag) : aliceRead) Nothing
+                    WaiTest.assertStatus 200 resBootAfterMut
+                    let newBootEtag :: Maybe ByteString
+                        newBootEtag = lookup "ETag" (WaiTest.simpleHeaders resBootAfterMut)
+                    liftEq (newBootEtag /= Just bootEtag) True
+
+                    -- RF-API-04: POST /api/documents/batch-fetch (order, dedup, missing + foreign isolation)
+                    let fetchPayload1 :: LazyBS.ByteString
+                        fetchPayload1 = Aeson.encode $ Aeson.object
+                            [ "document_ids" Aeson..=
+                                [ toText doc2.id
+                                , toText bobDoc.id
+                                , "does-not-exist-99"
+                                , toText doc1.id
+                                , toText doc2.id
+                                ]
+                            ]
+                    resBatch1 <- sendJsonRequest Http.methodPost "/api/documents/batch-fetch" aliceWrite (Just fetchPayload1)
+                    WaiTest.assertStatus 200 resBatch1
+                    batch1 <- liftDecode resBatch1 :: WaiTest.Session BatchFetchDocumentsResponse
+                    liftEq (map (.id) batch1.documents) [doc2.id, doc1.id]
+                    liftEq (map toText batch1.missingIds) [toText bobDoc.id, "does-not-exist-99"]
+                    liftEq batch1.truncatedIds []
+
+                    -- RF-API-04: batch-fetch 8 MiB cumulative body cap splits large docs into truncated_ids
+                    let bigBody :: Text
+                        bigBody = Txt.replicate (3500 * 1024) "a"
+                    resBig1 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just (mkDocBody "Big 1" bigBody))
+                    WaiTest.assertStatus 201 resBig1
+                    big1 <- liftDecode resBig1 :: WaiTest.Session Document
+                    resBig2 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just (mkDocBody "Big 2" bigBody))
+                    WaiTest.assertStatus 201 resBig2
+                    big2 <- liftDecode resBig2 :: WaiTest.Session Document
+                    resBig3 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just (mkDocBody "Big 3" bigBody))
+                    WaiTest.assertStatus 201 resBig3
+                    big3 <- liftDecode resBig3 :: WaiTest.Session Document
+
+                    let bigFetchReq :: LazyBS.ByteString
+                        bigFetchReq = Aeson.encode $ Aeson.object
+                            [ "document_ids" Aeson..= [toText big1.id, toText big2.id, toText big3.id]
+                            ]
+                    resBigBatch <- sendJsonRequest Http.methodPost "/api/documents/batch-fetch" aliceWrite (Just bigFetchReq)
+                    WaiTest.assertStatus 200 resBigBatch
+                    bigBatch <- liftDecode resBigBatch :: WaiTest.Session BatchFetchDocumentsResponse
+                    liftEq (map (.id) bigBatch.documents) [big1.id, big2.id]
+                    liftEq bigBatch.missingIds []
+                    liftEq bigBatch.truncatedIds [big3.id]
+
+                    -- Follow-up fetch of truncated_ids retrieves big3 cleanly
+                    let followUpReq :: LazyBS.ByteString
+                        followUpReq = Aeson.encode $ Aeson.object
+                            [ "document_ids" Aeson..= map toText bigBatch.truncatedIds
+                            ]
+                    resFollow <- sendJsonRequest Http.methodPost "/api/documents/batch-fetch" aliceWrite (Just followUpReq)
+                    WaiTest.assertStatus 200 resFollow
+                    followBatch <- liftDecode resFollow :: WaiTest.Session BatchFetchDocumentsResponse
+                    liftEq (map (.id) followBatch.documents) [big3.id]
+                    liftEq followBatch.truncatedIds []
                 )
                 app
 

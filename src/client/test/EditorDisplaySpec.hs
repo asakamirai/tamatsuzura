@@ -275,8 +275,8 @@ import           TamaTsuzura.Client.Shortcuts
     )
 import           TamaTsuzura.Client.View              (viewClient)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
     , DocumentBatchResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
@@ -1434,7 +1434,7 @@ spec = do
             (stTabDeleted, _) <- runActionQueue envFlush [TabEventReceived (TabDocDeleted uidAlice serverDoc.id TabPermanentDelete)] stPromoted
             Map.member serverDoc.id stTabDeleted.writingStats.writingGoals `shouldBe` False
             let notFoundErr :: ApiClientError
-                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+                notFoundErr = ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing)
             (stReload404, _) <- runActionQueue envFlush [TabDocReloaded stPromoted.authSessionSeq serverDoc.id True (Left notFoundErr)] stPromoted
             Map.member serverDoc.id stReload404.writingStats.writingGoals `shouldBe` False
 
@@ -3006,7 +3006,7 @@ spec = do
                     , displaySettings   = defaultDisplaySettings { rememberDocViewMode = False }
                     }
             (st401After, _) <- runActionQueue env
-                [ DocumentLoaded 1 docA.id (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))) ]
+                [ DocumentLoaded 1 docA.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))) ]
                 st401Base
             st401After.docViewModes `shouldBe` Map.empty
             st401After.displaySettings.rememberDocViewMode `shouldBe` False

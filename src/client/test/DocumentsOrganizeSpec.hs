@@ -239,8 +239,8 @@ import           TamaTsuzura.Client.QuickPalette
     )
 import           TamaTsuzura.Client.View              (viewClient)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
     , CreateDocumentRequest(..)
     , DeleteFolderRequest(DeleteFolderRequest)
     , DocumentBatchAction(..)
@@ -713,7 +713,7 @@ spec = do
                 afterListErr = applyDocumentsResult jaMessages 0 (Left (ClientHttpError 503 "Unavailable")) afterDismiss
 
                 afterCreateErr :: ClientState
-                afterCreateErr = applyDocumentCreated jaMessages (Left (ClientApiError 409 (ApiError ErrConflict "conflict" Nothing))) afterListErr
+                afterCreateErr = applyDocumentCreated jaMessages (Left (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing))) afterListErr
 
             afterListOk.isLoadingDocuments `shouldBe` False
             afterListOk.lastError `shouldBe` afterHealthErr.lastError
@@ -1581,6 +1581,7 @@ spec = do
                     { baseUrl        = defaultApiBaseUrl
                     , transport      = recordingTransport pinRef (Right (mkHttpResponse 200 (encodeStrict sPinned)))
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
             ePinResp <- setDocumentPinned pinClient csrf doc2.id True
             ePinResp `shouldBe` Right sPinned
@@ -1869,7 +1870,7 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict srvRev3)))
                     _ -> pure (Left ("unexpected: " <> req.url))
             let conflict409Err :: ApiClientError
-                conflict409Err = ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)
+                conflict409Err = ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing)
             (stReloadedMerge, _) <- runActionQueue envRetry409
                 [DraftCenterMergeAct (ConflictMergeSaved stWithMerge.authSessionSeq docA.id (Left conflict409Err))]
                 stWithMerge

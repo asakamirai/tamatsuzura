@@ -97,10 +97,12 @@ import           Miso                            (Effect, io, io_, modify, withS
 import           TamaTsuzura.Client.Api
     ( ApiClient
     , ApiClientError(..)
+    , clearApiClientEtagCache
     , createDocument
     , createDocumentWithIdempotencyKey
     , fetchHealth
     , fetchPublicSharedDocument
+    , fetchWorkspaceBootstrap
     , getCurrentUser
     , getDocument
     , getDocumentBacklinks
@@ -188,11 +190,13 @@ import           TamaTsuzura.Client.Routing
     , formatAppRoute
     )
 import           TamaTsuzura.Common.Api
-    ( CreateDocumentRequest(..)
+    ( BootstrapSection(..)
+    , CreateDocumentRequest(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , ListOffset
     , UpdateDocumentRequest(..)
+    , defaultDocumentSortOrder
     , mkListOffset
     )
 import           TamaTsuzura.Common.Auth
@@ -311,6 +315,7 @@ import           TamaTsuzura.Client.State.Helpers
     , syncAllDirtyFlags
     , overlayPendingSaveOnDocument
     , buildListQueryFromFilter
+    , hasActiveFilters
     , buildEditorSyncPayloadForOpen
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
@@ -949,6 +954,7 @@ handleSessionExpired env = do
                 env.offlineStore.clearUserCachedDocs uid
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
                 discardBootPrefetch
+                clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
                 env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -963,6 +969,7 @@ handleSessionExpired env = do
                 for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
                 discardBootPrefetch
+                clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
                 env.sendEditorCmd CmdResetEditor
                 env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -996,6 +1003,7 @@ handleAuthUserMismatch env = do
         env.offlineStore.setActiveCursorContext Nothing
         env.offlineStore.clearPwaLastOpenedDoc (toText st.routing.appBasePath) Nothing Nothing
         discardBootPrefetch
+        clearApiClientEtagCache env.apiClient
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
     syncDisplaySettingsToDomAndEditor env
@@ -1088,6 +1096,7 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
             mPrevUid
         env.offlineStore.clearPwaLastOpenedDoc (toText stCur.routing.appBasePath) Nothing Nothing
         discardBootPrefetch
+        clearApiClientEtagCache env.apiClient
         env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
@@ -2139,10 +2148,49 @@ ensureTemplatesLoaded env = do
 
 -- | サイドバー可視化時 (一覧画面遷移・PC サイドバー展開・Zen 解除・広幅リサイズ等) に
 -- 未読込の文書一覧・タグ・フォルダをオンデマンドで取得開始する。
+-- 文書一覧とタグ・フォルダの双方が未要求かつオンライン・既定絞込時は @GET /api/workspace/bootstrap@
+-- で 1 リクエストへ集約し、CGI プロセス起動コストを削減する (M77 RF-API-04)。
 ensureSidebarWorkspaceLoaded :: ClientEnv -> Effect () () ClientState ClientAction
 ensureSidebarWorkspaceLoaded env = do
-    ensureDocumentsListLoaded env
-    ensureTagsAndFoldersLoaded env
+    st <- get
+    let canBatchBootstrap :: Bool
+        canBatchBootstrap =
+            st.workspaceLoad.isDocumentFirstBoot
+                && isJust (currentAuthSession st)
+                && st.networkStatus == NetworkOnline
+                && not st.workspaceLoad.listDataRequested
+                && not st.isLoadingDocuments
+                && not st.workspaceLoad.tagsFoldersRequested
+                && not (hasActiveFilters st.filterState)
+                && st.filterState.sortOrder == defaultDocumentSortOrder
+    case (canBatchBootstrap, currentUserId st) of
+        (True, Just uid) -> do
+            let authSeq :: Int
+                authSeq = st.authSessionSeq
+
+                nextListSeq :: Int
+                nextListSeq = st.listRequestSeq + 1
+
+                tplSeq :: Int
+                tplSeq = st.templateModal.tplRequestSeq
+
+                sections :: Set BootstrapSection
+                sections = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
+            modify $ \ s -> s
+                { listRequestSeq     = nextListSeq
+                , isLoadingDocuments = True
+                , workspaceLoad      = s.workspaceLoad
+                    { listDataRequested    = True
+                    , tagsFoldersRequested = True
+                    }
+                }
+            withAuthedApi env $ \ api -> do
+                now <- env.getCurrentUtcTime
+                WorkspaceBootstrapLoaded authSeq nextListSeq tplSeq uid st.filterState.status sections now
+                    <$> fetchWorkspaceBootstrap api sections (Just st.filterState.status) Nothing
+        _ -> do
+            ensureDocumentsListLoaded env
+            ensureTagsAndFoldersLoaded env
 
 -- | 対象文書が画面に表示・編集開始可能になった直後に、PC 2 ペイン展開時の一覧遅延取得と
 -- バックグラウンドアイドル補完 (設定同期・軽量他文書未同期キュー確認) を予約する。

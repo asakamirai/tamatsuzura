@@ -9,7 +9,7 @@ import           Miso                                 (defaultEvents, startApp)
 #endif
 import           TamaTsuzura.Client.Api
     ( AppBasePath
-    , defaultApiClient
+    , defaultApiClientWithEtagCache
     , resolveApiBaseUrlWithAppBase
     , resolveAppBasePath
     )
@@ -40,11 +40,11 @@ main = do
     locationPath  <- readLocationPathname
     let appBase :: AppBasePath
         appBase = resolveAppBasePath rawAppBase derivedBase locationPath
-
-        env :: ClientEnv
+    apiClient <- defaultApiClientWithEtagCache (resolveApiBaseUrlWithAppBase rawApiBaseUrl appBase)
+    let env :: ClientEnv
         env = defaultClientEnvWithBase
             appBase
-            (defaultApiClient (resolveApiBaseUrlWithAppBase rawApiBaseUrl appBase))
+            apiClient
             bundledExtensions
             jaMessages
 #ifdef WASM

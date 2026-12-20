@@ -71,7 +71,7 @@ import           TamaTsuzura.Client.Update.Nav
     , loadOfflineWorkspace
     , triggerSessionBootstrap
     )
-import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..), ApiErrorReason(..))
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..))
 import           TamaTsuzura.Common.Document     (DocumentId, isTrashed)
 import           TamaTsuzura.Common.Share
@@ -640,8 +640,15 @@ resolveExpiryPreset now existingExp preset = case preset of
         _                  -> Nothing
 
 formatShareMutationError :: UiMessages -> ApiClientError -> Text
-formatShareMutationError msgs (ClientApiError 409 apiErr)
-    | apiErr.field == Just "deleted_at" = msgs.shareUi.errShareTrashedDocument
+formatShareMutationError msgs (ClientApiError status apiErr) =
+    case apiErr.reason of
+        Just ReasonDocumentInTrash ->
+            msgs.shareUi.errShareTrashedDocument
+        Nothing
+            | (status == 409 || apiErr.code == ErrConflict) && apiErr.field == Just "deleted_at" ->
+                msgs.shareUi.errShareTrashedDocument
+        _ ->
+            formatApiClientError msgs (ClientApiError status apiErr)
 formatShareMutationError msgs err = formatApiClientError msgs err
 
 isNotFoundApiError :: ApiClientError -> Bool

@@ -6,9 +6,11 @@
 
 module TamaTsuzura.Server.Storage.DocumentRow
     ( -- * SQLite 行デコードレコード (FromRow)
-      SummaryDbRow(..)
+      DocumentDbRow(..)
+    , SummaryDbRow(..)
     , SummaryWithTotalDbRow(..)
       -- * デコード・フラグ変換ヘルパ
+    , decodeDocumentRow
     , decodeSummaryBase
     , encodePinnedFlag
     , decodePinnedFlag

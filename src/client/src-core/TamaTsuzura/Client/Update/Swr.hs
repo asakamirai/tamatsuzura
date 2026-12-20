@@ -27,6 +27,7 @@ import           Data.Text                       (Text)
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
+    , clearApiClientEtagCache
     , getDocument
     )
 import           TamaTsuzura.Client.DraftStorage
@@ -465,6 +466,7 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
     releaseSyncLockIfHeld env
     io_ $ do
         discardBootPrefetch
+        clearApiClientEtagCache env.apiClient
         env.offlineStore.cancelPendingLocalWrites swrUser.id
         -- 編集開始済みだった場合は 401 失効と同じく未フラッシュ入力を回収して IndexedDB ドラフトへ退避保護する。
         for_ st.selectedDocument $ \ doc ->

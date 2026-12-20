@@ -122,8 +122,10 @@ import           TamaTsuzura.Client.OfflineSync
 import           TamaTsuzura.Client.QuickPalette (AppCommandId(..))
 import           TamaTsuzura.Client.View         (viewClient)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
+    , BatchFetchDocumentsRequest(..)
+    , BatchFetchDocumentsResponse(..)
     , CreateDocumentRequest(..)
     , DocumentListResponse(..)
     , UpdateDocumentRequest(..)
@@ -164,6 +166,7 @@ import           Test.Hspec
     , expectationFailure
     , it
     , shouldBe
+    , shouldReturn
     , shouldSatisfy
     )
 import           Test.QuickCheck
@@ -634,12 +637,21 @@ spec = do
                         | otherwise ->
                             pure (Left ("unexpected GET: " <> url))
                     (MethodPost, url)
+                        | Txt.isSuffixOf "/api/documents/batch-fetch" url ->
+                            case req.body >>= Aeson.decodeStrict' of
+                                Just (bfReq :: BatchFetchDocumentsRequest) ->
+                                    let allDocs :: [Document]
+                                        allDocs = [doc1, doc2]
+                                        matched :: [Document]
+                                        matched = [ d | reqId <- bfReq.documentIds, d <- allDocs, d.id == reqId ]
+                                    in  pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse matched [] []))))
+                                Nothing -> pure (Left "malformed batch-fetch body")
                         | Txt.isInfixOf "/api/documents" url -> do
                             cnt <- readIORef createCallCountRef
                             writeIORef createCallCountRef (cnt + 1)
                             quotaOn <- readIORef quotaModeRef
                             if quotaOn && cnt >= 1
-                                then pure (Right (mkHttpResponse 403 (encodeStrict (ApiError ErrForbidden "User document quota reached" Nothing))))
+                                then pure (Right (mkHttpResponse 403 (encodeStrict (mkApiError ErrForbidden "User document quota reached" Nothing))))
                                 else case req.body >>= Aeson.decodeStrict' of
                                     Nothing -> pure (Left "malformed create request body")
                                     Just (cReq :: CreateDocumentRequest) -> do
@@ -875,11 +887,18 @@ spec = do
                         | otherwise ->
                             pure (Left ("unexpected GET: " <> url))
                     (MethodPost, url)
+                        | Txt.isSuffixOf "/api/documents/batch-fetch" url ->
+                            case req.body >>= Aeson.decodeStrict' of
+                                Just (bfReq :: BatchFetchDocumentsRequest) ->
+                                    let matched :: [Document]
+                                        matched = [ doc1Work | reqId <- bfReq.documentIds, reqId == doc1Work.id ]
+                                    in  pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse matched [] []))))
+                                Nothing -> pure (Left "bad batch-fetch body")
                         | Txt.isInfixOf "/api/documents" url -> do
                             mode <- readIORef postModeRef
                             case mode of
                                 "quota413" ->
-                                    pure (Right (mkHttpResponse 413 (encodeStrict (ApiError ErrPayloadTooLarge "Document count limit (500) reached" Nothing))))
+                                    pure (Right (mkHttpResponse 413 (encodeStrict (mkApiError ErrPayloadTooLarge "Document count limit (500) reached" Nothing))))
                                 "neterr" ->
                                     pure (Left "network disconnected")
                                 _ -> case req.body >>= Aeson.decodeStrict' of
@@ -1384,7 +1403,7 @@ spec = do
                             Just cr -> do
                                 hitQuota <- readIORef failQuotaRef
                                 if hitQuota
-                                    then pure (Right (mkHttpResponse 413 (encodeStrict (ApiError ErrPayloadTooLarge "Storage quota exceeded" Nothing))))
+                                    then pure (Right (mkHttpResponse 413 (encodeStrict (mkApiError ErrPayloadTooLarge "Storage quota exceeded" Nothing))))
                                     else do
                                         modifyIORef' postedReqsRef (<> [cr])
                                         writeIORef failQuotaRef True
@@ -1515,7 +1534,7 @@ spec = do
                                 cnt <- readIORef createdCountRef
                                 hitQuota <- readIORef quotaOnSecondRef
                                 if hitQuota && cnt >= 1
-                                    then pure (Right (mkHttpResponse 403 (encodeStrict (ApiError ErrForbidden "Document quota reached" Nothing))))
+                                    then pure (Right (mkHttpResponse 403 (encodeStrict (mkApiError ErrForbidden "Document quota reached" Nothing))))
                                     else do
                                         let nextN :: Int
                                             nextN = cnt + 1
@@ -1674,4 +1693,69 @@ spec = do
             stAfterCancelMulti.multiImport.multiImportHandle `shouldBe` Nothing
             aborted3 <- readIORef abortedSessRef
             aborted3 `shouldBe` [88]
+
+    describe "M77 Phase 3 (RF-API-04): batch-fetch chunking, truncated_ids requeue, missing_ids skip, and 404 fallback" $ do
+        it "requeues truncated_ids, skips missing_ids, and falls back to single GET on 404 during ZIP export" $ do
+            authBase <- mkAuthenticatedState
+            docA <- mkSampleDocument "doc-bf-a" "文書A"
+            docB <- mkSampleDocument "doc-bf-b" "文書B"
+            docC <- mkSampleDocument "doc-bf-c" "文書C"
+
+            zipEntriesRef <- newIORef ([] :: [ZipEntrySpec])
+            batchCallCountRef <- newIORef (0 :: Int)
+            fallbackModeRef <- newIORef False
+
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = case (req.method, req.url) of
+                    (MethodGet, url)
+                        | Txt.isInfixOf "/api/documents/doc-bf-a" url -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                        | Txt.isInfixOf "/api/documents/doc-bf-b" url -> pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                        | Txt.isInfixOf "/api/documents/doc-bf-c" url -> pure (Right (mkHttpResponse 200 (encodeStrict docC)))
+                        | Txt.isInfixOf "/api/documents" url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB, toDocumentSummary docC] 3))))
+                        | otherwise ->
+                            pure (Right (mkHttpResponse 200 "{}"))
+                    (MethodPost, url) | Txt.isSuffixOf "/api/documents/batch-fetch" url -> do
+                        cnt <- readIORef batchCallCountRef
+                        writeIORef batchCallCountRef (cnt + 1)
+                        is404 <- readIORef fallbackModeRef
+                        if is404
+                            then pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
+                            else
+                                -- First batch returns docA, reports docB missing, and defers docC in truncated_ids
+                                if cnt == 0
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse [docA] [docB.id] [docC.id]))))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse [docC] [] []))))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { beginZipExport       = \ _ -> pure (Right 55)
+                        , appendZipExportEntry = \ _ entry -> modifyIORef' zipEntriesRef (<> [entry]) >> pure (Right ())
+                        , finishZipExport      = \ _ -> pure (Right ())
+                        , abortZipExport       = \ _ -> pure ()
+                        }
+                    }
+
+            -- 1. Batch-fetch returns docA + truncates docC + skips missing docB -> follow-up batch fetches docC
+            (stDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] authBase
+            stDone.backupZip.isZipExporting `shouldBe` False
+            stDone.backupZip.zipExportError `shouldBe` Nothing
+            readIORef batchCallCountRef `shouldReturn` 2
+            entries1 <- readIORef zipEntriesRef
+            length entries1 `shouldBe` 2
+
+            -- 2. Legacy 404 on batch-fetch seamlessly falls back to single GET /api/documents/{id} without retrying batch-fetch per doc
+            writeIORef zipEntriesRef []
+            writeIORef batchCallCountRef 0
+            writeIORef fallbackModeRef True
+            (stFallback, _) <- runActionQueue env [BackupZipAct RequestZipExport] authBase
+            stFallback.backupZip.isZipExporting `shouldBe` False
+            stFallback.backupZip.zipExportError `shouldBe` Nothing
+            readIORef batchCallCountRef `shouldReturn` 1
+            entries2 <- readIORef zipEntriesRef
+            length entries2 `shouldBe` 3
 

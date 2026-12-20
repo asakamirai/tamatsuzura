@@ -194,15 +194,17 @@ import           TamaTsuzura.Client.Routing
     )
 import           TamaTsuzura.Client.View              (displayUserLabel, viewClient)
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , HealthStatus(..)
     , UpdateDocumentRequest(..)
+    , WorkspaceBootstrapResponse(..)
     , emptyFolderListResponse
     , emptyTagListResponse
+    , emptyWorkspaceBootstrapResponse
     , healthOk
     , mkDocumentListResponse
     )
@@ -349,11 +351,11 @@ spec = do
             validateRegisterForm jaMessages (baseRegister { passwordConfirmInput = "different-pass" })
                 `shouldSatisfy` either (Txt.isInfixOf jaMessages.valPasswordMismatch) (const False)
 
-            formatLoginApiError jaMessages (ClientApiError 401 (ApiError ErrUnauthorized "invalid" Nothing))
+            formatLoginApiError jaMessages (ClientApiError 401 (mkApiError ErrUnauthorized "invalid" Nothing))
                 `shouldBe` jaMessages.errInvalidCredentials
-            formatRegisterApiError jaMessages (ClientApiError 409 (ApiError ErrConflict "dup" Nothing))
+            formatRegisterApiError jaMessages (ClientApiError 409 (mkApiError ErrConflict "dup" Nothing))
                 `shouldBe` jaMessages.errUsernameAlreadyExists
-            formatRegisterApiError jaMessages (ClientApiError 403 (ApiError ErrForbidden "closed" Nothing))
+            formatRegisterApiError jaMessages (ClientApiError 403 (mkApiError ErrForbidden "closed" Nothing))
                 `shouldBe` jaMessages.errRegistrationDisabled
 
             aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -370,9 +372,15 @@ spec = do
                         (MethodGet, "/api/health") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                         (MethodGet, "/api/auth/me") ->
-                            pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Authentication required" Nothing))))
+                            pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Authentication required" Nothing))))
                         (MethodPost, "/api/auth/register") ->
                             pure (Right (mkHttpResponse 201 (encodeStrict aliceSession)))
+                        (MethodGet, url) | "/api/workspace/bootstrap" `Txt.isPrefixOf` url ->
+                            pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                                { documents = Just (mkDocumentListResponse [toDocumentSummary aliceDoc] 1)
+                                , tags      = Just emptyTagListResponse
+                                , folders   = Just emptyFolderListResponse
+                                }
                         (MethodGet, "/api/documents") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary aliceDoc] 1))))
                         (MethodGet, "/api/tags") ->
@@ -453,7 +461,7 @@ spec = do
                     }
             (env, _reqRef, cmdRef, _savedRef, deletedIdsRef, _exportsRef) <-
                 mkFullMockClientEnv
-                    (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Session expired" Nothing)))))
+                    (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Session expired" Nothing)))))
                     (pure (Right [localSd]))
                     (pure FilePickCancelled)
 
@@ -474,7 +482,7 @@ spec = do
             -- Late 401 response from previous session must not wipe user's active login form input
             (sTyping, _) <- runUpdateStep env (UpdateAuthUsername "alice") sExpired
             (sAfterLate401, _) <- runUpdateStep env
-                (TagsLoaded authBase.authSessionSeq StatusActive (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                (TagsLoaded authBase.authSessionSeq StatusActive (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))
                 sTyping
             case sAfterLate401.authState of
                 AuthUnauthenticated form -> form.usernameInput `shouldBe` "alice"
@@ -573,7 +581,7 @@ spec = do
         it "handles login 401 failure, ignores RefreshAll/duplicate submit while submitting, and handles logout 401/network errors" $ do
             (env, reqRef, cmdRef) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
                 (MethodPost, "/api/auth/login") ->
-                    pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "Invalid credentials" Nothing))))
+                    pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Invalid credentials" Nothing))))
                 (MethodPost, "/api/auth/logout") ->
                     pure (Left "network-offline")
                 _ ->
@@ -622,7 +630,7 @@ spec = do
             -- Logout returning 401 (already expired server-side) still transitions cleanly to unauthenticated
             writeIORef cmdRef []
             (sLogout401, _) <- runUpdateStep env
-                (LoggedOut authBase.authSessionSeq (Left (ClientApiError 401 (ApiError ErrUnauthorized "expired" Nothing))))
+                (LoggedOut authBase.authSessionSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))
                 sLogoutStart
             case sLogout401.authState of
                 AuthUnauthenticated{} -> pure ()
@@ -750,7 +758,7 @@ spec = do
 
             -- registrationEnabled = False survives AuthSessionChecked (Left 401) and LoggedOut
             let unauthErr :: ApiClientError
-                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauth" Nothing)
+                unauthErr = ClientApiError 401 (mkApiError ErrUnauthorized "unauth" Nothing)
             (sAfter401, _) <- runUpdateStep env (AuthSessionChecked sStillLogin.authSessionSeq (Left unauthErr)) sStillLogin
             sAfter401.registrationEnabled `shouldBe` False
             (sAfterLogout, _) <- runUpdateStep env (LoggedOut sStillLogin.authSessionSeq (Right ())) sStillLogin
@@ -779,7 +787,7 @@ spec = do
                     (MethodPut, "/api/auth/password") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-cur" b ->
-                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password")))))
+                                pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad current" (Just "current_password")))))
                             _ ->
                                 pure (Right (mkHttpResponse 200 (encodeStrict rotatedWithNewCsrf)))
                     (MethodPost, "/api/auth/sessions/revoke-all") ->
@@ -855,7 +863,7 @@ spec = do
                     (MethodGet, "/api/auth/sessions") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse []))))
                     _ ->
-                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "session expired" Nothing))))
+                        pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "session expired" Nothing))))
 
             -- Show redacts password inputs
             (sTyped, _) <- runActionQueue env
@@ -1050,9 +1058,9 @@ spec = do
             metaJson `shouldSatisfy` Txt.isInfixOf ("\"timeoutMs\":" <> Txt.pack (show defaultFetchTimeoutMs))
             metaJson `shouldSatisfy` (not . Txt.isInfixOf "\"body\"")
             decodeFetchEnvelope "OK\n200\n{\"line1\":\"a\\nb\"}\nsecond"
-                `shouldBe` RawFetchOk 200 Nothing (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
-            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 Nothing ""
-            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 Nothing "\nbody"
+                `shouldBe` RawFetchOk 200 Nothing Nothing (TxtEnc.encodeUtf8 "{\"line1\":\"a\\nb\"}\nsecond")
+            decodeFetchEnvelope "OK\n204\n" `shouldBe` RawFetchOk 204 Nothing Nothing ""
+            decodeFetchEnvelope "OK\n200\n\nbody" `shouldBe` RawFetchOk 200 Nothing Nothing "\nbody"
             decodeFetchEnvelope "ERR\nRequest timed out after 30000ms"
                 `shouldBe` RawFetchFailed "Request timed out after 30000ms"
             decodeFetchEnvelope "ERR\n" `shouldBe` RawFetchFailed "Network request failed"
@@ -1615,11 +1623,8 @@ spec = do
 
             -- 2. DocumentInTrash 409 is classified as ConflictInTrash (non-mergeable) with dedicated guidance
             let trash409Resp :: HttpResponse
-                trash409Resp = mkHttpResponse 409 $ LazyBS.toStrict $ Aeson.encode ApiError
-                    { code    = ErrConflict
-                    , message = "Document is in trash and must be restored before editing"
-                    , field   = Just "deleted_at"
-                    }
+                trash409Resp = mkHttpResponse 409 $ LazyBS.toStrict $ Aeson.encode $
+                    mkApiError ErrConflict "Document is in trash and must be restored before editing" (Just "deleted_at")
             reqLogRef <- newIORef ([] :: [HttpRequest])
             lockAllowedRef <- newIORef True
             broadcastLogRef <- newIORef ([] :: [TabSyncEvent])
@@ -1836,7 +1841,7 @@ spec = do
                     case (req.method, req.url) of
                         (MethodPut, _) ->
                             if shouldFail
-                                then pure (Right (mkHttpResponse 500 (LazyBS.toStrict (Aeson.encode (ApiError ErrInternalServer "boom" Nothing)))))
+                                then pure (Right (mkHttpResponse 500 (LazyBS.toStrict (Aeson.encode (mkApiError ErrInternalServer "boom" Nothing)))))
                                 else pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode (withDocUpdatedAt sampleLaterUtcTime docA)))))
                         (MethodGet, u) | "/api/documents/doc-m16p2-a" `Txt.isInfixOf` u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode docA))))
@@ -2167,7 +2172,7 @@ spec = do
             -- 4. Explicit save (DocumentSaved) 404 -> stashed as ConflictServerNotFound
             docB <- mkSampleDocument "doc-m18p1-b" "他端末削除文書"
             let notFoundErr :: ApiClientError
-                notFoundErr = ClientApiError 404 (ApiError ErrNotFound "not found" Nothing)
+                notFoundErr = ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing)
 
                 sSaving404 :: ClientState
                 sSaving404 = (applyDocumentCreated jaMessages (Right docB) authBase)
@@ -2211,7 +2216,7 @@ spec = do
                 sWith180 :: ClientState
                 sWith180 = sDirty { hasPendingEditorBody = True }
                 unauthErr :: ApiClientError
-                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+                unauthErr = ClientApiError 401 (mkApiError ErrUnauthorized "unauthorized" Nothing)
             (sAfter401, _) <- runActionQueue envWithPending [TagsLoaded sWith180.authSessionSeq StatusActive (Left unauthErr)] sWith180
             case sAfter401.authState of
                 AuthUnauthenticated{} -> pure ()
@@ -2462,7 +2467,7 @@ spec = do
                         }
                     }
                 conflictErr :: ApiClientError
-                conflictErr = ClientApiError 409 (ApiError ErrConflict "conflict" Nothing)
+                conflictErr = ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing)
                 sConflictSave :: ClientState
                 sConflictSave = (applyDocumentCreated jaMessages (Right doc2) authBase)
                     { savingDocument     = Just (doc2.id, withDraftBody (DocumentBody "競合本文") (draftFromDocument doc2))
@@ -2856,7 +2861,7 @@ spec = do
                     }
 
                 unauthErr :: ApiClientError
-                unauthErr = ClientApiError 401 (ApiError ErrUnauthorized "unauthorized" Nothing)
+                unauthErr = ClientApiError 401 (mkApiError ErrUnauthorized "unauthorized" Nothing)
 
             (sExp, _) <- runActionQueue env [TagsLoaded stDirty.authSessionSeq StatusActive (Left unauthErr)] stDirty
             case sExp.authState of
@@ -3097,12 +3102,16 @@ spec = do
 
     describe "M33 Phase 2: Multi-tab auth sync, X-TamaTsuzura-User-Id verification, and visibility auth check" $ do
         it "decodes OK2 fetch envelopes with optional X-TamaTsuzura-User-Id and rejects mismatched response owners" $ do
+            decodeFetchEnvelope "OK3\n200\nuser-alice\nW/\"abc123\"\n{\"ok\":true}"
+                `shouldBe` RawFetchOk 200 (Just "user-alice") (Just "W/\"abc123\"") "{\"ok\":true}"
+            decodeFetchEnvelope "OK3\n304\nuser-alice\nW/\"abc123\"\n"
+                `shouldBe` RawFetchOk 304 (Just "user-alice") (Just "W/\"abc123\"") ""
             decodeFetchEnvelope "OK2\n200\nuser-alice\n{\"ok\":true}"
-                `shouldBe` RawFetchOk 200 (Just "user-alice") "{\"ok\":true}"
+                `shouldBe` RawFetchOk 200 (Just "user-alice") Nothing "{\"ok\":true}"
             decodeFetchEnvelope "OK2\n204\n\n"
-                `shouldBe` RawFetchOk 204 Nothing ""
+                `shouldBe` RawFetchOk 204 Nothing Nothing ""
             decodeFetchEnvelope "OK\n200\nlegacy"
-                `shouldBe` RawFetchOk 200 Nothing "legacy"
+                `shouldBe` RawFetchOk 200 Nothing Nothing "legacy"
             decodeFetchEnvelope "ERR\ntimeout"
                 `shouldBe` RawFetchFailed "timeout"
 
@@ -3111,8 +3120,9 @@ spec = do
             let mkAuthClient :: Maybe Text -> ApiClient
                 mkAuthClient mHeaderUid = withExpectedUserId (Just aliceUid) ApiClient
                     { baseUrl        = defaultApiBaseUrl
-                    , transport      = HttpTransport (\ _ -> pure (Right (HttpResponse 200 (encodeStrict doc) mHeaderUid)))
+                    , transport      = HttpTransport (\ _ -> pure (Right (HttpResponse 200 (encodeStrict doc) mHeaderUid Nothing)))
                     , expectedUserId = Nothing
+                    , etagCache      = Nothing
                     }
             getDocument (mkAuthClient (Just "user-alice")) doc.id `shouldReturn` Right doc
             getDocument (mkAuthClient Nothing) doc.id `shouldReturn` Right doc
@@ -3187,7 +3197,7 @@ spec = do
             cachedWritesRef <- newIORef ([] :: [CachedDocument])
 
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
-                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict bobDoc) (Just "user-hdr-bob"))))
+                (\ _ -> pure (Right (HttpResponse 200 (encodeStrict bobDoc) (Just "user-hdr-bob") Nothing)))
                 (pure (Right []))
                 (pure FilePickCancelled)
 
@@ -3249,7 +3259,7 @@ spec = do
             sSwitchVis.lastError `shouldBe` Just jaMessages.errSessionSwitchedOtherTab
             readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
 
-            writeIORef meRespRef (Right (HttpResponse 200 (encodeStrict aliceSession) (Just (toText bobSession.user.id))))
+            writeIORef meRespRef (Right (HttpResponse 200 (encodeStrict aliceSession) (Just (toText bobSession.user.id)) Nothing))
             (sHeaderSwitchVis, _) <- runActionQueue env [TabBecameVisible] stAlice
             case sHeaderSwitchVis.authState of
                 AuthUnauthenticated{} -> pure ()
@@ -3295,7 +3305,7 @@ spec = do
 
     describe "M44 password visibility toggles" $ do
         it "toggles auth form password fields independently, redacts AuthFormState Show, and auto-resets on mode switch and submit" $ do
-            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad credentials" Nothing)))))
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad credentials" Nothing)))))
             let unauthBase :: ClientState
                 unauthBase =
                     (initialClientState bundledExtensions)
@@ -3432,7 +3442,7 @@ spec = do
             authBase <- mkAuthenticatedState
             newSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
             (envOk, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict newSession))))
-            (envBadCur, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad current" (Just "current_password"))))))
+            (envBadCur, _, _) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad current" (Just "current_password"))))))
 
             -- 1. Toggles ignored while modal is closed
             (stClosedToggle, _) <- runActionQueue envOk
@@ -3892,7 +3902,7 @@ spec = do
                     (MethodDelete, "/api/auth/account") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-delete-pw" b ->
-                                pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "bad pw" (Just "current_password")))))
+                                pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad pw" (Just "current_password")))))
                             _ ->
                                 pure (Right (mkHttpResponse 204 ""))
                     _ -> pure (Left ("unexpected: " <> req.url))
@@ -4106,7 +4116,7 @@ spec = do
                     (MethodDelete, "/api/documents/doc-share-ui-1/share") ->
                         pure (Right (mkHttpResponse 204 BS.empty))
                     _ ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -4215,15 +4225,15 @@ spec = do
                                 expectedPc <- expectRight (mkSharePasscode "open-2026")
                                 if pc == expectedPc
                                     then pure (Right (mkHttpResponse 200 (encodeStrict unlockedResp)))
-                                    else pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "wrong passcode" (Just "passcode")))))
+                                    else pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "wrong passcode" (Just "passcode")))))
                             Nothing ->
-                                pure (Right (mkHttpResponse 400 (encodeStrict (ApiError ErrValidation "bad json" Nothing))))
+                                pure (Right (mkHttpResponse 400 (encodeStrict (mkApiError ErrValidation "bad json" Nothing))))
                     (MethodGet, "/api/health") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
                     (MethodGet, "/api/auth/me") ->
-                        pure (Right (mkHttpResponse 401 (encodeStrict (ApiError ErrUnauthorized "unauthenticated" Nothing))))
+                        pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "unauthenticated" Nothing))))
                     _ ->
-                        pure (Right (mkHttpResponse 404 (encodeStrict (ApiError ErrNotFound "not found" Nothing))))
+                        pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)

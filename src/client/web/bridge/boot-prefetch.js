@@ -348,6 +348,10 @@ export function createBootPrefetchController(target, options = {}) {
           res.headers && typeof res.headers.get === "function"
             ? sanitizeHeaderValue(res.headers.get("X-TamaTsuzura-User-Id") || "")
             : "";
+        const headerEtag =
+          res.headers && typeof res.headers.get === "function"
+            ? sanitizeHeaderValue(res.headers.get("ETag") || "")
+            : "";
 
         if (kind === "auth") {
           const resolvedUid = headerUid || (res.status === 200 ? extractUserIdFromAuthBody(bodyText) : "");
@@ -389,9 +393,10 @@ export function createBootPrefetchController(target, options = {}) {
           return null;
         }
         return {
-          envelope: `OK2\n${res.status}\n${headerUid}\n${bodyText}`,
+          envelope: `OK3\n${res.status}\n${headerUid}\n${headerEtag}\n${bodyText}`,
           status: res.status,
           authUserId: headerUid,
+          etag: headerEtag,
         };
       } catch (_err) {
         if (entry.invalidated || discarded) {

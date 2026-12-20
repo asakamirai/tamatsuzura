@@ -6,8 +6,9 @@ import           ApiSpec         (apiSpec)
 import           AuthApiSpec     (authApiSpec)
 import           AuthCryptoSpec  (authCryptoSpec)
 import           AuthStorageSpec (authStorageSpec)
-import           IntegrationSpec (integrationSpec)
-import           RevisionSpec    (revisionSpec)
+import           IntegrationSpec     (integrationSpec)
+import           OpenApiContractSpec (openApiContractSpec)
+import           RevisionSpec        (revisionSpec)
 import           StaticSpec      (staticSpec)
 import           StorageSpec     (storageSpec)
 import           Test.Hspec      (Spec, hspec)
@@ -25,3 +26,4 @@ spec = do
     revisionSpec
     staticSpec
     integrationSpec
+    openApiContractSpec

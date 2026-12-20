@@ -21,6 +21,7 @@ import           Data.Time.Clock               (UTCTime)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
     , validationErrorToApiError
     )
 import           TamaTsuzura.Common.Auth       (SessionId, UserId, Username)
@@ -224,118 +225,148 @@ mapValidationToCorrupted columnName =
 storageErrorToApiError :: StorageError -> ApiError
 storageErrorToApiError err@DocumentNotFound{}           = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@DocumentInTrash{}            = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonDocumentInTrash
     , message = toText err
     , field   = Just "deleted_at"
     }
 storageErrorToApiError err@DocumentNotTrashed{}         = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonDocumentNotTrashed
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@DocumentIdAlreadyExists{}    = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonDocumentIdAlreadyExists
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@TemplateNotFound{}           = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@RevisionNotFound{}           = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@RevisionConflict{}           = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonRevisionConflict
     , message = toText err
     , field   = Just "base_revision"
     }
 storageErrorToApiError err@UpdatedAtConflict{}          = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonUpdatedAtConflict
     , message = toText err
     , field   = Just "base_updated_at"
     }
 storageErrorToApiError err@PreferencesVersionConflict{} = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonPreferencesVersionConflict
     , message = toText err
     , field   = Just "base_version"
     }
 storageErrorToApiError err@UsernameAlreadyExists{}      = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonUsernameAlreadyExists
     , message = toText err
     , field   = Just "username"
     }
 storageErrorToApiError err@UserIdAlreadyExists{}        = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonUserIdAlreadyExists
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@UserNotFound{}               = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@SessionNotFound              = ApiError
     { code    = ErrUnauthorized
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@ActiveSessionNotFound{}      = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@CannotRevokeCurrentSession{} = ApiError
     { code    = ErrConflict
+    , reason  = Just ReasonCannotRevokeCurrentSession
     , message = toText err
     , field   = Just "session_id"
     }
 storageErrorToApiError err@SharedDocumentNotFound       = ApiError
     { code    = ErrNotFound
+    , reason  = Nothing
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError (StorageValidationError err)     =
     validationErrorToApiError err
-storageErrorToApiError err@UserQuotaExceeded{}          = ApiError
+storageErrorToApiError err@(UserQuotaExceeded kind)     = ApiError
     { code    = ErrPayloadTooLarge
+    , reason  = Just (quotaKindToApiErrorReason kind)
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError err@RewindMemoryLimitExceeded{}  = ApiError
     { code    = ErrPayloadTooLarge
+    , reason  = Just ReasonRewindMemoryLimitExceeded
     , message = toText err
     , field   = Nothing
     }
 storageErrorToApiError LegacySchemaVersion{}            = ApiError
     { code    = ErrInternalServer
+    , reason  = Nothing
     , message = "Internal server error"
     , field   = Nothing
     }
 storageErrorToApiError UnsupportedSchemaVersion{}       = ApiError
     { code    = ErrInternalServer
+    , reason  = Nothing
     , message = "Internal server error"
     , field   = Nothing
     }
 storageErrorToApiError CorruptedData{}                  = ApiError
     { code    = ErrInternalServer
+    , reason  = Nothing
     , message = "Internal server error"
     , field   = Nothing
     }
 storageErrorToApiError SqliteOperationError{}           = ApiError
     { code    = ErrInternalServer
+    , reason  = Nothing
     , message = "Internal server error"
     , field   = Nothing
     }
 storageErrorToApiError StoragePoolTimeout{}             = ApiError
     { code    = ErrServiceUnavailable
+    , reason  = Nothing
     , message = "Service temporarily unavailable"
     , field   = Nothing
     }
+
+quotaKindToApiErrorReason :: QuotaKind -> ApiErrorReason
+quotaKindToApiErrorReason QuotaDocumentsPerUser{}     = ReasonQuotaDocumentsExceeded
+quotaKindToApiErrorReason QuotaRevisionsPerDocument{} = ReasonQuotaRevisionsExceeded
+quotaKindToApiErrorReason QuotaTotalStorageBytes{}    = ReasonQuotaStorageExceeded
+quotaKindToApiErrorReason QuotaPreferencesBytes{}     = ReasonQuotaPreferencesExceeded
+quotaKindToApiErrorReason QuotaTemplatesPerUser{}     = ReasonQuotaTemplatesExceeded

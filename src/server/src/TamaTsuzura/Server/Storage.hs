@@ -81,6 +81,11 @@ module TamaTsuzura.Server.Storage
     , updateUserTemplate
     , updateUserTemplateAt
     , deleteUserTemplate
+      -- * ワークスペース統合・一括取得 (re-export, M77 RF-API-04)
+    , fetchWorkspaceBootstrap
+    , fetchWorkspaceBootstrapAt
+    , batchFetchDocuments
+    , batchFetchDocumentsWithLimit
       -- * 接続プール・型・エラー (re-export)
     , PoolSize
     , minPoolSize
@@ -299,4 +304,10 @@ import           TamaTsuzura.Server.Storage.Types
 import           TamaTsuzura.Server.Storage.Usage
     ( getUserStorageUsage
     , recalculateStorageUsage
+    )
+import           TamaTsuzura.Server.Storage.Workspace
+    ( batchFetchDocuments
+    , batchFetchDocumentsWithLimit
+    , fetchWorkspaceBootstrap
+    , fetchWorkspaceBootstrapAt
     )

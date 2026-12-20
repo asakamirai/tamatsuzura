@@ -30,7 +30,7 @@ import qualified Data.Map.Strict               as Map
 import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
-import           TamaTsuzura.Common.Api
+import           TamaTsuzura.Common.Api.Query
     ( DocumentSortOrder
     , FolderFilter(..)
     , SearchQuery

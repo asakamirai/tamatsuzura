@@ -30,6 +30,7 @@ module TamaTsuzura.Client.I18n
     , formatExtensionError
     , formatExtensionSummary
     , localizeText
+    , formatApiErrorReason
     , formatApiClientError
     , formatLoginApiError
     , formatRegisterApiError
@@ -83,7 +84,7 @@ import           TamaTsuzura.Client.FileTransfer
     ( ExportSiteWarningKind(..)
     , FileImportError(..)
     )
-import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..))
+import           TamaTsuzura.Common.Api          (ApiError(..), ApiErrorCode(..), ApiErrorReason(..))
 import           TamaTsuzura.Common.Display
     ( ResolvedLocale(..)
     , localeCode
@@ -5045,6 +5046,11 @@ formatValidationError msgs err = case err of
         SharePasscodeTooShort actual minLen  -> withMinLimit msgs.shareUi.valSharePasscodeTooShort actual minLen
         SharePasscodeTooLong actual maxBytes -> withLimit msgs.shareUi.valSharePasscodeTooLong actual maxBytes
         SharePasscodeContainsNullChar        -> withDetail msgs.shareUi.valSharePasscodeNullChar
+        SharePasscodeClearConflict           ->
+            withDetail $
+                if isEnglishMessages msgs
+                    then "passcode and clear_passcode cannot be set at the same time"
+                    else "パスコードの設定と解除は同時に指定できません"
         ShareExpiryInPast                    -> withDetail msgs.shareUi.valShareExpiryInPast
 
     formatPrefsError :: PreferencesValidationError -> Text
@@ -5063,23 +5069,116 @@ formatValidationError msgs err = case err of
     withMinLimit label actual minLen =
         withDetail (label <> ": " <> Txt.pack (show actual) <> "/" <> Txt.pack (show minLen))
 
+-- | 機械判読可能な詳細エラー理由 ('ApiErrorReason') をロケールに応じたユーザー向けメッセージへ整形する (M77 RF-API-02)。
+formatApiErrorReason :: UiMessages -> ApiErrorReason -> Text
+formatApiErrorReason msgs reason
+    | isEnglishMessages msgs = case reason of
+        ReasonRevisionConflict ->
+            msgs.errConflictMessage
+        ReasonUpdatedAtConflict ->
+            msgs.errConflictMessage
+        ReasonDocumentInTrash ->
+            "This document is in the trash. Restore it before making changes."
+        ReasonDocumentNotTrashed ->
+            "Move the document to the trash before permanently deleting it."
+        ReasonDocumentIdAlreadyExists ->
+            "A document with the same ID already exists."
+        ReasonPreferencesVersionConflict ->
+            "Settings were updated on another device. Reload and try again."
+        ReasonUsernameAlreadyExists ->
+            msgs.errUsernameAlreadyExists
+        ReasonUserIdAlreadyExists ->
+            "An account with the same user ID already exists."
+        ReasonCannotRevokeCurrentSession ->
+            "You cannot revoke the current session here. Use Logout instead."
+        ReasonPayloadTooLarge ->
+            msgs.errPayloadTooLarge
+        ReasonQuotaDocumentsExceeded ->
+            "Document count quota exceeded. Delete unused documents and empty the trash to free space."
+        ReasonQuotaRevisionsExceeded ->
+            "Revision count limit for this document has been reached."
+        ReasonQuotaStorageExceeded ->
+            "Storage quota exceeded. Delete unused documents or empty the trash to free space."
+        ReasonQuotaPreferencesExceeded ->
+            "Synced preferences payload exceeds the allowed size limit."
+        ReasonQuotaTemplatesExceeded ->
+            "Template count limit reached. Delete an existing template before adding a new one."
+        ReasonRewindMemoryLimitExceeded ->
+            "Revision history is too large to rewind within server memory limits."
+        ReasonCsrfInvalid ->
+            "Security token expired or invalid. Reload the page and try again."
+        ReasonOriginMismatch ->
+            "Request origin was rejected by server security policy. Reload the page and try again."
+        ReasonRegistrationClosed ->
+            msgs.errRegistrationDisabled
+        ReasonNotAcceptable ->
+            "Server could not produce a response in the requested format."
+        ReasonUnsupportedMediaType ->
+            "Request content type is not supported by the server."
+    | otherwise = case reason of
+        ReasonRevisionConflict ->
+            msgs.errConflictMessage
+        ReasonUpdatedAtConflict ->
+            msgs.errConflictMessage
+        ReasonDocumentInTrash ->
+            "ゴミ箱にある文書は変更できません。先にゴミ箱から復元してください。"
+        ReasonDocumentNotTrashed ->
+            "完全削除を行うには、先に文書をゴミ箱へ移動してください。"
+        ReasonDocumentIdAlreadyExists ->
+            "同じ文書 ID の文書がすでに存在します。"
+        ReasonPreferencesVersionConflict ->
+            "別端末で設定が更新されました。最新設定を再読込してから再度お試しください。"
+        ReasonUsernameAlreadyExists ->
+            msgs.errUsernameAlreadyExists
+        ReasonUserIdAlreadyExists ->
+            "同じユーザー ID のアカウントがすでに存在します。"
+        ReasonCannotRevokeCurrentSession ->
+            "現在ログイン中のセッションは個別解除できません。ログアウトを使用してください。"
+        ReasonPayloadTooLarge ->
+            msgs.errPayloadTooLarge
+        ReasonQuotaDocumentsExceeded ->
+            "文書数の上限に達しました。不要な文書を削除し、ゴミ箱を空にしてから再度お試しください。"
+        ReasonQuotaRevisionsExceeded ->
+            "この文書のリビジョン保存件数が上限に達しました。"
+        ReasonQuotaStorageExceeded ->
+            "保存容量の上限に達しました。不要な文書を削除するかゴミ箱を空にしてから再度お試しください。"
+        ReasonQuotaPreferencesExceeded ->
+            "同期設定データのサイズ上限を超えています。"
+        ReasonQuotaTemplatesExceeded ->
+            "テンプレート数の上限に達しました。不要なテンプレートを削除してから追加してください。"
+        ReasonRewindMemoryLimitExceeded ->
+            "履歴データが大きすぎるため、サーバのメモリ上限によりこのリビジョンを復元できません。"
+        ReasonCsrfInvalid ->
+            "セキュリティトークンが無効または期限切れです。画面を再読込して再度お試しください。"
+        ReasonOriginMismatch ->
+            "送信元オリジンの検証により操作が拒否されました。画面を再読込して再度お試しください。"
+        ReasonRegistrationClosed ->
+            msgs.errRegistrationDisabled
+        ReasonNotAcceptable ->
+            "要求されたレスポンス形式には対応していません。"
+        ReasonUnsupportedMediaType ->
+            "送信されたデータ形式はサーバでサポートされていません。"
+
 -- | 'ApiClientError' をユーザー向けの分かりやすい表示文言へ整形する。
 formatApiClientError :: UiMessages -> ApiClientError -> Text
 formatApiClientError msgs (ClientValidationError vErr) =
     formatValidationError msgs vErr
 formatApiClientError msgs (ClientNetworkError detail) =
     msgs.errNetworkPrefix <> " (" <> detail <> ")"
-formatApiClientError msgs (ClientApiError _status apiErr) = case apiErr.code of
-    ErrUnauthorized       -> msgs.errUnauthorizedMessage
-    ErrForbidden          -> msgs.errForbiddenMessage
-    ErrNotFound           -> msgs.errNotFoundMessage
-    ErrConflict           -> msgs.errConflictMessage
-    ErrPayloadTooLarge    -> msgs.errPayloadTooLarge
-    ErrRateLimited        -> msgs.errRateLimitedMessage
-    ErrValidation         -> msgs.errValidationPrefix <> " (" <> apiErr.message <> ")"
-    ErrMethodNotAllowed   -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
-    ErrInternalServer     -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
-    ErrServiceUnavailable -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+formatApiClientError msgs (ClientApiError _status apiErr) =
+    case apiErr.reason of
+        Just r -> formatApiErrorReason msgs r
+        Nothing -> case apiErr.code of
+            ErrUnauthorized       -> msgs.errUnauthorizedMessage
+            ErrForbidden          -> msgs.errForbiddenMessage
+            ErrNotFound           -> msgs.errNotFoundMessage
+            ErrConflict           -> msgs.errConflictMessage
+            ErrPayloadTooLarge    -> msgs.errPayloadTooLarge
+            ErrRateLimited        -> msgs.errRateLimitedMessage
+            ErrValidation         -> msgs.errValidationPrefix <> " (" <> apiErr.message <> ")"
+            ErrMethodNotAllowed   -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+            ErrInternalServer     -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
+            ErrServiceUnavailable -> msgs.errServerPrefix <> " (" <> apiErr.message <> ")"
 formatApiClientError msgs (ClientHttpError status detail)
     | Txt.null detail = msgs.errServerPrefix <> " (HTTP " <> Txt.pack (show status) <> ")"
     | otherwise       = msgs.errServerPrefix <> " (HTTP " <> Txt.pack (show status) <> ": " <> detail <> ")"
@@ -5104,9 +5203,15 @@ formatLoginApiError msgs err =
 -- | 新規ユーザー登録 API (@POST /api/auth/register@) のエラーを登録画面向けの日本語文言へ整形する。
 -- HTTP 409 をユーザー名重複、HTTP 403 を登録不可・拒否として分かりやすく案内する。
 formatRegisterApiError :: UiMessages -> ApiClientError -> Text
-formatRegisterApiError msgs (ClientApiError status apiErr)
-    | status == 409 || apiErr.code == ErrConflict  = msgs.errUsernameAlreadyExists
-    | status == 403 || apiErr.code == ErrForbidden = msgs.errRegistrationDisabled
+formatRegisterApiError msgs (ClientApiError status apiErr) =
+    case apiErr.reason of
+        Just ReasonUsernameAlreadyExists -> msgs.errUsernameAlreadyExists
+        Just ReasonRegistrationClosed    -> msgs.errRegistrationDisabled
+        Just r                           -> formatApiErrorReason msgs r
+        Nothing
+            | status == 409 || apiErr.code == ErrConflict  -> msgs.errUsernameAlreadyExists
+            | status == 403 || apiErr.code == ErrForbidden -> msgs.errRegistrationDisabled
+            | otherwise                                    -> formatApiClientError msgs (ClientApiError status apiErr)
 formatRegisterApiError msgs (ClientHttpError 409 _) =
     msgs.errUsernameAlreadyExists
 formatRegisterApiError msgs (ClientHttpError 403 _) =

@@ -217,6 +217,7 @@ import           TamaTsuzura.Client.Shortcuts
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , ApiErrorReason(..)
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
@@ -2989,12 +2990,16 @@ isConflictError (ClientHttpError status _) =
 isConflictError _ = False
 
 -- | エラーがゴミ箱移動済み文書への編集拒否 (@DocumentInTrash@ 409) に該当するか判定する。
+-- @ApiError.reason == Just ReasonDocumentInTrash@ を最優先で判定し、@reason@ 未付与の旧サーバ応答のみ
+-- @field == Just "deleted_at"@ へフォールバックする (英語 message 文字列への依存を排除, M77 RF-API-02)。
 isDocumentInTrashError :: ApiClientError -> Bool
 isDocumentInTrashError (ClientApiError status apiErr) =
-    (status == 409 || apiErr.code == ErrConflict)
-        && ( apiErr.field == Just "deleted_at"
-                || Txt.isInfixOf "in trash" (Txt.toLower apiErr.message)
-           )
+    case apiErr.reason of
+        Just ReasonDocumentInTrash -> True
+        Just _                     -> False
+        Nothing                    ->
+            (status == 409 || apiErr.code == ErrConflict)
+                && apiErr.field == Just "deleted_at"
 isDocumentInTrashError _ = False
 
 -- | エラーがネットワーク切断・到達不能のトランスポートエラーに該当するか判定する。

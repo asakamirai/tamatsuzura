@@ -24,14 +24,21 @@ import qualified Data.Vault.Lazy                             as Vault
 import           Servant                                     (Handler, Header, Headers, IsSecure(..), NoContent(..))
 import qualified Servant
 import           TamaTsuzura.Common.Api
-    ( ApiError(..)
-    , ApiErrorCode(..)
+    ( ApiErrorCode(..)
+    , mkApiError
     , validationErrorToApiError
+    )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawChangePasswordRequest
+    , RawDeleteAccountRequest
+    , RawUpdateProfileRequest
+    , validateRawChangePasswordRequest
+    , validateRawDeleteAccountRequest
+    , validateRawUpdateProfileRequest
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
-    , ChangePasswordRequest
     , DeleteAccountRequest(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse
@@ -40,7 +47,6 @@ import           TamaTsuzura.Common.Auth
     , UserId
     , UserProfile(..)
     , ValidatedChangePasswordRequest(..)
-    , validateChangePasswordRequest
     , validateUpdateTrashRetentionRequest
     )
 import           TamaTsuzura.Common.Quantity                 (clampNonNegativeInt)
@@ -49,8 +55,8 @@ import           TamaTsuzura.Server.Api
     ( CsrfVerifiedSession(..)
     , RawUserAgentHeader
     , SessionAuthContext(..)
+    , SessionIdParam(..)
     , apiErrorToServerError
-    , parseSessionIdParam
     )
 import           TamaTsuzura.Server.Auth.Cookie
     ( buildClearSessionCookieHeaderWithPath
@@ -67,6 +73,7 @@ import           TamaTsuzura.Server.Handler.Common
     , logStderrText
     , pwChangeUserFailureThreshold
     , runStorage
+    , validateRawOrThrow
     , withAuthRateLimit
     )
 import           TamaTsuzura.Server.Logging                  (lookupClientIpFromVault)
@@ -94,9 +101,10 @@ import           TamaTsuzura.Server.Storage.Auth
 handleUpdateProfile ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> UpdateProfileRequest
+    -> RawUpdateProfileRequest
     -> Handler UserProfile
-handleUpdateProfile storageRunner csrfSession req =
+handleUpdateProfile storageRunner csrfSession rawReq = do
+    req <- validateRawOrThrow validateRawUpdateProfileRequest rawReq
     runStorage storageRunner (\ handle -> updateUserDisplayName handle csrfSession.authenticated.user.id req.displayName)
 
 -- | @PUT /api/auth/password@ — 現在パスワード検証後にパスワード変更および全セッション再発行を行う。
@@ -107,9 +115,9 @@ handleChangePassword ::
     -> IsSecure
     -> Vault.Vault
     -> Maybe RawUserAgentHeader
-    -> ChangePasswordRequest
+    -> RawChangePasswordRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
-handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgentHdr req = do
+handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgentHdr rawReq = do
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
 
@@ -136,11 +144,7 @@ handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgent
             , releaseKeysOnOk = [pwRateKey, pwUserKey]
             }
 
-    validatedReq <-
-        either
-            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
-            pure
-            (validateChangePasswordRequest req)
+    validatedReq <- validateRawOrThrow validateRawChangePasswordRequest rawReq
 
     withAuthRateLimit storageRunner pwChangePlan $ do
         mStoredUser <- runStorage storageRunner (`getUserById` uid)
@@ -151,11 +155,8 @@ handleChangePassword authCfg storageRunner csrfSession isSec reqVault mUserAgent
                 if verifyPassword validatedReq.currentPassword userRec.passwordHash
                     then pure ()
                     else
-                        Servant.throwError $ apiErrorToServerError ApiError
-                            { code    = ErrUnauthorized
-                            , message = "Current password is incorrect"
-                            , field   = Just "current_password"
-                            }
+                        Servant.throwError $ apiErrorToServerError $
+                            mkApiError ErrUnauthorized "Current password is incorrect" (Just "current_password")
 
     eNewHash <- liftIO (hashPassword authCfg.passwordHashParams validatedReq.newPassword)
     newHash <- case eNewHash of
@@ -220,11 +221,10 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
 -- | @DELETE /api/auth/sessions/:sessionId@ — 指定セッション ID を個別失効する。
 handleRevokeSessionById ::
        StorageRunner
-    -> Text
+    -> SessionIdParam
     -> CsrfVerifiedSession
     -> Handler NoContent
-handleRevokeSessionById storageRunner rawSessionId csrfSession = do
-    targetSid <- either (Servant.throwError . apiErrorToServerError) pure (parseSessionIdParam rawSessionId)
+handleRevokeSessionById storageRunner (SessionIdParam targetSid) csrfSession = do
     () <- runStorage storageRunner $ \ handle ->
         deleteUserSessionById
             handle
@@ -233,16 +233,17 @@ handleRevokeSessionById storageRunner rawSessionId csrfSession = do
             targetSid
     pure NoContent
 
--- | @POST /api/auth/account/delete@ — 現在パスワード検証後にアカウントと全所有データを削除する。
+-- | @DELETE /api/auth/account@ — 現在パスワード検証後にアカウントと全所有データを削除する。
 handleDeleteAccount ::
        AuthSessionConfig
     -> StorageRunner
     -> CsrfVerifiedSession
     -> IsSecure
     -> Vault.Vault
-    -> DeleteAccountRequest
+    -> RawDeleteAccountRequest
     -> Handler (Headers '[Header "Set-Cookie" Text] NoContent)
-handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault req = do
+handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault rawReq = do
+    req <- validateRawOrThrow validateRawDeleteAccountRequest rawReq
     let uid :: UserId
         uid = csrfSession.authenticated.user.id
 
@@ -278,11 +279,8 @@ handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault req = do
                 if verifyPassword req.currentPassword userRec.passwordHash
                     then pure ()
                     else
-                        Servant.throwError $ apiErrorToServerError ApiError
-                            { code    = ErrUnauthorized
-                            , message = "Current password is incorrect"
-                            , field   = Just "current_password"
-                            }
+                        Servant.throwError $ apiErrorToServerError $
+                            mkApiError ErrUnauthorized "Current password is incorrect" (Just "current_password")
 
     () <- runStorage storageRunner (`deleteUserById` uid)
 

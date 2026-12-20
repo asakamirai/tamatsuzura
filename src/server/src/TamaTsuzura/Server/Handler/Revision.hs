@@ -13,75 +13,67 @@ module TamaTsuzura.Server.Handler.Revision
     , handleRestoreDocumentRevision
     ) where
 
-import           Data.Text                         (Text)
 import           Servant                           (Handler, Server, (:<|>)(..))
-import qualified Servant
+import           TamaTsuzura.Common.Api.Raw
+    ( RawRestoreRevisionRequest
+    , RawUpdateRevisionMetadataRequest
+    , validateRawRestoreRevisionRequest
+    , validateRawUpdateRevisionMetadataRequest
+    )
 import           TamaTsuzura.Common.Auth           (UserId, UserProfile(..))
-import           TamaTsuzura.Common.Document       (Document)
+import           TamaTsuzura.Common.Diff           (defaultContextLines)
+import           TamaTsuzura.Common.Document       (Document, DocumentId, RevisionNumber)
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest
-    , RevisionCompareResponse
+    ( RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
     , RevisionSummary
-    , UpdateRevisionMetadataRequest
     )
 import           TamaTsuzura.Server.Api
     ( CompareRevisionsQuery(..)
     , CsrfVerifiedSession(..)
+    , DiffContextParam(..)
     , DocumentRevisionByNumberApi
     , DocumentRevisionsApi
-    , RawRevisionListQuery(..)
     , RevisionListQuery(..)
+    , RevisionNumberParam(..)
     , SessionAuthContext(..)
-    , apiErrorToServerError
-    , parseCompareRevisionsQuery
-    , parseDiffContextParam
-    , parseRevisionListQuery
     )
-import           TamaTsuzura.Server.Handler.Common (parseIdOrThrow, parseRevisionOrThrow, runStorage)
+import           TamaTsuzura.Server.Handler.Common (runStorage, validateRawOrThrow)
 import           TamaTsuzura.Server.Storage        (StorageRunner)
 import qualified TamaTsuzura.Server.Storage        as Storage
 import           TamaTsuzura.Server.Storage.Auth   (AuthenticatedSession(..))
 
 -- | @/api/documents/:id/revisions@ の Servant サーバー定義。
-documentRevisionsHandlers :: StorageRunner -> Text -> Server DocumentRevisionsApi
-documentRevisionsHandlers storageRunner rawId =
-    handleListDocumentRevisions storageRunner rawId
-        :<|> handleCompareDocumentRevisions storageRunner rawId
-        :<|> documentRevisionByNumberHandlers storageRunner rawId
+documentRevisionsHandlers :: StorageRunner -> DocumentId -> Server DocumentRevisionsApi
+documentRevisionsHandlers storageRunner docId =
+    handleListDocumentRevisions storageRunner docId
+        :<|> handleCompareDocumentRevisions storageRunner docId
+        :<|> documentRevisionByNumberHandlers storageRunner docId
 
 -- | @/api/documents/:id/revisions/:rev@ の Servant サーバー定義。
-documentRevisionByNumberHandlers :: StorageRunner -> Text -> Text -> Server DocumentRevisionByNumberApi
-documentRevisionByNumberHandlers storageRunner rawId rawRev =
-    handleGetDocumentRevision storageRunner rawId rawRev
-        :<|> handleUpdateRevisionMetadata storageRunner rawId rawRev
-        :<|> handleRestoreDocumentRevision storageRunner rawId rawRev
+documentRevisionByNumberHandlers ::
+       StorageRunner
+    -> DocumentId
+    -> RevisionNumberParam
+    -> Server DocumentRevisionByNumberApi
+documentRevisionByNumberHandlers storageRunner docId (RevisionNumberParam targetRev) =
+    handleGetDocumentRevision storageRunner docId targetRev
+        :<|> handleUpdateRevisionMetadata storageRunner docId targetRev
+        :<|> handleRestoreDocumentRevision storageRunner docId targetRev
 
 -- | @GET /api/documents/:id/revisions@ — リビジョン一覧をフィルタ付きで取得する。
 handleListDocumentRevisions ::
        StorageRunner
-    -> Text
+    -> DocumentId
     -> SessionAuthContext
-    -> Maybe Text
-    -> Maybe Text
-    -> Maybe Text
-    -> Maybe Text
+    -> RevisionListQuery
     -> Handler RevisionListResponse
-handleListDocumentRevisions storageRunner rawId sessionCtx mNamedOnly mSearch mLimit mOffset = do
+handleListDocumentRevisions storageRunner docId sessionCtx query = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
 
-        rawQuery :: RawRevisionListQuery
-        rawQuery = RawRevisionListQuery
-            { rawNamedOnly = mNamedOnly
-            , rawSearch    = mSearch
-            , rawLimit     = mLimit
-            , rawOffset    = mOffset
-            }
-    docId <- parseIdOrThrow rawId
-    query <- either (Servant.throwError . apiErrorToServerError) pure (parseRevisionListQuery rawQuery)
-    let flt :: Storage.RevisionListFilter
+        flt :: Storage.RevisionListFilter
         flt = Storage.RevisionListFilter
             { namedOnly = query.namedOnly
             , search    = query.search
@@ -91,62 +83,56 @@ handleListDocumentRevisions storageRunner rawId sessionCtx mNamedOnly mSearch mL
 -- | @GET /api/documents/:id/revisions/compare@ — 2 つのリビジョン間差分を比較する。
 handleCompareDocumentRevisions ::
        StorageRunner
-    -> Text
+    -> DocumentId
     -> SessionAuthContext
-    -> Maybe Text
-    -> Maybe Text
-    -> Maybe Text
+    -> CompareRevisionsQuery
     -> Handler RevisionCompareResponse
-handleCompareDocumentRevisions storageRunner rawId sessionCtx mFrom mTo mContext = do
+handleCompareDocumentRevisions storageRunner docId sessionCtx cmpQuery = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
-    docId <- parseIdOrThrow rawId
-    cmpQuery <- either (Servant.throwError . apiErrorToServerError) pure (parseCompareRevisionsQuery mFrom mTo mContext)
     runStorage storageRunner
         (\ handle -> Storage.compareDocumentRevisionsWithContext handle ownerId docId cmpQuery.fromRevision cmpQuery.toRevision cmpQuery.contextLines)
 
 -- | @GET /api/documents/:id/revisions/:rev@ — 指定リビジョンの詳細スナップショットと差分を取得する。
 handleGetDocumentRevision ::
        StorageRunner
-    -> Text
-    -> Text
+    -> DocumentId
+    -> RevisionNumber
     -> SessionAuthContext
-    -> Maybe Text
+    -> Maybe DiffContextParam
     -> Handler RevisionDetail
-handleGetDocumentRevision storageRunner rawId rawRev sessionCtx mContext = do
+handleGetDocumentRevision storageRunner docId targetRev sessionCtx mCtxParam = do
     let ownerId :: UserId
         ownerId = sessionCtx.authenticated.user.id
-    docId <- parseIdOrThrow rawId
-    targetRev <- parseRevisionOrThrow rawRev
-    ctxLines <- either (Servant.throwError . apiErrorToServerError) pure (parseDiffContextParam mContext)
+
+        ctxLines :: Int
+        ctxLines = maybe defaultContextLines (.unWrap) mCtxParam
     runStorage storageRunner (\ handle -> Storage.getDocumentRevisionWithContext handle ownerId docId targetRev ctxLines)
 
 -- | @PUT /api/documents/:id/revisions/:rev/metadata@ — リビジョンのラベル・メモを更新する。
 handleUpdateRevisionMetadata ::
        StorageRunner
-    -> Text
-    -> Text
+    -> DocumentId
+    -> RevisionNumber
     -> CsrfVerifiedSession
-    -> UpdateRevisionMetadataRequest
+    -> RawUpdateRevisionMetadataRequest
     -> Handler RevisionSummary
-handleUpdateRevisionMetadata storageRunner rawId rawRev csrfSession req = do
+handleUpdateRevisionMetadata storageRunner docId targetRev csrfSession rawReq = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
-    docId <- parseIdOrThrow rawId
-    targetRev <- parseRevisionOrThrow rawRev
+    req <- validateRawOrThrow validateRawUpdateRevisionMetadataRequest rawReq
     runStorage storageRunner (\ handle -> Storage.updateRevisionMetadata handle ownerId docId targetRev req)
 
 -- | @POST /api/documents/:id/revisions/:rev/restore@ — 指定リビジョンのスナップショットを新リビジョンとして復元する。
 handleRestoreDocumentRevision ::
        StorageRunner
-    -> Text
-    -> Text
+    -> DocumentId
+    -> RevisionNumber
     -> CsrfVerifiedSession
-    -> RestoreRevisionRequest
+    -> RawRestoreRevisionRequest
     -> Handler Document
-handleRestoreDocumentRevision storageRunner rawId rawRev csrfSession req = do
+handleRestoreDocumentRevision storageRunner docId targetRev csrfSession rawReq = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
-    docId <- parseIdOrThrow rawId
-    targetRev <- parseRevisionOrThrow rawRev
+    req <- validateRawOrThrow validateRawRestoreRevisionRequest rawReq
     runStorage storageRunner (\ handle -> Storage.restoreDocumentRevision handle ownerId docId targetRev req)

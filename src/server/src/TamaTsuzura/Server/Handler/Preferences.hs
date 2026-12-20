@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -11,25 +12,27 @@ module TamaTsuzura.Server.Handler.Preferences
     , handleUpsertUserCursorPositions
     ) where
 
-import           Servant                           (Handler, Server, (:<|>)(..))
-import qualified Servant
+import           Data.Text                         (Text)
+import           Servant                           (Handler, Header, Headers, Server, (:<|>)(..))
+import           TamaTsuzura.Common.Api.Raw
+    ( RawBatchUpsertCursorsRequest
+    , RawUpdateUserPreferencesRequest
+    , validateRawBatchUpsertCursorsRequest
+    , validateRawUpdateUserPreferencesRequest
+    )
 import           TamaTsuzura.Common.Auth           (UserProfile(..))
 import           TamaTsuzura.Common.Preferences
-    ( BatchUpsertCursorsRequest
-    , BatchUpsertCursorsResponse
+    ( BatchUpsertCursorsResponse
     , CursorPositionsResponse
-    , UpdateUserPreferencesRequest
     , UserPreferencesResponse
-    , validateBatchUpsertCursorsRequest
-    , validateUpdateUserPreferencesRequest
     )
 import           TamaTsuzura.Server.Api
     ( AuthPreferencesApi
     , CsrfVerifiedSession(..)
     , SessionAuthContext(..)
-    , apiErrorToServerError
     )
-import           TamaTsuzura.Server.Handler.Common (runStorage)
+import           TamaTsuzura.Server.Api.ETag       (computePreferencesETag, respondWithETag)
+import           TamaTsuzura.Server.Handler.Common (runStorage, validateRawOrThrow)
 import           TamaTsuzura.Server.Storage        (StorageRunner)
 import qualified TamaTsuzura.Server.Storage        as Storage
 import           TamaTsuzura.Server.Storage.Auth   (AuthenticatedSession(..))
@@ -42,30 +45,30 @@ authPreferencesHandlers storageRunner =
         :<|> handleListUserCursorPositions storageRunner
         :<|> handleUpsertUserCursorPositions storageRunner
 
--- | @GET /api/auth/preferences@ — ユーザー同期設定を取得する。
+-- | @GET /api/auth/preferences@ — ユーザー同期設定を取得する (ETag / 304 対応)。
 handleGetUserPreferences ::
        StorageRunner
     -> SessionAuthContext
-    -> Handler UserPreferencesResponse
-handleGetUserPreferences storageRunner authCtx =
-    runStorage storageRunner (`Storage.getUserPreferences` authCtx.authenticated.user.id)
+    -> Maybe Text
+    -> Handler (Headers '[Header "ETag" Text] UserPreferencesResponse)
+handleGetUserPreferences storageRunner authCtx mIfNoneMatch = do
+    res <- runStorage storageRunner (`Storage.getUserPreferences` authCtx.authenticated.user.id)
+    respondWithETag mIfNoneMatch (computePreferencesETag res) res
 
 -- | @PUT /api/auth/preferences@ — 検証済みの正規化 JSON を再利用して保存する (二重エンコード回避)。
 handleUpsertUserPreferences ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> UpdateUserPreferencesRequest
+    -> RawUpdateUserPreferencesRequest
     -> Handler UserPreferencesResponse
-handleUpsertUserPreferences storageRunner csrfSession req =
-    case validateUpdateUserPreferencesRequest req of
-        Left apiErr -> Servant.throwError (apiErrorToServerError apiErr)
-        Right (validReq, canonicalText, _) ->
-            runStorage storageRunner $ \ handle ->
-                Storage.upsertUserPreferencesCanonical
-                    handle
-                    csrfSession.authenticated.user.id
-                    validReq
-                    canonicalText
+handleUpsertUserPreferences storageRunner csrfSession rawReq = do
+    (validReq, canonicalText, _) <- validateRawOrThrow validateRawUpdateUserPreferencesRequest rawReq
+    runStorage storageRunner $ \ handle ->
+        Storage.upsertUserPreferencesCanonical
+            handle
+            csrfSession.authenticated.user.id
+            validReq
+            canonicalText
 
 -- | @GET /api/auth/preferences/cursors@ — 文書別カーソル位置一覧を取得する。
 handleListUserCursorPositions ::
@@ -79,10 +82,8 @@ handleListUserCursorPositions storageRunner authCtx =
 handleUpsertUserCursorPositions ::
        StorageRunner
     -> CsrfVerifiedSession
-    -> BatchUpsertCursorsRequest
+    -> RawBatchUpsertCursorsRequest
     -> Handler BatchUpsertCursorsResponse
-handleUpsertUserCursorPositions storageRunner csrfSession req =
-    case validateBatchUpsertCursorsRequest req of
-        Left apiErr -> Servant.throwError (apiErrorToServerError apiErr)
-        Right validReq ->
-            runStorage storageRunner (\ handle -> Storage.upsertUserCursorPositions handle csrfSession.authenticated.user.id validReq)
+handleUpsertUserCursorPositions storageRunner csrfSession rawReq = do
+    validReq <- validateRawOrThrow validateRawBatchUpsertCursorsRequest rawReq
+    runStorage storageRunner (\ handle -> Storage.upsertUserCursorPositions handle csrfSession.authenticated.user.id validReq)
