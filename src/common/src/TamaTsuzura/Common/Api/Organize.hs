@@ -19,6 +19,7 @@ module TamaTsuzura.Common.Api.Organize
     , FolderMutationResponse(..)
     , RenameTagRequest(..)
     , validateRenameTagRequest
+    , DeleteTagRequest(..)
     , TagMutationResponse(..)
     ) where
 
@@ -352,7 +353,27 @@ validateRenameTagRequest req
     | req.fromTag == req.toTag = Left (QueryValError (TagRenameSameName (toText req.fromTag)))
     | otherwise                = Right req
 
--- | タグ管理更新 API (@POST /api/tags/rename@, @DELETE /api/tags/{tag}@) のレスポンス DTO (M66)。
+-- | タグ一括削除 API (@POST /api/tags/delete@) のリクエスト DTO (M80 RF-API-05)。
+-- @POST /api/folders/delete@ と対称なボディ指定とすることで、スラッシュや特殊文字を含むタグも
+-- Apache CGI 環境で安全に削除できる。
+newtype DeleteTagRequest = DeleteTagRequest
+    { tag :: Tag
+      -- ^ 削除対象のタグ名
+    } deriving (Eq, Show)
+
+instance ToJSON DeleteTagRequest where
+    toJSON req = Aeson.object
+        [ "tag" Aeson..= req.tag
+        ]
+
+    toEncoding req = Aeson.pairs
+        ("tag" Aeson..= req.tag)
+
+instance FromJSON DeleteTagRequest where
+    parseJSON = Aeson.withObject "DeleteTagRequest" $ \ obj ->
+        DeleteTagRequest <$> obj Aeson..: "tag"
+
+-- | タグ管理更新 API (@POST /api/tags/rename@, @POST /api/tags/delete@) のレスポンス DTO (M66 / M80)。
 newtype TagMutationResponse = TagMutationResponse
     { affectedCount :: NonNegativeInt
       -- ^ 変更された文書件数

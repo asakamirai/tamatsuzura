@@ -12,6 +12,8 @@ import           Control.Concurrent                 (threadDelay)
 import           Control.Exception                  (bracket)
 import           Control.Monad.IO.Class             (liftIO)
 import qualified Data.Aeson                         as Aeson
+import qualified Data.Aeson.Key                     as Key
+import qualified Data.Aeson.KeyMap                  as KeyMap
 import           Data.ByteString                    (ByteString)
 import qualified Data.ByteString                    as BS
 import qualified Data.ByteString.Builder            as Builder
@@ -21,9 +23,11 @@ import           Data.Either                        (isLeft)
 import           Data.IORef                         (atomicModifyIORef', modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                    as Map
 import           Data.Maybe                         (fromMaybe, isJust)
+import qualified Data.Set                           as Set
 import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import qualified Data.Text.Encoding                 as TxtEnc
+import           Data.Time.Clock                    (getCurrentTime)
 import qualified Data.UUID                          as UUID
 import qualified Data.UUID.V4                       as UUID4
 import qualified Database.SQLite.Simple             as SQLite
@@ -62,7 +66,12 @@ import           TamaTsuzura.Common.Api
     , listLimitValue
     , listOffsetValue
     )
-import           TamaTsuzura.Common.Auth            (AuthSessionResponse(..))
+import           TamaTsuzura.Common.Auth
+    ( AuthSessionResponse(..)
+    , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
+    , UserProfile(..)
+    )
 import           TamaTsuzura.Common.DocLink         (BacklinkItem(..), BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
@@ -73,8 +82,18 @@ import           TamaTsuzura.Common.Document
     , emptyTagSet
     , tagSetToList
     )
-import           TamaTsuzura.Common.Quantity        (nonNegativeIntValue, positiveIntValue)
+import           TamaTsuzura.Common.Preferences
+    ( BatchUpsertCursorsResponse(..)
+    , CursorPositionsResponse(..)
+    , UserPreferencesResponse(..)
+    )
+import           TamaTsuzura.Common.Quantity
+    ( nonNegativeIntValue
+    , positiveIntValue
+    , trashRetentionDaysValue
+    )
 import           TamaTsuzura.Common.Search          (SearchMatchInfo(..))
+import           TamaTsuzura.Common.Share           (DocumentShareStatusResponse(..))
 import           TamaTsuzura.Common.Template        (DocumentTemplate(..), TemplateListResponse(..))
 import           TamaTsuzura.Common.Text            (ToText(..))
 import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes, maxTemplateBodyBytes)
@@ -90,6 +109,7 @@ import           TamaTsuzura.Server.Api
     , parseFoldersStatusQuery
     , resolveApiRoutePolicy
     )
+import           TamaTsuzura.Server.Api.Params      (lookupAllUtf8QueryParam)
 import           TamaTsuzura.Server.App
     ( ServerAppOptions(..)
     , defaultServerAppOptions
@@ -160,7 +180,10 @@ import           TamaTsuzura.Server.Config
     , resolveWarpConfig
     , serverPortValue
     )
-import           TamaTsuzura.Server.Middleware.AuthContext (csrfHeaderName)
+import           TamaTsuzura.Server.Middleware.AuthContext
+    ( authUserIdResponseHeaderName
+    , csrfHeaderName
+    )
 import           TamaTsuzura.Server.Storage
     ( StorageConfig(..)
     , StorageTarget(..)
@@ -186,6 +209,7 @@ apiSpec = do
     queryParserSpec
     restEndpointSpec
     errorHandlingSpec
+    m80RfApi05Spec
 
 configSpec :: Spec
 configSpec = describe "Server configuration and CGI path normalization" $ do
@@ -531,6 +555,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         parsed <- mustRight $ parseDocumentListQuery RawDocumentListQuery
             { rawStatus            = Just "all"
             , rawTag               = Just "  仕事  "
+            , rawRepeatedTags      = []
             , rawTags              = Nothing
             , rawTagMode           = Nothing
             , rawUntagged          = Nothing
@@ -605,6 +630,25 @@ queryParserSpec = describe "Query and path parameter validation" $ do
             }
         parsedNotRoot.folderFilter `shouldBe` FolderFilterAll
 
+        -- M80 RF-API-05: repeated ?tag=... preserves commas without splitting and rejects invalid UTF-8
+        lookupAllUtf8QueryParam "tag"
+            [ ("tag", Just "alpha,beta")
+            , ("other", Just "ignored")
+            , ("tag", Nothing)
+            , ("tag", Just "gamma")
+            ] `shouldBe` Right ["alpha,beta", "gamma"]
+        assertFieldError "tag" (lookupAllUtf8QueryParam "tag" [("tag", Just "\xff")])
+
+        parsedRepeated <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawRepeatedTags = ["alpha,beta", "gamma"]
+            , rawTagMode      = Just "or"
+            }
+        case parsedRepeated.tagFilter of
+            TagFilterTags ts mode -> do
+                map toText (tagSetToList ts) `shouldBe` ["alpha,beta", "gamma"]
+                mode `shouldBe` TagModeOr
+            other -> expectationFailure ("Expected TagFilterTags, got: " <> show other)
+
         parseFoldersStatusQuery Nothing `shouldBe` Right StatusActive
         parseFoldersStatusQuery (Just "active") `shouldBe` Right StatusActive
         parseFoldersStatusQuery (Just "trashed") `shouldBe` Right StatusTrashed
@@ -614,6 +658,10 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         assertFieldError "status" (parseDocumentListQuery emptyRawDocumentListQuery { rawStatus = Just "deleted" })
         assertFieldError "status" (parseFoldersStatusQuery (Just "deleted"))
         assertFieldError "tag" (parseDocumentListQuery emptyRawDocumentListQuery { rawTag = Just "" })
+        assertFieldError "tag" (parseDocumentListQuery emptyRawDocumentListQuery { rawRepeatedTags = ["ok", ""] })
+        assertFieldError "tag" (parseDocumentListQuery emptyRawDocumentListQuery
+            { rawRepeatedTags = [ "t" <> Txt.pack (show i) | i <- [1 .. 51 :: Int] ]
+            })
         assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery { rawTags = Just "" })
         assertFieldError "tags" (parseDocumentListQuery emptyRawDocumentListQuery { rawTags = Just "alpha,,beta" })
         let fiftyOneTags :: Text
@@ -1499,7 +1547,7 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                         "/api/documents"
                         (("Idempotency-Key", "local-api-1") : writeHdrs)
                         (Just (Aeson.encode (Aeson.object ["title" Aeson..= ("別タイトル" :: Text), "body" Aeson..= ("再送本文" :: Text)])))
-                    WaiTest.assertStatus 201 resCreate2
+                    WaiTest.assertStatus 200 resCreate2
                     doc2 <- liftDecode resCreate2 :: WaiTest.Session Document
                     liftEq doc2.id doc1.id
                     liftEq doc2.body doc1.body
@@ -1810,7 +1858,28 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
 
                     let tplPath :: ByteString
                         tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl1.tplId)
-                        updatePayload :: LazyBS.ByteString
+                        bobRead :: Http.RequestHeaders
+                        bobRead = [(Http.hCookie, bob.cookie)]
+
+                    -- M80 RF-API-05: GET /api/templates/{id} (200 + ETag/304 + cross-user 404 + missing 404 + bad id 400)
+                    resGetTpl <- sendJsonRequest Http.methodGet tplPath aliceRead Nothing
+                    WaiTest.assertStatus 200 resGetTpl
+                    fetchedTpl <- liftDecode resGetTpl :: WaiTest.Session DocumentTemplate
+                    liftEq fetchedTpl tpl1
+                    tplEtag <- case lookup "ETag" (WaiTest.simpleHeaders resGetTpl) of
+                        Nothing -> liftIO (expectationFailure "Missing ETag on GET /api/templates/{id}") >> pure ""
+                        Just et -> pure et
+                    resGetTpl304 <- sendJsonRequest Http.methodGet tplPath (("If-None-Match", tplEtag) : aliceRead) Nothing
+                    WaiTest.assertStatus 304 resGetTpl304
+                    liftEq (WaiTest.simpleBody resGetTpl304) ""
+                    resBobGetTpl <- sendJsonRequest Http.methodGet tplPath bobRead Nothing
+                    WaiTest.assertStatus 404 resBobGetTpl
+                    resMissingTpl <- sendJsonRequest Http.methodGet "/api/templates/nonexistent-tpl-id" aliceRead Nothing
+                    WaiTest.assertStatus 404 resMissingTpl
+                    resBadGetTpl <- sendJsonRequest Http.methodGet "/api/templates/bad!id" aliceRead Nothing
+                    WaiTest.assertStatus 400 resBadGetTpl
+
+                    let updatePayload :: LazyBS.ByteString
                         updatePayload = Aeson.encode $ Aeson.object
                             [ "name"           Aeson..= ("週報テンプレート" :: Text)
                             , "title_template" Aeson..= ("{{year}}-{{month}} 週報" :: Text)
@@ -1984,7 +2053,7 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     liftEq errBadBaseRev.field (Just "base_revision")
 
                     -- Share passcode + clear_passcode conflict -> 400 with field = "clear_passcode"
-                    resShareConflict <- sendJsonRequest Http.methodPost (doc2Path <> "/share") aliceWrite
+                    resShareConflict <- sendJsonRequest Http.methodPut (doc2Path <> "/share") aliceWrite
                         (Just "{\"passcode\":\"secret123\",\"clear_passcode\":true}")
                     WaiTest.assertStatus 400 resShareConflict
                     errShareConflict <- liftDecode resShareConflict :: WaiTest.Session ApiError
@@ -2066,7 +2135,7 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                         , "/api/tags"
                         , "/api/folders"
                         , "/api/templates"
-                        , "/api/auth/preferences"
+                        , "/api/me/preferences"
                         ]
 
                     -- Mutating doc1 invalidates old bootstrap ETag -> returns 200 with a fresh ETag
@@ -2131,6 +2200,377 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     followBatch <- liftDecode resFollow :: WaiTest.Session BatchFetchDocumentsResponse
                     liftEq (map (.id) followBatch.documents) [big3.id]
                     liftEq followBatch.truncatedIds []
+                )
+                app
+
+m80RfApi05Spec :: Spec
+m80RfApi05Spec = describe "M80 Phase 1 (RF-API-05): /api/me/* canonical routes, tag/share/template symmetry, repeated ?tag, UVerb 201/200, and 13 legacy aliases" $ do
+    it "serves all canonical /api/me/* routes, PUT share, POST /api/tags/delete, GET /api/templates/{id}, repeated ?tag with commas, deduplicated tag/folder JSON, and 201/200 Idempotency-Key" $
+        withTempDbPath "m80-canonical.sqlite3" $ \ dbPath -> do
+            let app :: Wai.Application
+                app = mkServerApplication (defaultServerAppOptions (defaultStorageConfig dbPath))
+                    { appAuth = defaultAuthSessionConfig { passwordHashParams = fastTestPasswordHashParams }
+                    }
+            alice <- WaiTest.runSession (registerTestUser "m80_canon_alice") app
+            bob   <- WaiTest.runSession (registerTestUser "m80_canon_bob") app
+
+            WaiTest.runSession
+                ( do
+                    let aliceRead :: Http.RequestHeaders
+                        aliceRead = [(Http.hCookie, alice.cookie)]
+                        aliceWrite :: Http.RequestHeaders
+                        aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+                        bobRead :: Http.RequestHeaders
+                        bobRead = [(Http.hCookie, bob.cookie)]
+
+                    -- 1. GET /api/me, PUT /api/me/profile, GET /api/me/storage-usage
+                    resMe <- sendJsonRequest Http.methodGet "/api/me" aliceRead Nothing
+                    WaiTest.assertStatus 200 resMe
+                    meAuth <- liftDecode resMe :: WaiTest.Session AuthSessionResponse
+                    liftEq (toText meAuth.user.username) "m80_canon_alice"
+                    liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe))
+                        (Just (TxtEnc.encodeUtf8 (toText meAuth.user.id)))
+
+                    resProf <- sendJsonRequest Http.methodPut "/api/me/profile" aliceWrite
+                        (Just (Aeson.encode (Aeson.object ["display_name" Aeson..= ("アリス M80" :: Text)])))
+                    WaiTest.assertStatus 200 resProf
+                    prof <- liftDecode resProf :: WaiTest.Session UserProfile
+                    liftEq (fmap toText prof.displayName) (Just "アリス M80")
+
+                    resUsage <- sendJsonRequest Http.methodGet "/api/me/storage-usage" aliceRead Nothing
+                    WaiTest.assertStatus 200 resUsage
+                    usage0 <- liftDecode resUsage :: WaiTest.Session StorageUsageResponse
+                    liftEq (nonNegativeIntValue usage0.activeDocuments) 0
+
+                    -- 2. POST /api/documents with Idempotency-Key -> 201 Created, replay -> 200 OK
+                    let docPayload1 :: LazyBS.ByteString
+                        docPayload1 = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("M80 Doc A" :: Text)
+                            , "body"   Aeson..= ("body A" :: Text)
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "folder" Aeson..= ("work/m80" :: Text)
+                            , "tags"   Aeson..= (["alpha,beta", "gamma", "a/b,c"] :: [Text])
+                            ]
+                    resDoc1 <- sendJsonRequest Http.methodPost "/api/documents"
+                        (("Idempotency-Key", "m80-idem-1") : aliceWrite)
+                        (Just docPayload1)
+                    WaiTest.assertStatus 201 resDoc1
+                    liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDoc1))
+                        (Just (TxtEnc.encodeUtf8 (toText meAuth.user.id)))
+                    doc1 <- liftDecode resDoc1 :: WaiTest.Session Document
+
+                    resDoc1Replay <- sendJsonRequest Http.methodPost "/api/documents"
+                        (("Idempotency-Key", "m80-idem-1") : aliceWrite)
+                        (Just docPayload1)
+                    WaiTest.assertStatus 200 resDoc1Replay
+                    liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDoc1Replay))
+                        (Just (TxtEnc.encodeUtf8 (toText meAuth.user.id)))
+                    doc1Replay <- liftDecode resDoc1Replay :: WaiTest.Session Document
+                    liftEq doc1Replay doc1
+
+                    let docPayload2 :: LazyBS.ByteString
+                        docPayload2 = Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("M80 Doc B" :: Text)
+                            , "body"   Aeson..= ("body B" :: Text)
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "tags"   Aeson..= (["gamma"] :: [Text])
+                            ]
+                    resDoc2 <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite (Just docPayload2)
+                    WaiTest.assertStatus 201 resDoc2
+                    doc2 <- liftDecode resDoc2 :: WaiTest.Session Document
+
+                    -- 3. Repeated ?tag=... preserves commas without splitting + tag_mode=and/or + >50 field="tag"
+                    resAnd <- sendJsonRequest Http.methodGet "/api/documents?tag=alpha%2Cbeta&tag=gamma&tag_mode=and" aliceRead Nothing
+                    WaiTest.assertStatus 200 resAnd
+                    listAnd <- liftDecode resAnd :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) listAnd.documents) [doc1.id]
+
+                    resOr <- sendJsonRequest Http.methodGet "/api/documents?tag=alpha%2Cbeta&tag=gamma&tag_mode=or" aliceRead Nothing
+                    WaiTest.assertStatus 200 resOr
+                    listOr <- liftDecode resOr :: WaiTest.Session DocumentListResponse
+                    liftEq (Set.fromList (map (.id) listOr.documents)) (Set.fromList [doc1.id, doc2.id])
+
+                    let tooManyTagsQs :: ByteString
+                        tooManyTagsQs = "/api/documents?" <> BS.intercalate "&" [ "tag=t" <> BS8.pack (show i) | i <- [1 .. 51 :: Int] ]
+                    resTooManyTags <- sendJsonRequest Http.methodGet tooManyTagsQs aliceRead Nothing
+                    WaiTest.assertStatus 400 resTooManyTags
+                    errTooManyTags <- liftDecode resTooManyTags :: WaiTest.Session ApiError
+                    liftEq errTooManyTags.field (Just "tag")
+
+                    -- 4. GET /api/tags & GET /api/folders emit ONLY deduplicated keys (NO "tags" / "folders" arrays)
+                    resTagsRaw <- sendJsonRequest Http.methodGet "/api/tags" aliceRead Nothing
+                    WaiTest.assertStatus 200 resTagsRaw
+                    tagsVal <- liftDecode resTagsRaw :: WaiTest.Session Aeson.Value
+                    case tagsVal of
+                        Aeson.Object km ->
+                            liftEq (Set.fromList (map Key.toText (KeyMap.keys km))) (Set.singleton "tag_counts")
+                        other ->
+                            liftIO (expectationFailure ("Expected JSON object from /api/tags, got: " <> show other))
+
+                    resFoldersRaw <- sendJsonRequest Http.methodGet "/api/folders" aliceRead Nothing
+                    WaiTest.assertStatus 200 resFoldersRaw
+                    foldersVal <- liftDecode resFoldersRaw :: WaiTest.Session Aeson.Value
+                    case foldersVal of
+                        Aeson.Object km ->
+                            liftEq (Set.fromList (map Key.toText (KeyMap.keys km))) (Set.fromList ["folder_counts", "root_count", "total_count"])
+                        other ->
+                            liftIO (expectationFailure ("Expected JSON object from /api/folders, got: " <> show other))
+
+                    -- 5. POST /api/tags/delete removes slash+comma tag "a/b,c" cleanly
+                    resDelTag <- sendJsonRequest Http.methodPost "/api/tags/delete" aliceWrite
+                        (Just (Aeson.encode (Aeson.object ["tag" Aeson..= ("a/b,c" :: Text)])))
+                    WaiTest.assertStatus 200 resDelTag
+                    delTagRes <- liftDecode resDelTag :: WaiTest.Session TagMutationResponse
+                    liftEq (nonNegativeIntValue delTagRes.affectedCount) 1
+
+                    resDelTagBad <- sendJsonRequest Http.methodPost "/api/tags/delete" aliceWrite
+                        (Just "{\"tag\":\"\"}")
+                    WaiTest.assertStatus 400 resDelTagBad
+                    errDelTagBad <- liftDecode resDelTagBad :: WaiTest.Session ApiError
+                    liftEq errDelTagBad.field (Just "tag")
+
+                    -- 6. PUT /api/documents/{id}/share creates/updates share link
+                    let sharePath :: ByteString
+                        sharePath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc1.id) <> "/share"
+                    resPutShare <- sendJsonRequest Http.methodPut sharePath aliceWrite (Just "{}")
+                    WaiTest.assertStatus 200 resPutShare
+                    shareRes <- liftDecode resPutShare :: WaiTest.Session DocumentShareStatusResponse
+                    liftEq shareRes.shared True
+
+                    -- 7. GET /api/templates/{id} returns template with ETag/304 and isolates other users
+                    resTplCreate <- sendJsonRequest Http.methodPost "/api/templates" aliceWrite
+                        (Just "{\"name\":\"M80 Tpl\",\"body_template\":\"hello\"}")
+                    WaiTest.assertStatus 201 resTplCreate
+                    tpl <- liftDecode resTplCreate :: WaiTest.Session DocumentTemplate
+                    let tplPath :: ByteString
+                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl.tplId)
+                    resTplGet <- sendJsonRequest Http.methodGet tplPath aliceRead Nothing
+                    WaiTest.assertStatus 200 resTplGet
+                    tplFetched <- liftDecode resTplGet :: WaiTest.Session DocumentTemplate
+                    liftEq tplFetched tpl
+                    resTplBob <- sendJsonRequest Http.methodGet tplPath bobRead Nothing
+                    WaiTest.assertStatus 404 resTplBob
+
+                    -- 8. PUT /api/me/trash-retention returns dedicated TrashRetentionResponse with exact purged_count
+                    let doc2Path :: ByteString
+                        doc2Path = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc2.id)
+                    resTrash2 <- sendJsonRequest Http.methodDelete doc2Path aliceWrite Nothing
+                    WaiTest.assertStatus 200 resTrash2
+                    dbPathStr <- liftIO (OS.decodeFS dbPath)
+                    liftIO $ SQLite.withConnection dbPathStr $ \ conn ->
+                        SQLite.execute conn "UPDATE documents SET deleted_at = 1577836800000000 WHERE id = ?" (SQLite.Only (toText doc2.id))
+                    resRet <- sendJsonRequest Http.methodPut "/api/me/trash-retention" aliceWrite
+                        (Just "{\"trash_retention_days\":7}")
+                    WaiTest.assertStatus 200 resRet
+                    retRes <- liftDecode resRet :: WaiTest.Session TrashRetentionResponse
+                    liftEq (fmap trashRetentionDaysValue retRes.trashRetentionDays) (Just 7)
+                    liftEq (nonNegativeIntValue retRes.purgedCount) 1
+
+                    -- 9. GET/PUT /api/me/preferences (including >16 KiB body limit & ETag/304) and GET/PUT /api/me/cursors
+                    resPrefGet <- sendJsonRequest Http.methodGet "/api/me/preferences" aliceRead Nothing
+                    WaiTest.assertStatus 200 resPrefGet
+                    prefEtag <- case lookup "ETag" (WaiTest.simpleHeaders resPrefGet) of
+                        Nothing -> liftIO (expectationFailure "Missing ETag on GET /api/me/preferences") >> pure ""
+                        Just et -> pure et
+                    resPref304 <- sendJsonRequest Http.methodGet "/api/me/preferences" (("If-None-Match", prefEtag) : aliceRead) Nothing
+                    WaiTest.assertStatus 304 resPref304
+
+                    let largePrefJson :: LazyBS.ByteString
+                        largePrefJson = Aeson.encode $ Aeson.object
+                            [ "base_version" Aeson..= (0 :: Int)
+                            , "preferences"  Aeson..= Aeson.object
+                                [ "extension_params" Aeson..= Aeson.object
+                                    [ "ext/cmd" Aeson..= Aeson.object
+                                        [ Key.fromText ("k" <> Txt.pack (show i)) Aeson..= Txt.replicate 800 "x"
+                                        | i <- [1 .. 25 :: Int]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                    resPrefPut <- sendJsonRequest Http.methodPut "/api/me/preferences" aliceWrite (Just largePrefJson)
+                    WaiTest.assertStatus 200 resPrefPut
+                    prefUpdated <- liftDecode resPrefPut :: WaiTest.Session UserPreferencesResponse
+                    liftEq (nonNegativeIntValue prefUpdated.version) 1
+
+                    now <- liftIO getCurrentTime
+                    let cursorPayload :: LazyBS.ByteString
+                        cursorPayload = Aeson.encode $ Aeson.object
+                            [ "cursors" Aeson..=
+                                [ Aeson.object
+                                    [ "document_id"   Aeson..= toText doc1.id
+                                    , "cursor_offset" Aeson..= (15 :: Int)
+                                    , "scroll_top"    Aeson..= (100 :: Int)
+                                    , "updated_at"    Aeson..= now
+                                    ]
+                                ]
+                            ]
+                    resCurPut <- sendJsonRequest Http.methodPut "/api/me/cursors" aliceWrite (Just cursorPayload)
+                    WaiTest.assertStatus 200 resCurPut
+                    curPutRes <- liftDecode resCurPut :: WaiTest.Session BatchUpsertCursorsResponse
+                    liftEq (nonNegativeIntValue curPutRes.appliedCount) 1
+                    resCurGet <- sendJsonRequest Http.methodGet "/api/me/cursors" aliceRead Nothing
+                    WaiTest.assertStatus 200 resCurGet
+                    curGetRes <- liftDecode resCurGet :: WaiTest.Session CursorPositionsResponse
+                    liftEq (length curGetRes.cursors) 1
+
+                    -- 10. PUT /api/me/password rotates session, then POST /api/me/delete deletes account (204, clears cookie, omits user-id header)
+                    resPw <- sendJsonRequest Http.methodPut "/api/me/password" aliceWrite
+                        (Just "{\"current_password\":\"valid-test-password\",\"new_password\":\"rotated-m80-password\"}")
+                    WaiTest.assertStatus 200 resPw
+                    pwAuth <- liftDecode resPw :: WaiTest.Session AuthSessionResponse
+                    newCookie <- case lookup Http.hSetCookie (WaiTest.simpleHeaders resPw) of
+                        Just sc -> case BS8.split ';' sc of
+                            p : _ -> pure p
+                            []    -> liftIO (fail "Malformed Set-Cookie on /api/me/password")
+                        Nothing -> liftIO (fail "Missing Set-Cookie on /api/me/password")
+                    let rotatedWrite :: Http.RequestHeaders
+                        rotatedWrite = [(Http.hCookie, newCookie), (csrfHeaderName, TxtEnc.encodeUtf8 (toText pwAuth.csrfToken))]
+
+                    resDelMe <- sendJsonRequest Http.methodPost "/api/me/delete" rotatedWrite
+                        (Just "{\"current_password\":\"rotated-m80-password\"}")
+                    WaiTest.assertStatus 204 resDelMe
+                    liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDelMe)) Nothing
+                    resAfterDel <- sendJsonRequest Http.methodGet "/api/me" [(Http.hCookie, newCookie)] Nothing
+                    WaiTest.assertStatus 401 resAfterDel
+                )
+                app
+
+    it "serves all 13 transitional legacy alias routes and legacy ?tags=a,b query end-to-end with auth, CSRF, and body limits" $
+        withTestApp $ \ app ->
+            WaiTest.runSession
+                ( do
+                    -- 1. GET /api/auth/me (auth required — verify before register populates WaiTest cookie jar)
+                    WaiTest.assertStatus 401 =<< sendJsonRequest Http.methodGet "/api/auth/me" [] Nothing
+
+                    alice <- registerTestUser "m80_legacy_alice"
+                    let readHdrs :: Http.RequestHeaders
+                        readHdrs = [(Http.hCookie, alice.cookie)]
+                        writeHdrs :: Http.RequestHeaders
+                        writeHdrs = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+
+                    resLegMe <- sendJsonRequest Http.methodGet "/api/auth/me" readHdrs Nothing
+                    WaiTest.assertStatus 200 resLegMe
+                    legMe <- liftDecode resLegMe :: WaiTest.Session AuthSessionResponse
+                    liftEq (toText legMe.user.username) "m80_legacy_alice"
+
+                    -- 2. PUT /api/auth/profile (CSRF required)
+                    WaiTest.assertStatus 403 =<< sendJsonRequest Http.methodPut "/api/auth/profile" readHdrs
+                        (Just "{\"display_name\":\"Legacy\"}")
+                    resLegProf <- sendJsonRequest Http.methodPut "/api/auth/profile" writeHdrs
+                        (Just "{\"display_name\":\"Legacy Name\"}")
+                    WaiTest.assertStatus 200 resLegProf
+                    legProf <- liftDecode resLegProf :: WaiTest.Session UserProfile
+                    liftEq (fmap toText legProf.displayName) (Just "Legacy Name")
+
+                    -- 3. GET /api/auth/storage-usage
+                    resLegUsage <- sendJsonRequest Http.methodGet "/api/auth/storage-usage" readHdrs Nothing
+                    WaiTest.assertStatus 200 resLegUsage
+                    _ <- liftDecode resLegUsage :: WaiTest.Session StorageUsageResponse
+
+                    -- 4. PUT /api/auth/trash-retention (returns legacy StorageUsageResponse!)
+                    resLegRet <- sendJsonRequest Http.methodPut "/api/auth/trash-retention" writeHdrs
+                        (Just "{\"trash_retention_days\":14}")
+                    WaiTest.assertStatus 200 resLegRet
+                    legRetUsage <- liftDecode resLegRet :: WaiTest.Session StorageUsageResponse
+                    liftEq (fmap trashRetentionDaysValue legRetUsage.trashRetentionDays) (Just 14)
+
+                    -- 5-6. GET/PUT /api/auth/preferences (with ETag/304 & >16 KiB BodyLimitPreferences)
+                    resLegPrefGet <- sendJsonRequest Http.methodGet "/api/auth/preferences" readHdrs Nothing
+                    WaiTest.assertStatus 200 resLegPrefGet
+                    legPrefEtag <- case lookup "ETag" (WaiTest.simpleHeaders resLegPrefGet) of
+                        Nothing -> liftIO (expectationFailure "Missing ETag on GET /api/auth/preferences") >> pure ""
+                        Just et -> pure et
+                    WaiTest.assertStatus 304 =<< sendJsonRequest Http.methodGet "/api/auth/preferences"
+                        (("If-None-Match", legPrefEtag) : readHdrs) Nothing
+                    let bigPref :: LazyBS.ByteString
+                        bigPref = Aeson.encode $ Aeson.object
+                            [ "base_version" Aeson..= (0 :: Int)
+                            , "preferences"  Aeson..= Aeson.object
+                                [ "extension_params" Aeson..= Aeson.object
+                                    [ "ext/legacy" Aeson..= Aeson.object
+                                        [ Key.fromText ("p" <> Txt.pack (show i)) Aeson..= Txt.replicate 800 "y"
+                                        | i <- [1 .. 25 :: Int]
+                                        ]
+                                    ]
+                                ]
+                            ]
+                    resLegPrefPut <- sendJsonRequest Http.methodPut "/api/auth/preferences" writeHdrs (Just bigPref)
+                    WaiTest.assertStatus 200 resLegPrefPut
+
+                    -- Create doc for share, tags, cursors, and legacy ?tags=a,b tests
+                    resDoc <- sendJsonRequest Http.methodPost "/api/documents" writeHdrs
+                        (Just "{\"title\":\"LegDoc\",\"body\":\"hi\",\"tags\":[\"tagA\",\"tagB\",\"slash/tag\"]}")
+                    WaiTest.assertStatus 201 resDoc
+                    doc <- liftDecode resDoc :: WaiTest.Session Document
+                    let docIdBytes :: ByteString
+                        docIdBytes = TxtEnc.encodeUtf8 (toText doc.id)
+
+                    -- Legacy comma-separated ?tags=tagA,tagB query compatibility
+                    resLegTagsQ <- sendJsonRequest Http.methodGet "/api/documents?tags=tagA,tagB" readHdrs Nothing
+                    WaiTest.assertStatus 200 resLegTagsQ
+                    legTagsDocs <- liftDecode resLegTagsQ :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) legTagsDocs.documents) [doc.id]
+
+                    -- 7-8. GET/PUT /api/auth/preferences/cursors (including BodyLimitCursor)
+                    now <- liftIO getCurrentTime
+                    resLegCurPut <- sendJsonRequest Http.methodPut "/api/auth/preferences/cursors" writeHdrs
+                        ( Just $ Aeson.encode $ Aeson.object
+                            [ "cursors" Aeson..=
+                                [ Aeson.object
+                                    [ "document_id"   Aeson..= toText doc.id
+                                    , "cursor_offset" Aeson..= (5 :: Int)
+                                    , "scroll_top"    Aeson..= (10 :: Int)
+                                    , "updated_at"    Aeson..= now
+                                    ]
+                                ]
+                            ]
+                        )
+                    WaiTest.assertStatus 200 resLegCurPut
+                    resLegCurGet <- sendJsonRequest Http.methodGet "/api/auth/preferences/cursors" readHdrs Nothing
+                    WaiTest.assertStatus 200 resLegCurGet
+                    legCursors <- liftDecode resLegCurGet :: WaiTest.Session CursorPositionsResponse
+                    liftEq (length legCursors.cursors) 1
+
+                    -- 9. POST /api/documents/{id}/share
+                    WaiTest.assertStatus 403 =<< sendJsonRequest Http.methodPost ("/api/documents/" <> docIdBytes <> "/share") readHdrs (Just "{}")
+                    resLegShare <- sendJsonRequest Http.methodPost ("/api/documents/" <> docIdBytes <> "/share") writeHdrs (Just "{}")
+                    WaiTest.assertStatus 200 resLegShare
+                    legShare <- liftDecode resLegShare :: WaiTest.Session DocumentShareStatusResponse
+                    liftEq legShare.shared True
+
+                    -- 10. DELETE /api/tags?tag=...
+                    resLegTagQ <- sendJsonRequest Http.methodDelete "/api/tags?tag=slash%2Ftag" writeHdrs Nothing
+                    WaiTest.assertStatus 200 resLegTagQ
+                    legTagQRes <- liftDecode resLegTagQ :: WaiTest.Session TagMutationResponse
+                    liftEq (nonNegativeIntValue legTagQRes.affectedCount) 1
+
+                    -- 11. DELETE /api/tags/{tag}
+                    resLegTagP <- sendJsonRequest Http.methodDelete "/api/tags/tagA" writeHdrs Nothing
+                    WaiTest.assertStatus 200 resLegTagP
+                    legTagPRes <- liftDecode resLegTagP :: WaiTest.Session TagMutationResponse
+                    liftEq (nonNegativeIntValue legTagPRes.affectedCount) 1
+
+                    -- 12. PUT /api/auth/password
+                    resLegPw <- sendJsonRequest Http.methodPut "/api/auth/password" writeHdrs
+                        (Just "{\"current_password\":\"valid-test-password\",\"new_password\":\"legacy-rotated-pass\"}")
+                    WaiTest.assertStatus 200 resLegPw
+                    legPwAuth <- liftDecode resLegPw :: WaiTest.Session AuthSessionResponse
+                    legNewCookie <- case lookup Http.hSetCookie (WaiTest.simpleHeaders resLegPw) of
+                        Just sc -> case BS8.split ';' sc of
+                            p : _ -> pure p
+                            []    -> liftIO (fail "Malformed Set-Cookie on /api/auth/password")
+                        Nothing -> liftIO (fail "Missing Set-Cookie on /api/auth/password")
+                    let legRotatedWrite :: Http.RequestHeaders
+                        legRotatedWrite = [(Http.hCookie, legNewCookie), (csrfHeaderName, TxtEnc.encodeUtf8 (toText legPwAuth.csrfToken))]
+
+                    -- 13. DELETE /api/auth/account (CSRF required, omits X-TamaTsuzura-User-Id on 204)
+                    WaiTest.assertStatus 403 =<< sendJsonRequest Http.methodDelete "/api/auth/account" [(Http.hCookie, legNewCookie)]
+                        (Just "{\"current_password\":\"legacy-rotated-pass\"}")
+                    resLegDel <- sendJsonRequest Http.methodDelete "/api/auth/account" legRotatedWrite
+                        (Just "{\"current_password\":\"legacy-rotated-pass\"}")
+                    WaiTest.assertStatus 204 resLegDel
+                    liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resLegDel)) Nothing
+                    WaiTest.assertStatus 401 =<< sendJsonRequest Http.methodGet "/api/auth/me" [(Http.hCookie, legNewCookie)] Nothing
                 )
                 app
 

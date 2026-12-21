@@ -8,6 +8,7 @@ module TamaTsuzura.Server.Handler.Template
       templatesHandlers
     , templateByIdHandlers
     , handleListTemplates
+    , handleGetTemplate
     , handleCreateTemplate
     , handleUpdateTemplate
     , handleDeleteTemplate
@@ -48,7 +49,8 @@ templatesHandlers storageRunner =
 -- | @/api/templates/:id@ の Servant サーバー定義。
 templateByIdHandlers :: StorageRunner -> TemplateIdParam -> Server TemplateByIdApi
 templateByIdHandlers storageRunner (TemplateIdParam tplId) =
-    handleUpdateTemplate storageRunner tplId
+    handleGetTemplate storageRunner tplId
+        :<|> handleUpdateTemplate storageRunner tplId
         :<|> handleDeleteTemplate storageRunner tplId
 
 -- | @GET /api/templates@ — ユーザーの文書テンプレート一覧を取得する (ETag / 304 対応)。
@@ -60,6 +62,17 @@ handleListTemplates ::
 handleListTemplates storageRunner sessionCtx mIfNoneMatch = do
     res <- runStorage storageRunner (\ handle -> Storage.listUserTemplates handle sessionCtx.authenticated.user.id)
     respondWithETag mIfNoneMatch (computeJsonETag res) res
+
+-- | @GET /api/templates/:id@ — 指定テンプレートを単体取得する (所有者分離・ETag / 304 対応、M80 RF-API-05)。
+handleGetTemplate ::
+       StorageRunner
+    -> TemplateId
+    -> SessionAuthContext
+    -> Maybe Text
+    -> Handler (Headers '[Header "ETag" Text] DocumentTemplate)
+handleGetTemplate storageRunner tplId sessionCtx mIfNoneMatch = do
+    tpl <- runStorage storageRunner (\ handle -> Storage.getUserTemplate handle sessionCtx.authenticated.user.id tplId)
+    respondWithETag mIfNoneMatch (computeJsonETag tpl) tpl
 
 -- | @POST /api/templates@ — 新規文書テンプレートを作成する。
 handleCreateTemplate ::

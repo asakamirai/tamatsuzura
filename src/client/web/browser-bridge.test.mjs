@@ -4779,7 +4779,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       standalone: false,
     });
     assert.equal(tDirect.skipReason, null);
-    assert.equal(tDirect.authUrl, "/editor/api/auth/me");
+    assert.equal(tDirect.authUrl, "/editor/api/me");
     assert.equal(tDirect.docUrl, "/editor/api/documents/doc-42");
 
     // Skip guards: offline, cross-origin API, /shared/<token>, invalid paths, local-* doc
@@ -4831,7 +4831,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       isOnline: true,
     });
     assert.equal(tLocal.skipReason, null);
-    assert.equal(tLocal.authUrl, "/api/auth/me");
+    assert.equal(tLocal.authUrl, "/api/me");
     assert.equal(tLocal.docUrl, null);
 
     // Root '/': normal browser prefetches auth only; PWA standalone prefetches auth + saved doc
@@ -4842,7 +4842,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       standalone: false,
       pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-pwa" },
     });
-    assert.equal(tHomeBrowser.authUrl, "/api/auth/me");
+    assert.equal(tHomeBrowser.authUrl, "/api/me");
     assert.equal(tHomeBrowser.docUrl, null);
 
     const tHomePwa = resolveBootPrefetchTarget({
@@ -4852,7 +4852,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       standalone: true,
       pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-pwa" },
     });
-    assert.equal(tHomePwa.authUrl, "/api/auth/me");
+    assert.equal(tHomePwa.authUrl, "/api/me");
     assert.equal(tHomePwa.docUrl, "/api/documents/doc-pwa");
     assert.equal(tHomePwa.expectedOwnerId, "user-alice");
 
@@ -4881,10 +4881,10 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
       assert.equal(c.init.credentials, "same-origin");
       assert.equal(c.init.cache, "no-store");
     }
-    const authEnv1 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
+    const authEnv1 = await ctrl.consume("/editor/api/me", "GET", { Accept: "application/json" });
     assert.equal(authEnv1, 'OK3\n200\nuser-alice\n\n{"user":{"id":"user-alice"}}');
     // Strictly one-shot: second consume returns null
-    const authEnv2 = await ctrl.consume("/editor/api/auth/me", "GET", { Accept: "application/json" });
+    const authEnv2 = await ctrl.consume("/editor/api/me", "GET", { Accept: "application/json" });
     assert.equal(authEnv2, null);
     // Rejects non-GET or custom CSRF/auth headers
     assert.equal(await ctrl.consume("/editor/api/documents/doc-42", "POST", {}), null);
@@ -4892,7 +4892,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     const docEnv = await ctrl.consume("/editor/api/documents/doc-42", "GET", { Accept: "application/json" });
     assert.equal(docEnv, 'OK3\n200\nuser-alice\nW/"doc42-v1"\n{"id":"doc-42"}');
 
-    // 401 on /api/auth/me immediately discards pending doc prefetch
+    // 401 on /api/me immediately discards pending doc prefetch
     let docAborted = false;
     const ctrl401 = createBootPrefetchController(tDirect, {
       locationOrigin: "https://notes.example.com",
@@ -4907,12 +4907,12 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
         return { status: 200, headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }), text: async () => "{}" };
       },
     });
-    const env401 = await ctrl401.consume("/editor/api/auth/me", "GET", {});
+    const env401 = await ctrl401.consume("/editor/api/me", "GET", {});
     assert.ok(env401.startsWith("OK3\n401\n"));
     assert.equal(docAborted, true);
     assert.equal(await ctrl401.consume("/editor/api/documents/doc-42", "GET", {}), null);
 
-    // User mismatch between /api/auth/me (user-bob) and PWA expectedOwnerId (user-alice) discards doc prefetch
+    // User mismatch between /api/me (user-bob) and PWA expectedOwnerId (user-alice) discards doc prefetch
     const ctrlMismatch = createBootPrefetchController(tHomePwa, {
       locationOrigin: "https://notes.example.com",
       fetchImpl: async (url) => ({
@@ -4921,7 +4921,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
         text: async () => (url.endsWith("/me") ? '{"user":{"id":"user-bob"}}' : '{"id":"doc-pwa"}'),
       }),
     });
-    const bobAuth = await ctrlMismatch.consume("/api/auth/me", "GET", {});
+    const bobAuth = await ctrlMismatch.consume("/api/me", "GET", {});
     assert.ok(bobAuth.includes("user-bob"));
     assert.equal(await ctrlMismatch.consume("/api/documents/doc-pwa", "GET", {}), null);
 
@@ -4930,7 +4930,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
     const ctrlNetErr = createBootPrefetchController(
       {
         skipReason: null,
-        authUrl: "/api/auth/me",
+        authUrl: "/api/me",
         docUrl: "/api/documents/doc-retry",
         expectedOwnerId: null,
       },
@@ -4949,7 +4949,7 @@ describe("M73 Phase 2: PWA standalone restore & Wasm-parallel boot prefetch", ()
         },
       }
     );
-    assert.equal(await ctrlNetErr.consume("/api/auth/me", "GET", {}), null);
+    assert.equal(await ctrlNetErr.consume("/api/me", "GET", {}), null);
     assert.equal(errDocAborted, true);
     assert.equal(await ctrlNetErr.consume("/api/documents/doc-retry", "GET", {}), null);
 

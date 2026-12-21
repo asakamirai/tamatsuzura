@@ -99,6 +99,7 @@ import           TamaTsuzura.Common.Auth
     , RevokeSessionsResponse(..)
     , SessionId
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UserProfile(..)
     )
 import           TamaTsuzura.Common.Document
@@ -415,9 +416,9 @@ data AccountSettingsAction
     | InputAccountDisplayName !Text
       -- ^ アカウント設定の表示名入力変更
     | SubmitAccountProfile
-      -- ^ @PUT /api/auth/profile@ の送信
+      -- ^ @PUT /api/me/profile@ の送信
     | AccountProfileUpdated !SessionSeq !(Either ApiClientError UserProfile)
-      -- ^ @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
+      -- ^ @PUT /api/me/profile@ の応答受信 (認証世代, 結果)
     | InputCurrentPassword !SecretText
       -- ^ 現在のパスワード入力変更 ('SecretText' により 'Show' 時は自動伏せ字)
     | InputNewPassword !SecretText
@@ -431,9 +432,9 @@ data AccountSettingsAction
     | ToggleNewPasswordConfirmVisibility
       -- ^ 新しいパスワード確認表示/非表示切替
     | SubmitChangePassword
-      -- ^ @PUT /api/auth/password@ の送信
+      -- ^ @PUT /api/me/password@ の送信
     | PasswordChanged !SessionSeq !(Either ApiClientError AuthSessionResponse)
-      -- ^ @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
+      -- ^ @PUT /api/me/password@ の応答受信 (認証世代, 結果)
     | RequestRevokeAllSessions
       -- ^ 全端末セッション失効の確認ステップを開く
     | CancelRevokeAllSessions
@@ -445,7 +446,7 @@ data AccountSettingsAction
     | RefreshStorageUsage
       -- ^ アカウント設定モーダルのストレージ使用量・ローカルキャッシュ使用量を再取得する (M71 Phase 1)
     | StorageUsageLoaded !SessionSeq !UTCTime !(Either ApiClientError StorageUsageResponse)
-      -- ^ @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
+      -- ^ @GET /api/me/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
     | LocalCacheUsageLoaded !SessionSeq !(Either Text LocalCacheUsage)
       -- ^ IndexedDB ローカルキャッシュ使用量集計の応答受信 (認証世代, 結果)
     | RequestClearLocalCache
@@ -459,9 +460,9 @@ data AccountSettingsAction
     | SelectTrashRetentionDays !(Maybe Int)
       -- ^ ゴミ箱自動期限削除の保持日数プリセット選択変更 ('Nothing' は無効)
     | SubmitTrashRetention
-      -- ^ @PUT /api/auth/trash-retention@ の送信
-    | TrashRetentionSaved !SessionSeq !UTCTime !(Either ApiClientError StorageUsageResponse)
-      -- ^ @PUT /api/auth/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 最新使用量サマリ)
+      -- ^ @PUT /api/me/trash-retention@ の送信
+    | TrashRetentionSaved !SessionSeq !UTCTime !(Either ApiClientError TrashRetentionResponse)
+      -- ^ @PUT /api/me/trash-retention@ の応答受信 (認証世代, 保存完了時刻 UTC, 保持日数と即時削除件数)
     | RefreshActiveSessions
       -- ^ アクティブセッション一覧 (@GET /api/auth/sessions@) を再取得する (M71 Phase 2)
     | ActiveSessionsLoaded !SessionSeq !(ReqSeq SessionsFetchTag) !(Either ApiClientError ActiveSessionListResponse)
@@ -487,9 +488,9 @@ data AccountSettingsAction
     | CancelDeleteAccount
       -- ^ セルフサービスアカウント削除の確認ステップを閉じる
     | ConfirmDeleteAccount
-      -- ^ @DELETE /api/auth/account@ を確定実行する
+      -- ^ @POST /api/me/delete@ を確定実行する
     | AccountDeleted !SessionSeq !(Either ApiClientError ())
-      -- ^ @DELETE /api/auth/account@ の応答受信 (認証世代, 結果)
+      -- ^ @POST /api/me/delete@ の応答受信 (認証世代, 結果)
     deriving (Eq)
 
 -- | キーボードマクロ録画・再生・繰り返しモーダル・スロット管理・JSON 入出力のサブアクション (M43 / M54 / M69 / M72 Phase 3)。

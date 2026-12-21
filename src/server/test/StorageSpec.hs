@@ -65,6 +65,7 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UserId
     , UserProfile(..)
     , mkPassword
@@ -169,6 +170,7 @@ import           TamaTsuzura.Server.Storage
     , createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
+    , createDocumentWithIdempotencyStatus
     , createUserTemplateWith
     , defaultBusyTimeoutMs
     , defaultJournalMode
@@ -181,6 +183,7 @@ import           TamaTsuzura.Server.Storage
     , getUserPreferences
     , getUserStorageUsage
     , getUserStorageUsageSummaryAt
+    , getUserTemplate
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , isInternalStorageError
@@ -215,6 +218,7 @@ import           TamaTsuzura.Server.Storage
     , updateRevisionMetadata
     , updateUserTemplateAt
     , updateUserTrashRetentionAt
+    , updateUserTrashRetentionResultAt
     , upsertUserCursorPositionsAt
     , upsertUserPreferencesAt
     , withRequestStorage
@@ -1381,8 +1385,7 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
 
             activeFolders <- mustRight =<< listFolders storage aliceId StatusActive
             activeFolders `shouldBe` FolderListResponse
-                { folders      = [fpNovel, fpNovelCh1]
-                , folderCounts =
+                { folderCounts =
                     [ FolderCountEntry { folder = fpNovel, count = clampNonNegativeInt 1 }
                     , FolderCountEntry { folder = fpNovelCh1, count = clampNonNegativeInt 2 }
                     ]
@@ -1392,16 +1395,14 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
 
             trashedFolders <- mustRight =<< listFolders storage aliceId StatusTrashed
             trashedFolders `shouldBe` FolderListResponse
-                { folders      = [fpArchiveOld]
-                , folderCounts = [FolderCountEntry { folder = fpArchiveOld, count = clampNonNegativeInt 1 }]
+                { folderCounts = [FolderCountEntry { folder = fpArchiveOld, count = clampNonNegativeInt 1 }]
                 , rootCount    = clampNonNegativeInt 1
                 , totalCount   = clampNonNegativeInt 2
                 }
 
             allFolders <- mustRight =<< listFolders storage aliceId StatusAll
             allFolders `shouldBe` FolderListResponse
-                { folders      = [fpArchiveOld, fpNovel, fpNovelCh1]
-                , folderCounts =
+                { folderCounts =
                     [ FolderCountEntry { folder = fpArchiveOld, count = clampNonNegativeInt 1 }
                     , FolderCountEntry { folder = fpNovel, count = clampNonNegativeInt 1 }
                     , FolderCountEntry { folder = fpNovelCh1, count = clampNonNegativeInt 2 }
@@ -3418,6 +3419,60 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                     pure (Right ())
                     )
                 pure (Right ()))
+
+    it "supports M80 RF-API-05 storage operations: createDocumentWithIdempotencyStatus, getUserTemplate isolation, and updateUserTrashRetentionResultAt" $
+        mustRight =<< withStorage inMemoryStorageConfig (\ h -> do
+            alice <- seedUser h "m80-alice" "m80_alice"
+            bob   <- seedUser h "m80-bob" "m80_bob"
+
+            -- 1. createDocumentWithIdempotencyStatus distinguishes initial creation (True) vs replay (False)
+            (doc1, created1) <- mustRight =<< createDocumentWithIdempotencyStatus h alice (Just "idem-m80-1") defaultCreateDocumentRequest
+            created1 `shouldBe` True
+            (doc1Replay, created2) <- mustRight =<< createDocumentWithIdempotencyStatus h alice (Just "idem-m80-1") defaultCreateDocumentRequest
+            created2 `shouldBe` False
+            doc1Replay `shouldBe` doc1
+            -- Same key for a different owner creates a fresh document
+            (bobDoc, bobCreated) <- mustRight =<< createDocumentWithIdempotencyStatus h bob (Just "idem-m80-1") defaultCreateDocumentRequest
+            bobCreated `shouldBe` True
+            bobDoc.id `shouldSatisfy` (/= doc1.id)
+
+            -- 2. getUserTemplate returns owned template and enforces strict owner isolation
+            let t0 :: UTCTime
+                t0 = utcAt 2026 12 10 0 0 0 0
+                tNow :: UTCTime
+                tNow = utcAt 2026 12 20 0 0 0 0
+            tplId <- mustRight (mkTemplateId "m80-tpl-1")
+            tplName <- mustRight (mkTemplateName "M80 テンプレ")
+            tplBody <- mustRight (mkTemplateBody "# M80")
+            createdTpl <- mustRight =<< createUserTemplateWith h alice tplId t0 UpsertTemplateRequest
+                { reqTplName          = tplName
+                , reqTplTitleTemplate = emptyTemplateTitlePattern
+                , reqTplBodyTemplate  = tplBody
+                , reqTplFormat        = FormatMarkdown
+                , reqTplFolder        = Nothing
+                , reqTplTags          = emptyTagSet
+                }
+            fetchedTpl <- mustRight =<< getUserTemplate h alice tplId
+            fetchedTpl `shouldBe` createdTpl
+            getUserTemplate h bob tplId `shouldReturnEq` Left (TemplateNotFound tplId)
+            missingTplId <- mustRight (mkTemplateId "m80-tpl-missing")
+            getUserTemplate h alice missingTplId `shouldReturnEq` Left (TemplateNotFound missingTplId)
+
+            -- 3. updateUserTrashRetentionResultAt reports exact purged_count and updated retention
+            oldDoc <- seedDoc h alice "m80-old-trash" t0 "Old Trash" "body" Nothing []
+            _ <- mustRight =<< softDeleteDocumentAt h alice oldDoc.id t0
+            ret7 <- mustRight (mkTrashRetentionDays 7)
+            resEnable <- mustRight =<< updateUserTrashRetentionResultAt h alice (Just ret7) tNow
+            resEnable `shouldBe` TrashRetentionResponse
+                { trashRetentionDays = Just ret7
+                , purgedCount        = clampNonNegativeInt 1
+                }
+            resDisable <- mustRight =<< updateUserTrashRetentionResultAt h alice Nothing tNow
+            resDisable `shouldBe` TrashRetentionResponse
+                { trashRetentionDays = Nothing
+                , purgedCount        = clampNonNegativeInt 0
+                }
+            pure (Right ()))
 
 seedUser :: StorageHandle -> Text -> Text -> IO UserId
 seedUser storage rawUid rawUname = do

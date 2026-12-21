@@ -5,8 +5,10 @@
 {-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Server.Handler.Auth
-    ( -- * 認証 API ハンドラ群
+    ( -- * 認証・自ユーザー・過渡期エイリアス API ハンドラ群
       authHandlers
+    , meHandlers
+    , legacyAuthHandlers
     , handleRegister
     , handleLogin
     , handleLogout
@@ -42,6 +44,8 @@ import           TamaTsuzura.Common.Text                      (ToText(..))
 import           TamaTsuzura.Server.Api
     ( AuthApi
     , CsrfVerifiedSession(..)
+    , LegacyAuthApi
+    , MeApi
     , RawCookieHeader
     , RawUserAgentHeader
     , SessionAuthContext(..)
@@ -70,6 +74,7 @@ import           TamaTsuzura.Server.Handler.Account
     , handleRevokeSessionById
     , handleUpdateProfile
     , handleUpdateTrashRetention
+    , handleUpdateTrashRetentionLegacy
     )
 import           TamaTsuzura.Server.Handler.Common
     ( AuthRateLimitPlan(..)
@@ -85,7 +90,13 @@ import           TamaTsuzura.Server.Handler.Common
     , validateRawOrThrow
     , withAuthRateLimit
     )
-import           TamaTsuzura.Server.Handler.Preferences       (authPreferencesHandlers)
+import           TamaTsuzura.Server.Handler.Preferences
+    ( authPreferencesHandlers
+    , handleGetUserPreferences
+    , handleListUserCursorPositions
+    , handleUpsertUserCursorPositions
+    , handleUpsertUserPreferences
+    )
 import           TamaTsuzura.Server.Logging                   (lookupClientIpFromVault)
 import           TamaTsuzura.Server.Middleware.ErrorNormalize (internalServerError)
 import           TamaTsuzura.Server.Storage                   (StorageError(..), StorageRunner, storageErrorToApiError)
@@ -102,22 +113,40 @@ import           TamaTsuzura.Server.Storage.Auth
     , rotateLoginSessionWithMeta
     )
 
--- | @/api/auth/*@ 配下の全エンドポイントを束ねる Servant サーバー定義。
+-- | @/api/auth/*@ 配下の正規認証・セッション管理エンドポイントを束ねる Servant サーバー定義 (M80 RF-API-05)。
 authHandlers :: AuthSessionConfig -> StorageRunner -> Server AuthApi
 authHandlers authCfg storageRunner =
     handleRegister authCfg storageRunner
         :<|> handleLogin authCfg storageRunner
         :<|> handleLogout authCfg storageRunner
-        :<|> handleMe
-        :<|> handleUpdateProfile storageRunner
-        :<|> handleChangePassword authCfg storageRunner
         :<|> handleListActiveSessions storageRunner
         :<|> handleRevokeOtherSessions storageRunner
         :<|> handleRevokeAllSessions authCfg storageRunner
         :<|> handleRevokeSessionById storageRunner
+
+-- | @/api/me/*@ 配下の正規ユーザー属性・設定・カーソル同期エンドポイントを束ねる Servant サーバー定義 (M80 RF-API-05)。
+meHandlers :: AuthSessionConfig -> StorageRunner -> Server MeApi
+meHandlers authCfg storageRunner =
+    handleMe
+        :<|> handleUpdateProfile storageRunner
+        :<|> handleChangePassword authCfg storageRunner
         :<|> handleDeleteAccount authCfg storageRunner
         :<|> handleGetStorageUsage storageRunner
         :<|> handleUpdateTrashRetention storageRunner
+        :<|> handleGetUserPreferences storageRunner
+        :<|> handleUpsertUserPreferences storageRunner
+        :<|> handleListUserCursorPositions storageRunner
+        :<|> handleUpsertUserCursorPositions storageRunner
+
+-- | 旧 @/api/auth/*@ ユーザー属性・設定系エンドポイントの 1 リリース過渡期エイリアス (M80 RF-API-05)。
+legacyAuthHandlers :: AuthSessionConfig -> StorageRunner -> Server LegacyAuthApi
+legacyAuthHandlers authCfg storageRunner =
+    handleMe
+        :<|> handleUpdateProfile storageRunner
+        :<|> handleChangePassword authCfg storageRunner
+        :<|> handleDeleteAccount authCfg storageRunner
+        :<|> handleGetStorageUsage storageRunner
+        :<|> handleUpdateTrashRetentionLegacy storageRunner
         :<|> authPreferencesHandlers storageRunner
 
 -- | @POST /api/auth/register@ — 新規ユーザー登録および初回セッション発行。
@@ -286,7 +315,7 @@ handleLogout authCfg storageRunner csrfSession isSec = do
         clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
--- | @GET /api/auth/me@ — 現在の認証済みユーザー情報および CSRF トークンを返す。
+-- | @GET /api/me@ (過渡期エイリアス @GET /api/auth/me@) — 現在の認証済みユーザー情報および CSRF トークンを返す。
 handleMe ::
        SessionAuthContext
     -> Handler AuthSessionResponse

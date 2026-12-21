@@ -42,6 +42,7 @@ module TamaTsuzura.Common.Auth
     , AuthSessionResponse(..)
     , StorageUsageResponse(..)
     , UpdateTrashRetentionRequest(..)
+    , TrashRetentionResponse(..)
     , validateTrashRetentionDays
     , validateUpdateTrashRetentionRequest
     ) where
@@ -658,7 +659,7 @@ validateTrashRetentionDays :: Maybe Int -> Either ValidationError (Maybe TrashRe
 validateTrashRetentionDays Nothing     = Right Nothing
 validateTrashRetentionDays (Just days) = Just <$> mkTrashRetentionDays days
 
--- | ストレージ使用量・クォータ・ゴミ箱保持期間応答 DTO (@GET /api/auth/storage-usage@ / @PUT /api/auth/trash-retention@)。
+-- | ストレージ使用量・クォータ・ゴミ箱保持期間応答 DTO (@GET /api/me/storage-usage@、および過渡期旧ルート @PUT /api/auth/trash-retention@)。
 data StorageUsageResponse = StorageUsageResponse
     { activeDocuments             :: !NonNegativeInt
       -- ^ 稼働中文書件数 (0 以上)
@@ -723,7 +724,7 @@ instance FromJSON StorageUsageResponse where
             <*> obj Aeson..:  "max_revisions_per_document"
             <*> obj Aeson..:? "trash_retention_days"
 
--- | ゴミ箱自動期限削除の保持期間更新 API (@PUT /api/auth/trash-retention@) のリクエスト DTO。
+-- | ゴミ箱自動期限削除の保持期間更新 API (@PUT /api/me/trash-retention@) のリクエスト DTO。
 -- @trash_retention_days@ を @null@ にすると自動削除を無効化する。
 newtype UpdateTrashRetentionRequest = UpdateTrashRetentionRequest
     { trashRetentionDays :: Maybe Int
@@ -749,6 +750,31 @@ validateUpdateTrashRetentionRequest ::
     -> Either ValidationError (Maybe TrashRetentionDays)
 validateUpdateTrashRetentionRequest req =
     validateTrashRetentionDays req.trashRetentionDays
+
+-- | ゴミ箱自動期限削除設定更新 API (@PUT /api/me/trash-retention@) の専用レスポンス DTO (M80 RF-API-05)。
+data TrashRetentionResponse = TrashRetentionResponse
+    { trashRetentionDays :: !(Maybe TrashRetentionDays)
+      -- ^ 更新後のゴミ箱自動保持日数 ('Nothing' で自動削除無効)
+    , purgedCount        :: !NonNegativeInt
+      -- ^ 設定更新に伴って即時完全削除された期限超過ゴミ箱文書の件数
+    } deriving (Eq, Show)
+
+instance ToJSON TrashRetentionResponse where
+    toJSON res = Aeson.object
+        [ "trash_retention_days" Aeson..= res.trashRetentionDays
+        , "purged_count"         Aeson..= res.purgedCount
+        ]
+
+    toEncoding res = Aeson.pairs
+        (  "trash_retention_days" Aeson..= res.trashRetentionDays
+        <> "purged_count"         Aeson..= res.purgedCount
+        )
+
+instance FromJSON TrashRetentionResponse where
+    parseJSON = Aeson.withObject "TrashRetentionResponse" $ \ obj ->
+        TrashRetentionResponse
+            <$> obj Aeson..: "trash_retention_days"
+            <*> obj Aeson..: "purged_count"
 
 constantTimeAsciiEq :: Text -> Text -> Bool
 constantTimeAsciiEq a b =

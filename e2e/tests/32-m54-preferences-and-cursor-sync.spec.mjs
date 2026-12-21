@@ -314,7 +314,7 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
       await closeSettingsModal(pageA);
       await expect
         .poll(async () => {
-          const curRes = await api.request('GET', '/api/auth/preferences/cursors');
+          const curRes = await api.request('GET', '/api/me/cursors');
           if (curRes.status !== 200) return false;
           const found = (curRes.json?.cursors || []).find((c) => c.document_id === docSync.id);
           return Boolean(found && found.cursor_offset > 100);
@@ -451,15 +451,14 @@ test.describe('MT-68: Multi-Device Preferences, Shortcuts, Macros & Cursor Sync,
         .toBe('light');
       await closeSettingsModal(pageB);
 
-      // Desktop A manual sync (in Account & Sync tab) must complete GET /api/auth/preferences and STILL remain dark
+      // Desktop A manual sync (in Account & Sync tab) must complete GET /api/me/preferences and STILL remain dark
       // (Mobile B local-only theme must not have overwritten the server)
       const accSyncA = await openSettingsModal(pageA, 'account');
       const [manualSyncResp] = await Promise.all([
         pageA.waitForResponse(
           (res) =>
             res.request().method() === 'GET' &&
-            res.url().includes('/api/auth/preferences') &&
-            !res.url().includes('/cursors') &&
+            res.url().includes('/api/me/preferences') &&
             res.status() === 200
         ),
         accSyncA.locator('.tt-prefs-sync-now-btn').click(),

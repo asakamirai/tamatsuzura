@@ -4,10 +4,10 @@ info:
   description: |
     TamaTsuzura Web API specification (Document CRUD, CGI-Compatible SQLite Cookie Authentication & Account Management, Revision History & Comparison).
     Designed to run identically on both shared-hosting CGI (wai-extra) and standalone Warp servers.
-    All 2xx and 304 Not Modified authenticated responses (except session-revoking endpoints `/api/auth/logout`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`)
+    All 2xx and 304 Not Modified authenticated responses (except session-revoking endpoints `/api/auth/logout`, `/api/auth/sessions/revoke-all`, and `POST /api/me/delete`)
     include `X-TamaTsuzura-User-Id` so multi-tab clients can detect cross-user session switches before caching or rendering responses.
     All API responses carry `Cache-Control: no-store`; eligible GET endpoints emit weak `ETag` headers and support `If-None-Match` conditional validation (`304 Not Modified`).
-  version: 0.10.0
+  version: 0.11.0
 tags:
   - name: health
     description: Server health check
@@ -16,7 +16,9 @@ tags:
   - name: workspace
     description: Aggregated authenticated workspace bootstrap (minimizes CGI roundtrips on initial load)
   - name: auth
-    description: User registration, login, logout, profile/password management, and session control
+    description: User registration, login, logout, and active session control
+  - name: me
+    description: Authenticated user profile, credentials, account deletion, storage usage, trash retention, synced preferences, and cursor positions
   - name: documents
     description: Document CRUD, search/filtering, and soft-delete (trash) lifecycle (scoped to authenticated owner)
   - name: revisions
@@ -249,122 +251,6 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/me:
-    get:
-      tags:
-        - auth
-      summary: Get the currently authenticated user profile and CSRF token
-      description: |
-        Inspects the session cookie against SQLite without acquiring a write lock during normal reads.
-        When the session's `last_accessed_at` exceeds the sliding extension threshold (25% of session TTL),
-        extends `expires_at` in SQLite and emits a refreshed `Set-Cookie` header.
-      operationId: getCurrentUser
-      security:
-        - SessionCookie: []
-      responses:
-        '200':
-          description: Active authenticated session
-          headers:
-            Set-Cookie:
-              description: Optional refreshed session cookie emitted when sliding session extension occurs
-              schema:
-                type: string
-            X-TamaTsuzura-User-Id:
-              $ref: '#/components/headers/AuthUserId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthSessionResponse'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-
-  /api/auth/profile:
-    put:
-      tags:
-        - auth
-      summary: Update the authenticated user's display name
-      description: |
-        Updates the authenticated user's optional `display_name` (pass `null` to clear).
-        Requires both a valid session cookie and matching `X-CSRF-Token` header.
-      operationId: updateUserProfile
-      security:
-        - SessionCookie: []
-          CsrfHeader: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/UpdateProfileRequest'
-      responses:
-        '200':
-          description: Profile updated
-          headers:
-            X-TamaTsuzura-User-Id:
-              $ref: '#/components/headers/AuthUserId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/UserProfile'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '413':
-          $ref: '#/components/responses/PayloadTooLarge'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-
-  /api/auth/password:
-    put:
-      tags:
-        - auth
-      summary: Change the authenticated user's password and revoke all other sessions
-      description: |
-        Atomically reserves a per-user/IP rate-limit slot before verifying `current_password`, hashes `new_password`
-        with Argon2id, atomically updates the password hash, revokes all existing sessions across all devices,
-        and issues a rotated session cookie + CSRF token for the current device.
-      operationId: changeUserPassword
-      security:
-        - SessionCookie: []
-          CsrfHeader: []
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: '#/components/schemas/ChangePasswordRequest'
-      responses:
-        '200':
-          description: Password updated and session rotated
-          headers:
-            Set-Cookie:
-              description: Newly rotated session cookie
-              schema:
-                type: string
-            X-TamaTsuzura-User-Id:
-              $ref: '#/components/headers/AuthUserId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/AuthSessionResponse'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '413':
-          $ref: '#/components/responses/PayloadTooLarge'
-        '429':
-          $ref: '#/components/responses/TooManyRequests'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-
   /api/auth/sessions:
     get:
       tags:
@@ -393,7 +279,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/sessions/{sessionId}:
+  /api/auth/sessions/{session_id}:
     delete:
       tags:
         - auth
@@ -401,7 +287,7 @@ paths:
       description: |
         Revokes a single non-current session identified by its public `session_id`.
         Returns `404 Not Found` if the session does not exist or belongs to another user (owner isolation),
-        and `409 Conflict` if `sessionId` refers to the caller's own current session (use `POST /api/auth/logout` instead).
+        and `409 Conflict` if `session_id` refers to the caller's own current session (use `POST /api/auth/logout` instead).
         Requires both a valid session cookie and matching `X-CSRF-Token` header.
       operationId: revokeSessionById
       security:
@@ -489,13 +375,130 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/account:
-    delete:
+  /api/me:
+    get:
       tags:
-        - auth
+        - me
+      summary: Get the currently authenticated user profile and CSRF token
+      description: |
+        Inspects the session cookie against SQLite without acquiring a write lock during normal reads.
+        When the session's `last_accessed_at` exceeds the sliding extension threshold (25% of session TTL),
+        extends `expires_at` in SQLite and emits a refreshed `Set-Cookie` header.
+      operationId: getCurrentUser
+      security:
+        - SessionCookie: []
+      responses:
+        '200':
+          description: Active authenticated session
+          headers:
+            Set-Cookie:
+              description: Optional refreshed session cookie emitted when sliding session extension occurs
+              schema:
+                type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/me/profile:
+    put:
+      tags:
+        - me
+      summary: Update the authenticated user's display name
+      description: |
+        Updates the authenticated user's optional `display_name` (pass `null` to clear).
+        Requires both a valid session cookie and matching `X-CSRF-Token` header.
+      operationId: updateUserProfile
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateProfileRequest'
+      responses:
+        '200':
+          description: Profile updated
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/me/password:
+    put:
+      tags:
+        - me
+      summary: Change the authenticated user's password and revoke all other sessions
+      description: |
+        Atomically reserves a per-user/IP rate-limit slot before verifying `current_password`, hashes `new_password`
+        with Argon2id, atomically updates the password hash, revokes all existing sessions across all devices,
+        and issues a rotated session cookie + CSRF token for the current device.
+      operationId: changeUserPassword
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '200':
+          description: Password updated and session rotated
+          headers:
+            Set-Cookie:
+              description: Newly rotated session cookie
+              schema:
+                type: string
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/me/delete:
+    post:
+      tags:
+        - me
       summary: Permanently delete the authenticated user's account and all owned data
       description: |
         Atomically reserves a per-user/IP rate-limit slot before verifying `current_password` with Argon2id.
+        Uses `POST` instead of `DELETE` with body so proxies/gateways/CDNs never strip the JSON re-authentication payload.
         When verified, permanently deletes the user account and cascades deletion of all owned documents,
         revision histories, tags, links, templates, synced preferences, cursor positions, storage counters,
         sessions, and user-scoped rate-limit records, then clears the session cookie (`Max-Age=0`).
@@ -531,10 +534,10 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/storage-usage:
+  /api/me/storage-usage:
     get:
       tags:
-        - auth
+        - me
       summary: Retrieve authenticated user's storage usage, quotas, and trash auto-delete setting
       description: |
         Returns the authenticated user's active/trashed document counts, O(1) storage byte breakdown
@@ -561,16 +564,16 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/trash-retention:
+  /api/me/trash-retention:
     put:
       tags:
-        - auth
+        - me
       summary: Update per-user trash auto-delete retention period
       description: |
         Updates the authenticated user's `trash_retention_days` setting (`null` to disable auto-deletion,
         or an integer `1..3650` days). When enabled, immediately purges trashed documents belonging to
         the user whose `deleted_at` is at or before `now - trash_retention_days * 86400s` inside the same
-        transaction, and returns the updated `StorageUsageResponse`.
+        transaction, and returns `TrashRetentionResponse` with the updated retention setting and `purged_count`.
         Requires both a valid session cookie and matching `X-CSRF-Token` header.
       operationId: updateTrashRetention
       security:
@@ -584,14 +587,14 @@ paths:
               $ref: '#/components/schemas/UpdateTrashRetentionRequest'
       responses:
         '200':
-          description: Trash retention setting updated and refreshed storage usage returned
+          description: Trash retention setting updated and purged document count returned
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/StorageUsageResponse'
+                $ref: '#/components/schemas/TrashRetentionResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -603,10 +606,10 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/preferences:
+  /api/me/preferences:
     get:
       tags:
-        - auth
+        - me
       summary: Retrieve synced user preferences across devices
       description: |
         Returns the authenticated user's multi-device synced preferences (device-common display settings,
@@ -641,7 +644,7 @@ paths:
           $ref: '#/components/responses/InternalServerError'
     put:
       tags:
-        - auth
+        - me
       summary: Update synced user preferences with optimistic locking
       description: |
         Validates and persists the authenticated user's synced preferences payload (canonical UTF-8 JSON <= 256 KiB;
@@ -682,10 +685,10 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/auth/preferences/cursors:
+  /api/me/cursors:
     get:
       tags:
-        - auth
+        - me
       summary: List synced per-document cursor and scroll positions
       description: |
         Returns up to 500 most recently updated per-document cursor and scroll positions belonging to the
@@ -710,7 +713,7 @@ paths:
           $ref: '#/components/responses/InternalServerError'
     put:
       tags:
-        - auth
+        - me
       summary: Batch upsert per-document cursor and scroll positions (LWW)
       description: |
         Applies a lightweight batch (up to 50 entries; raw HTTP body <= 64 KiB) of per-document cursor and scroll
@@ -774,21 +777,21 @@ paths:
             $ref: '#/components/schemas/DocumentStatusFilter'
         - name: tag
           in: query
-          description: Filter documents that contain the specified single tag (backward-compatible; merged with `tags` when both are provided, mutually exclusive with `untagged=true`).
-          required: false
-          schema:
-            $ref: '#/components/schemas/Tag'
-        - name: tags
-          in: query
           description: |
-            Comma-separated list of tags to filter documents (e.g. `work,urgent`; up to 50 tags, empty elements rejected).
-            Combined according to `tag_mode` (`and` by default). Mutually exclusive with `untagged=true`.
+            Repeatable tag filter (e.g. `?tag=work&tag=urgent`, or `?tag=alpha,beta` for tags containing commas; up to 50 tags).
+            Each occurrence is validated as a whole single tag without comma-splitting and combined according to `tag_mode` (`and` by default).
+            Mutually exclusive with `untagged=true`.
           required: false
+          style: form
+          explode: true
           schema:
-            type: string
+            type: array
+            maxItems: 50
+            items:
+              $ref: '#/components/schemas/Tag'
         - name: tag_mode
           in: query
-          description: Logical combinator when filtering with `tags` (`and` = all tags must match, `or` = any tag matches). Defaults to `and`.
+          description: Logical combinator when filtering with multiple `tag` parameters (`and` = all tags must match, `or` = any tag matches). Defaults to `and`.
           required: false
           schema:
             $ref: '#/components/schemas/TagFilterMode'
@@ -796,7 +799,7 @@ paths:
           in: query
           description: |
             When `true`, returns only documents without any tags.
-            Mutually exclusive with `tag` and `tags` (specifying both returns `400 Bad Request`).
+            Mutually exclusive with `tag` (specifying both returns `400 Bad Request`).
           required: false
           schema:
             type: boolean
@@ -909,7 +912,7 @@ paths:
           required: false
           description: |
             Optional client-generated idempotency key (1-64 ASCII alphanumeric, `-`, or `_` characters) used when syncing offline-created documents.
-            If the authenticated user already has a document created with the same key, the server returns that existing document without creating a duplicate.
+            Returns `201 Created` when the document is newly created, or `200 OK` with the existing document without creating a duplicate when replayed with the same key by the same user.
           schema:
             type: string
             minLength: 1
@@ -923,7 +926,16 @@ paths:
               $ref: '#/components/schemas/CreateDocumentRequest'
       responses:
         '201':
-          description: Document created
+          description: Document newly created
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Document'
+        '200':
+          description: Existing document returned for an idempotent replay via `Idempotency-Key`
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
@@ -1306,7 +1318,7 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-    post:
+    put:
       tags:
         - sharing
       summary: Create or update a read-only public share link for an active document
@@ -1768,9 +1780,8 @@ paths:
         - metadata
       summary: List distinct tags and per-tag document counts across the authenticated user's documents
       description: |
-        Returns sorted distinct tags (`tags`) alongside per-tag document counts (`tag_counts`) used by
-        the authenticated user's documents matching the requested `status` (`active`, `trashed`, or
-        `all`; defaults to `active`).
+        Returns sorted per-tag document counts (`tag_counts`) used by the authenticated user's documents
+        matching the requested `status` (`active`, `trashed`, or `all`; defaults to `active`).
       operationId: listTags
       security:
         - SessionCookie: []
@@ -1784,7 +1795,7 @@ paths:
         - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
-          description: Sorted list of distinct tags used by the authenticated user's documents for the requested status
+          description: Sorted per-tag document counts used by the authenticated user's documents for the requested status
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
@@ -1800,43 +1811,6 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-    delete:
-      tags:
-        - metadata
-      summary: Delete a tag from all owned documents via query parameter (slash-safe fallback)
-      description: |
-        Removes the specified tag from all documents owned by the authenticated user inside a single
-        SQLite transaction. Provided alongside `DELETE /api/tags/{tag}` so tags containing `/` can
-        be deleted safely behind Apache CGI proxies that reject `%2F` in path segments.
-      operationId: deleteTagByQuery
-      security:
-        - SessionCookie: []
-          CsrfHeader: []
-      parameters:
-        - name: tag
-          in: query
-          description: Tag name to remove across all owned documents
-          required: true
-          schema:
-            $ref: '#/components/schemas/Tag'
-      responses:
-        '200':
-          description: Tag deleted across owned documents
-          headers:
-            X-TamaTsuzura-User-Id:
-              $ref: '#/components/headers/AuthUserId'
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/TagMutationResponse'
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -1879,27 +1853,28 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
-  /api/tags/{tag}:
-    delete:
+  /api/tags/delete:
+    post:
       tags:
         - metadata
-      summary: Delete a tag from all owned documents
+      summary: Delete a tag from all owned documents and templates
       description: |
-        Atomically removes the specified tag from all documents owned by the authenticated user.
+        Atomically removes the specified tag from all documents and document templates owned by the
+        authenticated user inside a single SQLite transaction. Symmetric with `POST /api/folders/delete`
+        and safe for tags containing slashes, commas, or percent-encoded characters behind Apache CGI.
       operationId: deleteTag
       security:
         - SessionCookie: []
           CsrfHeader: []
-      parameters:
-        - name: tag
-          in: path
-          required: true
-          description: Percent-encoded tag name to delete across all owned documents
-          schema:
-            $ref: '#/components/schemas/Tag'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeleteTagRequest'
       responses:
         '200':
-          description: Tag deleted across owned documents
+          description: Tag deleted across owned documents and templates
           headers:
             X-TamaTsuzura-User-Id:
               $ref: '#/components/headers/AuthUserId'
@@ -1913,6 +1888,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
         '500':
           $ref: '#/components/responses/InternalServerError'
 
@@ -1922,9 +1899,8 @@ paths:
         - metadata
       summary: List distinct folders and per-folder / root document counts for the authenticated user
       description: |
-        Returns sorted distinct folder paths alongside direct per-folder document counts (`folder_counts`),
-        root/unfoldered count (`root_count`), and total document count (`total_count`) for the selected `status`
-        (defaults to `active`).
+        Returns direct per-folder document counts (`folder_counts`), root/unfoldered count (`root_count`),
+        and total document count (`total_count`) for the selected `status` (defaults to `active`).
       operationId: listFolders
       security:
         - SessionCookie: []
@@ -2108,6 +2084,41 @@ paths:
   /api/templates/{id}:
     parameters:
       - $ref: '#/components/parameters/TemplateIdPath'
+    get:
+      tags:
+        - templates
+      summary: Get a document template by ID
+      description: |
+        Returns a single document template owned by the authenticated user.
+        Accessing another user's template returns `404 Not Found` to enforce strict owner isolation.
+        Supports weak `ETag` and `If-None-Match` (`304 Not Modified`).
+      operationId: getTemplate
+      security:
+        - SessionCookie: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatchHeader'
+      responses:
+        '200':
+          description: Document template detail
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+            ETag:
+              $ref: '#/components/headers/ETagHeader'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentTemplate'
+        '304':
+          $ref: '#/components/responses/NotModified'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
     put:
       tags:
         - templates
@@ -2189,14 +2200,14 @@ components:
         (must remain `/` when `TAMATSUZURA_COOKIE_NAME` uses the `__Host-` prefix).
         The server persists only the SHA-256 hash of the token in SQLite for full CGI stateless compatibility.
         On authenticated API requests (excluding session revocation/rotation endpoints such as `/api/auth/logout`,
-        `/api/auth/password`, `/api/auth/sessions/revoke-all`, and `DELETE /api/auth/account`), when `last_accessed_at` exceeds the sliding
+        `/api/me/password`, `/api/auth/sessions/revoke-all`, and `POST /api/me/delete`), when `last_accessed_at` exceeds the sliding
         extension threshold (`TTL / 4`), the server extends the session TTL on a best-effort basis and
         returns a refreshed `Set-Cookie` header.
     CsrfHeader:
       type: apiKey
       in: header
       name: X-CSRF-Token
-      description: Session-bound CSRF token returned by `/api/auth/register`, `/api/auth/login`, and `/api/auth/me`.
+      description: Session-bound CSRF token returned by `/api/auth/register`, `/api/auth/login`, and `/api/me`.
 
   parameters:
     DocumentIdPath:
@@ -2214,7 +2225,7 @@ components:
       schema:
         $ref: '#/components/schemas/TemplateId'
     SessionIdPath:
-      name: sessionId
+      name: session_id
       in: path
       required: true
       description: Public opaque session identifier (1..64 ASCII alphanumeric, hyphen, or underscore characters)
@@ -2654,6 +2665,25 @@ components:
           maximum: 3650
           description: Trash auto-delete retention period in days (`1..3650`), or `null` to disable auto-deletion
           example: 30
+
+    TrashRetentionResponse:
+      type: object
+      required:
+        - trash_retention_days
+        - purged_count
+      properties:
+        trash_retention_days:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 3650
+          description: Updated trash auto-delete retention period in days (`1..3650`), or `null` when disabled
+          example: 30
+        purged_count:
+          type: integer
+          minimum: 0
+          description: Number of expired trashed documents immediately purged when applying the updated retention period
+          example: 2
 
     AuthSessionResponse:
       type: object
@@ -3240,14 +3270,8 @@ components:
     TagListResponse:
       type: object
       required:
-        - tags
         - tag_counts
       properties:
-        tags:
-          type: array
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/Tag'
         tag_counts:
           type: array
           description: Per-tag document counts in ascending tag order
@@ -3366,6 +3390,14 @@ components:
         to_tag:
           $ref: '#/components/schemas/Tag'
 
+    DeleteTagRequest:
+      type: object
+      required:
+        - tag
+      properties:
+        tag:
+          $ref: '#/components/schemas/Tag'
+
     TagMutationResponse:
       type: object
       required:
@@ -3392,16 +3424,10 @@ components:
     FolderListResponse:
       type: object
       required:
-        - folders
         - folder_counts
         - root_count
         - total_count
       properties:
-        folders:
-          type: array
-          uniqueItems: true
-          items:
-            $ref: '#/components/schemas/FolderPath'
         folder_counts:
           type: array
           description: Direct document counts for each distinct folder path in ascending order

@@ -96,6 +96,7 @@ module TamaTsuzura.Client.Api
     , buildRenameFolderRequest
     , buildDeleteFolderRequest
     , buildListTemplatesRequest
+    , buildGetTemplateRequest
     , buildCreateTemplateRequest
     , buildUpdateTemplateRequest
     , buildDeleteTemplateRequest
@@ -158,8 +159,9 @@ module TamaTsuzura.Client.Api
     , listFoldersWithStatus
     , renameFolder
     , deleteFolder
-      -- * 文書テンプレート REST API クライアント操作 (M66 Phase 3)
+      -- * 文書テンプレート REST API クライアント操作 (M66 Phase 3 / M80 RF-API-05)
     , listTemplates
+    , getTemplate
     , createTemplate
     , updateTemplate
     , deleteTemplate
@@ -203,6 +205,7 @@ import           TamaTsuzura.Common.Api
     , BootstrapSection
     , CreateDocumentRequest
     , DeleteFolderRequest
+    , DeleteTagRequest(..)
     , DocumentBatchRequest
     , DocumentBatchResponse
     , DocumentListQuery(..)
@@ -246,6 +249,7 @@ import           TamaTsuzura.Common.Auth
     , RevokeSessionsResponse
     , SessionId
     , StorageUsageResponse
+    , TrashRetentionResponse
     , UpdateProfileRequest
     , UpdateTrashRetentionRequest
     , UserId
@@ -705,8 +709,8 @@ buildDocumentListQueryString query =
                 []          -> []
                 [singleTag] -> [("tag", toText singleTag)]
                 tags ->
-                    ("tags", Txt.intercalate "," (map toText tags))
-                        : [ ("tag_mode", toText mode) | mode /= defaultTagFilterMode ]
+                    map (\ tg -> ("tag", toText tg)) tags
+                        <> [ ("tag_mode", toText mode) | mode /= defaultTagFilterMode ]
 
     folderPairs :: [(Text, Text)]
     folderPairs = case query.folderFilter of
@@ -770,25 +774,25 @@ buildLogoutRequest base csrf = HttpRequest
     , body    = Nothing
     }
 
--- | @GET /api/auth/me@ のリクエストを構築する。
+-- | @GET /api/me@ のリクエストを構築する。
 buildGetCurrentUserRequest :: ApiBaseUrl -> HttpRequest
 buildGetCurrentUserRequest base = HttpRequest
     { method  = MethodGet
-    , url     = endpointUrl base "/api/auth/me"
+    , url     = endpointUrl base "/api/me"
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
 
--- | @PUT /api/auth/profile@ のリクエストを CSRF ヘッダ付きで構築する。
+-- | @PUT /api/me/profile@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpdateProfileRequest :: ApiBaseUrl -> CsrfToken -> UpdateProfileRequest -> HttpRequest
 buildUpdateProfileRequest base csrf req = HttpRequest
     { method  = MethodPut
-    , url     = endpointUrl base "/api/auth/profile"
+    , url     = endpointUrl base "/api/me/profile"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
     }
 
--- | @PUT /api/auth/password@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
+-- | @PUT /api/me/password@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildChangePasswordRequest ::
        ApiBaseUrl
     -> CsrfToken
@@ -798,7 +802,7 @@ buildChangePasswordRequest base csrf req = do
     _ <- validateChangePasswordRequest req
     Right HttpRequest
         { method  = MethodPut
-        , url     = endpointUrl base "/api/auth/password"
+        , url     = endpointUrl base "/api/me/password"
         , headers = withCsrfHeader csrf jsonBodyHeaders
         , body    = Just (encodeJsonBody req)
         }
@@ -839,25 +843,25 @@ buildRevokeAllSessionsRequest base csrf = HttpRequest
     , body    = Nothing
     }
 
--- | @DELETE /api/auth/account@ のリクエストを CSRF ヘッダ付きで構築する。
+-- | @POST /api/me/delete@ のリクエストを CSRF ヘッダ付きで構築する。
 buildDeleteAccountRequest :: ApiBaseUrl -> CsrfToken -> DeleteAccountRequest -> HttpRequest
 buildDeleteAccountRequest base csrf req = HttpRequest
-    { method  = MethodDelete
-    , url     = endpointUrl base "/api/auth/account"
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/me/delete"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
     }
 
--- | @GET /api/auth/storage-usage@ のリクエストを構築する。
+-- | @GET /api/me/storage-usage@ のリクエストを構築する。
 buildGetStorageUsageRequest :: ApiBaseUrl -> HttpRequest
 buildGetStorageUsageRequest base = HttpRequest
     { method  = MethodGet
-    , url     = endpointUrl base "/api/auth/storage-usage"
+    , url     = endpointUrl base "/api/me/storage-usage"
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
 
--- | @PUT /api/auth/trash-retention@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
+-- | @PUT /api/me/trash-retention@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildUpdateTrashRetentionRequest ::
        ApiBaseUrl
     -> CsrfToken
@@ -867,21 +871,21 @@ buildUpdateTrashRetentionRequest base csrf req = do
     _ <- validateUpdateTrashRetentionRequest req
     Right HttpRequest
         { method  = MethodPut
-        , url     = endpointUrl base "/api/auth/trash-retention"
+        , url     = endpointUrl base "/api/me/trash-retention"
         , headers = withCsrfHeader csrf jsonBodyHeaders
         , body    = Just (encodeJsonBody req)
         }
 
--- | @GET /api/auth/preferences@ のリクエストを構築する。
+-- | @GET /api/me/preferences@ のリクエストを構築する。
 buildGetUserPreferencesRequest :: ApiBaseUrl -> HttpRequest
 buildGetUserPreferencesRequest base = HttpRequest
     { method  = MethodGet
-    , url     = endpointUrl base "/api/auth/preferences"
+    , url     = endpointUrl base "/api/me/preferences"
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
 
--- | @PUT /api/auth/preferences@ のリクエストを CSRF ヘッダ付きで構築する。
+-- | @PUT /api/me/preferences@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpdateUserPreferencesRequest ::
        ApiBaseUrl
     -> CsrfToken
@@ -889,21 +893,21 @@ buildUpdateUserPreferencesRequest ::
     -> HttpRequest
 buildUpdateUserPreferencesRequest base csrf req = HttpRequest
     { method  = MethodPut
-    , url     = endpointUrl base "/api/auth/preferences"
+    , url     = endpointUrl base "/api/me/preferences"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
     }
 
--- | @GET /api/auth/preferences/cursors@ のリクエストを構築する。
+-- | @GET /api/me/cursors@ のリクエストを構築する。
 buildListUserCursorPositionsRequest :: ApiBaseUrl -> HttpRequest
 buildListUserCursorPositionsRequest base = HttpRequest
     { method  = MethodGet
-    , url     = endpointUrl base "/api/auth/preferences/cursors"
+    , url     = endpointUrl base "/api/me/cursors"
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
 
--- | @PUT /api/auth/preferences/cursors@ のリクエストを CSRF ヘッダ付きで構築する。
+-- | @PUT /api/me/cursors@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpsertUserCursorPositionsRequest ::
        ApiBaseUrl
     -> CsrfToken
@@ -911,7 +915,7 @@ buildUpsertUserCursorPositionsRequest ::
     -> HttpRequest
 buildUpsertUserCursorPositionsRequest base csrf req = HttpRequest
     { method  = MethodPut
-    , url     = endpointUrl base "/api/auth/preferences/cursors"
+    , url     = endpointUrl base "/api/me/cursors"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
     }
@@ -1120,34 +1124,16 @@ buildRenameTagRequest base csrf rawReq = do
         , body    = Just (encodeJsonBody validated)
         }
 
--- | @DELETE /api/tags/{tag}@ (タグ一括削除) のリクエストを CSRF ヘッダ付きで構築する (M66)。
--- Apache CGI 環境でパス中の @%2F@ / @%5C@ が遮断されることや、ブラウザ @fetch@ の WHATWG URL
--- 正規化で @"."@ / @".."@ セグメントが潰れるのを防ぐため、該当タグ名はクエリ形式
--- (@DELETE /api/tags?tag=...@) を自動選択する。
+-- | @POST /api/tags/delete@ (タグ一括削除) のリクエストを CSRF ヘッダ・JSON ボディ付きで構築する (M66 / M80 RF-API-05)。
+-- @POST /api/folders/delete@ と対称な JSON ボディ指定とすることで、@/@・@\\@・@.@・@..@ を含む
+-- タグ名も Apache CGI 環境で安全に削除できる。
 buildDeleteTagRequest :: ApiBaseUrl -> CsrfToken -> Tag -> HttpRequest
-buildDeleteTagRequest base csrf targetTag =
-    let rawTagTxt :: Text
-        rawTagTxt = toText targetTag
-
-        encoded :: Text
-        encoded = percentEncodeQueryComponent rawTagTxt
-
-        needsQueryFallback :: Bool
-        needsQueryFallback =
-            rawTagTxt == "."
-                || rawTagTxt == ".."
-                || Txt.any (\ c -> c == '/' || c == '\\') rawTagTxt
-
-        pathSuffix :: Text
-        pathSuffix
-            | needsQueryFallback = "/api/tags?tag=" <> encoded
-            | otherwise          = "/api/tags/" <> encoded
-    in  HttpRequest
-            { method  = MethodDelete
-            , url     = endpointUrl base pathSuffix
-            , headers = withCsrfHeader csrf acceptJsonHeaders
-            , body    = Nothing
-            }
+buildDeleteTagRequest base csrf targetTag = HttpRequest
+    { method  = MethodPost
+    , url     = endpointUrl base "/api/tags/delete"
+    , headers = withCsrfHeader csrf jsonBodyHeaders
+    , body    = Just (encodeJsonBody DeleteTagRequest { tag = targetTag })
+    }
 
 -- | @GET /api/folders@ (稼働中文書対象) のリクエストを構築する。
 buildListFoldersRequest :: ApiBaseUrl -> HttpRequest
@@ -1210,10 +1196,10 @@ buildGetDocumentShareRequest base docId = HttpRequest
     , body    = Nothing
     }
 
--- | @POST /api/documents/{id}/share@ (公開共有リンク作成・更新・トークン再発行) のリクエストを構築する (M71 Phase 3)。
+-- | @PUT /api/documents/{id}/share@ (公開共有リンク作成・更新・トークン再発行) のリクエストを構築する (M71 Phase 3 / M80 RF-API-05)。
 buildUpsertDocumentShareRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> UpsertDocumentShareRequest -> HttpRequest
 buildUpsertDocumentShareRequest base csrf docId req = HttpRequest
-    { method  = MethodPost
+    { method  = MethodPut
     , url     = documentEndpointUrl base docId "/share"
     , headers = withCsrfHeader csrf jsonBodyHeaders
     , body    = Just (encodeJsonBody req)
@@ -1251,6 +1237,15 @@ buildListTemplatesRequest :: ApiBaseUrl -> HttpRequest
 buildListTemplatesRequest base = HttpRequest
     { method  = MethodGet
     , url     = endpointUrl base "/api/templates"
+    , headers = acceptJsonHeaders
+    , body    = Nothing
+    }
+
+-- | @GET /api/templates/{id}@ (単一文書テンプレート取得) のリクエストを構築する (M80 RF-API-05)。
+buildGetTemplateRequest :: ApiBaseUrl -> TemplateId -> HttpRequest
+buildGetTemplateRequest base tplId = HttpRequest
+    { method  = MethodGet
+    , url     = endpointUrl base ("/api/templates/" <> toText tplId)
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
@@ -1443,8 +1438,11 @@ buildRestoreRevisionRequest base csrf docId revNo req = HttpRequest
 -- | 期待する HTTP ステータスコードの JSON レスポンスを解析する。
 -- 4xx/5xx の場合は構造化 'ApiError' としてのデコードを優先し、非 JSON 応答は 'ClientHttpError' へフォールバックする。
 parseJsonResponse :: FromJSON a => Int -> HttpResponse -> Either ApiClientError a
-parseJsonResponse expectedStatus res
-    | res.statusCode == expectedStatus =
+parseJsonResponse expectedStatus = parseJsonResponseStatuses [expectedStatus]
+
+parseJsonResponseStatuses :: FromJSON a => [Int] -> HttpResponse -> Either ApiClientError a
+parseJsonResponseStatuses expectedStatuses res
+    | res.statusCode `elem` expectedStatuses =
         case Aeson.eitherDecodeStrict' res.body of
             Left errMsg -> Left (ClientDecodeError (Txt.pack errMsg))
             Right val   -> Right val
@@ -1489,17 +1487,17 @@ logoutUser :: ApiClient -> CsrfToken -> IO (Either ApiClientError ())
 logoutUser client csrf =
     executeRequest client (buildLogoutRequest client.baseUrl csrf) parseNoContentResponse
 
--- | 現在の認証セッション情報 (@GET /api/auth/me@) を取得する。
+-- | 現在の認証セッション情報 (@GET /api/me@) を取得する。
 getCurrentUser :: ApiClient -> IO (Either ApiClientError AuthSessionResponse)
 getCurrentUser client =
     executeRequest client (buildGetCurrentUserRequest client.baseUrl) (parseJsonResponse 200)
 
--- | 表示名プロフィール更新 (@PUT /api/auth/profile@) を実行する。
+-- | 表示名プロフィール更新 (@PUT /api/me/profile@) を実行する。
 updateUserProfile :: ApiClient -> CsrfToken -> UpdateProfileRequest -> IO (Either ApiClientError UserProfile)
 updateUserProfile client csrf req =
     executeRequest client (buildUpdateProfileRequest client.baseUrl csrf req) (parseJsonResponse 200)
 
--- | パスワード変更と他端末セッション失効 (@PUT /api/auth/password@) を実行する。
+-- | パスワード変更と他端末セッション失効 (@PUT /api/me/password@) を実行する。
 changeUserPassword :: ApiClient -> CsrfToken -> ChangePasswordRequest -> IO (Either ApiClientError AuthSessionResponse)
 changeUserPassword client csrf req =
     case buildChangePasswordRequest client.baseUrl csrf req of
@@ -1511,7 +1509,7 @@ fetchActiveSessions :: ApiClient -> IO (Either ApiClientError ActiveSessionListR
 fetchActiveSessions client =
     executeRequest client (buildListActiveSessionsRequest client.baseUrl) (parseJsonResponse 200)
 
--- | 指定セッションを個別失効 (@DELETE /api/auth/sessions/{sessionId}@) する。
+-- | 指定セッションを個別失効 (@DELETE /api/auth/sessions/{session_id}@) する。
 revokeSessionById :: ApiClient -> CsrfToken -> SessionId -> IO (Either ApiClientError ())
 revokeSessionById client csrf sid =
     executeRequest client (buildRevokeSessionByIdRequest client.baseUrl csrf sid) parseNoContentResponse
@@ -1526,33 +1524,33 @@ revokeAllSessions :: ApiClient -> CsrfToken -> IO (Either ApiClientError RevokeS
 revokeAllSessions client csrf =
     executeRequest client (buildRevokeAllSessionsRequest client.baseUrl csrf) (parseJsonResponse 200)
 
--- | パスワード再認証付きでセルフサービスアカウント削除 (@DELETE /api/auth/account@) を実行する。
+-- | パスワード再認証付きでセルフサービスアカウント削除 (@POST /api/me/delete@) を実行する。
 deleteAccount :: ApiClient -> CsrfToken -> DeleteAccountRequest -> IO (Either ApiClientError ())
 deleteAccount client csrf req =
     executeRequest client (buildDeleteAccountRequest client.baseUrl csrf req) parseNoContentResponse
 
--- | ストレージ使用量・クォータ・ゴミ箱保持期間設定 (@GET /api/auth/storage-usage@) を取得する。
+-- | ストレージ使用量・クォータ・ゴミ箱保持期間設定 (@GET /api/me/storage-usage@) を取得する。
 fetchStorageUsage :: ApiClient -> IO (Either ApiClientError StorageUsageResponse)
 fetchStorageUsage client =
     executeRequest client (buildGetStorageUsageRequest client.baseUrl) (parseJsonResponse 200)
 
--- | ゴミ箱自動期限削除の保持期間 (@PUT /api/auth/trash-retention@) を更新する。
+-- | ゴミ箱自動期限削除の保持期間 (@PUT /api/me/trash-retention@) を更新する。
 updateTrashRetention ::
        ApiClient
     -> CsrfToken
     -> UpdateTrashRetentionRequest
-    -> IO (Either ApiClientError StorageUsageResponse)
+    -> IO (Either ApiClientError TrashRetentionResponse)
 updateTrashRetention client csrf req =
     case buildUpdateTrashRetentionRequest client.baseUrl csrf req of
         Left vErr     -> pure (Left (ClientValidationError vErr))
         Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
 
--- | サーバ同期済みユーザー設定 (@GET /api/auth/preferences@) を取得する。
+-- | サーバ同期済みユーザー設定 (@GET /api/me/preferences@) を取得する。
 fetchUserPreferences :: ApiClient -> IO (Either ApiClientError UserPreferencesResponse)
 fetchUserPreferences client =
     executeRequest client (buildGetUserPreferencesRequest client.baseUrl) (parseJsonResponse 200)
 
--- | ユーザー設定を楽観ロック付きでサーバへ保存 (@PUT /api/auth/preferences@) する。
+-- | ユーザー設定を楽観ロック付きでサーバへ保存 (@PUT /api/me/preferences@) する。
 updateUserPreferences ::
        ApiClient
     -> CsrfToken
@@ -1561,12 +1559,12 @@ updateUserPreferences ::
 updateUserPreferences client csrf req =
     executeRequest client (buildUpdateUserPreferencesRequest client.baseUrl csrf req) (parseJsonResponse 200)
 
--- | サーバ同期済みカーソル位置一覧 (@GET /api/auth/preferences/cursors@) を取得する。
+-- | サーバ同期済みカーソル位置一覧 (@GET /api/me/cursors@) を取得する。
 fetchUserCursorPositions :: ApiClient -> IO (Either ApiClientError CursorPositionsResponse)
 fetchUserCursorPositions client =
     executeRequest client (buildListUserCursorPositionsRequest client.baseUrl) (parseJsonResponse 200)
 
--- | 文書別カーソル位置バッチを LWW 方式でサーバへ保存 (@PUT /api/auth/preferences/cursors@) する。
+-- | 文書別カーソル位置バッチを LWW 方式でサーバへ保存 (@PUT /api/me/cursors@) する。
 upsertUserCursorPositions ::
        ApiClient
     -> CsrfToken
@@ -1595,6 +1593,7 @@ createDocument :: ApiClient -> CsrfToken -> CreateDocumentRequest -> IO (Either 
 createDocument client csrf = createDocumentWithIdempotencyKey client csrf Nothing
 
 -- | 任意の冪等キー (@Idempotency-Key@) を付与して新規文書を作成 (@POST /api/documents@) する。
+-- 初回作成時の @201 Created@ と同一冪等キー再送時の @200 OK@ の双方を成功応答として受理する (M80 RF-API-05)。
 createDocumentWithIdempotencyKey ::
        ApiClient
     -> CsrfToken
@@ -1604,7 +1603,7 @@ createDocumentWithIdempotencyKey ::
 createDocumentWithIdempotencyKey client csrf mIdempotencyKey req =
     case buildCreateDocumentRequestWithKey client.baseUrl csrf mIdempotencyKey req of
         Left vErr     -> pure (Left (ClientValidationError vErr))
-        Right httpReq -> executeRequest client httpReq (parseJsonResponse 201)
+        Right httpReq -> executeRequest client httpReq (parseJsonResponseStatuses [201, 200])
 
 -- | 単一文書 (@GET /api/documents/{id}@) を取得する。
 getDocument :: ApiClient -> DocumentId -> IO (Either ApiClientError Document)
@@ -1688,7 +1687,7 @@ renameTag client csrf req =
         Left vErr     -> pure (Left (ClientValidationError vErr))
         Right httpReq -> executeRequest client httpReq (parseJsonResponse 200)
 
--- | タグを全文書から一括削除 (@DELETE /api/tags/{tag}@ または @DELETE /api/tags?tag=...@) する (M66)。
+-- | タグを全文書から一括削除 (@POST /api/tags/delete@) する (M66 / M80 RF-API-05)。
 deleteTag ::
        ApiClient
     -> CsrfToken
@@ -1744,6 +1743,15 @@ listTemplates client =
     executeRequest
         client
         (buildListTemplatesRequest client.baseUrl)
+        (parseJsonResponse 200)
+
+-- | 単一文書テンプレート (@GET /api/templates/{id}@) を取得する (M80 RF-API-05)。
+-- 'ApiClient' に 'EtagCache' と 'expectedUserId' が設定されている場合は @If-None-Match@ / @304 Not Modified@ に対応する。
+getTemplate :: ApiClient -> TemplateId -> IO (Either ApiClientError DocumentTemplate)
+getTemplate client tplId =
+    executeRequest
+        client
+        (buildGetTemplateRequest client.baseUrl tplId)
         (parseJsonResponse 200)
 
 -- | 文書テンプレートを新規登録 (@POST /api/templates@) する (M66 Phase 3)。
@@ -1891,7 +1899,7 @@ getDocumentShare ::
 getDocumentShare client docId =
     executeRequest client (buildGetDocumentShareRequest client.baseUrl docId) (parseJsonResponse 200)
 
--- | 文書の公開共有リンクを作成・更新・再発行 (@POST /api/documents/{id}/share@) する (M71 Phase 3)。
+-- | 文書の公開共有リンクを作成・更新・再発行 (@PUT /api/documents/{id}/share@) する (M71 Phase 3 / M80 RF-API-05)。
 upsertDocumentShare ::
        ApiClient
     -> CsrfToken

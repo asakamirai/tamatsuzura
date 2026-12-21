@@ -27,15 +27,22 @@ module TamaTsuzura.Server.Storage.Trash
     , readStorageUsageSummaryInTx
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
+    , updateUserTrashRetentionResult
+    , updateUserTrashRetentionResultAt
     ) where
 
-import           Control.Monad                          (foldM, forM_, unless, void, when)
+import           Control.Monad                          (foldM, forM_, unless, when)
 import           Control.Monad.Error.Class              (catchError)
 import           Data.Int                               (Int64)
 import           Data.Text                              (Text)
 import           Data.Time.Clock                        (UTCTime, addUTCTime, getCurrentTime)
 import           Database.SQLite.Simple                 (FromRow(..), Only(..), field)
-import           TamaTsuzura.Common.Auth                (StorageUsageResponse(..), UserId, validateTrashRetentionDays)
+import           TamaTsuzura.Common.Auth
+    ( StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
+    , UserId
+    , validateTrashRetentionDays
+    )
 import           TamaTsuzura.Common.Document            (Document(..), DocumentId)
 import           TamaTsuzura.Common.Quantity
     ( TrashRetentionDays
@@ -353,7 +360,7 @@ getUserStorageUsageSummaryAt handle ownerId now = do
         Left err -> pure (Left err)
         Right _  -> runReadTx handle (readStorageUsageSummaryInTx handle.quotas ownerId)
 
--- | 指定ユーザーのゴミ箱自動期限削除の保持日数を更新し、最新の使用量サマリを返す。
+-- | 指定ユーザーのゴミ箱自動期限削除の保持日数を更新し、最新の使用量サマリを返す (旧互換・管理用)。
 updateUserTrashRetention ::
        StorageHandle
     -> UserId
@@ -363,7 +370,7 @@ updateUserTrashRetention handle ownerId mRetentionDays = do
     now <- getCurrentTime
     updateUserTrashRetentionAt handle ownerId mRetentionDays now
 
--- | 明示的な現在時刻基準で指定ユーザーのゴミ箱自動期限削除設定を更新し、最新の使用量サマリを返す。
+-- | 明示的な現在時刻基準で指定ユーザーのゴミ箱自動期限削除設定を更新し、最新の使用量サマリを返す (旧互換・決定論テスト用)。
 updateUserTrashRetentionAt ::
        StorageHandle
     -> UserId
@@ -372,18 +379,53 @@ updateUserTrashRetentionAt ::
     -> IO (Either StorageError StorageUsageResponse)
 updateUserTrashRetentionAt handle ownerId validRetention now =
     runImmediateTx handle $ do
-        exists <- ownerExistsInTx ownerId
-        unless exists $
-            txThrowError (UserNotFound ownerId)
-        txExecute
-            "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
-            ( fmap trashRetentionDaysValue validRetention
-            , utcTimeToUnixMicros (truncateToMicros now)
-            , toText ownerId
-            )
-        forM_ validRetention $ \ days ->
-            void (purgeExpiredTrashForUserWithDaysInTx ownerId days now)
+        _ <- updateUserTrashRetentionInTx ownerId validRetention now
         readStorageUsageSummaryInTx handle.quotas ownerId
+
+-- | 指定ユーザーのゴミ箱自動期限削除の保持日数を更新し、更新後の設定値と即時削除件数を返す (M80 RF-API-05)。
+updateUserTrashRetentionResult ::
+       StorageHandle
+    -> UserId
+    -> Maybe TrashRetentionDays
+    -> IO (Either StorageError TrashRetentionResponse)
+updateUserTrashRetentionResult handle ownerId mRetentionDays = do
+    now <- getCurrentTime
+    updateUserTrashRetentionResultAt handle ownerId mRetentionDays now
+
+-- | 明示的な現在時刻基準で指定ユーザーのゴミ箱自動期限削除設定を更新し、
+-- 更新後の設定値と即時削除件数 ('TrashRetentionResponse') を返す (決定論テスト対応)。
+updateUserTrashRetentionResultAt ::
+       StorageHandle
+    -> UserId
+    -> Maybe TrashRetentionDays
+    -> UTCTime
+    -> IO (Either StorageError TrashRetentionResponse)
+updateUserTrashRetentionResultAt handle ownerId validRetention now =
+    runImmediateTx handle $ do
+        purged <- updateUserTrashRetentionInTx ownerId validRetention now
+        pure TrashRetentionResponse
+            { trashRetentionDays = validRetention
+            , purgedCount        = clampNonNegativeInt purged
+            }
+
+updateUserTrashRetentionInTx ::
+       UserId
+    -> Maybe TrashRetentionDays
+    -> UTCTime
+    -> StorageTx 'ReadWrite Int
+updateUserTrashRetentionInTx ownerId validRetention now = do
+    exists <- ownerExistsInTx ownerId
+    unless exists $
+        txThrowError (UserNotFound ownerId)
+    txExecute
+        "UPDATE users SET trash_retention_days = ?, updated_at = ? WHERE id = ?"
+        ( fmap trashRetentionDaysValue validRetention
+        , utcTimeToUnixMicros (truncateToMicros now)
+        , toText ownerId
+        )
+    case validRetention of
+        Nothing   -> pure 0
+        Just days -> purgeExpiredTrashForUserWithDaysInTx ownerId days now
 
 readStorageUsageSummaryInTx :: UserStorageQuotas -> UserId -> StorageTx m StorageUsageResponse
 readStorageUsageSummaryInTx quotas ownerId = do

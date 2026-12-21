@@ -37,7 +37,7 @@ import           TamaTsuzura.Server.Storage        (StorageRunner)
 import qualified TamaTsuzura.Server.Storage        as Storage
 import           TamaTsuzura.Server.Storage.Auth   (AuthenticatedSession(..))
 
--- | @/api/auth/preferences@ 系エンドポイントの Servant サーバー定義。
+-- | 旧 @/api/auth/preferences@ 系過渡期エイリアスの Servant サーバー定義。
 authPreferencesHandlers :: StorageRunner -> Server AuthPreferencesApi
 authPreferencesHandlers storageRunner =
     handleGetUserPreferences storageRunner
@@ -45,7 +45,7 @@ authPreferencesHandlers storageRunner =
         :<|> handleListUserCursorPositions storageRunner
         :<|> handleUpsertUserCursorPositions storageRunner
 
--- | @GET /api/auth/preferences@ — ユーザー同期設定を取得する (ETag / 304 対応)。
+-- | @GET /api/me/preferences@ (過渡期エイリアス @GET /api/auth/preferences@) — ユーザー同期設定を取得する (ETag / 304 対応)。
 handleGetUserPreferences ::
        StorageRunner
     -> SessionAuthContext
@@ -55,7 +55,7 @@ handleGetUserPreferences storageRunner authCtx mIfNoneMatch = do
     res <- runStorage storageRunner (`Storage.getUserPreferences` authCtx.authenticated.user.id)
     respondWithETag mIfNoneMatch (computePreferencesETag res) res
 
--- | @PUT /api/auth/preferences@ — 検証済みの正規化 JSON を再利用して保存する (二重エンコード回避)。
+-- | @PUT /api/me/preferences@ (過渡期エイリアス @PUT /api/auth/preferences@) — 検証済みの正規化 JSON を再利用して保存する (二重エンコード回避)。
 handleUpsertUserPreferences ::
        StorageRunner
     -> CsrfVerifiedSession
@@ -70,7 +70,7 @@ handleUpsertUserPreferences storageRunner csrfSession rawReq = do
             validReq
             canonicalText
 
--- | @GET /api/auth/preferences/cursors@ — 文書別カーソル位置一覧を取得する。
+-- | @GET /api/me/cursors@ (過渡期エイリアス @GET /api/auth/preferences/cursors@) — 文書別カーソル位置一覧を取得する。
 handleListUserCursorPositions ::
        StorageRunner
     -> SessionAuthContext
@@ -78,7 +78,7 @@ handleListUserCursorPositions ::
 handleListUserCursorPositions storageRunner authCtx =
     runStorage storageRunner (`Storage.listUserCursorPositions` authCtx.authenticated.user.id)
 
--- | @PUT /api/auth/preferences/cursors@ — 文書別カーソル位置バッチを LWW 更新する。
+-- | @PUT /api/me/cursors@ (過渡期エイリアス @PUT /api/auth/preferences/cursors@) — 文書別カーソル位置バッチを LWW 更新する。
 handleUpsertUserCursorPositions ::
        StorageRunner
     -> CsrfVerifiedSession

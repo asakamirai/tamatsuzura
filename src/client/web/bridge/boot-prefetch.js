@@ -1,5 +1,5 @@
 // TamaTsuzura Wasm-Parallel Boot Prefetch Controller (M73 Phase 2)
-// Starts same-origin, cache:"no-store" GET /api/auth/me (and GET /api/documents/<id> when applicable)
+// Starts same-origin, cache:"no-store" GET /api/me (and GET /api/documents/<id> when applicable)
 // in parallel with Wasm download/instantiation, preserving X-TamaTsuzura-User-Id and enforcing
 // one-shot consumption with immediate discard on 401, user mismatch, or stale session.
 
@@ -147,7 +147,7 @@ export function resolveBootPrefetchTarget({
     return { skipReason: "public-share" };
   }
 
-  const authUrl = `${apiBasePath}/api/auth/me`;
+  const authUrl = `${apiBasePath}/api/me`;
 
   if (relPath === "" || relPath === "/" || relPath === "/index.html") {
     let docUrl = null;

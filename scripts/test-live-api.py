@@ -678,15 +678,15 @@ def run_suite(ctx: SuiteContext) -> int:
             return 1
     else:
         # Standard open-registration mode: register Alice and Bob
-        def test_register_and_auth_me() -> str:
+        def test_register_and_me() -> str:
             reg_a = register_user(ctx, alice, alice_username, alice_password, "API Test Alice")
             expect(reg_a["user"]["username"] == alice_username, "registered username mismatch")
 
-            me_resp = alice.request("GET", "/api/auth/me")
-            expect_status(me_resp, 200, "GET /api/auth/me")
+            me_resp = alice.request("GET", "/api/me")
+            expect_status(me_resp, 200, "GET /api/me")
             me_data = me_resp.json()
-            expect(me_data["user"]["username"] == alice_username, "/api/auth/me username mismatch")
-            expect(me_data["csrf_token"] == alice.csrf_token, "/api/auth/me csrf_token mismatch")
+            expect(me_data["user"]["username"] == alice_username, "/api/me username mismatch")
+            expect(me_data["csrf_token"] == alice.csrf_token, "/api/me csrf_token mismatch")
             expect(
                 me_resp.headers.get("x-tamatsuzura-user-id") == me_data["user"]["id"],
                 f"X-TamaTsuzura-User-Id header mismatch: {me_resp.headers.get('x-tamatsuzura-user-id')!r} vs {me_data['user']['id']!r}",
@@ -704,7 +704,7 @@ def run_suite(ctx: SuiteContext) -> int:
             register_user(ctx, bob, bob_username, bob_password, None)
             return f"alice=@{alice_username}, bob=@{bob_username}"
 
-        if not run_step(ctx, "User registration, Cookie flags, /api/auth/me & bad login 401 (MT-1/MT-2)", test_register_and_auth_me):
+        if not run_step(ctx, "User registration, Cookie flags, /api/me & bad login 401 (MT-1/MT-2)", test_register_and_me):
             return 1
 
     # 3. CSRF protection, CRUD, idempotency, search/filter, trash lifecycle & owner isolation (MT-2, MT-4, MT-20)
@@ -786,7 +786,7 @@ def _run_authenticated_steps(
             ctx.existing_user_created_doc_ids.append(doc_id)
         expect(doc["revision"] == 1, f"expected initial revision 1, got {doc['revision']}")
 
-        # Replay with identical Idempotency-Key must not duplicate
+        # Replay with identical Idempotency-Key must return 200 OK without duplicating
         c2 = alice.request(
             "POST",
             "/api/documents",
@@ -794,7 +794,7 @@ def _run_authenticated_steps(
             include_csrf=True,
             headers={"Idempotency-Key": idem_key},
         )
-        expect(c2.status in (200, 201), f"idempotent replay expected 200/201, got {c2.status}")
+        expect_status(c2, 200, "POST /api/documents idempotent replay")
         expect(c2.json()["id"] == doc_id, "idempotent replay created a duplicate document")
 
         # Owner isolation (only when Bob was registered)
@@ -812,11 +812,21 @@ def _run_authenticated_steps(
 
         tags_resp = alice.request("GET", "/api/tags")
         expect_status(tags_resp, 200, "GET /api/tags")
-        expect("e2e" in tags_resp.json().get("tags", []), "tag 'e2e' missing from /api/tags")
+        tag_data = tags_resp.json()
+        expect("tags" not in tag_data, f"redundant 'tags' key must not exist in /api/tags: {tag_data}")
+        expect(
+            "e2e" in [e["tag"] for e in tag_data.get("tag_counts", [])],
+            f"tag 'e2e' missing from /api/tags tag_counts: {tag_data}",
+        )
 
         folders_resp = alice.request("GET", "/api/folders")
         expect_status(folders_resp, 200, "GET /api/folders")
-        expect("live/api" in folders_resp.json().get("folders", []), "folder 'live/api' missing from /api/folders")
+        folder_data = folders_resp.json()
+        expect("folders" not in folder_data, f"redundant 'folders' key must not exist in /api/folders: {folder_data}")
+        expect(
+            "live/api" in [e["folder"] for e in folder_data.get("folder_counts", [])],
+            f"folder 'live/api' missing from /api/folders folder_counts: {folder_data}",
+        )
 
         # Active doc cannot be permanently deleted directly (409)
         perm_active = alice.request("DELETE", f"/api/documents/{doc_id}/permanent", include_csrf=True)
@@ -1145,6 +1155,7 @@ def _run_authenticated_steps(
             f_active = alice.request("GET", "/api/folders?status=active")
             expect_status(f_active, 200, "GET /api/folders?status=active")
             fa = f_active.json()
+            expect("folders" not in fa, f"redundant 'folders' key must not exist in /api/folders?status=active: {fa}")
             fa_counts = {e["folder"]: e["count"] for e in fa.get("folder_counts", [])}
             expect(fa_counts.get(folder_a) == 1, f"expected active count 1 for {folder_a}, got {fa_counts}")
             expect(folder_b not in fa_counts, f"trashed folder {folder_b} must not appear in active folders")
@@ -1152,7 +1163,9 @@ def _run_authenticated_steps(
 
             f_trashed = alice.request("GET", "/api/folders?status=trashed")
             expect_status(f_trashed, 200, "GET /api/folders?status=trashed")
-            ft_counts = {e["folder"]: e["count"] for e in f_trashed.json().get("folder_counts", [])}
+            ft = f_trashed.json()
+            expect("folders" not in ft, f"redundant 'folders' key must not exist in /api/folders?status=trashed: {ft}")
+            ft_counts = {e["folder"]: e["count"] for e in ft.get("folder_counts", [])}
             expect(ft_counts.get(folder_b) == 1, f"expected trashed count 1 for {folder_b}, got {ft_counts}")
 
             # Owner isolation on PUT /api/documents/{id}/pin
@@ -1175,39 +1188,39 @@ def _run_authenticated_steps(
     # 4c. M54 User Preferences & Per-Document Cursor Position Sync API (MT-68)
     def test_m54_preferences_and_cursors_sync() -> str:
         anon_prefs = ctx.new_client()
-        expect_status(anon_prefs.request("GET", "/api/auth/preferences"), 401, "unauth GET /api/auth/preferences")
+        expect_status(anon_prefs.request("GET", "/api/me/preferences"), 401, "unauth GET /api/me/preferences")
         expect_status(
-            anon_prefs.request("PUT", "/api/auth/preferences", json_body={"preferences": {}}),
+            anon_prefs.request("PUT", "/api/me/preferences", json_body={"preferences": {}}),
             401,
-            "unauth PUT /api/auth/preferences",
+            "unauth PUT /api/me/preferences",
         )
         expect_status(
-            anon_prefs.request("GET", "/api/auth/preferences/cursors"),
+            anon_prefs.request("GET", "/api/me/cursors"),
             401,
-            "unauth GET /api/auth/preferences/cursors",
+            "unauth GET /api/me/cursors",
         )
         expect_status(
-            anon_prefs.request("PUT", "/api/auth/preferences/cursors", json_body={"cursors": []}),
+            anon_prefs.request("PUT", "/api/me/cursors", json_body={"cursors": []}),
             401,
-            "unauth PUT /api/auth/preferences/cursors",
+            "unauth PUT /api/me/cursors",
         )
 
         # Resolve Alice's user ID to assert X-TamaTsuzura-User-Id header
-        me_resp = alice.request("GET", "/api/auth/me")
-        expect_status(me_resp, 200, "GET /api/auth/me for M54")
+        me_resp = alice.request("GET", "/api/me")
+        expect_status(me_resp, 200, "GET /api/me for M54")
         alice_uid = me_resp.json()["user"]["id"]
 
         # CSRF 403 rejection on PUT endpoints without CSRF header
-        no_csrf_prefs = alice.request("PUT", "/api/auth/preferences", json_body={"preferences": {}}, include_csrf=False)
-        expect_status(no_csrf_prefs, 403, "PUT /api/auth/preferences without CSRF")
+        no_csrf_prefs = alice.request("PUT", "/api/me/preferences", json_body={"preferences": {}}, include_csrf=False)
+        expect_status(no_csrf_prefs, 403, "PUT /api/me/preferences without CSRF")
         no_csrf_cur = alice.request(
-            "PUT", "/api/auth/preferences/cursors", json_body={"cursors": []}, include_csrf=False
+            "PUT", "/api/me/cursors", json_body={"cursors": []}, include_csrf=False
         )
-        expect_status(no_csrf_cur, 403, "PUT /api/auth/preferences/cursors without CSRF")
+        expect_status(no_csrf_cur, 403, "PUT /api/me/cursors without CSRF")
 
-        # Initial GET /api/auth/preferences + security headers
-        get0 = alice.request("GET", "/api/auth/preferences")
-        expect_status(get0, 200, "GET /api/auth/preferences")
+        # Initial GET /api/me/preferences + security headers
+        get0 = alice.request("GET", "/api/me/preferences")
+        expect_status(get0, 200, "GET /api/me/preferences")
         expect(
             get0.headers.get("x-tamatsuzura-user-id") == alice_uid,
             f"missing/mismatched X-TamaTsuzura-User-Id on GET prefs: {get0.headers}",
@@ -1258,11 +1271,11 @@ def _run_authenticated_steps(
             }
             put1 = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": orig_version, "preferences": sample_payload},
                 include_csrf=True,
             )
-            expect_status(put1, 200, "PUT /api/auth/preferences v+1")
+            expect_status(put1, 200, "PUT /api/me/preferences v+1")
             expect(
                 put1.headers.get("x-tamatsuzura-user-id") == alice_uid,
                 f"missing X-TamaTsuzura-User-Id on PUT prefs: {put1.headers}",
@@ -1283,7 +1296,7 @@ def _run_authenticated_steps(
             # Optimistic lock 409 conflict with stale base_version
             put_stale = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": orig_version, "preferences": sample_payload},
                 include_csrf=True,
             )
@@ -1304,7 +1317,7 @@ def _run_authenticated_steps(
             }
             put_med = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_version, "preferences": medium_payload},
                 include_csrf=True,
             )
@@ -1321,7 +1334,7 @@ def _run_authenticated_steps(
             }
             put_big = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_version, "preferences": oversized_payload},
                 include_csrf=True,
             )
@@ -1360,7 +1373,7 @@ def _run_authenticated_steps(
 
             put_cur1 = alice.request(
                 "PUT",
-                "/api/auth/preferences/cursors",
+                "/api/me/cursors",
                 json_body={
                     "cursors": [
                         {
@@ -1379,7 +1392,7 @@ def _run_authenticated_steps(
                 },
                 include_csrf=True,
             )
-            expect_status(put_cur1, 200, "PUT /api/auth/preferences/cursors")
+            expect_status(put_cur1, 200, "PUT /api/me/cursors")
             expect(
                 put_cur1.headers.get("x-tamatsuzura-user-id") == alice_uid,
                 f"missing X-TamaTsuzura-User-Id on PUT cursors: {put_cur1.headers}",
@@ -1397,7 +1410,7 @@ def _run_authenticated_steps(
             # Older timestamp must NOT overwrite newer cursor (LWW)
             put_cur_old = alice.request(
                 "PUT",
-                "/api/auth/preferences/cursors",
+                "/api/me/cursors",
                 json_body={
                     "cursors": [
                         {
@@ -1411,8 +1424,8 @@ def _run_authenticated_steps(
                 include_csrf=True,
             )
             expect_status(put_cur_old, 200, "PUT stale cursor LWW check")
-            get_cur = alice.request("GET", "/api/auth/preferences/cursors")
-            expect_status(get_cur, 200, "GET /api/auth/preferences/cursors")
+            get_cur = alice.request("GET", "/api/me/cursors")
+            expect_status(get_cur, 200, "GET /api/me/cursors")
             expect(
                 get_cur.headers.get("x-tamatsuzura-user-id") == alice_uid,
                 f"missing X-TamaTsuzura-User-Id on GET cursors: {get_cur.headers}",
@@ -1431,7 +1444,7 @@ def _run_authenticated_steps(
             # Newer timestamp updates cursor
             put_cur_new = alice.request(
                 "PUT",
-                "/api/auth/preferences/cursors",
+                "/api/me/cursors",
                 json_body={
                     "cursors": [
                         {
@@ -1445,7 +1458,7 @@ def _run_authenticated_steps(
                 include_csrf=True,
             )
             expect_status(put_cur_new, 200, "PUT newer cursor")
-            get_cur2 = alice.request("GET", "/api/auth/preferences/cursors")
+            get_cur2 = alice.request("GET", "/api/me/cursors")
             expect_status(get_cur2, 200, "GET cursors after newer upsert")
             cur_map2 = {c["document_id"]: c for c in get_cur2.json().get("cursors", [])}
             expect(
@@ -1465,7 +1478,7 @@ def _run_authenticated_steps(
                 "permanent delete cursor doc",
             )
             created_alice_docs.remove(doc_cur_id)
-            get_cur3 = alice.request("GET", "/api/auth/preferences/cursors")
+            get_cur3 = alice.request("GET", "/api/me/cursors")
             expect_status(get_cur3, 200, "GET cursors after permanent delete")
             cur_ids3 = {c["document_id"] for c in get_cur3.json().get("cursors", [])}
             expect(doc_cur_id not in cur_ids3, "permanent delete must cascade delete cursor row")
@@ -1474,7 +1487,7 @@ def _run_authenticated_steps(
         finally:
             if using_existing_account:
                 try:
-                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_resp = alice.request("GET", "/api/me/preferences")
                     cur_ver = cur_resp.json().get("version", latest_version) if cur_resp.status == 200 else latest_version
                     restore_prefs = dict(orig_prefs)
                     if orig_version == 0 and restore_prefs.get("enabled_extensions") == []:
@@ -1485,7 +1498,7 @@ def _run_authenticated_steps(
                         ]
                     alice.request(
                         "PUT",
-                        "/api/auth/preferences",
+                        "/api/me/preferences",
                         json_body={"base_version": cur_ver, "preferences": restore_prefs},
                         include_csrf=True,
                     )
@@ -1504,6 +1517,7 @@ def _run_authenticated_steps(
         run_tag = f"m65-{secrets.token_hex(3)}"
         tag_alpha = f"{run_tag}-alpha"
         tag_beta = f"{run_tag}-beta"
+        tag_comma = f"{run_tag},comma"
         orig_prefs: Dict[str, Any] = {}
         orig_ver = 0
         latest_ver = 0
@@ -1517,7 +1531,7 @@ def _run_authenticated_steps(
                     "body": "# 序章\n\n星降る夜に青い列車が銀河鉄道を走る。\n旅路の記録をここに残す。",
                     "format": "markdown",
                     "folder": f"m65/{run_tag}",
-                    "tags": [tag_alpha, tag_beta],
+                    "tags": [tag_alpha, tag_beta, tag_comma],
                 },
                 include_csrf=True,
             )
@@ -1607,22 +1621,32 @@ def _run_authenticated_steps(
             short_ids = {d["id"] for d in q_short.json().get("documents", [])}
             expect(short_ids == {d1_id, d3_id, d4_id}, f"expected d1,d3,d4 for 1-char search, got {short_ids}")
 
-            # 4. Extended filters: multi-tag AND/OR, untagged, format, pinned
+            # 4. Extended filters: repeatable ?tag=... multi-tag AND/OR (including comma-containing tags), untagged, format, pinned
             q_and = alice.request(
                 "GET",
-                "/api/documents?" + urllib.parse.urlencode({"tags": f"{tag_alpha},{tag_beta}", "tag_mode": "and"}),
+                "/api/documents?" + urllib.parse.urlencode([("tag", tag_alpha), ("tag", tag_beta), ("tag_mode", "and")]),
             )
-            expect_status(q_and, 200, "M65 multi-tag AND")
+            expect_status(q_and, 200, "M65 multi-tag AND (?tag= repeatable)")
             expect({d["id"] for d in q_and.json().get("documents", [])} == {d1_id}, "multi-tag AND must match only doc1")
 
             q_or = alice.request(
                 "GET",
-                "/api/documents?" + urllib.parse.urlencode({"tags": f"{tag_alpha},{tag_beta}", "tag_mode": "or"}),
+                "/api/documents?" + urllib.parse.urlencode([("tag", tag_alpha), ("tag", tag_beta), ("tag_mode", "or")]),
             )
-            expect_status(q_or, 200, "M65 multi-tag OR")
+            expect_status(q_or, 200, "M65 multi-tag OR (?tag= repeatable)")
             expect(
                 {d["id"] for d in q_or.json().get("documents", [])} == {d1_id, d2_id, d3_id},
                 "multi-tag OR must match doc1..doc3",
+            )
+
+            q_comma = alice.request(
+                "GET",
+                "/api/documents?" + urllib.parse.urlencode([("tag", tag_comma), ("tag", tag_alpha), ("tag_mode", "and")]),
+            )
+            expect_status(q_comma, 200, "M65 comma-containing repeatable ?tag=")
+            expect(
+                {d["id"] for d in q_comma.json().get("documents", [])} == {d1_id},
+                "repeatable ?tag= must preserve commas inside tag values",
             )
 
             q_untagged = alice.request(
@@ -1643,7 +1667,7 @@ def _run_authenticated_steps(
             expect({d["id"] for d in q_pinned.json().get("documents", [])} == {d1_id}, "pinned filter must match only doc1")
 
             # 5. Saved searches persistence in M54 user preferences API
-            g_pref = alice.request("GET", "/api/auth/preferences")
+            g_pref = alice.request("GET", "/api/me/preferences")
             expect_status(g_pref, 200, "M65 GET preferences")
             g_pref_data = g_pref.json()
             orig_ver = g_pref_data["version"]
@@ -1668,13 +1692,13 @@ def _run_authenticated_steps(
             next_prefs["saved_searches"] = [saved_entry]
             p_pref = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_ver, "preferences": next_prefs},
                 include_csrf=True,
             )
             expect_status(p_pref, 200, "M65 PUT preferences with saved_searches")
             latest_ver = p_pref.json()["version"]
-            g_pref2 = alice.request("GET", "/api/auth/preferences")
+            g_pref2 = alice.request("GET", "/api/me/preferences")
             expect_status(g_pref2, 200, "M65 GET preferences after saved_searches PUT")
             returned_saved = g_pref2.json().get("preferences", {}).get("saved_searches", [])
             expect(
@@ -1691,18 +1715,18 @@ def _run_authenticated_steps(
                 f"expected full saved_search fields preserved, got {returned_saved}",
             )
 
-            return "FTS5 3+/1-char, exclusion, search_matches, tags AND/OR, untagged/format/pinned, saved_searches ok"
+            return "FTS5 3+/1-char, exclusion, search_matches, repeatable ?tag= (incl. comma) AND/OR, untagged/format/pinned, saved_searches ok"
         finally:
             if latest_ver != orig_ver:
                 try:
-                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_resp = alice.request("GET", "/api/me/preferences")
                     cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
                     restore_prefs = dict(orig_prefs)
                     if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
                         restore_prefs["enabled_extensions"] = ["markdown-formatter", "ruby-tools", "trim-trailing-spaces"]
                     alice.request(
                         "PUT",
-                        "/api/auth/preferences",
+                        "/api/me/preferences",
                         json_body={"base_version": cur_ver, "preferences": restore_prefs},
                         include_csrf=True,
                     )
@@ -1854,10 +1878,12 @@ def _run_authenticated_steps(
             expect_status(f_del_trash, 200, "POST /api/folders/delete trash_documents")
             expect(f_del_trash.json().get("affected_count") == 1, f"expected 1 trashed by folder delete, got {f_del_trash.json()}")
 
-            # 4. Tag counts, tag rename & tag delete (path & slash-tag query fallback)
+            # 4. Tag counts, tag rename & canonical POST /api/tags/delete (including slash tag)
             tags_resp = alice.request("GET", "/api/tags?status=active")
             expect_status(tags_resp, 200, "GET /api/tags?status=active")
-            tag_counts_map = {e["tag"]: e["count"] for e in tags_resp.json().get("tag_counts", [])}
+            tags_json = tags_resp.json()
+            expect("tags" not in tags_json, f"redundant 'tags' key must not exist in /api/tags?status=active: {tags_json}")
+            tag_counts_map = {e["tag"]: e["count"] for e in tags_json.get("tag_counts", [])}
             expect(tag_counts_map.get(tag_added, 0) >= 1, f"expected tag_counts for {tag_added}, got {tag_counts_map}")
             expect(tag_counts_map.get(tag_slash, 0) >= 1, f"expected tag_counts for {tag_slash}, got {tag_counts_map}")
 
@@ -1874,17 +1900,31 @@ def _run_authenticated_steps(
             d1_tags = g_d1_tag.json().get("tags", [])
             expect(tag_renamed in d1_tags and tag_added not in d1_tags, f"unexpected d1 tags after rename: {d1_tags}")
 
-            t_del_path = alice.request("DELETE", f"/api/tags/{urllib.parse.quote(tag_renamed, safe='')}", include_csrf=True)
-            expect_status(t_del_path, 200, "DELETE /api/tags/{tag}")
-            expect(t_del_path.json().get("affected_count", 0) >= 1, f"expected path tag delete affected >= 1, got {t_del_path.json()}")
+            t_del_no_csrf = alice.request(
+                "POST",
+                "/api/tags/delete",
+                json_body={"tag": tag_renamed},
+                include_csrf=False,
+            )
+            expect_status(t_del_no_csrf, 403, "POST /api/tags/delete without CSRF")
 
-            t_del_query = alice.request(
-                "DELETE",
-                "/api/tags?" + urllib.parse.urlencode({"tag": tag_slash}),
+            t_del_plain = alice.request(
+                "POST",
+                "/api/tags/delete",
+                json_body={"tag": tag_renamed},
                 include_csrf=True,
             )
-            expect_status(t_del_query, 200, "DELETE /api/tags?tag=... (slash tag)")
-            expect(t_del_query.json().get("affected_count", 0) >= 1, f"expected slash tag delete affected >= 1, got {t_del_query.json()}")
+            expect_status(t_del_plain, 200, "POST /api/tags/delete")
+            expect(t_del_plain.json().get("affected_count", 0) >= 1, f"expected tag delete affected >= 1, got {t_del_plain.json()}")
+
+            t_del_slash = alice.request(
+                "POST",
+                "/api/tags/delete",
+                json_body={"tag": tag_slash},
+                include_csrf=True,
+            )
+            expect_status(t_del_slash, 200, "POST /api/tags/delete (slash tag)")
+            expect(t_del_slash.json().get("affected_count", 0) >= 1, f"expected slash tag delete affected >= 1, got {t_del_slash.json()}")
 
             # Batch permanent delete (soft delete d1 first since d2 is already trashed)
             sd_d1 = alice.request(
@@ -1941,6 +1981,37 @@ def _run_authenticated_steps(
             listed_ids = [t["id"] for t in tpl_list.json().get("templates", [])]
             expect(tpl_id in listed_ids, f"created template {tpl_id} missing in GET /api/templates")
 
+            # GET /api/templates/{id}: 401 unauth, 200 + ETag/304, 404 unknown & owner isolation (M80 RF-API-05)
+            expect_status(
+                ctx.new_client().request("GET", f"/api/templates/{tpl_id}"),
+                401,
+                "unauthenticated GET /api/templates/{id}",
+            )
+            tpl_get = alice.request("GET", f"/api/templates/{tpl_id}")
+            expect_status(tpl_get, 200, "GET /api/templates/{id}")
+            expect(
+                tpl_get.json().get("id") == tpl_id and tpl_get.json().get("name") == f"M66日報 {run_tag}",
+                f"unexpected GET /api/templates/{{id}} body: {tpl_get.json()}",
+            )
+            tpl_etag = tpl_get.headers.get("etag", "")
+            expect(tpl_etag.startswith('W/"'), f"expected weak ETag on GET /api/templates/{{id}}, got {tpl_etag!r}")
+            expect(
+                "no-store" in tpl_get.headers.get("cache-control", "").lower(),
+                f"GET /api/templates/{{id}} missing Cache-Control: no-store ({tpl_get.headers.get('cache-control')!r})",
+            )
+            expect(
+                bool(tpl_get.headers.get("x-tamatsuzura-user-id", "")),
+                "GET /api/templates/{id} missing X-TamaTsuzura-User-Id",
+            )
+            tpl_304 = alice.request("GET", f"/api/templates/{tpl_id}", headers={"If-None-Match": tpl_etag})
+            expect_status(tpl_304, 304, "GET /api/templates/{id} If-None-Match 304")
+            expect(len(tpl_304.body) == 0, f"expected empty 304 body on template, got {len(tpl_304.body)} bytes")
+            expect_status(
+                alice.request("GET", "/api/templates/nonexistent-tpl-id"),
+                404,
+                "GET /api/templates/{unknown_id} must return 404",
+            )
+
             tpl_upd = alice.request(
                 "PUT",
                 f"/api/templates/{tpl_id}",
@@ -1972,6 +2043,8 @@ def _run_authenticated_steps(
             expect_status(tpl_oversize, 413, "POST /api/templates >64KiB body_template must return 413")
 
             if not using_existing_account:
+                bob_get_tpl = bob.request("GET", f"/api/templates/{tpl_id}")
+                expect_status(bob_get_tpl, 404, "Bob GET Alice template must return 404")
                 bob_upd = bob.request(
                     "PUT",
                     f"/api/templates/{tpl_id}",
@@ -1985,9 +2058,10 @@ def _run_authenticated_steps(
             tpl_del = alice.request("DELETE", f"/api/templates/{tpl_id}", include_csrf=True)
             expect_status(tpl_del, 204, "DELETE /api/templates/{id}")
             created_m66_templates.remove(tpl_id)
+            expect_status(alice.request("GET", f"/api/templates/{tpl_id}"), 404, "GET deleted template must return 404")
             expect_status(alice.request("DELETE", f"/api/templates/{tpl_id}", include_csrf=True), 404, "repeat DELETE template 404")
 
-            return "batch(7 actions), folder rename/delete, tag counts/rename/slash-delete, templates CRUD/413/isolation ok"
+            return "batch(7 actions), folder rename/delete, tag counts/rename/POST-delete, templates GET(ETag/304)/CRUD/413/isolation ok"
         finally:
             for tid in list(created_m66_templates):
                 try:
@@ -2344,8 +2418,8 @@ def _run_authenticated_steps(
 
     # 4.13. M69 User Preferences Extension v2 & Macro/Shortcut Sync API (MT-92..MT-94)
     def test_m69_preferences_sync() -> str:
-        g_pref = alice.request("GET", "/api/auth/preferences")
-        expect_status(g_pref, 200, "M69 GET /api/auth/preferences")
+        g_pref = alice.request("GET", "/api/me/preferences")
+        expect_status(g_pref, 200, "M69 GET /api/me/preferences")
         g_data = g_pref.json()
         orig_ver = g_data["version"]
         latest_ver = orig_ver
@@ -2399,15 +2473,15 @@ def _run_authenticated_steps(
             }
             p_pref = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_ver, "preferences": next_prefs},
                 include_csrf=True,
             )
-            expect_status(p_pref, 200, "M69 PUT /api/auth/preferences")
+            expect_status(p_pref, 200, "M69 PUT /api/me/preferences")
             latest_ver = p_pref.json()["version"]
 
-            g_pref2 = alice.request("GET", "/api/auth/preferences")
-            expect_status(g_pref2, 200, "M69 GET /api/auth/preferences verify")
+            g_pref2 = alice.request("GET", "/api/me/preferences")
+            expect_status(g_pref2, 200, "M69 GET /api/me/preferences verify")
             p2 = g_pref2.json().get("preferences", {})
             expect(
                 p2.get("quick_bar_commands") == next_prefs["quick_bar_commands"],
@@ -2431,7 +2505,7 @@ def _run_authenticated_steps(
         finally:
             if latest_ver != orig_ver:
                 try:
-                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_resp = alice.request("GET", "/api/me/preferences")
                     cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
                     restore_prefs = dict(orig_prefs)
                     if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
@@ -2442,7 +2516,7 @@ def _run_authenticated_steps(
                         ]
                     alice.request(
                         "PUT",
-                        "/api/auth/preferences",
+                        "/api/me/preferences",
                         json_body={"base_version": cur_ver, "preferences": restore_prefs},
                         include_csrf=True,
                     )
@@ -2453,8 +2527,8 @@ def _run_authenticated_steps(
 
     # 4.14. M70 Preferences sync (sepia / high-contrast themes, xlarge font, locale, MT-96..MT-97)
     def test_m70_preferences_sync() -> str:
-        g_pref = alice.request("GET", "/api/auth/preferences")
-        expect_status(g_pref, 200, "M70 GET /api/auth/preferences")
+        g_pref = alice.request("GET", "/api/me/preferences")
+        expect_status(g_pref, 200, "M70 GET /api/me/preferences")
         g_data = g_pref.json()
         orig_ver = g_data["version"]
         latest_ver = orig_ver
@@ -2469,7 +2543,7 @@ def _run_authenticated_steps(
             next_prefs["display"] = disp
             p1 = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_ver, "preferences": next_prefs},
                 include_csrf=True,
             )
@@ -2489,14 +2563,14 @@ def _run_authenticated_steps(
             next_prefs2["display"] = disp2
             p2 = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_ver, "preferences": next_prefs2},
                 include_csrf=True,
             )
             expect_status(p2, 200, "M70 PUT high-contrast/ja")
             latest_ver = p2.json()["version"]
 
-            g2 = alice.request("GET", "/api/auth/preferences")
+            g2 = alice.request("GET", "/api/me/preferences")
             expect_status(g2, 200, "M70 GET verify")
             d2 = g2.json().get("preferences", {}).get("display", {})
             expect(
@@ -2511,7 +2585,7 @@ def _run_authenticated_steps(
             bad_prefs["display"] = bad_disp
             p_bad = alice.request(
                 "PUT",
-                "/api/auth/preferences",
+                "/api/me/preferences",
                 json_body={"base_version": latest_ver, "preferences": bad_prefs},
                 include_csrf=True,
             )
@@ -2521,7 +2595,7 @@ def _run_authenticated_steps(
         finally:
             if latest_ver != orig_ver:
                 try:
-                    cur_resp = alice.request("GET", "/api/auth/preferences")
+                    cur_resp = alice.request("GET", "/api/me/preferences")
                     cur_ver = cur_resp.json().get("version", latest_ver) if cur_resp.status == 200 else latest_ver
                     restore_prefs = dict(orig_prefs)
                     if orig_ver == 0 and restore_prefs.get("enabled_extensions") == []:
@@ -2532,7 +2606,7 @@ def _run_authenticated_steps(
                         ]
                     alice.request(
                         "PUT",
-                        "/api/auth/preferences",
+                        "/api/me/preferences",
                         json_body={"base_version": cur_ver, "preferences": restore_prefs},
                         include_csrf=True,
                     )
@@ -2608,9 +2682,9 @@ def _run_authenticated_steps(
         expect_status(cur_doc_resp, 200, "GET /api/documents/{id} before share check")
         expected_title = cur_doc_resp.json()["title"]
 
-        # GET /api/auth/storage-usage
-        su_resp = alice.request("GET", "/api/auth/storage-usage")
-        expect_status(su_resp, 200, "GET /api/auth/storage-usage")
+        # GET /api/me/storage-usage
+        su_resp = alice.request("GET", "/api/me/storage-usage")
+        expect_status(su_resp, 200, "GET /api/me/storage-usage")
         su = su_resp.json()
         for key in (
             "active_documents",
@@ -2628,32 +2702,41 @@ def _run_authenticated_steps(
         orig_retention = su.get("trash_retention_days")
 
         try:
-            # PUT /api/auth/trash-retention -> 14 -> verify -> restore
+            # PUT /api/me/trash-retention -> 14 -> verify dedicated TrashRetentionResponse -> restore
             tr_set = alice.request(
                 "PUT",
-                "/api/auth/trash-retention",
+                "/api/me/trash-retention",
                 json_body={"trash_retention_days": 14},
                 include_csrf=True,
             )
-            expect_status(tr_set, 200, "PUT /api/auth/trash-retention (14)")
-            expect(tr_set.json().get("trash_retention_days") == 14, f"expected trash_retention_days=14, got {tr_set.json()}")
-            su2 = alice.request("GET", "/api/auth/storage-usage")
-            expect_status(su2, 200, "GET /api/auth/storage-usage after retention update")
+            expect_status(tr_set, 200, "PUT /api/me/trash-retention (14)")
+            tr_data = tr_set.json()
+            expect(tr_data.get("trash_retention_days") == 14, f"expected trash_retention_days=14, got {tr_data}")
+            expect(
+                isinstance(tr_data.get("purged_count"), int) and tr_data["purged_count"] >= 0,
+                f"expected non-negative int purged_count in TrashRetentionResponse, got {tr_data}",
+            )
+            expect(
+                set(tr_data.keys()) == {"trash_retention_days", "purged_count"},
+                f"PUT /api/me/trash-retention must return dedicated TrashRetentionResponse keys only, got {tr_data}",
+            )
+            su2 = alice.request("GET", "/api/me/storage-usage")
+            expect_status(su2, 200, "GET /api/me/storage-usage after retention update")
             expect(su2.json().get("trash_retention_days") == 14, f"storage-usage did not reflect retention=14: {su2.json()}")
 
-            # Read-only public share link lifecycle (GET -> POST -> public GET -> passcode+rotate -> unlock -> DELETE)
+            # Read-only public share link lifecycle (GET -> PUT -> public GET -> passcode+rotate -> unlock -> DELETE)
             anon_pub = ctx.new_client()
             st0 = alice.request("GET", f"/api/documents/{doc_id}/share")
             expect_status(st0, 200, "GET /api/documents/{id}/share initial")
             expect(st0.json().get("shared") is False, f"expected shared=false initially, got {st0.json()}")
 
             sh1_resp = alice.request(
-                "POST",
+                "PUT",
                 f"/api/documents/{doc_id}/share",
                 json_body={"expires_at": None, "passcode": None, "clear_passcode": False, "rotate_token": False},
                 include_csrf=True,
             )
-            expect_status(sh1_resp, 200, "POST /api/documents/{id}/share (create)")
+            expect_status(sh1_resp, 200, "PUT /api/documents/{id}/share (create)")
             sh1 = sh1_resp.json()
             expect(sh1.get("shared") is True and isinstance(sh1.get("share"), dict), f"unexpected share create response: {sh1}")
             tok1 = sh1["share"]["token"]
@@ -2681,12 +2764,12 @@ def _run_authenticated_steps(
 
             # Add passcode + rotate token
             sh2_resp = alice.request(
-                "POST",
+                "PUT",
                 f"/api/documents/{doc_id}/share",
                 json_body={"expires_at": None, "passcode": "live-share-2026", "clear_passcode": False, "rotate_token": True},
                 include_csrf=True,
             )
-            expect_status(sh2_resp, 200, "POST /api/documents/{id}/share (passcode + rotate)")
+            expect_status(sh2_resp, 200, "PUT /api/documents/{id}/share (passcode + rotate)")
             tok2 = sh2_resp.json()["share"]["token"]
             expect(tok2 != tok1, "rotate_token must generate a new token")
             expect(sh2_resp.json()["share"]["has_passcode"] is True, "expected has_passcode=true")
@@ -2722,12 +2805,107 @@ def _run_authenticated_steps(
         finally:
             alice.request(
                 "PUT",
-                "/api/auth/trash-retention",
+                "/api/me/trash-retention",
                 json_body={"trash_retention_days": orig_retention},
                 include_csrf=True,
             )
 
     run_step(ctx, "M71 storage usage, trash retention & read-only public share links (MT-98/MT-100)", test_m71_storage_retention_and_share)
+
+    # 5.6. M80 Phase 1 (RF-API-05): Transitional 1-release legacy route aliases
+    def test_m80_legacy_aliases() -> str:
+        doc_id = primary_doc["id"]
+        legacy_tag = f"m80-leg-{secrets.token_hex(3)}"
+        temp_doc_id: Optional[str] = None
+        share_created = False
+        orig_retention = None
+        su_cur = alice.request("GET", "/api/me/storage-usage")
+        expect_status(su_cur, 200, "GET /api/me/storage-usage before legacy alias check")
+        orig_retention = su_cur.json().get("trash_retention_days")
+
+        try:
+            # 1. GET /api/auth/me legacy alias
+            leg_me = alice.request("GET", "/api/auth/me")
+            expect_status(leg_me, 200, "legacy GET /api/auth/me")
+            expect(
+                leg_me.json().get("user", {}).get("username") == alice_username,
+                f"legacy /api/auth/me username mismatch: {leg_me.json()}",
+            )
+
+            # 2. GET /api/auth/preferences legacy alias
+            leg_prefs = alice.request("GET", "/api/auth/preferences")
+            expect_status(leg_prefs, 200, "legacy GET /api/auth/preferences")
+            expect(
+                "version" in leg_prefs.json() and "preferences" in leg_prefs.json(),
+                f"legacy /api/auth/preferences shape mismatch: {leg_prefs.json()}",
+            )
+
+            # 3. PUT /api/auth/trash-retention legacy alias (still returns StorageUsageResponse)
+            leg_tr = alice.request(
+                "PUT",
+                "/api/auth/trash-retention",
+                json_body={"trash_retention_days": orig_retention},
+                include_csrf=True,
+            )
+            expect_status(leg_tr, 200, "legacy PUT /api/auth/trash-retention")
+            leg_tr_data = leg_tr.json()
+            for key in ("active_documents", "total_bytes", "trash_retention_days"):
+                expect(key in leg_tr_data, f"legacy PUT /api/auth/trash-retention must return StorageUsageResponse (missing {key!r}): {leg_tr_data}")
+            expect("purged_count" not in leg_tr_data, f"legacy PUT /api/auth/trash-retention should return StorageUsageResponse, got {leg_tr_data}")
+
+            # 4. POST /api/documents/{id}/share legacy alias
+            leg_sh = alice.request(
+                "POST",
+                f"/api/documents/{doc_id}/share",
+                json_body={"expires_at": None, "passcode": None, "clear_passcode": False, "rotate_token": False},
+                include_csrf=True,
+            )
+            expect_status(leg_sh, 200, "legacy POST /api/documents/{id}/share")
+            expect(
+                leg_sh.json().get("shared") is True and bool(leg_sh.json().get("share", {}).get("token")),
+                f"legacy POST /api/documents/{{id}}/share unexpected response: {leg_sh.json()}",
+            )
+            share_created = True
+
+            # 5. Legacy ?tags= filter and DELETE /api/tags?tag=... alias
+            r_tmp = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={"title": f"M80 Legacy Tag {legacy_tag}", "body": "legacy alias test", "format": "plain_text", "tags": [legacy_tag]},
+                include_csrf=True,
+            )
+            expect_status(r_tmp, 201, "create temp doc for legacy tag alias")
+            temp_doc_id = r_tmp.json()["id"]
+
+            leg_tags_q = alice.request("GET", "/api/documents?" + urllib.parse.urlencode({"tags": legacy_tag}))
+            expect_status(leg_tags_q, 200, "legacy GET /api/documents?tags=...")
+            expect(
+                any(d["id"] == temp_doc_id for d in leg_tags_q.json().get("documents", [])),
+                "legacy ?tags= query did not return temp doc",
+            )
+
+            leg_del_tag = alice.request(
+                "DELETE",
+                "/api/tags?" + urllib.parse.urlencode({"tag": legacy_tag}),
+                include_csrf=True,
+            )
+            expect_status(leg_del_tag, 200, "legacy DELETE /api/tags?tag=...")
+            expect(
+                leg_del_tag.json().get("affected_count", 0) >= 1,
+                f"legacy DELETE /api/tags?tag=... affected_count mismatch: {leg_del_tag.json()}",
+            )
+
+            return "auth/me, auth/preferences, auth/trash-retention(StorageUsage), POST share, ?tags=, DELETE /api/tags?tag= ok"
+        finally:
+            if share_created:
+                try:
+                    alice.request("DELETE", f"/api/documents/{doc_id}/share", include_csrf=True)
+                except Exception:
+                    pass
+            if temp_doc_id is not None:
+                cleanup_doc_best_effort(alice, temp_doc_id)
+
+    run_step(ctx, "M80 Phase 1 transitional legacy route aliases (MT-109 / RF-API-05)", test_m80_legacy_aliases)
 
     # 6. Permanent delete of primary doc (verify 204 -> 404)
     def test_permanent_delete() -> None:
@@ -2756,11 +2934,11 @@ def _run_authenticated_steps(
             # Update display name
             prof = alice.request(
                 "PUT",
-                "/api/auth/profile",
+                "/api/me/profile",
                 json_body={"display_name": "Updated Alice"},
                 include_csrf=True,
             )
-            expect_status(prof, 200, "PUT /api/auth/profile")
+            expect_status(prof, 200, "PUT /api/me/profile")
             expect(prof.json().get("display_name") == "Updated Alice", "display_name not updated")
 
             # Open second session for Alice
@@ -2771,15 +2949,15 @@ def _run_authenticated_steps(
             new_pw = f"LiveApiNew-{secrets.token_hex(8)}!"
             pw_resp = alice.request(
                 "PUT",
-                "/api/auth/password",
+                "/api/me/password",
                 json_body={"current_password": alice_password, "new_password": new_pw},
                 include_csrf=True,
             )
-            expect_status(pw_resp, 200, "PUT /api/auth/password")
+            expect_status(pw_resp, 200, "PUT /api/me/password")
             alice.csrf_token = pw_resp.json()["csrf_token"]
 
-            expect_status(alice.request("GET", "/api/auth/me"), 200, "session A after password change")
-            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B must be revoked after password change")
+            expect_status(alice.request("GET", "/api/me"), 200, "session A after password change")
+            expect_status(alice_b.request("GET", "/api/me"), 401, "session B must be revoked after password change")
 
             # Re-login session B and session C with new password to test M71 Phase 2 session list / single revoke / revoke-others (MT-99)
             login_user(ctx, alice_b, alice_username, new_pw)
@@ -2802,9 +2980,9 @@ def _run_authenticated_steps(
             rev_others = alice.request("POST", "/api/auth/sessions/revoke-others", include_csrf=True)
             expect_status(rev_others, 200, "POST /api/auth/sessions/revoke-others")
             expect(rev_others.json().get("revoked_count", 0) >= 1, f"expected >=1 revoked other session, got {rev_others.json()}")
-            expect_status(alice.request("GET", "/api/auth/me"), 200, "session A stays valid after revoke-others")
-            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B revoked after revoke-others")
-            expect_status(alice_c.request("GET", "/api/auth/me"), 401, "session C revoked after revoke-others")
+            expect_status(alice.request("GET", "/api/me"), 200, "session A stays valid after revoke-others")
+            expect_status(alice_b.request("GET", "/api/me"), 401, "session B revoked after revoke-others")
+            expect_status(alice_c.request("GET", "/api/me"), 401, "session C revoked after revoke-others")
 
             # Re-login session B with new password, then revoke-all from session A
             login_user(ctx, alice_b, alice_username, new_pw)
@@ -2812,25 +2990,25 @@ def _run_authenticated_steps(
             expect_status(rev_all, 200, "POST /api/auth/sessions/revoke-all")
             expect(rev_all.json().get("revoked_count", 0) >= 2, f"expected >=2 revoked sessions, got {rev_all.json()}")
 
-            expect_status(alice.request("GET", "/api/auth/me"), 401, "session A after revoke-all")
-            expect_status(alice_b.request("GET", "/api/auth/me"), 401, "session B after revoke-all")
+            expect_status(alice.request("GET", "/api/me"), 401, "session A after revoke-all")
+            expect_status(alice_b.request("GET", "/api/me"), 401, "session B after revoke-all")
 
-            # M71 Phase 2 self-service account deletion on Bob (wrong password 401 -> right password 204 -> 401)
+            # M71 Phase 2 / M80 RF-API-05 self-service account deletion on Bob (wrong password 401 -> right password 204 -> 401)
             bad_del = bob.request(
-                "DELETE",
-                "/api/auth/account",
+                "POST",
+                "/api/me/delete",
                 json_body={"current_password": "wrong-delete-pass"},
                 include_csrf=True,
             )
-            expect_status(bad_del, 401, "Bob DELETE /api/auth/account with wrong password")
+            expect_status(bad_del, 401, "Bob POST /api/me/delete with wrong password")
             ok_del = bob.request(
-                "DELETE",
-                "/api/auth/account",
+                "POST",
+                "/api/me/delete",
                 json_body={"current_password": bob_password},
                 include_csrf=True,
             )
-            expect_status(ok_del, 204, "Bob DELETE /api/auth/account with valid password")
-            expect_status(bob.request("GET", "/api/auth/me"), 401, "Bob /api/auth/me after account deletion")
+            expect_status(ok_del, 204, "Bob POST /api/me/delete with valid password")
+            expect_status(bob.request("GET", "/api/me"), 401, "Bob /api/me after account deletion")
             bob_relogin = ctx.new_client().request(
                 "POST",
                 "/api/auth/login",
@@ -2876,6 +3054,8 @@ def _run_authenticated_steps(
             boot_json = r_boot.json()
             for sec in ("documents", "tags", "folders", "templates", "preferences", "cursors", "storage_usage"):
                 expect(sec in boot_json, f"bootstrap missing section {sec!r}")
+            expect("tags" not in boot_json["tags"], f"bootstrap tags must omit redundant 'tags': {boot_json['tags']}")
+            expect("folders" not in boot_json["folders"], f"bootstrap folders must omit redundant 'folders': {boot_json['folders']}")
             etag = r_boot.headers.get("etag", "")
             expect(etag.startswith('W/"'), f"expected weak ETag on bootstrap, got {etag!r}")
             expect("no-store" in r_boot.headers.get("cache-control", "").lower(), "bootstrap missing Cache-Control: no-store")

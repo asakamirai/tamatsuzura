@@ -6,6 +6,7 @@
 module TamaTsuzura.Server.Handler.Share
     ( -- * 文書共有設定管理ハンドラ
       documentShareHandlers
+    , legacyDocumentShareHandler
     , handleGetDocumentShare
     , handleUpsertDocumentShare
     , handleDeleteDocumentShare
@@ -31,7 +32,9 @@ import           TamaTsuzura.Common.Share
 import           TamaTsuzura.Common.Text                      (ToText(..))
 import           TamaTsuzura.Server.Api
     ( CsrfVerifiedSession(..)
+    , DocumentIdParam(..)
     , DocumentShareApi
+    , LegacyDocumentShareApi
     , SessionAuthContext(..)
     , apiErrorToServerError
     )
@@ -64,6 +67,11 @@ documentShareHandlers authCfg storageRunner docId =
         :<|> handleUpsertDocumentShare authCfg storageRunner docId
         :<|> handleDeleteDocumentShare storageRunner docId
 
+-- | @POST /api/documents/:id/share@ (過渡期エイリアス) の Servant サーバー定義 (M80 RF-API-05)。
+legacyDocumentShareHandler :: AuthSessionConfig -> StorageRunner -> DocumentIdParam -> Server LegacyDocumentShareApi
+legacyDocumentShareHandler authCfg storageRunner (DocumentIdParam docId) =
+    handleUpsertDocumentShare authCfg storageRunner docId
+
 -- | @GET /api/documents/:id/share@ — 文書の共有設定状態を取得する。
 handleGetDocumentShare ::
        StorageRunner
@@ -75,7 +83,7 @@ handleGetDocumentShare storageRunner docId sessionCtx = do
         ownerId = sessionCtx.authenticated.user.id
     runStorage storageRunner (\ handle -> getDocumentShareStatus handle ownerId docId)
 
--- | @POST /api/documents/:id/share@ — 文書の公開共有リンクを作成または更新する。
+-- | @PUT /api/documents/:id/share@ (過渡期エイリアス @POST@) — 文書の公開共有リンクを作成または更新する。
 handleUpsertDocumentShare ::
        AuthSessionConfig
     -> StorageRunner

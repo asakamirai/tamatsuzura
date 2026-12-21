@@ -203,10 +203,10 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await expect(page.locator('.tt-title-input')).toHaveValue(titleB, { timeout: 15_000 });
       await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 15_000 });
 
-      // 4. Server DB non-persistence check: /api/auth/preferences does not store view modes or rememberDocViewMode,
+      // 4. Server DB non-persistence check: /api/me/preferences does not store view modes or rememberDocViewMode,
       //    and a clean second browser context (simulating another device) opens Doc A in default Edit mode
       await api.login(user.username, user.password);
-      const prefsRes = await api.request('GET', '/api/auth/preferences');
+      const prefsRes = await api.request('GET', '/api/me/preferences');
       expect(prefsRes.status).toBe(200);
       const prefsBodyStr = JSON.stringify(prefsRes.json || {});
       expect(prefsBodyStr).not.toContain('rememberDocViewMode');
@@ -285,7 +285,7 @@ test.describe('MT-74: Per-Document Local Markdown Preview Mode Persistence (M62)
       await closeSettingsModal(page);
 
       // Confirm toggling rememberDocViewMode OFF does not push it to server preferences
-      const prefsAfterToggleRes = await api.request('GET', '/api/auth/preferences');
+      const prefsAfterToggleRes = await api.request('GET', '/api/me/preferences');
       expect(prefsAfterToggleRes.status).toBe(200);
       const prefsAfterToggleStr = JSON.stringify(prefsAfterToggleRes.json || {});
       expect(prefsAfterToggleStr).not.toContain('rememberDocViewMode');

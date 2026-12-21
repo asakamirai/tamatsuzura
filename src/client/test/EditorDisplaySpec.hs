@@ -3721,8 +3721,7 @@ spec = do
 
                 folderResp :: FolderListResponse
                 folderResp = FolderListResponse
-                    { folders      = [fpWork, fpSub]
-                    , folderCounts =
+                    { folderCounts =
                         [ FolderCountEntry fpWork (clampNonNegativeInt 1)
                         , FolderCountEntry fpSub (clampNonNegativeInt 1)
                         ]

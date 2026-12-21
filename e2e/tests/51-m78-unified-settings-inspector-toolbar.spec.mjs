@@ -288,7 +288,7 @@ test.describe('M78 Phase 3: Unified Settings Modal, Document Inspector, Rational
       // ------------------------------------------------------------------
       // 7. Public Share: Reader-only Settings modal (no tab bar, theme/font/direction controls only)
       // ------------------------------------------------------------------
-      const shareRes = await api.request('POST', `/api/documents/${doc.id}/share`, {
+      const shareRes = await api.request('PUT', `/api/documents/${doc.id}/share`, {
         includeCsrf: true,
         body: { expires_in_days: 7, rotate_token: false },
       });

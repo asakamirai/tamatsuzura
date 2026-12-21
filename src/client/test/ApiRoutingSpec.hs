@@ -9,6 +9,7 @@ module ApiRoutingSpec
     ) where
 
 import           Control.Monad                        (foldM, foldM_)
+import qualified Data.Aeson                           as Aeson
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
@@ -27,15 +28,22 @@ import           TamaTsuzura.Client.Api
     , HttpRequest(..)
     , HttpResponse(..)
     , HttpTransport(..)
+    , buildChangePasswordRequest
     , buildCreateDocumentRequest
+    , buildDeleteAccountRequest
+    , buildDeleteTagRequest
     , buildDocumentListQueryString
     , buildGetCurrentUserRequest
     , buildGetDocumentRequest
+    , buildGetStorageUsageRequest
     , buildGetSystemVersionRequest
+    , buildGetTemplateRequest
+    , buildGetUserPreferencesRequest
     , buildHealthRequest
     , buildListDocumentsRequest
     , buildListFoldersRequest
     , buildListTagsRequest
+    , buildListUserCursorPositionsRequest
     , buildLoginRequest
     , buildLogoutRequest
     , buildPermanentDeleteDocumentRequest
@@ -43,7 +51,13 @@ import           TamaTsuzura.Client.Api
     , buildRestoreDocumentRequest
     , buildSoftDeleteDocumentRequest
     , buildUpdateDocumentRequest
+    , buildUpdateProfileRequest
+    , buildUpdateTrashRetentionRequest
+    , buildUpdateUserPreferencesRequest
+    , buildUpsertDocumentShareRequest
+    , buildUpsertUserCursorPositionsRequest
     , createDocument
+    , createDocumentWithIdempotencyKey
     , csrfHeaderName
     , defaultApiBaseUrl
     , defaultAppBasePath
@@ -54,6 +68,7 @@ import           TamaTsuzura.Client.Api
     , fetchWorkspaceBootstrap
     , getCurrentUser
     , getDocument
+    , getTemplate
     , ifNoneMatchHeaderName
     , isUnauthorizedError
     , listDocuments
@@ -307,6 +322,7 @@ import           TamaTsuzura.Common.Api
     , mkApiError
     , mkApiErrorWithReason
     , CreateDocumentRequest(..)
+    , DeleteTagRequest(..)
     , DocumentListQuery(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
@@ -336,11 +352,16 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
+    , ChangePasswordRequest(..)
     , CsrfToken
+    , DeleteAccountRequest(..)
     , LoginRequest(..)
     , RegisterRequest(..)
+    , UpdateProfileRequest(..)
+    , UpdateTrashRetentionRequest(..)
     , UserProfile(..)
     , mkPassword
+    , mkUserId
     , mkUsername
     )
 import           TamaTsuzura.Common.Display           (ThemeMode(..))
@@ -359,6 +380,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentId
     , mkFolderPath
     , mkTag
+    , mkTagSet
     , toDocumentSummary
     , withDocumentSummary
     )
@@ -369,10 +391,23 @@ import           TamaTsuzura.Common.Merge
     , MergeRegion(..)
     )
 import           TamaTsuzura.Common.Preferences
-    ( CursorPositionsResponse(..)
+    ( BatchUpsertCursorsRequest(..)
+    , CursorPositionsResponse(..)
     , SyncedDisplaySettings(..)
+    , UpdateUserPreferencesRequest(..)
     , UserPreferencesResponse(..)
     , emptyUserPreferencesPayload
+    )
+import           TamaTsuzura.Common.Share
+    ( SharePasscodeUpdate(..)
+    , UpsertDocumentShareRequest(..)
+    )
+import           TamaTsuzura.Common.Template
+    ( DocumentTemplate(..)
+    , emptyTemplateBody
+    , emptyTemplateTitlePattern
+    , mkTemplateId
+    , mkTemplateName
     )
 import           TamaTsuzura.ExtensionApi             (CommandId(..), ExtensionId(..))
 import           TamaTsuzura.Common.Quantity          (clampNonNegativeInt, zeroConflictIndex, zeroNonNegativeInt)
@@ -631,7 +666,7 @@ spec = do
                 foldersReq = buildListFoldersRequest base
 
             (healthReq.method, healthReq.url) `shouldBe` (MethodGet, "/app/api/health")
-            (meReq.method, meReq.url) `shouldBe` (MethodGet, "/app/api/auth/me")
+            (meReq.method, meReq.url) `shouldBe` (MethodGet, "/app/api/me")
             (loginReq.method, loginReq.url) `shouldBe` (MethodPost, "/app/api/auth/login")
             (logoutReq.method, logoutReq.url) `shouldBe` (MethodPost, "/app/api/auth/logout")
             lookup csrfHeaderName logoutReq.headers `shouldBe` Just (toText csrf)
@@ -920,7 +955,7 @@ spec = do
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/me")              -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
@@ -969,7 +1004,7 @@ spec = do
                     case (req.method, req.url) of
                         (MethodGet, "/api/health") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                        (MethodGet, "/api/auth/me") -> case mSess of
+                        (MethodGet, "/api/me") -> case mSess of
                             Nothing -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "unauth" Nothing))))
                             Just s  -> pure (Right (mkHttpResponse 200 (encodeStrict s)))
                         (MethodPost, "/api/auth/login") ->
@@ -1263,7 +1298,7 @@ spec = do
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")          -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me")         -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/me")              -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")            -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders")         -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/documents/doc-a") -> pure (Right (mkHttpResponse 200 (encodeStrict docA)))
@@ -1445,7 +1480,7 @@ spec = do
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                    (MethodGet, "/api/me")      -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/tags")    -> pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, "/api/folders") -> pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
@@ -2459,7 +2494,7 @@ spec = do
 
                 serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 serverHandler req = case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") ->
+                    (MethodGet, "/api/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, url) | "/api/workspace/bootstrap" `Txt.isPrefixOf` url ->
                         pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
@@ -2496,9 +2531,9 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/templates") ->
                         pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
-                    (MethodGet, "/api/auth/preferences/cursors") ->
+                    (MethodGet, "/api/me/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     (MethodPost, "/api/auth/logout") ->
                         pure (Right (mkHttpResponse 204 ""))
@@ -2549,10 +2584,10 @@ spec = do
             wsMobileOpen.workspaceLoad.isDocumentFirstBoot `shouldBe` True
             wsMobileOpen.workspaceLoad.listDataRequested `shouldBe` False
             wsMobileOpen.workspaceLoad.fullOfflineStoreLoaded `shouldBe` False
-            -- Critical path issued ONLY /api/auth/me and /api/documents/doc-fast (zero list/tags/folders/templates/health/prefs)
+            -- Critical path issued ONLY /api/me and /api/documents/doc-fast (zero list/tags/folders/templates/health/prefs)
             initReqs <- readIORef reqRef
             map (\ r -> (r.method, r.url)) initReqs
-                `shouldBe` [(MethodGet, "/api/auth/me"), (MethodGet, "/api/documents/doc-fast")]
+                `shouldBe` [(MethodGet, "/api/me"), (MethodGet, "/api/documents/doc-fast")]
             -- Single-key point lookup ran once; zero full IDB scans
             readIORef pointLookupCountRef `shouldReturn` 1
             readIORef fullScanCountRef `shouldReturn` 0
@@ -2629,7 +2664,7 @@ spec = do
             docFast <- mkSampleDocument "doc-pc-fast" "PC高速起動文書"
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") ->
+                    (MethodGet, "/api/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/documents/doc-pc-fast") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docFast)))
@@ -2639,9 +2674,9 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
-                    (MethodGet, "/api/auth/preferences/cursors") ->
+                    (MethodGet, "/api/me/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
                         pure (Right (mkHttpResponse 200 "{}"))
@@ -2663,7 +2698,7 @@ spec = do
             (stPcExp, _) <- runActionQueue desktopExpandedEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
             selectedDocId stPcExp `shouldBe` Just docFast.id
             expUrls <- map (.url) <$> readIORef reqRef
-            take 2 expUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pc-fast"]
+            take 2 expUrls `shouldBe` ["/api/me", "/api/documents/doc-pc-fast"]
             expUrls `shouldSatisfy` any ("/api/documents" `Txt.isPrefixOf`)
             shouldRenderListPane stPcExp `shouldBe` True
 
@@ -2698,7 +2733,7 @@ spec = do
                     , registrationEnabled = False
                     }
             (unauthEnv, unauthReqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
-                (MethodGet, "/api/auth/me") ->
+                (MethodGet, "/api/me") ->
                     pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Authentication required" Nothing))))
                 (MethodGet, "/api/health") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict closedHealth)))
@@ -2707,7 +2742,7 @@ spec = do
             (stUnauth, _) <- runActionQueue unauthEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
             stUnauth.device.registrationEnabled `shouldBe` False
             unauthUrls <- map (.url) <$> readIORef unauthReqRef
-            unauthUrls `shouldBe` ["/api/auth/me", "/api/health"]
+            unauthUrls `shouldBe` ["/api/me", "/api/health"]
 
         it "handles out-of-order boot races (AuthSessionChecked before InitialRouteLoaded, DocumentLoaded before DocumentLocalBootstrapLoaded, late NetworkOnline)" $ do
             session <- mkSampleAuthSession "user-race" "alice" (Just "アリス")
@@ -2717,7 +2752,7 @@ spec = do
             putCacheCountRef <- newIORef (0 :: Int)
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") ->
+                    (MethodGet, "/api/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, url) | "/api/workspace/bootstrap" `Txt.isPrefixOf` url ->
                         pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
@@ -2738,9 +2773,9 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url) | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
-                    (MethodGet, "/api/auth/preferences/cursors") ->
+                    (MethodGet, "/api/me/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
                         pure (Right (mkHttpResponse 200 "{}"))
@@ -2985,7 +3020,7 @@ spec = do
             stOffMiss.device.lastError `shouldBe` Just jaMessages.errDeepLinkOfflineUnavailable
             wsOffMiss.workspaceLoad.fullOfflineStoreLoaded `shouldBe` True
             wsOffMiss.workspaceLoad.bgHydrationScheduled `shouldBe` True
-            readIORef offReqRef >>= (`shouldSatisfy` all (\ r -> r.url == "/api/auth/me"))
+            readIORef offReqRef >>= (`shouldSatisfy` all (\ r -> r.url == "/api/me"))
 
             -- 3. Online BackgroundProtectedDataChecked with pendingSaveCount > 0 triggers full IDB load + automatic PUT sync
             (syncBaseEnv, syncReqRef, _, _, _, _) <- mkFullMockClientEnv
@@ -3518,7 +3553,7 @@ spec = do
 
             let serverHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 serverHandler req = case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") ->
+                    (MethodGet, "/api/me") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict session)))
                     (MethodGet, "/api/documents/doc-pwa-last") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docPwa)))
@@ -3532,9 +3567,9 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
                     (MethodGet, "/api/templates") ->
                         pure (Right (mkHttpResponse 200 "{\"templates\":[]}"))
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
-                    (MethodGet, "/api/auth/preferences/cursors") ->
+                    (MethodGet, "/api/me/cursors") ->
                         pure (Right (mkHttpResponse 200 "{\"cursors\":[]}"))
                     _ ->
                         pure (Right (mkHttpResponse 200 "{}"))
@@ -3569,7 +3604,7 @@ spec = do
             wsPwaHome.workspaceLoad.isDocumentFirstBoot `shouldBe` True
             wsPwaHome.workspaceLoad.listDataRequested `shouldBe` False
             pwaHomeUrls <- map (.url) <$> readIORef reqRef
-            take 2 pwaHomeUrls `shouldBe` ["/api/auth/me", "/api/documents/doc-pwa-last"]
+            take 2 pwaHomeUrls `shouldBe` ["/api/me", "/api/documents/doc-pwa-last"]
             pwaHomeUrls `shouldNotSatisfy` any (\ u -> u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u)
             readIORef savePwaRef >>= (`shouldSatisfy` elem ("", toText session.user.id, toText docPwa.id))
 
@@ -4362,3 +4397,123 @@ spec = do
             (stToastDismissed, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtEscapePressed False False True))) stToastOnly
             stToastDismissed.device.statusNotice `shouldBe` Nothing
             readIORef cancelTimerRef `shouldReturn` 1
+
+    describe "M80 Phase 1 (RF-API-05): Canonical /api/me/*, method/body symmetry, repeated ?tag=, GET /api/templates/{id}, and 200/201 Idempotency-Key" $ do
+        it "emits repeated ?tag= query parameters preserving commas inside tag names without comma-joining" $ do
+            tagComma <- expectRight (mkTag "foo,bar")
+            tagAlpha <- expectRight (mkTag "alpha")
+            tsSingleComma <- expectRight (mkTagSet [tagComma])
+            tsMultiComma <- expectRight (mkTagSet [tagAlpha, tagComma])
+
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsSingleComma TagModeAnd }
+                `shouldBe` "?tag=foo%2Cbar"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsMultiComma TagModeAnd }
+                `shouldBe` "?tag=alpha&tag=foo%2Cbar"
+            buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsMultiComma TagModeOr }
+                `shouldBe` "?tag=alpha&tag=foo%2Cbar&tag_mode=or"
+
+        it "targets canonical /api/me/*, POST /api/me/delete, PUT /api/documents/{id}/share, POST /api/tags/delete, and GET /api/templates/{id}" $ do
+            csrf <- mkSampleCsrfToken
+            docId <- expectRight (mkDocumentId "doc-m80-api")
+            tplId <- expectRight (mkTemplateId "tpl-m80-1")
+            curPw <- expectRight (mkPassword "current-secret-1")
+            newPw <- expectRight (mkPassword "new-secret-pass-2")
+            tagSpecial <- expectRight (mkTag "C/C++,notes")
+            let base :: ApiBaseUrl
+                base = mkApiBaseUrl "/sub"
+
+            let meReq = buildGetCurrentUserRequest base
+                profReq = buildUpdateProfileRequest base csrf (UpdateProfileRequest Nothing)
+                delAccReq = buildDeleteAccountRequest base csrf (DeleteAccountRequest curPw)
+                usageReq = buildGetStorageUsageRequest base
+                getPrefsReq = buildGetUserPreferencesRequest base
+                putPrefsReq = buildUpdateUserPreferencesRequest base csrf (UpdateUserPreferencesRequest Nothing emptyUserPreferencesPayload)
+                getCurReq = buildListUserCursorPositionsRequest base
+                putCurReq = buildUpsertUserCursorPositionsRequest base csrf (BatchUpsertCursorsRequest [])
+                shareReq = buildUpsertDocumentShareRequest base csrf docId (UpsertDocumentShareRequest Nothing KeepPasscode False)
+                delTagReq = buildDeleteTagRequest base csrf tagSpecial
+                getTplReq = buildGetTemplateRequest base tplId
+            pwReq <- expectRight (buildChangePasswordRequest base csrf (ChangePasswordRequest curPw newPw))
+            retReq <- expectRight (buildUpdateTrashRetentionRequest base csrf (UpdateTrashRetentionRequest (Just 14)))
+
+            (meReq.method, meReq.url) `shouldBe` (MethodGet, "/sub/api/me")
+            (profReq.method, profReq.url) `shouldBe` (MethodPut, "/sub/api/me/profile")
+            (pwReq.method, pwReq.url) `shouldBe` (MethodPut, "/sub/api/me/password")
+            (delAccReq.method, delAccReq.url) `shouldBe` (MethodPost, "/sub/api/me/delete")
+            lookup csrfHeaderName delAccReq.headers `shouldBe` Just (toText csrf)
+            delAccReq.body `shouldSatisfy` (/= Nothing)
+            (usageReq.method, usageReq.url) `shouldBe` (MethodGet, "/sub/api/me/storage-usage")
+            (retReq.method, retReq.url) `shouldBe` (MethodPut, "/sub/api/me/trash-retention")
+            (getPrefsReq.method, getPrefsReq.url) `shouldBe` (MethodGet, "/sub/api/me/preferences")
+            (putPrefsReq.method, putPrefsReq.url) `shouldBe` (MethodPut, "/sub/api/me/preferences")
+            (getCurReq.method, getCurReq.url) `shouldBe` (MethodGet, "/sub/api/me/cursors")
+            (putCurReq.method, putCurReq.url) `shouldBe` (MethodPut, "/sub/api/me/cursors")
+
+            (shareReq.method, shareReq.url) `shouldBe` (MethodPut, "/sub/api/documents/doc-m80-api/share")
+            lookup csrfHeaderName shareReq.headers `shouldBe` Just (toText csrf)
+
+            (delTagReq.method, delTagReq.url) `shouldBe` (MethodPost, "/sub/api/tags/delete")
+            lookup csrfHeaderName delTagReq.headers `shouldBe` Just (toText csrf)
+            (delTagReq.body >>= Aeson.decodeStrict') `shouldBe` Just DeleteTagRequest { tag = tagSpecial }
+
+            (getTplReq.method, getTplReq.url) `shouldBe` (MethodGet, "/sub/api/templates/tpl-m80-1")
+
+        it "fetches GET /api/templates/{id} with ETag/304 cache support and accepts both 201 Created and 200 OK on createDocumentWithIdempotencyKey" $ do
+            uid <- expectRight (mkUserId "user-m80-tpl")
+            csrf <- mkSampleCsrfToken
+            tplId <- expectRight (mkTemplateId "tpl-m80-etag")
+            tplName <- expectRight (mkTemplateName "議事録テンプレート")
+            doc <- mkSampleDocument "doc-m80-idem" "冪等作成文書"
+            let sampleTpl :: DocumentTemplate
+                sampleTpl = DocumentTemplate
+                    { tplId            = tplId
+                    , tplName          = tplName
+                    , tplTitleTemplate = emptyTemplateTitlePattern
+                    , tplBodyTemplate  = emptyTemplateBody
+                    , tplFormat        = FormatMarkdown
+                    , tplFolder        = Nothing
+                    , tplTags          = emptyTagSet
+                    , tplCreatedAt     = sampleUtcTime
+                    , tplUpdatedAt     = sampleUtcTime
+                    }
+            cache <- newEtagCache
+            seenReqsRef <- newIORef ([] :: [HttpRequest])
+            let etagVal :: Text
+                etagVal = "W/\"tpl-m80-v1\""
+                tplClient :: ApiClient
+                tplClient = withExpectedUserId (Just uid) $ withEtagCache cache $ ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , expectedUserId = Nothing
+                    , etagCache      = Nothing
+                    , transport      = HttpTransport $ \ req -> do
+                        modifyIORef' seenReqsRef (<> [req])
+                        case lookup ifNoneMatchHeaderName req.headers of
+                            Just inm | inm == etagVal ->
+                                pure (Right (HttpResponse 304 "" (Just (toText uid)) (Just etagVal)))
+                            _ ->
+                                pure (Right (HttpResponse 200 (encodeStrict sampleTpl) (Just (toText uid)) (Just etagVal)))
+                    }
+
+            eTpl1 <- getTemplate tplClient tplId
+            eTpl1 `shouldBe` Right sampleTpl
+            eTpl2 <- getTemplate tplClient tplId
+            eTpl2 `shouldBe` Right sampleTpl
+            tplReqs <- readIORef seenReqsRef
+            map (\ r -> (r.method, r.url, lookup ifNoneMatchHeaderName r.headers)) tplReqs
+                `shouldBe`
+                    [ (MethodGet, "/api/templates/tpl-m80-etag", Nothing)
+                    , (MethodGet, "/api/templates/tpl-m80-etag", Just etagVal)
+                    ]
+
+            -- Idempotency-Key: accepts both 201 Created (initial) and 200 OK (replay)
+            let mkCreateClient :: Int -> ApiClient
+                mkCreateClient status = ApiClient
+                    { baseUrl        = defaultApiBaseUrl
+                    , expectedUserId = Nothing
+                    , etagCache      = Nothing
+                    , transport      = HttpTransport (\ _ -> pure (Right (mkHttpResponse status (encodeStrict doc))))
+                    }
+            createDocumentWithIdempotencyKey (mkCreateClient 201) csrf (Just "idem-key-1") defaultCreateDocumentRequest
+                `shouldReturn` Right doc
+            createDocumentWithIdempotencyKey (mkCreateClient 200) csrf (Just "idem-key-1") defaultCreateDocumentRequest
+                `shouldReturn` Right doc

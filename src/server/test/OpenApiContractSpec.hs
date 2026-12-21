@@ -37,12 +37,17 @@ import           TamaTsuzura.Common.Api
     , BatchFetchDocumentsRequest(..)
     , BatchFetchDocumentsResponse(..)
     , BootstrapSection(..)
+    , DeleteTagRequest(..)
     , DocumentBatchResponse(..)
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderCountEntry(..)
     , FolderDeleteMode(..)
+    , FolderListResponse(..)
+    , TagCountEntry(..)
     , TagFilterMode(..)
+    , TagListResponse(..)
     , WorkspaceBootstrapResponse(..)
     , emptyFolderListResponse
     , emptySystemVersionInfo
@@ -58,6 +63,7 @@ import           TamaTsuzura.Common.Auth
     , AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UserProfile(..)
     , mkCsrfToken
     , mkDisplayName
@@ -78,6 +84,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
+    , mkTag
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.Preferences
@@ -89,6 +96,7 @@ import           TamaTsuzura.Common.Preferences
 import           TamaTsuzura.Common.Quantity
     ( clampNonNegativeInt
     , mkPositiveInt64
+    , mkTrashRetentionDays
     , onePositiveInt
     , zeroNonNegativeInt
     , zeroNonNegativeInt64
@@ -121,9 +129,11 @@ import           TamaTsuzura.Server.Api
     ( ApiRoutePolicy(..)
     , ApiRouteSpec(..)
     , RouteAuthMode(..)
+    , RouteBodyLimitClass(..)
     , collectApiRoutes
     , resolveApiRoutePolicy
     , tamaTsuzuraApiProxy
+    , transitionalLegacyApiProxy
     )
 import           Test.Hspec                      (Spec, describe, expectationFailure, it, shouldBe)
 
@@ -211,10 +221,12 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
                             RouteAuthSessionCsrf -> (True, True)
                     (key, (op.opHasSession, op.opHasCsrf)) `shouldBe` (key, expectedSec)
 
-                    -- 2c. Success code and universal 500 error code must be declared
-                    let successCodeTxt :: Text
-                        successCodeTxt = Txt.pack (show rSpec.routeSuccessCode)
-                    (key, Set.member successCodeTxt op.opStatusCodes) `shouldBe` (key, True)
+                    -- 2c. Every declared success code (including UVerb 201 + 200 on POST /api/documents) and universal 500 error code must be declared
+                    (key, null rSpec.routeSuccessCodes) `shouldBe` (key, False)
+                    forM_ rSpec.routeSuccessCodes $ \ codeInt -> do
+                        let successCodeTxt :: Text
+                            successCodeTxt = Txt.pack (show codeInt)
+                        (key, codeInt, Set.member successCodeTxt op.opStatusCodes) `shouldBe` (key, codeInt, True)
                     (key, Set.member "500" op.opStatusCodes) `shouldBe` (key, True)
 
                     -- 2d. ETag / If-None-Match / 304 parity
@@ -223,6 +235,38 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
 
                     -- 2e. Query parameters parity
                     (key, Set.fromList rSpec.routeQueryParams) `shouldBe` (key, op.opQueryParams)
+
+        -- 3. Verify POST /api/documents exposes both 201 and 200 via UVerb
+        let postDocsRoutes :: [ApiRouteSpec]
+            postDocsRoutes = filter (\ r -> routeKeyOf r == ("POST", "/api/documents")) servantSpecs
+        map (.routeSuccessCodes) postDocsRoutes `shouldBe` [[201, 200]]
+
+    it "covers every transitional legacy alias route in resolveApiRoutePolicy with matching auth, body-limit, and session policies (M80 RF-API-05)" $ do
+        let legacySpecs :: [ApiRouteSpec]
+            legacySpecs = collectApiRoutes transitionalLegacyApiProxy
+        length legacySpecs `shouldBe` 13
+        forM_ legacySpecs $ \ rSpec -> do
+            let key :: (Text, Text)
+                key = routeKeyOf rSpec
+                sampleSegs :: [Text]
+                sampleSegs = map replaceCaptureWithSample rSpec.routePathSegments
+                pol :: ApiRoutePolicy
+                pol = resolveApiRoutePolicy (TxtEnc.encodeUtf8 rSpec.routeMethod) sampleSegs
+            (key, pol.authMode) `shouldBe` (key, rSpec.routeAuthMode)
+
+        -- Canonical /api/me/* and transitional /api/auth/* parity on body limits and session-revoking flags
+        (resolveApiRoutePolicy "PUT" ["api", "me", "preferences"]).bodyLimitClass `shouldBe` BodyLimitPreferences
+        (resolveApiRoutePolicy "PUT" ["api", "auth", "preferences"]).bodyLimitClass `shouldBe` BodyLimitPreferences
+        (resolveApiRoutePolicy "PUT" ["api", "me", "cursors"]).bodyLimitClass `shouldBe` BodyLimitCursor
+        (resolveApiRoutePolicy "PUT" ["api", "auth", "preferences", "cursors"]).bodyLimitClass `shouldBe` BodyLimitCursor
+        let meDeletePol :: ApiRoutePolicy
+            meDeletePol = resolveApiRoutePolicy "POST" ["api", "me", "delete"]
+            legacyDeletePol :: ApiRoutePolicy
+            legacyDeletePol = resolveApiRoutePolicy "DELETE" ["api", "auth", "account"]
+        (meDeletePol.slidingExtension, meDeletePol.emitAuthUserIdHeader) `shouldBe` (False, False)
+        (legacyDeletePol.slidingExtension, legacyDeletePol.emitAuthUserIdHeader) `shouldBe` (False, False)
+        (resolveApiRoutePolicy "PUT" ["api", "me", "password"]).slidingExtension `shouldBe` False
+        (resolveApiRoutePolicy "PUT" ["api", "auth", "password"]).slidingExtension `shouldBe` False
 
     it "keeps all Haskell enum ADTs in exact parity with OpenAPI component enums" $ do
         doc <- loadOpenApiContract
@@ -248,6 +292,8 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         docId   <- either (fail . show) pure (mkDocumentId "doc-contract-1")
         title   <- either (fail . show) pure (mkDocumentTitle "契約テスト")
         folder  <- either (fail . show) pure (mkFolderPath "novel/arc1")
+        tagVal  <- either (fail . show) pure (mkTag "契約タグ")
+        retDays <- either (fail . show) pure (mkTrashRetentionDays 30)
         tplId   <- either (fail . show) pure (mkTemplateId "tpl-contract-1")
         tplName <- either (fail . show) pure (mkTemplateName "テンプレ")
         tplPat  <- either (fail . show) pure (mkTemplateTitlePattern "{{date}}")
@@ -393,12 +439,41 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         assertJsonMatchesSchema doc "ActiveSessionListResponse" (ActiveSessionListResponse [sessionInfo])
         assertJsonMatchesSchema doc "RevokeSessionsResponse" (RevokeSessionsResponse zeroNonNegativeInt)
         assertJsonMatchesSchema doc "StorageUsageResponse" usageResp
+        assertJsonMatchesSchema doc "TrashRetentionResponse"
+            TrashRetentionResponse
+                { trashRetentionDays = Just retDays
+                , purgedCount        = clampNonNegativeInt 2
+                }
+        assertJsonMatchesSchema doc "TrashRetentionResponse"
+            TrashRetentionResponse
+                { trashRetentionDays = Nothing
+                , purgedCount        = zeroNonNegativeInt
+                }
+        assertJsonMatchesSchema doc "DeleteTagRequest" DeleteTagRequest { tag = tagVal }
         assertJsonMatchesSchema doc "DocumentSummary" sampleSummary
         assertJsonMatchesSchema doc "Document" sampleDoc
         assertJsonMatchesSchema doc "DocumentListResponse" (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty)
         assertJsonMatchesSchema doc "DocumentBatchResponse" (DocumentBatchResponse [docId] [])
+        let nonEmptyTags :: TagListResponse
+            nonEmptyTags = TagListResponse
+                { tagCounts = [TagCountEntry { tag = tagVal, count = clampNonNegativeInt 3 }]
+                }
+            nonEmptyFolders :: FolderListResponse
+            nonEmptyFolders = FolderListResponse
+                { folderCounts = [FolderCountEntry { folder = folder, count = clampNonNegativeInt 2 }]
+                , rootCount    = clampNonNegativeInt 1
+                , totalCount   = clampNonNegativeInt 3
+                }
         assertJsonMatchesSchema doc "TagListResponse" emptyTagListResponse
+        assertJsonMatchesSchema doc "TagListResponse" nonEmptyTags
         assertJsonMatchesSchema doc "FolderListResponse" emptyFolderListResponse
+        assertJsonMatchesSchema doc "FolderListResponse" nonEmptyFolders
+        case Aeson.toJSON nonEmptyTags of
+            Object km -> Set.fromList (map Key.toText (KeyMap.keys km)) `shouldBe` Set.singleton "tag_counts"
+            other     -> expectationFailure ("Expected TagListResponse JSON object, got: " <> show other)
+        case Aeson.toJSON nonEmptyFolders of
+            Object km -> Set.fromList (map Key.toText (KeyMap.keys km)) `shouldBe` Set.fromList ["folder_counts", "root_count", "total_count"]
+            other     -> expectationFailure ("Expected FolderListResponse JSON object, got: " <> show other)
         assertJsonMatchesSchema doc "DocumentTemplate" sampleTpl
         assertJsonMatchesSchema doc "TemplateListResponse" (TemplateListResponse [sampleTpl])
         assertJsonMatchesSchema doc "UserPreferencesResponse" (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)

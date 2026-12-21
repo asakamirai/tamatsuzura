@@ -333,7 +333,7 @@ export class LiveApiClient {
       for (const c of cached) {
         if (c && c.name && c.value) this.cookies.set(c.name, c.value);
       }
-      const meRes = await this.request('GET', '/api/auth/me');
+      const meRes = await this.request('GET', '/api/me');
       if (
         meRes.status === 200 &&
         meRes.json &&
@@ -390,7 +390,7 @@ export class LiveApiClient {
   }
 
   async getUserPreferences() {
-    const res = await this.request('GET', '/api/auth/preferences');
+    const res = await this.request('GET', '/api/me/preferences');
     if (res.status !== 200 || !res.json) return null;
     return res.json;
   }
@@ -443,7 +443,7 @@ export class LiveApiClient {
       ...cur.preferences,
       display: this._defaultSyncedDisplay(),
     };
-    const putRes = await this.request('PUT', '/api/auth/preferences', {
+    const putRes = await this.request('PUT', '/api/me/preferences', {
       body: { base_version: cur.version, preferences: nextPrefs },
       includeCsrf: true,
     });
@@ -455,7 +455,7 @@ export class LiveApiClient {
     if (!origPrefs) return;
     const cur = await this.getUserPreferences();
     if (!cur) return;
-    await this.request('PUT', '/api/auth/preferences', {
+    await this.request('PUT', '/api/me/preferences', {
       body: { base_version: cur.version, preferences: origPrefs },
       includeCsrf: true,
     });
@@ -622,7 +622,15 @@ export async function closeSettingsModal(page) {
   if (!(await modal.isVisible().catch(() => false))) {
     return;
   }
-  await modal.locator('[data-modal-close="true"]').click();
+  const closeBtn = modal.locator('[data-modal-close="true"]');
+  try {
+    await closeBtn.click({ timeout: 3_000 });
+  } catch (err) {
+    // Modal may have auto-closed between the visibility check and click.
+    if (await modal.isVisible().catch(() => false)) {
+      throw err;
+    }
+  }
   await modal.waitFor({ state: 'hidden', timeout: 10_000 });
 }
 

@@ -154,7 +154,7 @@ test.describe('MT-102: Cross-Browser Smoke Suite (Firefox / WebKit / Safari Work
       }
 
       // 6. Unauthenticated read-only public share link (/shared/<token>) in fresh context
-      const shareRes = await api.request('POST', `/api/documents/${docId}/share`, {
+      const shareRes = await api.request('PUT', `/api/documents/${docId}/share`, {
         includeCsrf: true,
         body: { expires_in_days: 7, rotate_token: false },
       });

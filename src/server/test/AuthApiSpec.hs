@@ -52,6 +52,7 @@ import           TamaTsuzura.Common.Auth
     , AuthSessionResponse(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UserProfile(..)
     , mkCsrfToken
     , mkSessionId
@@ -276,13 +277,13 @@ cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ d
             setCookieHdr `shouldSatisfy` Txt.isPrefixOf "editor_app.v1-sess="
             cookiePairVal <- extractCookiePair setCookieHdr
 
-            -- カスタム Cookie 名では /api/auth/me が成功し、既定 Cookie 名へ差し替えると 401 になる
-            resMeOk <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookiePairVal)] Nothing
+            -- カスタム Cookie 名では /api/me が成功し、既定 Cookie 名へ差し替えると 401 になる
+            resMeOk <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookiePairVal)] Nothing
             assertStatusCode 200 resMeOk
 
             let wrongNameCookie :: ByteString
                 wrongNameCookie = "tamatsuzura_session=" <> BS8.drop 1 (BS8.dropWhile (/= '=') cookiePairVal)
-            resMeWrong <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, wrongNameCookie)] Nothing
+            resMeWrong <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, wrongNameCookie)] Nothing
             assertStatusCode 401 resMeWrong
 
             -- 再ログイン時はカスタム Cookie 名の旧セッションが失効し、新しいカスタム Cookie が発行される
@@ -296,10 +297,10 @@ cookieUtilSpec = describe "Session cookie parsing and Set-Cookie formatting" $ d
             loginBody <- decodeBody resLogin :: IO AuthSessionResponse
             (rotatedCookiePair /= cookiePairVal) `shouldBe` True
 
-            resOldMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookiePairVal)] Nothing
+            resOldMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookiePairVal)] Nothing
             assertStatusCode 401 resOldMe
 
-            resNewMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, rotatedCookiePair)] Nothing
+            resNewMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, rotatedCookiePair)] Nothing
             assertStatusCode 200 resNewMe
 
             -- ログアウト時はカスタム Cookie 名がクリアされる
@@ -514,17 +515,17 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             dupErr.code `shouldBe` ErrConflict
             dupErr.field `shouldBe` Just "username"
 
-            -- 4. GET /api/auth/me は有効 Cookie で 200 OK、未認証/不正 Cookie で 401
-            resMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
+            -- 4. GET /api/me は有効 Cookie で 200 OK、未認証/不正 Cookie で 401
+            resMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1)] Nothing
             assertStatusCode 200 resMe
             assertNoStoreHeader resMe
             meBody <- decodeBody resMe :: IO AuthSessionResponse
             meBody `shouldBe` regBody
 
-            resMeNoCookie <- sendRequest app Http.methodGet "/api/auth/me" [] Nothing
+            resMeNoCookie <- sendRequest app Http.methodGet "/api/me" [] Nothing
             assertStatusCode 401 resMeNoCookie
 
-            resMeBadCookie <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, "tamatsuzura_session=invalid-short")] Nothing
+            resMeBadCookie <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, "tamatsuzura_session=invalid-short")] Nothing
             assertStatusCode 401 resMeBadCookie
 
             -- 5. ログイン失敗 (パスワード不一致・未知ユーザー双方で同一形式の 401)
@@ -549,10 +550,10 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             cookie2 <- extractCookiePair setCookieLogin
             (cookie2 /= cookie1) `shouldBe` True
 
-            resOldMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
+            resOldMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1)] Nothing
             assertStatusCode 401 resOldMe
 
-            resNewMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
+            resNewMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie2)] Nothing
             assertStatusCode 200 resNewMe
 
             -- 7. ログアウトは CSRF 必須 (未添付 403)、正常時 204 + Cookie クリア + 以後 401
@@ -576,7 +577,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             clearCookie `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
             clearCookie `shouldSatisfy` Txt.isInfixOf "tamatsuzura_session=;"
 
-            resAfterLogout <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
+            resAfterLogout <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie2)] Nothing
             assertStatusCode 401 resAfterLogout
 
             -- 7b. HTTP/2 の複数 Cookie ヘッダ分割送信および非 UTF-8 兄弟 Cookie 混在時も
@@ -593,7 +594,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             resMeWithNonUtf8 <- sendRequest
                 app
                 Http.methodGet
-                "/api/auth/me"
+                "/api/me"
                 [ (Http.hCookie, "nonutf8=\xff\xfe")
                 , (Http.hCookie, cookie3)
                 ]
@@ -611,7 +612,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 200 resRotateSplit
             cookie4 <- extractCookiePair =<< extractSetCookieHeader resRotateSplit
 
-            resCookie3Revoked <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie3)] Nothing
+            resCookie3Revoked <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie3)] Nothing
             assertStatusCode 401 resCookie3Revoked
 
             -- ログイン済み状態からの別アカウント新規登録でも分割 Cookie 上の旧セッションが失効する
@@ -624,10 +625,10 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                 ]
                 (Just "{\"username\":\"alice_second\",\"password\":\"second-valid-pass\"}")
             assertStatusCode 201 resReRegSplit
-            resCookie4Revoked <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie4)] Nothing
+            resCookie4Revoked <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie4)] Nothing
             assertStatusCode 401 resCookie4Revoked
 
-            -- 8. 失効済みセッション (expires_at <= now) は GET /api/auth/me で 401 になる
+            -- 8. 失効済みセッション (expires_at <= now) は GET /api/me で 401 になる
             now <- getCurrentTime
             expiredTok <- mustRight (mkSessionToken (Txt.replicate 43 "z"))
             expiredCsrf <- mustRight (mkCsrfToken (Txt.replicate 43 "y"))
@@ -642,7 +643,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                     aliceId <- mustRight (Aeson.eitherDecode ("\"" <> LazyBS.fromStrict (TxtEnc.encodeUtf8 rawUid) <> "\""))
                     _ <- mustRight =<< withStorage (defaultStorageConfig dbPath) (\ h ->
                         createSessionWith h (hashSessionToken expiredTok) aliceId expiredCsrf expiredCreated expiredAt)
-                    resExp <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, sessionCookieName <> "=" <> BS8.replicate 43 'z')] Nothing
+                    resExp <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, sessionCookieName <> "=" <> BS8.replicate 43 'z')] Nothing
                     assertStatusCode 401 resExp
                 _ -> expectationFailure "Expected alice_01 row in database"
 
@@ -691,32 +692,32 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 200 resLogin2
             cookie2 <- extractCookiePair =<< extractSetCookieHeader resLogin2
 
-            -- 1. PUT /api/auth/profile updates and clears display_name (CSRF required)
+            -- 1. PUT /api/me/profile updates and clears display_name (CSRF required)
             let updProfPayload :: LazyBS.ByteString
                 updProfPayload = Aeson.encode $ Aeson.object
                     [ "display_name" Aeson..= ("新しい名前" :: Text)
                     ]
-            resProfNoCsrf <- sendRequest app Http.methodPut "/api/auth/profile"
+            resProfNoCsrf <- sendRequest app Http.methodPut "/api/me/profile"
                 [(Http.hCookie, cookie1)]
                 (Just updProfPayload)
             assertStatusCode 403 resProfNoCsrf
 
-            resProfUpd <- sendRequest app Http.methodPut "/api/auth/profile"
+            resProfUpd <- sendRequest app Http.methodPut "/api/me/profile"
                 [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
                 (Just updProfPayload)
             assertStatusCode 200 resProfUpd
             profUpd <- decodeBody resProfUpd :: IO UserProfile
             fmap toText profUpd.displayName `shouldBe` Just "新しい名前"
 
-            resProfClear <- sendRequest app Http.methodPut "/api/auth/profile"
+            resProfClear <- sendRequest app Http.methodPut "/api/me/profile"
                 [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
                 (Just "{\"display_name\":null}")
             assertStatusCode 200 resProfClear
             profCleared <- decodeBody resProfClear :: IO UserProfile
             profCleared.displayName `shouldBe` Nothing
 
-            -- 2. PUT /api/auth/password rejects wrong current_password (401 field="current_password") and short new_password (400)
-            resWrongCur <- sendRequest app Http.methodPut "/api/auth/password"
+            -- 2. PUT /api/me/password rejects wrong current_password (401 field="current_password") and short new_password (400)
+            resWrongCur <- sendRequest app Http.methodPut "/api/me/password"
                 [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
                 (Just "{\"current_password\":\"wrong-pass\",\"new_password\":\"brand-new-pass-123\"}")
             assertStatusCode 401 resWrongCur
@@ -724,13 +725,13 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             wrongCurErr.code `shouldBe` ErrUnauthorized
             wrongCurErr.field `shouldBe` Just "current_password"
 
-            resShortNew <- sendRequest app Http.methodPut "/api/auth/password"
+            resShortNew <- sendRequest app Http.methodPut "/api/me/password"
                 [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
                 (Just "{\"current_password\":\"initial-pass-123\",\"new_password\":\"short77\"}")
             assertStatusCode 400 resShortNew
 
             -- Valid password change rotates current session and revokes device 2
-            resPwChg <- sendRequest app Http.methodPut "/api/auth/password"
+            resPwChg <- sendRequest app Http.methodPut "/api/me/password"
                 [(Http.hCookie, cookie1), (csrfHeaderName, csrf1)]
                 (Just "{\"current_password\":\"initial-pass-123\",\"new_password\":\"brand-new-pass-123\"}")
             assertStatusCode 200 resPwChg
@@ -740,9 +741,9 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             (cookie1New /= cookie1) `shouldBe` True
 
             -- Old device 1 cookie and device 2 cookie are both revoked; new cookie works without Set-Cookie when recent
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
-            resMeRecent <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie2)] Nothing
+            resMeRecent <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1New)] Nothing
             assertStatusCode 200 resMeRecent
             lookup Http.hSetCookie (WaiTest.simpleHeaders resMeRecent) `shouldBe` Nothing
 
@@ -805,14 +806,14 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             zeroTimeout <- mustRight (mkBusyTimeoutMs 0)
             let zeroTimeoutApp :: Wai.Application
                 zeroTimeoutApp = mkFastTestApp defaultFastAuthConfig defaultHttpSecurityConfig (defaultStorageConfig dbPath) { busyTimeoutMs = zeroTimeout }
-            resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            resMeLocked <- sendRequest zeroTimeoutApp Http.methodGet "/api/me" [(Http.hCookie, cookie1New)] Nothing
             putMVar releaseLock ()
             takeMVar lockDone
             assertStatusCode 200 resMeLocked
             lookup Http.hSetCookie (WaiTest.simpleHeaders resMeLocked) `shouldBe` Nothing
 
-            -- Once write lock is released, GET /api/auth/me extends session and emits Set-Cookie
-            resMeExtended <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
+            -- Once write lock is released, GET /api/me extends session and emits Set-Cookie
+            resMeExtended <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1New)] Nothing
             assertStatusCode 200 resMeExtended
             refreshedSetCookie <- extractSetCookieHeader resMeExtended
             refreshedSetCookie `shouldSatisfy` Txt.isInfixOf "Max-Age="
@@ -859,8 +860,8 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             clearAllHdr `shouldSatisfy` Txt.isInfixOf "Max-Age=0"
             length (filter (\ (k, _) -> k == Http.hSetCookie) (WaiTest.simpleHeaders resRevokeAll)) `shouldBe` 1
 
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1New)] Nothing
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, cookieDeviceB)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookie1New)] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me" [(Http.hCookie, cookieDeviceB)] Nothing
 
             -- Logout with stale last_accessed_at must also emit only the single Max-Age=0 clear cookie
             resLoginForLogout <- sendRequest app Http.methodPost "/api/auth/login" []
@@ -1010,11 +1011,11 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                     , ("X-Forwarded-For", "198.51.100.6")
                     ]
             mapM_ (\ _ -> do
-                r <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders
+                r <- sendRequest app Http.methodPut "/api/me/password" pwHeaders
                     (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-1\"}")
                 assertStatusCode 401 r
                 ) ([1 .. 4] :: [Int])
-            resPwOk <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders
+            resPwOk <- sendRequest app Http.methodPut "/api/me/password" pwHeaders
                 (Just "{\"current_password\":\"correct-pass-123\",\"new_password\":\"rotated-pass-123\"}")
             assertStatusCode 200 resPwOk
             pwSession2 <- decodeBody resPwOk :: IO AuthSessionResponse
@@ -1026,11 +1027,11 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                     , ("X-Forwarded-For", "198.51.100.6")
                     ]
             mapM_ (\ _ -> do
-                r <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders2
+                r <- sendRequest app Http.methodPut "/api/me/password" pwHeaders2
                     (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-2\"}")
                 assertStatusCode 401 r
                 ) ([1 .. 5] :: [Int])
-            resPwLocked <- sendRequest app Http.methodPut "/api/auth/password" pwHeaders2
+            resPwLocked <- sendRequest app Http.methodPut "/api/me/password" pwHeaders2
                 (Just "{\"current_password\":\"wrong-current-pass\",\"new_password\":\"new-strong-pass-2\"}")
             assertStatusCode 429 resPwLocked
 
@@ -1116,11 +1117,11 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 200 resLogin3
             cookie3 <- extractSetCookieHeader resLogin3 >>= extractCookiePair
 
-            resMe1 <- sendRequest appM32 Http.methodGet "/api/auth/me" [(Http.hCookie, cookie1)] Nothing
+            resMe1 <- sendRequest appM32 Http.methodGet "/api/me" [(Http.hCookie, cookie1)] Nothing
             assertStatusCode 401 resMe1
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe1) `shouldBe` Nothing
 
-            resMe2 <- sendRequest appM32 Http.methodGet "/api/auth/me" [(Http.hCookie, cookie2)] Nothing
+            resMe2 <- sendRequest appM32 Http.methodGet "/api/me" [(Http.hCookie, cookie2)] Nothing
             assertStatusCode 200 resMe2
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe2) `shouldBe` Just expectedUidHdr
 
@@ -1157,7 +1158,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobMissingDoc) `shouldBe` Nothing
 
             -- Authenticated 401 on wrong current_password must NOT leak X-TamaTsuzura-User-Id
-            resBobBadPw <- sendRequest appM32 Http.methodPut "/api/auth/password"
+            resBobBadPw <- sendRequest appM32 Http.methodPut "/api/me/password"
                 [ (Http.hCookie, bobCookie)
                 , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobSess.csrfToken))
                 , ("X-Forwarded-For", "203.0.113.110")
@@ -1166,8 +1167,8 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             assertStatusCode 401 resBobBadPw
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resBobBadPw) `shouldBe` Nothing
 
-            -- Successful PUT /api/auth/password emits X-TamaTsuzura-User-Id and session_expires_at
-            resBobPwOk <- sendRequest appM32 Http.methodPut "/api/auth/password"
+            -- Successful PUT /api/me/password emits X-TamaTsuzura-User-Id and session_expires_at
+            resBobPwOk <- sendRequest appM32 Http.methodPut "/api/me/password"
                 [ (Http.hCookie, bobCookie)
                 , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobSess.csrfToken))
                 , ("X-Forwarded-For", "203.0.113.110")
@@ -1183,7 +1184,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
             mapM_ (\ i -> do
                 let ip :: ByteString
                     ip = "203.0.113." <> BS8.pack (show (120 + i))
-                r <- sendRequest appM32 Http.methodPut "/api/auth/password"
+                r <- sendRequest appM32 Http.methodPut "/api/me/password"
                     [ (Http.hCookie, bobCookie2)
                     , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobPwSess.csrfToken))
                     , ("X-Forwarded-For", ip)
@@ -1191,7 +1192,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                     (Just "{\"current_password\":\"wrong-current\",\"new_password\":\"m32-new-secret-3\"}")
                 assertStatusCode 401 r
                 ) ([1 .. 10] :: [Int])
-            resPwUserLocked <- sendRequest appM32 Http.methodPut "/api/auth/password"
+            resPwUserLocked <- sendRequest appM32 Http.methodPut "/api/me/password"
                 [ (Http.hCookie, bobCookie2)
                 , (csrfHeaderName, TxtEnc.encodeUtf8 (toText bobPwSess.csrfToken))
                 , ("X-Forwarded-For", "203.0.113.199")
@@ -1389,7 +1390,7 @@ walNonBlockingMeSpec = describe "CGI/WAL non-blocking read on authenticated GET 
                         pure ()
                     )
             _ <- mustRight =<< takeMVar lockAcquired
-            resMe <- sendRequest noWaitApp Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
+            resMe <- sendRequest noWaitApp Http.methodGet "/api/me" [(Http.hCookie, alice.cookieHeader)] Nothing
             putMVar releaseSignal ()
             takeMVar lockDone
             assertStatusCode 200 resMe
@@ -1455,21 +1456,21 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             cgiVerBody <- decodeBody resCgi :: IO SystemVersionInfo
             cgiVerBody `shouldBe` configuredVersion
 
-    it "serves /api/auth/preferences and /api/auth/preferences/cursors with auth, CSRF, optimistic lock, isolation, security headers, and cascade" $
+    it "serves /api/me/preferences and /api/me/cursors with auth, CSRF, optimistic lock, isolation, security headers, and cascade" $
         withFastTestApp defaultFastAuthConfig $ \ app dbPath -> do
             -- Unauthenticated requests return 401
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/preferences" [] Nothing
-            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/auth/preferences" []
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me/preferences" [] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/me/preferences" []
                 (Just (Aeson.encode (UpdateUserPreferencesRequest (Just 0) emptyUserPreferencesPayload)))
-            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/auth/preferences/cursors" [] Nothing
-            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/auth/preferences/cursors" []
+            assertStatusCode 401 =<< sendRequest app Http.methodGet "/api/me/cursors" [] Nothing
+            assertStatusCode 401 =<< sendRequest app Http.methodPut "/api/me/cursors" []
                 (Just (Aeson.encode (BatchUpsertCursorsRequest [])))
 
             alice <- registerUser app "pref_alice" "alice-pass-1234"
             bob <- registerUser app "pref_bob" "bob-pass-12345"
 
-            -- Initial GET /api/auth/preferences returns version=0, X-TamaTsuzura-User-Id, and Cache-Control: no-store
-            resGet0 <- sendRequest app Http.methodGet "/api/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
+            -- Initial GET /api/me/preferences returns version=0, X-TamaTsuzura-User-Id, and Cache-Control: no-store
+            resGet0 <- sendRequest app Http.methodGet "/api/me/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resGet0
             assertNoStoreHeader resGet0
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resGet0)
@@ -1506,13 +1507,13 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                         , savedSearches     = [sampleSavedSearch]
                         }
                     }
-            resNoCsrf <- sendRequest app Http.methodPut "/api/auth/preferences"
+            resNoCsrf <- sendRequest app Http.methodPut "/api/me/preferences"
                 [(Http.hCookie, alice.cookieHeader)]
                 (Just (Aeson.encode req1))
             assertStatusCode 403 resNoCsrf
 
             -- Valid PUT persists version=1 with X-TamaTsuzura-User-Id & Cache-Control: no-store
-            resPut1 <- sendRequest app Http.methodPut "/api/auth/preferences"
+            resPut1 <- sendRequest app Http.methodPut "/api/me/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode req1))
             assertStatusCode 200 resPut1
@@ -1525,7 +1526,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             pref1.preferences.savedSearches `shouldBe` [sampleSavedSearch]
 
             -- Stale base_version returns 409 Conflict with field=base_version
-            resStale <- sendRequest app Http.methodPut "/api/auth/preferences"
+            resStale <- sendRequest app Http.methodPut "/api/me/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode req1))
             assertStatusCode 409 resStale
@@ -1552,7 +1553,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                             }
                         }
                     }
-            resMedium <- sendRequest app Http.methodPut "/api/auth/preferences"
+            resMedium <- sendRequest app Http.methodPut "/api/me/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode mediumPayload))
             assertStatusCode 200 resMedium
@@ -1578,7 +1579,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                             }
                         }
                     }
-            resBig <- sendRequest app Http.methodPut "/api/auth/preferences"
+            resBig <- sendRequest app Http.methodPut "/api/me/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode bigPayload))
             assertStatusCode 413 resBig
@@ -1589,12 +1590,12 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             -- Oversized cursor batch (> 64 KiB raw HTTP limit) rejected with 413 at middleware layer
             let hugeCursorRaw :: LazyBS.ByteString
                 hugeCursorRaw = "{\"cursors\":[{\"document_id\":\"" <> LazyBS.replicate 70000 97 <> "\",\"cursor_offset\":0,\"scroll_top\":0,\"updated_at\":\"2026-12-08T00:00:00Z\"}]}"
-            resHugeCursor <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+            resHugeCursor <- sendRequest app Http.methodPut "/api/me/cursors"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just hugeCursorRaw)
             assertStatusCode 413 resHugeCursor
 
-            -- CGI SCRIPT_NAME=/api routing works identically for /auth/preferences (>16 KiB body limit included)
+            -- CGI SCRIPT_NAME=/api routing works identically for /me/preferences (>16 KiB body limit included)
             let cgiPrefApp :: Wai.Application
                 cgiPrefApp = mkCgiApplication CgiConfig
                     { storage      = defaultStorageConfig dbPath
@@ -1605,11 +1606,11 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                     , httpSecurity = defaultHttpSecurityConfig
                     , versionInfo  = emptySystemVersionInfo
                     }
-            resCgiPref <- sendRequest cgiPrefApp Http.methodGet "/auth/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
+            resCgiPref <- sendRequest cgiPrefApp Http.methodGet "/me/preferences" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resCgiPref
             cgiPrefBody <- decodeBody resCgiPref :: IO UserPreferencesResponse
             nonNegativeIntValue cgiPrefBody.version `shouldBe` 2
-            resCgiPut <- sendRequest cgiPrefApp Http.methodPut "/auth/preferences"
+            resCgiPut <- sendRequest cgiPrefApp Http.methodPut "/me/preferences"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode (UpdateUserPreferencesRequest (Just 2) mediumPayload.preferences)))
             assertStatusCode 200 resCgiPut
@@ -1617,7 +1618,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             nonNegativeIntValue cgiPutBody.version `shouldBe` 3
 
             -- Owner isolation: Bob still sees version=0
-            resBobGet <- sendRequest app Http.methodGet "/api/auth/preferences" [(Http.hCookie, bob.cookieHeader)] Nothing
+            resBobGet <- sendRequest app Http.methodGet "/api/me/preferences" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resBobGet
             bobPref <- decodeBody resBobGet :: IO UserPreferencesResponse
             nonNegativeIntValue bobPref.version `shouldBe` 0
@@ -1642,13 +1643,13 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                     , SyncedCursorPosition bobDoc.id 10 20 now
                     ]
             -- PUT cursors without CSRF returns 403
-            resCurNoCsrf <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+            resCurNoCsrf <- sendRequest app Http.methodPut "/api/me/cursors"
                 [(Http.hCookie, alice.cookieHeader)]
                 (Just (Aeson.encode cursorBatch))
             assertStatusCode 403 resCurNoCsrf
 
             -- Valid PUT cursors applies Alice's doc and silently skips Bob's doc
-            resCurPut <- sendRequest app Http.methodPut "/api/auth/preferences/cursors"
+            resCurPut <- sendRequest app Http.methodPut "/api/me/cursors"
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
                 (Just (Aeson.encode cursorBatch))
             assertStatusCode 200 resCurPut
@@ -1662,7 +1663,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                 }
 
             -- GET cursors returns Alice's doc only
-            resCurGet <- sendRequest app Http.methodGet "/api/auth/preferences/cursors"
+            resCurGet <- sendRequest app Http.methodGet "/api/me/cursors"
                 [(Http.hCookie, alice.cookieHeader)]
                 Nothing
             assertStatusCode 200 resCurGet
@@ -1678,7 +1679,7 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)] Nothing
             assertStatusCode 204 =<< sendRequest app Http.methodDelete (docPath <> "/permanent")
                 [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)] Nothing
-            resCurAfter <- sendRequest app Http.methodGet "/api/auth/preferences/cursors"
+            resCurAfter <- sendRequest app Http.methodGet "/api/me/cursors"
                 [(Http.hCookie, alice.cookieHeader)]
                 Nothing
             assertStatusCode 200 resCurAfter
@@ -1686,13 +1687,13 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             curAfterBody.cursors `shouldBe` []
 
 m71StorageUsageApiSpec :: Spec
-m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/auth/trash-retention" $ do
+m71StorageUsageApiSpec = describe "M71 Phase 1 /api/me/storage-usage and /api/me/trash-retention" $ do
     it "returns storage usage, enforces CSRF and validation on trash-retention, and isolates users" $
         withFastTestApp defaultFastAuthConfig $ \ app _dbPath -> do
             -- 1. Unauthenticated requests rejected with 401
-            resUnauthGet <- sendRequest app Http.methodGet "/api/auth/storage-usage" [] Nothing
+            resUnauthGet <- sendRequest app Http.methodGet "/api/me/storage-usage" [] Nothing
             assertStatusCode 401 resUnauthGet
-            resUnauthPut <- sendRequest app Http.methodPut "/api/auth/trash-retention" [] (Just "{\"trash_retention_days\":30}")
+            resUnauthPut <- sendRequest app Http.methodPut "/api/me/trash-retention" [] (Just "{\"trash_retention_days\":30}")
             assertStatusCode 401 resUnauthPut
 
             alice <- registerUser app "m71_api_alice" "alice-pass-1234"
@@ -1711,8 +1712,8 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             resTrash <- sendRequest app Http.methodDelete ("/api/documents/" <> TxtEnc.encodeUtf8 (toText doc2.id)) aliceHeaders Nothing
             assertStatusCode 200 resTrash
 
-            -- 3. GET /api/auth/storage-usage returns counts, bytes, quotas, no-store, and isolates Bob
-            resUsageAlice <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, alice.cookieHeader)] Nothing
+            -- 3. GET /api/me/storage-usage returns counts, bytes, quotas, no-store, and isolates Bob
+            resUsageAlice <- sendRequest app Http.methodGet "/api/me/storage-usage" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resUsageAlice
             assertNoStoreHeader resUsageAlice
             usageAlice <- decodeBody resUsageAlice :: IO StorageUsageResponse
@@ -1726,20 +1727,20 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             positiveIntValue usageAlice.maxRevisionsPerDocument `shouldSatisfy` (> 0)
             usageAlice.trashRetentionDays `shouldBe` Nothing
 
-            resUsageBob <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
+            resUsageBob <- sendRequest app Http.methodGet "/api/me/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resUsageBob
             usageBob <- decodeBody resUsageBob :: IO StorageUsageResponse
             nonNegativeIntValue usageBob.activeDocuments `shouldBe` 0
             nonNegativeIntValue usageBob.trashedDocuments `shouldBe` 0
             nonNegativeInt64Value usageBob.totalBytes `shouldBe` 0
 
-            -- 4. PUT /api/auth/trash-retention requires CSRF and validates bounds
-            resNoCsrf <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+            -- 4. PUT /api/me/trash-retention requires CSRF and validates bounds
+            resNoCsrf <- sendRequest app Http.methodPut "/api/me/trash-retention"
                 [(Http.hCookie, alice.cookieHeader)]
                 (Just "{\"trash_retention_days\":30}")
             assertStatusCode 403 resNoCsrf
 
-            resOutOfRange <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+            resOutOfRange <- sendRequest app Http.methodPut "/api/me/trash-retention"
                 aliceHeaders
                 (Just "{\"trash_retention_days\":0}")
             assertStatusCode 400 resOutOfRange
@@ -1747,34 +1748,34 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/auth/storage-usage and /api/
             errOutOfRange.code `shouldBe` ErrValidation
             errOutOfRange.field `shouldBe` Just "trash_retention_days"
 
-            resMissingKey <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+            resMissingKey <- sendRequest app Http.methodPut "/api/me/trash-retention"
                 aliceHeaders
                 (Just "{}")
             assertStatusCode 400 resMissingKey
 
-            -- 5. PUT /api/auth/trash-retention enables 30 days, persists, and disables cleanly with null
-            resEnable <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+            -- 5. PUT /api/me/trash-retention returns dedicated TrashRetentionResponse, persists, and disables cleanly with null
+            resEnable <- sendRequest app Http.methodPut "/api/me/trash-retention"
                 aliceHeaders
                 (Just "{\"trash_retention_days\":30}")
             assertStatusCode 200 resEnable
             assertNoStoreHeader resEnable
-            usageEnabled <- decodeBody resEnable :: IO StorageUsageResponse
-            fmap trashRetentionDaysValue usageEnabled.trashRetentionDays `shouldBe` Just 30
-            nonNegativeIntValue usageEnabled.activeDocuments `shouldBe` 1
-            nonNegativeIntValue usageEnabled.trashedDocuments `shouldBe` 1
+            retEnabled <- decodeBody resEnable :: IO TrashRetentionResponse
+            fmap trashRetentionDaysValue retEnabled.trashRetentionDays `shouldBe` Just 30
+            nonNegativeIntValue retEnabled.purgedCount `shouldBe` 0
 
             -- Bob remains unaffected (Nothing)
-            resUsageBob2 <- sendRequest app Http.methodGet "/api/auth/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
+            resUsageBob2 <- sendRequest app Http.methodGet "/api/me/storage-usage" [(Http.hCookie, bob.cookieHeader)] Nothing
             assertStatusCode 200 resUsageBob2
             usageBob2 <- decodeBody resUsageBob2 :: IO StorageUsageResponse
             usageBob2.trashRetentionDays `shouldBe` Nothing
 
-            resDisable <- sendRequest app Http.methodPut "/api/auth/trash-retention"
+            resDisable <- sendRequest app Http.methodPut "/api/me/trash-retention"
                 aliceHeaders
                 (Just "{\"trash_retention_days\":null}")
             assertStatusCode 200 resDisable
-            usageDisabled <- decodeBody resDisable :: IO StorageUsageResponse
-            usageDisabled.trashRetentionDays `shouldBe` Nothing
+            retDisabled <- decodeBody resDisable :: IO TrashRetentionResponse
+            retDisabled.trashRetentionDays `shouldBe` Nothing
+            nonNegativeIntValue retDisabled.purgedCount `shouldBe` 0
 
 m71SessionsAndAccountDeleteApiSpec :: Spec
 m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions management and self-service account deletion" $ do
@@ -1875,9 +1876,9 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resDel2)
                 `shouldBe` Just (TxtEnc.encodeUtf8 (toText regBody.user.id))
 
-            resDev2Me <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev2Cookie)] Nothing
+            resDev2Me <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, dev2Cookie)] Nothing
             assertStatusCode 401 resDev2Me
-            resDev3Me <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev3Cookie)] Nothing
+            resDev3Me <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, dev3Cookie)] Nothing
             assertStatusCode 200 resDev3Me
 
             -- 6. POST /api/auth/sessions/revoke-others requires CSRF and revokes Device 3 while keeping Device 1 signed in
@@ -1893,12 +1894,12 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             revokedBody <- decodeBody resRevokeOthers :: IO RevokeSessionsResponse
             nonNegativeIntValue revokedBody.revokedCount `shouldBe` 1
 
-            resDev3After <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, dev3Cookie)] Nothing
+            resDev3After <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, dev3Cookie)] Nothing
             assertStatusCode 401 resDev3After
-            resDev1After <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, regCookie)] Nothing
+            resDev1After <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, regCookie)] Nothing
             assertStatusCode 200 resDev1After
 
-    it "deletes user account via DELETE /api/auth/account only after CSRF + password re-authentication with rate limiting and cascades owned data" $
+    it "deletes user account via POST /api/me/delete only after CSRF + password re-authentication with rate limiting and cascades owned data" $
         withFastTestApp defaultFastAuthConfig $ \ app dbPath -> do
             alice <- registerUser app "m71_del_alice" "alice-delete-123"
             bob   <- registerUser app "m71_del_bob"   "bob-keep-123"
@@ -1916,10 +1917,10 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             assertStatusCode 201 resBDoc
 
             -- 1. Unauthenticated / missing CSRF rejected
-            resUnauth <- sendRequest app Http.methodDelete "/api/auth/account" []
+            resUnauth <- sendRequest app Http.methodPost "/api/me/delete" []
                 (Just "{\"current_password\":\"alice-delete-123\"}")
             assertStatusCode 401 resUnauth
-            resNoCsrf <- sendRequest app Http.methodDelete "/api/auth/account" [(Http.hCookie, alice.cookieHeader)]
+            resNoCsrf <- sendRequest app Http.methodPost "/api/me/delete" [(Http.hCookie, alice.cookieHeader)]
                 (Just "{\"current_password\":\"alice-delete-123\"}")
             assertStatusCode 403 resNoCsrf
 
@@ -1927,7 +1928,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn ->
                 SQLite.execute_ conn "UPDATE sessions SET last_accessed_at = 1577836800000000"
-            resWrong1 <- sendRequest app Http.methodDelete "/api/auth/account" aliceHeaders
+            resWrong1 <- sendRequest app Http.methodPost "/api/me/delete" aliceHeaders
                 (Just "{\"current_password\":\"wrong-pass-1\"}")
             assertStatusCode 401 resWrong1
             lookup "Set-Cookie" (WaiTest.simpleHeaders resWrong1) `shouldBe` Nothing
@@ -1936,7 +1937,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             errWrong1.field `shouldBe` Just "current_password"
 
             -- 3. Valid password permanently deletes Alice, clears cookie, omits X-TamaTsuzura-User-Id, cleans delacct rate-limit rows, and leaves Bob intact
-            resDelOk <- sendRequest app Http.methodDelete "/api/auth/account" aliceHeaders
+            resDelOk <- sendRequest app Http.methodPost "/api/me/delete" aliceHeaders
                 (Just "{\"current_password\":\"alice-delete-123\"}")
             assertStatusCode 204 resDelOk
             assertNoStoreHeader resDelOk
@@ -1958,7 +1959,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             remBurstRows `shouldBe` []
 
             -- Old session and login both rejected after deletion
-            resAliceMeAfter <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
+            resAliceMeAfter <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 401 resAliceMeAfter
             resAliceLoginAfter <- sendRequest app Http.methodPost "/api/auth/login" []
                 (Just "{\"username\":\"m71_del_alice\",\"password\":\"alice-delete-123\"}")
@@ -1973,12 +1974,12 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             -- 4. Rate-limit enforcement on repeated wrong-password attempts against Bob's account
             mapM_
                 (\ _ -> do
-                    r <- sendRequest app Http.methodDelete "/api/auth/account" bobHeaders
+                    r <- sendRequest app Http.methodPost "/api/me/delete" bobHeaders
                         (Just "{\"current_password\":\"wrong-bob-pw\"}")
                     assertStatusCode 401 r
                 )
                 ([1 .. 5] :: [Int])
-            resBobLimited <- sendRequest app Http.methodDelete "/api/auth/account" bobHeaders
+            resBobLimited <- sendRequest app Http.methodPost "/api/me/delete" bobHeaders
                 (Just "{\"current_password\":\"bob-keep-123\"}")
             assertStatusCode 429 resBobLimited
 
@@ -2081,8 +2082,8 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             initStatus <- decodeBody resInitStatus :: IO DocumentShareStatusResponse
             initStatus `shouldBe` ShareNotShared
 
-            -- CSRF is required on POST /share
-            resNoCsrf <- sendRequest app Http.methodPost sharePath
+            -- CSRF is required on PUT /share
+            resNoCsrf <- sendRequest app Http.methodPut sharePath
                 [(Http.hCookie, alice.cookieHeader)]
                 (Just (Aeson.encode (Aeson.object [])))
             assertStatusCode 403 resNoCsrf
@@ -2093,7 +2094,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
                 pastIso = "2020-01-01T00:00:00Z"
                 futureIso :: UTCTime
                 futureIso = addUTCTime 3600 now
-            resPast <- sendRequest app Http.methodPost sharePath
+            resPast <- sendRequest app Http.methodPut sharePath
                 [ (Http.hCookie, alice.cookieHeader)
                 , ("X-CSRF-Token", alice.csrfToken)
                 ]
@@ -2101,7 +2102,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             assertStatusCode 400 resPast
 
             -- Create active share without passcode
-            resCreate <- sendRequest app Http.methodPost sharePath
+            resCreate <- sendRequest app Http.methodPut sharePath
                 [ (Http.hCookie, alice.cookieHeader)
                 , ("X-CSRF-Token", alice.csrfToken)
                 ]
@@ -2136,7 +2137,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             rawPubJson `shouldSatisfy` (not . Txt.isInfixOf (toText doc.id))
 
             -- Update share: set passcode + rotate token
-            resRotate <- sendRequest app Http.methodPost sharePath
+            resRotate <- sendRequest app Http.methodPut sharePath
                 [ (Http.hCookie, alice.cookieHeader)
                 , ("X-CSRF-Token", alice.csrfToken)
                 ]
@@ -2206,8 +2207,8 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             resAfterDel <- sendRequest app Http.methodGet pubPath2 [] Nothing
             assertStatusCode 404 resAfterDel
 
-            -- Recreate share, soft delete document -> public link immediately 404 and POST /share returns 409
-            resCreateAgain <- sendRequest app Http.methodPost sharePath
+            -- Recreate share, soft delete document -> public link immediately 404 and PUT /share returns 409
+            resCreateAgain <- sendRequest app Http.methodPut sharePath
                 [ (Http.hCookie, alice.cookieHeader)
                 , ("X-CSRF-Token", alice.csrfToken)
                 ]
@@ -2227,7 +2228,7 @@ m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions manag
             resAfterTrash <- sendRequest app Http.methodGet pubPath3 [] Nothing
             assertStatusCode 404 resAfterTrash
 
-            resShareTrashed <- sendRequest app Http.methodPost sharePath
+            resShareTrashed <- sendRequest app Http.methodPut sharePath
                 [ (Http.hCookie, alice.cookieHeader)
                 , ("X-CSRF-Token", alice.csrfToken)
                 ]
@@ -2279,8 +2280,8 @@ m75VaultMiddlewareSpec = describe "M75 Phase 1: WAI AuthContext + Vault middlewa
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resLogin) `shouldBe` Just expectedUid
             lookup Http.hSetCookie (WaiTest.simpleHeaders resLogin) `shouldSatisfy` (/= Nothing)
 
-            -- Authenticated GET /api/auth/me works via Vault AuthContext without extra Servant cookie/IsSecure params
-            resMe <- sendRequest app Http.methodGet "/api/auth/me" [(Http.hCookie, alice.cookieHeader)] Nothing
+            -- Authenticated GET /api/me works via Vault AuthContext without extra Servant cookie/IsSecure params
+            resMe <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, alice.cookieHeader)] Nothing
             assertStatusCode 200 resMe
             lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resMe) `shouldBe` Just expectedUid
 

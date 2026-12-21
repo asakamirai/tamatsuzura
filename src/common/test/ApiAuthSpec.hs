@@ -24,6 +24,7 @@ import           TamaTsuzura.Common.Api
     , BootstrapSection(..)
     , CreateDocumentRequest(..)
     , DeleteFolderRequest(..)
+    , DeleteTagRequest(..)
     , DocumentBatchAction(..)
     , DocumentBatchRequest(..)
     , DocumentBatchResponse(..)
@@ -85,12 +86,14 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Api.Raw
     ( RawBatchFetchDocumentsRequest
     , RawCreateDocumentRequest
+    , RawDeleteTagRequest
     , RawDocumentBatchRequest
     , RawRegisterRequest
     , RawUpdateDocumentRequest
     , RawUpsertDocumentShareRequest
     , validateRawBatchFetchDocumentsRequest
     , validateRawCreateDocumentRequest
+    , validateRawDeleteTagRequest
     , validateRawDocumentBatchRequest
     , validateRawRegisterRequest
     , validateRawUpdateDocumentRequest
@@ -109,6 +112,7 @@ import           TamaTsuzura.Common.Auth
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UpdateProfileRequest(..)
     , UpdateTrashRetentionRequest(..)
     , UserId
@@ -493,33 +497,50 @@ spec = do
                 (Right tag, Right fp) -> do
                     let tagRes :: TagListResponse
                         tagRes = TagListResponse
-                            { tags      = [tag]
-                            , tagCounts = [TagCountEntry { tag = tag, count = clampNonNegativeInt 4 }]
+                            { tagCounts = [TagCountEntry { tag = tag, count = clampNonNegativeInt 4 }]
                             }
                         folderRes :: FolderListResponse
                         folderRes = FolderListResponse
-                            { folders      = [fp]
-                            , folderCounts = [FolderCountEntry { folder = fp, count = clampNonNegativeInt 3 }]
+                            { folderCounts = [FolderCountEntry { folder = fp, count = clampNonNegativeInt 3 }]
                             , rootCount    = clampNonNegativeInt 2
                             , totalCount   = clampNonNegativeInt 5
                             }
+                    tagRes.tags `shouldBe` [tag]
+                    folderRes.folders `shouldBe` [fp]
+                    -- Canonical M80 RF-API-05 JSON omits redundant "tags"/"folders" arrays
+                    Aeson.toJSON tagRes `shouldBe` Aeson.object
+                        [ "tag_counts" Aeson..= [TagCountEntry { tag = tag, count = clampNonNegativeInt 4 }]
+                        ]
+                    Aeson.toJSON folderRes `shouldBe` Aeson.object
+                        [ "folder_counts" Aeson..= [FolderCountEntry { folder = fp, count = clampNonNegativeInt 3 }]
+                        , "root_count"    Aeson..= (2 :: Int)
+                        , "total_count"   Aeson..= (5 :: Int)
+                        ]
                     Aeson.decode (Aeson.encode tagRes) `shouldBe` Just tagRes
                     Aeson.decode (Aeson.encode emptyTagListResponse) `shouldBe` Just emptyTagListResponse
                     -- Backward compatibility: legacy JSON containing only "tags"
                     (Aeson.decode "{\"tags\":[\"work\"]}" :: Maybe TagListResponse)
                         `shouldBe` Just (mkSimpleTagListResponse [tag])
-                    (Aeson.decode "{\"tags\":[],\"tag_counts\":[{\"tag\":\"work\",\"count\":-1}]}" :: Maybe TagListResponse)
+                    (Aeson.decode "{\"tag_counts\":[{\"tag\":\"work\",\"count\":-1}]}" :: Maybe TagListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"tag_counts\":null}" :: Maybe TagListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"tag_counts\":null,\"tags\":[\"work\"]}" :: Maybe TagListResponse)
                         `shouldBe` Nothing
                     Aeson.decode (Aeson.encode folderRes) `shouldBe` Just folderRes
                     Aeson.decode (Aeson.encode emptyFolderListResponse) `shouldBe` Just emptyFolderListResponse
                     -- Backward compatibility: legacy JSON containing only "folders"
                     (Aeson.decode "{\"folders\":[\"projects/tamatsuzura\"]}" :: Maybe FolderListResponse)
                         `shouldBe` Just (mkSimpleFolderListResponse [fp])
-                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[{\"folder\":\"work\",\"count\":-1}],\"root_count\":0,\"total_count\":0}" :: Maybe FolderListResponse)
+                    (Aeson.decode "{\"folder_counts\":null}" :: Maybe FolderListResponse)
                         `shouldBe` Nothing
-                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[],\"root_count\":-1,\"total_count\":0}" :: Maybe FolderListResponse)
+                    (Aeson.decode "{\"folder_counts\":[],\"root_count\":null,\"total_count\":0}" :: Maybe FolderListResponse)
                         `shouldBe` Nothing
-                    (Aeson.decode "{\"folders\":[],\"folder_counts\":[],\"root_count\":0,\"total_count\":-1}" :: Maybe FolderListResponse)
+                    (Aeson.decode "{\"folder_counts\":[{\"folder\":\"work\",\"count\":-1}],\"root_count\":0,\"total_count\":0}" :: Maybe FolderListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"folder_counts\":[],\"root_count\":-1,\"total_count\":0}" :: Maybe FolderListResponse)
+                        `shouldBe` Nothing
+                    (Aeson.decode "{\"folder_counts\":[],\"root_count\":0,\"total_count\":-1}" :: Maybe FolderListResponse)
                         `shouldBe` Nothing
                 _ -> expectationFailure "Expected sample tag and folder path to construct successfully"
 
@@ -953,6 +974,32 @@ spec = do
             Aeson.decode (Aeson.encode reqOn) `shouldBe` Just reqOn
             Aeson.decode (Aeson.encode reqOff) `shouldBe` Just reqOff
             (Aeson.decode "{}" :: Maybe UpdateTrashRetentionRequest) `shouldBe` Nothing
+
+            -- TrashRetentionResponse (M80 RF-API-05) roundtrip and strict JSON keys
+            retDays7 <- either (fail . show) pure (validateTrashRetentionDays (Just 7))
+            let retResOn :: TrashRetentionResponse
+                retResOn = TrashRetentionResponse { trashRetentionDays = retDays7, purgedCount = clampNonNegativeInt 2 }
+                retResOff :: TrashRetentionResponse
+                retResOff = TrashRetentionResponse { trashRetentionDays = Nothing, purgedCount = zeroNonNegativeInt }
+            Aeson.decode (Aeson.encode retResOn) `shouldBe` Just retResOn
+            Aeson.decode (Aeson.encode retResOff) `shouldBe` Just retResOff
+            (Aeson.decode "{}" :: Maybe TrashRetentionResponse) `shouldBe` Nothing
+            (Aeson.decode "{\"trash_retention_days\":null,\"purged_count\":-1}" :: Maybe TrashRetentionResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"trash_retention_days\":0,\"purged_count\":0}" :: Maybe TrashRetentionResponse)
+                `shouldBe` Nothing
+
+            -- DeleteTagRequest & RawDeleteTagRequest (M80 RF-API-05)
+            Right delTag <- pure (mkTag "with/slash,and,comma")
+            let delTagReq :: DeleteTagRequest
+                delTagReq = DeleteTagRequest { tag = delTag }
+            Aeson.decode (Aeson.encode delTagReq) `shouldBe` Just delTagReq
+            rawDelTag <- either fail pure (Aeson.eitherDecode "{\"tag\":\"with/slash,and,comma\"}" :: Either String RawDeleteTagRequest)
+            validateRawDeleteTagRequest rawDelTag `shouldBe` Right delTagReq
+            rawBadDelTag <- either fail pure (Aeson.eitherDecode "{\"tag\":\"\"}" :: Either String RawDeleteTagRequest)
+            case validateRawDeleteTagRequest rawBadDelTag of
+                Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "tag"
+                Right _ -> expectationFailure "Expected empty tag validation failure"
 
     describe "M71 Phase 2 SessionId, ActiveSessionInfo, and DeleteAccountRequest DTOs" $ do
         it "validates SessionId boundaries and maps validationErrorField to session_id" $ do

@@ -20,11 +20,14 @@ module TamaTsuzura.Server.Storage
     , getUserStorageUsageSummaryAt
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
+    , updateUserTrashRetentionResult
+    , updateUserTrashRetentionResultAt
     , recalculateStorageUsage
       -- * 文書 CRUD (re-export)
     , createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
+    , createDocumentWithIdempotencyStatus
     , getDocument
     , listDocuments
     , listDocumentsAt
@@ -76,6 +79,7 @@ module TamaTsuzura.Server.Storage
     , upsertUserCursorPositionsAt
       -- * 文書テンプレート CRUD (re-export)
     , listUserTemplates
+    , getUserTemplate
     , createUserTemplate
     , createUserTemplateWith
     , updateUserTemplate
@@ -160,6 +164,7 @@ import           TamaTsuzura.Server.Storage.Document
     ( createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
+    , createDocumentWithIdempotencyStatus
     , getDocument
     , setDocumentPinned
     , updateDocument
@@ -237,6 +242,7 @@ import           TamaTsuzura.Server.Storage.Templates
     ( createUserTemplate
     , createUserTemplateWith
     , deleteUserTemplate
+    , getUserTemplate
     , listUserTemplates
     , updateUserTemplate
     , updateUserTemplateAt
@@ -255,6 +261,8 @@ import           TamaTsuzura.Server.Storage.Trash
     , softDeleteDocumentAt
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
+    , updateUserTrashRetentionResult
+    , updateUserTrashRetentionResultAt
     )
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle

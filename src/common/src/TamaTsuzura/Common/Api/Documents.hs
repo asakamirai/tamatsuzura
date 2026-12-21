@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds             #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -15,10 +16,12 @@ module TamaTsuzura.Common.Api.Documents
     , mkDocumentListResponse
     , TagCountEntry(..)
     , TagListResponse(..)
+    , tagListTags
     , emptyTagListResponse
     , mkSimpleTagListResponse
     , FolderCountEntry(..)
     , FolderListResponse(..)
+    , folderListFolders
     , emptyFolderListResponse
     , mkSimpleFolderListResponse
     ) where
@@ -30,6 +33,7 @@ import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
+import           GHC.Records                   (HasField(..))
 import           TamaTsuzura.Common.Document
     ( DocumentBody
     , DocumentFormat
@@ -338,27 +342,31 @@ instance FromJSON TagCountEntry where
             <$> obj Aeson..: "tag"
             <*> obj Aeson..: "count"
 
--- | タグ一覧 API (@GET /api/tags@) のレスポンス DTO。
--- 既存クライアント互換の @tags@ 配列を維持しつつ、タグ管理 UI 向けの文書件数配列 (@tag_counts@) を併載する。
-data TagListResponse = TagListResponse
-    { tags      :: ![Tag]
-      -- ^ 対象ステータスで使用されている重複なし・昇順ソート済みタグ一覧
-    , tagCounts :: ![TagCountEntry]
-      -- ^ 各タグの所属文書件数一覧 (昇順)
+-- | タグ一覧 API (@GET /api/tags@) のレスポンス DTO (M80 RF-API-05)。
+-- 冗長な @tags@ 配列を廃止し、各タグと所属文書件数の単一配列 @tag_counts@ へ統一する。
+-- 'FromJSON' では過渡期互換のため旧形式 (@tags@ のみの JSON) もフォールバック受理する。
+newtype TagListResponse = TagListResponse
+    { tagCounts :: [TagCountEntry]
+      -- ^ 各タグの所属文書件数一覧 (重複なし・昇順)
     } deriving (Eq)
+
+-- | 'TagListResponse' から重複なし・昇順のタグ名一覧を導出する。
+tagListTags :: TagListResponse -> [Tag]
+tagListTags res = map (.tag) res.tagCounts
+
+instance HasField "tags" TagListResponse [Tag] where
+    getField = tagListTags
 
 -- | タグおよび件数がすべて空の 'TagListResponse'。
 emptyTagListResponse :: TagListResponse
 emptyTagListResponse = TagListResponse
-    { tags      = []
-    , tagCounts = []
+    { tagCounts = []
     }
 
--- | タグ一覧のみから件数未指定の 'TagListResponse' を構築する (主にテスト・互換用途)。
+-- | タグ一覧のみから件数 0 の 'TagListResponse' を構築する (主にテスト・互換用途)。
 mkSimpleTagListResponse :: [Tag] -> TagListResponse
 mkSimpleTagListResponse ts = TagListResponse
-    { tags      = ts
-    , tagCounts = []
+    { tagCounts = map (\ t -> TagCountEntry { tag = t, count = zeroNonNegativeInt }) ts
     }
 
 instance ToText TagListResponse where
@@ -369,20 +377,18 @@ instance Show TagListResponse where
 
 instance ToJSON TagListResponse where
     toJSON res = Aeson.object
-        [ "tags"       Aeson..= res.tags
-        , "tag_counts" Aeson..= res.tagCounts
+        [ "tag_counts" Aeson..= res.tagCounts
         ]
 
     toEncoding res = Aeson.pairs
-        (  "tags"       Aeson..= res.tags
-        <> "tag_counts" Aeson..= res.tagCounts
-        )
+        ("tag_counts" Aeson..= res.tagCounts)
 
 instance FromJSON TagListResponse where
-    parseJSON = Aeson.withObject "TagListResponse" $ \ obj ->
-        TagListResponse
-            <$> obj Aeson..:  "tags"
-            <*> obj Aeson..:! "tag_counts" Aeson..!= []
+    parseJSON = Aeson.withObject "TagListResponse" $ \ obj -> do
+        mCounts <- obj Aeson..:! "tag_counts"
+        case mCounts of
+            Just entries -> pure TagListResponse { tagCounts = entries }
+            Nothing      -> mkSimpleTagListResponse <$> obj Aeson..: "tags"
 
 -- | フォルダごとの直接所属文書件数エントリ。
 -- 親フォルダ配下の合算件数はクライアント側のフォルダ階層ツリー構築時に集計する。
@@ -410,34 +416,38 @@ instance FromJSON FolderCountEntry where
             <$> obj Aeson..: "folder"
             <*> obj Aeson..: "count"
 
--- | フォルダ一覧 API (@GET /api/folders@) のレスポンス DTO。
--- 既存クライアント互換の @folders@ 配列を維持しつつ、フォルダ階層ツリー表示および
--- ルート直下 (未分類) 絞り込み用の件数メタデータ (@folder_counts@, @root_count@, @total_count@) を併載する。
+-- | フォルダ一覧 API (@GET /api/folders@) のレスポンス DTO (M80 RF-API-05)。
+-- 冗長な @folders@ 配列を廃止し、件数付き配列 (@folder_counts@)・ルート未分類件数 (@root_count@)・
+-- 総文書件数 (@total_count@) の単一表現へ統一する。
+-- 'FromJSON' では過渡期互換のため旧形式 (@folders@ のみの JSON) もフォールバック受理する。
 data FolderListResponse = FolderListResponse
-    { folders      :: ![FolderPath]
-      -- ^ 対象ステータスで使用されている重複なし・昇順ソート済みフォルダパス一覧
-    , folderCounts :: ![FolderCountEntry]
-      -- ^ 各フォルダ直下に属する文書件数一覧 (昇順)
+    { folderCounts :: ![FolderCountEntry]
+      -- ^ 各フォルダ直下に属する文書件数一覧 (重複なし・昇順)
     , rootCount    :: !NonNegativeInt
       -- ^ ルート直下 (未分類: @folder IS NULL@) の文書件数 (0 以上)
     , totalCount   :: !NonNegativeInt
       -- ^ 対象ステータス全体の総文書件数 (0 以上)
     } deriving (Eq)
 
+-- | 'FolderListResponse' から重複なし・昇順のフォルダパス一覧を導出する。
+folderListFolders :: FolderListResponse -> [FolderPath]
+folderListFolders res = map (.folder) res.folderCounts
+
+instance HasField "folders" FolderListResponse [FolderPath] where
+    getField = folderListFolders
+
 -- | フォルダおよび文書件数がすべて空の 'FolderListResponse'。
 emptyFolderListResponse :: FolderListResponse
 emptyFolderListResponse = FolderListResponse
-    { folders      = []
-    , folderCounts = []
+    { folderCounts = []
     , rootCount    = zeroNonNegativeInt
     , totalCount   = zeroNonNegativeInt
     }
 
--- | フォルダパス一覧のみから件数未指定の 'FolderListResponse' を構築する (主にテスト・互換用途)。
+-- | フォルダパス一覧のみから件数 0 の 'FolderListResponse' を構築する (主にテスト・互換用途)。
 mkSimpleFolderListResponse :: [FolderPath] -> FolderListResponse
 mkSimpleFolderListResponse fps = FolderListResponse
-    { folders      = fps
-    , folderCounts = []
+    { folderCounts = map (\ fp -> FolderCountEntry { folder = fp, count = zeroNonNegativeInt }) fps
     , rootCount    = zeroNonNegativeInt
     , totalCount   = zeroNonNegativeInt
     }
@@ -450,23 +460,29 @@ instance Show FolderListResponse where
 
 instance ToJSON FolderListResponse where
     toJSON res = Aeson.object
-        [ "folders"       Aeson..= res.folders
-        , "folder_counts" Aeson..= res.folderCounts
+        [ "folder_counts" Aeson..= res.folderCounts
         , "root_count"    Aeson..= res.rootCount
         , "total_count"   Aeson..= res.totalCount
         ]
 
     toEncoding res = Aeson.pairs
-        (  "folders"       Aeson..= res.folders
-        <> "folder_counts" Aeson..= res.folderCounts
+        (  "folder_counts" Aeson..= res.folderCounts
         <> "root_count"    Aeson..= res.rootCount
         <> "total_count"   Aeson..= res.totalCount
         )
 
 instance FromJSON FolderListResponse where
-    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj ->
-        FolderListResponse
-            <$> obj Aeson..:  "folders"
-            <*> obj Aeson..:! "folder_counts" Aeson..!= []
-            <*> obj Aeson..:! "root_count"    Aeson..!= zeroNonNegativeInt
-            <*> obj Aeson..:! "total_count"   Aeson..!= zeroNonNegativeInt
+    parseJSON = Aeson.withObject "FolderListResponse" $ \ obj -> do
+        mCounts <- obj Aeson..:! "folder_counts"
+        entries <- case mCounts of
+            Just es -> pure es
+            Nothing -> do
+                fps <- obj Aeson..: "folders"
+                pure (map (\ fp -> FolderCountEntry { folder = fp, count = zeroNonNegativeInt }) fps)
+        rCnt <- obj Aeson..:! "root_count"  Aeson..!= zeroNonNegativeInt
+        tCnt <- obj Aeson..:! "total_count" Aeson..!= zeroNonNegativeInt
+        pure FolderListResponse
+            { folderCounts = entries
+            , rootCount    = rCnt
+            , totalCount   = tCnt
+            }

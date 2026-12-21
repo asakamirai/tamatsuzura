@@ -614,8 +614,7 @@ listTagsWithStatusInTx ownerId statusFilter = do
         :: StorageTx 'ReadOnly [TagCountDbRow]
     entries <- txLiftEither (traverse decodeTagEntry rows)
     pure TagListResponse
-        { tags      = map (.tag) entries
-        , tagCounts = entries
+        { tagCounts = entries
         }
   where
     decodeTagEntry :: TagCountDbRow -> Either StorageError TagCountEntry
@@ -661,8 +660,7 @@ listFoldersInTx ownerId statusFilter = do
         let totalCnt :: Int
             totalCnt = foldl' (\ acc entry -> acc + nonNegativeIntValue entry.count) rootCnt entries
         Right FolderListResponse
-            { folders      = map (.folder) entries
-            , folderCounts = entries
+            { folderCounts = entries
             , rootCount    = clampNonNegativeInt rootCnt
             , totalCount   = clampNonNegativeInt totalCnt
             }

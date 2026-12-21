@@ -158,6 +158,7 @@ import           TamaTsuzura.Common.Auth
     , RevokeSessionsResponse(..)
     , SessionId
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UpdateProfileRequest(..)
     , UpdateTrashRetentionRequest(..)
     , UserId
@@ -206,6 +207,7 @@ import           TamaTsuzura.Client.State
     , failAsyncLoad
     , finishAsyncMutation
     , isAsyncLoading
+    , mapAsyncReady
     , startAsyncLoad
     , isAccountSettingsBusy
     , SettingsTab(..)
@@ -310,7 +312,7 @@ import           TamaTsuzura.Client.Update.Swr
     , triggerSwrBootProbe
     )
 
--- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
+-- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/me@) トリガ
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
     modifyDeviceM $ \ d -> d
@@ -708,7 +710,7 @@ handleHealthChecked env eHealth = do
                 _ -> pure ()
         Left _ -> pure ()
 
--- | 'AuthSessionChecked' アクションを処理する: @GET /api/auth/me@ の結果受信 (認証セッション世代番号, 結果)
+-- | 'AuthSessionChecked' アクションを処理する: @GET /api/me@ の結果受信 (認証セッション世代番号, 結果)
 handleAuthSessionChecked ::
        ClientEnv
     -> SessionSeq
@@ -871,7 +873,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                 syncEditorShortcuts env
         _ -> pure ()
 
--- | 'AuthSessionRevalidated' アクションを処理する: オフラインキャッシュ認証状態からのオンライン復帰時 @GET /api/auth/me@ 再認証結果 (世代番号, 手動再読込由来か, 結果)
+-- | 'AuthSessionRevalidated' アクションを処理する: オフラインキャッシュ認証状態からのオンライン復帰時 @GET /api/me@ 再認証結果 (世代番号, 手動再読込由来か, 結果)
 handleAuthSessionRevalidated ::
        ClientEnv
     -> SessionSeq
@@ -1230,7 +1232,7 @@ handleInputAccountDisplayName :: Text -> Effect () () ClientState ClientAction
 handleInputAccountDisplayName raw =
     modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { accountDisplayNameInput = raw, panelError = Nothing } })
 
--- | 'SubmitAccountProfile' アクションを処理する: @PUT /api/auth/profile@ の送信
+-- | 'SubmitAccountProfile' アクションを処理する: @PUT /api/me/profile@ の送信
 handleSubmitAccountProfile :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitAccountProfile env = do
     st <- get
@@ -1256,7 +1258,7 @@ handleSubmitAccountProfile env = do
                         withAuthedApi env (\ api -> AccountSettingsAct . AccountProfileUpdated seqNo <$> updateUserProfile api session.csrfToken req)
         _ -> pure ()
 
--- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/auth/profile@ の応答受信 (認証世代, 結果)
+-- | 'AccountProfileUpdated' アクションを処理する: @PUT /api/me/profile@ の応答受信 (認証世代, 結果)
 handleAccountProfileUpdated ::
        ClientEnv
     -> SessionSeq
@@ -1362,7 +1364,7 @@ handleToggleNewPasswordConfirmVisibility =
                 s
             else s
 
--- | 'SubmitChangePassword' アクションを処理する: @PUT /api/auth/password@ の送信
+-- | 'SubmitChangePassword' アクションを処理する: @PUT /api/me/password@ の送信
 handleSubmitChangePassword :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitChangePassword env = do
     st <- get
@@ -1401,7 +1403,7 @@ handleSubmitChangePassword env = do
                                     withAuthedApi env (\ api -> AccountSettingsAct . PasswordChanged seqNo <$> changeUserPassword api session.csrfToken req)
         _ -> pure ()
 
--- | 'PasswordChanged' アクションを処理する: @PUT /api/auth/password@ の応答受信 (認証世代, 結果)
+-- | 'PasswordChanged' アクションを処理する: @PUT /api/me/password@ の応答受信 (認証世代, 結果)
 handlePasswordChanged ::
        ClientEnv
     -> SessionSeq
@@ -1572,7 +1574,7 @@ handleRefreshStorageUsage env = do
             io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
         _ -> pure ()
 
--- | 'StorageUsageLoaded' アクションを処理する: @GET /api/auth/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
+-- | 'StorageUsageLoaded' アクションを処理する: @GET /api/me/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
 handleStorageUsageLoaded ::
        ClientEnv
     -> SessionSeq
@@ -1762,7 +1764,7 @@ handleSelectTrashRetentionDays mDays =
                 s
             else s
 
--- | 'SubmitTrashRetention' アクションを処理する: @PUT /api/auth/trash-retention@ を送信する
+-- | 'SubmitTrashRetention' アクションを処理する: @PUT /api/me/trash-retention@ を送信する
 handleSubmitTrashRetention :: ClientEnv -> Effect () () ClientState ClientAction
 handleSubmitTrashRetention env = do
     st <- get
@@ -1799,12 +1801,12 @@ handleSubmitTrashRetention env = do
                             AccountSettingsAct . TrashRetentionSaved seqNo now <$> updateTrashRetention api session.csrfToken req
         _ -> pure ()
 
--- | 'TrashRetentionSaved' アクションを処理する: @PUT /api/auth/trash-retention@ の応答受信
+-- | 'TrashRetentionSaved' アクションを処理する: @PUT /api/me/trash-retention@ の応答受信
 handleTrashRetentionSaved ::
        ClientEnv
     -> SessionSeq
     -> UTCTime
-    -> Either ApiClientError StorageUsageResponse
+    -> Either ApiClientError TrashRetentionResponse
     -> Effect () () ClientState ClientAction
 handleTrashRetentionSaved env seqNo nowUtc eRes =
     guardAuthResponse env seqNo eRes $
@@ -1816,9 +1818,9 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
                         , panelError             = Just (formatApiClientError env.messages err)
                         }
                     }
-            Right usage -> do
+            Right retRes -> do
                 let retentionDaysInt :: Maybe Int
-                    retentionDaysInt = fmap trashRetentionDaysValue usage.trashRetentionDays
+                    retentionDaysInt = fmap trashRetentionDaysValue retRes.trashRetentionDays
                 modify $ \ s ->
                     setAutoDismissNotice (formatTrashRetentionSavedNotice env.messages retentionDaysInt)
                         $ modifyWorkspace
@@ -1827,7 +1829,7 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
                                 , trashNowUtc        = Just nowUtc
                                 , accountSettings    = w.accountSettings
                                     { isSavingTrashRetention = False
-                                    , storageUsage           = AsyncReady usage
+                                    , storageUsage           = mapAsyncReady (patchStorageRetention retRes) w.accountSettings.storageUsage
                                     , trashRetentionDraft    = retentionDaysInt
                                     , panelError             = Nothing
                                     }
@@ -1835,11 +1837,23 @@ handleTrashRetentionSaved env seqNo nowUtc eRes =
                             )
                             s
                 stAfter <- get
-                for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) ->
+                for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
+                    when (nonNegativeIntValue retRes.purgedCount > 0
+                            && stAfter.device.networkStatus == NetworkOnline
+                            && isJust (authModeSession modeAfter)) $
+                        withAuthedApi env $ \ api -> do
+                            now <- env.getCurrentUtcTime
+                            AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
                     when (wsAfter.filterState.status == StatusTrashed || wsAfter.filterState.status == StatusAll) $ do
                         reloadDocumentsForCurrentFilter env
                         when (stAfter.device.networkStatus == NetworkOnline && isJust (authModeSession modeAfter)) $
                             reloadTagsAndFolders env
+  where
+    patchStorageRetention :: TrashRetentionResponse -> StorageUsageResponse -> StorageUsageResponse
+    patchStorageRetention res u = u
+        { activeDocuments    = u.activeDocuments
+        , trashRetentionDays = res.trashRetentionDays
+        }
 
 -- | 'RefreshActiveSessions' アクションを処理する: アクティブセッション一覧 (@GET /api/auth/sessions@) の再取得
 handleRefreshActiveSessions :: ClientEnv -> Effect () () ClientState ClientAction
@@ -2103,7 +2117,7 @@ handleCancelDeleteAccount :: Effect () () ClientState ClientAction
 handleCancelDeleteAccount =
     modifyWorkspaceM (\ w -> w { accountSettings = w.accountSettings { confirmDeleteAccount = False, deleteAccountError = Nothing } })
 
--- | 'ConfirmDeleteAccount' アクションを処理する: @DELETE /api/auth/account@ を確定送信する
+-- | 'ConfirmDeleteAccount' アクションを処理する: @POST /api/me/delete@ を確定送信する
 handleConfirmDeleteAccount :: ClientEnv -> Effect () () ClientState ClientAction
 handleConfirmDeleteAccount env = do
     st <- get
@@ -2141,7 +2155,7 @@ handleConfirmDeleteAccount env = do
                         withAuthedApi env (\ api -> AccountSettingsAct . AccountDeleted seqNo <$> deleteAccount api session.csrfToken req)
         _ -> pure ()
 
--- | 'AccountDeleted' アクションを処理する: @DELETE /api/auth/account@ の応答受信
+-- | 'AccountDeleted' アクションを処理する: @POST /api/me/delete@ の応答受信
 handleAccountDeleted ::
        ClientEnv
     -> SessionSeq
@@ -2193,7 +2207,7 @@ handleTabBecameVisible env = do
                 withAuthedApi env (fmap (AuthAct . VisibilityAuthChecked seqNo) . getCurrentUser)
         _ -> pure ()
 
--- | 'VisibilityAuthChecked' アクションを処理する: タブ復帰時の軽量 @GET /api/auth/me@ 認証整合チェック結果 (認証世代, 結果)
+-- | 'VisibilityAuthChecked' アクションを処理する: タブ復帰時の軽量 @GET /api/me@ 認証整合チェック結果 (認証世代, 結果)
 handleVisibilityAuthChecked ::
        ClientEnv
     -> SessionSeq

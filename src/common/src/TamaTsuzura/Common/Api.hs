@@ -44,10 +44,12 @@ module TamaTsuzura.Common.Api
     , mkDocumentListResponse
     , TagCountEntry(..)
     , TagListResponse(..)
+    , tagListTags
     , emptyTagListResponse
     , mkSimpleTagListResponse
     , FolderCountEntry(..)
     , FolderListResponse(..)
+    , folderListFolders
     , emptyFolderListResponse
     , mkSimpleFolderListResponse
       -- * 文書一括操作・フォルダ／タグ管理 DTO (M66)
@@ -64,6 +66,7 @@ module TamaTsuzura.Common.Api
     , FolderMutationResponse(..)
     , RenameTagRequest(..)
     , validateRenameTagRequest
+    , DeleteTagRequest(..)
     , TagMutationResponse(..)
       -- * ワークスペース統合・一括取得 DTO (M77 RF-API-04)
     , BootstrapSection(..)
@@ -104,9 +107,11 @@ import           TamaTsuzura.Common.Api.Documents
     , defaultCreateDocumentRequest
     , emptyFolderListResponse
     , emptyTagListResponse
+    , folderListFolders
     , mkDocumentListResponse
     , mkSimpleFolderListResponse
     , mkSimpleTagListResponse
+    , tagListTags
     , validateCreateDocumentRequest
     , validateUpdateDocumentRequest
     )
@@ -137,6 +142,7 @@ import           TamaTsuzura.Common.Api.Workspace
     )
 import           TamaTsuzura.Common.Api.Organize
     ( DeleteFolderRequest(..)
+    , DeleteTagRequest(..)
     , DocumentBatchAction(..)
     , DocumentBatchRequest(..)
     , DocumentBatchResponse(..)

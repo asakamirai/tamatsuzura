@@ -7,9 +7,11 @@
 module TamaTsuzura.Server.Handler.Organize
     ( -- * タグ・フォルダ整理ハンドラ
       tagsHandlers
+    , legacyTagsHandlers
     , foldersHandlers
     , handleListTags
     , handleRenameTag
+    , handleDeleteTag
     , handleDeleteTagQuery
     , handleDeleteTagPath
     , handleListFolders
@@ -22,6 +24,7 @@ import           Servant                           (Handler, Header, Headers, Se
 import qualified Servant
 import           TamaTsuzura.Common.Api
     ( ApiErrorCode(..)
+    , DeleteTagRequest(..)
     , DocumentStatusFilter
     , FolderListResponse
     , FolderMutationResponse
@@ -32,9 +35,11 @@ import           TamaTsuzura.Common.Api
     )
 import           TamaTsuzura.Common.Api.Raw
     ( RawDeleteFolderRequest
+    , RawDeleteTagRequest
     , RawRenameFolderRequest
     , RawRenameTagRequest
     , validateRawDeleteFolderRequest
+    , validateRawDeleteTagRequest
     , validateRawRenameFolderRequest
     , validateRawRenameTagRequest
     )
@@ -43,6 +48,7 @@ import           TamaTsuzura.Server.Api
     ( CsrfVerifiedSession(..)
     , DocumentStatusParam(..)
     , FoldersApi
+    , LegacyTagsApi
     , SessionAuthContext(..)
     , TagParam(..)
     , TagsApi
@@ -54,12 +60,17 @@ import           TamaTsuzura.Server.Storage        (StorageRunner)
 import qualified TamaTsuzura.Server.Storage        as Storage
 import           TamaTsuzura.Server.Storage.Auth   (AuthenticatedSession(..))
 
--- | @/api/tags@ の Servant サーバー定義。
+-- | @/api/tags@ の正規 Servant サーバー定義 (M80 RF-API-05)。
 tagsHandlers :: StorageRunner -> Server TagsApi
 tagsHandlers storageRunner =
     handleListTags storageRunner
         :<|> handleRenameTag storageRunner
-        :<|> handleDeleteTagQuery storageRunner
+        :<|> handleDeleteTag storageRunner
+
+-- | 旧タグ削除ルート (@DELETE /api/tags?tag=...@ / @DELETE /api/tags/:tag@) の過渡期エイリアス。
+legacyTagsHandlers :: StorageRunner -> Server LegacyTagsApi
+legacyTagsHandlers storageRunner =
+    handleDeleteTagQuery storageRunner
         :<|> handleDeleteTagPath storageRunner
 
 -- | @/api/folders@ の Servant サーバー定義。
@@ -92,7 +103,17 @@ handleRenameTag storageRunner csrfSession rawReq = do
     req <- validateRawOrThrow validateRawRenameTagRequest rawReq
     runStorage storageRunner (\ handle -> Storage.renameTag handle csrfSession.authenticated.user.id req)
 
--- | @DELETE /api/tags?tag=...@ — クエリパラメータ指定でタグを一括削除する。
+-- | @POST /api/tags/delete@ — ボディ指定でタグを一括削除する (M80 RF-API-05)。
+handleDeleteTag ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> RawDeleteTagRequest
+    -> Handler TagMutationResponse
+handleDeleteTag storageRunner csrfSession rawReq = do
+    req <- validateRawOrThrow validateRawDeleteTagRequest rawReq
+    runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id req.tag)
+
+-- | @DELETE /api/tags?tag=...@ (過渡期エイリアス) — クエリパラメータ指定でタグを一括削除する。
 handleDeleteTagQuery ::
        StorageRunner
     -> CsrfVerifiedSession
@@ -106,7 +127,7 @@ handleDeleteTagQuery storageRunner csrfSession mTagParam = do
         Just (TagParam tg) -> pure tg
     runStorage storageRunner (\ handle -> Storage.deleteTag handle csrfSession.authenticated.user.id targetTag)
 
--- | @DELETE /api/tags/:tag@ — パスパラメータ指定でタグを一括削除する。
+-- | @DELETE /api/tags/:tag@ (過渡期エイリアス) — パスパラメータ指定でタグを一括削除する。
 handleDeleteTagPath ::
        StorageRunner
     -> TagParam

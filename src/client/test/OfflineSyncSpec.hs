@@ -1250,7 +1250,7 @@ spec = do
                     (MethodGet, "/api/health")
                         | isOn      -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                         | otherwise -> pure (Left "offline")
-                    (MethodGet, "/api/auth/me")
+                    (MethodGet, "/api/me")
                         | isOn      -> pure (Right (mkHttpResponse 200 (encodeStrict session)))
                         | otherwise -> pure (Left "offline")
                     (MethodGet, url)
@@ -1282,7 +1282,7 @@ spec = do
             wsBoot.isServingOfflineCache `shouldBe` True
             map (.id) wsBoot.documentSummaries `shouldBe` [doc.id]
 
-            -- 2. Reconnecting online revalidates via GET /api/auth/me and upgrades to ModeOnline
+            -- 2. Reconnecting online revalidates via GET /api/me and upgrades to ModeOnline
             writeIORef onlineRef True
             (sOnline, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] sBoot
             workspaceModeMaybe sOnline `shouldBe` Just (ModeOnline session)
@@ -1292,7 +1292,7 @@ spec = do
             -- 3. HTTP 401 on boot clears cached auth profile and stays unauthenticated
             (env401Base, _, _) <- mkMockClientEnv $ \ httpReq ->
                 case (httpReq.method, httpReq.url) of
-                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/me")     -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
                     (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     _                           -> pure (Left "unexpected")
             let env401 :: ClientEnv
@@ -2468,25 +2468,25 @@ spec = do
             let getPrefsReq :: HttpRequest
                 getPrefsReq = buildGetUserPreferencesRequest defaultApiBaseUrl
             getPrefsReq.method `shouldBe` MethodGet
-            getPrefsReq.url `shouldBe` "/api/auth/preferences"
+            getPrefsReq.url `shouldBe` "/api/me/preferences"
 
             let putPrefsReq :: HttpRequest
                 putPrefsReq = buildUpdateUserPreferencesRequest defaultApiBaseUrl csrf
                     (Prefs.UpdateUserPreferencesRequest (Just 3) Prefs.emptyUserPreferencesPayload)
             putPrefsReq.method `shouldBe` MethodPut
-            putPrefsReq.url `shouldBe` "/api/auth/preferences"
+            putPrefsReq.url `shouldBe` "/api/me/preferences"
             lookup csrfHeaderName putPrefsReq.headers `shouldBe` Just (toText csrf)
 
             let getCursorsReq :: HttpRequest
                 getCursorsReq = buildListUserCursorPositionsRequest defaultApiBaseUrl
             getCursorsReq.method `shouldBe` MethodGet
-            getCursorsReq.url `shouldBe` "/api/auth/preferences/cursors"
+            getCursorsReq.url `shouldBe` "/api/me/cursors"
 
             let putCursorsReq :: HttpRequest
                 putCursorsReq = buildUpsertUserCursorPositionsRequest defaultApiBaseUrl csrf
                     (Prefs.BatchUpsertCursorsRequest [Prefs.SyncedCursorPosition docSrv 42 180 sampleLaterUtcTime])
             putCursorsReq.method `shouldBe` MethodPut
-            putCursorsReq.url `shouldBe` "/api/auth/preferences/cursors"
+            putCursorsReq.url `shouldBe` "/api/me/cursors"
             lookup csrfHeaderName putCursorsReq.headers `shouldBe` Just (toText csrf)
 
             -- 2. DisplaySettings 12-synced vs 13-device-local separation
@@ -2609,7 +2609,7 @@ spec = do
             savedPrefsRef <- newIORef ([] :: [(UserId, UserExtensionPrefs)])
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPut, "/api/auth/preferences") ->
+                    (MethodPut, "/api/me/preferences") ->
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
@@ -2667,7 +2667,7 @@ spec = do
             wsFreshV0.prefsSync.prefsDirty `shouldBe` False
             wsFreshV0.prefsSync.prefsSyncStatus `shouldBe` PrefsSyncSynced 0 Nothing
             reqsFresh <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsFresh `shouldBe` False
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") reqsFresh `shouldBe` False
 
             let preM54Prefs :: UserExtensionPrefs
                 preM54Prefs = defaultUserExtensionPrefs
@@ -2683,7 +2683,7 @@ spec = do
             wsUpgraded.prefsSync.prefsVersion `shouldBe` 1
             wsUpgraded.prefsSync.prefsDirty `shouldBe` False
             reqsUpgrade <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsUpgrade `shouldBe` True
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") reqsUpgrade `shouldBe` True
 
             -- C. Offline dirty edit + reconnect 3-way merge preserves both remote and local changes
             writeIORef reqRef []
@@ -2751,7 +2751,7 @@ spec = do
             conflictCountRef <- newIORef (0 :: Int)
             (conflictEnv, conflictReqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPut, "/api/auth/preferences") -> do
+                    (MethodPut, "/api/me/preferences") -> do
                         cnt <- readIORef conflictCountRef
                         writeIORef conflictCountRef (cnt + 1)
                         if cnt == 0
@@ -2765,7 +2765,7 @@ spec = do
                                         , Prefs.preferences = putReq.preferences
                                         }
                                 Nothing -> pure (Right (mkHttpResponse 400 "{}"))
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict remoteEditedV2)))
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
                 )
@@ -2783,16 +2783,16 @@ spec = do
             stAfter409Retry.device.displaySettings.synced.theme `shouldBe` ThemeDark
             Map.member (TargetBuiltin ScItalic) wsAfter409Retry.customShortcuts `shouldBe` True
             cReqs <- readIORef conflictReqRef
-            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") cReqs) `shouldBe` 2
-            length (filter (\ r -> r.method == MethodGet && r.url == "/api/auth/preferences") cReqs) `shouldBe` 1
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") cReqs) `shouldBe` 2
+            length (filter (\ r -> r.method == MethodGet && r.url == "/api/me/preferences") cReqs) `shouldBe` 1
 
             -- Persistent 409 hits maxPrefsConflictRetries cap and surfaces PrefsSyncError
             (always409Env, always409ReqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPut, "/api/auth/preferences") ->
+                    (MethodPut, "/api/me/preferences") ->
                         pure $ Right $ mkHttpResponse 409 $ encodeStrict $
                             mkApiError ErrConflict "Persistent conflict" (Just "base_version")
-                    (MethodGet, "/api/auth/preferences") ->
+                    (MethodGet, "/api/me/preferences") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict remoteEditedV2)))
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
                 )
@@ -2808,7 +2808,7 @@ spec = do
                 PrefsSyncError _ -> pure ()
                 other -> expectationFailure ("Expected PrefsSyncError after retry cap, got: " <> show other)
             capReqs <- readIORef always409ReqRef
-            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") capReqs) `shouldBe` (maxPrefsConflictRetries + 1)
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") capReqs) `shouldBe` (maxPrefsConflictRetries + 1)
 
         it "coalesces in-flight preference pushes, isolates device-local settings & sync opt-out, scrubs guest baseline on logout, and syncs cursors cleanly" $ do
             uidAlice <- mkSampleUserId "user-alice"
@@ -2822,7 +2822,7 @@ spec = do
             putCursorRef <- newIORef ([] :: [DocumentCursorPosition])
             (baseEnv, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPut, "/api/auth/preferences") ->
+                    (MethodPut, "/api/me/preferences") ->
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
@@ -2831,7 +2831,7 @@ spec = do
                                     , Prefs.preferences = putReq.preferences
                                     }
                             Nothing -> pure (Right (mkHttpResponse 400 "{}"))
-                    (MethodPut, "/api/auth/preferences/cursors") ->
+                    (MethodPut, "/api/me/cursors") ->
                         pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.BatchUpsertCursorsResponse (clampNonNegativeInt 1) zeroNonNegativeInt
                     _ -> pure (Right (mkHttpResponse 200 "{}"))
                 )
@@ -2846,7 +2846,7 @@ spec = do
                         }
                     }
 
-            -- 1. Device-local settings NEVER mark prefsDirty or fire PUT /api/auth/preferences
+            -- 1. Device-local settings NEVER mark prefsDirty or fire PUT /api/me/preferences
             let stReady :: ClientState
                 stReady = withDev
                     (\ dev -> dev { displaySettings = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeDark } } })
@@ -2877,7 +2877,7 @@ spec = do
             stLocalOnly.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             stLocalOnly.device.displaySettings.device.splitRatioPercent `shouldBe` 65
             reqsLocal <- readIORef reqRef
-            any (\ r -> r.url == "/api/auth/preferences") reqsLocal `shouldBe` False
+            any (\ r -> r.url == "/api/me/preferences") reqsLocal `shouldBe` False
 
             -- 2. In-flight push coalescing: mutation while prefsPushInFlight==True defers until first PUT completes, then flushes
             (stStep1, emitted1) <- runUpdateStep env (DisplayAct (SetShowInvisibles True)) stLocalOnly
@@ -2922,7 +2922,7 @@ spec = do
             wsOptOutPushed <- expectWorkspace stOptOutPushed
             wsOptOutPushed.prefsSync.prefsVersion `shouldBe` 5
             optOutReqs <- readIORef reqRef
-            case [ r | r <- optOutReqs, r.method == MethodPut, r.url == "/api/auth/preferences" ] of
+            case [ r | r <- optOutReqs, r.method == MethodPut, r.url == "/api/me/preferences" ] of
                 [putReq] ->
                     case putReq.body >>= Aeson.decodeStrict' of
                         Just (decoded :: Prefs.UpdateUserPreferencesRequest) ->
@@ -2975,7 +2975,7 @@ spec = do
             wsHiddenFlushed <- expectWorkspace stHiddenFlushed
             Set.null wsHiddenFlushed.dirtyCursorDocIds `shouldBe` True
             curReqs <- readIORef reqRef
-            length (filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") curReqs) `shouldBe` 1
+            length (filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") curReqs) `shouldBe` 1
 
             -- local-* document cursor is NOT added to dirtyCursorDocIds until promoted
             let stLocalDoc :: ClientState
@@ -3073,7 +3073,7 @@ spec = do
             serverPrefsRespRef <- newIORef defaultServerPrefsV5
             (baseEnv, reqRef, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodPut, "/api/auth/preferences") ->
+                    (MethodPut, "/api/me/preferences") ->
                         case req.body >>= Aeson.decodeStrict' of
                             Just (putReq :: Prefs.UpdateUserPreferencesRequest) ->
                                 pure $ Right $ mkHttpResponse 200 $ encodeStrict $ Prefs.UserPreferencesResponse
@@ -3082,12 +3082,12 @@ spec = do
                                     , Prefs.preferences = putReq.preferences
                                     }
                             Nothing -> pure (Right (mkHttpResponse 400 "{}"))
-                    (MethodGet, "/api/auth/preferences") -> do
+                    (MethodGet, "/api/me/preferences") -> do
                         resp <- readIORef serverPrefsRespRef
                         pure (Right (mkHttpResponse 200 (encodeStrict resp)))
-                    (MethodGet, "/api/auth/preferences/cursors") ->
+                    (MethodGet, "/api/me/cursors") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (Prefs.CursorPositionsResponse []))))
-                    (MethodPut, "/api/auth/preferences/cursors") -> do
+                    (MethodPut, "/api/me/cursors") -> do
                         shouldFail <- readIORef failCursorPutRef
                         if shouldFail
                             then pure (Right (mkHttpResponse 500 "{}"))
@@ -3172,7 +3172,7 @@ spec = do
             wsUserBV0.prefsSync.prefsVersion `shouldBe` 0
             wsUserBV0.prefsSync.prefsDirty `shouldBe` False
             reqsGuestV0 <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") reqsGuestV0 `shouldBe` False
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") reqsGuestV0 `shouldBe` False
 
             -- 4. Boot AuthSessionChecked with different user (User A cached -> brand-new v0 User B session) scrubs User A display and NEVER uploads User A's display to User B
             writeIORef cachedProfileRef (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing))
@@ -3185,7 +3185,7 @@ spec = do
             stBootSwap.device.displaySettings.synced.fontFamily `shouldBe` FontFamilyMono
             stBootSwap.device.displaySettings.device.mobileToolbarPosition `shouldBe` ToolbarBottomRight
             swapReqs <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") swapReqs `shouldBe` False
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") swapReqs `shouldBe` False
             writeIORef serverPrefsRespRef defaultServerPrefsV5
 
             -- 5. Mid-session 401, other-tab mismatch, and expired offline auth all scrub synced display to guest baseline
@@ -3435,7 +3435,7 @@ spec = do
             wsOptInDone.prefsSync.prefsNeedPullAfterPush `shouldBe` False
             stOptInDone.device.displaySettings.synced.theme `shouldBe` ThemeDark
             stOptInDone.device.displaySettings.synced.fontFamily `shouldBe` FontFamilySerif
-            optInPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            optInPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") <$> readIORef reqRef
             length optInPutReqs `shouldBe` 1
             case optInPutReqs of
                 [put2] -> case put2.body >>= Aeson.decodeStrict' of
@@ -3461,7 +3461,7 @@ spec = do
             Set.null wsReconnFlush.dirtyCursorDocIds `shouldBe` True
             -- TabBecameHidden must NOT call flushSelectedCursorPosition (avoids overwriting live JS capture or bumping untouched docs)
             readIORef flushedCursorsRef `shouldReturn` []
-            curPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            curPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") <$> readIORef reqRef
             case curPutReqs of
                 [cReq] -> case cReq.body >>= Aeson.decodeStrict' of
                     Just (batch :: Prefs.BatchUpsertCursorsRequest) ->
@@ -3485,7 +3485,7 @@ spec = do
                     (mkAuthenticatedStateFor sessionAlice)
             _ <- runActionQueue env [LifecycleAct TabBecameHidden] stPrefsErr
             errReqs <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") errReqs `shouldBe` False
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") errReqs `shouldBe` False
 
             -- 13. Cursor batch draining (>50 dirty docs), failed PUT retry preservation, concurrent move re-flush, local-* promotion, permanent delete cleanup
             manyIds <- mapM (\ i -> expectRight (mkDocumentId ("doc-m54-batch-" <> Txt.pack (show i)))) ([1 .. 55] :: [Int])
@@ -3515,7 +3515,7 @@ spec = do
             (stDrainedBatch, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stFailedBatch
             wsDrainedBatch <- expectWorkspace stDrainedBatch
             Set.null wsDrainedBatch.dirtyCursorDocIds `shouldBe` True
-            batchPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            batchPutReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") <$> readIORef reqRef
             length batchPutReqs `shouldBe` 2
 
             -- Concurrent cursor move while PUT is in flight triggers follow-up PUT
@@ -3534,7 +3534,7 @@ spec = do
             (stCurFinal, _) <- runActionQueue env emittedCur1 stCurM2
             wsCurFinal <- expectWorkspace stCurFinal
             Set.null wsCurFinal.dirtyCursorDocIds `shouldBe` True
-            reFlushReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            reFlushReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") <$> readIORef reqRef
             length reFlushReqs `shouldBe` 2
 
             -- local-* promotion via DocumentSaved promotes cursor into dirtyCursorDocIds and flushes to server; permanent delete cleans sets
@@ -3552,7 +3552,7 @@ spec = do
             wsLocPromoted <- expectWorkspace stLocPromoted
             Set.member promotedDoc.id wsLocPromoted.cursorTouchedInSession `shouldBe` True
             Set.null wsLocPromoted.dirtyCursorDocIds `shouldBe` True
-            promoReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            promoReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") <$> readIORef reqRef
             length promoReqs `shouldBe` 1
 
             let stBeforePermDel :: ClientState
@@ -3606,7 +3606,7 @@ spec = do
             fmap (.cursorOffset) (Map.lookup docA.id wsReconciledCur.cursorPositions) `shouldBe` Just 2084
             afterIdbWrites <- readIORef batchCursorsRef
             afterIdbWrites `shouldBe` []
-            pushedNewerCurReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences/cursors") <$> readIORef reqRef
+            pushedNewerCurReqs <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") <$> readIORef reqRef
             length pushedNewerCurReqs `shouldBe` 1
 
 
@@ -3871,9 +3871,9 @@ spec = do
 
                 handler :: HttpRequest -> IO (Either Text HttpResponse)
                 handler req
-                    | req.method == MethodPut && req.url == "/api/auth/preferences" =
+                    | req.method == MethodPut && req.url == "/api/me/preferences" =
                         pure (Right (mkHttpResponse 200 (encodeStrict prefsPutResp)))
-                    | req.method == MethodGet && req.url == "/api/auth/preferences" =
+                    | req.method == MethodGet && req.url == "/api/me/preferences" =
                         pure (Right (mkHttpResponse 200 (encodeStrict prefsPutResp)))
                     | otherwise =
                         pure (Right (mkHttpResponse 200 "{}"))
@@ -3919,7 +3919,7 @@ spec = do
             macroExports <- readIORef exportsRef
             length macroExports `shouldBe` 1
 
-            -- 2) Macro import merges new slot, cancels active recording, persists to IndexedDB, and pushes PUT /api/auth/preferences
+            -- 2) Macro import merges new slot, cancels active recording, persists to IndexedDB, and pushes PUT /api/me/preferences
             let importedMacroStore :: MacroStore
                 importedMacroStore = MacroStore
                     { activeSlotId = MacroSlotId "slot-2"
@@ -3948,7 +3948,7 @@ spec = do
             (CmdMacroCancelRecording `elem` cmdsAfterMacroImp) `shouldBe` True
             savedAfterMacroImp <- readIORef savedPrefsRef
             length savedAfterMacroImp `shouldSatisfy` (>= 1)
-            putsAfterMacroImp <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            putsAfterMacroImp <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") <$> readIORef reqRef
             length putsAfterMacroImp `shouldBe` 1
 
             -- 3) Invalid macro import sets macroManagerError without mutating macroStore;
@@ -4062,7 +4062,7 @@ spec = do
                 isSyncShortcutsCmd CmdSyncShortcuts{} = True
                 isSyncShortcutsCmd _                  = False
             any isSyncShortcutsCmd scCmds `shouldBe` True
-            scPuts <- filter (\ r -> r.method == MethodPut && r.url == "/api/auth/preferences") <$> readIORef reqRef
+            scPuts <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") <$> readIORef reqRef
             length scPuts `shouldBe` 1
 
             -- Closing shortcuts modal clears shortcutsTransferError; late async error after close never leaks into next open

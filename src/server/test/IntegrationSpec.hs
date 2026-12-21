@@ -137,8 +137,8 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                     bobWrite :: Http.RequestHeaders
                     bobWrite = [(Http.hCookie, bob.cookiePair), (csrfHeaderName, bob.csrfToken)]
 
-                -- 3. /api/auth/me returns Alice profile
-                resMe <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/auth/me") aliceRead Nothing
+                -- 3. /api/me returns Alice profile
+                resMe <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/me") aliceRead Nothing
                 Http.statusCode (HttpClient.responseStatus resMe) `shouldBe` 200
                 meRes <- decodeJson (HttpClient.responseBody resMe) :: IO AuthSessionResponse
                 meRes.user `shouldBe` aliceProfile
@@ -271,7 +271,7 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 resLogout <- httpJsonWith manager Http.methodPost (baseUrl <> "/api/auth/logout") aliceWrite Nothing
                 Http.statusCode (HttpClient.responseStatus resLogout) `shouldBe` 204
 
-                resAfterLogout <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/auth/me") aliceRead Nothing
+                resAfterLogout <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/me") aliceRead Nothing
                 Http.statusCode (HttpClient.responseStatus resAfterLogout) `shouldBe` 401
 
                 let loginBody :: LazyBS.ByteString
@@ -282,7 +282,7 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 resLogin <- httpJsonWith manager Http.methodPost (baseUrl <> "/api/auth/login") [] (Just loginBody)
                 Http.statusCode (HttpClient.responseStatus resLogin) `shouldBe` 200
                 freshCookie <- extractHttpClientCookiePair resLogin
-                resFreshMe <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/auth/me") [(Http.hCookie, freshCookie)] Nothing
+                resFreshMe <- httpJsonWith manager Http.methodGet (baseUrl <> "/api/me") [(Http.hCookie, freshCookie)] Nothing
                 Http.statusCode (HttpClient.responseStatus resFreshMe) `shouldBe` 200
 
             -- SQLite が WAL モードで永続化されていることを確認
@@ -355,8 +355,8 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
                     , ("HTTP_X_CSRF_TOKEN", bobCsrfStr)
                     ]
 
-            -- 3. Stateless CGI session inspection (/api/auth/me)
-            resMe <- invokeCgi dbPathStr "/api" "GET" "/auth/me" "" aliceReadEnv Nothing
+            -- 3. Stateless CGI session inspection (/api/me)
+            resMe <- invokeCgi dbPathStr "/api" "GET" "/me" "" aliceReadEnv Nothing
             resMe.statusCode `shouldBe` 200
             meBody <- decodeJson resMe.body :: IO AuthSessionResponse
             meBody `shouldBe` aliceAuth

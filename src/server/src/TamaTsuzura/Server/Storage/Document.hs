@@ -9,6 +9,7 @@ module TamaTsuzura.Server.Storage.Document
       createDocument
     , createDocumentWith
     , createDocumentWithIdempotency
+    , createDocumentWithIdempotencyStatus
     , getDocument
     , updateDocument
     , updateDocumentAt
@@ -168,12 +169,23 @@ createDocumentWithIdempotency ::
     -> Maybe Text
     -> CreateDocumentRequest
     -> IO (Either StorageError Document)
-createDocumentWithIdempotency handle ownerId mClientReqId req = do
+createDocumentWithIdempotency handle ownerId mClientReqId req =
+    (fmap . fmap) fst (createDocumentWithIdempotencyStatus handle ownerId mClientReqId req)
+
+-- | 任意の冪等キー (@Idempotency-Key@) を用いて指定ユーザー所有の文書を新規作成し、
+-- 新規作成されたか ('True')・既存文書の冪等再送か ('False') を併せて返す (M80 RF-API-05)。
+createDocumentWithIdempotencyStatus ::
+       StorageHandle
+    -> UserId
+    -> Maybe Text
+    -> CreateDocumentRequest
+    -> IO (Either StorageError (Document, Bool))
+createDocumentWithIdempotencyStatus handle ownerId mClientReqId req = do
     rawUuid <- UUID4.nextRandom
     now <- getCurrentTime
     case mkDocumentId (UUID.toText rawUuid) of
         Left err    -> pure (Left (StorageValidationError err))
-        Right docId -> createDocumentWithKey handle ownerId docId now mClientReqId req
+        Right docId -> createDocumentWithKeyStatus handle ownerId docId now mClientReqId req
 
 -- | 明示的に指定した所有者 'UserId'・'DocumentId'・作成日時を用いて文書を新規作成する。
 createDocumentWith ::
@@ -183,18 +195,18 @@ createDocumentWith ::
     -> UTCTime
     -> CreateDocumentRequest
     -> IO (Either StorageError Document)
-createDocumentWith handle ownerId docId now =
-    createDocumentWithKey handle ownerId docId now Nothing
+createDocumentWith handle ownerId docId now req =
+    (fmap . fmap) fst (createDocumentWithKeyStatus handle ownerId docId now Nothing req)
 
-createDocumentWithKey ::
+createDocumentWithKeyStatus ::
        StorageHandle
     -> UserId
     -> DocumentId
     -> UTCTime
     -> Maybe Text
     -> CreateDocumentRequest
-    -> IO (Either StorageError Document)
-createDocumentWithKey handle ownerId docId now mClientReqId req =
+    -> IO (Either StorageError (Document, Bool))
+createDocumentWithKeyStatus handle ownerId docId now mClientReqId req =
     case validateCreateDocumentRequest req of
         Left err -> pure (Left (StorageValidationError err))
         Right validatedReq ->
@@ -220,7 +232,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                                 existingId <- txLiftEither (mapValidationToCorrupted "id" (mkDocumentId existingRawId))
                                 Just <$> fetchDocumentInTx ownerId existingId
                 case mExistingByKey of
-                    Just existingDoc -> pure existingDoc
+                    Just existingDoc -> pure (existingDoc, False)
                     Nothing -> do
                         exists <- documentExistsInTx docId
                         when exists $
@@ -293,7 +305,7 @@ createDocumentWithKey handle ownerId docId now mClientReqId req =
                             timestamp
                         replaceDocumentLinksInTx ownerId docId preparedLinks
                         adjustUserStorageUsageInTx ownerId initialAddedBytes 0 0
-                        pure newDoc
+                        pure (newDoc, True)
 
 -- | 指定ユーザーが所有する文書 (本文・タグ含む) を ID で取得する。
 getDocument ::

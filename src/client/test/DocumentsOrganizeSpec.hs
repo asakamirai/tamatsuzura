@@ -1537,8 +1537,7 @@ spec = do
 
             let resp :: FolderListResponse
                 resp = FolderListResponse
-                    { folders      = [fpC, fpA, fpB, fpD]
-                    , folderCounts =
+                    { folderCounts =
                         [ FolderCountEntry fpC (clampNonNegativeInt 1)
                         , FolderCountEntry fpA (clampNonNegativeInt 2)
                         , FolderCountEntry fpB (clampNonNegativeInt 3)
@@ -1623,7 +1622,7 @@ spec = do
                         totalCnt :: Int
                         totalCnt = rootCnt + sum (map (nonNegativeIntValue . (.count)) entriesList)
                         resp :: FolderListResponse
-                        resp = FolderListResponse (map (.folder) entriesList) entriesList (clampNonNegativeInt rootCnt) (clampNonNegativeInt totalCnt)
+                        resp = FolderListResponse entriesList (clampNonNegativeInt rootCnt) (clampNonNegativeInt totalCnt)
                         roots :: [FolderTreeNode]
                         roots = buildFolderTree resp
                         checkNode :: FolderTreeNode -> Bool
@@ -1779,7 +1778,7 @@ spec = do
                         pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                     (MethodGet, url)
                         | "/api/folders" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [fpWork] [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (FolderListResponse [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)))))
                         | "/api/documents" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA] 1))))
                         | otherwise ->
@@ -1808,7 +1807,7 @@ spec = do
                                 [ (docA.id, toCachedDocumentSummary (CachedDocument uid docA sampleUtcTime))
                                 , (docBUpdated.id, toCachedDocumentSummary (CachedDocument uid docBUpdated sampleLaterUtcTime))
                                 ]
-                            , folderCountsResponse = FolderListResponse [fpWork] [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)
+                            , folderCountsResponse = FolderListResponse [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)
                             , availableFolders     = [fpWork]
                             })
                         authBase
@@ -1912,7 +1911,7 @@ spec = do
 
             -- FoldersLoaded stale-status guard ignores responses for non-active status tabs
             let wrongStatusResp :: FolderListResponse
-                wrongStatusResp = FolderListResponse [] [] (clampNonNegativeInt 99) (clampNonNegativeInt 99)
+                wrongStatusResp = FolderListResponse [] (clampNonNegativeInt 99) (clampNonNegativeInt 99)
             (stAfterStaleFolders, _) <- runActionQueue env [DocumentsAct (FoldersLoaded stCleanA.device.authSessionSeq StatusTrashed (Right wrongStatusResp))] stCleanA
             wsField (.folderCountsResponse) stAfterStaleFolders `shouldBe` wsField (.folderCountsResponse) stCleanA
 
@@ -2532,9 +2531,9 @@ spec = do
             buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsA TagModeOr }
                 `shouldBe` "?tag=alpha"
             buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsAB TagModeAnd }
-                `shouldBe` "?tags=alpha%2Cbeta"
+                `shouldBe` "?tag=alpha&tag=beta"
             buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterTags tsAB TagModeOr }
-                `shouldBe` "?tags=alpha%2Cbeta&tag_mode=or"
+                `shouldBe` "?tag=alpha&tag=beta&tag_mode=or"
             buildDocumentListQueryString defaultDocumentListQuery { tagFilter = TagFilterUntagged }
                 `shouldBe` "?untagged=true"
             buildDocumentListQueryString defaultDocumentListQuery
@@ -3640,21 +3639,26 @@ spec = do
 
             let deleteNormalReq :: HttpRequest
                 deleteNormalReq = buildDeleteTagRequest defaultApiBaseUrl csrf tagNormal
-            deleteNormalReq.method `shouldBe` MethodDelete
-            deleteNormalReq.url `shouldSatisfy` Txt.isPrefixOf "/api/tags/"
-            deleteNormalReq.url `shouldNotSatisfy` Txt.isInfixOf "?tag="
+            deleteNormalReq.method `shouldBe` MethodPost
+            deleteNormalReq.url `shouldBe` "/api/tags/delete"
+            lookup csrfHeaderName deleteNormalReq.headers `shouldBe` Just (toText csrf)
+            (deleteNormalReq.body >>= Aeson.decodeStrict') `shouldBe` Just (Aeson.object ["tag" Aeson..= tagNormal])
 
             let deleteSlashReq :: HttpRequest
                 deleteSlashReq = buildDeleteTagRequest defaultApiBaseUrl csrf tagSlash
-            deleteSlashReq.method `shouldBe` MethodDelete
-            deleteSlashReq.url `shouldBe` "/api/tags?tag=C%2FC%2B%2B"
+            deleteSlashReq.method `shouldBe` MethodPost
+            deleteSlashReq.url `shouldBe` "/api/tags/delete"
+            (deleteSlashReq.body >>= Aeson.decodeStrict') `shouldBe` Just (Aeson.object ["tag" Aeson..= tagSlash])
 
             tagDot <- expectRight (mkTag ".")
             tagDotDot <- expectRight (mkTag "..")
             tagBackslash <- expectRight (mkTag "a\\b")
-            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDot).url `shouldBe` "/api/tags?tag=."
-            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDotDot).url `shouldBe` "/api/tags?tag=.."
-            (buildDeleteTagRequest defaultApiBaseUrl csrf tagBackslash).url `shouldBe` "/api/tags?tag=a%5Cb"
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDot).url `shouldBe` "/api/tags/delete"
+            ((buildDeleteTagRequest defaultApiBaseUrl csrf tagDot).body >>= Aeson.decodeStrict') `shouldBe` Just (Aeson.object ["tag" Aeson..= tagDot])
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagDotDot).url `shouldBe` "/api/tags/delete"
+            ((buildDeleteTagRequest defaultApiBaseUrl csrf tagDotDot).body >>= Aeson.decodeStrict') `shouldBe` Just (Aeson.object ["tag" Aeson..= tagDotDot])
+            (buildDeleteTagRequest defaultApiBaseUrl csrf tagBackslash).url `shouldBe` "/api/tags/delete"
+            ((buildDeleteTagRequest defaultApiBaseUrl csrf tagBackslash).body >>= Aeson.decodeStrict') `shouldBe` Just (Aeson.object ["tag" Aeson..= tagBackslash])
 
         it "handles multi-select UI, 200-doc cap, batch mutations, trash batch chunking, and offline guard" $ do
             baseSt <- mkAuthenticatedState
@@ -3680,7 +3684,7 @@ spec = do
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sum1, sum2] 2))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew] [TagCountEntry tagNew (clampNonNegativeInt 2)]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [TagCountEntry tagNew (clampNonNegativeInt 2)]))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpDest]))))
                 _ -> pure (Left "unexpected")
@@ -3820,16 +3824,15 @@ spec = do
                     pure (Right (mkHttpResponse 200 (encodeStrict (FolderMutationResponse (clampNonNegativeInt 1)))))
                 (MethodPost, "/api/tags/rename") ->
                     pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse (clampNonNegativeInt 1)))))
-                (MethodDelete, url)
-                    | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse (clampNonNegativeInt 1)))))
+                (MethodPost, "/api/tags/delete") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (TagMutationResponse (clampNonNegativeInt 1)))))
                 (MethodGet, url)
                     | "/api/documents/" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict docInFolder)))
                     | "/api/documents" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sumInFolder] 1))))
                     | "/api/tags" `Txt.isPrefixOf` url ->
-                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [tagNew, tagOther] [TagCountEntry tagNew (clampNonNegativeInt 3), TagCountEntry tagOther (clampNonNegativeInt 1)]))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (TagListResponse [TagCountEntry tagNew (clampNonNegativeInt 3), TagCountEntry tagOther (clampNonNegativeInt 1)]))))
                     | "/api/folders" `Txt.isPrefixOf` url ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkSimpleFolderListResponse [fpNew]))))
                 _ -> pure (Left ("unexpected: " <> req.url))
@@ -3883,10 +3886,10 @@ spec = do
             wsField (.filterState.folderSelection) stDeletedFolder `shouldBe` Just FolderSelectAll
             selectedDocumentMaybe stDeletedFolder `shouldBe` Nothing
 
-            -- 4. Tag counts display & tag rename/merge remaps selectedTags deduplicated + slash-tag delete URL
+            -- 4. Tag counts display & tag rename/merge remaps selectedTags deduplicated + slash-tag delete body
             let stTagBase :: ClientState
                 stTagBase = applyTagsResult
-                    (Right (TagListResponse [tagOld, tagNew] [TagCountEntry tagOld (clampNonNegativeInt 2), TagCountEntry tagNew (clampNonNegativeInt 3)]))
+                    (Right (TagListResponse [TagCountEntry tagOld (clampNonNegativeInt 2), TagCountEntry tagNew (clampNonNegativeInt 3)]))
                     (withWs
                         (\ ws -> ws
                             { filterState                 = ws.filterState { tagSelection = mkTagsFilter [tagOld, tagNew] }
@@ -3918,7 +3921,7 @@ spec = do
                 stTagBase
             wsField (filterSelectedTags . (.filterState)) stDeletedTag `shouldBe` Just [tagNew]
             reqsTagDel <- readIORef reqRef
-            any (\ r -> r.method == MethodDelete && r.url == "/api/tags?tag=C%2FC%2B%2B") reqsTagDel `shouldBe` True
+            any (\ r -> r.method == MethodPost && r.url == "/api/tags/delete" && (r.body >>= Aeson.decodeStrict') == Just (Aeson.object ["tag" Aeson..= tagOld])) reqsTagDel `shouldBe` True
 
             -- 5. Review regressions: unload guard, trashed cache invalidation on folder/tag rename, and bulk selection pruning on TabDocDeleted/Trash cleanup
             shouldGuardUnload (withWs (\ ws -> ws { bulkOrganize = ws.bulkOrganize { isMutating = True } }) baseSt) `shouldBe` True

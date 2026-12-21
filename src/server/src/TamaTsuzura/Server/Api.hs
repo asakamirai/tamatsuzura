@@ -23,7 +23,13 @@ module TamaTsuzura.Server.Api
     , RawUserAgentHeader(..)
       -- * Servant API 型定義
     , TamaTsuzuraApi
+    , FullServerApi
+    , TransitionalLegacyApi
+    , LegacyAuthApi
+    , LegacyDocumentShareApi
+    , LegacyTagsApi
     , AuthApi
+    , MeApi
     , AuthPreferencesApi
     , WorkspaceApi
     , DocumentsApi
@@ -37,8 +43,11 @@ module TamaTsuzura.Server.Api
     , TemplatesApi
     , TemplateByIdApi
     , tamaTsuzuraApiProxy
+    , transitionalLegacyApiProxy
+    , fullServerApiProxy
       -- * Servant 型レベルルートイントロスペクション (OpenAPI 契約検証用、M77 RF-API-03)
     , ApiRouteSpec(..)
+    , HasStatusCodes(..)
     , HasApiRoutes(..)
     , collectApiRoutes
       -- * ルート属性表 (単一真実源)
@@ -120,8 +129,10 @@ import           Servant
     , ReqBody
     , ServerError(..)
     , StdMethod(DELETE, POST)
+    , UVerb
     , Vault
     , Verb
+    , WithStatus
     , defaultErrorFormatters
     , type (:<|>)
     , type (:>)
@@ -150,6 +161,7 @@ import           TamaTsuzura.Common.Api.Raw
     , RawCreateDocumentRequest
     , RawDeleteAccountRequest
     , RawDeleteFolderRequest
+    , RawDeleteTagRequest
     , RawDocumentBatchRequest
     , RawLoginRequest
     , RawRegisterRequest
@@ -169,6 +181,7 @@ import           TamaTsuzura.Common.Auth
     , AuthSessionResponse
     , RevokeSessionsResponse
     , StorageUsageResponse
+    , TrashRetentionResponse
     , UpdateTrashRetentionRequest
     , UserProfile
     )
@@ -279,7 +292,7 @@ instance FromHttpApiData RawUserAgentHeader where
     parseUrlPiece = Right . RawUserAgentHeader . TxtEnc.encodeUtf8
     parseHeader   = Right . RawUserAgentHeader
 
--- | TamaTsuzura REST API 全体の Servant 型定義。
+-- | TamaTsuzura REST API 全体の正規 Servant 型定義。
 -- @docs/api/openapi.yaml@ の全エンドポイント・HTTP メソッド・ステータスコード・認証要件と 1 対 1 に対応する。
 type TamaTsuzuraApi
     = "api"
@@ -293,6 +306,8 @@ type TamaTsuzuraApi
                   :> WorkspaceApi
            :<|> "auth"
                   :> AuthApi
+           :<|> "me"
+                  :> MeApi
            :<|> "documents"
                   :> DocumentsApi
            :<|> "tags"
@@ -305,6 +320,24 @@ type TamaTsuzuraApi
                   :> PublicApi
            )
 
+-- | 1 リリース過渡期用の後方互換ルートエイリアス (M80 RF-API-05)。
+-- 旧キャッシュ済み PWA / Service Worker からの切替過渡期リクエストを透過的に受理するため、
+-- 正規 API ('TamaTsuzuraApi') とは分離して定義し、OpenAPI 正規仕様には含めない。
+type TransitionalLegacyApi
+    = "api"
+        :> (    "auth"
+                  :> LegacyAuthApi
+           :<|> "documents"
+                  :> Capture "id" DocumentIdParam
+                  :> "share"
+                  :> LegacyDocumentShareApi
+           :<|> "tags"
+                  :> LegacyTagsApi
+           )
+
+-- | サーバ実行時にマウントする全 API 型 (正規 'TamaTsuzuraApi' ＋ 過渡期 'TransitionalLegacyApi')。
+type FullServerApi = TamaTsuzuraApi :<|> TransitionalLegacyApi
+
 -- | ワークスペース統合取得 (@/api/workspace/...@) の Servant 型定義 (M77 RF-API-04)。
 type WorkspaceApi
     = "bootstrap"
@@ -313,7 +346,8 @@ type WorkspaceApi
         :> Header "If-None-Match" Text
         :> Get '[JSON] (Headers '[Header "ETag" Text] WorkspaceBootstrapResponse)
 
--- | 認証・セッション管理 (@/api/auth/...@) の Servant 型定義。
+-- | 認証・セッション管理 (@/api/auth/...@) の正規 Servant 型定義 (M80 RF-API-05)。
+-- 認証ライフサイクルとアクティブセッション管理のみを所管し、ユーザー属性・設定系は @/api/me/*@ へ分離した。
 type AuthApi
     =      "register"
         :> IsSecure
@@ -333,20 +367,6 @@ type AuthApi
         :> SessionCsrfAuth
         :> IsSecure
         :> Verb 'POST 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
-      :<|> "me"
-        :> SessionAuth
-        :> Get '[JSON] AuthSessionResponse
-      :<|> "profile"
-        :> SessionCsrfAuth
-        :> ReqBody '[JSON] RawUpdateProfileRequest
-        :> Put '[JSON] UserProfile
-      :<|> "password"
-        :> SessionCsrfAuth
-        :> IsSecure
-        :> Vault
-        :> Header "User-Agent" RawUserAgentHeader
-        :> ReqBody '[JSON] RawChangePasswordRequest
-        :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "sessions"
         :> SessionAuth
         :> Get '[JSON] ActiveSessionListResponse
@@ -360,9 +380,70 @@ type AuthApi
         :> IsSecure
         :> Post '[JSON] (Headers '[Header "Set-Cookie" Text] RevokeSessionsResponse)
       :<|> "sessions"
-        :> Capture "sessionId" SessionIdParam
+        :> Capture "session_id" SessionIdParam
         :> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
+
+-- | 認証済みユーザー自身のリソース (@/api/me/...@) の正規 Servant 型定義 (M80 RF-API-05)。
+type MeApi
+    =      SessionAuth
+        :> Get '[JSON] AuthSessionResponse
+      :<|> "profile"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawUpdateProfileRequest
+        :> Put '[JSON] UserProfile
+      :<|> "password"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> Vault
+        :> Header "User-Agent" RawUserAgentHeader
+        :> ReqBody '[JSON] RawChangePasswordRequest
+        :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
+      :<|> "delete"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> Vault
+        :> ReqBody '[JSON] RawDeleteAccountRequest
+        :> Verb 'POST 204 '[JSON] (Headers '[Header "Set-Cookie" Text] NoContent)
+      :<|> "storage-usage"
+        :> SessionAuth
+        :> Get '[JSON] StorageUsageResponse
+      :<|> "trash-retention"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] UpdateTrashRetentionRequest
+        :> Put '[JSON] TrashRetentionResponse
+      :<|> "preferences"
+        :> SessionAuth
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] UserPreferencesResponse)
+      :<|> "preferences"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawUpdateUserPreferencesRequest
+        :> Put '[JSON] UserPreferencesResponse
+      :<|> "cursors"
+        :> SessionAuth
+        :> Get '[JSON] CursorPositionsResponse
+      :<|> "cursors"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawBatchUpsertCursorsRequest
+        :> Put '[JSON] BatchUpsertCursorsResponse
+
+-- | 旧 @/api/auth/*@ ユーザー属性・設定系エンドポイントの過渡期エイリアス (M80 RF-API-05)。
+type LegacyAuthApi
+    =      "me"
+        :> SessionAuth
+        :> Get '[JSON] AuthSessionResponse
+      :<|> "profile"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawUpdateProfileRequest
+        :> Put '[JSON] UserProfile
+      :<|> "password"
+        :> SessionCsrfAuth
+        :> IsSecure
+        :> Vault
+        :> Header "User-Agent" RawUserAgentHeader
+        :> ReqBody '[JSON] RawChangePasswordRequest
+        :> Put '[JSON] (Headers '[Header "Set-Cookie" Text] AuthSessionResponse)
       :<|> "account"
         :> SessionCsrfAuth
         :> IsSecure
@@ -379,7 +460,7 @@ type AuthApi
       :<|> "preferences"
         :> AuthPreferencesApi
 
--- | ユーザー設定・文書別カーソル位置同期 (@/api/auth/preferences...@) の Servant 型定義。
+-- | 旧ユーザー設定・カーソル同期 (@/api/auth/preferences...@) の過渡期エイリアス型定義。
 type AuthPreferencesApi
     =      SessionAuth
         :> Header "If-None-Match" Text
@@ -395,6 +476,22 @@ type AuthPreferencesApi
         :> ReqBody '[JSON] RawBatchUpsertCursorsRequest
         :> Put '[JSON] BatchUpsertCursorsResponse
 
+-- | 旧共有リンク Upsert (@POST /api/documents/{id}/share@) の過渡期エイリアス型定義。
+type LegacyDocumentShareApi
+    = SessionCsrfAuth
+        :> Vault
+        :> ReqBody '[JSON] RawUpsertDocumentShareRequest
+        :> Post '[JSON] DocumentShareStatusResponse
+
+-- | 旧タグ削除 (@DELETE /api/tags?tag=...@ / @DELETE /api/tags/{tag}@) の過渡期エイリアス型定義。
+type LegacyTagsApi
+    =      SessionCsrfAuth
+        :> QueryParam "tag" TagParam
+        :> Delete '[JSON] TagMutationResponse
+      :<|> Capture "tag" TagParam
+        :> SessionCsrfAuth
+        :> Delete '[JSON] TagMutationResponse
+
 -- | 文書コレクション配下 (@/api/documents...@) の Servant 型定義。
 type DocumentsApi
     =      SessionAuth
@@ -404,7 +501,7 @@ type DocumentsApi
       :<|> SessionCsrfAuth
         :> Header "Idempotency-Key" Text
         :> ReqBody '[JSON] RawCreateDocumentRequest
-        :> PostCreated '[JSON] Document
+        :> UVerb 'POST '[JSON] '[WithStatus 201 Document, WithStatus 200 Document]
       :<|> "batch"
         :> SessionCsrfAuth
         :> ReqBody '[JSON] RawDocumentBatchRequest
@@ -451,7 +548,7 @@ type DocumentShareApi
       :<|> SessionCsrfAuth
         :> Vault
         :> ReqBody '[JSON] RawUpsertDocumentShareRequest
-        :> Post '[JSON] DocumentShareStatusResponse
+        :> Put '[JSON] DocumentShareStatusResponse
       :<|> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
 
@@ -492,7 +589,8 @@ type DocumentRevisionByNumberApi
         :> ReqBody '[JSON] RawRestoreRevisionRequest
         :> Post '[JSON] Document
 
--- | タグ管理 (@/api/tags...@) の Servant 型定義。
+-- | タグ管理 (@/api/tags...@) の正規 Servant 型定義 (M80 RF-API-05)。
+-- @POST /api/folders/delete@ と対称な @POST /api/tags/delete@ を正規エンドポイントとする。
 type TagsApi
     =      SessionAuth
         :> QueryParam "status" DocumentStatusParam
@@ -502,12 +600,10 @@ type TagsApi
         :> SessionCsrfAuth
         :> ReqBody '[JSON] RawRenameTagRequest
         :> Post '[JSON] TagMutationResponse
-      :<|> SessionCsrfAuth
-        :> QueryParam "tag" TagParam
-        :> Delete '[JSON] TagMutationResponse
-      :<|> Capture "tag" TagParam
+      :<|> "delete"
         :> SessionCsrfAuth
-        :> Delete '[JSON] TagMutationResponse
+        :> ReqBody '[JSON] RawDeleteTagRequest
+        :> Post '[JSON] TagMutationResponse
 
 -- | フォルダ管理 (@/api/folders...@) の Servant 型定義。
 type FoldersApi
@@ -537,15 +633,26 @@ type TemplatesApi
 
 -- | 単一文書テンプレートリソース (@/api/templates/{id}@) の Servant 型定義。
 type TemplateByIdApi
-    =      SessionCsrfAuth
+    =      SessionAuth
+        :> Header "If-None-Match" Text
+        :> Get '[JSON] (Headers '[Header "ETag" Text] DocumentTemplate)
+      :<|> SessionCsrfAuth
         :> ReqBody '[JSON] RawUpsertTemplateRequest
         :> Put '[JSON] DocumentTemplate
       :<|> SessionCsrfAuth
         :> Verb 'DELETE 204 '[JSON] NoContent
 
--- | Servant のルーティング解決に用いる API プロキシ。
+-- | OpenAPI 契約検証および正規ルーティング用の API プロキシ。
 tamaTsuzuraApiProxy :: Proxy TamaTsuzuraApi
 tamaTsuzuraApiProxy = Proxy
+
+-- | 1 リリース過渡期用エイリアスルートのプロキシ (契約テストのポリシー網羅検査用)。
+transitionalLegacyApiProxy :: Proxy TransitionalLegacyApi
+transitionalLegacyApiProxy = Proxy
+
+-- | サーバ実行時に Servant へマウントする全 API (正規＋過渡期エイリアス) のプロキシ。
+fullServerApiProxy :: Proxy FullServerApi
+fullServerApiProxy = Proxy
 
 -- | WAI ミドルウェア層でルート単位に適用する認証ゲート種別。
 data RouteAuthMode
@@ -582,7 +689,7 @@ data ApiRoutePolicy = ApiRoutePolicy
     , publicRobotsNoIndex  :: !Bool
     } deriving (Eq, Show)
 
--- | Servant API 型定義から自動抽出される 1 エンドポイントの契約仕様 (M77 RF-API-03)。
+-- | Servant API 型定義から自動抽出される 1 エンドポイントの契約仕様 (M77 RF-API-03 / M80 RF-API-05)。
 data ApiRouteSpec = ApiRouteSpec
     { routeMethod       :: !Text
       -- ^ 大文字 HTTP メソッド (@"GET"@, @"POST"@, @"PUT"@, @"DELETE"@)
@@ -592,11 +699,22 @@ data ApiRouteSpec = ApiRouteSpec
       -- ^ 宣言済みクエリパラメータ名一覧
     , routeAuthMode     :: !RouteAuthMode
       -- ^ Servant 型上の認証要件
-    , routeSuccessCode  :: !Int
-      -- ^ 正常応答 HTTP ステータスコード (@200@ / @201@ / @204@)
+    , routeSuccessCodes :: ![Int]
+      -- ^ 正常応答 HTTP ステータスコード一覧 (@[200]@ / @[201]@ / @[201, 200]@ / @[204]@)
     , routeHasETag      :: !Bool
       -- ^ @If-None-Match@ / @ETag@ 条件付き GET に対応するか
     } deriving (Eq, Show)
+
+-- | 'UVerb' の応答型リストから宣言済み正常ステータスコード一覧を型レベルで抽出する補助クラス。
+class HasStatusCodes (as :: [Type]) where
+    statusCodesOf :: Proxy as -> [Int]
+
+instance HasStatusCodes '[] where
+    statusCodesOf _ = []
+
+instance (KnownNat status, HasStatusCodes rest) => HasStatusCodes (WithStatus status a ': rest) where
+    statusCodesOf _ =
+        fromInteger (natVal (Proxy @status)) : statusCodesOf (Proxy @rest)
 
 -- | Servant API 型から全エンドポイントの契約仕様を型レベルで走査・収集するクラス。
 class HasApiRoutes (api :: Type) where
@@ -661,7 +779,19 @@ instance (ReflectMethod method, KnownNat status) => HasApiRoutes (Verb method st
             , routePathSegments = []
             , routeQueryParams  = []
             , routeAuthMode     = RouteAuthNone
-            , routeSuccessCode  = fromInteger (natVal (Proxy @status))
+            , routeSuccessCodes = [fromInteger (natVal (Proxy @status))]
+            , routeHasETag      = False
+            }
+        ]
+
+instance (ReflectMethod method, HasStatusCodes as) => HasApiRoutes (UVerb method cts as) where
+    apiRoutesOf _ =
+        [ ApiRouteSpec
+            { routeMethod       = TxtEnc.decodeLatin1 (reflectMethod (Proxy @method))
+            , routePathSegments = []
+            , routeQueryParams  = []
+            , routeAuthMode     = RouteAuthNone
+            , routeSuccessCodes = statusCodesOf (Proxy @as)
             , routeHasETag      = False
             }
         ]
@@ -699,15 +829,9 @@ resolveApiRoutePolicy method segs = case (method, segs) of
     (m, ["api", "workspace", "bootstrap"]) | m == Http.methodGet ->
         readAuthPolicy
 
-    -- 認証・セッション管理
+    -- 認証・セッション管理 (/api/auth/*)
     (m, ["api", "auth", "logout"]) | m == Http.methodPost ->
         writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
-    (m, ["api", "auth", "me"]) | m == Http.methodGet ->
-        readAuthPolicy
-    (m, ["api", "auth", "profile"]) | m == Http.methodPut ->
-        writeAuthPolicy
-    (m, ["api", "auth", "password"]) | m == Http.methodPut ->
-        writeAuthPolicy { slidingExtension = False }
     (m, ["api", "auth", "sessions"]) | m == Http.methodGet ->
         readAuthPolicy
     (m, ["api", "auth", "sessions", "revoke-others"]) | m == Http.methodPost ->
@@ -716,6 +840,36 @@ resolveApiRoutePolicy method segs = case (method, segs) of
         writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
     (m, ["api", "auth", "sessions", _]) | m == Http.methodDelete ->
         writeAuthPolicy
+
+    -- 認証済みユーザー自身のリソース (/api/me/* 正規ルート、M80 RF-API-05)
+    (m, ["api", "me"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "me", "profile"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "me", "password"]) | m == Http.methodPut ->
+        writeAuthPolicy { slidingExtension = False }
+    (m, ["api", "me", "delete"]) | m == Http.methodPost ->
+        writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
+    (m, ["api", "me", "storage-usage"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "me", "trash-retention"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "me", "preferences"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "me", "preferences"]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitPreferences }
+    (m, ["api", "me", "cursors"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "me", "cursors"]) | m == Http.methodPut ->
+        writeAuthPolicy { bodyLimitClass = BodyLimitCursor }
+
+    -- 過渡期エイリアス: 旧 /api/auth/* ユーザー属性・設定系 (M80 RF-API-05)
+    (m, ["api", "auth", "me"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "auth", "profile"]) | m == Http.methodPut ->
+        writeAuthPolicy
+    (m, ["api", "auth", "password"]) | m == Http.methodPut ->
+        writeAuthPolicy { slidingExtension = False }
     (m, ["api", "auth", "account"]) | m == Http.methodDelete ->
         writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
     (m, ["api", "auth", "storage-usage"]) | m == Http.methodGet ->
@@ -756,6 +910,8 @@ resolveApiRoutePolicy method segs = case (method, segs) of
         readAuthPolicy
     (m, ["api", "documents", _, "share"]) | m == Http.methodGet ->
         readAuthPolicy
+    (m, ["api", "documents", _, "share"]) | m == Http.methodPut ->
+        writeAuthPolicy
     (m, ["api", "documents", _, "share"]) | m == Http.methodPost ->
         writeAuthPolicy
     (m, ["api", "documents", _, "share"]) | m == Http.methodDelete ->
@@ -769,10 +925,12 @@ resolveApiRoutePolicy method segs = case (method, segs) of
     (m, ["api", "documents", _, "revisions", _, "restore"]) | m == Http.methodPost ->
         writeAuthPolicy
 
-    -- タグ・フォルダ・テンプレート
+    -- タグ・フォルダ・テンプレート (過渡期旧タグ削除エイリアス含む)
     (m, ["api", "tags"]) | m == Http.methodGet ->
         readAuthPolicy
     (m, ["api", "tags", "rename"]) | m == Http.methodPost ->
+        writeAuthPolicy
+    (m, ["api", "tags", "delete"]) | m == Http.methodPost ->
         writeAuthPolicy
     (m, ["api", "tags"]) | m == Http.methodDelete ->
         writeAuthPolicy
@@ -788,6 +946,8 @@ resolveApiRoutePolicy method segs = case (method, segs) of
         readAuthPolicy
     (m, ["api", "templates"]) | m == Http.methodPost ->
         writeAuthPolicy { bodyLimitClass = BodyLimitTemplate }
+    (m, ["api", "templates", _]) | m == Http.methodGet ->
+        readAuthPolicy
     (m, ["api", "templates", _]) | m == Http.methodPut ->
         writeAuthPolicy { bodyLimitClass = BodyLimitTemplate }
     (m, ["api", "templates", _]) | m == Http.methodDelete ->

@@ -128,13 +128,10 @@ buildFolderTree = buildFolderTreeWithSelected Nothing
 -- 維持しながら、'FolderListResponse' から階層ツリーを構築する。
 buildFolderTreeWithSelected :: Maybe FolderPath -> FolderListResponse -> [FolderTreeNode]
 buildFolderTreeWithSelected mSelected res =
-    let baseZeroMap :: Map FolderPath Int
-        baseZeroMap = Map.fromList [ (fp, 0) | fp <- res.folders ]
-
-        countsMap :: Map FolderPath Int
+    let countsMap :: Map FolderPath Int
         countsMap = foldl'
             (\ acc entry -> Map.insert entry.folder (nonNegativeIntValue entry.count) acc)
-            baseZeroMap
+            Map.empty
             res.folderCounts
 
         directMap :: Map FolderPath Int
@@ -249,8 +246,7 @@ collectFolderListFromSummaries uid statusFilter summariesMap =
                 , cnt > 0
                 ]
     in  FolderListResponse
-            { folders      = map (.folder) sortedEntries
-            , folderCounts = sortedEntries
+            { folderCounts = sortedEntries
             , rootCount    = clampNonNegativeInt rootCnt
             , totalCount   = clampNonNegativeInt totalCnt
             }

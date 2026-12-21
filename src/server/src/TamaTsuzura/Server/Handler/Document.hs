@@ -3,6 +3,7 @@
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE TypeApplications      #-}
 
 module TamaTsuzura.Server.Handler.Document
     ( -- * 文書 CRUD・ピン・ゴミ箱・バックリンク・一括操作ハンドラ
@@ -23,7 +24,7 @@ module TamaTsuzura.Server.Handler.Document
 import qualified Data.Char                            as Char
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
-import           Servant                              (Handler, Header, Headers, NoContent(..), Server, (:<|>)(..))
+import           Servant                              (Handler, Header, Headers, NoContent(..), Server, Union, WithStatus(..), respond, (:<|>)(..))
 import qualified Servant
 import           TamaTsuzura.Common.Api
     ( ApiError
@@ -103,12 +104,13 @@ handleListDocuments storageRunner sessionCtx query mIfNoneMatch = do
     respondWithETag mIfNoneMatch (computeJsonETag res) res
 
 -- | @POST /api/documents@ — 新規文書を作成する (任意の @Idempotency-Key@ 対応)。
+-- 新規作成時は @201 Created@、同一 @Idempotency-Key@ による冪等再送時は @200 OK@ で既存文書を返す (M80 RF-API-05)。
 handleCreateDocument ::
        StorageRunner
     -> CsrfVerifiedSession
     -> Maybe Text
     -> RawCreateDocumentRequest
-    -> Handler Document
+    -> Handler (Union '[WithStatus 201 Document, WithStatus 200 Document])
 handleCreateDocument storageRunner csrfSession mRawIdempotencyKey rawReq = do
     let ownerId :: UserId
         ownerId = csrfSession.authenticated.user.id
@@ -118,7 +120,11 @@ handleCreateDocument storageRunner csrfSession mRawIdempotencyKey rawReq = do
             pure
             (parseIdempotencyKeyHeader mRawIdempotencyKey)
     validatedReq <- validateRawOrThrow validateRawCreateDocumentRequest rawReq
-    runStorage storageRunner (\ handle -> Storage.createDocumentWithIdempotency handle ownerId mIdempotencyKey validatedReq)
+    (doc, created) <- runStorage storageRunner
+        (\ handle -> Storage.createDocumentWithIdempotencyStatus handle ownerId mIdempotencyKey validatedReq)
+    if created
+        then respond (WithStatus @201 doc)
+        else respond (WithStatus @200 doc)
   where
     parseIdempotencyKeyHeader :: Maybe Text -> Either ApiError (Maybe Text)
     parseIdempotencyKeyHeader Nothing = Right Nothing

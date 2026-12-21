@@ -47,15 +47,15 @@ import           TamaTsuzura.Server.TextUtil (asciiLowerBS)
 maxRawRequestBodyBytes :: Int
 maxRawRequestBodyBytes = 16 * 1024 * 1024
 
--- | 認証系エンドポイント (@/api/auth/*@) に対するリクエストボディ上限 (16 KiB)。
+-- | 認証・既定小ボディ系エンドポイントに対するリクエストボディ上限 (16 KiB)。
 maxAuthRequestBodyBytes :: Int
 maxAuthRequestBodyBytes = 16 * 1024
 
--- | ユーザー設定同期 (@PUT /api/auth/preferences@) に対する生リクエストボディ上限 (512 KiB)。
+-- | ユーザー設定同期 (@PUT /api/me/preferences@ / 旧 @PUT /api/auth/preferences@) に対する生リクエストボディ上限 (512 KiB)。
 maxPreferencesRequestBodyBytes :: Int
 maxPreferencesRequestBodyBytes = 512 * 1024
 
--- | カーソル位置バッチ同期 (@PUT /api/auth/preferences/cursors@) に対する生リクエストボディ上限 (64 KiB)。
+-- | カーソル位置バッチ同期 (@PUT /api/me/cursors@ / 旧 @PUT /api/auth/preferences/cursors@) に対する生リクエストボディ上限 (64 KiB)。
 maxCursorRequestBodyBytes :: Int
 maxCursorRequestBodyBytes = 64 * 1024
 

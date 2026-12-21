@@ -37,11 +37,13 @@ import qualified Servant
 import           System.OsPath                                (OsPath)
 import           TamaTsuzura.Common.Api                       (SystemVersionInfo, emptySystemVersionInfo)
 import           TamaTsuzura.Server.Api
-    ( TamaTsuzuraApi
+    ( FullServerApi
+    , TamaTsuzuraApi
+    , TransitionalLegacyApi
     , apiErrorFormatters
+    , fullServerApiProxy
     , isApiPathSegments
     , normalizedRequestPathSegments
-    , tamaTsuzuraApiProxy
     )
 import           TamaTsuzura.Server.Config
     ( AuthSessionConfig
@@ -56,11 +58,20 @@ import           TamaTsuzura.Server.Config
     , parsePortArgs
     , serverPortValue
     )
-import           TamaTsuzura.Server.Handler.Auth              (authHandlers)
+import           TamaTsuzura.Server.Handler.Auth
+    ( authHandlers
+    , legacyAuthHandlers
+    , meHandlers
+    )
 import           TamaTsuzura.Server.Handler.Document          (documentsHandlers)
 import           TamaTsuzura.Server.Handler.Health            (handleHealth, handleSystemVersion)
-import           TamaTsuzura.Server.Handler.Organize          (foldersHandlers, tagsHandlers)
+import           TamaTsuzura.Server.Handler.Organize
+    ( foldersHandlers
+    , legacyTagsHandlers
+    , tagsHandlers
+    )
 import           TamaTsuzura.Server.Handler.PublicShare       (publicHandlers)
+import           TamaTsuzura.Server.Handler.Share             (legacyDocumentShareHandler)
 import           TamaTsuzura.Server.Handler.Template          (templatesHandlers)
 import           TamaTsuzura.Server.Handler.Workspace         (workspaceHandlers)
 import           TamaTsuzura.Server.Logging                   (structuredAccessLogMiddleware, writeLogLineStderr)
@@ -222,14 +233,19 @@ mkApiApplicationCore opts =
                 withReqStorage $ \ storageRunner ->
                     let servantApp :: Wai.Application
                         servantApp = Servant.serveWithContext
-                            tamaTsuzuraApiProxy
+                            fullServerApiProxy
                             ( apiErrorFormatters
                                 :. sessionAuthHandlerFromVault
                                 :. csrfSessionAuthHandlerFromVault
                                 :. EmptyContext
                             )
-                            (serverHandlers opts.appVersionInfo opts.appAuth storageRunner)
+                            (fullServerHandlers opts.appVersionInfo opts.appAuth storageRunner)
                     in  authContextMiddleware opts.appAuth storageRunner servantApp req respond
+
+fullServerHandlers :: SystemVersionInfo -> AuthSessionConfig -> StorageRunner -> Server FullServerApi
+fullServerHandlers versionInfo authCfg storageRunner =
+    serverHandlers versionInfo authCfg storageRunner
+        :<|> legacyServerHandlers authCfg storageRunner
 
 serverHandlers :: SystemVersionInfo -> AuthSessionConfig -> StorageRunner -> Server TamaTsuzuraApi
 serverHandlers versionInfo authCfg storageRunner =
@@ -237,8 +253,15 @@ serverHandlers versionInfo authCfg storageRunner =
         :<|> handleSystemVersion versionInfo
         :<|> workspaceHandlers storageRunner
         :<|> authHandlers authCfg storageRunner
+        :<|> meHandlers authCfg storageRunner
         :<|> documentsHandlers authCfg storageRunner
         :<|> tagsHandlers storageRunner
         :<|> foldersHandlers storageRunner
         :<|> templatesHandlers storageRunner
         :<|> publicHandlers authCfg storageRunner
+
+legacyServerHandlers :: AuthSessionConfig -> StorageRunner -> Server TransitionalLegacyApi
+legacyServerHandlers authCfg storageRunner =
+    legacyAuthHandlers authCfg storageRunner
+        :<|> legacyDocumentShareHandler authCfg storageRunner
+        :<|> legacyTagsHandlers storageRunner

@@ -40,6 +40,8 @@ module TamaTsuzura.Common.Api.Raw
       -- * タグ・フォルダ・テンプレート系生リクエスト
     , RawRenameTagRequest(..)
     , validateRawRenameTagRequest
+    , RawDeleteTagRequest(..)
+    , validateRawDeleteTagRequest
     , RawRenameFolderRequest(..)
     , validateRawRenameFolderRequest
     , RawDeleteFolderRequest(..)
@@ -78,6 +80,7 @@ import           TamaTsuzura.Common.Api.Error
     )
 import           TamaTsuzura.Common.Api.Organize
     ( DeleteFolderRequest(..)
+    , DeleteTagRequest(..)
     , DocumentBatchAction(..)
     , DocumentBatchRequest(..)
     , FolderDeleteMode
@@ -254,7 +257,7 @@ validateRawLoginRequest raw = do
         , password = pw
         }
 
--- | @PUT /api/auth/profile@ の構文デコード済み生リクエスト。
+-- | @PUT /api/me/profile@ の構文デコード済み生リクエスト。
 newtype RawUpdateProfileRequest = RawUpdateProfileRequest
     { displayName :: Maybe Text
     } deriving (Eq, Show)
@@ -269,7 +272,7 @@ validateRawUpdateProfileRequest raw = do
     mDisp <- first mkFieldValidationFailure (traverse mkDisplayName raw.displayName)
     Right UpdateProfileRequest { displayName = mDisp }
 
--- | @PUT /api/auth/password@ の構文デコード済み生リクエスト。
+-- | @PUT /api/me/password@ の構文デコード済み生リクエスト。
 data RawChangePasswordRequest = RawChangePasswordRequest
     { currentPassword :: !Text
     , newPassword     :: !Text
@@ -294,7 +297,7 @@ validateRawChangePasswordRequest raw = do
         , newPassword     = newPw
         }
 
--- | @DELETE /api/auth/account@ の構文デコード済み生リクエスト。
+-- | @POST /api/me/delete@ の構文デコード済み生リクエスト。
 newtype RawDeleteAccountRequest = RawDeleteAccountRequest
     { currentPassword :: Text
     } deriving (Eq)
@@ -611,6 +614,23 @@ validateRawRenameTagRequest raw = do
         , toTag   = dst
         }
 
+-- | @POST /api/tags/delete@ の構文デコード済み生リクエスト (M80 RF-API-05)。
+newtype RawDeleteTagRequest = RawDeleteTagRequest
+    { tag :: Text
+    } deriving (Eq, Show)
+
+instance FromJSON RawDeleteTagRequest where
+    parseJSON = Aeson.withObject "DeleteTagRequest" $ \ obj ->
+        RawDeleteTagRequest <$> obj Aeson..: "tag"
+
+-- | 'RawDeleteTagRequest' をドメイン制約検証し 'DeleteTagRequest' へ変換する。
+validateRawDeleteTagRequest :: RawDeleteTagRequest -> Either FieldValidationFailure DeleteTagRequest
+validateRawDeleteTagRequest raw = do
+    validTag <- withFieldOverride "tag" (mkTag raw.tag)
+    Right DeleteTagRequest
+        { tag = validTag
+        }
+
 -- | @POST /api/folders/rename@ の構文デコード済み生リクエスト。
 data RawRenameFolderRequest = RawRenameFolderRequest
     { fromFolder :: !Text
@@ -788,7 +808,7 @@ instance FromJSON RawUserPreferencesPayload where
             <*> obj Aeson..:? "quick_bar_commands"
             <*> obj Aeson..:! "save_hook_commands" Aeson..!= []
 
--- | @PUT /api/auth/preferences@ の構文デコード済み生リクエスト。
+-- | @PUT /api/me/preferences@ の構文デコード済み生リクエスト。
 data RawUpdateUserPreferencesRequest = RawUpdateUserPreferencesRequest
     { baseVersion :: !(Maybe Int)
     , preferences :: !RawUserPreferencesPayload
@@ -926,7 +946,7 @@ instance FromJSON RawSyncedCursorPosition where
             <*> obj Aeson..: "scroll_top"
             <*> obj Aeson..: "updated_at"
 
--- | @PUT /api/auth/preferences/cursors@ の構文デコード済み生リクエスト。
+-- | @PUT /api/me/cursors@ の構文デコード済み生リクエスト。
 newtype RawBatchUpsertCursorsRequest = RawBatchUpsertCursorsRequest
     { cursors :: [RawSyncedCursorPosition]
     } deriving (Eq, Show)

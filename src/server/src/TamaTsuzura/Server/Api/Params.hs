@@ -53,6 +53,7 @@ module TamaTsuzura.Server.Api.Params
     , parseShareTokenParam
     , parseRevisionNumberParam
       -- * タグ付きエラーエンコード・デコードおよび HTTP エラー変換
+    , lookupAllUtf8QueryParam
     , encodeTaggedFieldError
     , decodeTaggedFieldError
     , extractAesonErrorField
@@ -245,7 +246,6 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
     queryRecordParamNames _ =
         [ "status"
         , "tag"
-        , "tags"
         , "tag_mode"
         , "untagged"
         , "folder"
@@ -261,7 +261,7 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
 
     parseQueryRecord qPairs = do
         mStatus     <- lookupUtf8QueryParam "status" qPairs
-        mTag        <- lookupUtf8QueryParam "tag" qPairs
+        repTags     <- lookupAllUtf8QueryParam "tag" qPairs
         mTags       <- lookupUtf8QueryParam "tags" qPairs
         mTagMode    <- lookupUtf8QueryParam "tag_mode" qPairs
         mUntagged   <- lookupUtf8QueryParam "untagged" qPairs
@@ -276,7 +276,8 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
         mOffset     <- lookupUtf8QueryParam "offset" qPairs
         parseDocumentListQuery RawDocumentListQuery
             { rawStatus            = mStatus
-            , rawTag               = mTag
+            , rawTag               = Nothing
+            , rawRepeatedTags      = repTags
             , rawTags              = mTags
             , rawTagMode           = mTagMode
             , rawUntagged          = mUntagged
@@ -373,6 +374,7 @@ parseWorkspaceBootstrapQuery mInclude mStatus mLimit = do
 data RawDocumentListQuery = RawDocumentListQuery
     { rawStatus            :: !(Maybe Text)
     , rawTag               :: !(Maybe Text)
+    , rawRepeatedTags      :: ![Text]
     , rawTags              :: !(Maybe Text)
     , rawTagMode           :: !(Maybe Text)
     , rawUntagged          :: !(Maybe Text)
@@ -392,6 +394,7 @@ emptyRawDocumentListQuery :: RawDocumentListQuery
 emptyRawDocumentListQuery = RawDocumentListQuery
     { rawStatus            = Nothing
     , rawTag               = Nothing
+    , rawRepeatedTags      = []
     , rawTags              = Nothing
     , rawTagMode           = Nothing
     , rawUntagged          = Nothing
@@ -411,10 +414,11 @@ parseDocumentListQuery :: RawDocumentListQuery -> Either ApiError DocumentListQu
 parseDocumentListQuery raw = do
     status            <- parseStatus raw.rawStatus
     mTag              <- parseTag raw.rawTag
-    multiTags         <- parseTags raw.rawTags
+    repeatedTags      <- parseRepeatedTags raw.rawRepeatedTags
+    legacyTags        <- parseTags raw.rawTags
     tagMode           <- parseTagMode raw.rawTagMode
     isUntagged        <- parseBoolParam "untagged" raw.rawUntagged
-    tagFilter         <- resolveTagFilter mTag multiTags tagMode isUntagged
+    tagFilter         <- resolveTagFilter mTag repeatedTags legacyTags tagMode isUntagged
     mFolder           <- parseFolder raw.rawFolder
     includeSubfolders <- parseBoolParam "include_subfolders" raw.rawIncludeSubfolders
     isUnfoldered      <- parseBoolParam "unfoldered" raw.rawUnfoldered
@@ -445,6 +449,10 @@ parseDocumentListQuery raw = do
     parseTag (Just s) =
         fmap Just (first (withField "tag" . validationErrorToApiError) (mkTag s))
 
+    parseRepeatedTags :: [Text] -> Either ApiError [Tag]
+    parseRepeatedTags =
+        traverse (first (withField "tag" . validationErrorToApiError) . mkTag)
+
     parseTags :: Maybe Text -> Either ApiError [Tag]
     parseTags Nothing  = Right []
     parseTags (Just s) =
@@ -456,17 +464,20 @@ parseDocumentListQuery raw = do
     parseTagMode Nothing  = Right defaultTagFilterMode
     parseTagMode (Just s) = first validationErrorToApiError (parseTagFilterMode s)
 
-    resolveTagFilter :: Maybe Tag -> [Tag] -> TagFilterMode -> Bool -> Either ApiError TagFilter
-    resolveTagFilter mSingle extraTags mode isUntagged =
+    resolveTagFilter :: Maybe Tag -> [Tag] -> [Tag] -> TagFilterMode -> Bool -> Either ApiError TagFilter
+    resolveTagFilter mSingle repTags legacyTags mode isUntagged =
         let combined :: [Tag]
-            combined = maybe extraTags (: extraTags) mSingle
+            combined = maybe [] pure mSingle <> repTags <> legacyTags
+
+            tagSetField :: Text
+            tagSetField = if null legacyTags then "tag" else "tags"
         in  case (combined, isUntagged) of
                 (_ : _, True) ->
                     Left (mkApiError ErrValidation "Cannot specify both tag/tags and untagged=true" (Just "untagged"))
                 ([], True)    -> Right TagFilterUntagged
                 ([], False)   -> Right TagFilterAll
                 (ts, False)   -> do
-                    tagSet <- first (withField "tags" . validationErrorToApiError) (mkTagSet ts)
+                    tagSet <- first (withField tagSetField . validationErrorToApiError) (mkTagSet ts)
                     Right (TagFilterTags tagSet mode)
 
     parseFormat :: Maybe Text -> Either ApiError (Maybe DocumentFormat)
@@ -719,6 +730,21 @@ fieldTagSentinel = "\x1f"
 
 encodeApiErrorForUrl :: ApiError -> Text
 encodeApiErrorForUrl err = encodeTaggedFieldError err.field err.message
+
+-- | 指定したクエリキーの出現値をすべて出現順に UTF-8 デコードして返す (M80 RF-API-05)。
+-- 値のないフラグ形式 (@?tag@ のような 'Nothing') は無視し、不正な UTF-8 バイト列は
+-- @field = Just paramName@ の 400 エラーとして拒否する。
+lookupAllUtf8QueryParam :: ByteString -> [(ByteString, Maybe ByteString)] -> Either ApiError [Text]
+lookupAllUtf8QueryParam keyBytes pairs =
+    traverse decodeValue [rawB | (k, Just rawB) <- pairs, k == keyBytes]
+  where
+    paramName :: Text
+    paramName = TxtEnc.decodeUtf8Lenient keyBytes
+
+    decodeValue :: ByteString -> Either ApiError Text
+    decodeValue rawB = case TxtEnc.decodeUtf8' rawB of
+        Left _    -> Left (mkApiError ErrValidation ("Invalid UTF-8 in query parameter: " <> paramName) (Just paramName))
+        Right txt -> Right txt
 
 lookupUtf8QueryParam :: Text -> [(ByteString, Maybe ByteString)] -> Either ApiError (Maybe Text)
 lookupUtf8QueryParam paramName pairs =

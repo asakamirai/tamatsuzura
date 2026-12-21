@@ -274,7 +274,7 @@ test.describe('MT-58: Password Visibility Toggle across Auth & Account Forms (M4
 
       // Submitting password change (wrong current_password -> 401 without mutating shared account) resets all 3 fields to masked.
       // In existing-account mode (TT_TEST_USERNAME), stub the 401 response via page.route so repeated runs do not accumulate server pwchange:<user>:<ip> 429 limits.
-      const pwRoutePattern = '**/api/auth/password';
+      const pwRoutePattern = '**/api/me/password';
       if (usingExisting) {
         await page.route(pwRoutePattern, async (route) => {
           await route.fulfill({

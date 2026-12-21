@@ -8,6 +8,7 @@ module TamaTsuzura.Server.Storage.Templates
     ( -- * 文書テンプレート CRUD 永続化 (所有者分離・上限保護・使用量計上)
       listUserTemplates
     , listUserTemplatesInTx
+    , getUserTemplate
     , createUserTemplate
     , createUserTemplateWith
     , updateUserTemplate
@@ -165,6 +166,27 @@ listUserTemplatesInTx ownerId = do
     pure TemplateListResponse
         { tplItems = items
         }
+
+-- | 指定ユーザーが所有する単一の文書テンプレートを ID で取得する (厳格な所有者分離・書き込みロック非取得)。
+-- 未存在または他ユーザー所有の場合は 'TemplateNotFound' を返す。
+getUserTemplate ::
+       StorageHandle
+    -> UserId
+    -> TemplateId
+    -> IO (Either StorageError DocumentTemplate)
+getUserTemplate handle ownerId tplId =
+    runReadTx handle $ do
+        mRow <- txQueryOptional
+            ("document_templates primary key: " <> toText tplId)
+            "SELECT id, name, title_template, body_template, format, folder, tags_json, created_at, updated_at\
+            \ FROM document_templates\
+            \ WHERE id = ? AND owner_id = ?\
+            \ LIMIT 1"
+            (toText tplId, toText ownerId)
+            :: StorageTx 'ReadOnly (Maybe TemplateDbRow)
+        case mRow of
+            Nothing  -> txThrowError (TemplateNotFound tplId)
+            Just row -> txLiftEither (decodeTemplateRow row)
 
 -- | 新しい UUIDv4 の 'TemplateId' と現在時刻で指定ユーザー所有のテンプレートを作成する。
 createUserTemplate ::

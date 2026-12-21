@@ -15,6 +15,7 @@ module TamaTsuzura.Server.Handler.Account
     , handleDeleteAccount
     , handleGetStorageUsage
     , handleUpdateTrashRetention
+    , handleUpdateTrashRetentionLegacy
     ) where
 
 import           Control.Monad.IO.Class                      (liftIO)
@@ -42,6 +43,7 @@ import           TamaTsuzura.Common.Auth
     , DeleteAccountRequest(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse
+    , TrashRetentionResponse
     , UpdateProfileRequest(..)
     , UpdateTrashRetentionRequest
     , UserId
@@ -97,7 +99,7 @@ import           TamaTsuzura.Server.Storage.Auth
     , updateUserDisplayName
     )
 
--- | @PUT /api/auth/profile@ — 表示名を更新する。
+-- | @PUT /api/me/profile@ (過渡期エイリアス @PUT /api/auth/profile@) — 表示名を更新する。
 handleUpdateProfile ::
        StorageRunner
     -> CsrfVerifiedSession
@@ -107,7 +109,7 @@ handleUpdateProfile storageRunner csrfSession rawReq = do
     req <- validateRawOrThrow validateRawUpdateProfileRequest rawReq
     runStorage storageRunner (\ handle -> updateUserDisplayName handle csrfSession.authenticated.user.id req.displayName)
 
--- | @PUT /api/auth/password@ — 現在パスワード検証後にパスワード変更および全セッション再発行を行う。
+-- | @PUT /api/me/password@ (過渡期エイリアス @PUT /api/auth/password@) — 現在パスワード検証後にパスワード変更および全セッション再発行を行う。
 handleChangePassword ::
        AuthSessionConfig
     -> StorageRunner
@@ -218,7 +220,7 @@ handleRevokeAllSessions authCfg storageRunner csrfSession isSec = do
         { revokedCount = clampNonNegativeInt count
         }
 
--- | @DELETE /api/auth/sessions/:sessionId@ — 指定セッション ID を個別失効する。
+-- | @DELETE /api/auth/sessions/{session_id}@ — 指定セッション ID を個別失効する。
 handleRevokeSessionById ::
        StorageRunner
     -> SessionIdParam
@@ -233,7 +235,7 @@ handleRevokeSessionById storageRunner (SessionIdParam targetSid) csrfSession = d
             targetSid
     pure NoContent
 
--- | @DELETE /api/auth/account@ — 現在パスワード検証後にアカウントと全所有データを削除する。
+-- | @POST /api/me/delete@ (過渡期エイリアス @DELETE /api/auth/account@) — 現在パスワード検証後にアカウントと全所有データを削除する。
 handleDeleteAccount ::
        AuthSessionConfig
     -> StorageRunner
@@ -288,7 +290,7 @@ handleDeleteAccount authCfg storageRunner csrfSession isSec reqVault rawReq = do
         clearHeader = buildClearSessionCookieHeaderWithPath authCfg.cookieName authCfg.cookiePath authCfg.cookieSecureMode (isSec == Secure)
     pure (Servant.addHeader clearHeader NoContent)
 
--- | @GET /api/auth/storage@ — ユーザーのストレージ使用量・クォータ上限・ゴミ箱保持設定を取得する。
+-- | @GET /api/me/storage-usage@ (過渡期エイリアス @GET /api/auth/storage-usage@) — ユーザーのストレージ使用量・クォータ上限・ゴミ箱保持設定を取得する。
 handleGetStorageUsage ::
        StorageRunner
     -> SessionAuthContext
@@ -296,13 +298,31 @@ handleGetStorageUsage ::
 handleGetStorageUsage storageRunner authCtx =
     runStorage storageRunner (`Storage.getUserStorageUsageSummary` authCtx.authenticated.user.id)
 
--- | @PUT /api/auth/storage/trash-retention@ — ゴミ箱自動保持日数を更新する。
+-- | @PUT /api/me/trash-retention@ — ゴミ箱自動保持日数を更新し、更新後の設定値と即時削除件数を返す (M80 RF-API-05)。
 handleUpdateTrashRetention ::
        StorageRunner
     -> CsrfVerifiedSession
     -> UpdateTrashRetentionRequest
-    -> Handler StorageUsageResponse
+    -> Handler TrashRetentionResponse
 handleUpdateTrashRetention storageRunner csrfSession req = do
+    validRetention <-
+        either
+            (Servant.throwError . apiErrorToServerError . validationErrorToApiError)
+            pure
+            (validateUpdateTrashRetentionRequest req)
+    runStorage storageRunner $ \ handle ->
+        Storage.updateUserTrashRetentionResult
+            handle
+            csrfSession.authenticated.user.id
+            validRetention
+
+-- | @PUT /api/auth/trash-retention@ (過渡期エイリアス) — ゴミ箱自動保持日数を更新し、旧互換 'StorageUsageResponse' を返す。
+handleUpdateTrashRetentionLegacy ::
+       StorageRunner
+    -> CsrfVerifiedSession
+    -> UpdateTrashRetentionRequest
+    -> Handler StorageUsageResponse
+handleUpdateTrashRetentionLegacy storageRunner csrfSession req = do
     validRetention <-
         either
             (Servant.throwError . apiErrorToServerError . validationErrorToApiError)

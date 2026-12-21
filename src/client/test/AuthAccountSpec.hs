@@ -53,6 +53,7 @@ import           TamaTsuzura.Client.Api
     )
 import           TamaTsuzura.Client.App
     ( AccountSettingsState(..)
+    , AsyncData(..)
     , AuthFormMode(..)
     , AuthFormState(..)
     , DocumentShareModalState(..)
@@ -241,6 +242,7 @@ import           TamaTsuzura.Common.Auth
     , DeleteAccountRequest(..)
     , LoginRequest(..)
     , StorageUsageResponse(..)
+    , TrashRetentionResponse(..)
     , UpdateTrashRetentionRequest(..)
     , RegisterRequest(..)
     , RevokeSessionsResponse(..)
@@ -435,7 +437,7 @@ spec = do
             displayUserLabel aliceSession.user `shouldBe` "アリス"
             displayUserLabel bobSession.user `shouldBe` "@bob"
 
-        it "bootstraps with /api/health and /api/auth/me, handles 401 login gate, register, and CSRF-authenticated workspace" $ do
+        it "bootstraps with /api/health and /api/me, handles 401 login gate, register, and CSRF-authenticated workspace" $ do
             aliceSession <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
             aliceDoc <- mkSampleDocument "doc-alice-1" "アリスのメモ"
             (env, reqRef, _cmdRef, _savedRef, _delRef, _exportsRef) <-
@@ -443,7 +445,7 @@ spec = do
                     (\ req -> case (req.method, req.url) of
                         (MethodGet, "/api/health") ->
                             pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                        (MethodGet, "/api/auth/me") ->
+                        (MethodGet, "/api/me") ->
                             pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "Authentication required" Nothing))))
                         (MethodPost, "/api/auth/register") ->
                             pure (Right (mkHttpResponse 201 (encodeStrict aliceSession)))
@@ -467,20 +469,20 @@ spec = do
                     (pure (Right []))
                     (pure FilePickCancelled)
 
-            -- M73 Phase 1: Initialize skips /api/health on the critical path and fetches only /api/auth/me;
+            -- M73 Phase 1: Initialize skips /api/health on the critical path and fetches only /api/me;
             -- upon 401 unauthenticated transition it lazily fetches /api/health to populate registrationEnabled.
             (sBoot, bootActs) <- runUpdateStep env (LifecycleAct Initialize) (initialClientState bundledExtensions)
             sBoot.session `shouldBe` SessionBooting
             bootReqs <- readIORef reqRef
             map (\ r -> (r.method, r.url)) bootReqs
-                `shouldBe` [(MethodGet, "/api/auth/me")]
+                `shouldBe` [(MethodGet, "/api/me")]
 
-            -- Receiving 401 from /api/auth/me transitions cleanly to login screen without error banner
+            -- Receiving 401 from /api/me transitions cleanly to login screen without error banner
             -- and lazily calls /api/health once so registrationEnabled is synchronized.
             (sAfterBoot, _) <- runActionQueue env bootActs sBoot
             afterBootReqs <- readIORef reqRef
             map (\ r -> (r.method, r.url)) afterBootReqs
-                `shouldBe` [(MethodGet, "/api/auth/me"), (MethodGet, "/api/health")]
+                `shouldBe` [(MethodGet, "/api/me"), (MethodGet, "/api/health")]
             case sAfterBoot.session of
                 SessionUnauthenticated form _ _ -> do
                     form.mode `shouldBe` AuthModeLogin
@@ -854,9 +856,9 @@ spec = do
                 rotatedWithNewCsrf = rotatedSession { csrfToken = newCsrf }
             (env, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
-                    (MethodPut, "/api/auth/profile") ->
+                    (MethodPut, "/api/me/profile") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict rotatedSession.user)))
-                    (MethodPut, "/api/auth/password") ->
+                    (MethodPut, "/api/me/password") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-cur" b ->
                                 pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad current" (Just "current_password")))))
@@ -933,7 +935,7 @@ spec = do
                     }
             (env, _, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
-                    (MethodGet, "/api/auth/storage-usage") ->
+                    (MethodGet, "/api/me/storage-usage") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict mockStorage200)))
                     (MethodGet, "/api/auth/sessions") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse []))))
@@ -979,7 +981,7 @@ spec = do
             settingsModalTabMaybe sClosed `shouldBe` Nothing
             wsClosed.accountSettings.currentPasswordInput `shouldBe` ""
 
-            -- True session-expired 401 (field = Nothing) on PUT /api/auth/password logs out
+            -- True session-expired 401 (field = Nothing) on PUT /api/me/password logs out
             (sExpired, _) <- runActionQueue env
                 [ AccountSettingsAct ToggleAccountSettings
                 , AccountSettingsAct (InputCurrentPassword "valid-cur")
@@ -3163,7 +3165,7 @@ spec = do
             authBootDeletedRef <- newIORef False
             (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
+                    (MethodGet, "/api/me")     -> pure (Right (mkHttpResponse 401 "{\"error\":\"unauthorized\",\"message\":\"expired\"}"))
                     (MethodGet, "/api/health")  -> pure (Right (mkHttpResponse 200 "{\"status\":\"ok\",\"version\":\"0.1.0\"}"))
                     _                           -> pure (Left "unexpected")
                 )
@@ -3336,7 +3338,7 @@ spec = do
             readIORef cachedWritesRef `shouldReturn` []
             readIORef cmdRef >>= (`shouldSatisfy` elem CmdResetEditor)
 
-        it "performs lightweight /api/auth/me check on TabBecameVisible and resets on user switch or 401" $ do
+        it "performs lightweight /api/me check on TabBecameVisible and resets on user switch or 401" $ do
             aliceSession <- mkSampleAuthSession "user-vis-alice" "visalice" (Just "アリス")
             bobSession   <- mkSampleAuthSession "user-vis-bob"   "visbob"   (Just "ボブ")
             meRespRef    <- newIORef (Right (mkHttpResponse 200 (encodeStrict aliceSession)) :: Either Text HttpResponse)
@@ -3344,8 +3346,8 @@ spec = do
 
             (baseEnv, _, cmdRef, _, _, _) <- mkFullMockClientEnv
                 (\ req -> case (req.method, req.url) of
-                    (MethodGet, "/api/auth/me") -> readIORef meRespRef
-                    _                           -> pure (Left "unexpected")
+                    (MethodGet, "/api/me") -> readIORef meRespRef
+                    _                      -> pure (Left "unexpected")
                 )
                 (pure (Right []))
                 (pure FilePickCancelled)
@@ -3753,11 +3755,11 @@ spec = do
             let reqUsage :: HttpRequest
                 reqUsage = buildGetStorageUsageRequest defaultApiBaseUrl
             reqUsage.method `shouldBe` MethodGet
-            reqUsage.url `shouldBe` "/api/auth/storage-usage"
+            reqUsage.url `shouldBe` "/api/me/storage-usage"
 
             reqRet <- expectRight (buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 30)))
             reqRet.method `shouldBe` MethodPut
-            reqRet.url `shouldBe` "/api/auth/trash-retention"
+            reqRet.url `shouldBe` "/api/me/trash-retention"
             lookup csrfHeaderName reqRet.headers `shouldBe` Just (toText csrf)
             buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 0)) `shouldSatisfy` isLeftEither
             buildUpdateTrashRetentionRequest defaultApiBaseUrl csrf (UpdateTrashRetentionRequest (Just 3651)) `shouldSatisfy` isLeftEither
@@ -3828,8 +3830,11 @@ spec = do
                     , maxRevisionsPerDocument     = qMaxRevs1000
                     , trashRetentionDays          = Nothing
                     }
-                usageSaved7 :: StorageUsageResponse
-                usageSaved7 = usage85 { activeDocuments = usage85.activeDocuments, trashRetentionDays = Just qRet7 }
+                retResp7 :: TrashRetentionResponse
+                retResp7 = TrashRetentionResponse
+                    { trashRetentionDays = Just qRet7
+                    , purgedCount        = zeroNonNegativeInt
+                    }
                 mockLocalUsage :: LocalCacheUsage
                 mockLocalUsage = LocalCacheUsage
                     { cachedDocCount    = 3
@@ -3844,10 +3849,10 @@ spec = do
             clearedRef <- newIORef (0 :: Int)
             let routerHandler :: HttpRequest -> IO (Either Text HttpResponse)
                 routerHandler req
-                    | req.method == MethodGet && req.url == "/api/auth/storage-usage" =
+                    | req.method == MethodGet && req.url == "/api/me/storage-usage" =
                         pure (Right (mkHttpResponse 200 (encodeStrict usage85)))
-                    | req.method == MethodPut && req.url == "/api/auth/trash-retention" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict usageSaved7)))
+                    | req.method == MethodPut && req.url == "/api/me/trash-retention" =
+                        pure (Right (mkHttpResponse 200 (encodeStrict retResp7)))
                     | otherwise =
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docTrashed] 1))))
 
@@ -3946,7 +3951,8 @@ spec = do
             wsSavedRet.trashRetentionDays `shouldBe` Just 7
             wsSavedRet.accountSettings.trashRetentionDraft `shouldBe` Just 7
             reqs <- readIORef reqRef
-            any (\ r -> r.method == MethodPut && r.url == "/api/auth/trash-retention") reqs `shouldBe` True
+            any (\ r -> r.method == MethodPut && r.url == "/api/me/trash-retention") reqs `shouldBe` True
+            fmap (.trashRetentionDays) (asyncReadyMaybe wsSavedRet.accountSettings.storageUsage) `shouldBe` Just (Just qRet7)
             let listHtmlJa :: Text
                 listHtmlJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSavedRet (viewClient jaMessages stSavedRet)))
                 listHtmlEn :: Text
@@ -3971,7 +3977,7 @@ spec = do
             (reqList.method, reqList.url) `shouldBe` (MethodGet, "/api/auth/sessions")
             (reqDelOne.method, reqDelOne.url) `shouldBe` (MethodDelete, "/api/auth/sessions/sess-phone-2")
             (reqRevokeOthers.method, reqRevokeOthers.url) `shouldBe` (MethodPost, "/api/auth/sessions/revoke-others")
-            (reqDelAccount.method, reqDelAccount.url) `shouldBe` (MethodDelete, "/api/auth/account")
+            (reqDelAccount.method, reqDelAccount.url) `shouldBe` (MethodPost, "/api/me/delete")
 
             qMaxDocs2000 <- expectRight (mkPositiveInt 2000)
             qMaxStorage100M <- expectRight (mkPositiveInt64 104857600)
@@ -4026,7 +4032,7 @@ spec = do
             clearedOfflineRef <- newIORef (0 :: Int)
             (env0, reqRef, _) <- mkMockClientEnv $ \ req ->
                 case (req.method, req.url) of
-                    (MethodGet, "/api/auth/storage-usage") ->
+                    (MethodGet, "/api/me/storage-usage") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict usageOk)))
                     (MethodGet, "/api/auth/sessions") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse [sessCur, sessPhone, sessTablet]))))
@@ -4034,7 +4040,7 @@ spec = do
                         pure (Right (mkHttpResponse 204 ""))
                     (MethodPost, "/api/auth/sessions/revoke-others") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict (RevokeSessionsResponse (clampNonNegativeInt 1)))))
-                    (MethodDelete, "/api/auth/account") ->
+                    (MethodPost, "/api/me/delete") ->
                         case req.body of
                             Just b | BS.isInfixOf "wrong-delete-pw" b ->
                                 pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "bad pw" (Just "current_password")))))
@@ -4209,7 +4215,7 @@ spec = do
                 rUnlock = buildUnlockPublicSharedDocumentRequest defaultApiBaseUrl tok (UnlockSharedDocumentRequest pc)
             rGet.method `shouldBe` MethodGet
             rGet.url `shouldBe` "/api/documents/doc-share-api-1/share"
-            rUpsert.method `shouldBe` MethodPost
+            rUpsert.method `shouldBe` MethodPut
             rUpsert.url `shouldBe` "/api/documents/doc-share-api-1/share"
             lookup csrfHeaderName rUpsert.headers `shouldBe` Just (toText csrf)
             rDel.method `shouldBe` MethodDelete
@@ -4247,7 +4253,7 @@ spec = do
                 (\ req -> case (req.method, req.url) of
                     (MethodGet, "/api/documents/doc-share-ui-1/share") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict statusNone)))
-                    (MethodPost, "/api/documents/doc-share-ui-1/share") ->
+                    (MethodPut, "/api/documents/doc-share-ui-1/share") ->
                         case Aeson.decodeStrict' =<< req.body :: Maybe UpsertDocumentShareRequest of
                             Just bodyReq | bodyReq.rotateToken ->
                                 pure (Right (mkHttpResponse 200 (encodeStrict status2)))
@@ -4377,7 +4383,7 @@ spec = do
                                 pure (Right (mkHttpResponse 400 (encodeStrict (mkApiError ErrValidation "bad json" Nothing))))
                     (MethodGet, "/api/health") ->
                         pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
-                    (MethodGet, "/api/auth/me") ->
+                    (MethodGet, "/api/me") ->
                         pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "unauthenticated" Nothing))))
                     _ ->
                         pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "not found" Nothing))))
@@ -4499,4 +4505,88 @@ spec = do
             case stExited.session of
                 SessionUnauthenticated{} -> pure ()
                 other                    -> expectationFailure ("Expected SessionUnauthenticated after public share exit, got: " <> show other)
+
+    describe "M80 Phase 1 (RF-API-05): TrashRetentionResponse in-place patch and conditional storage-usage refresh" $ do
+        it "patches storageUsage.trashRetentionDays in-place with zero extra requests when purgedCount == 0, and refreshes GET /api/me/storage-usage when purgedCount > 0" $ do
+            authBase <- mkAuthenticatedState
+            qMaxDocs100 <- expectRight (mkPositiveInt 100)
+            qMaxStorage1M <- expectRight (mkPositiveInt64 1000000)
+            qMaxRevs1000 <- expectRight (mkPositiveInt 1000)
+            qRet30 <- expectRight (mkTrashRetentionDays 30)
+            qRet7 <- expectRight (mkTrashRetentionDays 7)
+            let initialUsage :: StorageUsageResponse
+                initialUsage = StorageUsageResponse
+                    { activeDocuments             = clampNonNegativeInt 10
+                    , trashedDocuments            = clampNonNegativeInt 4
+                    , maxDocumentsPerUser         = qMaxDocs100
+                    , activeBytes                 = clampNonNegativeInt64 10000
+                    , trashedBytes                = clampNonNegativeInt64 4000
+                    , preferencesBytes            = clampNonNegativeInt64 500
+                    , totalBytes                  = clampNonNegativeInt64 14500
+                    , maxTotalStorageBytesPerUser = qMaxStorage1M
+                    , maxRevisionsPerDocument     = qMaxRevs1000
+                    , trashRetentionDays          = Nothing
+                    }
+                refreshedUsage :: StorageUsageResponse
+                refreshedUsage = initialUsage
+                    { trashedDocuments   = clampNonNegativeInt 1
+                    , trashedBytes       = clampNonNegativeInt64 1000
+                    , totalBytes         = clampNonNegativeInt64 11500
+                    , trashRetentionDays = Just qRet7
+                    }
+            (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/me/storage-usage") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict refreshedUsage)))
+                _ ->
+                    pure (Left ("unexpected: " <> req.url))
+            let stOpen :: ClientState
+                stOpen = withWs
+                    (\ ws -> ws
+                        { activeModal     = Just (ModalSettings SettingsTabAccount)
+                        , accountSettings = ws.accountSettings
+                            { storageUsage           = AsyncReady initialUsage
+                            , isSavingTrashRetention = True
+                            }
+                        }
+                    )
+                    authBase
+                seqNo :: SessionSeq
+                seqNo = stOpen.device.authSessionSeq
+
+            -- 1. purgedCount == 0 patches storageUsage.trashRetentionDays in-place without calling GET /api/me/storage-usage
+            writeIORef reqRef []
+            let noPurgeResp :: TrashRetentionResponse
+                noPurgeResp = TrashRetentionResponse
+                    { trashRetentionDays = Just qRet30
+                    , purgedCount        = zeroNonNegativeInt
+                    }
+            (stNoPurge, _) <- runActionQueue env
+                [ AccountSettingsAct (TrashRetentionSaved seqNo sampleLaterUtcTime (Right noPurgeResp)) ]
+                stOpen
+            wsNoPurge <- expectWorkspace stNoPurge
+            wsNoPurge.trashRetentionDays `shouldBe` Just 30
+            wsNoPurge.accountSettings.trashRetentionDraft `shouldBe` Just 30
+            wsNoPurge.accountSettings.isSavingTrashRetention `shouldBe` False
+            wsNoPurge.accountSettings.panelError `shouldBe` Nothing
+            asyncReadyMaybe wsNoPurge.accountSettings.storageUsage
+                `shouldBe` Just (initialUsage { activeDocuments = initialUsage.activeDocuments, trashRetentionDays = Just qRet30 })
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- 2. purgedCount > 0 triggers background GET /api/me/storage-usage and updates counts via StorageUsageLoaded
+            writeIORef reqRef []
+            let purgedResp :: TrashRetentionResponse
+                purgedResp = TrashRetentionResponse
+                    { trashRetentionDays = Just qRet7
+                    , purgedCount        = clampNonNegativeInt 3
+                    }
+            (stPurged, _) <- runActionQueue env
+                [ AccountSettingsAct (TrashRetentionSaved seqNo sampleLaterUtcTime (Right purgedResp)) ]
+                stNoPurge
+            wsPurged <- expectWorkspace stPurged
+            wsPurged.trashRetentionDays `shouldBe` Just 7
+            wsPurged.accountSettings.trashRetentionDraft `shouldBe` Just 7
+            wsPurged.accountSettings.isSavingTrashRetention `shouldBe` False
+            asyncReadyMaybe wsPurged.accountSettings.storageUsage `shouldBe` Just refreshedUsage
+            reqsAfterPurge <- readIORef reqRef
+            map (\ r -> (r.method, r.url)) reqsAfterPurge `shouldBe` [(MethodGet, "/api/me/storage-usage")]
 

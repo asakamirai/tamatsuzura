@@ -66,7 +66,7 @@ function isSidebarListFetchCall(call) {
 
 function isPrefsFetchCall(call) {
   if (call.method !== 'GET') return false;
-  if (call.path === '/api/auth/preferences') return true;
+  if (call.path === '/api/me/preferences') return true;
   return call.path === '/api/workspace/bootstrap' && bootstrapIncludesSection(call.url, 'preferences');
 }
 
@@ -216,7 +216,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       // 1. Mobile (390x844) direct /documents/<id> launch:
       //    - Zero list/tags/folders/templates/health API calls before editable
       //    - .tt-sidebar unmounted (#tt-doc-sidebar.tt-slot-empty mounted)
-      //    - One-shot JS prefetch (<= 1 /api/auth/me and <= 1 /api/documents/<id>)
+      //    - One-shot JS prefetch (<= 1 /api/me and <= 1 /api/documents/<id>)
       //    - Lazy list load on clicking ReturnToList ("一覧へ")
       // -----------------------------------------------------------------------
       mobileCtx = await browser.newContext({
@@ -248,7 +248,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       expect(countApiCalls(callsBeforeList, 'GET', '/api/folders')).toBe(0);
       expect(countApiCalls(callsBeforeList, 'GET', '/api/templates')).toBe(0);
       expect(countApiCalls(callsBeforeList, 'GET', '/api/health')).toBe(0);
-      expect(countApiCalls(callsBeforeList, 'GET', '/api/auth/storage-usage')).toBe(0);
+      expect(countApiCalls(callsBeforeList, 'GET', '/api/me/storage-usage')).toBe(0);
       // Preferences/cursors are deferred to post-open 1500ms idle hydration (must never precede document fetch)
       const mobileDocIdx = callsBeforeList.findIndex(
         (c) => c.method === 'GET' && c.path === `/api/documents/${docAId}`
@@ -257,7 +257,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       expect(mobileDocIdx).toBeGreaterThanOrEqual(0);
       expect(mobilePrefsIdx === -1 || mobilePrefsIdx > mobileDocIdx).toBe(true);
       // JS prefetch one-shot handoff: no duplicate auth or doc fetches
-      expect(countApiCalls(callsBeforeList, 'GET', '/api/auth/me')).toBe(1);
+      expect(countApiCalls(callsBeforeList, 'GET', '/api/me')).toBe(1);
       expect(countApiCalls(callsBeforeList, 'GET', `/api/documents/${docAId}`)).toBe(1);
 
       // Sidebar VDOM omitted, placeholder preserves .tt-shell slot index
@@ -410,7 +410,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       //     Prime an isolated context (serviceWorkers: 'block' so page.route()
       //     deterministically gates network across Chromium, Firefox, and WebKit)
       //     with auth_profile & docA cached in IndexedDB, then update docA concurrently
-      //     on the server, delay /api/auth/me & /api/documents/<docAId>,
+      //     on the server, delay /api/me & /api/documents/<docAId>,
       //     verify cached doc renders & accepts edits BEFORE network completes,
       //     verify mutating buttons disabled while SWR pending,
       //     and verify local edit is preserved with server-update sticky notice on revalidation.
@@ -453,7 +453,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
 
       const swrPage = await swrCtx.newPage();
       const swrErrors = attachErrorCollectors(swrPage);
-      await swrPage.route('**/api/auth/me', async (route) => {
+      await swrPage.route('**/api/me', async (route) => {
         if (!authIntercepted) {
           authIntercepted = true;
           await swrGate;
@@ -506,7 +506,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       // -----------------------------------------------------------------------
       // 3b. SWR 401 defense-in-depth teardown:
       //     Prime an isolated context with cached auth_profile + docA, then return 401
-      //     for /api/auth/me after SWR paints cached content -> verify immediate auth form,
+      //     for /api/me after SWR paints cached content -> verify immediate auth form,
       //     editor reset, URL return to '/', and lazy /api/health fetch.
       // -----------------------------------------------------------------------
       swr401Ctx = await browser.newContext({
@@ -533,7 +533,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       const page401 = await swr401Ctx.newPage();
       const errors401 = attachErrorCollectors(page401);
       const calls401 = attachApiRecorder(page401, baseUrl);
-      await page401.route('**/api/auth/me', async (route) => {
+      await page401.route('**/api/me', async (route) => {
         await gate401;
         await route.fulfill({
           status: 401,
@@ -639,7 +639,7 @@ test.describe('MT-103 / MT-104: M73 Fast Direct Document Launch, Lazy List, SWR,
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/folders')).toBe(0);
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/templates')).toBe(0);
       expect(countApiCalls(pwaBootCalls, 'GET', '/api/health')).toBe(0);
-      expect(countApiCalls(pwaBootCalls, 'GET', '/api/auth/storage-usage')).toBe(0);
+      expect(countApiCalls(pwaBootCalls, 'GET', '/api/me/storage-usage')).toBe(0);
       const pwaDocIdx = pwaBootCalls.findIndex(
         (c) => c.method === 'GET' && c.path === `/api/documents/${docAId}`
       );

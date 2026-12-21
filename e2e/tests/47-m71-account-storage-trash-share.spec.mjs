@@ -51,7 +51,7 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
       test.skip(!auth.creds, 'Registration disabled and no existing credentials provided');
       await api.login(auth.creds.username, auth.creds.password);
 
-      const initUsageRes = await api.request('GET', '/api/auth/storage-usage');
+      const initUsageRes = await api.request('GET', '/api/me/storage-usage');
       expect(initUsageRes.status).toBe(200);
       const initUsage = initUsageRes.json || {};
       origRetention = initUsage.trash_retention_days ?? null;
@@ -83,9 +83,21 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
       await expect(accModal.locator('.tt-account-storage-section')).toContainText('件');
       await expect(accModal.locator('.tt-account-trash-section')).toBeVisible();
 
-      // Set trash retention to 30 days and save
+      // Set trash retention to 30 days and save (verifying canonical PUT /api/me/trash-retention & TrashRetentionResponse)
       await accModal.locator('.tt-trash-ret-presets').getByRole('button', { name: '30日', exact: true }).click();
-      await accModal.locator('.tt-trash-ret-save-btn').click();
+      const [retResp] = await Promise.all([
+        page.waitForResponse(
+          (res) =>
+            res.request().method() === 'PUT' &&
+            res.url().includes('/api/me/trash-retention') &&
+            res.status() === 200
+        ),
+        accModal.locator('.tt-trash-ret-save-btn').click(),
+      ]);
+      const retJson = await retResp.json();
+      expect(retJson.trash_retention_days).toBe(30);
+      expect(typeof retJson.purged_count).toBe('number');
+      expect(retJson.purged_count).toBeGreaterThanOrEqual(0);
       await expect(page.locator('.tt-toast')).toContainText('30 日後に設定しました', { timeout: 10_000 });
       restoreRetentionNeeded = true;
 
@@ -277,7 +289,7 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
     } finally {
       if (restoreRetentionNeeded) {
         await api
-          .request('PUT', '/api/auth/trash-retention', {
+          .request('PUT', '/api/me/trash-retention', {
             body: { trash_retention_days: origRetention },
             includeCsrf: true,
           })

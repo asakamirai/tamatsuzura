@@ -64,7 +64,7 @@
 4. 確認用パスワードを `alice-password-123` に修正して **アカウント作成** を押す。
    - 確認項目: 通知トースト「アカウントを作成してログインしました。」が表示され、ヘッダにユーザーバッジ **アリス** と **ログアウト** ボタンが表示され、空の文書一覧画面へ遷移すること。
 5. **新規作成** を押し、タイトル `アリスの秘密メモ`、本文 `Alice のみの本文` を入力して **保存**（または `Ctrl+S`）を押し、ブラウザを再読み込み (F5) する。
-   - 確認項目: 再読み込み後もログイン状態が維持され（`GET /api/auth/me` で復元）、ヘッダに **アリス**、一覧に `アリスの秘密メモ` が表示されること。
+   - 確認項目: 再読み込み後もログイン状態が維持され（`GET /api/me` で復元）、ヘッダに **アリス**、一覧に `アリスの秘密メモ` が表示されること。
 6. 本文へ `未保存の追記` を入力して保存状態が **未保存**（および **ドラフト退避済み**）の状態で、ヘッダの **ログアウト** ボタンを押す。
    - 確認項目: 「未保存の変更があります」の確認ダイアログと **変更を破棄してログアウト** ボタンが表示されること。**キャンセル** を押すと編集画面に戻り、再度 **ログアウト** → **変更を破棄してログアウト** を押すと通知トースト「ログアウトしました。」とともにログイン画面へ戻ること。
 7. 続いて **新規登録** タブからユーザー名 `bob_01`（表示名は空欄）、パスワード `bob-password-123` で登録する。
@@ -142,7 +142,7 @@
      ```
    - 確認項目: `Status: 200 OK`、`Content-Type: application/json; charset=utf-8`、`Cache-Control: no-store`、および手順 2 で作成した Alice の文書 JSON が標準出力に返ること。
 5. 同様に CGI バイナリ経由で `HTTP_COOKIE="tamatsuzura_session=<ALICE_TOKEN>"` および `HTTP_X_CSRF_TOKEN="<ALICE_CSRF>"` を指定し、論理削除 (`REQUEST_METHOD=DELETE`, `PATH_INFO="/api/documents/<DOC_ID>"`)、復元 (`REQUEST_METHOD=POST`, `PATH_INFO="/api/documents/<DOC_ID>/restore"`)、再度の論理削除、完全削除 (`REQUEST_METHOD=DELETE`, `PATH_INFO="/api/documents/<DOC_ID>/permanent"`)、最後にログアウト (`REQUEST_METHOD=POST`, `PATH_INFO="/api/auth/logout"`) を順に実行する。
-   - 確認項目: 論理削除で `Status: 200 OK` かつ `deleted_at` が非 null、復元で `Status: 200 OK` かつ `deleted_at` が `null`、完全削除で `Status: 204 No Content` かつボディ空、ログアウトで `Status: 204 No Content` と `Set-Cookie: tamatsuzura_session=; ... Max-Age=0` が返り、ログアウト後の `GET /api/auth/me` が `Status: 401 Unauthorized` となること。
+   - 確認項目: 論理削除で `Status: 200 OK` かつ `deleted_at` が非 null、復元で `Status: 200 OK` かつ `deleted_at` が `null`、完全削除で `Status: 204 No Content` かつボディ空、ログアウトで `Status: 204 No Content` と `Set-Cookie: tamatsuzura_session=; ... Max-Age=0` が返り、ログアウト後の `GET /api/me` が `Status: 401 Unauthorized` となること。
 6. 検証終了後、一時 DB ファイル (`./tmp-mt2.sqlite3`, `./tmp-mt2.sqlite3-wal`, `./tmp-mt2.sqlite3-shm`) および一時 Cookie ファイル (`./tmp-mt2-alice.cookies`, `./tmp-mt2-bob.cookies`) を削除する。
 
 **再実施が必要になる変更**: `src/server/app/{WarpMain,CgiMain}.hs`、`TamaTsuzura.Server.{Config,Api,App,Storage}`、`TamaTsuzura.Server.Auth.*`、`TamaTsuzura.Server.Storage.Auth`、`scripts/run-server.sh`、または本番 CGI / Web サーバ設定の変更時。
@@ -2987,19 +2987,19 @@
 
 ### MT-104: Wasm 起動中 JS 先行プリフェッチ・SWR キャッシュ即時表示＆裏検証・PWA 限定最終閲覧文書復元（M73 Phase 2）
 
-**確認したいこと**: （1）`/documents/<id>`（および PWA スタンドアロン `/`）の起動時、Wasm バイナリ取得・インスタンス化と並列に同一オリジン・`cache: "no-store"` で `GET /api/auth/me` と対象文書 `GET /api/documents/<id>` が JS から先行発行され、Wasm 起動時に重複リクエストなく単回消費（one-shot）されること（公開共有 `/shared/<token>`・オフライン・`local-*`・クロスオリジン API では未発火、401／別ユーザー検知時は即破棄）、（2）有効期限内のキャッシュ済み認証プロフィールと対象文書キャッシュがある場合にネットワーク応答完了前（または低速回線エミュレーション下）に即座に文書が描画されて編集開始でき、同一ユーザー昇格・オフライン降格時に未保存入力や CodeMirror Undo 履歴が維持され、裏再検証でクリーン時は最新同期・ダーティ時は上書き禁止＋更新／ゴミ箱／404 孤立ドラフト救出通知・401／別ユーザー時は未保存ドラフトを保護したうえでキャッシュ／表示設定／エディタが即座にリセットされ、CSRF 未確定中の状態変更操作が抑止／待機すること、（3）PWA スタンドアロンモード（ホーム画面追加／スタンドアロン起動）でのみ最終閲覧文書がユーザー・ベースパス別に記憶され、メモリ破棄後の `/` 再起動で一覧を経由せず前回文書がダイレクト復元され、通常ブラウザの複数タブ運用には一切干渉せず、「一覧へ戻る」・ゴミ箱タブ切替・ログアウト・削除・404・他タブ削除で記憶がクリアされること。
+**確認したいこと**: （1）`/documents/<id>`（および PWA スタンドアロン `/`）の起動時、Wasm バイナリ取得・インスタンス化と並列に同一オリジン・`cache: "no-store"` で `GET /api/me` と対象文書 `GET /api/documents/<id>` が JS から先行発行され、Wasm 起動時に重複リクエストなく単回消費（one-shot）されること（公開共有 `/shared/<token>`・オフライン・`local-*`・クロスオリジン API では未発火、401／別ユーザー検知時は即破棄）、（2）有効期限内のキャッシュ済み認証プロフィールと対象文書キャッシュがある場合にネットワーク応答完了前（または低速回線エミュレーション下）に即座に文書が描画されて編集開始でき、同一ユーザー昇格・オフライン降格時に未保存入力や CodeMirror Undo 履歴が維持され、裏再検証でクリーン時は最新同期・ダーティ時は上書き禁止＋更新／ゴミ箱／404 孤立ドラフト救出通知・401／別ユーザー時は未保存ドラフトを保護したうえでキャッシュ／表示設定／エディタが即座にリセットされ、CSRF 未確定中の状態変更操作が抑止／待機すること、（3）PWA スタンドアロンモード（ホーム画面追加／スタンドアロン起動）でのみ最終閲覧文書がユーザー・ベースパス別に記憶され、メモリ破棄後の `/` 再起動で一覧を経由せず前回文書がダイレクト復元され、通常ブラウザの複数タブ運用には一切干渉せず、「一覧へ戻る」・ゴミ箱タブ切替・ログアウト・削除・404・他タブ削除で記憶がクリアされること。
 
 **手順**:
 1. **Wasm 並列 JS 先行プリフェッチと単回消費（重複リクエストゼロ）**:
    - ログイン済み状態で DevTools の Network タブ（Fetch/XHR + WASM）を開き、`<base>/documents/<id>` をハードリロードする。
-   - 確認項目: `GET /api/auth/me` と `GET /api/documents/<id>` の Waterfall 開始時刻が `tamatsuzura-client.wasm` のダウンロード完了を待たずに並列開始されており、起動完了までに各エンドポイントが 1 回ずつしか発行されないこと（二重取得なし）。公開共有 URL（`<base>/shared/<token>`）を開いた場合は `/api/auth/me`・`/api/documents/*` の先行プリフェッチが一切発行されないこと。
+   - 確認項目: `GET /api/me` と `GET /api/documents/<id>` の Waterfall 開始時刻が `tamatsuzura-client.wasm` のダウンロード完了を待たずに並列開始されており、起動完了までに各エンドポイントが 1 回ずつしか発行されないこと（二重取得なし）。公開共有 URL（`<base>/shared/<token>`）を開いた場合は `/api/me`・`/api/documents/*` の先行プリフェッチが一切発行されないこと。
 2. **SWR キャッシュ即時表示・裏検証・ダーティ保護・401 多層防御リセット**:
    - 一度開いて IndexedDB にキャッシュされた文書 URL（`<base>/documents/<id>`）を、DevTools の Network スロットリング（Slow 3G 等）を有効にした状態でリロードする。
-   - 確認項目: `/api/auth/me` 応答完了前（ステータスバッジ「接続確認中...」）にキャッシュ本文が CodeMirror へ即座に描画されてキー入力を開始でき、応答完了後に未保存入力と Undo 履歴（`Ctrl+Z`）を保ったままオンライン状態へ昇格すること。昇格前に **ゴミ箱へ移動**・**複製**・**ピン留め** 等の状態変更ボタンを押下できないこと（保存は認証確定後に自動実行されること）。
+   - 確認項目: `/api/me` 応答完了前（ステータスバッジ「接続確認中...」）にキャッシュ本文が CodeMirror へ即座に描画されてキー入力を開始でき、応答完了後に未保存入力と Undo 履歴（`Ctrl+Z`）を保ったままオンライン状態へ昇格すること。昇格前に **ゴミ箱へ移動**・**複製**・**ピン留め** 等の状態変更ボタンを押下できないこと（保存は認証確定後に自動実行されること）。
    - 別端末（または別ブラウザ）から同一文書を更新・保存した直後に、旧キャッシュを持つ端末で Slow 3G 下リロード→即時入力（ダーティ化）を行い、裏再検証完了を待つ。
    - 確認項目: ローカル入力が上書きされず、サーバ側更新通知バナーが表示されること（未編集のままなら最新内容へ静かに同期されること）。同様にサーバ側で削除（404）された場合は孤立ドラフトとして救出されること。
    - 別タブまたは管理操作でセッションを失効（全セッションログアウト等）させた状態でキャッシュ済み文書 URL をリロードする。
-   - 確認項目: 裏の `GET /api/auth/me` が `401` を返した瞬間に認証画面へ遷移し、エディタがクリアされ、IndexedDB の `cached_docs` / `auth_profile` が消去される一方、SWR 中に入力した未保存内容があれば `drafts` ストアへ退避保護されていること。
+   - 確認項目: 裏の `GET /api/me` が `401` を返した瞬間に認証画面へ遷移し、エディタがクリアされ、IndexedDB の `cached_docs` / `auth_profile` が消去される一方、SWR 中に入力した未保存内容があれば `drafts` ストアへ退避保護されていること。
 3. **PWA スタンドアロン限定 `/` 直接復元と通常ブラウザ複数タブ非干渉**:
    - **スマートフォン実機（iOS Safari「ホーム画面に追加」または Android Chrome PWA インストール）**でアプリをスタンドアロン起動し、文書 A を開いて編集・閲覧したあと、アプリスイッチャーからタスク終了（または別アプリ切替によるメモリ破棄）後にホーム画面アイコンから `/` を再起動する。
    - 確認項目: 文書一覧画面を経由せず文書 A がダイレクトに開かれること（`GET /api/documents` 一覧 API は未発行）。
@@ -3019,7 +3019,7 @@
 **手順**:
 1. **通常起動・サイドバー展開の CGI リクエスト数削減**:
    - ログイン済み状態で DevTools の Network タブ（Fetch/XHR）を開き、トップ `/` をリロードする。
-   - 確認項目: `GET /api/auth/me` の直後に `GET /api/workspace/bootstrap` が **1 回** だけ発行され、従来の `/api/documents`・`/api/tags`・`/api/folders`・`/api/templates`・`/api/auth/preferences`・`/api/auth/preferences/cursors`・`/api/auth/storage-usage` の 7 並列リクエストが発生しないこと（計 2 本）。
+   - 確認項目: `GET /api/me` の直後に `GET /api/workspace/bootstrap` が **1 回** だけ発行され、従来の `/api/documents`・`/api/tags`・`/api/folders`・`/api/templates`・`/api/me/preferences`・`/api/me/cursors`・`/api/me/storage-usage` の 7 並列リクエストが発生しないこと（計 2 本）。
    - モバイル幅（390×844）で `<base>/documents/<id>` を直接開き、初期表示後にツールバーの **一覧へ** をタップした際、`GET /api/workspace/bootstrap?include=documents%2Ctags%2Cfolders` の **1 回** のみで一覧・タグ・フォルダが読み込まれること。
 2. **一括バックアップ／ZIP エクスポートの `batch-fetch` 集約**:
    - 複数件（例: 30 件以上）の文書を作成後、DevTools の Network タブを開いた状態で JSON バックアップ出力およびフォルダ階層 ZIP 出力を実行する。
@@ -3106,6 +3106,33 @@
    - 自由編集テキストエリアへフォーカスした状態で `1` や `n` を入力してもショートカットが誤発火せず通常入力できること、および **プレビュー** タブ切替時にショートカットが抑止されることを確認する。
 
 **再実施が必要になる変更**: `src/client/src-core/TamaTsuzura/Client/{Action,App,EditorBridge,State,State/Helpers,Update/Core,Update/Editor,View/Chrome,View/List}.hs`、`src/client/web/{editor-entry.js,shortcut-keymap.js,bridge/ui-bridge.js,bridge/mobile-viewport.js,editor/{shortcuts,commands}.js,editor/editor-modules.test.mjs}` の変更時。
+
+---
+
+### MT-109: API 名前空間刷新（`/api/me/*`・`POST /api/me/delete`・`PUT /api/documents/{id}/share`・`POST /api/tags/delete`・`GET /api/templates/{id}`・反復 `?tag=`・`Idempotency-Key` 201/200）と過渡期エイリアス互換（M80 Phase 1 / RF-API-05）
+
+**確認したいこと**: （1）ブラウザクライアント（Wasm / `boot-prefetch.js`）が認証・セッション系（`POST /api/auth/register`・`login`・`logout`・`/api/auth/sessions*`）を除き、自アカウント・設定系の全操作を正規名前空間 `/api/me/*`（`GET /api/me`・`PUT /api/me/profile`・`PUT /api/me/password`・`POST /api/me/delete`・`GET /api/me/storage-usage`・`PUT /api/me/trash-retention`・`GET/PUT /api/me/preferences`・`GET/PUT /api/me/cursors`）へ送出すること、（2）`PUT /api/me/trash-retention` が専用応答 `TrashRetentionResponse`（`{"trash_retention_days": Int|null, "purged_count": Int}`）を返し、共有作成・更新が `PUT /api/documents/{id}/share`、タグ削除が `POST /api/tags/delete`（JSON ボディ `{"tag": "..."}`）、単一テンプレート取得が `GET /api/templates/{id}`（200＋弱 `ETag`／`If-None-Match` 304／所有者分離・未知 ID 404）、複数タグ絞り込みが反復クエリ `?tag=a&tag=b`（カンマ含むタグ安全）、`POST /api/documents`＋`Idempotency-Key` が初回 `201 Created`・リプレイ `200 OK`、かつ `TagListResponse` / `FolderListResponse` が冗長な `tags` / `folders` 配列を出力せず `tag_counts` / `folder_counts` に統一されていること、ならびに（3）1 リリース過渡期エイリアス（`GET /api/auth/me`・`PUT /api/auth/profile`・`PUT /api/auth/password`・`DELETE /api/auth/account`・`GET /api/auth/storage-usage`・`PUT /api/auth/trash-retention`［旧 `StorageUsageResponse` 維持］・`GET/PUT /api/auth/preferences`・`GET/PUT /api/auth/preferences/cursors`・`POST /api/documents/{id}/share`・`DELETE /api/tags?tag=...`・`DELETE /api/tags/{tag}`・`?tags=a,b`）が透過互換として引き続き応答すること。
+
+**手順**:
+1. **ブラウザ DevTools での正規 `/api/me/*`・`PUT .../share`・`POST /api/tags/delete`・反復 `?tag=` 確認**:
+   - ログイン後に DevTools の Network タブ（Fetch/XHR）を開き、リロード・設定モーダル（アカウント・同期タブでのプロフィール更新／ゴミ箱保持期限変更／手動同期）・文書公開共有・タグ管理でのタグ削除・複数タグ絞り込み（カンマ含むタグ `a,b` を作成して選択）を順に実行する。
+   - 確認項目:
+     - 起動時の認証確認が `GET /api/me` へ発行され、プロフィール更新は `PUT /api/me/profile`、保持期限更新は `PUT /api/me/trash-retention`（応答が `trash_retention_days` と `purged_count` の 2 キーのみ）、設定同期は `GET/PUT /api/me/preferences`、カーソル同期は `GET/PUT /api/me/cursors` へ送出されること。
+     - 公開共有の作成・更新が `PUT /api/documents/<id>/share`、タグ削除が `POST /api/tags/delete`（ボディ `{"tag":"..."}`）、複数タグ絞り込みが `?tag=...&tag=...` の反復クエリで発行され、カンマ含むタグが分割されずに正しく一致すること。
+     - `GET /api/tags` / `GET /api/folders`（および `GET /api/workspace/bootstrap` 内包部）の JSON に旧冗長キー `tags` / `folders` が含まれず、`tag_counts` / `folder_counts` から UI のタグ・フォルダ一覧および件数バッジが正常描画されること。
+2. **単一テンプレート取得（`GET /api/templates/{id}`）・`Idempotency-Key` 201/200・自己退会（`POST /api/me/delete`）**:
+   - 使い捨てテストアカウントまたは実稼働サーバに対して `scripts/test-live-api.sh <BASE_URL>` を実行する。
+   - 確認項目:
+     - `POST /api/documents`＋同一 `Idempotency-Key` が初回 `201`・リプレイ `200` を返し文書が重複しないこと。
+     - `GET /api/templates/{id}` が `200`＋弱 `ETag`（`Cache-Control: no-store`・`X-TamaTsuzura-User-Id` 付）、同一 `If-None-Match` で `304 Not Modified`（空ボディ）、未知 ID および他ユーザー所有 ID で `404`、未認証で `401` を返すこと。
+     - `POST /api/me/delete` が誤パスワードで `401`、正パスワードで `204` を返し、以降の `GET /api/me` と再ログインが `401` となること。
+3. **1 リリース過渡期エイリアスの透過互換確認**:
+   - 上記 `scripts/test-live-api.sh <BASE_URL>` の `M80 Phase 1 transitional legacy route aliases` ステップがパスすることを確認する（または `curl` でセッション Cookie＋`X-CSRF-Token` 付きで直接確認する）。
+   - 確認項目: `GET /api/auth/me`（200）・`GET /api/auth/preferences`（200）・`PUT /api/auth/trash-retention`（200、`active_documents` / `total_bytes` を含む旧 `StorageUsageResponse` 形式を維持）・`POST /api/documents/{id}/share`（200）・`GET /api/documents?tags=...`（200）・`DELETE /api/tags?tag=...`（200）がいずれも透過的に成功すること。
+4. **Playwright E2E による回帰確認**:
+   - 実稼働またはローカル Warp サーバに対し `scripts/test-live-e2e.sh <BASE_URL>`（特に関連する `22`, `32`, `38`, `47`, `48`, `50`, `51` を含む全スイート）を実行し、全件パス・コンソールエラー／ページエラーゼロであることを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{Auth,Api/{Documents,Organize,Raw}}.hs`、`src/server/src/TamaTsuzura/Server/{Api,Api/Params,App,Handler/{Account,Auth,Document,Organize,Preferences,Share,Template},Middleware/{AuthContext,BodyLimit},Storage/{Document,Organize,Templates,Trash}}.hs`、`src/client/src-core/TamaTsuzura/Client/{Api,Action/SubActions,FolderTree,Update/Auth}.hs`、`src/client/web/bridge/boot-prefetch.js`、`docs/api/openapi.yaml`、`scripts/test-live-api.py`、`e2e/{helpers/live.mjs,tests/{22,32,38,47,48,50,51}-*.spec.mjs}` の変更時。
 
 ---
 
