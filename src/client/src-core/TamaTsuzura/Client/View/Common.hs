@@ -77,6 +77,8 @@ import           TamaTsuzura.Client.State
     , PrefsSyncStatus(..)
     , SearchPanelState(..)
     , SecretText(..)
+    , WsAccountState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , currentAuthSession
     , formatLocalTimestamp
@@ -215,14 +217,14 @@ joinClasses base extra
 -- | ユーザー設定マルチ端末同期が現在実行中かを判定する。
 isPrefsSyncBusy :: ClientState -> Bool
 isPrefsSyncBusy = withWorkspaceOr False $ \ ws ->
-    ws.prefsSync.prefsSyncStatus == PrefsSyncSyncing || ws.prefsSync.prefsPushInFlight
+    ws.account.prefsSync.prefsSyncStatus == PrefsSyncSyncing || ws.account.prefsSync.prefsPushInFlight
 
 -- | 認証済みかつオンライン状態で手動設定同期を実行可能か判定する。
 canSyncPrefsNow :: ClientState -> Bool
 canSyncPrefsNow state =
     isJust (currentAuthSession state)
         && state.device.networkStatus == NetworkOnline
-        && withWorkspaceOr False (\ ws -> not ws.isLoggingOut) state
+        && withWorkspaceOr False (\ ws -> not ws.ui.isLoggingOut) state
         && not (isPrefsSyncBusy state)
 
 -- | 設定マルチ端末同期の現在状態バッジおよび手動同期ボタンを描画する。
@@ -236,7 +238,7 @@ viewPrefsSyncBadge msgs state showTimestamp =
         pUi = msgs.prefsSyncUi
 
         syncStatus :: PrefsSyncStatus
-        syncStatus = withWorkspaceOr PrefsSyncIdle (\ ws -> ws.prefsSync.prefsSyncStatus) state
+        syncStatus = withWorkspaceOr PrefsSyncIdle (\ ws -> ws.account.prefsSync.prefsSyncStatus) state
 
         stateCls :: Text
         labelTxt :: Text

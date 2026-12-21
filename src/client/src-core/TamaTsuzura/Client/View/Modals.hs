@@ -24,6 +24,9 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , SessionState(..)
     , WorkspaceAuthMode
+    , WsEditorState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     )
 import           TamaTsuzura.Client.View.Common              (emptySlot)
@@ -69,7 +72,7 @@ viewModals msgs state = case state.session of
             ]
   where
     activeModalView :: WorkspaceState -> View () () ClientState ClientAction
-    activeModalView ws = case ws.activeModal of
+    activeModalView ws = case ws.ui.activeModal of
         Nothing -> emptySlot
         Just (ModalSettings tab) ->
             viewSettingsModal msgs state tab
@@ -77,7 +80,7 @@ viewModals msgs state = case state.session of
             viewConflictMergeModal msgs state ws mergeState
         Just ModalCommandPalette ->
             viewCommandPaletteModal msgs state ws
-        Just ModalExport -> case ws.activeEditor of
+        Just ModalExport -> case ws.editor.activeEditor of
             Just ed ->
                 viewExportModal
                     msgs
@@ -93,8 +96,8 @@ viewModals msgs state = case state.session of
         Just ModalTemplate ->
             viewTemplateModal msgs state ws
         Just ModalShare ->
-            viewDocumentShareModal msgs state ws.shareModal
-        Just ModalDiffBeforeSave -> case ws.activeEditor of
+            viewDocumentShareModal msgs state ws.transfer.shareModal
+        Just ModalDiffBeforeSave -> case ws.editor.activeEditor of
             Just ed -> viewDiffBeforeSaveModal msgs state ed.selectedDoc
             Nothing -> emptySlot
         Just ModalMacroManager ->
@@ -106,4 +109,4 @@ viewModals msgs state = case state.session of
 
     activeConfirmView :: WorkspaceAuthMode -> WorkspaceState -> View () () ClientState ClientAction
     activeConfirmView mode ws =
-        maybe emptySlot (viewConfirmDialog msgs state mode ws) ws.activeConfirm
+        maybe emptySlot (viewConfirmDialog msgs state mode ws) ws.ui.activeConfirm

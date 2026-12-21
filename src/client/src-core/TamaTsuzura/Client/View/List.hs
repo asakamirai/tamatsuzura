@@ -47,6 +47,16 @@ import           TamaTsuzura.Client.State
     , SavedSearchState(..)
     , SessionState(..)
     , WorkspaceAuthMode
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , authModeIsSwrPending
     , authModeSession
@@ -188,7 +198,7 @@ viewListPaneWorkspace msgs state authMode ws =
             [ H.h2_ [ HP.class_ "tt-section-heading" ] [ text headingText ]
             , H.div_ [ HP.class_ "tt-list-header-right" ]
                 ( [ H.span_ [ HP.class_ "tt-count" ]
-                        [ text (ms (formatDocumentsCount msgs ws.totalDocuments)) ]
+                        [ text (ms (formatDocumentsCount msgs ws.list.totalDocuments)) ]
                   ]
                     <> [ H.button_
                             ( [ HP.type_ "button"
@@ -196,20 +206,20 @@ viewListPaneWorkspace msgs state authMode ws =
                               , HP.aria_ "label" lbls.lblActionOpenBackupZipModalAria
                               , HP.title_ lbls.lblActionOpenBackupZipModalAria
                               , HE.onClick (BackupZipAct OpenBackupZipModal)
-                              ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode || ws.isImportingDocument || ws.isCreatingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating)
+                              ] <> disabledAttr (ws.ui.isLoggingOut || authModeIsSwrPending authMode || ws.list.isImportingDocument || ws.list.isCreatingDocument || isJust ws.organize.duplicatingDocId || ws.organize.bulkOrganize.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating)
                             )
                             [ text backupImportBtnLabel ]
-                       | ws.filterState.status /= StatusTrashed
+                       | ws.list.filterState.status /= StatusTrashed
                        ]
                     <> [ H.button_
                             ( [ HP.type_ "button"
-                              , HP.class_ (if ws.bulkOrganize.bulkSelectMode then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-select-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-select-toggle-btn")
-                              , HP.aria_ "pressed" (if ws.bulkOrganize.bulkSelectMode then "true" else "false")
+                              , HP.class_ (if ws.organize.bulkOrganize.bulkSelectMode then "tt-btn tt-btn-primary tt-btn-xs tt-bulk-select-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-select-toggle-btn")
+                              , HP.aria_ "pressed" (if ws.organize.bulkOrganize.bulkSelectMode then "true" else "false")
                               , HE.onClick (BulkOrganizeAct BulkToggleSelectMode)
-                              ] <> disabledAttr (ws.bulkOrganize.isMutating || ws.isLoggingOut || authModeIsSwrPending authMode || ws.bulkTrash.isBulkTrashMutating)
+                              ] <> disabledAttr (ws.organize.bulkOrganize.isMutating || ws.ui.isLoggingOut || authModeIsSwrPending authMode || ws.transfer.bulkTrash.isBulkTrashMutating)
                             )
-                            [ text (if ws.bulkOrganize.bulkSelectMode then lbls.lblActionExitBulkSelect else lbls.lblActionToggleBulkSelect) ]
-                       | ws.bulkOrganize.bulkSelectMode || not (null ws.documentSummaries)
+                            [ text (if ws.organize.bulkOrganize.bulkSelectMode then lbls.lblActionExitBulkSelect else lbls.lblActionToggleBulkSelect) ]
+                       | ws.organize.bulkOrganize.bulkSelectMode || not (null ws.list.documentSummaries)
                        ]
                     <> [ H.button_
                             [ HP.type_ "button"
@@ -217,20 +227,20 @@ viewListPaneWorkspace msgs state authMode ws =
                             , HE.onClick (BackupZipAct CancelBulkExport)
                             ]
                             [ text lbls.lblActionCancel ]
-                       | ws.bulkExport.isBulkExporting
+                       | ws.transfer.bulkExport.isBulkExporting
                        ]
                 )
             ]
-        , if ws.bulkOrganize.bulkSelectMode
+        , if ws.organize.bulkOrganize.bulkSelectMode
             then viewBulkActionBar msgs state authMode ws
             else emptySlot
-        , if ws.filterState.status == StatusTrashed
-            && not (null ws.documentSummaries)
+        , if ws.list.filterState.status == StatusTrashed
+            && not (null ws.list.documentSummaries)
             && isJust (authModeSession authMode)
             && state.device.networkStatus == NetworkOnline
             then
                 let hasTrashFilter :: Bool
-                    hasTrashFilter = hasActiveFilters ws.filterState
+                    hasTrashFilter = hasActiveFilters ws.list.filterState
 
                     restoreBtnLabel :: Text
                     restoreBtnLabel =
@@ -248,22 +258,22 @@ viewListPaneWorkspace msgs state authMode ws =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                                   , HE.onClick (DocumentsAct RequestRestoreAllTrash)
-                                  ] <> disabledAttr (ws.bulkTrash.isBulkTrashMutating || ws.bulkOrganize.isMutating || authModeIsSwrPending authMode)
+                                  ] <> disabledAttr (ws.transfer.bulkTrash.isBulkTrashMutating || ws.organize.bulkOrganize.isMutating || authModeIsSwrPending authMode)
                                 )
                                 [ text (ms restoreBtnLabel) ]
                           , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-xs"
                                   , HE.onClick (DocumentsAct RequestEmptyTrash)
-                                  ] <> disabledAttr (ws.bulkTrash.isBulkTrashMutating || ws.bulkOrganize.isMutating || authModeIsSwrPending authMode)
+                                  ] <> disabledAttr (ws.transfer.bulkTrash.isBulkTrashMutating || ws.organize.bulkOrganize.isMutating || authModeIsSwrPending authMode)
                                 )
                                 [ text (ms emptyBtnLabel) ]
                           ]
-                            <> ( if ws.bulkTrash.isBulkTrashMutating
+                            <> ( if ws.transfer.bulkTrash.isBulkTrashMutating
                                     then
                                         [ H.span_ [ HP.class_ "tt-count" ]
                                             [ text (ms (Txt.pack (show doneCnt) <> " / " <> Txt.pack (show totalCnt) <> msgs.documentsCountUnit)) ]
-                                        | Just (doneCnt, totalCnt) <- [ws.bulkTrash.bulkTrashProgress]
+                                        | Just (doneCnt, totalCnt) <- [ws.transfer.bulkTrash.bulkTrashProgress]
                                         , totalCnt > 0
                                         ]
                                             <> [ H.button_
@@ -281,14 +291,14 @@ viewListPaneWorkspace msgs state authMode ws =
         ]
 
     headingText :: MisoString
-    headingText = case ws.filterState.status of
+    headingText = case ws.list.filterState.status of
         StatusTrashed -> lbls.lblTabTrashDocuments
         _             -> lbls.lblDocumentsHeading
 
     backupImportBtnLabel :: MisoString
     backupImportBtnLabel
-        | not ws.bulkExport.isBulkExporting = lbls.lblActionBackupImportUnified
-        | Just (done, total) <- ws.bulkExport.bulkExportProgress, total > 0 =
+        | not ws.transfer.bulkExport.isBulkExporting = lbls.lblActionBackupImportUnified
+        | Just (done, total) <- ws.transfer.bulkExport.bulkExportProgress, total > 0 =
             ms (msgs.actionBulkExporting <> " (" <> Txt.pack (show done) <> "/" <> Txt.pack (show total) <> ")")
         | otherwise = ms msgs.actionBulkExporting
 
@@ -338,7 +348,7 @@ viewListBottomDock msgs lbls state authMode ws =
             , HP.aria_ "label" lbls.lblListBottomBarAria
             ]
             [ H.div_ [ HP.class_ "tt-list-bottom-group tt-list-bottom-group-nav" ]
-                [ viewStatusTabs lbls "tt-segmented tt-list-bottom-tabs" ws.filterState.status tabsDisabled
+                [ viewStatusTabs lbls "tt-segmented tt-list-bottom-tabs" ws.list.filterState.status tabsDisabled
                 , filterBottomButton
                 , quickSwitcherBottomButton
                 ]
@@ -355,13 +365,13 @@ viewListBottomDock msgs lbls state authMode ws =
         | otherwise                         = "tt-sidebar-tabs-bar"
 
     tabsDisabled :: Bool
-    tabsDisabled = ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating
+    tabsDisabled = ws.organize.bulkOrganize.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating
 
     filtersExpanded :: Bool
     filtersExpanded = isListFiltersExpanded state
 
     detailFilterCount :: Int
-    detailFilterCount = activeDetailFilterCount ws.filterState
+    detailFilterCount = activeDetailFilterCount ws.list.filterState
 
     filterBottomButton :: View () () ClientState ClientAction
     filterBottomButton =
@@ -409,7 +419,7 @@ viewListBottomDock msgs lbls state authMode ws =
                 [ HP.type_ "button"
                 , HP.class_ (ms btnClass)
                 , HP.aria_ "label" lbls.lblActionUnifiedLauncherAria
-                , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.tools.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
                 , HE.onClick (PaletteAct OpenQuickSwitcher)
                 ]
                 (viewStaticAdaptiveLabel lbls.lblActionUnifiedLauncher lbls.lblActionQuickSwitcherCompact)
@@ -447,22 +457,22 @@ viewListBottomDock msgs lbls state authMode ws =
 
     createLabel :: MisoString
     createLabel =
-        if ws.isCreatingDocument
+        if ws.list.isCreatingDocument
             then lbls.lblActionCreating
             else lbls.lblActionNewDocument
 
     createCompactLabel :: MisoString
     createCompactLabel =
-        if ws.isCreatingDocument
+        if ws.list.isCreatingDocument
             then lbls.lblActionCreatingCompact
             else lbls.lblActionNewDocumentCompact
 
     isCreatingOrImporting :: Bool
     isCreatingOrImporting =
-        ws.isCreatingDocument
-            || ws.isImportingDocument
-            || isJust ws.duplicatingDocId
-            || ws.isLoggingOut
+        ws.list.isCreatingDocument
+            || ws.list.isImportingDocument
+            || isJust ws.organize.duplicatingDocId
+            || ws.ui.isLoggingOut
             || authModeIsSwrPending authMode
 
     createBottomButton :: View () () ClientState ClientAction
@@ -520,7 +530,7 @@ viewListFilters msgs lbls state authMode ws =
         ]
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     selectedTagsList :: [Tag]
     selectedTagsList = filterSelectedTags flt
@@ -584,7 +594,7 @@ formatTagWithCount :: WorkspaceState -> Tag -> Text
 formatTagWithCount ws tag =
     let base :: Text
         base = "#" <> toText tag
-    in  case Map.lookup tag ws.availableTagCounts of
+    in  case Map.lookup tag ws.organize.availableTagCounts of
             Just cnt -> base <> " (" <> Txt.pack (show cnt) <> ")"
             Nothing  -> base
 
@@ -614,7 +624,7 @@ viewFilterSelects msgs ws =
         ]
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     -- 絞り込み中のタグが候補一覧から消えた場合も現在の選択値を失わないよう選択肢へ含める
     selectedTagsList :: [Tag]
@@ -626,8 +636,8 @@ viewFilterSelects msgs ws =
     tagChoices :: [Tag]
     tagChoices =
         let missingSelected :: [Tag]
-            missingSelected = filter (`notElem` ws.availableTags) selectedTagsList
-        in  missingSelected <> ws.availableTags
+            missingSelected = filter (`notElem` ws.organize.availableTags) selectedTagsList
+        in  missingSelected <> ws.organize.availableTags
 
     tagOption :: Tag -> View () () ClientState ClientAction
     tagOption tag =
@@ -689,15 +699,15 @@ viewFolderTree msgs state authMode ws =
             , HP.role_ "tree"
             , HP.aria_ "label" (ms oUi.folderTreeAriaLabel)
             ]
-            ( viewFolderTreeStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel (nonNegativeIntValue ws.folderCountsResponse.totalCount)
-            : viewFolderTreeStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered (nonNegativeIntValue ws.folderCountsResponse.rootCount)
+            ( viewFolderTreeStaticRow FolderSelectAll (flt.folderSelection == FolderSelectAll) (flt.folderSelection == FolderSelectAll || not hasVisibleSelected) oUi.folderTreeAllLabel (nonNegativeIntValue ws.organize.folderCountsResponse.totalCount)
+            : viewFolderTreeStaticRow FolderSelectRoot (flt.folderSelection == FolderSelectRoot) (flt.folderSelection == FolderSelectRoot) oUi.filterRootUnfoldered (nonNegativeIntValue ws.organize.folderCountsResponse.rootCount)
             : map (viewFolderTreeNode oUi authMode ws isOnlineAuthed) rows
             )
         , viewFolderManageBar msgs authMode ws isOnlineAuthed
         ]
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     oUi :: OrganizeUiMessages
     oUi = msgs.organizeUi
@@ -706,10 +716,10 @@ viewFolderTree msgs state authMode ws =
     isOnlineAuthed = isJust (authModeSession authMode) && state.device.networkStatus == NetworkOnline
 
     treeRoots :: [FolderTreeNode]
-    treeRoots = buildFolderTreeWithSelected (selectedFolderPath flt) ws.folderCountsResponse
+    treeRoots = buildFolderTreeWithSelected (selectedFolderPath flt) ws.organize.folderCountsResponse
 
     rows :: [FolderTreeRow]
-    rows = flattenVisibleFolderTree ws.collapsedFolders treeRoots
+    rows = flattenVisibleFolderTree ws.organize.collapsedFolders treeRoots
 
     hasVisibleSelected :: Bool
     hasVisibleSelected =
@@ -786,7 +796,7 @@ viewFolderTreeNode oUi authMode ws isOnlineAuthed row =
         ]
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     isAct :: Bool
     isAct = flt.folderSelection == FolderSelectPath row.path
@@ -841,7 +851,7 @@ viewFolderTreeNodeActions ::
     -> FolderPath
     -> [View () () ClientState ClientAction]
 viewFolderTreeNodeActions oUi authMode ws isOnlineAuthed folderPath
-    | ws.filterState.status == StatusTrashed = []
+    | ws.list.filterState.status == StatusTrashed = []
     | otherwise =
         [ H.div_ [ HP.class_ "tt-folder-tree-actions" ]
             ( [ H.button_
@@ -850,7 +860,7 @@ viewFolderTreeNodeActions oUi authMode ws isOnlineAuthed folderPath
                       , HP.aria_ "label" (ms (oUi.actionCreateDocInFolderAria <> toText folderPath))
                       , HP.title_ (ms (oUi.actionCreateDocInFolderAria <> toText folderPath))
                       , HE.onClick (DocumentsAct (RequestCreateDocumentInFolder folderPath))
-                      ] <> disabledAttr (authModeIsSwrPending authMode || ws.isCreatingDocument || ws.isImportingDocument || isJust ws.duplicatingDocId || bo.isMutating || ws.bulkTrash.isBulkTrashMutating)
+                      ] <> disabledAttr (authModeIsSwrPending authMode || ws.list.isCreatingDocument || ws.list.isImportingDocument || isJust ws.organize.duplicatingDocId || bo.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating)
                     )
                     [ text "+" ]
               ]
@@ -861,7 +871,7 @@ viewFolderTreeNodeActions oUi authMode ws isOnlineAuthed folderPath
                           , HP.title_ (ms (oUi.actionManageFolderAria <> toText folderPath))
                           , HP.aria_ "expanded" (if isManaging then "true" else "false")
                           , HE.onClick (BulkOrganizeAct (BulkOpenFolderManage folderPath))
-                          ] <> disabledAttr (authModeIsSwrPending authMode || bo.isMutating || ws.bulkTrash.isBulkTrashMutating)
+                          ] <> disabledAttr (authModeIsSwrPending authMode || bo.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating)
                         )
                         [ text "…" ]
                    | isOnlineAuthed
@@ -870,7 +880,7 @@ viewFolderTreeNodeActions oUi authMode ws isOnlineAuthed folderPath
         ]
   where
     bo :: BulkOrganizeState
-    bo = ws.bulkOrganize
+    bo = ws.organize.bulkOrganize
 
     isManaging :: Bool
     isManaging = bo.managingFolder == Just folderPath
@@ -882,7 +892,7 @@ viewFolderManageBar ::
     -> Bool
     -> View () () ClientState ClientAction
 viewFolderManageBar msgs authMode ws isOnlineAuthed = case bo.managingFolder of
-    Just managedFp | ws.filterState.status /= StatusTrashed && isOnlineAuthed ->
+    Just managedFp | ws.list.filterState.status /= StatusTrashed && isOnlineAuthed ->
         H.div_ [ HP.class_ "tt-folder-manage-panel" ]
             [ H.div_ [ HP.class_ "tt-folder-manage-header" ]
                 [ H.span_ [ HP.class_ "tt-folder-manage-title", HP.title_ (ms (toText managedFp)) ]
@@ -922,10 +932,10 @@ viewFolderManageBar msgs authMode ws isOnlineAuthed = case bo.managingFolder of
     oUi = msgs.organizeUi
 
     bo :: BulkOrganizeState
-    bo = ws.bulkOrganize
+    bo = ws.organize.bulkOrganize
 
     isFolderBusy :: Bool
-    isFolderBusy = authModeIsSwrPending authMode || bo.isMutating || ws.bulkTrash.isBulkTrashMutating
+    isFolderBusy = authModeIsSwrPending authMode || bo.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating
 
 viewFolderManageDeleteRow ::
        UiMessages
@@ -980,7 +990,7 @@ viewTagManagerSection ::
     -> WorkspaceState
     -> View () () ClientState ClientAction
 viewTagManagerSection msgs state authMode ws
-    | ws.filterState.status == StatusTrashed || not isOnlineAuthed || null ws.availableTags =
+    | ws.list.filterState.status == StatusTrashed || not isOnlineAuthed || null ws.organize.availableTags =
         emptySlot
     | otherwise =
         H.div_ [ HP.class_ "tt-tag-manager-section" ]
@@ -989,13 +999,13 @@ viewTagManagerSection msgs state authMode ws
                       , HP.class_ (if bo.isTagManagerOpen then "tt-btn tt-btn-primary tt-btn-xs tt-tag-manager-toggle-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-tag-manager-toggle-btn")
                       , HP.aria_ "expanded" (if bo.isTagManagerOpen then "true" else "false")
                       , HE.onClick (BulkOrganizeAct BulkToggleTagManager)
-                      ] <> disabledAttr (bo.isMutating || ws.bulkTrash.isBulkTrashMutating || (not bo.isTagManagerOpen && authModeIsSwrPending authMode))
+                      ] <> disabledAttr (bo.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating || (not bo.isTagManagerOpen && authModeIsSwrPending authMode))
                     )
                     [ text (ms oUi.actionToggleTagManager) ]
               ]
                 <> [ H.div_ [ HP.class_ "tt-tag-manager-panel" ]
                         [ H.div_ [ HP.class_ "tt-tag-manager-heading" ] [ text (ms oUi.tagManagerHeading) ]
-                        , H.ul_ [ HP.class_ "tt-tag-manager-list" ] (map (viewTagManagerRow msgs ws isTagBusy) ws.availableTags)
+                        , H.ul_ [ HP.class_ "tt-tag-manager-list" ] (map (viewTagManagerRow msgs ws isTagBusy) ws.organize.availableTags)
                         ]
                    | bo.isTagManagerOpen
                    ]
@@ -1005,13 +1015,13 @@ viewTagManagerSection msgs state authMode ws
     oUi = msgs.organizeUi
 
     bo :: BulkOrganizeState
-    bo = ws.bulkOrganize
+    bo = ws.organize.bulkOrganize
 
     isOnlineAuthed :: Bool
     isOnlineAuthed = isJust (authModeSession authMode) && state.device.networkStatus == NetworkOnline
 
     isTagBusy :: Bool
-    isTagBusy = authModeIsSwrPending authMode || bo.isMutating || ws.bulkTrash.isBulkTrashMutating
+    isTagBusy = authModeIsSwrPending authMode || bo.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating
 
 viewTagManagerRow ::
        UiMessages
@@ -1088,29 +1098,29 @@ viewTagManagerRow msgs ws isTagBusy tg =
     oUi = msgs.organizeUi
 
     bo :: BulkOrganizeState
-    bo = ws.bulkOrganize
+    bo = ws.organize.bulkOrganize
 
     isEditing :: Bool
     isEditing = bo.managingTag == Just tg
 
     countBadge :: [View () () ClientState ClientAction]
-    countBadge = case Map.lookup tg ws.availableTagCounts of
+    countBadge = case Map.lookup tg ws.organize.availableTagCounts of
         Just cnt -> [ H.span_ [ HP.class_ "tt-tag-manager-count" ] [ text (ms (Txt.pack (show cnt))) ] ]
         Nothing  -> []
 
 viewSavedSearchesStrip :: UiMessages -> WorkspaceState -> View () () ClientState ClientAction
 viewSavedSearchesStrip msgs ws
-    | null ws.savedSearch.savedSearches = emptySlot
+    | null ws.organize.savedSearch.savedSearches = emptySlot
     | otherwise =
         H.div_
             [ HP.class_ "tt-saved-searches-strip"
             , HP.role_ "group"
             , HP.aria_ "label" (ms oUi.savedSearchesHeading)
             ]
-            (map renderSavedChip ws.savedSearch.savedSearches)
+            (map renderSavedChip ws.organize.savedSearch.savedSearches)
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     oUi :: OrganizeUiMessages
     oUi = msgs.organizeUi
@@ -1147,7 +1157,7 @@ viewSavedSearchesStrip msgs ws
 viewSavedSearchControls :: UiMessages -> WorkspaceState -> View () () ClientState ClientAction
 viewSavedSearchControls msgs ws =
     H.div_ [ HP.class_ "tt-saved-searches-controls" ]
-        [ if ws.savedSearch.isFormOpen
+        [ if ws.organize.savedSearch.isFormOpen
             then H.form_
                 [ HP.class_ "tt-saved-search-form"
                 , HE.onSubmit (DocumentsAct SaveCurrentSearch)
@@ -1155,7 +1165,7 @@ viewSavedSearchControls msgs ws =
                 [ H.input_
                     [ HP.type_ "text"
                     , HP.class_ "tt-input tt-saved-search-name-input"
-                    , HP.value_ (ms ws.savedSearch.savedSearchNameInput)
+                    , HP.value_ (ms ws.organize.savedSearch.savedSearchNameInput)
                     , HP.placeholder_ (ms oUi.savedSearchNamePlaceholder)
                     , HP.aria_ "label" (ms oUi.savedSearchNamePlaceholder)
                     , HE.onInput (DocumentsAct . UpdateSavedSearchName . toTextFromMiso)
@@ -1261,7 +1271,7 @@ viewMultiTagRow msgs ws =
         )
   where
     flt :: FilterState
-    flt = ws.filterState
+    flt = ws.list.filterState
 
     oUi :: OrganizeUiMessages
     oUi = msgs.organizeUi
@@ -1270,7 +1280,7 @@ viewMultiTagRow msgs ws =
     selectedTagsList = filterSelectedTags flt
 
     remainingAddTags :: [Tag]
-    remainingAddTags = filter (`notElem` selectedTagsList) ws.availableTags
+    remainingAddTags = filter (`notElem` selectedTagsList) ws.organize.availableTags
 
     onAddTagChange :: Text -> ClientAction
     onAddTagChange raw = case mkTag raw of
@@ -1412,38 +1422,38 @@ viewDocumentListBody ::
     -> WorkspaceState
     -> View () () ClientState ClientAction
 viewDocumentListBody msgs lbls state authMode ws
-    | ws.isLoadingDocuments && null ws.documentSummaries =
+    | ws.list.isLoadingDocuments && null ws.list.documentSummaries =
         H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
             [ H.p_ [ HP.class_ "tt-empty" ] [ text lbls.lblLoadingDocuments ] ]
-    | null ws.documentSummaries =
+    | null ws.list.documentSummaries =
         H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
             [ H.p_ [ HP.class_ "tt-empty" ] [ text emptyMessage ] ]
     | otherwise =
         let loadedCount :: Int
-            loadedCount = length ws.documentSummaries
+            loadedCount = length ws.list.documentSummaries
 
             hasMore :: Bool
             hasMore =
-                not ws.isServingOfflineCache
-                    && isJust ws.documentsNextCursor
+                not ws.cache.isServingOfflineCache
+                    && isJust ws.list.documentsNextCursor
 
             loadMoreLabel :: MisoString
             loadMoreLabel =
-                if ws.isLoadingMoreDocuments
+                if ws.list.isLoadingMoreDocuments
                     then lbls.lblActionLoadingMoreDocuments
                     else lbls.lblActionLoadMoreDocuments
         in  H.div_ [ HP.id_ "tt-doc-list-panel", HP.role_ "tabpanel", HP.class_ "tt-doc-list-wrap" ]
                 [ H.ul_ [ HP.class_ "tt-doc-list" ]
-                    (zipWith (\ rowIdx sm -> viewDocumentRow msgs lbls state authMode ws rowIdx loadedCount sm) [0 ..] ws.documentSummaries)
+                    (zipWith (\ rowIdx sm -> viewDocumentRow msgs lbls state authMode ws rowIdx loadedCount sm) [0 ..] ws.list.documentSummaries)
                 , if hasMore
                     then H.div_ [ HP.class_ "tt-list-pagination" ]
                         [ H.span_ [ HP.class_ "tt-list-page-meta" ]
-                            [ text (ms (Txt.pack (show loadedCount) <> " / " <> Txt.pack (show ws.totalDocuments) <> msgs.documentsCountUnit)) ]
+                            [ text (ms (Txt.pack (show loadedCount) <> " / " <> Txt.pack (show ws.list.totalDocuments) <> msgs.documentsCountUnit)) ]
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                               , HE.onClick (DocumentsAct LoadMoreDocuments)
-                              ] <> disabledAttr (ws.isLoadingMoreDocuments || ws.isLoadingDocuments || state.device.networkStatus == NetworkOffline)
+                              ] <> disabledAttr (ws.list.isLoadingMoreDocuments || ws.list.isLoadingDocuments || state.device.networkStatus == NetworkOffline)
                             )
                             [ text loadMoreLabel ]
                         ]
@@ -1452,8 +1462,8 @@ viewDocumentListBody msgs lbls state authMode ws
   where
     emptyMessage :: MisoString
     emptyMessage
-        | hasActiveFilters ws.filterState        = lbls.lblEmptyFilteredDocuments
-        | ws.filterState.status == StatusTrashed = lbls.lblEmptyTrashDocuments
+        | hasActiveFilters ws.list.filterState        = lbls.lblEmptyFilteredDocuments
+        | ws.list.filterState.status == StatusTrashed = lbls.lblEmptyTrashDocuments
         | otherwise                              = lbls.lblEmptyDocuments
 
 viewBulkActionBar ::
@@ -1472,7 +1482,7 @@ viewBulkActionBar msgs state authMode ws =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-bulk-select-all-btn"
                           , HE.onClick (BulkOrganizeAct BulkSelectAllVisible)
-                          ] <> disabledAttr (bo.isMutating || null ws.documentSummaries)
+                          ] <> disabledAttr (bo.isMutating || null ws.list.documentSummaries)
                         )
                         [ text (ms oUi.actionBulkSelectAll) ]
                     , H.button_
@@ -1561,19 +1571,19 @@ viewBulkActionBar msgs state authMode ws =
     oUi = msgs.organizeUi
 
     bo :: BulkOrganizeState
-    bo = ws.bulkOrganize
+    bo = ws.organize.bulkOrganize
 
     selectedCount :: Int
     selectedCount = Set.size bo.selectedDocIds
 
     isTrash :: Bool
-    isTrash = ws.filterState.status == StatusTrashed
+    isTrash = ws.list.filterState.status == StatusTrashed
 
     isOnlineAuthed :: Bool
     isOnlineAuthed = isJust (authModeSession authMode) && state.device.networkStatus == NetworkOnline
 
     canRunAction :: Bool
-    canRunAction = selectedCount > 0 && not (authModeIsSwrPending authMode) && not bo.isMutating && not ws.bulkTrash.isBulkTrashMutating && isOnlineAuthed
+    canRunAction = selectedCount > 0 && not (authModeIsSwrPending authMode) && not bo.isMutating && not ws.transfer.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     panelBtnClass :: BulkPanelMode -> Text
     panelBtnClass pm =
@@ -1582,7 +1592,7 @@ viewBulkActionBar msgs state authMode ws =
             else "tt-btn tt-btn-secondary tt-btn-xs tt-bulk-panel-btn"
 
     canSubmitInline :: Bool
-    canSubmitInline = selectedCount > 0 && not (authModeIsSwrPending authMode) && not bo.isMutating && not ws.bulkTrash.isBulkTrashMutating && isOnlineAuthed
+    canSubmitInline = selectedCount > 0 && not (authModeIsSwrPending authMode) && not bo.isMutating && not ws.transfer.bulkTrash.isBulkTrashMutating && isOnlineAuthed
 
     viewInlinePanel :: View () () ClientState ClientAction
     viewInlinePanel = case bo.activePanel of
@@ -1618,7 +1628,7 @@ viewBulkActionBar msgs state authMode ws =
                     ]
                 , viewFolderSuggestionChips
                     msgs.folderSuggestionsAriaLabel
-                    (buildFolderSuggestionItems bo.bulkFolderInput ws.availableFolders)
+                    (buildFolderSuggestionItems bo.bulkFolderInput ws.organize.availableFolders)
                     (BulkOrganizeAct . BulkUpdateFolderInput . toText)
                 ]
         BulkPanelAddTags ->
@@ -1672,7 +1682,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
                       , HP.checked_ isBulkSelected
                       , HP.aria_ "label" (ms (msgs.organizeUi.bulkDocCheckboxAriaPrefix <> displayTitle msgs summary.title))
                       , HE.onChecked (\ _ -> BulkOrganizeAct (BulkToggleDoc summary.id))
-                      ] <> disabledAttr ws.bulkOrganize.isMutating
+                      ] <> disabledAttr ws.organize.bulkOrganize.isMutating
                     )
                 ]
           | isBulkMode
@@ -1687,10 +1697,10 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
         )
   where
     isBulkMode :: Bool
-    isBulkMode = ws.bulkOrganize.bulkSelectMode
+    isBulkMode = ws.organize.bulkOrganize.bulkSelectMode
 
     isBulkSelected :: Bool
-    isBulkSelected = isBulkMode && Set.member summary.id ws.bulkOrganize.selectedDocIds
+    isBulkSelected = isBulkMode && Set.member summary.id ws.organize.bulkOrganize.selectedDocIds
     isRowMenuOpen :: Bool
     isRowMenuOpen = not (isSummaryTrashed summary) && openDocRowMenuMaybe state == Just summary.id
 
@@ -1701,7 +1711,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     openMenuUpward = rowIdx >= 2 && rowIdx >= totalRows - 2
 
     parsedSearch :: ParsedSearchQuery
-    parsedSearch = parseSearchQueryText (Txt.strip ws.filterState.searchInput)
+    parsedSearch = parseSearchQueryText (Txt.strip ws.list.filterState.searchInput)
 
     hasPositiveSearch :: Bool
     hasPositiveSearch = not (null parsedSearch.includeTerms)
@@ -1730,7 +1740,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
                   , HP.class_ "tt-doc-select-btn"
                   , HP.aria_ "pressed" (if isBulkSelected then "true" else "false")
                   , HE.onClick (BulkOrganizeAct (BulkToggleDoc summary.id))
-                  ] <> disabledAttr ws.bulkOrganize.isMutating
+                  ] <> disabledAttr ws.organize.bulkOrganize.isMutating
                 )
                 rowContent
         | isLocalDocumentId summary.id =
@@ -1783,7 +1793,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     viewRowSearchHit :: View () () ClientState ClientAction
     viewRowSearchHit
         | not hasPositiveSearch = emptySlot
-        | otherwise = case Map.lookup summary.id ws.savedSearch.listSearchMatches of
+        | otherwise = case Map.lookup summary.id ws.organize.savedSearch.listSearchMatches of
             Nothing -> emptySlot
             Just matchInfo ->
                 let oUi :: OrganizeUiMessages
@@ -1807,7 +1817,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     docRowTimestampText = resolveDocRowTimestamp msgs state summary
 
     trashExpiryBadge :: [View () () ClientState ClientAction]
-    trashExpiryBadge = case (summary.deletedAt, ws.trashRetentionDays, ws.trashNowUtc) of
+    trashExpiryBadge = case (summary.deletedAt, ws.account.trashRetentionDays, ws.account.trashNowUtc) of
         (Just delAt, Just retDays, Just nowUtc) ->
             let daysLeft :: Int
                 daysLeft = computeTrashRemainingDays delAt retDays nowUtc
@@ -1831,7 +1841,7 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     isSelected = selectedDocId state == Just summary.id
 
     hasStoredDraft :: Bool
-    hasStoredDraft = Map.member summary.id ws.storedDrafts
+    hasStoredDraft = Map.member summary.id ws.drafts.storedDrafts
 
     draftIndicator :: [View () () ClientState ClientAction]
     draftIndicator
@@ -1843,10 +1853,10 @@ viewDocumentRow msgs lbls state authMode ws rowIdx totalRows summary =
     syncRowBadges =
         [ H.span_ [ HP.class_ "tt-doc-sync-badge" ]
             [ text (if isLocalDocumentId summary.id then lbls.lblBadgeLocalUnsynced else lbls.lblBadgePendingSync) ]
-        | Map.member summary.id ws.pendingSaves
+        | Map.member summary.id ws.sync.pendingSaves
         ] <>
         [ H.span_ [ HP.class_ "tt-doc-conflict-badge" ] [ text lbls.lblBadgeSyncConflict ]
-        | Map.member summary.id ws.syncConflicts
+        | Map.member summary.id ws.sync.syncConflicts
         ]
 
     rowClass :: Text
@@ -1885,25 +1895,25 @@ viewActiveRowQuickActions lbls state authMode ws openMenuUpward summary =
         isPinBusy :: Bool
         isPinBusy =
             authModeIsSwrPending authMode
-                || Set.member summary.id ws.pinningDocIds
+                || Set.member summary.id ws.organize.pinningDocIds
                 || isSavingDocId summary.id state
-                || ws.restoringRevisionDoc == Just summary.id
-                || isJust ws.mutatingDocumentId
-                || ws.bulkTrash.isBulkTrashMutating
-                || ws.bulkOrganize.isMutating
-                || ws.syncingDocId == Just summary.id
+                || ws.editor.restoringRevisionDoc == Just summary.id
+                || isJust ws.editor.mutatingDocumentId
+                || ws.transfer.bulkTrash.isBulkTrashMutating
+                || ws.organize.bulkOrganize.isMutating
+                || ws.sync.syncingDocId == Just summary.id
 
         isDupBusy :: Bool
         isDupBusy =
             authModeIsSwrPending authMode
-                || ws.isCreatingDocument
-                || ws.isImportingDocument
-                || isJust ws.duplicatingDocId
-                || isJust ws.activeSave
-                || isJust ws.restoringRevisionDoc
-                || isJust ws.mutatingDocumentId
-                || ws.bulkTrash.isBulkTrashMutating
-                || ws.bulkOrganize.isMutating
+                || ws.list.isCreatingDocument
+                || ws.list.isImportingDocument
+                || isJust ws.organize.duplicatingDocId
+                || isJust ws.editor.activeSave
+                || isJust ws.editor.restoringRevisionDoc
+                || isJust ws.editor.mutatingDocumentId
+                || ws.transfer.bulkTrash.isBulkTrashMutating
+                || ws.organize.bulkOrganize.isMutating
 
         pinMenuLabel :: MisoString
         pinMenuLabel =
@@ -1913,7 +1923,7 @@ viewActiveRowQuickActions lbls state authMode ws openMenuUpward summary =
 
         dupLabel :: MisoString
         dupLabel =
-            if ws.duplicatingDocId == Just summary.id
+            if ws.organize.duplicatingDocId == Just summary.id
                 then lbls.lblActionDuplicating
                 else lbls.lblActionDuplicateDocument
 
@@ -2024,7 +2034,7 @@ viewTrashQuickActions lbls state authMode ws docId =
         ]
   where
     isBusy :: Bool
-    isBusy = isJust ws.mutatingDocumentId || ws.bulkTrash.isBulkTrashMutating || ws.bulkOrganize.isMutating || authModeIsSwrPending authMode
+    isBusy = isJust ws.editor.mutatingDocumentId || ws.transfer.bulkTrash.isBulkTrashMutating || ws.organize.bulkOrganize.isMutating || authModeIsSwrPending authMode
 
     isOfflineAuth :: Bool
     isOfflineAuth = isNothing (authModeSession authMode) || state.device.networkStatus == NetworkOffline

@@ -10,14 +10,24 @@ packages:
 package *
   shared: True
 
+-- Local packages do not use Template Haskell, so disabling shared objects cuts
+-- duplicate .dyn_o compilation time while reusing prebuilt shared upstream deps.
+-- -funfolding-use-threshold=8 -fno-full-laziness curbs cross-module unfolding
+-- and CAF float-out bloat (M84 Phase 1 / P-BOOT-02 & P-MEM-01; note that
+-- -funfolding-use-threshold=16 with full laziness triggers a GHC 9.12 Wasm
+-- linker bug on View.Modals.Tools, and -split-sections yields 0 gain on Wasm).
 package tamatsuzura-common
-  ghc-options: -Wall -Werror
+  shared: False
+  ghc-options: -Wall -Werror -O1 -funfolding-use-threshold=8 -fno-full-laziness
 
 package tamatsuzura-extension-api
-  ghc-options: -Wall -Werror
+  shared: False
+  ghc-options: -Wall -Werror -O1 -funfolding-use-threshold=8 -fno-full-laziness
 
 package tamatsuzura-extensions
-  ghc-options: -Wall -Werror
+  shared: False
+  ghc-options: -Wall -Werror -O1 -funfolding-use-threshold=8 -fno-full-laziness
 
 package tamatsuzura-client
-  ghc-options: -Wall -Werror
+  shared: False
+  ghc-options: -Wall -Werror -O1 -funfolding-use-threshold=8 -fno-full-laziness

@@ -125,6 +125,15 @@ import           TamaTsuzura.Client.State
     , SyncLockState(..)
     , VersionInfoModalState(..)
     , WorkspaceAuthMode
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , ZipExportOfflineJob(..)
     , ZipExportOfflineStage(..)
@@ -216,14 +225,14 @@ syncBrowserUrl env mode route =
 
 -- | ブラウザの現在 URL が個別文書詳細パスを指しているかを判定する。
 isShowingDocumentUrl :: ClientState -> Bool
-isShowingDocumentUrl st = withWorkspaceOr False (\ ws -> isJust ws.activeEditor && (ws.mobilePane == PaneEditor || not st.device.isNarrowViewport)) st
+isShowingDocumentUrl st = withWorkspaceOr False (\ ws -> isJust ws.editor.activeEditor && (ws.editor.mobilePane == PaneEditor || not st.device.isNarrowViewport)) st
 
 -- | 現在のクライアント状態から対応する 'AppRoute' を導出する。
 currentAppRoute :: ClientState -> AppRoute
 currentAppRoute st = case st.session of
     SessionPublicShare pv _ _ -> maybe RouteHome RouteShared pv.token
-    SessionWorkspace _ ws -> case ws.activeEditor of
-        Just ed | ws.mobilePane == PaneEditor || not st.device.isNarrowViewport -> RouteDocument ed.selectedDoc.id
+    SessionWorkspace _ ws -> case ws.editor.activeEditor of
+        Just ed | ws.editor.mobilePane == PaneEditor || not st.device.isNarrowViewport -> RouteDocument ed.selectedDoc.id
         _                                                                       -> RouteHome
     _ -> RouteHome
 
@@ -235,36 +244,36 @@ abortPendingNavHandle env mNav =
 -- | JS 側に保持中のすべてのストリーミング／インポートセッションハンドルを安全に解放する。
 abortAllTransferHandles :: ClientEnv -> ClientState -> Effect () () ClientState ClientAction
 abortAllTransferHandles env st = for_ (workspaceMaybe st) $ \ ws -> do
-    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) ws.bulkExport.bulkExportHandle
-    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) ws.backupZip.zipExportHandle
-    maybe (pure ()) (io_ . env.fileTransfer.abortZipImport . (.zipHandle)) ws.backupZip.parsedZipArchive
-    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) ws.multiImport.multiImportHandle
-    case ws.activeBatchJob of
+    maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) ws.transfer.bulkExport.bulkExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) ws.transfer.backupZip.zipExportHandle
+    maybe (pure ()) (io_ . env.fileTransfer.abortZipImport . (.zipHandle)) ws.transfer.backupZip.parsedZipArchive
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) ws.transfer.multiImport.multiImportHandle
+    case ws.transfer.activeBatchJob of
         Just (JobBulkExportOnline job) -> case job.beoStage of
-            BulkOnlineStreaming h _ _               | Just h /= ws.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
-            BulkOnlineBatchFetching h _ _ _         | Just h /= ws.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
-            BulkOnlineLoadingRevs h _ _ _ _         | Just h /= ws.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
-            BulkOnlineLoadingRevDetails h _ _ _ _ _ | Just h /= ws.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineStreaming h _ _               | Just h /= ws.transfer.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineBatchFetching h _ _ _         | Just h /= ws.transfer.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineLoadingRevs h _ _ _ _         | Just h /= ws.transfer.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOnlineLoadingRevDetails h _ _ _ _ _ | Just h /= ws.transfer.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
             _ -> pure ()
         Just (JobBulkExportOffline job) -> case job.befStage of
-            BulkOfflineStreaming h _ _ _ | Just h /= ws.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
+            BulkOfflineStreaming h _ _ _ | Just h /= ws.transfer.bulkExport.bulkExportHandle -> io_ (env.fileTransfer.abortBulkExport h)
             _ -> pure ()
         Just (JobZipExportOnline job) -> case job.zeoStage of
-            ZipOnlineStreaming h _ _ _       | Just h /= ws.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
-            ZipOnlineBatchFetching h _ _ _ _ | Just h /= ws.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            ZipOnlineStreaming h _ _ _       | Just h /= ws.transfer.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            ZipOnlineBatchFetching h _ _ _ _ | Just h /= ws.transfer.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
             _ -> pure ()
         Just (JobZipExportOffline job) -> case job.zefStage of
-            ZipOfflineStreaming h _ _ _ _ | Just h /= ws.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
+            ZipOfflineStreaming h _ _ _ _ | Just h /= ws.transfer.backupZip.zipExportHandle -> io_ (env.fileTransfer.abortZipExport h)
             _ -> pure ()
         Just (JobRestore job) -> case job.rjSource of
-            RestoreSourceZip h _ _ | Just h /= fmap (.zipHandle) ws.backupZip.parsedZipArchive -> io_ (env.fileTransfer.abortZipImport h)
+            RestoreSourceZip h _ _ | Just h /= fmap (.zipHandle) ws.transfer.backupZip.parsedZipArchive -> io_ (env.fileTransfer.abortZipImport h)
             _ -> pure ()
         Just (JobMultiImport job)
-            | Just job.handle /= ws.multiImport.multiImportHandle ->
+            | Just job.handle /= ws.transfer.multiImport.multiImportHandle ->
                 io_ (env.fileTransfer.abortImportSession job.handle)
         _ -> pure ()
     maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (pendingNavigationMaybe st >>= extractPendingNavImportHandle)
-    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (ws.pendingNavAfterSave >>= extractPendingNavImportHandle . snd)
+    maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) (ws.ui.pendingNavAfterSave >>= extractPendingNavImportHandle . snd)
 
 -- | バージョン情報タブの表示状態と一時メッセージを閉鎖状態へリセットする。
 closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
@@ -295,18 +304,20 @@ determineServerVersionState st
 -- | バックアップ復元・一括エクスポート・ZIP 出力がいずれも進行中でない場合のみバックアップ／ZIP モーダルを閉じる。
 closeBackupZipModalIfIdle :: ClientState -> ClientState
 closeBackupZipModalIfIdle s = case workspaceMaybe s of
-    Just ws | ws.backupZip.isZipExporting || ws.backupZip.isRestoring || ws.bulkExport.isBulkExporting -> s
+    Just ws | ws.transfer.backupZip.isZipExporting || ws.transfer.backupZip.isRestoring || ws.transfer.bulkExport.isBulkExporting -> s
     _                                                                                                   -> closeModalIf (== ModalBackupZip) s
 
 -- | 共通文書インスペクタドロワーを閉じた状態へ純粋遷移する（アウトラインキャッシュも解放）。
 closeInspectorState :: ClientState -> ClientState
 closeInspectorState = modifyWorkspace $ \ ws -> ws
-    { inspectorTab = Nothing
-    , outline      = ws.outline
+    { editor = ws.editor
+        { outline = ws.editor.outline
         { hasCachedOutline     = False
         , cachedOutlineSource  = ""
         , cachedOutlineEntries = []
         }
+        }
+    , ui     = ws.ui { inspectorTab = Nothing }
     }
 
 -- | 進行中のアカウント変更・キャッシュ再構築がない場合のみ統合設定モーダルを閉じて一時状態を初期化する。
@@ -327,8 +338,8 @@ releaseSyncLockIfHeld :: ClientEnv -> Effect () () ClientState ClientAction
 releaseSyncLockIfHeld env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (isSyncLockHeld ws.syncLockState || isSyncLockAcquiring ws.syncLockState) $ do
-            modifyWorkspaceM (\ w -> w { syncLockState = SyncLockFree })
+        when (isSyncLockHeld ws.sync.syncLockState || isSyncLockAcquiring ws.sync.syncLockState) $ do
+            modifyWorkspaceM (\ w -> w { sync = w.sync { syncLockState = SyncLockFree } })
             io_ $ do
                 env.offlineStore.releaseSyncLock
                 env.offlineStore.broadcastTabEvent (TabSyncLockReleased (authModeUserId mode))
@@ -338,11 +349,11 @@ resetEditorForDocumentLeave :: ClientEnv -> Effect () () ClientState ClientActio
 resetEditorForDocumentLeave env = do
     stNow <- get
     for_ (workspaceMaybe stNow) $ \ ws -> do
-        when ws.macroUiState.recording $ do
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { recording = False, stepCount = 0 } })
+        when ws.tools.macroUiState.recording $ do
+            modifyWorkspaceM (\ w -> w { tools = w.tools { macroUiState = w.tools.macroUiState { recording = False, stepCount = 0 } } })
             io_ (env.sendEditorCmd CmdMacroStopRecording)
-        when (isJust ws.macroUiState.activeReplayId) $ do
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { activeReplayId = Nothing } })
+        when (isJust ws.tools.macroUiState.activeReplayId) $ do
+            modifyWorkspaceM (\ w -> w { tools = w.tools { macroUiState = w.tools.macroUiState { activeReplayId = Nothing } } })
             io_ (env.sendEditorCmd CmdMacroCancelReplay)
     io_ (env.sendEditorCmd CmdResetEditor)
 
@@ -379,26 +390,30 @@ refreshOfflineSummariesInState base = case base.session of
             uid = authModeUserId mode
 
             useOfflineView :: Bool
-            useOfflineView = ws.isServingOfflineCache || base.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)
+            useOfflineView = ws.cache.isServingOfflineCache || base.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)
 
             cachedTags :: [Tag]
-            cachedTags = collectCachedTagsByStatus uid ws.filterState.status ws.cachedDocSummaries
+            cachedTags = collectCachedTagsByStatus uid ws.list.filterState.status ws.cache.cachedDocSummaries
 
             cachedFolderRes :: FolderListResponse
-            cachedFolderRes = collectFolderListFromSummaries uid ws.filterState.status ws.cachedDocSummaries
+            cachedFolderRes = collectFolderListFromSummaries uid ws.list.filterState.status ws.cache.cachedDocSummaries
 
             activeSummaries :: [DocumentSummary]
             activeSummaries = filterOfflineSummariesForState uid base
         in  if useOfflineView
                 then base
                     { session = SessionWorkspace mode ws
-                        { availableTags         = cachedTags
-                        , availableFolders      = cachedFolderRes.folders
-                        , folderCountsResponse  = cachedFolderRes
-                        , documentSummaries     = activeSummaries
-                        , totalDocuments        = length activeSummaries
-                        , documentsNextCursor   = Nothing
-                        , isServingOfflineCache = True
+                        { list     = ws.list
+                            { documentSummaries   = activeSummaries
+                            , totalDocuments      = length activeSummaries
+                            , documentsNextCursor = Nothing
+                            }
+                        , organize = ws.organize
+                            { availableTags        = cachedTags
+                            , availableFolders     = cachedFolderRes.folders
+                            , folderCountsResponse = cachedFolderRes
+                            }
+                        , cache    = ws.cache { isServingOfflineCache = True }
                         }
                     }
                 else base
@@ -437,7 +452,7 @@ syncLocalDraftWith :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 syncLocalDraftWith env isMetaOnly = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | Just ed <- ws.activeEditor, not (isTrashed ed.selectedDoc) ->
+        SessionWorkspace mode ws | Just ed <- ws.editor.activeEditor, not (isTrashed ed.selectedDoc) ->
             let uid :: UserId
                 uid = authModeUserId mode
 
@@ -448,9 +463,11 @@ syncLocalDraftWith env isMetaOnly = do
                         let provisional :: StoredDraft
                             provisional = toStoredDraft uid doc ed.draft doc.updatedAt
                         modifyWorkspaceM $ \ w -> w
-                            { storedDrafts     = Map.insert doc.id provisional w.storedDrafts
-                            , draftSyncState   = DraftSyncPending
-                            , staleDraftPrompt = Nothing
+                            { drafts = w.drafts
+                                { storedDrafts     = Map.insert doc.id provisional w.drafts.storedDrafts
+                                , draftSyncState   = DraftSyncPending
+                                , staleDraftPrompt = Nothing
+                                }
                             }
                         io_ $ do
                             now <- env.getCurrentUtcTime
@@ -461,9 +478,11 @@ syncLocalDraftWith env isMetaOnly = do
                                 else env.draftStorage.scheduleSaveDraft sd
                     else do
                         modifyWorkspaceM $ \ w -> w
-                            { storedDrafts       = Map.delete doc.id w.storedDrafts
-                            , draftSyncState     = DraftSyncIdle
-                            , restoredDraftDocId = Nothing
+                            { drafts = w.drafts
+                                { storedDrafts       = Map.delete doc.id w.drafts.storedDrafts
+                                , draftSyncState     = DraftSyncIdle
+                                , restoredDraftDocId = Nothing
+                                }
                             }
                         io_ (env.draftStorage.deleteStoredDraft uid doc.id)
         _ -> pure ()
@@ -480,7 +499,7 @@ syncEditorFromCurrentState env shouldResetHistory =
 syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 syncEditorForOpen env shouldResetHistory = do
     st <- get
-    when (withWorkspaceOr False (\ ws -> ws.editorViewMode == ModePreview) st) $
+    when (withWorkspaceOr False (\ ws -> ws.editor.editorViewMode == ModePreview) st) $
         io_ (env.sendEditorCmd CmdClearSearch)
     case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
         Nothing      -> pure ()
@@ -493,7 +512,7 @@ applyPendingSearchJumpIfMatched :: ClientEnv -> Effect () () ClientState ClientA
 applyPendingSearchJumpIfMatched env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        case (ws.savedSearch.pendingSearchJump, ws.activeEditor) of
+        case (ws.organize.savedSearch.pendingSearchJump, ws.editor.activeEditor) of
             (Just psj, Just ed) | psj.docId == ed.selectedDoc.id -> do
                 let doc :: Document
                     doc = ed.selectedDoc
@@ -514,8 +533,9 @@ applyPendingSearchJumpIfMatched env = do
                     let withSearch :: ClientState
                         withSearch = modifyWorkspace
                             (\ w -> w
-                                { savedSearch = w.savedSearch { pendingSearchJump = Nothing }
-                                , searchPanel = w.searchPanel
+                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                , editor   = w.editor
+                                    { searchPanel = w.editor.searchPanel
                                     { isOpen        = True
                                     , showReplace   = False
                                     , query         = psj.searchTerm
@@ -524,27 +544,28 @@ applyPendingSearchJumpIfMatched env = do
                                     , useRegex      = False
                                     , regexError    = Nothing
                                     }
+                                    }
                                 }
                             )
                             s
-                    in  if withWorkspaceOr False (\ w -> w.editorViewMode == ModePreview) withSearch
+                    in  if withWorkspaceOr False (\ w -> w.editor.editorViewMode == ModePreview) withSearch
                             then syncPreviewSearchStatus resolvedLine withSearch
                             else withSearch
                 stAfter <- get
                 for_ (workspaceMaybe stAfter) $ \ wsAfter ->
-                    if wsAfter.editorViewMode == ModePreview
+                    if wsAfter.editor.editorViewMode == ModePreview
                         then io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
                         else do
                             io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
                                 { query         = psj.searchTerm
-                                , replacement   = wsAfter.searchPanel.replacement
+                                , replacement   = wsAfter.editor.searchPanel.replacement
                                 , caseSensitive = False
                                 , wholeWord     = False
                                 , useRegex      = False
                                 }
                             for_ resolvedLine (\ ln -> io_ (env.sendEditorCmd (CmdScrollToLine ln False)))
             (Just _, Just _) -> do
-                modifyWorkspaceM (\ w -> w { savedSearch = w.savedSearch { pendingSearchJump = Nothing } })
+                modifyWorkspaceM (\ w -> w { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } } })
                 syncSearchAfterPlainOpen
             _ ->
                 syncSearchAfterPlainOpen
@@ -553,12 +574,12 @@ applyPendingSearchJumpIfMatched env = do
     syncSearchAfterPlainOpen = do
         stNow <- get
         for_ (workspaceMaybe stNow) $ \ wsNow ->
-            if wsNow.editorViewMode == ModePreview
-                then when (wsNow.searchPanel.isOpen && not (Txt.null wsNow.searchPanel.query)) $
+            if wsNow.editor.editorViewMode == ModePreview
+                then when (wsNow.editor.searchPanel.isOpen && not (Txt.null wsNow.editor.searchPanel.query)) $
                     io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
-                else when wsNow.searchPanel.isOpen $
+                else when wsNow.editor.searchPanel.isOpen $
                     let sp :: SearchPanelState
-                        sp = wsNow.searchPanel
+                        sp = wsNow.editor.searchPanel
                     in  io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
                             { query         = sp.query
                             , replacement   = sp.replacement
@@ -588,8 +609,10 @@ persistExplicitDocViewMode env docId mode = do
     st <- get
     when st.device.displaySettings.device.rememberDocViewMode $ do
         modifyWorkspaceM $ \ w -> w
-            { docViewModes          = Map.insert docId mode w.docViewModes
-            , viewModeTouchedDocIds = Set.insert docId w.viewModeTouchedDocIds
+            { cache = w.cache
+                { docViewModes          = Map.insert docId mode w.cache.docViewModes
+                , viewModeTouchedDocIds = Set.insert docId w.cache.viewModeTouchedDocIds
+                }
             }
         for_ (currentUserId st) $ \ uid ->
             io_ $ do

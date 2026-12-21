@@ -201,6 +201,11 @@ import           TestHelpers
     , ActiveEditor(..)
     , ActiveModal(..)
     , DeviceState(..)
+    , WsCacheState(..)
+    , WsListState(..)
+    , WsSyncState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , expectWorkspace
     , isBackupModalOpen
@@ -737,13 +742,13 @@ spec = do
 
             -- Open via Command Palette (AppCmdOpenBackupZipModal)
             (stModalOpen, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdOpenBackupZipModal)]
-                (withWs (\ ws -> ws { pendingSaves = Map.singleton localId1 pendingLocal }) authBase)
+                (withWs (\ ws -> ws { sync = ws.sync { pendingSaves = Map.singleton localId1 pendingLocal } }) authBase)
             isBackupModalOpen stModalOpen `shouldBe` True
 
             -- Online ZIP export: AllActive includes server doc1, doc2 + local pendingSave
             (stZipDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] stModalOpen
             wsZipDone <- expectWorkspace stZipDone
-            wsZipDone.backupZip.isZipExporting `shouldBe` False
+            wsZipDone.transfer.backupZip.isZipExporting `shouldBe` False
             zipEntries1 <- readIORef zipEntriesRef
             map (.entryPath) zipEntries1 `shouldBe` ["仕事/企画/企画書.md", "日記/日記メモ.txt", "仕事/企画/オフライン草案.md"]
             zipFin1 <- readIORef zipFinishedRef
@@ -754,11 +759,11 @@ spec = do
             writeIORef zipEntriesRef []
             let stFiltered :: ClientState
                 stFiltered = withWs
-                    (\ ws -> ws { filterState = defaultFilterState { folderSelection = FolderSelectPath fpWork } })
+                    (\ ws -> ws { list = ws.list { filterState = defaultFilterState { folderSelection = FolderSelectPath fpWork } } })
                     stZipDone
             (stZipFiltered, _) <- runActionQueue env [BackupZipAct (SetZipExportScope ZipScopeCurrentFilter), BackupZipAct RequestZipExport] stFiltered
             wsZipFiltered <- expectWorkspace stZipFiltered
-            wsZipFiltered.backupZip.isZipExporting `shouldBe` False
+            wsZipFiltered.transfer.backupZip.isZipExporting `shouldBe` False
             zipEntries2 <- readIORef zipEntriesRef
             map (.entryPath) zipEntries2 `shouldBe` ["仕事/企画/企画書.md", "仕事/企画/オフライン草案.md"]
 
@@ -766,11 +771,13 @@ spec = do
             let stZipBusy :: ClientState
                 stZipBusy = withWs
                     (\ ws -> ws
-                        { backupZip = ws.backupZip
+                        { transfer = ws.transfer
+                            { backupZip = ws.transfer.backupZip
                             { isZipExporting    = True
                             , zipExportSeq      = mkReqSeq 5
                             , zipExportProgress = Just (1, 3)
                             , zipExportHandle   = Just (mkJsHandle 99)
+                            }
                             }
                         })
                     stModalOpen
@@ -779,7 +786,7 @@ spec = do
             isBackupModalOpen stStillOpen `shouldBe` True
             (stZipCancelled, _) <- runActionQueue env [BackupZipAct CancelZipExport] stZipBusy
             wsZipCancelled <- expectWorkspace stZipCancelled
-            wsZipCancelled.backupZip.isZipExporting `shouldBe` False
+            wsZipCancelled.transfer.backupZip.isZipExporting `shouldBe` False
             abortedHandles <- readIORef zipAbortedRef
             abortedHandles `shouldBe` [mkJsHandle 99]
             statusNoticeMessage stZipCancelled `shouldBe` Just jaMessages.backupZipUi.noticeZipExportCancelled
@@ -789,27 +796,27 @@ spec = do
                 envBadJson = baseEnv { fileTransfer = backupPickRefIO (FilePickSelected (ImportedFile "broken.json" "{not-json")) }
             (stBadJson, _) <- runActionQueue envBadJson [BackupZipAct RequestPickBackupJsonFile] stModalOpen
             wsBadJson <- expectWorkspace stBadJson
-            wsBadJson.backupZip.parsedBundle `shouldBe` Nothing
-            wsBadJson.backupZip.parseError `shouldBe` Just jaMessages.backupZipUi.errBackupMalformedJson
+            wsBadJson.transfer.backupZip.parsedBundle `shouldBe` Nothing
+            wsBadJson.transfer.backupZip.parseError `shouldBe` Just jaMessages.backupZipUi.errBackupMalformedJson
 
             -- 3. Online JSON Backup Restore: valid file + SkipDuplicate skips existing doc1 & doc2 -> 0 to create; CreateAll imports both preserving is_pinned
             (stPicked, _) <- runActionQueue env [BackupZipAct RequestPickBackupJsonFile] stModalOpen
             wsPicked <- expectWorkspace stPicked
-            wsPicked.backupZip.isLoadingExisting `shouldBe` False
-            fmap (.totalCount) wsPicked.backupZip.parsedBundle `shouldBe` Just 2
+            wsPicked.transfer.backupZip.isLoadingExisting `shouldBe` False
+            fmap (.totalCount) wsPicked.transfer.backupZip.parsedBundle `shouldBe` Just 2
             (stPolicySkip, _) <- runUpdateStep env (BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictSkipDuplicate)) stPicked
             wsPolicySkip <- expectWorkspace stPolicySkip
-            wsPolicySkip.backupZip.conflictPolicy `shouldBe` BackupConflictSkipDuplicate
+            wsPolicySkip.transfer.backupZip.conflictPolicy `shouldBe` BackupConflictSkipDuplicate
 
             -- Switch back to CreateAll and run restore
             (stRestored, _) <- runActionQueue env [BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictCreateAll), BackupZipAct StartBackupRestore] stPolicySkip
             wsRestored <- expectWorkspace stRestored
-            wsRestored.backupZip.isRestoring `shouldBe` False
+            wsRestored.transfer.backupZip.isRestoring `shouldBe` False
             createdReqs <- readIORef createdReqsRef
             length createdReqs `shouldBe` 2
             map (\ r -> (toText r.title, r.isPinned, r.folder, r.format)) createdReqs
                 `shouldBe` [("企画書", True, Just fpWork, FormatMarkdown), ("日記メモ", False, Just fpDiary, FormatPlainText)]
-            wsRestored.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
+            wsRestored.transfer.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
                 { createdCount   = 2
                 , skippedCount   = 0
                 , failedCount    = 0
@@ -831,10 +838,10 @@ spec = do
             (stQuotaPicked, _) <- runActionQueue envQuota [BackupZipAct RequestPickBackupJsonFile] stModalOpen
             (stQuotaStopped, _) <- runActionQueue envQuota [BackupZipAct StartBackupRestore] stQuotaPicked
             wsQuotaStopped <- expectWorkspace stQuotaStopped
-            wsQuotaStopped.backupZip.isRestoring `shouldBe` False
+            wsQuotaStopped.transfer.backupZip.isRestoring `shouldBe` False
             quotaCalls <- readIORef createCallCountRef
             quotaCalls `shouldBe` 2 -- 1st succeeded, 2nd hit 403, 3rd was NEVER sent
-            case wsQuotaStopped.backupZip.restoreReport of
+            case wsQuotaStopped.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.createdCount `shouldBe` 1
                     rep.failedCount `shouldBe` 1
@@ -861,20 +868,20 @@ spec = do
                 stOfflineOpen :: ClientState
                 stOfflineOpen = withDev (\ d -> d { networkStatus = NetworkOffline })
                     $ withWs (\ ws -> ws
-                        { cachedDocLru = lruCacheSingleton doc1.id (CachedDocument uid doc1 sampleUtcTime)
-                        , pendingSaves = Map.singleton localId1 pendingLocal
+                        { cache = ws.cache { cachedDocLru = lruCacheSingleton doc1.id (CachedDocument uid doc1 sampleUtcTime) }
+                        , sync  = ws.sync { pendingSaves = Map.singleton localId1 pendingLocal }
                         })
                         stModalOpen
             (stOffZip, _) <- runActionQueue envOffline [BackupZipAct RequestZipExport] stOfflineOpen
             wsOffZip <- expectWorkspace stOffZip
-            wsOffZip.backupZip.isZipExporting `shouldBe` False
+            wsOffZip.transfer.backupZip.isZipExporting `shouldBe` False
             offZipEntries <- readIORef zipEntriesRef
             length offZipEntries `shouldBe` 2
 
             (stOffPicked, _) <- runActionQueue envOffline [BackupZipAct RequestPickBackupJsonFile] stOfflineOpen
             (stOffRestored, _) <- runActionQueue envOffline [BackupZipAct StartBackupRestore] stOffPicked
             wsOffRestored <- expectWorkspace stOffRestored
-            wsOffRestored.backupZip.isRestoring `shouldBe` False
+            wsOffRestored.transfer.backupZip.isRestoring `shouldBe` False
             offPending <- readIORef savedPendingRef
             length offPending `shouldBe` 2
             any (\ ps -> ps.isLocalCreate && ps.isPinned == Just True && ps.folder == Just fpWork) offPending `shouldBe` True
@@ -1000,7 +1007,7 @@ spec = do
             wsSkipRun <- expectWorkspace stSkipRun
             posted1 <- readIORef postedTitlesRef
             posted1 `shouldBe` ["新規タイトル"]
-            wsSkipRun.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
+            wsSkipRun.transfer.backupZip.restoreReport `shouldBe` Just BackupRestoreReport
                 { createdCount   = 1
                 , skippedCount   = 1
                 , failedCount    = 0
@@ -1017,7 +1024,7 @@ spec = do
             wsSkipZero <- expectWorkspace stSkipZero
             posted2 <- readIORef postedTitlesRef
             posted2 `shouldBe` []
-            wsSkipZero.backupZip.isRestoring `shouldBe` False
+            wsSkipZero.transfer.backupZip.isRestoring `shouldBe` False
 
             -- 2. Re-opening modal with a parsedBundle refreshes existingSummaries
             listCallsBeforeReopen <- readIORef listCallsRef
@@ -1031,14 +1038,14 @@ spec = do
                 envErrPick = envWithPick (FilePickError (ImportInvalidUtf8 "bad utf8"))
             (stErrCleared, _) <- runActionQueue envErrPick [BackupZipAct RequestPickBackupJsonFile] stReopened
             wsErrCleared <- expectWorkspace stErrCleared
-            wsErrCleared.backupZip.selectedFileName `shouldBe` Nothing
-            wsErrCleared.backupZip.parsedBundle `shouldBe` Nothing
+            wsErrCleared.transfer.backupZip.selectedFileName `shouldBe` Nothing
+            wsErrCleared.transfer.backupZip.parsedBundle `shouldBe` Nothing
 
             -- 4. HTTP 413 (UserQuotaExceeded) stops immediately and preserves server quota message (not misleading 5 MiB string)
             writeIORef postModeRef "quota413"
             (st413, _) <- runActionQueue env [BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictCreateAll), BackupZipAct StartBackupRestore] stOpen
             ws413 <- expectWorkspace st413
-            case ws413.backupZip.restoreReport of
+            case ws413.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.stoppedByQuota `shouldBe` True
                     rep.createdCount `shouldBe` 0
@@ -1051,7 +1058,7 @@ spec = do
             writeIORef postModeRef "neterr"
             (stNetStop, _) <- runActionQueue env [BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictCreateAll), BackupZipAct StartBackupRestore] stOpen
             wsNetStop <- expectWorkspace stNetStop
-            case wsNetStop.backupZip.restoreReport of
+            case wsNetStop.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.stoppedOffline `shouldBe` True
                     rep.failedCount `shouldBe` 1
@@ -1062,31 +1069,33 @@ spec = do
             let stRestoring :: ClientState
                 stRestoring = withWs
                     (\ ws -> ws
-                        { backupZip = ws.backupZip
+                        { transfer = ws.transfer
+                            { backupZip = ws.transfer.backupZip
                             { isRestoring       = True
                             , restoreSeq        = mkReqSeq 10
                             , restoreProgress   = Just (0, 2)
                             , restoreLiveCounts = (0, 0, 1)
                             , restoreFirstError = Just "earlier non-fatal error"
                             }
+                            }
                         })
                     stOpen
             shouldGuardUnload stRestoring `shouldBe` True
             (stNoZipDuringRestore, _) <- runUpdateStep env (BackupZipAct RequestZipExport) stRestoring
             wsNoZipDuringRestore <- expectWorkspace stNoZipDuringRestore
-            wsNoZipDuringRestore.backupZip.isZipExporting `shouldBe` False
+            wsNoZipDuringRestore.transfer.backupZip.isZipExporting `shouldBe` False
 
             let stZipping :: ClientState
-                stZipping = withWs (\ ws -> ws { backupZip = ws.backupZip { isZipExporting = True, zipExportSeq = mkReqSeq 4 } }) stOpen
+                stZipping = withWs (\ ws -> ws { transfer = ws.transfer { backupZip = ws.transfer.backupZip { isZipExporting = True, zipExportSeq = mkReqSeq 4 } } }) stOpen
             (stNoRestoreDuringZip, _) <- runUpdateStep env (BackupZipAct StartBackupRestore) stZipping
             wsNoRestoreDuringZip <- expectWorkspace stNoRestoreDuringZip
-            wsNoRestoreDuringZip.backupZip.isRestoring `shouldBe` False
+            wsNoRestoreDuringZip.transfer.backupZip.isRestoring `shouldBe` False
 
             -- 7. Online CancelBackupRestore preserves restoreFirstError and reconciles a post-cancel in-flight creation
             writeIORef postModeRef "ok"
             (stCancelled, _) <- runActionQueue env [BackupZipAct CancelBackupRestore] stRestoring
             wsCancelled <- expectWorkspace stCancelled
-            case wsCancelled.backupZip.restoreReport of
+            case wsCancelled.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.wasCancelled `shouldBe` True
                     rep.firstError `shouldBe` Just "earlier non-fatal error"
@@ -1097,22 +1106,22 @@ spec = do
                 [BackupZipAct (RestoreItemCompleted stCancelled.device.authSessionSeq (mkReqSeq 10) (Right doc2New))]
                 stCancelled
             wsReconciled <- expectWorkspace stReconciled
-            case wsReconciled.backupZip.restoreReport of
+            case wsReconciled.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.createdCount `shouldBe` 1
                     rep.remainingCount `shouldBe` 0
                 Nothing -> expectationFailure "Expected reconciled cancel report"
-            any (\ sm -> sm.id == doc2New.id) (fromMaybe [] wsReconciled.backupZip.existingSummaries) `shouldBe` True
+            any (\ sm -> sm.id == doc2New.id) (fromMaybe [] wsReconciled.transfer.backupZip.existingSummaries) `shouldBe` True
 
             -- 8. Online ZIP export cache-hit overlays updated summary.isPinned and rejects foreign ownerId
             writeIORef zipEntriesRef []
             let stWithStalePinCache :: ClientState
                 stWithStalePinCache = withWs
-                    (\ ws -> ws { cachedDocLru = lruCacheSingleton doc1Work.id (CachedDocument uid doc1Work sampleUtcTime) })
+                    (\ ws -> ws { cache = ws.cache { cachedDocLru = lruCacheSingleton doc1Work.id (CachedDocument uid doc1Work sampleUtcTime) } })
                     stOpen
             (stPinZipDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] stWithStalePinCache
             wsPinZipDone <- expectWorkspace stPinZipDone
-            wsPinZipDone.backupZip.isZipExporting `shouldBe` False
+            wsPinZipDone.transfer.backupZip.isZipExporting `shouldBe` False
             pinEntries <- readIORef zipEntriesRef
             case pinEntries of
                 [singleEntry] -> singleEntry.content `shouldSatisfy` Txt.isInfixOf "is_pinned: true\n"
@@ -1122,7 +1131,7 @@ spec = do
             writeIORef zipEntriesRef []
             let stForeignCache :: ClientState
                 stForeignCache = withWs
-                    (\ ws -> ws { cachedDocLru = lruCacheSingleton doc1Work.id (CachedDocument otherUid (withDocBody (DocumentBody "SECRET_BOB_BODY") doc1Work) sampleUtcTime) })
+                    (\ ws -> ws { cache = ws.cache { cachedDocLru = lruCacheSingleton doc1Work.id (CachedDocument otherUid (withDocBody (DocumentBody "SECRET_BOB_BODY") doc1Work) sampleUtcTime) } })
                     stOpen
             (_stForeignZip, _) <- runActionQueue env [BackupZipAct RequestZipExport] stForeignCache
             foreignEntries <- readIORef zipEntriesRef
@@ -1156,21 +1165,21 @@ spec = do
                 envOffBody = env { offlineStore = offlineMock }
                 stOffSearch :: ClientState
                 stOffSearch = withDev (\ d -> d { networkStatus = NetworkOffline })
-                    $ withWs (\ ws -> ws { filterState = defaultFilterState { searchInput = "特別キーワード", folderSelection = FolderSelectPath fpWork } })
+                    $ withWs (\ ws -> ws { list = ws.list { filterState = defaultFilterState { searchInput = "特別キーワード", folderSelection = FolderSelectPath fpWork } } })
                         stOpen
             (stOffBodyZip, _) <- runActionQueue envOffBody [BackupZipAct (SetZipExportScope ZipScopeCurrentFilter), BackupZipAct RequestZipExport] stOffSearch
             wsOffBodyZip <- expectWorkspace stOffBodyZip
-            wsOffBodyZip.backupZip.isZipExporting `shouldBe` False
+            wsOffBodyZip.transfer.backupZip.isZipExporting `shouldBe` False
             offBodyEntries <- readIORef zipEntriesRef
             map (.entryPath) offBodyEntries `shouldBe` ["仕事/タイトル不一致.md"]
 
             -- 10. Offline backup restore rolls back putCachedDocument via deleteCachedDocument when putPendingSave fails
             (stOffRollback, _) <- runActionQueue envOffBody [BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictCreateAll), BackupZipAct StartBackupRestore] stOffSearch
             wsOffRollback <- expectWorkspace stOffRollback
-            wsOffRollback.backupZip.isRestoring `shouldBe` False
+            wsOffRollback.transfer.backupZip.isRestoring `shouldBe` False
             rolledBack <- readIORef deletedCachedRef
             length rolledBack `shouldBe` 1
-            case wsOffRollback.backupZip.restoreReport of
+            case wsOffRollback.transfer.backupZip.restoreReport of
                 Just rep -> do
                     rep.createdCount `shouldBe` 0
                     rep.failedCount `shouldBe` 1
@@ -1503,7 +1512,7 @@ spec = do
 
             (stPicked, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal, BackupZipAct RequestPickBackupJsonFile] authBase
             wsPicked <- expectWorkspace stPicked
-            wsPicked.backupZip.parsedZipArchive `shouldSatisfy` isJust
+            wsPicked.transfer.backupZip.parsedZipArchive `shouldSatisfy` isJust
             let modalHtml :: Text
                 modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPicked (viewClient jaMessages stPicked)))
             modalHtml `shouldSatisfy` Txt.isInfixOf "archive.zip"
@@ -1511,7 +1520,7 @@ spec = do
 
             (stRestored, _) <- runActionQueue env [BackupZipAct (SetBackupRestoreConflictPolicy BackupConflictSkipDuplicate), BackupZipAct StartBackupRestore] stPicked
             wsRestored <- expectWorkspace stRestored
-            case wsRestored.backupZip.restoreReport of
+            case wsRestored.transfer.backupZip.restoreReport of
                 Nothing -> expectationFailure "expected ZIP restore report"
                 Just rep -> do
                     rep.createdCount `shouldBe` 1
@@ -1523,7 +1532,7 @@ spec = do
 
             (stCleared, _) <- runActionQueue env [BackupZipAct ClearBackupRestoreFile] stRestored
             wsCleared <- expectWorkspace stCleared
-            wsCleared.backupZip.parsedZipArchive `shouldBe` Nothing
+            wsCleared.transfer.backupZip.parsedZipArchive `shouldBe` Nothing
             abortedZip <- readIORef abortedZipRef
             abortedZip `shouldBe` [mkJsHandle 42]
 
@@ -1531,27 +1540,29 @@ spec = do
             let stOfflineZip :: ClientState
                 stOfflineZip = withDev (\ d -> d { networkStatus = NetworkOffline })
                     $ withWs (\ ws -> ws
-                        { activeModal = Just ModalBackupZip
-                        , backupZip   = ws.backupZip
+                        { ui       = ws.ui { activeModal = Just ModalBackupZip }
+                        , transfer = ws.transfer
+                            { backupZip = ws.transfer.backupZip
                             { selectedFileName = Just "offline.zip"
                             , parsedZipArchive = Just (buildParsedZipArchive (mkJsHandle 42) 2 [ZipScanEntry 2 "小説/第1章.md" (Just "---\ntitle: \"序章\"\nfolder: \"小説/本編\"\ntags:\n  - \"草案\"\nis_pinned: true\n---\n") 120 Nothing] [])
+                            }
                             }
                         })
                         authBase
             (stOfflineDone, _) <- runActionQueue env [BackupZipAct StartBackupRestore] stOfflineZip
             wsOfflineDone <- expectWorkspace stOfflineDone
-            case wsOfflineDone.backupZip.restoreReport of
+            case wsOfflineDone.transfer.backupZip.restoreReport of
                 Nothing -> expectationFailure "expected offline ZIP restore report"
                 Just rep -> do
                     rep.createdCount `shouldBe` 1
                     rep.failedCount `shouldBe` 0
-            Map.size wsOfflineDone.pendingSaves `shouldBe` 1
-            lruSize wsOfflineDone.cachedDocLru `shouldBe` 1
+            Map.size wsOfflineDone.sync.pendingSaves `shouldBe` 1
+            lruSize wsOfflineDone.cache.cachedDocLru `shouldBe` 1
 
             -- Mutual exclusion: backup drop & StartBackupRestore are blocked while isImportingDocument == True
             writeIORef abortedZipRef []
             let stImportingNow :: ClientState
-                stImportingNow = withWs (\ ws -> ws { isImportingDocument = True }) authBase
+                stImportingNow = withWs (\ ws -> ws { list = ws.list { isImportingDocument = True } }) authBase
             (stBlockedDrop, _) <- runActionQueue env
                 [ BackupZipAct (FileDropped (FileDropBackupOrZip (BackupPickZip "blocked.zip" (mkJsHandle 99) 1 scanEntries []))) ]
                 stImportingNow
@@ -1645,7 +1656,7 @@ spec = do
                     $ withEditorDocAndDraft existingDoc (withDraftBody (DocumentBody "unsaved edit") (draftFromDocument existingDoc)) authBase
             (stWithFm, _) <- runActionQueue env [BackupZipAct ToggleImportParseFrontmatter] stDirty
             wsWithFm <- expectWorkspace stWithFm
-            wsWithFm.importParseFrontmatter `shouldBe` True
+            wsWithFm.transfer.importParseFrontmatter `shouldBe` True
             (stPendingDrop, _) <- runActionQueue env [BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 7) ["first.md", "second.txt", "third.md"]) ["skip.png"]))] stWithFm
             pendingNavigationMaybe stPendingDrop `shouldBe` Just (NavDropImport (FilePickSession (mkJsHandle 7) ["first.md", "second.txt", "third.md"]) ["skip.png"])
             (stCancelledDrop, _) <- runActionQueue env [DocumentsAct CancelPendingNavigation] stPendingDrop
@@ -1677,7 +1688,7 @@ spec = do
                 ]
                 stDirty
             wsAfterSaveAndDrop <- expectWorkspace stAfterSaveAndDrop
-            wsAfterSaveAndDrop.isImportingDocument `shouldBe` False
+            wsAfterSaveAndDrop.list.isImportingDocument `shouldBe` False
             stAfterSaveAndDrop.device.lastError `shouldBe` Nothing
             postedAfterSaveDrop <- readIORef postedReqsRef
             length postedAfterSaveDrop `shouldBe` 2
@@ -1694,7 +1705,7 @@ spec = do
                 ]
                 stDirty
             wsAfterDiscardDrop <- expectWorkspace stAfterDiscardDrop
-            wsAfterDiscardDrop.isImportingDocument `shouldBe` False
+            wsAfterDiscardDrop.list.isImportingDocument `shouldBe` False
             stAfterDiscardDrop.device.lastError `shouldBe` Nothing
             postedAfterDiscard <- readIORef postedReqsRef
             length postedAfterDiscard `shouldBe` 2
@@ -1707,9 +1718,9 @@ spec = do
                 [ BackupZipAct (FileDropped (FileDropTextPick (FilePickSession (mkJsHandle 17) ["saved-first.md", "saved-second.txt"]) [])) ]
                 stOfflineAuth
             wsOfflineMulti <- expectWorkspace stOfflineMulti
-            wsOfflineMulti.isImportingDocument `shouldBe` False
+            wsOfflineMulti.list.isImportingDocument `shouldBe` False
             stOfflineMulti.device.lastError `shouldBe` Nothing
-            Map.size wsOfflineMulti.pendingSaves `shouldBe` 2
+            Map.size wsOfflineMulti.sync.pendingSaves `shouldBe` 2
             abortedOfflineMulti <- readIORef abortedSessRef
             abortedOfflineMulti `shouldBe` [mkJsHandle 17]
 
@@ -1724,7 +1735,7 @@ spec = do
                 ]
                 authBase
             wsQuotaStopped <- expectWorkspace stQuotaStopped
-            wsQuotaStopped.isImportingDocument `shouldBe` False
+            wsQuotaStopped.list.isImportingDocument `shouldBe` False
             stQuotaStopped.device.lastError `shouldBe` Just jaMessages.backupZipUi.noticeMultiImportQuotaStopped
             reqs <- readIORef postedReqsRef
             length reqs `shouldBe` 1
@@ -1748,8 +1759,9 @@ spec = do
             let stMidImport :: ClientState
                 stMidImport = withWs
                     (\ ws -> ws
-                        { isImportingDocument = True
-                        , multiImport = MultiImportState
+                        { list     = ws.list { isImportingDocument = True }
+                        , transfer = ws.transfer
+                            { multiImport = MultiImportState
                             { multiImportSeq        = mkReqSeq 3
                             , multiImportHandle     = Just (mkJsHandle 88)
                             , multiImportProgress   = Just (1, 5)
@@ -1757,12 +1769,13 @@ spec = do
                             , multiImportLastDoc    = Just existingDoc
                             , multiImportErrorsRev  = []
                             }
+                            }
                         })
                     authBase
             (stAfterCancelMulti, _) <- runActionQueue env [BackupZipAct CancelMultiImport] stMidImport
             wsAfterCancelMulti <- expectWorkspace stAfterCancelMulti
-            wsAfterCancelMulti.isImportingDocument `shouldBe` False
-            wsAfterCancelMulti.multiImport.multiImportHandle `shouldBe` Nothing
+            wsAfterCancelMulti.list.isImportingDocument `shouldBe` False
+            wsAfterCancelMulti.transfer.multiImport.multiImportHandle `shouldBe` Nothing
             aborted3 <- readIORef abortedSessRef
             aborted3 `shouldBe` [mkJsHandle 88]
 
@@ -1815,8 +1828,8 @@ spec = do
             -- 1. Batch-fetch returns docA + truncates docC + skips missing docB -> follow-up batch fetches docC
             (stDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] authBase
             wsDone <- expectWorkspace stDone
-            wsDone.backupZip.isZipExporting `shouldBe` False
-            wsDone.backupZip.zipExportError `shouldBe` Nothing
+            wsDone.transfer.backupZip.isZipExporting `shouldBe` False
+            wsDone.transfer.backupZip.zipExportError `shouldBe` Nothing
             readIORef batchCallCountRef `shouldReturn` 2
             entries1 <- readIORef zipEntriesRef
             length entries1 `shouldBe` 2
@@ -1827,8 +1840,8 @@ spec = do
             writeIORef fallbackModeRef True
             (stFallback, _) <- runActionQueue env [BackupZipAct RequestZipExport] authBase
             wsFallback <- expectWorkspace stFallback
-            wsFallback.backupZip.isZipExporting `shouldBe` False
-            wsFallback.backupZip.zipExportError `shouldBe` Nothing
+            wsFallback.transfer.backupZip.isZipExporting `shouldBe` False
+            wsFallback.transfer.backupZip.zipExportError `shouldBe` Nothing
             readIORef batchCallCountRef `shouldReturn` 1
             entries2 <- readIORef zipEntriesRef
             length entries2 `shouldBe` 3
@@ -1840,7 +1853,7 @@ spec = do
             let offlineBase :: ClientState
                 offlineBase = withEditorDoc docA
                     $ withDev (\ d -> d { networkStatus = NetworkOffline })
-                    $ withWs (\ ws -> ws { documentSummaries = [toDocumentSummary docA] })
+                    $ withWs (\ ws -> ws { list = ws.list { documentSummaries = [toDocumentSummary docA] } })
                         (mkOfflineStateFor session.user)
                 cachedDocA :: CachedDocument
                 cachedDocA = CachedDocument session.user.id docA sampleUtcTime
@@ -1877,17 +1890,17 @@ spec = do
             -- 1. Offline bulk JSON export finishes under ModeOffline and clears activeBatchJob
             (stAfterBulk, _) <- runActionQueue env [BackupZipAct RequestBulkExport] offlineBase
             wsAfterBulk <- expectWorkspace stAfterBulk
-            wsAfterBulk.bulkExport.isBulkExporting `shouldBe` False
+            wsAfterBulk.transfer.bulkExport.isBulkExporting `shouldBe` False
             stAfterBulk.device.lastError `shouldBe` Nothing
-            wsAfterBulk.activeBatchJob `shouldBe` Nothing
+            wsAfterBulk.transfer.activeBatchJob `shouldBe` Nothing
             readIORef bulkAppendedRef `shouldReturn` 1
 
             -- 2. Offline ZIP export finishes under ModeOffline and clears activeBatchJob
             (stAfterZip, _) <- runActionQueue env [BackupZipAct RequestZipExport] offlineBase
             wsAfterZip <- expectWorkspace stAfterZip
-            wsAfterZip.backupZip.isZipExporting `shouldBe` False
-            wsAfterZip.backupZip.zipExportError `shouldBe` Nothing
-            wsAfterZip.activeBatchJob `shouldBe` Nothing
+            wsAfterZip.transfer.backupZip.isZipExporting `shouldBe` False
+            wsAfterZip.transfer.backupZip.zipExportError `shouldBe` Nothing
+            wsAfterZip.transfer.activeBatchJob `shouldBe` Nothing
             readIORef zipAppendedRef `shouldReturn` 1
 
         it "enforces mutual exclusion across shared activeBatchJob without clobbering in-flight jobs or leaking handles" $ do
@@ -1906,27 +1919,29 @@ spec = do
                 inFlightZipState :: ClientState
                 inFlightZipState = withWs
                     (\ ws -> ws
-                        { backupZip = ws.backupZip
+                        { transfer = ws.transfer
+                            { backupZip = ws.transfer.backupZip
                             { isZipExporting = True
                             , zipExportSeq   = mkReqSeq 9
+                            }
                             }
                         })
                     authBase
             -- Attempting to start bulk JSON export, trash empty, or multi-file import session while ZIP export is active is rejected
             (stAfterBulkAttempt, _) <- runUpdateStep env (BackupZipAct RequestBulkExport) inFlightZipState
             wsAfterBulkAttempt <- expectWorkspace stAfterBulkAttempt
-            wsAfterBulkAttempt.bulkExport.isBulkExporting `shouldBe` False
-            wsAfterBulkAttempt.backupZip.isZipExporting `shouldBe` True
+            wsAfterBulkAttempt.transfer.bulkExport.isBulkExporting `shouldBe` False
+            wsAfterBulkAttempt.transfer.backupZip.isZipExporting `shouldBe` True
 
             (stAfterTrashAttempt, _) <- runUpdateStep env (DocumentsAct ConfirmEmptyTrash) inFlightZipState
             wsAfterTrashAttempt <- expectWorkspace stAfterTrashAttempt
-            wsAfterTrashAttempt.bulkTrash.isBulkTrashMutating `shouldBe` False
-            wsAfterTrashAttempt.backupZip.isZipExporting `shouldBe` True
+            wsAfterTrashAttempt.transfer.bulkTrash.isBulkTrashMutating `shouldBe` False
+            wsAfterTrashAttempt.transfer.backupZip.isZipExporting `shouldBe` True
 
             (stAfterSessionAttempt, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked (FilePickSession (mkJsHandle 99) ["a.md"]))) inFlightZipState
             wsAfterSessionAttempt <- expectWorkspace stAfterSessionAttempt
-            wsAfterSessionAttempt.isImportingDocument `shouldBe` False
-            wsAfterSessionAttempt.backupZip.isZipExporting `shouldBe` True
+            wsAfterSessionAttempt.list.isImportingDocument `shouldBe` False
+            wsAfterSessionAttempt.transfer.backupZip.isZipExporting `shouldBe` True
             readIORef abortedImportRef `shouldReturn` [mkJsHandle 99]
 
             -- Single-file / multi-file FilePickSelected & DropImportConfirmed also obey hasActiveBatchJob and clear pendingImportDiscardDocId
@@ -1934,17 +1949,17 @@ spec = do
             let sampleImported :: ImportedFile
                 sampleImported = ImportedFile { fileName = "note.md", content = "# hello" }
                 inFlightWithDiscard :: ClientState
-                inFlightWithDiscard = withWs (\ ws -> ws { pendingImportDiscardDocId = Just docDummy.id }) inFlightZipState
+                inFlightWithDiscard = withWs (\ ws -> ws { ui = ws.ui { pendingImportDiscardDocId = Just docDummy.id } }) inFlightZipState
             (stAfterSingleAttempt, _) <- runUpdateStep env (BackupZipAct (ImportFilePicked (FilePickSelected sampleImported))) inFlightWithDiscard
             wsAfterSingleAttempt <- expectWorkspace stAfterSingleAttempt
-            wsAfterSingleAttempt.isImportingDocument `shouldBe` False
-            wsAfterSingleAttempt.backupZip.isZipExporting `shouldBe` True
-            wsAfterSingleAttempt.pendingImportDiscardDocId `shouldBe` Nothing
+            wsAfterSingleAttempt.list.isImportingDocument `shouldBe` False
+            wsAfterSingleAttempt.transfer.backupZip.isZipExporting `shouldBe` True
+            wsAfterSingleAttempt.ui.pendingImportDiscardDocId `shouldBe` Nothing
             (stAfterMultiDropAttempt, _) <- runUpdateStep env (BackupZipAct (DropImportConfirmed (FilePickSelectedMany [sampleImported] []) [])) inFlightWithDiscard
             wsAfterMultiDropAttempt <- expectWorkspace stAfterMultiDropAttempt
-            wsAfterMultiDropAttempt.isImportingDocument `shouldBe` False
-            wsAfterMultiDropAttempt.backupZip.isZipExporting `shouldBe` True
-            wsAfterMultiDropAttempt.pendingImportDiscardDocId `shouldBe` Nothing
+            wsAfterMultiDropAttempt.list.isImportingDocument `shouldBe` False
+            wsAfterMultiDropAttempt.transfer.backupZip.isZipExporting `shouldBe` True
+            wsAfterMultiDropAttempt.ui.pendingImportDiscardDocId `shouldBe` Nothing
 
         it "paginates multi-page next_cursor (without offset=) across all 4 BackupExport paginators (bulk JSON docs/revisions, ZIP docs, and restore existing scan)" $ do
             authBase <- mkAuthenticatedState
@@ -2061,11 +2076,11 @@ spec = do
             parsedSampleBundle <- expectRight (parseBackupBundleJson (buildBulkExportSpec sampleUtcTime [doc1]).content)
             let stWithBundle :: ClientState
                 stWithBundle = withWs
-                    (\ ws -> ws { backupZip = ws.backupZip { parsedBundle = Just parsedSampleBundle } })
+                    (\ ws -> ws { transfer = ws.transfer { backupZip = ws.transfer.backupZip { parsedBundle = Just parsedSampleBundle } } })
                     authBase
             (stModal, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stWithBundle
             wsModal <- expectWorkspace stModal
-            fmap (map (.id)) wsModal.backupZip.existingSummaries `shouldBe` Just [doc1.id, doc2.id]
+            fmap (map (.id)) wsModal.transfer.backupZip.existingSummaries `shouldBe` Just [doc1.id, doc2.id]
             restoreUrls <- readIORef seenUrlsRef
             restoreUrls `shouldBe`
                 [ "/api/documents?limit=100"
@@ -2077,7 +2092,7 @@ spec = do
             writeIORef seenUrlsRef []
             (stBulkDone, _) <- runActionQueue env [BackupZipAct ToggleBackupIncludeRevisions, BackupZipAct RequestBulkExport] stModal
             wsBulkDone <- expectWorkspace stBulkDone
-            wsBulkDone.bulkExport.isBulkExporting `shouldBe` False
+            wsBulkDone.transfer.bulkExport.isBulkExporting `shouldBe` False
             stBulkDone.device.lastError `shouldBe` Nothing
             bulkUrls <- readIORef seenUrlsRef
             filter ("/api/documents?" `Txt.isPrefixOf`) bulkUrls `shouldBe`
@@ -2095,8 +2110,8 @@ spec = do
             writeIORef seenUrlsRef []
             (stZipDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] stModal
             wsZipDone <- expectWorkspace stZipDone
-            wsZipDone.backupZip.isZipExporting `shouldBe` False
-            wsZipDone.backupZip.zipExportError `shouldBe` Nothing
+            wsZipDone.transfer.backupZip.isZipExporting `shouldBe` False
+            wsZipDone.transfer.backupZip.zipExportError `shouldBe` Nothing
             zipUrls <- readIORef seenUrlsRef
             filter ("/api/documents?" `Txt.isPrefixOf`) zipUrls `shouldBe`
                 [ "/api/documents?limit=100"

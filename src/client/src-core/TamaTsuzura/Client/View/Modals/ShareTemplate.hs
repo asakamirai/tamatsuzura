@@ -43,6 +43,11 @@ import           TamaTsuzura.Client.State
     , RoutingState(..)
     , ShareExpiryPreset(..)
     , TemplateModalState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , currentAuthSession
     )
@@ -80,7 +85,7 @@ viewTemplateModal msgs state ws =
         tui = msgs.templateUi
 
         tm :: TemplateModalState
-        tm = ws.templateModal
+        tm = ws.tools.templateModal
 
         isOffline :: Bool
         isOffline = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
@@ -91,17 +96,17 @@ viewTemplateModal msgs state ws =
         isDocBusy :: Bool
         isDocBusy =
             isSwrPending state
-                || ws.isCreatingDocument
-                || ws.isImportingDocument
-                || isJust ws.duplicatingDocId
-                || ws.bulkOrganize.isMutating
-                || ws.bulkTrash.isBulkTrashMutating
+                || ws.list.isCreatingDocument
+                || ws.list.isImportingDocument
+                || isJust ws.organize.duplicatingDocId
+                || ws.organize.bulkOrganize.isMutating
+                || ws.transfer.bulkTrash.isBulkTrashMutating
                 || isMutatingTpl
 
         countLabel :: Text
         countLabel =
             tui.countPrefix
-                <> Txt.pack (show (length ws.templates))
+                <> Txt.pack (show (length ws.tools.templates))
                 <> " / "
                 <> Txt.pack (show maxTemplatesPerUser)
 
@@ -284,11 +289,11 @@ viewTemplateModal msgs state ws =
                     ]
                 , H.p_ [ HP.class_ "tt-template-var-hint" ] [ text (ms tui.variableHint) ]
                 ]
-            , if tm.loading && null ws.templates
+            , if tm.loading && null ws.tools.templates
                 then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.loadingLabel) ]
-                else if null ws.templates
+                else if null ws.tools.templates
                     then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.emptyListHint) ]
-                    else H.ul_ [ HP.class_ "tt-template-list" ] (map renderTemplateCard ws.templates)
+                    else H.ul_ [ HP.class_ "tt-template-list" ] (map renderTemplateCard ws.tools.templates)
             , H.div_ [ HP.class_ "tt-template-form-section" ]
                 [ H.div_ [ HP.class_ "tt-template-form-header" ]
                     [ H.h3_ [ HP.class_ "tt-template-form-heading" ] [ text (ms formHeading) ]
@@ -296,7 +301,7 @@ viewTemplateModal msgs state ws =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-template-fill-current-btn"
                           , HE.onClick (TemplateAct TemplateFillFromCurrentDoc)
-                          ] <> disabledAttr (isNothing ws.activeEditor || isOffline || isMutatingTpl)
+                          ] <> disabledAttr (isNothing ws.editor.activeEditor || isOffline || isMutatingTpl)
                         )
                         [ text (ms tui.actionFillFromCurrentDoc) ]
                     ]

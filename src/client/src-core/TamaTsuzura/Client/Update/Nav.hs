@@ -135,6 +135,17 @@ import           TamaTsuzura.Client.State
     ( ClientEnv(..)
     , ConnectionStatus(..)
     , DeviceState(..)
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsCursorState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , authModeSession
@@ -270,13 +281,13 @@ bootstrapAuthenticatedWorkspace env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
         unless (st.device.routing.initialRoutePending
-                || ws.workspaceLoad.bootAuthScrubPending
-                || ws.workspaceLoad.workspaceBootstrapped) $ do
+                || ws.account.workspaceLoad.bootAuthScrubPending
+                || ws.account.workspaceLoad.workspaceBootstrapped) $ do
             let mTargetDoc :: Maybe DocumentId
                 mTargetDoc = resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
                 ( d { pwaRestoreDocId = Nothing }
-                , w { workspaceLoad = w.workspaceLoad { workspaceBootstrapped = True } }
+                , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
             case mTargetDoc of
                 Just targetId -> loadDocumentFirstWorkspace env targetId
@@ -288,13 +299,13 @@ bootstrapOfflineWorkspace env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
         unless (st.device.routing.initialRoutePending
-                || ws.workspaceLoad.bootAuthScrubPending
-                || ws.workspaceLoad.workspaceBootstrapped) $ do
+                || ws.account.workspaceLoad.bootAuthScrubPending
+                || ws.account.workspaceLoad.workspaceBootstrapped) $ do
             let mTargetDoc :: Maybe DocumentId
                 mTargetDoc = resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
                 ( d { pwaRestoreDocId = Nothing }
-                , w { workspaceLoad = w.workspaceLoad { workspaceBootstrapped = True } }
+                , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
             case mTargetDoc of
                 Just targetId -> loadDocumentFirstWorkspace env targetId
@@ -322,7 +333,7 @@ loadDocumentFirstWorkspace env docId = do
             authSeq = st.device.authSessionSeq
 
             mutSeq :: ReqSeq UserPrefsMutationTag
-            mutSeq = ws.prefsSync.userPrefsMutationSeq
+            mutSeq = ws.account.prefsSync.userPrefsMutationSeq
 
             shouldFetchRemote :: Bool
             shouldFetchRemote =
@@ -339,18 +350,21 @@ loadDocumentFirstWorkspace env docId = do
                 , lastError = Nothing
                 }
             , w
-                { openingDocumentId  = Just docId
-                , autoOpeningDraftId = Nothing
-                , mobilePane         = PaneEditor
-                , prefsSync          =
-                    if w.prefsSync.prefsLocalLoaded
-                        then w.prefsSync
-                        else w.prefsSync { prefsLocalLoading = True }
-                , workspaceLoad      = w.workspaceLoad
+                { editor  = w.editor
+                    { openingDocumentId  = Just docId
+                    , autoOpeningDraftId = Nothing
+                    , mobilePane         = PaneEditor
+                    }
+                , account = w.account
+                    { prefsSync     = if w.account.prefsSync.prefsLocalLoaded
+                        then w.account.prefsSync
+                        else w.account.prefsSync { prefsLocalLoading = True }
+                    , workspaceLoad = w.account.workspaceLoad
                     { workspaceBootstrapped = True
                     , isDocumentFirstBoot   = True
                     , pendingDocBootstrapId = Just docId
                     , deferredDocLoadResp   = Nothing
+                    }
                     }
                 }
             )
@@ -377,16 +391,18 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                 uid = authModeUserId mode
 
                 mDeferred :: Maybe (SessionSeq, DocumentId, Either ApiClientError Document)
-                mDeferred = case wsBefore.workspaceLoad.deferredDocLoadResp of
+                mDeferred = case wsBefore.account.workspaceLoad.deferredDocLoadResp of
                     Just item@(bSeq, bDocId, _) | bSeq == seqNo && bDocId == docId -> Just item
                     _                                                              -> Nothing
             modifyWorkspaceM $ \ w -> w
-                { workspaceLoad = w.workspaceLoad
+                { account = w.account
+                    { workspaceLoad = w.account.workspaceLoad
                     { pendingDocBootstrapId =
-                        if w.workspaceLoad.pendingDocBootstrapId == Just docId
+                        if w.account.workspaceLoad.pendingDocBootstrapId == Just docId
                             then Nothing
-                            else w.workspaceLoad.pendingDocBootstrapId
+                            else w.account.workspaceLoad.pendingDocBootstrapId
                     , deferredDocLoadResp   = Nothing
+                    }
                     }
                 }
             case eBoot of
@@ -401,9 +417,9 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                     || isLocalDocumentId docId
                                     || isNothing (authModeSession modeMid)
                         case mDeferred of
-                            Just (bSeq, bDocId, bResp) | wsMid.openingDocumentId == Just docId ->
+                            Just (bSeq, bDocId, bResp) | wsMid.editor.openingDocumentId == Just docId ->
                                 io (pure (DocumentsAct (DocumentLoaded bSeq bDocId bResp)))
-                            _ | isLocalOnly && wsMid.openingDocumentId == Just docId && isNothing wsMid.activeEditor -> do
+                            _ | isLocalOnly && wsMid.editor.openingDocumentId == Just docId && isNothing wsMid.editor.activeEditor -> do
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d
                                         { routing = d.routing
@@ -413,9 +429,11 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                         , lastError = Just (env.messages.errOfflinePersistPrefix <> " (" <> dbErr <> ")")
                                         }
                                     , w
-                                        { openingDocumentId  = Nothing
-                                        , autoOpeningDraftId = Nothing
-                                        , mobilePane         = PaneList
+                                        { editor = w.editor
+                                            { openingDocumentId  = Nothing
+                                            , autoOpeningDraftId = Nothing
+                                            , mobilePane         = PaneList
+                                            }
                                         }
                                     )
                                 reconcileFailedDeepLinkRoute env
@@ -454,42 +472,44 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                         let withCached :: ClientState
                             withCached = case mCached of
                                 Just c -> modifyWorkspace
-                                    (\ w -> w { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) w.cachedDocSummaries })
+                                    (\ w -> w { cache = w.cache { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) w.cache.cachedDocSummaries } })
                                     (insertCachedDocWithLru c s)
                                 Nothing -> s
                         in  modifyWorkspace
                                 (\ w ->
                                     let nextDrafts :: Map DocumentId StoredDraft
                                         nextDrafts = case mDraft of
-                                            Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd w.storedDrafts
-                                            Nothing -> w.storedDrafts
+                                            Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd w.drafts.storedDrafts
+                                            Nothing -> w.drafts.storedDrafts
 
                                         nextPending :: Map DocumentId PendingSyncSave
                                         nextPending = case mPending of
-                                            Just ps -> mergeLoadedPendingSaves w.pendingSaves (Map.singleton ps.docId ps)
-                                            Nothing -> w.pendingSaves
+                                            Just ps -> mergeLoadedPendingSaves w.sync.pendingSaves (Map.singleton ps.docId ps)
+                                            Nothing -> w.sync.pendingSaves
 
                                         nextConflicts :: Map DocumentId SyncConflict
                                         nextConflicts = case mConflict of
-                                            Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc w.syncConflicts
-                                            Nothing -> w.syncConflicts
+                                            Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc w.sync.syncConflicts
+                                            Nothing -> w.sync.syncConflicts
 
                                         nextCursors :: Map DocumentId DocumentCursorPosition
                                         nextCursors = case mCursor of
-                                            Just cp -> mergeLoadedCursorPositions w.dirtyCursorDocIds w.cursorPositions (Map.singleton cp.docId cp)
-                                            Nothing -> w.cursorPositions
+                                            Just cp -> mergeLoadedCursorPositions w.cursorState.dirtyCursorDocIds w.cursorState.cursorPositions (Map.singleton cp.docId cp)
+                                            Nothing -> w.cursorState.cursorPositions
 
                                         nextViewModes :: Map DocumentId EditorViewMode
                                         nextViewModes = case mViewMode of
-                                            Just vm -> mergeLoadedDocViewModes w.docViewModes (Map.singleton vm.docId vm.viewMode)
-                                            Nothing -> w.docViewModes
+                                            Just vm -> mergeLoadedDocViewModes w.cache.docViewModes (Map.singleton vm.docId vm.viewMode)
+                                            Nothing -> w.cache.docViewModes
                                     in  w
-                                            { storedDrafts    = nextDrafts
-                                            , pendingSaves    = nextPending
-                                            , syncConflicts   = nextConflicts
-                                            , cursorPositions = nextCursors
-                                            , docViewModes    = nextViewModes
+                                        { drafts  = w.drafts { storedDrafts = nextDrafts }
+                                        , cache   = w.cache { docViewModes = nextViewModes }
+                                        , sync    = w.sync
+                                            { pendingSaves  = nextPending
+                                            , syncConflicts = nextConflicts
                                             }
+                                        , cursorState = w.cursorState { cursorPositions = nextCursors }
+                                        }
                                 )
                                 withCached
                     io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs))))
@@ -499,7 +519,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                     stMid <- get
                     for_ (workspaceWithMode stMid) $ \ (modeMid, wsMid) -> do
                         let mEffectivePending :: Maybe PendingSyncSave
-                            mEffectivePending = Map.lookup docId wsMid.pendingSaves
+                            mEffectivePending = Map.lookup docId wsMid.sync.pendingSaves
 
                             preferLocal :: Bool
                             preferLocal =
@@ -507,7 +527,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                     || isLocalDocumentId docId
                                     || isNothing (authModeSession modeMid)
                                     || isJust mEffectivePending
-                        when (wsMid.openingDocumentId == Just docId) $
+                        when (wsMid.editor.openingDocumentId == Just docId) $
                             case mDeferred of
                                 Just (bSeq, bDocId, bResp) ->
                                     io (pure (DocumentsAct (DocumentLoaded bSeq bDocId bResp)))
@@ -519,7 +539,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
 
                                                 shouldCleanRedundant :: Bool
                                                 shouldCleanRedundant =
-                                                    reconcileDocumentWithDraft effectiveDoc (Map.lookup docId wsMid.storedDrafts) == RedundantLocalDraft
+                                                    reconcileDocumentWithDraft effectiveDoc (Map.lookup docId wsMid.drafts.storedDrafts) == RedundantLocalDraft
 
                                                 mHistoryMode :: Maybe HistoryMode
                                                 mHistoryMode = stMid.device.routing.openingHistoryMode
@@ -538,7 +558,7 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
 
                                                 shouldCleanRedundant :: Bool
                                                 shouldCleanRedundant =
-                                                    reconcileDocumentWithDraft fallbackDoc (Map.lookup docId wsMid.storedDrafts) == RedundantLocalDraft
+                                                    reconcileDocumentWithDraft fallbackDoc (Map.lookup docId wsMid.drafts.storedDrafts) == RedundantLocalDraft
 
                                                 mHistoryMode :: Maybe HistoryMode
                                                 mHistoryMode = stMid.device.routing.openingHistoryMode
@@ -562,10 +582,12 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                                     , lastError = Just env.messages.errDeepLinkOfflineUnavailable
                                                     }
                                                 , w
-                                                    { openingDocumentId  = Nothing
-                                                    , autoOpeningDraftId = Nothing
-                                                    , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
-                                                    , mobilePane         = PaneList
+                                                    { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                                    , editor   = w.editor
+                                                        { openingDocumentId  = Nothing
+                                                        , autoOpeningDraftId = Nothing
+                                                        , mobilePane         = PaneList
+                                                        }
                                                     }
                                                 )
                                             reconcileFailedDeepLinkRoute env
@@ -579,32 +601,33 @@ handlePostOpenIdleHydrationFired :: ClientEnv -> SessionSeq -> Effect () () Clie
 handlePostOpenIdleHydrationFired env seqNo = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (seqNo == st.device.authSessionSeq && not ws.isLoggingOut) $ do
+        when (seqNo == st.device.authSessionSeq && not ws.ui.isLoggingOut) $ do
             let uid :: UserId
                 uid = authModeUserId mode
-            when (isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline && not ws.workspaceLoad.serverPrefsSyncRequested) $ do
+            when (isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline && not ws.account.workspaceLoad.serverPrefsSyncRequested) $ do
                 let shouldPullPrefs :: Bool
-                    shouldPullPrefs = not ws.prefsSync.prefsPushInFlight && not ws.prefsSync.prefsServerLoaded
+                    shouldPullPrefs = not ws.account.prefsSync.prefsPushInFlight && not ws.account.prefsSync.prefsServerLoaded
                 modifyWorkspaceM $ \ w -> w
-                    { workspaceLoad = w.workspaceLoad { serverPrefsSyncRequested = True }
-                    , prefsSync     =
-                        if shouldPullPrefs
-                            then w.prefsSync { prefsSyncStatus = PrefsSyncSyncing }
-                            else w.prefsSync
+                    { account = w.account
+                        { workspaceLoad = w.account.workspaceLoad { serverPrefsSyncRequested = True }
+                        , prefsSync     = if shouldPullPrefs
+                            then w.account.prefsSync { prefsSyncStatus = PrefsSyncSyncing }
+                            else w.account.prefsSync
+                        }
                     }
                 when shouldPullPrefs $
                     withAuthedApi env $ \ api -> do
                         now <- env.getCurrentUtcTime
                         let sections = Set.fromList [BootstrapPreferences, BootstrapCursors]
-                        LifecycleAct . WorkspaceBootstrapLoaded seqNo ws.listRequestSeq ws.templateModal.requestSeq uid ws.filterState.status sections now
+                        LifecycleAct . WorkspaceBootstrapLoaded seqNo ws.list.listRequestSeq ws.tools.templateModal.requestSeq uid ws.list.filterState.status sections now
                             <$> fetchWorkspaceBootstrap api sections Nothing Nothing
                 unless shouldPullPrefs $
                     withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
-            when (not ws.templateModal.serverLoaded && null ws.templates) $
+            when (not ws.tools.templateModal.serverLoaded && null ws.tools.templates) $
                 io (PrefsSyncAct . CachedTemplatesLoaded seqNo uid <$> env.offlineStore.loadCachedTemplates uid)
-            unless ws.quickPalette.localRecentLoaded $
+            unless ws.tools.quickPalette.localRecentLoaded $
                 io (PrefsSyncAct . RecentDocIdsLoaded seqNo uid <$> env.offlineStore.loadRecentDocIds uid)
-            when (not ws.workspaceLoad.fullOfflineStoreLoaded && not ws.workspaceLoad.fullOfflineStoreLoading) $
+            when (not ws.account.workspaceLoad.fullOfflineStoreLoaded && not ws.account.workspaceLoad.fullOfflineStoreLoading) $
                 io (LifecycleAct . BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
 
 -- | 'BackgroundProtectedDataChecked' アクションを処理する: アイドル時の軽量保護データ件数確認結果。
@@ -618,7 +641,7 @@ handleBackgroundProtectedDataChecked ::
 handleBackgroundProtectedDataChecked env seqNo eSummary = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (seqNo == st.device.authSessionSeq && not ws.isLoggingOut) $
+        when (seqNo == st.device.authSessionSeq && not ws.ui.isLoggingOut) $
             case eSummary of
                 Right summary | hasAnyProtectedLocalCount summary ->
                     ensureFullOfflineStoreLoaded env
@@ -637,16 +660,20 @@ loadOfflineWorkspace env = do
             authSeq :: SessionSeq
             authSeq = st.device.authSessionSeq
         modifyWorkspaceM $ \ w -> w
-            { offlineStoreLoading    = True
-            , draftsLoading          = True
-            , cursorPositionsLoading = True
-            , docViewModesLoading    = True
-            , prefsSync              = w.prefsSync { prefsLocalLoading = True }
-            , workspaceLoad          = w.workspaceLoad
+            { drafts  = w.drafts { draftsLoading = True }
+            , cache   = w.cache
+                { offlineStoreLoading = True
+                , docViewModesLoading = True
+                }
+            , cursorState = w.cursorState { cursorPositionsLoading = True }
+            , account = w.account
+                { prefsSync     = w.account.prefsSync { prefsLocalLoading = True }
+                , workspaceLoad = w.account.workspaceLoad
                 { workspaceBootstrapped   = True
                 , listDataRequested       = True
                 , tagsFoldersRequested    = True
                 , fullOfflineStoreLoading = True
+                }
                 }
             }
         io $ do
@@ -656,7 +683,7 @@ loadOfflineWorkspace env = do
         io (OfflineSyncAct . DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
         io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
         io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-        io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+        io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.account.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
         io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
         io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
@@ -668,13 +695,13 @@ probeRemainingStoredDrafts env seqNo mExcludeId = do
             let otherDraftIds :: [DocumentId]
                 otherDraftIds =
                     [ sd.docId
-                    | sd <- Map.elems ws.storedDrafts
+                    | sd <- Map.elems ws.drafts.storedDrafts
                     , Just sd.docId /= mExcludeId
                     , selectedDocId stNow /= Just sd.docId
-                    , ws.openingDocumentId /= Just sd.docId
+                    , ws.editor.openingDocumentId /= Just sd.docId
                     , not (isLocalDocumentId sd.docId)
-                    , not (Map.member sd.docId ws.pendingSaves)
-                    , not (Map.member sd.docId ws.orphanedDrafts)
+                    , not (Map.member sd.docId ws.sync.pendingSaves)
+                    , not (Map.member sd.docId ws.drafts.orphanedDrafts)
                     ]
             in  for_ otherDraftIds $ \ otherId ->
                     withAuthedApi env (\ api -> OfflineSyncAct . StoredDraftProbed seqNo otherId <$> getDocument api otherId)
@@ -684,15 +711,17 @@ reconcileFailedDeepLinkRoute :: ClientEnv -> Effect () () ClientState ClientActi
 reconcileFailedDeepLinkRoute env = do
     stNow <- get
     modifyWorkspaceM $ \ w -> w
-        { workspaceLoad = w.workspaceLoad
+        { account = w.account
+            { workspaceLoad = w.account.workspaceLoad
             { pendingDocBootstrapId = Nothing
             , deferredDocLoadResp   = Nothing
+            }
             }
         }
     if isCurrentDocumentDirty stNow
         then syncBrowserUrl env HistoryReplace (currentAppRoute stNow)
         else do
-            when (isJust (workspaceMaybe stNow >>= (.activeEditor))) $ do
+            when (isJust (workspaceMaybe stNow >>= (.editor.activeEditor))) $ do
                 flushSelectedCursorPosition env
                 modify $ \ s ->
                     modifyWorkspaceWithDevice
@@ -704,10 +733,12 @@ reconcileFailedDeepLinkRoute env = do
                                     }
                                 }
                             , w
-                                { openingDocumentId  = Nothing
-                                , autoOpeningDraftId = Nothing
-                                , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
-                                , mobilePane         = PaneList
+                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                , editor   = w.editor
+                                    { openingDocumentId  = Nothing
+                                    , autoOpeningDraftId = Nothing
+                                    , mobilePane         = PaneList
+                                    }
                                 }
                             )
                         )
@@ -721,17 +752,19 @@ reconcileFailedDeepLinkRoute env = do
 openDocumentWithMode :: ClientEnv -> Maybe HistoryMode -> Bool -> DocumentId -> Effect () () ClientState ClientAction
 openDocumentWithMode env mHistoryMode isDeepLink docId = do
     modifyWorkspaceM $ \ w -> w
-        { workspaceLoad = w.workspaceLoad
+        { account = w.account
+            { workspaceLoad = w.account.workspaceLoad
             { pendingDocBootstrapId = Nothing
             , deferredDocLoadResp   = Nothing
+            }
             }
         }
     st <- get
     when (selectedDocId st /= Just docId) (flushSelectedCursorPosition env)
     for_ (workspaceMaybe st) $ \ ws -> do
-        when (ws.workspaceLoad.isDocumentFirstBoot
-                && not ws.workspaceLoad.fullOfflineStoreLoaded
-                && not ws.workspaceLoad.fullOfflineStoreLoading) $
+        when (ws.account.workspaceLoad.isDocumentFirstBoot
+                && not ws.account.workspaceLoad.fullOfflineStoreLoaded
+                && not ws.account.workspaceLoad.fullOfflineStoreLoading) $
             ensureFullOfflineStoreLoaded env
         stNow <- get
         for_ (workspaceWithMode stNow) $ \ (modeNow, wsNow) -> do
@@ -739,7 +772,7 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                 uid = authModeUserId modeNow
 
                 mPending :: Maybe PendingSyncSave
-                mPending = Map.lookup docId wsNow.pendingSaves
+                mPending = Map.lookup docId wsNow.sync.pendingSaves
 
                 preferLocal :: Bool
                 preferLocal =
@@ -747,7 +780,7 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                         || isLocalDocumentId docId
                         || isNothing (authModeSession modeNow)
                         || isJust mPending
-            case lruLookup docId wsNow.cachedDocLru of
+            case lruLookup docId wsNow.cache.cachedDocLru of
                 Just cached | preferLocal && cached.ownerId == uid -> do
                     let effectiveDoc :: Document
                         effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending
@@ -765,8 +798,10 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                                             }
                                         }
                                     , w
-                                        { openingDocumentId  = Just docId
-                                        , autoOpeningDraftId = Nothing
+                                        { editor = w.editor
+                                            { openingDocumentId  = Just docId
+                                            , autoOpeningDraftId = Nothing
+                                            }
                                         }
                                     )
                                 )
@@ -787,9 +822,11 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                             , lastError = Nothing
                             }
                         , w
-                            { openingDocumentId  = Just docId
-                            , autoOpeningDraftId = Nothing
-                            , mobilePane         = PaneEditor
+                            { editor = w.editor
+                                { openingDocumentId  = Just docId
+                                , autoOpeningDraftId = Nothing
+                                , mobilePane         = PaneEditor
+                                }
                             }
                         )
                     io (OfflineSyncAct . CachedDocumentLoaded stNow.device.authSessionSeq docId False Nothing <$> env.offlineStore.getCachedDocument uid docId)
@@ -803,9 +840,11 @@ openDocumentWithMode env mHistoryMode isDeepLink docId = do
                             , lastError = Nothing
                             }
                         , w
-                            { openingDocumentId  = Just docId
-                            , autoOpeningDraftId = Nothing
-                            , mobilePane         = PaneEditor
+                            { editor = w.editor
+                                { openingDocumentId  = Just docId
+                                , autoOpeningDraftId = Nothing
+                                , mobilePane         = PaneEditor
+                                }
                             }
                         )
                     withAuthedApi env (\ api -> DocumentsAct . DocumentLoaded st.device.authSessionSeq docId <$> getDocument api docId)
@@ -822,10 +861,10 @@ maybeOpenInitialDocument env seqNo = do
                     probeRemainingStoredDrafts env seqNo Nothing
                 else case stMid.device.routing.pendingDeepLinkDocId of
                     Just deepId
-                        | isNothing wsMid.activeEditor
-                            && isNothing wsMid.openingDocumentId
-                            && not wsMid.isCreatingDocument
-                            && not wsMid.isImportingDocument -> do
+                        | isNothing wsMid.editor.activeEditor
+                            && isNothing wsMid.editor.openingDocumentId
+                            && not wsMid.list.isCreatingDocument
+                            && not wsMid.list.isImportingDocument -> do
                             modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                             openDocumentWithMode env (Just HistoryReplace) True deepId
                             probeRemainingStoredDrafts env seqNo (Just deepId)
@@ -842,15 +881,15 @@ maybeAutoOpenLatestDraft env seqNo = do
             uid = authModeUserId modeMid
 
             mLatest :: Maybe StoredDraft
-            mLatest = latestStoredDraft (Map.elems wsMid.storedDrafts)
+            mLatest = latestStoredDraft (Map.elems wsMid.drafts.storedDrafts)
 
             canAutoOpen :: Bool
             canAutoOpen =
-                isNothing wsMid.activeEditor
-                    && isNothing wsMid.openingDocumentId
+                isNothing wsMid.editor.activeEditor
+                    && isNothing wsMid.editor.openingDocumentId
                     && isNothing stMid.device.routing.pendingDeepLinkDocId
-                    && not wsMid.isCreatingDocument
-                    && not wsMid.isImportingDocument
+                    && not wsMid.list.isCreatingDocument
+                    && not wsMid.list.isImportingDocument
         when canAutoOpen $
             for_ mLatest $ \ latest -> do
                 let useLocal :: Bool
@@ -858,12 +897,12 @@ maybeAutoOpenLatestDraft env seqNo = do
                         stMid.device.networkStatus == NetworkOffline
                             || isLocalDocumentId latest.docId
                             || isNothing (authModeSession modeMid)
-                            || Map.member latest.docId wsMid.pendingSaves
+                            || Map.member latest.docId wsMid.sync.pendingSaves
                 if useLocal
-                    then case lruLookup latest.docId wsMid.cachedDocLru of
+                    then case lruLookup latest.docId wsMid.cache.cachedDocLru of
                         Just cached | cached.ownerId == uid -> do
                             let effectiveDoc :: Document
-                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup latest.docId wsMid.pendingSaves)
+                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup latest.docId wsMid.sync.pendingSaves)
                             modify $ \ s ->
                                 applyDocumentLoaded env.messages latest.docId (Right effectiveDoc)
                                     $ modifyWorkspaceWithDevice
@@ -875,8 +914,10 @@ maybeAutoOpenLatestDraft env seqNo = do
                                                     }
                                                 }
                                             , w
-                                                { openingDocumentId  = Just latest.docId
-                                                , autoOpeningDraftId = Just latest.docId
+                                                { editor = w.editor
+                                                    { openingDocumentId  = Just latest.docId
+                                                    , autoOpeningDraftId = Just latest.docId
+                                                    }
                                                 }
                                             )
                                         )
@@ -884,7 +925,7 @@ maybeAutoOpenLatestDraft env seqNo = do
                             syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
                             syncEditorForOpen env False
                         _
-                            | Map.member latest.docId wsMid.cachedDocSummaries || Map.member latest.docId wsMid.pendingSaves -> do
+                            | Map.member latest.docId wsMid.cache.cachedDocSummaries || Map.member latest.docId wsMid.sync.pendingSaves -> do
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d
                                         { routing = d.routing
@@ -893,8 +934,10 @@ maybeAutoOpenLatestDraft env seqNo = do
                                             }
                                         }
                                     , w
-                                        { openingDocumentId  = Just latest.docId
-                                        , autoOpeningDraftId = Just latest.docId
+                                        { editor = w.editor
+                                            { openingDocumentId  = Just latest.docId
+                                            , autoOpeningDraftId = Just latest.docId
+                                            }
                                         }
                                     )
                                 io (OfflineSyncAct . CachedDocumentLoaded seqNo latest.docId True Nothing <$> env.offlineStore.getCachedDocument uid latest.docId)
@@ -908,9 +951,11 @@ maybeAutoOpenLatestDraft env seqNo = do
                                     }
                                 }
                             , w
-                                { openingDocumentId  = Just latest.docId
-                                , autoOpeningDraftId = Just latest.docId
-                                , mobilePane         = PaneEditor
+                                { editor = w.editor
+                                    { openingDocumentId  = Just latest.docId
+                                    , autoOpeningDraftId = Just latest.docId
+                                    , mobilePane         = PaneEditor
+                                    }
                                 }
                             )
                         withAuthedApi env (\ api -> DocumentsAct . DocumentLoaded seqNo latest.docId <$> getDocument api latest.docId)
@@ -921,10 +966,10 @@ maybeAutoOpenLatestDraft env seqNo = do
 -- | オフラインストア読込完了後に初期文書オープンとオンライン未同期キュー消化を開始する。
 postOfflineStoreLoaded :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 postOfflineStoreLoaded env seqNo = do
-    modifyWorkspaceM (\ w -> w { offlineStoreLoading = False })
+    modifyWorkspaceM (\ w -> w { cache = w.cache { offlineStoreLoading = False } })
     stAfter <- get
     for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
-        when wsAfter.isServingOfflineCache $
+        when wsAfter.cache.isServingOfflineCache $
             let cachedSummaries :: [DocumentSummary]
                 cachedSummaries = filterOfflineSummariesForState (authModeUserId modeAfter) stAfter
             in  modifyWorkspaceWithDeviceM $ \ d w ->
@@ -934,8 +979,10 @@ postOfflineStoreLoaded env seqNo = do
                             _           -> isStickyRouteError env.messages d.lastError
                     in  ( d { lastError = if null cachedSummaries || keepError then d.lastError else Nothing }
                         , w
-                            { documentSummaries = cachedSummaries
-                            , totalDocuments    = length cachedSummaries
+                            { list = w.list
+                                { documentSummaries = cachedSummaries
+                                , totalDocuments    = length cachedSummaries
+                                }
                             }
                         )
         stMid <- get
@@ -943,7 +990,7 @@ postOfflineStoreLoaded env seqNo = do
             -- 起動ブートストラップ中は DraftsLoaded・CursorPositionsLoaded・DocViewModesLoaded と合流してから
             -- 初期文書オープン（ディープリンク優先）および同期を開始することで、
             -- ドラフト取り残し・カーソル未読込・表示モード未復元レースを構造的に防止する。
-            when (not wsMid.draftsLoading && not wsMid.cursorPositionsLoading && not wsMid.docViewModesLoading) $
+            when (not wsMid.drafts.draftsLoading && not wsMid.cursorState.cursorPositionsLoading && not wsMid.cache.docViewModesLoading) $
                 finalizeFullOfflineStoreConvergence env seqNo
 
 -- | 全件オフラインストア 4 系統 (OfflineSummaries / Drafts / CursorPositions / DocViewModes) の合流完了処理。
@@ -952,20 +999,22 @@ postOfflineStoreLoaded env seqNo = do
 finalizeFullOfflineStoreConvergence :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 finalizeFullOfflineStoreConvergence env seqNo = do
     modifyWorkspaceM $ \ w -> w
-        { workspaceLoad = w.workspaceLoad
+        { account = w.account
+            { workspaceLoad = w.account.workspaceLoad
             { fullOfflineStoreLoading = False
             , fullOfflineStoreLoaded  = True
-            , listDataLoaded          = w.workspaceLoad.listDataLoaded || w.isServingOfflineCache
+            , listDataLoaded          = w.account.workspaceLoad.listDataLoaded || w.cache.isServingOfflineCache
+            }
             }
         }
     stAfter <- get
     for_ (workspaceMaybe stAfter) $ \ wsAfter -> do
-        if isNothing wsAfter.activeEditor
+        if isNothing wsAfter.editor.activeEditor
             then maybeOpenInitialDocument env seqNo
             else probeRemainingStoredDrafts env seqNo Nothing
         stFinal <- get
         for_ (workspaceMaybe stFinal) $ \ wsFinal ->
-            when (stFinal.device.networkStatus == NetworkOnline && not (Map.null wsFinal.pendingSaves)) $
+            when (stFinal.device.networkStatus == NetworkOnline && not (Map.null wsFinal.sync.pendingSaves)) $
                 triggerSyncNext env
         resolvePendingWikiLinkAfterFullOfflineLoad env
 
@@ -975,19 +1024,19 @@ resolvePendingWikiLinkAfterFullOfflineLoad :: ClientEnv -> Effect () () ClientSt
 resolvePendingWikiLinkAfterFullOfflineLoad env = do
     stFinal <- get
     for_ (workspaceMaybe stFinal) $ \ wsFinal ->
-        for_ wsFinal.workspaceLoad.pendingWikiLinkTitle $ \ rawTitle -> do
-            modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { pendingWikiLinkTitle = Nothing } })
+        for_ wsFinal.account.workspaceLoad.pendingWikiLinkTitle $ \ rawTitle -> do
+            modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { pendingWikiLinkTitle = Nothing } } })
             let isBlocked :: Bool
                 isBlocked =
                     hasBlockingModalOpen stFinal
-                        || isJust wsFinal.activeSave
-                        || isJust wsFinal.mutatingDocumentId
-                        || isJust wsFinal.restoringRevisionDoc
-                        || wsFinal.isCreatingDocument
-                        || wsFinal.isImportingDocument
-                        || isJust wsFinal.duplicatingDocId
-                        || wsFinal.bulkOrganize.isMutating
-                        || wsFinal.bulkTrash.isBulkTrashMutating
+                        || isJust wsFinal.editor.activeSave
+                        || isJust wsFinal.editor.mutatingDocumentId
+                        || isJust wsFinal.editor.restoringRevisionDoc
+                        || wsFinal.list.isCreatingDocument
+                        || wsFinal.list.isImportingDocument
+                        || isJust wsFinal.organize.duplicatingDocId
+                        || wsFinal.organize.bulkOrganize.isMutating
+                        || wsFinal.transfer.bulkTrash.isBulkTrashMutating
             unless isBlocked $
                 case resolveWikiLinkTitleInState stFinal rawTitle of
                     Just targetId
@@ -998,14 +1047,16 @@ resolvePendingWikiLinkAfterFullOfflineLoad env = do
                                     , lastError = Nothing
                                     }
                                 , w
-                                    { openingDocumentId = Nothing
-                                    , mobilePane        = PaneEditor
+                                    { editor = w.editor
+                                        { openingDocumentId = Nothing
+                                        , mobilePane        = PaneEditor
+                                        }
                                     }
                                 )
                             syncBrowserUrl env HistoryPush (RouteDocument targetId)
                             refreshSelectedDocumentIfClean env
                         | isCurrentDocumentDirty stFinal ->
-                            modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavOpenDocument targetId)) })
+                            modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavOpenDocument targetId)) } })
                         | otherwise ->
                             executeNavigation env (NavOpenDocument targetId)
                     Nothing ->
@@ -1026,67 +1077,84 @@ discardLocalUnsyncedDocument env docId = do
                 $ modifyWorkspaceWithDevice
                     (\ d w ->
                         let remaining :: [DocumentSummary]
-                            remaining = filter (\ item -> item.id /= docId) w.documentSummaries
+                            remaining = filter (\ item -> item.id /= docId) w.list.documentSummaries
 
                             removedCount :: Int
-                            removedCount = length w.documentSummaries - length remaining
+                            removedCount = length w.list.documentSummaries - length remaining
 
                             nextCachedSummaries :: Map DocumentId CachedDocumentSummary
-                            nextCachedSummaries = Map.delete docId w.cachedDocSummaries
+                            nextCachedSummaries = Map.delete docId w.cache.cachedDocSummaries
 
                             nextFoldersAndCounts :: ([FolderPath], FolderListResponse)
                             nextFoldersAndCounts =
-                                if w.isServingOfflineCache || d.networkStatus == NetworkOffline || isNothing (authModeSession modeBefore)
+                                if w.cache.isServingOfflineCache || d.networkStatus == NetworkOffline || isNothing (authModeSession modeBefore)
                                     then
                                         let res :: FolderListResponse
-                                            res = collectFolderListFromSummaries uid w.filterState.status nextCachedSummaries
+                                            res = collectFolderListFromSummaries uid w.list.filterState.status nextCachedSummaries
                                         in  (res.folders, res)
-                                    else (w.availableFolders, w.folderCountsResponse)
+                                    else (w.organize.availableFolders, w.organize.folderCountsResponse)
 
                             nextBulkSelected :: Set.Set DocumentId
-                            nextBulkSelected = Set.delete docId w.bulkOrganize.selectedDocIds
+                            nextBulkSelected = Set.delete docId w.organize.bulkOrganize.selectedDocIds
                         in  ( d { lastError = Nothing }
                             , w
-                                { documentSummaries        = remaining
-                                , totalDocuments           = max 0 (w.totalDocuments - removedCount)
-                                , availableFolders         = fst nextFoldersAndCounts
-                                , folderCountsResponse     = snd nextFoldersAndCounts
-                                , bulkOrganize             = w.bulkOrganize { selectedDocIds = nextBulkSelected }
-                                , activeConfirm            =
-                                    if Set.null nextBulkSelected && w.activeConfirm == Just DlgBulkPermanentDelete
-                                        then Nothing
-                                        else w.activeConfirm
-                                , cachedDocLru             = lruDelete docId w.cachedDocLru
-                                , cachedDocSummaries       = nextCachedSummaries
-                                , pendingSaves             = Map.delete docId w.pendingSaves
-                                , syncConflicts            = Map.delete docId w.syncConflicts
-                                , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
-                                , pendingSaveRollbacks     = Map.delete docId w.pendingSaveRollbacks
-                                , conflictWriteRollbacks   = Map.delete docId w.conflictWriteRollbacks
-                                , storedDrafts             = Map.delete docId w.storedDrafts
-                                , cursorPositions          = Map.delete docId w.cursorPositions
-                                , dirtyCursorDocIds        = Set.delete docId w.dirtyCursorDocIds
-                                , cursorTouchedInSession   = Set.delete docId w.cursorTouchedInSession
-                                , cursorNeedsStamp         = Set.delete docId w.cursorNeedsStamp
-                                , docViewModes             = Map.delete docId w.docViewModes
-                                , viewModeTouchedDocIds    = Set.delete docId w.viewModeTouchedDocIds
-                                , activeEditor             = if wasSelected then Nothing else w.activeEditor
-                                , draftSyncState           = if wasSelected then DraftSyncIdle else w.draftSyncState
-                                , revisionHistory          = if wasSelected then resetRevisionHistory w.revisionHistory else w.revisionHistory
-                                , inspectorTab             = if wasSelected then Nothing else w.inspectorTab
-                                , restoredDraftDocId       = if w.restoredDraftDocId == Just docId then Nothing else w.restoredDraftDocId
-                                , staleDraftPrompt         = case w.staleDraftPrompt of
+                                { list     = w.list
+                                    { documentSummaries = remaining
+                                    , totalDocuments    = max 0 (w.list.totalDocuments - removedCount)
+                                    }
+                                , organize = w.organize
+                                    { availableFolders     = fst nextFoldersAndCounts
+                                    , folderCountsResponse = snd nextFoldersAndCounts
+                                    , bulkOrganize         = w.organize.bulkOrganize { selectedDocIds = nextBulkSelected }
+                                    }
+                                , editor   = w.editor
+                                    { activeEditor = if wasSelected then Nothing else w.editor.activeEditor
+                                    , mobilePane   = if wasSelected then PaneList else w.editor.mobilePane
+                                    , writingStats = w.editor.writingStats { writingGoals = Map.delete docId w.editor.writingStats.writingGoals }
+                                    }
+                                , drafts   = w.drafts
+                                    { storedDrafts       = Map.delete docId w.drafts.storedDrafts
+                                    , draftSyncState     = if wasSelected then DraftSyncIdle else w.drafts.draftSyncState
+                                    , restoredDraftDocId = if w.drafts.restoredDraftDocId == Just docId then Nothing else w.drafts.restoredDraftDocId
+                                    , staleDraftPrompt   = case w.drafts.staleDraftPrompt of
                                     Just sd | sd.docId == docId -> Nothing
                                     other                       -> other
-                                , mobilePane               = if wasSelected then PaneList else w.mobilePane
-                                , writingStats             = w.writingStats { writingGoals = Map.delete docId w.writingStats.writingGoals }
-                                , quickPalette             = setRecentDocIds (removeMruItem docId w.quickPalette.recentDocIds) w.quickPalette
+                                    }
+                                , cache    = w.cache
+                                    { cachedDocLru          = lruDelete docId w.cache.cachedDocLru
+                                    , cachedDocSummaries    = nextCachedSummaries
+                                    , docViewModes          = Map.delete docId w.cache.docViewModes
+                                    , viewModeTouchedDocIds = Set.delete docId w.cache.viewModeTouchedDocIds
+                                    }
+                                , sync     = w.sync
+                                    { pendingSaves             = Map.delete docId w.sync.pendingSaves
+                                    , syncConflicts            = Map.delete docId w.sync.syncConflicts
+                                    , failedOfflineWriteDocIds = Set.delete docId w.sync.failedOfflineWriteDocIds
+                                    , pendingSaveRollbacks     = Map.delete docId w.sync.pendingSaveRollbacks
+                                    , conflictWriteRollbacks   = Map.delete docId w.sync.conflictWriteRollbacks
+                                    }
+                                , cursorState  = w.cursorState
+                                    { cursorPositions        = Map.delete docId w.cursorState.cursorPositions
+                                    , dirtyCursorDocIds      = Set.delete docId w.cursorState.dirtyCursorDocIds
+                                    , cursorTouchedInSession = Set.delete docId w.cursorState.cursorTouchedInSession
+                                    , cursorNeedsStamp       = Set.delete docId w.cursorState.cursorNeedsStamp
+                                    }
+                                , ui       = w.ui
+                                    { activeConfirm = if Set.null nextBulkSelected && w.ui.activeConfirm == Just DlgBulkPermanentDelete
+                                        then Nothing
+                                        else w.ui.activeConfirm
+                                    , inspectorTab  = if wasSelected then Nothing else w.ui.inspectorTab
+                                    }
+                                , tools    = w.tools
+                                    { revisionHistory = if wasSelected then resetRevisionHistory w.tools.revisionHistory else w.tools.revisionHistory
+                                    , quickPalette    = setRecentDocIds (removeMruItem docId w.tools.quickPalette.recentDocIds) w.tools.quickPalette
+                                    }
                                 }
                             )
                     )
                     s
-        when (Map.member docId wsBefore.writingStats.writingGoals) $ do
-            modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+        when (Map.member docId wsBefore.editor.writingStats.writingGoals) $ do
+            modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
             persistCurrentUserPrefs env
         io_ $ do
             env.offlineStore.deleteCachedDocument uid docId
@@ -1115,10 +1183,10 @@ loadAuthenticatedWorkspace env = do
                 authSeq = st.device.authSessionSeq
 
                 nextListSeq :: ReqSeq DocsListTag
-                nextListSeq = nextReqSeq ws.listRequestSeq
+                nextListSeq = nextReqSeq ws.list.listRequestSeq
 
                 nextTplSeq :: ReqSeq TemplatesFetchTag
-                nextTplSeq = nextReqSeq ws.templateModal.requestSeq
+                nextTplSeq = nextReqSeq ws.tools.templateModal.requestSeq
 
                 isOnline :: Bool
                 isOnline = st.device.networkStatus == NetworkOnline
@@ -1128,34 +1196,41 @@ loadAuthenticatedWorkspace env = do
                     | isOnline  = allBootstrapSections
                     | otherwise = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
             modifyWorkspaceM $ \ w -> w
-                { listRequestSeq         = nextListSeq
-                , isLoadingDocuments     = True
-                , offlineStoreLoading    = True
-                , draftsLoading          = True
-                , cursorPositionsLoading = True
-                , docViewModesLoading    = True
-                , templateModal          =
-                    if isOnline
-                        then w.templateModal { loading = True, requestSeq = nextTplSeq }
-                        else w.templateModal
-                , prefsSync              = w.prefsSync
-                    { prefsLocalLoading = True
-                    , prefsSyncStatus   = if isOnline then PrefsSyncSyncing else w.prefsSync.prefsSyncStatus
+                { list    = w.list
+                    { listRequestSeq     = nextListSeq
+                    , isLoadingDocuments = True
                     }
-                , workspaceLoad          = w.workspaceLoad
+                , drafts  = w.drafts { draftsLoading = True }
+                , cache   = w.cache
+                    { offlineStoreLoading = True
+                    , docViewModesLoading = True
+                    }
+                , cursorState = w.cursorState { cursorPositionsLoading = True }
+                , tools   = w.tools
+                    { templateModal = if isOnline
+                        then w.tools.templateModal { loading = True, requestSeq = nextTplSeq }
+                        else w.tools.templateModal
+                    }
+                , account = w.account
+                    { prefsSync     = w.account.prefsSync
+                    { prefsLocalLoading = True
+                    , prefsSyncStatus   = if isOnline then PrefsSyncSyncing else w.account.prefsSync.prefsSyncStatus
+                    }
+                    , workspaceLoad = w.account.workspaceLoad
                     { workspaceBootstrapped    = True
                     , listDataRequested        = True
                     , tagsFoldersRequested     = True
-                    , templatesRequested       = isOnline || w.workspaceLoad.templatesRequested
+                    , templatesRequested       = isOnline || w.account.workspaceLoad.templatesRequested
                     , fullOfflineStoreLoading  = True
-                    , serverPrefsSyncRequested = isOnline || w.workspaceLoad.serverPrefsSyncRequested
+                    , serverPrefsSyncRequested = isOnline || w.account.workspaceLoad.serverPrefsSyncRequested
                     , bgHydrationScheduled     = True
+                    }
                     }
                 }
             withAuthedApi env $ \ api -> do
                 now <- env.getCurrentUtcTime
-                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid ws.filterState.status sections now
-                    <$> fetchWorkspaceBootstrap api sections (Just ws.filterState.status) Nothing
+                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid ws.list.filterState.status sections now
+                    <$> fetchWorkspaceBootstrap api sections (Just ws.list.filterState.status) Nothing
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
                 ePending   <- env.offlineStore.listPendingSaves uid
@@ -1163,7 +1238,7 @@ loadAuthenticatedWorkspace env = do
             io (OfflineSyncAct . DraftsLoaded authSeq <$> env.draftStorage.listStoredDrafts uid)
             io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
             io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
-            io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.account.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
             io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
             io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
         _ -> pure ()
@@ -1195,22 +1270,29 @@ executeNavigation env nav = case nav of
                             }
                         }
                     , w
-                        { filterState        = setFilterStatus nextStatus w.filterState
-                        , bulkOrganize       =
-                            if w.bulkOrganize.isMutating
+                        { list     = w.list { filterState = setFilterStatus nextStatus w.list.filterState }
+                        , organize = w.organize
+                            { bulkOrganize = if w.organize.bulkOrganize.isMutating
                                 then emptyBulkOrganizeState { isMutating = True }
                                 else emptyBulkOrganizeState
-                        , openingDocumentId  = Nothing
-                        , autoOpeningDraftId = Nothing
-                        , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
-                        , activeEditor       = Nothing
-                        , draftSyncState     = DraftSyncIdle
-                        , restoredDraftDocId = Nothing
-                        , staleDraftPrompt   = Nothing
-                        , revisionHistory    = resetRevisionHistory w.revisionHistory
-                        , inspectorTab       = Nothing
-                        , quickPalette       = w.quickPalette { commandPaletteQuery = "" }
-                        , mobilePane         = PaneList
+                            , savedSearch  = w.organize.savedSearch { pendingSearchJump = Nothing }
+                            }
+                        , editor   = w.editor
+                            { openingDocumentId  = Nothing
+                            , autoOpeningDraftId = Nothing
+                            , activeEditor       = Nothing
+                            , mobilePane         = PaneList
+                            }
+                        , drafts   = w.drafts
+                            { draftSyncState     = DraftSyncIdle
+                            , restoredDraftDocId = Nothing
+                            , staleDraftPrompt   = Nothing
+                            }
+                        , ui       = w.ui { inspectorTab = Nothing }
+                        , tools    = w.tools
+                            { revisionHistory = resetRevisionHistory w.tools.revisionHistory
+                            , quickPalette    = w.tools.quickPalette { commandPaletteQuery = "" }
+                            }
                         }
                     )
                 )
@@ -1250,13 +1332,17 @@ executeNavigation env nav = case nav of
                             , routing           = d.routing { pendingDeepLinkDocId = Nothing }
                             }
                         , w
-                            { activeEditor       = fmap (mkCleanActiveEditor . (.selectedDoc)) w.activeEditor
-                            , draftSyncState     = DraftSyncIdle
-                            , restoredDraftDocId = Nothing
-                            , staleDraftPrompt   = Nothing
-                            , quickPalette       = w.quickPalette { commandPaletteQuery = "" }
-                            , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
-                            , mobilePane         = PaneList
+                            { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                            , editor   = w.editor
+                                { activeEditor = fmap (mkCleanActiveEditor . (.selectedDoc)) w.editor.activeEditor
+                                , mobilePane   = PaneList
+                                }
+                            , drafts   = w.drafts
+                                { draftSyncState     = DraftSyncIdle
+                                , restoredDraftDocId = Nothing
+                                , staleDraftPrompt   = Nothing
+                                }
+                            , tools    = w.tools { quickPalette = w.tools.quickPalette { commandPaletteQuery = "" } }
                             }
                         )
                     )
@@ -1277,19 +1363,21 @@ executeNavigation env nav = case nav of
         case workspaceWithMode st of
             Just (mode, ws)
                 | Just session <- authModeSession mode
-                , Just sd <- Map.lookup docId ws.orphanedDrafts
-                , not ws.isCreatingDocument && not ws.isImportingDocument ->
+                , Just sd <- Map.lookup docId ws.drafts.orphanedDrafts
+                , not ws.list.isCreatingDocument && not ws.list.isImportingDocument ->
                     case buildRecoveryRequestFromStoredDraft sd of
                         Left vErr ->
                             modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
                         Right createReq -> do
                             let fromTrash :: Bool
-                                fromTrash = ws.filterState.status == StatusTrashed
+                                fromTrash = ws.list.filterState.status == StatusTrashed
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing, statusNotice = Nothing }
                                 , w
-                                    { isCreatingDocument           = True
-                                    , pendingListReloadAfterCreate = fromTrash
+                                    { list = w.list
+                                        { isCreatingDocument           = True
+                                        , pendingListReloadAfterCreate = fromTrash
+                                        }
                                     }
                                 )
                             withAuthedApi env (\ api -> OfflineSyncAct . OrphanDraftRecovered st.device.authSessionSeq sd.docId <$> createDocument api session.csrfToken createReq)
@@ -1299,16 +1387,16 @@ executeNavigation env nav = case nav of
         case workspaceWithMode st of
             Just (mode, ws)
                 | isJust (authModeSession mode)
-                , Just conflict <- Map.lookup docId ws.syncConflicts
+                , Just conflict <- Map.lookup docId ws.sync.syncConflicts
                 , conflict.kind /= ConflictServerNotFound && conflict.kind /= ConflictInTrash ->
                     if st.device.networkStatus == NetworkOnline
                         then withAuthedApi env (\ api -> OfflineSyncAct . ConflictLocalApplyLoaded st.device.authSessionSeq docId <$> getDocument api docId)
-                        else case fmap (.document) (lruLookup docId ws.cachedDocLru) of
+                        else case fmap (.document) (lruLookup docId ws.cache.cachedDocLru) of
                             Just cachedDoc
                                 | isTrashed cachedDoc -> markConflictInTrash env docId conflict
                                 | otherwise           -> applyConflictToEditor env cachedDoc conflict
                             Nothing ->
-                                case ws.activeEditor of
+                                case ws.editor.activeEditor of
                                     Just ed
                                         | ed.selectedDoc.id == docId ->
                                             if isTrashed ed.selectedDoc
@@ -1321,19 +1409,21 @@ executeNavigation env nav = case nav of
         case workspaceWithMode st of
             Just (mode, ws)
                 | Just session <- authModeSession mode
-                , Just conflict <- Map.lookup docId ws.syncConflicts
-                , not ws.isCreatingDocument && not ws.isImportingDocument ->
+                , Just conflict <- Map.lookup docId ws.sync.syncConflicts
+                , not ws.list.isCreatingDocument && not ws.list.isImportingDocument ->
                     case buildConflictRecoveryRequest env.messages.conflictTitleSuffix conflict of
                         Left vErr ->
                             modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
                         Right createReq -> do
                             let fromTrash :: Bool
-                                fromTrash = ws.filterState.status == StatusTrashed
+                                fromTrash = ws.list.filterState.status == StatusTrashed
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing, statusNotice = Nothing }
                                 , w
-                                    { isCreatingDocument           = True
-                                    , pendingListReloadAfterCreate = fromTrash
+                                    { list = w.list
+                                        { isCreatingDocument           = True
+                                        , pendingListReloadAfterCreate = fromTrash
+                                        }
                                     }
                                 )
                             withAuthedApi env (\ api -> OfflineSyncAct . ConflictRecoveredAsNew st.device.authSessionSeq docId <$> createDocument api session.csrfToken createReq)
@@ -1358,10 +1448,12 @@ executeNavigation env nav = case nav of
                                     }
                                 }
                             , w
-                                { openingDocumentId  = Nothing
-                                , autoOpeningDraftId = Nothing
-                                , savedSearch        = w.savedSearch { pendingSearchJump = Nothing }
-                                , mobilePane         = PaneList
+                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                , editor   = w.editor
+                                    { openingDocumentId  = Nothing
+                                    , autoOpeningDraftId = Nothing
+                                    , mobilePane         = PaneList
+                                    }
                                 }
                             )
                         )
@@ -1390,10 +1482,10 @@ executeNavigation env nav = case nav of
                 Just session
                     | st.device.networkStatus == NetworkOnline -> do
                         let fromTrash :: Bool
-                            fromTrash = ws.filterState.status == StatusTrashed
+                            fromTrash = ws.list.filterState.status == StatusTrashed
 
                             baseReq :: CreateDocumentRequest
-                            baseReq = buildCreateRequestFromFilter ws.filterState
+                            baseReq = buildCreateRequestFromFilter ws.list.filterState
 
                             initialReq :: CreateDocumentRequest
                             initialReq = case mTargetFolder of
@@ -1411,10 +1503,14 @@ executeNavigation env nav = case nav of
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing, statusNotice = Nothing }
                             , w
-                                { isCreatingDocument           = True
-                                , pendingListReloadAfterCreate = fromTrash
-                                , savedSearch                  = w.savedSearch { pendingSearchJump = Nothing }
-                                , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = mTargetFolder }
+                                { list     = w.list
+                                    { isCreatingDocument           = True
+                                    , pendingListReloadAfterCreate = fromTrash
+                                    }
+                                , organize = w.organize
+                                    { savedSearch  = w.organize.savedSearch { pendingSearchJump = Nothing }
+                                    , bulkOrganize = w.organize.bulkOrganize { pendingCreateFolder = mTargetFolder }
+                                    }
                                 }
                             )
                         withAuthedApi clientEnv (\ api -> DocumentsAct . DocumentCreated st.device.authSessionSeq <$> createDocument api session.csrfToken initialReq)

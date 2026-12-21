@@ -98,6 +98,17 @@ module TestHelpers
     , PriorSessionAuth(..)
     , WorkspaceAuthMode(..)
     , DeviceState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsEditorState(..)
+    , WsDraftState(..)
+    , WsCacheState(..)
+    , WsSyncState(..)
+    , WsCursorState(..)
+    , WsUiState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsAccountState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , SessionResetCounters(..)
@@ -129,6 +140,8 @@ module TestHelpers
     , wsField
     , setDisplayDevice
     , setRegistrationEnabled
+    , setWsCustomShortcuts
+    , setWsListRequestSeq
     , setSearchPanelOpen
     , setRevisionHistoryOpen
     , setWorkspaceTemplates
@@ -198,6 +211,17 @@ import           TamaTsuzura.Client.App
     , SessionResetCounters(..)
     , SessionState(..)
     , WorkspaceAuthMode(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsEditorState(..)
+    , WsDraftState(..)
+    , WsCacheState(..)
+    , WsSyncState(..)
+    , WsCursorState(..)
+    , WsUiState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsAccountState(..)
     , WorkspaceState(..)
     , authFormMaybe
     , authModeIsSwrPending
@@ -255,6 +279,8 @@ import           TamaTsuzura.Client.App
     , mkTagFilterFromList
     , openDocRowMenuMaybe
     , pendingNavigationMaybe
+    , DocsListTag
+    , ReqSeq
     , noopNoticeTimerClient
     , noopSystemDiagnosticsClient
     , SystemDiagnosticsClient(..)
@@ -283,6 +309,7 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeBulkExportHeaderWithOptions
     )
 import           TamaTsuzura.Client.I18n              (jaMessages)
+import           TamaTsuzura.Client.Shortcuts         (CustomShortcutMap)
 import           TamaTsuzura.Client.Markdown
     ( defaultMarkdownPreviewOptions
     , parseMarkdownLocated
@@ -798,16 +825,37 @@ setDisplayDevice nextDev ds = DisplaySettings
 setRegistrationEnabled :: Bool -> DeviceState -> DeviceState
 setRegistrationEnabled enabled d = d { registrationEnabled = enabled }
 
+-- | 'WsToolsState' のカスタムショートカット設定を安全に差し替える（'UserExtensionPrefs.customShortcuts' との曖昧性回避）。
+setWsCustomShortcuts :: CustomShortcutMap -> WsToolsState -> WsToolsState
+setWsCustomShortcuts nextMap t = t { customShortcuts = nextMap }
+
+-- | 'WsListState' の文書一覧取得世代番号を安全に差し替える（'RevisionHistoryState.listRequestSeq' との曖昧性回避）。
+setWsListRequestSeq :: ReqSeq DocsListTag -> WsListState -> WsListState
+setWsListRequestSeq nextSeq l = WsListState
+    { filterState                  = l.filterState
+    , documentSummaries            = l.documentSummaries
+    , totalDocuments               = l.totalDocuments
+    , documentsNextCursor          = l.documentsNextCursor
+    , listRequestSeq               = nextSeq
+    , listSearchDebounceSeq        = l.listSearchDebounceSeq
+    , isLoadingDocuments           = l.isLoadingDocuments
+    , isLoadingMoreDocuments       = l.isLoadingMoreDocuments
+    , isCreatingDocument           = l.isCreatingDocument
+    , isImportingDocument          = l.isImportingDocument
+    , pendingListReloadAfterCreate = l.pendingListReloadAfterCreate
+    , pendingListReloadAfterImport = l.pendingListReloadAfterImport
+    }
+
 -- | 指定文書をクリーン状態で選択した 'ClientState' を構築するテストヘルパ。
 withEditorDoc :: Document -> ClientState -> ClientState
-withEditorDoc doc = modifyWorkspace (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor doc) })
+withEditorDoc doc = modifyWorkspace (\ ws -> ws { editor = ws.editor { activeEditor = Just (mkCleanActiveEditor doc) } })
 
 -- | 指定文書とドラフトを設定した 'ClientState' を構築するテストヘルパ。
 withEditorDocAndDraft :: Document -> EditorDraft -> ClientState -> ClientState
 withEditorDocAndDraft doc dr =
     let base :: ActiveEditor
         base = mkCleanActiveEditor doc
-    in  modifyWorkspace (\ ws -> ws { activeEditor = Just base { draft = dr } })
+    in  modifyWorkspace (\ ws -> ws { editor = ws.editor { activeEditor = Just base { draft = dr } } })
 
 -- | 'RevisionHistoryState' の開閉フラグのみを安全に差し替える（'SearchPanelState.isOpen' との曖昧性回避）。
 setRevisionHistoryOpen :: Bool -> RevisionHistoryState -> RevisionHistoryState
@@ -851,7 +899,7 @@ setRevisionHistoryOpen open rh = RevisionHistoryState
 
 -- | 'WorkspaceState' のテンプレート一覧のみを安全に差し替える（'TemplateListResponse.templates' との曖昧性回避）。
 setWorkspaceTemplates :: [DocumentTemplate] -> WorkspaceState -> WorkspaceState
-setWorkspaceTemplates nextTpls ws = ws { templates = nextTpls }
+setWorkspaceTemplates nextTpls ws = ws { tools = ws.tools { templates = nextTpls } }
 
 -- | Markdown テキストを既定オプションで Miso 'View' へ描画するテストヘルパ。
 renderMarkdownView :: Text -> View context props model action

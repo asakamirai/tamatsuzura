@@ -45,6 +45,10 @@ import           TamaTsuzura.Client.State
     , SettingsTab(..)
     , VersionComparison(..)
     , VersionInfoModalState(..)
+    , WsAccountState(..)
+    , WsEditorState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , asyncErrorMaybe
@@ -259,7 +263,7 @@ viewSettingsModal msgs state requestedTab =
             tabDisabled =
                 isBusy
                     || (tab == SettingsTabAccount
-                            && (withWorkspaceOr False (.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state)))
+                            && (withWorkspaceOr False (.ui.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state)))
 
             btnClass :: Text
             btnClass =
@@ -289,7 +293,7 @@ viewSettingsModal msgs state requestedTab =
     renderTabBody SettingsTabShortcuts =
         viewShortcutsTabContent msgs state
     renderTabBody SettingsTabAccount = case (currentUserProfile state, workspaceMaybe state) of
-        (Just userProf, Just ws) -> viewAccountTabContent msgs state ws userProf ws.accountSettings
+        (Just userProf, Just ws) -> viewAccountTabContent msgs state ws userProf ws.account.accountSettings
         _                        -> emptySlot
     renderTabBody SettingsTabAbout =
         viewAboutTabContent msgs state
@@ -506,7 +510,7 @@ viewDisplayTabContent msgs state
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-settings-sync-shortcut-btn"
                               , HE.onClick (DisplayAct (SwitchSettingsTab SettingsTabAccount))
-                              ] <> disabledAttr (isSettingsModalBusy state || withWorkspaceOr False (.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state))
+                              ] <> disabledAttr (isSettingsModalBusy state || withWorkspaceOr False (.ui.isLoggingOut) state || isSwrPending state || isNothing (currentUserProfile state))
                             )
                             [ text (ms toolsUi.settingsSyncShortcutAction) ]
                         ]
@@ -637,7 +641,7 @@ viewExtensionsTabContent msgs state ws =
             , H.span_ [ HP.class_ "tt-count" ]
                 [ text (ms (Txt.pack (show enabledCount) <> " / " <> Txt.pack (show (length catalog)) <> msgs.documentsCountUnit)) ]
             ]
-        , if isNothing ws.activeEditor
+        , if isNothing ws.editor.activeEditor
             then H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
                 [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms msgs.extensionsNoDocHint) ] ]
             else if readOnly
@@ -661,10 +665,10 @@ viewExtensionsTabContent msgs state ws =
     readOnly = maybe True isTrashed (selectedDocumentMaybe state)
 
     enabledCount :: Int
-    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId ws.extRuntime.enabledExtensions) catalog)
+    enabledCount = length (filter (\ e -> Set.member e.metadata.extensionId ws.tools.extRuntime.enabledExtensions) catalog)
 
     isBusy :: Bool
-    isBusy = isJust ws.activeSave || isJust ws.mutatingDocumentId || isJust ws.restoringRevisionDoc
+    isBusy = isJust ws.editor.activeSave || isJust ws.editor.mutatingDocumentId || isJust ws.editor.restoringRevisionDoc
 
     effectiveQb :: [(ExtensionCatalogEntry, ExtensionCommandInfo)]
     effectiveQb = effectiveQuickBarCommands state
@@ -673,7 +677,7 @@ viewExtensionsTabContent msgs state ws =
     pinnedSet = Set.fromList [ (e.metadata.extensionId, c.commandId) | (e, c) <- effectiveQb ]
 
     isCustomQuickBar :: Bool
-    isCustomQuickBar = isJust ws.extRuntime.pinnedQuickCommands
+    isCustomQuickBar = isJust ws.tools.extRuntime.pinnedQuickCommands
 
     viewQuickBarConfigSection :: View () () ClientState ClientAction
     viewQuickBarConfigSection =
@@ -753,7 +757,7 @@ viewExtensionsTabContent msgs state ws =
             extId = entry.metadata.extensionId
 
             isEnabled :: Bool
-            isEnabled = Set.member extId ws.extRuntime.enabledExtensions
+            isEnabled = Set.member extId ws.tools.extRuntime.enabledExtensions
 
             toggleLabel :: Text
             toggleLabel = if isEnabled then msgs.extensionsEnabledLabel else msgs.extensionsDisabledLabel
@@ -801,7 +805,7 @@ viewExtensionsTabContent msgs state ws =
             isDisabled = readOnly || isBusy || formatIncompatible
 
             cmdParamMap :: Map.Map Text Text
-            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) ws.extRuntime.extensionParams
+            cmdParamMap = Map.findWithDefault Map.empty (extId, cmd.commandId) ws.tools.extRuntime.extensionParams
 
             renderParamControl :: ExtensionParamSpec -> View () () ClientState ClientAction
             renderParamControl spec =
@@ -877,7 +881,7 @@ viewExtensionsTabContent msgs state ws =
             isPinnedInBar = Set.member (extId, cmd.commandId) pinnedSet
 
             isSaveHookActive :: Bool
-            isSaveHookActive = (extId, cmd.commandId) `elem` ws.extRuntime.saveHookCommands
+            isSaveHookActive = (extId, cmd.commandId) `elem` ws.tools.extRuntime.saveHookCommands
 
             pinBtnClass :: Text
             pinBtnClass =
@@ -1077,7 +1081,7 @@ viewAccountTabContent msgs state ws userProf acc =
                             [ text (ms (if isPrefsSyncBusy state then pUi.syncActionSyncing else pUi.syncActionNow)) ]
                         ]
                   ]
-                    <> case ws.prefsSync.prefsSyncStatus of
+                    <> case ws.account.prefsSync.prefsSyncStatus of
                         PrefsSyncError errDetail ->
                             [ H.div_
                                 [ HP.class_ "tt-prefs-sync-error"
@@ -1095,7 +1099,7 @@ viewAccountTabContent msgs state ws userProf acc =
                             , HP.aria_ "label" (ms pUi.syncDisplayAccountLabel)
                             ]
                             [ H.span_ [ HP.class_ "tt-prefs-sync-display-label" ] [ text (ms pUi.syncDisplayAccountLabel) ]
-                            , viewSyncDisplaySegmented pUi state.device.displaySettings.device.syncDisplaySettings (busy || ws.isLoggingOut)
+                            , viewSyncDisplaySegmented pUi state.device.displaySettings.device.syncDisplaySettings (busy || ws.ui.isLoggingOut)
                             ]
                        , H.p_ [ HP.class_ "tt-auth-hint" ] [ text (ms pUi.syncDisplayHint) ]
                        ]
@@ -1545,7 +1549,7 @@ viewAccountTrashRetentionSection msgs ws acc busy isOffline =
         currentSaved :: Maybe Int
         currentSaved = case asyncReadyMaybe acc.storageUsage of
             Just usage -> fmap trashRetentionDaysValue usage.trashRetentionDays
-            Nothing    -> ws.trashRetentionDays
+            Nothing    -> ws.account.trashRetentionDays
 
         presetBtn :: Maybe Int -> Text -> View () () ClientState ClientAction
         presetBtn mDays labelTxt =

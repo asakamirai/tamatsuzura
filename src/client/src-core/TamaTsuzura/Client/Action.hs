@@ -191,6 +191,14 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , VersionInfoModalState(..)
     , ViewCacheState(..)
+    , WsAccountState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , authModeSession
     , isCommandPaletteOpen
@@ -291,19 +299,19 @@ deriving instance Show ClientAction
 cannotRunMacroInPalette :: ClientState -> Bool
 cannotRunMacroInPalette = withWorkspaceOr True $ \ ws ->
     let hasDoc :: Bool
-        hasDoc = isJust ws.activeEditor
+        hasDoc = isJust ws.editor.activeEditor
         readOnly :: Bool
-        readOnly = maybe True (isTrashed . (.selectedDoc)) ws.activeEditor
+        readOnly = maybe True (isTrashed . (.selectedDoc)) ws.editor.activeEditor
         isBusy :: Bool
         isBusy =
-            isJust ws.activeSave
-                || isJust ws.mutatingDocumentId
-                || isJust ws.restoringRevisionDoc
+            isJust ws.editor.activeSave
+                || isJust ws.editor.mutatingDocumentId
+                || isJust ws.editor.restoringRevisionDoc
     in  not hasDoc
             || readOnly
             || isBusy
-            || ws.editorViewMode == ModePreview
-            || ws.revisionHistory.isOpen
+            || ws.editor.editorViewMode == ModePreview
+            || ws.tools.revisionHistory.isOpen
 
 -- | 指定したアプリ標準コマンドが現在のクライアント状態で実行不可か判定する。
 -- 'buildPaletteCommands' の表示制御と 'ExecutePaletteAppCommand' の実行ガードの単一ソースとして共有する。
@@ -311,26 +319,26 @@ isAppCommandDisabled :: ClientState -> AppCommandId -> Bool
 isAppCommandDisabled state appCmdId = case state.session of
     SessionWorkspace mode ws ->
         let hasDoc :: Bool
-            hasDoc = isJust ws.activeEditor
+            hasDoc = isJust ws.editor.activeEditor
             mSelectedDocId :: Maybe DocumentId
-            mSelectedDocId = fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
+            mSelectedDocId = fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor
             readOnly :: Bool
-            readOnly = maybe True (isTrashed . (.selectedDoc)) ws.activeEditor
+            readOnly = maybe True (isTrashed . (.selectedDoc)) ws.editor.activeEditor
             isMarkdown :: Bool
-            isMarkdown = maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+            isMarkdown = maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.editor.activeEditor
             isBusy :: Bool
             isBusy =
-                isJust ws.activeSave
-                    || isJust ws.mutatingDocumentId
-                    || isJust ws.restoringRevisionDoc
-                    || ws.bulkOrganize.isMutating
+                isJust ws.editor.activeSave
+                    || isJust ws.editor.mutatingDocumentId
+                    || isJust ws.editor.restoringRevisionDoc
+                    || ws.organize.bulkOrganize.isMutating
             isCreatingOrImporting :: Bool
             isCreatingOrImporting =
-                ws.isCreatingDocument
-                    || ws.isImportingDocument
-                    || isJust ws.duplicatingDocId
-                    || ws.bulkOrganize.isMutating
-                    || ws.bulkTrash.isBulkTrashMutating
+                ws.list.isCreatingDocument
+                    || ws.list.isImportingDocument
+                    || isJust ws.organize.duplicatingDocId
+                    || ws.organize.bulkOrganize.isMutating
+                    || ws.transfer.bulkTrash.isBulkTrashMutating
             isOffline :: Bool
             isOffline = state.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)
             swrPending :: Bool
@@ -338,42 +346,42 @@ isAppCommandDisabled state appCmdId = case state.session of
             isLocalDoc :: Bool
             isLocalDoc = maybe False isLocalDocumentId mSelectedDocId
             isPinningSelected :: Bool
-            isPinningSelected = maybe False (`Set.member` ws.pinningDocIds) mSelectedDocId
+            isPinningSelected = maybe False (`Set.member` ws.organize.pinningDocIds) mSelectedDocId
             isSyncingSelected :: Bool
-            isSyncingSelected = maybe False (\ did -> ws.syncingDocId == Just did) mSelectedDocId
+            isSyncingSelected = maybe False (\ did -> ws.sync.syncingDocId == Just did) mSelectedDocId
             sidePanelOpen :: Bool
-            sidePanelOpen = ws.revisionHistory.isOpen
+            sidePanelOpen = ws.tools.revisionHistory.isOpen
         in  case appCmdId of
                 AppCmdOpenQuickSwitcher     -> hasBlockingModalOpen state
                 AppCmdNewDocument           -> isCreatingOrImporting || swrPending
-                AppCmdOpenTemplateModal     -> ws.isLoggingOut || swrPending || (hasBlockingModalOpen state && ws.activeModal /= Just ModalTemplate)
+                AppCmdOpenTemplateModal     -> ws.ui.isLoggingOut || swrPending || (hasBlockingModalOpen state && ws.ui.activeModal /= Just ModalTemplate)
                 AppCmdSaveDocument          -> not hasDoc || readOnly || isBusy
-                AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || swrPending || (hasBlockingModalOpen state && ws.activeModal /= Just ModalDiffBeforeSave)
-                AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || swrPending || isPinningSelected || ws.bulkTrash.isBulkTrashMutating || isSyncingSelected
-                AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || swrPending || isCreatingOrImporting || ws.bulkTrash.isBulkTrashMutating
+                AppCmdOpenDiffBeforeSave    -> not hasDoc || readOnly || isBusy || swrPending || (hasBlockingModalOpen state && ws.ui.activeModal /= Just ModalDiffBeforeSave)
+                AppCmdTogglePinDocument     -> not hasDoc || readOnly || isBusy || swrPending || isPinningSelected || ws.transfer.bulkTrash.isBulkTrashMutating || isSyncingSelected
+                AppCmdDuplicateDocument     -> not hasDoc || readOnly || isBusy || swrPending || isCreatingOrImporting || ws.transfer.bulkTrash.isBulkTrashMutating
                 AppCmdMoveToTrash           -> not hasDoc || readOnly || isBusy || swrPending || (isOffline && not isLocalDoc)
                 AppCmdExportOriginal        -> not hasDoc
                 AppCmdOpenExportModal       -> not hasDoc
                 AppCmdImportDocument        -> isCreatingOrImporting || swrPending
-                AppCmdOpenBackupZipModal    -> ws.isLoggingOut || isCreatingOrImporting || swrPending || (hasBlockingModalOpen state && ws.activeModal /= Just ModalBackupZip)
-                AppCmdOpenDraftCenter       -> ws.isLoggingOut || swrPending || (hasBlockingModalOpen state && ws.activeModal /= Just ModalDraftCenter)
+                AppCmdOpenBackupZipModal    -> ws.ui.isLoggingOut || isCreatingOrImporting || swrPending || (hasBlockingModalOpen state && ws.ui.activeModal /= Just ModalBackupZip)
+                AppCmdOpenDraftCenter       -> ws.ui.isLoggingOut || swrPending || (hasBlockingModalOpen state && ws.ui.activeModal /= Just ModalDraftCenter)
                 AppCmdPrintDocument         -> not hasDoc
                 AppCmdToggleSearch          -> not hasDoc || sidePanelOpen
-                AppCmdToggleReplace         -> not hasDoc || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdToggleReplace         -> not hasDoc || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
                 AppCmdGoToLine              -> not hasDoc || sidePanelOpen
                 AppCmdToggleMetadata        -> not hasDoc
                 AppCmdToggleHistory         -> not hasDoc || isOffline || isLocalDoc || swrPending
                 AppCmdToggleExtensions      -> False
                 AppCmdToggleOutline         -> not isMarkdown || sidePanelOpen
-                AppCmdFoldAll               -> not isMarkdown || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdUnfoldAll             -> not isMarkdown || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdToggleTaskDone        -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdInsertTable           -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdTableAddRow           -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdTableDeleteRow        -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdTableAddColumn        -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdTableDeleteColumn     -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
-                AppCmdRenumberOrderedList   -> not isMarkdown || readOnly || ws.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdFoldAll               -> not isMarkdown || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdUnfoldAll             -> not isMarkdown || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdToggleTaskDone        -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdInsertTable           -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdTableAddRow           -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdTableDeleteRow        -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdTableAddColumn        -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdTableDeleteColumn     -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
+                AppCmdRenumberOrderedList   -> not isMarkdown || readOnly || ws.editor.editorViewMode == ModePreview || sidePanelOpen
                 AppCmdModeEdit              -> not hasDoc || sidePanelOpen
                 AppCmdModeSplit             -> not hasDoc || state.device.isNarrowViewport || sidePanelOpen
                 AppCmdModePreview           -> not hasDoc || sidePanelOpen
@@ -384,10 +392,10 @@ isAppCommandDisabled state appCmdId = case state.session of
                 AppCmdCycleLocale           -> False
                 AppCmdCycleLayoutDensity    -> False
                 AppCmdToggleDisplaySettings -> False
-                AppCmdSyncNow               -> isJust ws.activeSave || isJust ws.syncingDocId || swrPending
+                AppCmdSyncNow               -> isJust ws.editor.activeSave || isJust ws.sync.syncingDocId || swrPending
                 AppCmdOpenShortcutsHelp     -> False
-                AppCmdOpenAccountSettings   -> ws.isLoggingOut || state.device.versionInfo.isRebuildingCache || swrPending
-                AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || swrPending || (hasBlockingModalOpen state && ws.activeModal /= Just ModalShare)
+                AppCmdOpenAccountSettings   -> ws.ui.isLoggingOut || state.device.versionInfo.isRebuildingCache || swrPending
+                AppCmdOpenDocumentShare     -> not hasDoc || readOnly || isOffline || isLocalDoc || isBusy || swrPending || (hasBlockingModalOpen state && ws.ui.activeModal /= Just ModalShare)
                 AppCmdOpenVersionInfo       -> False
     _ -> True
 
@@ -396,7 +404,7 @@ isExtensionCommandDisabled :: ClientState -> ExtensionId -> CommandId -> Bool
 isExtensionCommandDisabled state extId cmdId = withWorkspaceOr True checkWs state
   where
     checkWs :: WorkspaceState -> Bool
-    checkWs ws = case ws.activeEditor of
+    checkWs ws = case ws.editor.activeEditor of
         Nothing -> True
         Just ed ->
             let readOnly :: Bool
@@ -405,12 +413,12 @@ isExtensionCommandDisabled state extId cmdId = withWorkspaceOr True checkWs stat
                 curFmt = ed.draft.format
                 isBusy :: Bool
                 isBusy =
-                    isJust ws.activeSave
-                        || isJust ws.mutatingDocumentId
-                        || isJust ws.restoringRevisionDoc
+                    isJust ws.editor.activeSave
+                        || isJust ws.editor.mutatingDocumentId
+                        || isJust ws.editor.restoringRevisionDoc
                 cmdEligible :: Bool
                 cmdEligible =
-                    Set.member extId ws.extRuntime.enabledExtensions
+                    Set.member extId ws.tools.extRuntime.enabledExtensions
                         && any
                             (\ entry ->
                                 entry.metadata.extensionId == extId
@@ -424,7 +432,7 @@ isExtensionCommandDisabled state extId cmdId = withWorkspaceOr True checkWs stat
                             state.device.extensionCatalog
             in  readOnly
                     || isBusy
-                    || ws.revisionHistory.isOpen
+                    || ws.tools.revisionHistory.isOpen
                     || isJust (settingsModalTabMaybe state)
                     || not cmdEligible
 
@@ -437,9 +445,9 @@ isMacroBasicCommandDisabled state macroCmd = withWorkspaceOr True checkWs state
         let cannotRun :: Bool
             cannotRun = cannotRunMacroInPalette state
             activeEmpty :: Bool
-            activeEmpty = maybe True (null . (.steps)) (getActiveMacroSlot ws.macroStore)
+            activeEmpty = maybe True (null . (.steps)) (getActiveMacroSlot ws.tools.macroStore)
         in  case macroCmd of
-                MacroBasicToggleRecord -> not ws.macroUiState.recording && cannotRun
+                MacroBasicToggleRecord -> not ws.tools.macroUiState.recording && cannotRun
                 MacroBasicPlayActive   -> cannotRun || activeEmpty
                 MacroBasicPlayRepeat   -> cannotRun
                 MacroBasicOpenManager  -> False
@@ -451,7 +459,7 @@ isMacroSlotCommandDisabled state targetSlotId = withWorkspaceOr True checkWs sta
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
         cannotRunMacroInPalette state
-            || maybe True (null . (.steps)) (findMacroSlot targetSlotId ws.macroStore)
+            || maybe True (null . (.steps)) (findMacroSlot targetSlotId ws.tools.macroStore)
 
 -- | 拡張コマンドパレット向けのランキング済み全コマンド候補一覧を純粋に構築する。
 -- アプリ主要操作全般・同梱拡張コマンド・マクロ基本操作・および操作記録済みの個別マクロスロットを統合し、
@@ -467,7 +475,7 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
             mUi = msgs.macroUi
 
             isRecording :: Bool
-            isRecording = ws.macroUiState.recording
+            isRecording = ws.tools.macroUiState.recording
 
             mkApp ::
                    AppCommandId
@@ -602,7 +610,7 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
                     }
                 | entry <- state.device.extensionCatalog
                 , let extId = entry.metadata.extensionId
-                , Set.member extId ws.extRuntime.enabledExtensions
+                , Set.member extId ws.tools.extRuntime.enabledExtensions
                 , let extName = localizeText msgs entry.metadata.name
                 , cmd <- entry.commands
                 , let cmdId = cmd.commandId
@@ -664,11 +672,11 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
             templateEntries =
                 let isTemplateCreateDisabled :: Bool
                     isTemplateCreateDisabled =
-                        ws.isCreatingDocument
-                            || ws.isImportingDocument
-                            || isJust ws.duplicatingDocId
-                            || ws.bulkOrganize.isMutating
-                            || ws.bulkTrash.isBulkTrashMutating
+                        ws.list.isCreatingDocument
+                            || ws.list.isImportingDocument
+                            || isJust ws.organize.duplicatingDocId
+                            || ws.organize.bulkOrganize.isMutating
+                            || ws.transfer.bulkTrash.isBulkTrashMutating
                 in  [ QuickCommandCandidate
                         { key          = PalKeyTemplateCreate tpl.id
                         , category     = PalCatDocument
@@ -690,7 +698,7 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
                         , isRecent     = False
                         , action       = TemplateAct (TemplateRequestCreateDoc tpl.id)
                         }
-                    | tpl <- ws.templates
+                    | tpl <- ws.tools.templates
                     ]
 
             macroSlotDisplayTitle :: MacroSlot -> Text
@@ -720,17 +728,17 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
                           , isRecent     = False
                           , action       = PaletteAct (ExecutePaletteMacroSlot slot.slotId)
                           }
-                | slot <- ws.macroStore.slots
+                | slot <- ws.tools.macroStore.slots
                 , not (null slot.steps)
                 ]
 
             effectiveCmdQuery :: Text
-            effectiveCmdQuery = case resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery of
+            effectiveCmdQuery = case resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery of
                 PaletteInputCommands q -> q
-                _                      -> ws.quickPalette.commandPaletteQuery
+                _                      -> ws.tools.quickPalette.commandPaletteQuery
         in  rankQuickCommandCandidates
                 effectiveCmdQuery
-                ws.quickPalette.recentCmdKeys
+                ws.tools.quickPalette.recentCmdKeys
                 (appEntries <> templateEntries <> extEntries <> macroBasicEntries <> macroSlotEntries)
 
 -- | 'PaletteCommandKey' から対応する 'ClientAction' を O(1) で復元する。
@@ -777,13 +785,13 @@ syncPaletteCandidatesCache msgs state = modifyWorkspace syncWs state
 
     syncWs :: WorkspaceState -> WorkspaceState
     syncWs ws
-        | ws.activeModal /= Just ModalCommandPalette =
-            if isNothing ws.viewCache.vcPalette
+        | ws.ui.activeModal /= Just ModalCommandPalette =
+            if isNothing ws.account.viewCache.vcPalette
                 then ws
-                else ws { viewCache = ws.viewCache { vcPalette = Nothing } }
+                else ws { account = ws.account { viewCache = ws.account.viewCache { vcPalette = Nothing } } }
         | otherwise =
             let effInput :: EffectivePaletteInput
-                effInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
+                effInput = resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery
 
                 nextCache :: PaletteCandidatesCache
                 nextCache = case effInput of
@@ -819,7 +827,7 @@ syncPaletteCandidatesCache msgs state = modifyWorkspace syncWs state
                             , pccCommands = []
                             , pccHeadings = []
                             }
-            in  ws { viewCache = ws.viewCache { vcPalette = Just nextCache } }
+            in  ws { account = ws.account { viewCache = ws.account.viewCache { vcPalette = Just nextCache } } }
 
 -- | 文書クイックスイッチャー候補一覧をキャッシュ優先で解決する。
 resolvePaletteDocCandidates :: UiMessages -> ClientState -> [QuickDocCandidate]
@@ -827,8 +835,8 @@ resolvePaletteDocCandidates msgs state = case workspaceMaybe state of
     Nothing -> []
     Just ws ->
         let effInput :: EffectivePaletteInput
-            effInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
-        in  case ws.viewCache.vcPalette of
+            effInput = resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery
+        in  case ws.account.viewCache.vcPalette of
                 Just cached
                     | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
                         cached.pccDocs
@@ -840,8 +848,8 @@ resolvePaletteCommandCandidates msgs state = case workspaceMaybe state of
     Nothing -> []
     Just ws ->
         let effInput :: EffectivePaletteInput
-            effInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
-        in  case ws.viewCache.vcPalette of
+            effInput = resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery
+        in  case ws.account.viewCache.vcPalette of
                 Just cached
                     | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
                         map (\ c -> c { action = paletteCommandKeyToAction c.action }) cached.pccCommands
@@ -853,8 +861,8 @@ resolvePaletteHeadingCandidates state rawHeadingQuery = case workspaceMaybe stat
     Nothing -> []
     Just ws ->
         let effInput :: EffectivePaletteInput
-            effInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
-        in  case ws.viewCache.vcPalette of
+            effInput = resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery
+        in  case ws.account.viewCache.vcPalette of
                 Just cached
                     | cached.pccInput == effInput && cached.pccLocale == resolveStateLocale state ->
                         cached.pccHeadings
@@ -943,16 +951,16 @@ deriving instance Show EscapeResolution
 -- ビジー状態（保存・復元・削除・アカウント操作実行中等）で閉鎖抑止中の場合は 'Nothing' を返す。
 resolveEscapeModalAction :: ClientState -> Maybe ClientAction
 resolveEscapeModalAction st = case st.session of
-    SessionWorkspace _ ws -> case ws.activeConfirm of
+    SessionWorkspace _ ws -> case ws.ui.activeConfirm of
         Just dlg -> Just (confirmCancelAction dlg)
-        Nothing  -> case ws.activeModal of
+        Nothing  -> case ws.ui.activeModal of
             Nothing -> Nothing
             Just modal -> case modal of
                 ModalSettings _
                     | isSettingsModalBusy st -> Nothing
                     | otherwise              -> Just (DisplayAct CloseSettingsModal)
                 ModalBackupZip
-                    | ws.backupZip.isZipExporting || ws.backupZip.isRestoring || ws.bulkExport.isBulkExporting -> Nothing
+                    | ws.transfer.backupZip.isZipExporting || ws.transfer.backupZip.isRestoring || ws.transfer.bulkExport.isBulkExporting -> Nothing
                     | otherwise -> Just (BackupZipAct CloseBackupZipModal)
                 ModalDiffBeforeSave ->
                     Just (RevisionDiffAct CloseDiffBeforeSaveModal)
@@ -968,10 +976,10 @@ resolveEscapeModalAction st = case st.session of
                 ModalExport ->
                     Just (ExportModalAct CloseExportModal)
                 ModalTemplate
-                    | ws.templateModal.saving || isJust ws.templateModal.deletingId -> Nothing
+                    | ws.tools.templateModal.saving || isJust ws.tools.templateModal.deletingId -> Nothing
                     | otherwise -> Just (TemplateAct TemplateCloseModal)
                 ModalShare
-                    | ws.shareModal.submitting -> Nothing
+                    | ws.transfer.shareModal.submitting -> Nothing
                     | otherwise -> Just (ShareAct ShareCloseModal)
                 ModalDraftCenter ->
                     Just (DraftCenterMergeAct CloseDraftCenter)
@@ -997,7 +1005,7 @@ resolveEscapeModalAction st = case st.session of
 -- | いずれかの確認ダイアログまたはモーダルが画面上に表示中かを判定する（ビジー抑止中を含む）。
 hasAnyConfirmOrModalOpen :: ClientState -> Bool
 hasAnyConfirmOrModalOpen st = case st.session of
-    SessionWorkspace _ ws          -> isJust ws.activeConfirm || isJust ws.activeModal
+    SessionWorkspace _ ws          -> isJust ws.ui.activeConfirm || isJust ws.ui.activeModal
     SessionUnauthenticated _ mT _  -> isJust mT
     SessionPublicShare _ _ mT      -> isJust mT
     SessionBooting                 -> False
@@ -1005,7 +1013,7 @@ hasAnyConfirmOrModalOpen st = case st.session of
 -- | いずれかのメニュー／ポップオーバーが開いていれば、対応するフォーカス復帰ターゲットを返す。
 activeMenuFocusTarget :: ClientState -> Maybe MenuFocusTarget
 activeMenuFocusTarget st = case st.session of
-    SessionWorkspace _ ws -> case ws.activeMenu of
+    SessionWorkspace _ ws -> case ws.ui.activeMenu of
         Just MenuWritingStats  -> Just FocusStatsTrigger
         Just MenuHeader        -> Just FocusHeaderOverflowTrigger
         Just MenuEditorToolbar -> Just FocusEditorOverflowTrigger
@@ -1019,7 +1027,7 @@ activeMenuFocusTarget st = case st.session of
 -- | 画面上に現在可視の検索パネルが開いているかを判定する。
 isSearchPanelVisible :: ClientState -> Bool
 isSearchPanelVisible st =
-    withWorkspaceOr False (\ ws -> isJust ws.activeEditor && ws.searchPanel.isOpen) st
+    withWorkspaceOr False (\ ws -> isJust ws.editor.activeEditor && ws.editor.searchPanel.isOpen) st
         && isEditorPaneVisible st
 
 -- | 画面上に現在可視のステータス通知トーストが存在するかを判定する（公開共有画面はトースト非描画）。
@@ -1045,11 +1053,11 @@ resolveEscapeAction toastFocused inSearchContext plainEscape st
         Just (EscapeCloseMenu target)
     | Just ws <- workspaceMaybe st, isSearchPanelVisible st =
         if inSearchContext
-            then Just (EscapeCloseSearch (ws.editorViewMode /= ModePreview))
+            then Just (EscapeCloseSearch (ws.editor.editorViewMode /= ModePreview))
             else Nothing
     | hasVisibleNoticeToast st =
         Just (EscapeDispatch (DisplayAct DismissNotice))
-    | plainEscape, withWorkspaceOr False (.zenModeActive) st =
+    | plainEscape, withWorkspaceOr False (.ui.zenModeActive) st =
         Just (EscapeDispatch (DisplayAct ExitZenMode))
     | otherwise =
         Nothing
@@ -1059,8 +1067,8 @@ resolveEscapeAction toastFocused inSearchContext plainEscape st
 resolveMergeShortcutAction :: MergeShortcutKey -> ClientState -> Maybe ClientAction
 resolveMergeShortcutAction key st = case workspaceMaybe st of
     Just ws
-        | isNothing ws.activeConfirm
-        , Just (ModalConflictMerge (MergeReady mSess)) <- ws.activeModal
+        | isNothing ws.ui.activeConfirm
+        , Just (ModalConflictMerge (MergeReady mSess)) <- ws.ui.activeModal
         , mSess.mergeViewTab == MergeTabResolve
         , not (mSess.isSavingMerge || mSess.isSavingAsNew)
         , mSess.mergeOutcome.conflictCount > 0 ->
@@ -1098,19 +1106,19 @@ resolveMergeShortcutAction key st = case workspaceMaybe st of
 buildUiKeyContext :: ClientState -> UiKeyContext
 buildUiKeyContext st =
     let hasConfirm :: Bool
-        hasConfirm = withWorkspaceOr False (isJust . (.activeConfirm)) st
+        hasConfirm = withWorkspaceOr False (isJust . (.ui.activeConfirm)) st
     in  UiKeyContext
             { isAuthenticated       = isWorkspaceSession st
             , hasActiveModal        = hasAnyConfirmOrModalOpen st
             , hasShortcutsModal     = not hasConfirm && isSettingsTabOpen SettingsTabShortcuts st
             , hasCommandPalette     = not hasConfirm && isCommandPaletteOpen st
             , hasMergeModal         = isJust (resolveMergeShortcutAction MergeShortcutNext st)
-            , hasVisibleEditorShell = withWorkspaceOr False (isJust . (.activeEditor)) st && isEditorPaneVisible st
-            , isPreviewOnlyMode     = withWorkspaceOr False (\ ws -> isJust ws.activeEditor && ws.editorViewMode == ModePreview) st && isEditorPaneVisible st
-            , hasSidePanelOpen      = withWorkspaceOr False (.revisionHistory.isOpen) st
+            , hasVisibleEditorShell = withWorkspaceOr False (isJust . (.editor.activeEditor)) st && isEditorPaneVisible st
+            , isPreviewOnlyMode     = withWorkspaceOr False (\ ws -> isJust ws.editor.activeEditor && ws.editor.editorViewMode == ModePreview) st && isEditorPaneVisible st
+            , hasSidePanelOpen      = withWorkspaceOr False (.tools.revisionHistory.isOpen) st
             , hasSearchPanel        = isSearchPanelVisible st
             , hasActiveMenu         = isJust (activeMenuFocusTarget st)
             , hasDismissibleModal   = isJust (resolveEscapeModalAction st)
             , hasDismissibleToast   = hasVisibleNoticeToast st
-            , isZenModeActive       = withWorkspaceOr False (.zenModeActive) st
+            , isZenModeActive       = withWorkspaceOr False (.ui.zenModeActive) st
             }

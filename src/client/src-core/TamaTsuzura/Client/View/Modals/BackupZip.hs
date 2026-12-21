@@ -49,6 +49,10 @@ import           TamaTsuzura.Client.State
     , ClientState(..)
     , DeviceState(..)
     , FilterState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , currentAuthSession
     )
@@ -74,25 +78,25 @@ viewBackupZipModal msgs state ws =
         bUi = msgs.backupZipUi
 
         bz :: BackupZipModalState
-        bz = ws.backupZip
+        bz = ws.transfer.backupZip
 
         isBusy :: Bool
-        isBusy = bz.isZipExporting || bz.isRestoring || ws.bulkExport.isBulkExporting
+        isBusy = bz.isZipExporting || bz.isRestoring || ws.transfer.bulkExport.isBulkExporting
 
         isWorkspaceImportBusy :: Bool
         isWorkspaceImportBusy =
-            ws.isImportingDocument
-                || ws.isCreatingDocument
-                || isJust ws.duplicatingDocId
-                || ws.bulkOrganize.isMutating
-                || ws.bulkTrash.isBulkTrashMutating
+            ws.list.isImportingDocument
+                || ws.list.isCreatingDocument
+                || isJust ws.organize.duplicatingDocId
+                || ws.organize.bulkOrganize.isMutating
+                || ws.transfer.bulkTrash.isBulkTrashMutating
 
         isOfflineCtx :: Bool
         isOfflineCtx = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         bulkProgressView :: View () () ClientState ClientAction
-        bulkProgressView = case ws.bulkExport.bulkExportProgress of
-            Just (doneCnt, totalCnt) | ws.bulkExport.isBulkExporting ->
+        bulkProgressView = case ws.transfer.bulkExport.bulkExportProgress of
+            Just (doneCnt, totalCnt) | ws.transfer.bulkExport.isBulkExporting ->
                 renderProgressRow msgs.actionBulkExporting doneCnt totalCnt (BackupZipAct CancelBulkExport)
             _ -> H.span_ [ HP.class_ "tt-slot-empty" ] []
 
@@ -129,7 +133,7 @@ viewBackupZipModal msgs state ws =
                         not isBusy
                             && not isWorkspaceImportBusy
                             && not bz.isLoadingExisting
-                            && not ws.isLoggingOut
+                            && not ws.ui.isLoggingOut
                             && importCount > 0
 
                     startLabel :: Text
@@ -256,7 +260,7 @@ viewBackupZipModal msgs state ws =
                               , HP.class_ "tt-backup-include-trashed-checkbox"
                               , HP.checked_ bz.backupIncludeTrashed
                               , HE.onChange (const (BackupZipAct ToggleBackupIncludeTrashed))
-                              ] <> disabledAttr (isBusy || ws.bulkExport.isBulkExporting || ws.isLoggingOut)
+                              ] <> disabledAttr (isBusy || ws.transfer.bulkExport.isBulkExporting || ws.ui.isLoggingOut)
                             )
                         , H.span_ [] [ text (ms bUi.jsonBackupIncludeTrashedLabel) ]
                         ]
@@ -266,7 +270,7 @@ viewBackupZipModal msgs state ws =
                               , HP.class_ "tt-backup-include-revisions-checkbox"
                               , HP.checked_ (bz.backupIncludeRevisions && not isOfflineCtx)
                               , HE.onChange (const (BackupZipAct ToggleBackupIncludeRevisions))
-                              ] <> disabledAttr (isBusy || ws.bulkExport.isBulkExporting || ws.isLoggingOut || isOfflineCtx)
+                              ] <> disabledAttr (isBusy || ws.transfer.bulkExport.isBulkExporting || ws.ui.isLoggingOut || isOfflineCtx)
                             )
                         , H.span_ [] [ text (ms bUi.jsonBackupIncludeRevisionsLabel) ]
                         ]
@@ -274,14 +278,14 @@ viewBackupZipModal msgs state ws =
                 , if isOfflineCtx
                     then H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.jsonBackupRevisionsOfflineHint) ]
                     else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                , if ws.bulkExport.isBulkExporting
+                , if ws.transfer.bulkExport.isBulkExporting
                     then H.span_ [ HP.class_ "tt-slot-empty" ] []
                     else H.div_ [ HP.class_ "tt-backup-action-row" ]
                         [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-json-backup-run-btn"
                               , HE.onClick (BackupZipAct RequestBulkExport)
-                              ] <> disabledAttr (isBusy || ws.isLoggingOut)
+                              ] <> disabledAttr (isBusy || ws.ui.isLoggingOut)
                             )
                             [ text (ms bUi.actionStartJsonBackup) ]
                         ]
@@ -297,7 +301,7 @@ viewBackupZipModal msgs state ws =
                         ]
                   ]
                     <> [ H.p_ [ HP.class_ "tt-backup-zip-hint" ] [ text (ms bUi.zipScopeTrashHint) ]
-                       | bz.zipScope == ZipScopeCurrentFilter && ws.filterState.status == StatusTrashed
+                       | bz.zipScope == ZipScopeCurrentFilter && ws.list.filterState.status == StatusTrashed
                        ]
                     <> [ H.div_ [ HP.class_ "tt-backup-zip-error", HP.role_ "alert" ] [ text (ms errTxt) ]
                        | Just errTxt <- [bz.zipExportError]
@@ -307,7 +311,7 @@ viewBackupZipModal msgs state ws =
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-zip-export-run-btn"
                                   , HE.onClick (BackupZipAct RequestZipExport)
-                                  ] <> disabledAttr (isBusy || ws.isLoggingOut)
+                                  ] <> disabledAttr (isBusy || ws.ui.isLoggingOut)
                                 )
                                 [ text (ms bUi.actionStartZipExport) ]
                             ]
@@ -327,7 +331,7 @@ viewBackupZipModal msgs state ws =
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-secondary tt-backup-pick-btn"
                                       , HE.onClick (BackupZipAct RequestPickBackupJsonFile)
-                                      ] <> disabledAttr (isBusy || isWorkspaceImportBusy || ws.isLoggingOut)
+                                      ] <> disabledAttr (isBusy || isWorkspaceImportBusy || ws.ui.isLoggingOut)
                                     )
                                     [ text (ms (if isJust bz.parsedBundle || isJust bz.parsedZipArchive then bUi.actionChangeBackupFile else bUi.actionPickBackupFile)) ]
                               ]
@@ -354,9 +358,9 @@ viewBackupZipModal msgs state ws =
                     [ H.input_
                         ( [ HP.type_ "checkbox"
                           , HP.class_ "tt-import-frontmatter-checkbox"
-                          , HP.checked_ ws.importParseFrontmatter
+                          , HP.checked_ ws.transfer.importParseFrontmatter
                           , HE.onChange (const (BackupZipAct ToggleImportParseFrontmatter))
-                          ] <> disabledAttr (isBusy || ws.isImportingDocument || ws.isLoggingOut)
+                          ] <> disabledAttr (isBusy || ws.list.isImportingDocument || ws.ui.isLoggingOut)
                         )
                     , H.span_ [] [ text (ms bUi.importFrontmatterLabel) ]
                     ]
@@ -366,7 +370,7 @@ viewBackupZipModal msgs state ws =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-md-import-trigger-btn"
                           , HE.onClick (BackupZipAct RequestImportDocument)
-                          ] <> disabledAttr (isBusy || isSwrPending state || ws.isImportingDocument || ws.isCreatingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating || ws.isLoggingOut)
+                          ] <> disabledAttr (isBusy || isSwrPending state || ws.list.isImportingDocument || ws.list.isCreatingDocument || isJust ws.organize.duplicatingDocId || ws.organize.bulkOrganize.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating || ws.ui.isLoggingOut)
                         )
                         [ text (ms msgs.actionImport) ]
                     ]
@@ -380,9 +384,9 @@ viewBackupZipModal msgs state ws =
                 ( [ HP.type_ "radio"
                   , HP.name_ "tt-zip-export-scope"
                   , HP.value_ (ms rawVal)
-                  , HP.checked_ (ws.backupZip.zipScope == scopeVal)
+                  , HP.checked_ (ws.transfer.backupZip.zipScope == scopeVal)
                   , HE.onChange (const (BackupZipAct (SetZipExportScope scopeVal)))
-                  ] <> disabledAttr (ws.backupZip.isZipExporting || ws.backupZip.isRestoring)
+                  ] <> disabledAttr (ws.transfer.backupZip.isZipExporting || ws.transfer.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
             ]
@@ -394,9 +398,9 @@ viewBackupZipModal msgs state ws =
                 ( [ HP.type_ "radio"
                   , HP.name_ "tt-backup-restore-policy"
                   , HP.value_ (ms rawVal)
-                  , HP.checked_ (ws.backupZip.conflictPolicy == polVal)
+                  , HP.checked_ (ws.transfer.backupZip.conflictPolicy == polVal)
                   , HE.onChange (const (BackupZipAct (SetBackupRestoreConflictPolicy polVal)))
-                  ] <> disabledAttr (ws.backupZip.isZipExporting || ws.backupZip.isRestoring)
+                  ] <> disabledAttr (ws.transfer.backupZip.isZipExporting || ws.transfer.backupZip.isRestoring)
                 )
             , H.span_ [] [ text (ms lbl) ]
             ]

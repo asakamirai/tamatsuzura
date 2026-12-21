@@ -323,6 +323,17 @@ import           TamaTsuzura.Client.State
     , StatusNotice(..)
     , TemplateModalState(..)
     , WorkspaceLoadState(..)
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsCursorState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , WritingStatsState(..)
     , activeDraftOrEmpty
@@ -463,14 +474,14 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
         modify (applyDocumentsResult env.messages reqSeq eDocs)
         stAfter <- get
         for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
-            when (isRight eDocs && reqSeq == wsAfter.listRequestSeq) $
-                modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { listDataLoaded = True } })
-            when (wsAfter.isServingOfflineCache && reqSeq == wsAfter.listRequestSeq) $
+            when (isRight eDocs && reqSeq == wsAfter.list.listRequestSeq) $
+                modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { listDataLoaded = True } } })
+            when (wsAfter.cache.isServingOfflineCache && reqSeq == wsAfter.list.listRequestSeq) $
                 let uid :: UserId
                     uid = authModeUserId modeAfter
 
                     q :: Text
-                    q = Txt.strip wsAfter.filterState.searchInput
+                    q = Txt.strip wsAfter.list.filterState.searchInput
                 in  unless (Txt.null q) $
                         io (OfflineSyncAct . OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
 
@@ -480,12 +491,12 @@ handleLoadMoreDocuments env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) -> case authModeSession mode of
         Just _
-            | not ws.isLoadingDocuments
-                && not ws.isLoadingMoreDocuments
-                && not ws.isServingOfflineCache
+            | not ws.list.isLoadingDocuments
+                && not ws.list.isLoadingMoreDocuments
+                && not ws.cache.isServingOfflineCache
                 && st.device.networkStatus == NetworkOnline
-            , Just nextCur <- ws.documentsNextCursor ->
-                case buildListQueryFromFilter ws.filterState of
+            , Just nextCur <- ws.list.documentsNextCursor ->
+                case buildListQueryFromFilter ws.list.filterState of
                     Left vErr ->
                         modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
                     Right baseQuery -> do
@@ -493,7 +504,7 @@ handleLoadMoreDocuments env = do
                             authSeq = st.device.authSessionSeq
 
                             nextSeq :: ReqSeq DocsListTag
-                            nextSeq = nextReqSeq ws.listRequestSeq
+                            nextSeq = nextReqSeq ws.list.listRequestSeq
 
                             pageQuery :: DocumentListQuery
                             pageQuery = baseQuery
@@ -503,8 +514,10 @@ handleLoadMoreDocuments env = do
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing }
                             , w
-                                { listRequestSeq         = nextSeq
-                                , isLoadingMoreDocuments = True
+                                { list = w.list
+                                    { listRequestSeq         = nextSeq
+                                    , isLoadingMoreDocuments = True
+                                    }
                                 }
                             )
                         withAuthedApi env (\ api -> DocumentsAct . MoreDocumentsLoaded authSeq nextSeq <$> listDocuments api pageQuery)
@@ -526,8 +539,8 @@ handleSelectSortOrder :: ClientEnv -> DocumentSortOrder -> Effect () () ClientSt
 handleSelectSortOrder env nextSort = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (ws.filterState.sortOrder /= nextSort) $ do
-            modifyWorkspaceM (\ w -> w { filterState = w.filterState { sortOrder = nextSort } })
+        when (ws.list.filterState.sortOrder /= nextSort) $ do
+            modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { sortOrder = nextSort } } })
             reloadDocumentsForCurrentFilter env
 
 -- | 'TagsLoaded' アクションを処理する: @GET /api/tags?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
@@ -541,7 +554,7 @@ handleTagsLoaded env seqNo fetchedStatus eTags =
     guardAuthResponse env seqNo eTags $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (fetchedStatus == ws.filterState.status) $
+            when (fetchedStatus == ws.list.filterState.status) $
                 modify (applyTagsResult eTags)
 
 -- | 'FoldersLoaded' アクションを処理する: @GET /api/folders?status=...@ の結果受信 (認証セッション世代番号, 対象ステータス, 結果)
@@ -555,7 +568,7 @@ handleFoldersLoaded env seqNo fetchedStatus eFolders =
     guardAuthResponse env seqNo eFolders $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (fetchedStatus == ws.filterState.status) $
+            when (fetchedStatus == ws.list.filterState.status) $
                 modify (applyFoldersResult eFolders)
 
 -- | 'RequestStatusFilter' アクションを処理する: 稼働中 / ゴミ箱タブの切替要求 (未保存変更があれば確認ダイアログ)
@@ -563,12 +576,12 @@ handleRequestStatusFilter :: ClientEnv -> DocumentStatusFilter -> Effect () () C
 handleRequestStatusFilter env nextStatus = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        if ws.filterState.status == nextStatus
-            || ws.bulkOrganize.isMutating
-            || ws.bulkTrash.isBulkTrashMutating
+        if ws.list.filterState.status == nextStatus
+            || ws.organize.bulkOrganize.isMutating
+            || ws.transfer.bulkTrash.isBulkTrashMutating
             then pure ()
             else if isCurrentDocumentDirty st
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavSwitchStatus nextStatus)) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavSwitchStatus nextStatus)) } })
                 else executeNavigation env (NavSwitchStatus nextStatus)
 
 -- | 'UpdateListSearchInput' アクションを処理する: 文書一覧の検索入力欄の変更 (空クリア時は即時、入力時はデバウンス後に自動再検索)
@@ -577,17 +590,19 @@ handleUpdateListSearchInput env txt = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let wasNonEmpty :: Bool
-            wasNonEmpty = not (Txt.null (Txt.strip ws.filterState.searchInput))
+            wasNonEmpty = not (Txt.null (Txt.strip ws.list.filterState.searchInput))
 
             isNowEmpty :: Bool
             isNowEmpty = Txt.null (Txt.strip txt)
 
             nextDebSeq :: ReqSeq ListSearchDebounceTag
-            nextDebSeq = nextReqSeq ws.listSearchDebounceSeq
+            nextDebSeq = nextReqSeq ws.list.listSearchDebounceSeq
         modifyWorkspaceM $ \ w -> w
-            { filterState           = w.filterState { searchInput = txt }
-            , savedSearch           = w.savedSearch { listSearchMatches = Map.empty }
-            , listSearchDebounceSeq = nextDebSeq
+            { list     = w.list
+                { filterState           = w.list.filterState { searchInput = txt }
+                , listSearchDebounceSeq = nextDebSeq
+                }
+            , organize = w.organize { savedSearch = w.organize.savedSearch { listSearchMatches = Map.empty } }
             }
         if wasNonEmpty && isNowEmpty
             then reloadDocumentsForCurrentFilter env
@@ -599,7 +614,7 @@ handleListSearchDebounceFired :: ClientEnv -> SessionSeq -> ReqSeq ListSearchDeb
 handleListSearchDebounceFired env seqNo debSeq = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (seqNo == st.device.authSessionSeq && debSeq == ws.listSearchDebounceSeq) $
+        when (seqNo == st.device.authSessionSeq && debSeq == ws.list.listSearchDebounceSeq) $
             reloadDocumentsForCurrentFilter env
 
 -- | 'SubmitListSearch' アクションを処理する: 文書一覧の検索実行 (進行中デバウンスをキャンセルして即時実行)
@@ -610,10 +625,12 @@ handleSubmitListSearch = reloadDocumentsForCurrentFilter
 handleSelectFilterTag :: ClientEnv -> Maybe Tag -> Effect () () ClientState ClientAction
 handleSelectFilterTag env mTag = do
     modifyWorkspaceM $ \ w -> w
-        { filterState = w.filterState
+        { list = w.list
+            { filterState = w.list.filterState
             { tagSelection = case mTag of
                 Nothing -> TagFilterAll
-                Just tg -> mkTagFilterFromList [tg] (filterTagFilterMode w.filterState)
+                Just tg -> mkTagFilterFromList [tg] (filterTagFilterMode w.list.filterState)
+            }
             }
         }
     reloadDocumentsForCurrentFilter env
@@ -624,17 +641,19 @@ handleAddFilterTag env nextTag = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let curTags :: [Tag]
-            curTags = filterSelectedTags ws.filterState
+            curTags = filterSelectedTags ws.list.filterState
 
             canAppend :: Bool
             canAppend = nextTag `notElem` curTags && length curTags < maxTagsPerDocument
 
             nextTags :: [Tag]
             nextTags = if canAppend then curTags <> [nextTag] else curTags
-        when (nextTags /= curTags || filterUntaggedOnly ws.filterState) $ do
+        when (nextTags /= curTags || filterUntaggedOnly ws.list.filterState) $ do
             modifyWorkspaceM $ \ w -> w
-                { filterState = w.filterState
-                    { tagSelection = mkTagFilterFromList nextTags (filterTagFilterMode w.filterState)
+                { list = w.list
+                    { filterState = w.list.filterState
+                    { tagSelection = mkTagFilterFromList nextTags (filterTagFilterMode w.list.filterState)
+                    }
                     }
                 }
             reloadDocumentsForCurrentFilter env
@@ -645,21 +664,21 @@ handleRemoveFilterTag env targetTag = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let curTags :: [Tag]
-            curTags = filterSelectedTags ws.filterState
+            curTags = filterSelectedTags ws.list.filterState
 
             nextTags :: [Tag]
             nextTags = filter (/= targetTag) curTags
         when (nextTags /= curTags) $ do
-            modifyWorkspaceM (\ w -> w { filterState = w.filterState { tagSelection = mkTagFilterFromList nextTags (filterTagFilterMode w.filterState) } })
+            modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { tagSelection = mkTagFilterFromList nextTags (filterTagFilterMode w.list.filterState) } } })
             reloadDocumentsForCurrentFilter env
 
 -- | 'SetFilterTagMode' アクションを処理する: 複数タグ絞り込みの AND / OR 結合モードを切り替える
 handleSetFilterTagMode :: ClientEnv -> TagFilterMode -> Effect () () ClientState ClientAction
 handleSetFilterTagMode env nextMode = do
     st <- get
-    for_ (workspaceMaybe st) $ \ ws -> case ws.filterState.tagSelection of
+    for_ (workspaceMaybe st) $ \ ws -> case ws.list.filterState.tagSelection of
         TagFilterTags ts curMode | curMode /= nextMode -> do
-            modifyWorkspaceM (\ w -> w { filterState = w.filterState { tagSelection = TagFilterTags ts nextMode } })
+            modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { tagSelection = TagFilterTags ts nextMode } } })
             when (tagSetSize ts >= 2) (reloadDocumentsForCurrentFilter env)
         _ -> pure ()
 
@@ -668,14 +687,16 @@ handleToggleFilterUntagged :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleFilterUntagged env = do
     modifyWorkspaceM $ \ w ->
         let nextTagFilter :: TagFilter
-            nextTagFilter = case w.filterState.tagSelection of
+            nextTagFilter = case w.list.filterState.tagSelection of
                 TagFilterUntagged -> TagFilterAll
                 _                 -> TagFilterUntagged
         in  w
-                { filterState = w.filterState
+            { list = w.list
+                { filterState = w.list.filterState
                     { tagSelection = nextTagFilter
                     }
                 }
+            }
     reloadDocumentsForCurrentFilter env
 
 -- | 'SelectFilterFormat' アクションを処理する: 文書フォーマット絞り込み (すべて / Markdown / テキスト) を切り替える
@@ -683,31 +704,31 @@ handleSelectFilterFormat :: ClientEnv -> Maybe DocumentFormat -> Effect () () Cl
 handleSelectFilterFormat env mFmt = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (ws.filterState.selectedFormat /= mFmt) $ do
-            modifyWorkspaceM (\ w -> w { filterState = w.filterState { selectedFormat = mFmt } })
+        when (ws.list.filterState.selectedFormat /= mFmt) $ do
+            modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { selectedFormat = mFmt } } })
             reloadDocumentsForCurrentFilter env
 
 -- | 'ToggleFilterPinned' アクションを処理する: ピン留め文書のみ (@pinned=true@) 絞り込みを切り替える
 handleToggleFilterPinned :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleFilterPinned env = do
-    modifyWorkspaceM (\ w -> w { filterState = w.filterState { onlyPinned = not w.filterState.onlyPinned } })
+    modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { onlyPinned = not w.list.filterState.onlyPinned } } })
     reloadDocumentsForCurrentFilter env
 
 -- | 'SelectFilterFolder' アクションを処理する: フォルダフィルタの変更 (すべて / 未分類ルート / 指定フォルダ)
 handleSelectFilterFolder :: ClientEnv -> FolderSelection -> Effect () () ClientState ClientAction
 handleSelectFilterFolder env nextSel = do
-    modifyWorkspaceM (\ w -> w { filterState = w.filterState { folderSelection = nextSel } })
+    modifyWorkspaceM (\ w -> w { list = w.list { filterState = w.list.filterState { folderSelection = nextSel } } })
     reloadDocumentsForCurrentFilter env
 
 -- | 'ToggleFolderTreeExpand' アクションを処理する: フォルダ階層ツリーの指定親フォルダの折りたたみ／展開を切り替える
 handleToggleFolderTreeExpand :: FolderPath -> Effect () () ClientState ClientAction
 handleToggleFolderTreeExpand fp =
-    modifyWorkspaceM (\ w -> w { collapsedFolders = toggleCollapsedFolder fp w.collapsedFolders })
+    modifyWorkspaceM (\ w -> w { organize = w.organize { collapsedFolders = toggleCollapsedFolder fp w.organize.collapsedFolders } })
 
 -- | 'ToggleIncludeSubfolders' アクションを処理する: サブフォルダ含むオプションの変更
 handleToggleIncludeSubfolders :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleToggleIncludeSubfolders env inc = do
-    modifyWorkspaceM (\ w -> w { filterState = setFilterIncludeSubfolders inc w.filterState })
+    modifyWorkspaceM (\ w -> w { list = w.list { filterState = setFilterIncludeSubfolders inc w.list.filterState } })
     reloadDocumentsForCurrentFilter env
 
 -- | 'ClearFilters' アクションを処理する: 検索・タグ・形式・ピン留め・フォルダフィルタの一括解除
@@ -716,10 +737,12 @@ handleClearFilters env = do
     modifyWorkspaceWithDeviceM $ \ d w ->
         ( d { lastError = Nothing }
         , w
-            { filterState = (setFilterStatus w.filterState.status defaultFilterState)
-                { sortOrder = w.filterState.sortOrder
+            { list     = w.list
+                { filterState = (setFilterStatus w.list.filterState.status defaultFilterState)
+                { sortOrder = w.list.filterState.sortOrder
                 }
-            , savedSearch = w.savedSearch { listSearchMatches = Map.empty }
+                }
+            , organize = w.organize { savedSearch = w.organize.savedSearch { listSearchMatches = Map.empty } }
             }
         )
     reloadDocumentsForCurrentFilter env
@@ -729,18 +752,20 @@ handleToggleSavedSearchForm :: Effect () () ClientState ClientAction
 handleToggleSavedSearchForm =
     modifyWorkspaceM $ \ w ->
         let nextOpen :: Bool
-            nextOpen = not w.savedSearch.isFormOpen
+            nextOpen = not w.organize.savedSearch.isFormOpen
         in  w
-                { savedSearch = w.savedSearch
+            { organize = w.organize
+                { savedSearch = w.organize.savedSearch
                     { isFormOpen           = nextOpen
-                    , savedSearchNameInput = if nextOpen then w.savedSearch.savedSearchNameInput else ""
+                    , savedSearchNameInput = if nextOpen then w.organize.savedSearch.savedSearchNameInput else ""
                     }
                 }
+            }
 
 -- | 'UpdateSavedSearchName' アクションを処理する: 保存済み検索の名前入力欄を更新する
 handleUpdateSavedSearchName :: Text -> Effect () () ClientState ClientAction
 handleUpdateSavedSearchName txt =
-    modifyWorkspaceM (\ w -> w { savedSearch = w.savedSearch { savedSearchNameInput = txt } })
+    modifyWorkspaceM (\ w -> w { organize = w.organize { savedSearch = w.organize.savedSearch { savedSearchNameInput = txt } } })
 
 -- | 'SaveCurrentSearch' アクションを処理する: 現在の検索・絞込条件を保存済み検索（スマートビュー）として保存・同期する
 handleSaveCurrentSearch :: ClientEnv -> Effect () () ClientState ClientAction
@@ -751,20 +776,20 @@ handleSaveCurrentSearch env = do
             oUi = env.messages.organizeUi
 
             rawName :: Text
-            rawName = Txt.strip ws.savedSearch.savedSearchNameInput
+            rawName = Txt.strip ws.organize.savedSearch.savedSearchNameInput
         if Txt.null rawName || Txt.any Char.isControl rawName
             then modify (setAutoDismissNotice oUi.noticeSavedSearchNameEmpty)
-            else if length ws.savedSearch.savedSearches >= maxSavedSearchesCount
+            else if length ws.organize.savedSearch.savedSearches >= maxSavedSearchesCount
                 then modify (setAutoDismissNotice oUi.noticeSavedSearchLimitReached)
                 else do
                     let clippedName :: Text
                         clippedName = Txt.take maxSavedSearchNameLength rawName
 
                         existingIds :: Set Text
-                        existingIds = Set.fromList (map (.id) ws.savedSearch.savedSearches)
+                        existingIds = Set.fromList (map (.id) ws.organize.savedSearch.savedSearches)
 
                         draftEntry :: SavedSearch
-                        draftEntry = filterStateToSavedSearch "" clippedName ws.filterState
+                        draftEntry = filterStateToSavedSearch "" clippedName ws.list.filterState
 
                         newId :: Text
                         newId = generateUniqueSavedSearchId existingIds draftEntry
@@ -782,12 +807,16 @@ handleSaveCurrentSearch env = do
                             }
                     modify $ setAutoDismissNotice oUi.noticeSavedSearchSaved . modifyWorkspace
                         (\ w -> w
-                            { savedSearch = w.savedSearch
-                                { savedSearches        = w.savedSearch.savedSearches <> [savedEntry]
+                            { organize = w.organize
+                                { savedSearch = w.organize.savedSearch
+                                { savedSearches        = w.organize.savedSearch.savedSearches <> [savedEntry]
                                 , isFormOpen           = False
                                 , savedSearchNameInput = ""
                                 }
-                            , prefsSync   = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
+                                }
+                            , account  = w.account
+                                { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq }
+                                }
                             }
                         )
                     persistCurrentUserPrefs env
@@ -838,10 +867,10 @@ handleSaveCurrentSearch env = do
 handleApplySavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleApplySavedSearch env targetId = do
     st <- get
-    for_ (workspaceMaybe st >>= \ ws -> find (\ ss -> ss.id == targetId) ws.savedSearch.savedSearches) $ \ ss -> do
+    for_ (workspaceMaybe st >>= \ ws -> find (\ ss -> ss.id == targetId) ws.organize.savedSearch.savedSearches) $ \ ss -> do
         modifyWorkspaceWithDeviceM $ \ d w ->
             ( d { lastError = Nothing }
-            , w { filterState = applySavedSearchToFilterState ss w.filterState }
+            , w { list = w.list { filterState = applySavedSearchToFilterState ss w.list.filterState } }
             )
         reloadDocumentsForCurrentFilter env
 
@@ -851,12 +880,14 @@ handleDeleteSavedSearch env targetId = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let nextSaved :: [SavedSearch]
-            nextSaved = filter (\ ss -> ss.id /= targetId) ws.savedSearch.savedSearches
-        when (length nextSaved /= length ws.savedSearch.savedSearches) $ do
+            nextSaved = filter (\ ss -> ss.id /= targetId) ws.organize.savedSearch.savedSearches
+        when (length nextSaved /= length ws.organize.savedSearch.savedSearches) $ do
             modify $ setAutoDismissNotice env.messages.organizeUi.noticeSavedSearchDeleted . modifyWorkspace
                 (\ w -> w
-                    { savedSearch = w.savedSearch { savedSearches = nextSaved }
-                    , prefsSync   = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
+                    { organize = w.organize { savedSearch = w.organize.savedSearch { savedSearches = nextSaved } }
+                    , account  = w.account
+                        { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq }
+                        }
                     }
                 )
             persistCurrentUserPrefs env
@@ -870,13 +901,13 @@ handleTogglePinDocument env docId = do
             uid = authModeUserId mode
         in  unless
                 ( isSwrPending st
-                    || Set.member docId ws.pinningDocIds
+                    || Set.member docId ws.organize.pinningDocIds
                     || isSavingDocId docId st
-                    || ws.restoringRevisionDoc == Just docId
-                    || isJust ws.mutatingDocumentId
-                    || ws.bulkTrash.isBulkTrashMutating
-                    || ws.bulkOrganize.isMutating
-                    || ws.syncingDocId == Just docId
+                    || ws.editor.restoringRevisionDoc == Just docId
+                    || isJust ws.editor.mutatingDocumentId
+                    || ws.transfer.bulkTrash.isBulkTrashMutating
+                    || ws.organize.bulkOrganize.isMutating
+                    || ws.sync.syncingDocId == Just docId
                 )
                 $ case resolvePinTargetState docId ws of
                     Nothing -> pure ()
@@ -889,7 +920,7 @@ handleTogglePinDocument env docId = do
                                 | st.device.networkStatus == NetworkOnline && not (isLocalDocumentId docId) -> do
                                     modifyWorkspaceWithDeviceM $ \ d w ->
                                         ( d { lastError = Nothing }
-                                        , w { pinningDocIds = Set.insert docId w.pinningDocIds }
+                                        , w { organize = w.organize { pinningDocIds = Set.insert docId w.organize.pinningDocIds } }
                                         )
                                     withAuthedApi env (\ api -> DocumentsAct . DocumentPinToggled st.device.authSessionSeq docId nextPinned <$> setDocumentPinned api session.csrfToken docId nextPinned)
                             _ ->
@@ -914,14 +945,14 @@ handleDocumentPinToggled env seqNo docId nextPinned eSummary =
                     let uid :: UserId
                         uid = authModeUserId modeAfter
                     io_ (env.offlineStore.broadcastTabEvent (TabDocPinned uid docId updatedSummary.isPinned))
-                    case lruLookup docId wsAfter.cachedDocLru of
+                    case lruLookup docId wsAfter.cache.cachedDocLru of
                         Just cd ->
                             io_ $ do
                                 now <- env.getCurrentUtcTime
                                 _ <- env.offlineStore.putCachedDocument (CachedDocument cd.ownerId cd.document now)
                                 pure ()
                         Nothing
-                            | Map.member docId wsAfter.cachedDocSummaries ->
+                            | Map.member docId wsAfter.cache.cachedDocSummaries ->
                                 io_ $ do
                                     eDisk <- env.offlineStore.getCachedDocument uid docId
                                     case eDisk of
@@ -932,14 +963,14 @@ handleDocumentPinToggled env seqNo docId nextPinned eSummary =
                                             pure ()
                                         _ -> pure ()
                             | otherwise -> pure ()
-                    for_ (Map.lookup docId wsAfter.pendingSaves) $ \ ps ->
+                    for_ (Map.lookup docId wsAfter.sync.pendingSaves) $ \ ps ->
                         io_ $ do
                             eWrite <- env.offlineStore.putPendingSave ps
                             when (isRight eWrite) (env.offlineStore.broadcastTabEvent (TabPendingUpdated uid))
             Left err | isNetworkError err, Just uid <- currentUserId stBefore -> do
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { networkStatus = NetworkOffline }
-                    , w { pinningDocIds = Set.delete docId w.pinningDocIds }
+                    , w { organize = w.organize { pinningDocIds = Set.delete docId w.organize.pinningDocIds } }
                     )
                 applyOfflinePinToggle env uid docId nextPinned
                 scheduleReconnectProbeIfOnline env
@@ -958,7 +989,7 @@ handleOfflinePinSourceLoaded env seqNo docId nextPinned eCached = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, _ws) ->
         when (seqNo == st.device.authSessionSeq) $ do
-            modifyWorkspaceM (\ w -> w { pinningDocIds = Set.delete docId w.pinningDocIds })
+            modifyWorkspaceM (\ w -> w { organize = w.organize { pinningDocIds = Set.delete docId w.organize.pinningDocIds } })
             let uid :: UserId
                 uid = authModeUserId mode
             case eCached of
@@ -974,20 +1005,20 @@ handleDuplicateDocument env docId = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
         if isSwrPending st
-            || ws.isCreatingDocument
-            || ws.isImportingDocument
-            || isJust ws.duplicatingDocId
-            || isJust ws.activeSave
-            || isJust ws.restoringRevisionDoc
-            || isJust ws.mutatingDocumentId
-            || ws.bulkTrash.isBulkTrashMutating
-            || ws.bulkOrganize.isMutating
+            || ws.list.isCreatingDocument
+            || ws.list.isImportingDocument
+            || isJust ws.organize.duplicatingDocId
+            || isJust ws.editor.activeSave
+            || isJust ws.editor.restoringRevisionDoc
+            || isJust ws.editor.mutatingDocumentId
+            || ws.transfer.bulkTrash.isBulkTrashMutating
+            || ws.organize.bulkOrganize.isMutating
             then pure ()
             else case resolvePinTargetState docId ws of
                 Just (_, True) -> pure () -- ゴミ箱内文書は複製不可
                 _ ->
                     if isCurrentDocumentDirty st
-                        then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavDuplicateDocument docId)) })
+                        then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavDuplicateDocument docId)) } })
                         else executeNavigation env (NavDuplicateDocument docId)
 
 -- | 'DuplicateSourceLoaded' アクションを処理する: オンライン複製時の元文書 @GET /api/documents/{id}@ 取得結果
@@ -1001,25 +1032,25 @@ handleDuplicateSourceLoaded env seqNo docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         st <- get
         for_ (workspaceWithMode st) $ \ (mode, ws) ->
-            when (ws.duplicatingDocId == Just docId) $
+            when (ws.organize.duplicatingDocId == Just docId) $
                 let uid :: UserId
                     uid = authModeUserId mode
                 in  case (authModeSession mode, eDoc) of
                         (Just session, Right sourceDoc) | not (isTrashed sourceDoc) ->
                             let effectiveSource :: Document
-                                effectiveSource = case Map.lookup docId ws.pendingSaves of
+                                effectiveSource = case Map.lookup docId ws.sync.pendingSaves of
                                     Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps sourceDoc
                                     _                           -> sourceDoc
                             in  case buildDuplicateDocumentRequest env.messages.organizeUi.duplicateUntitledLabel env.messages.organizeUi.duplicateTitleSuffix effectiveSource of
                                 Left vErr ->
                                     modifyWorkspaceWithDeviceM $ \ d w ->
                                         ( d { lastError = Just (formatValidationError env.messages vErr) }
-                                        , w { duplicatingDocId = Nothing }
+                                        , w { organize = w.organize { duplicatingDocId = Nothing } }
                                         )
                                 Right createReq ->
                                     withAuthedApi env (\ api -> DocumentsAct . DocumentDuplicated seqNo <$> createDocument api session.csrfToken createReq)
                         (_, Right _) ->
-                            modifyWorkspaceM (\ w -> w { duplicatingDocId = Nothing })
+                            modifyWorkspaceM (\ w -> w { organize = w.organize { duplicatingDocId = Nothing } })
                         (_, Left err)
                             | isNetworkError err -> do
                                 modifyDeviceM (\ d -> d { networkStatus = NetworkOffline })
@@ -1028,7 +1059,7 @@ handleDuplicateSourceLoaded env seqNo docId eDoc =
                             | otherwise ->
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatApiClientError env.messages err) }
-                                    , w { duplicatingDocId = Nothing }
+                                    , w { organize = w.organize { duplicatingDocId = Nothing } }
                                     )
 
 -- | 'DocumentDuplicated' アクションを処理する: オンライン複製 @POST /api/documents@ の結果受信
@@ -1043,7 +1074,7 @@ handleDocumentDuplicated env seqNo eDoc =
         for_ (workspaceWithMode stBefore) $ \ (modeBefore, wsBefore) -> case eDoc of
             Right doc -> do
                 let shouldReloadList :: Bool
-                    shouldReloadList = wsBefore.filterState.status == StatusTrashed
+                    shouldReloadList = wsBefore.list.filterState.status == StatusTrashed
                 modify $ \ s ->
                     let created :: ClientState
                         created = applyDocumentCreated env.messages (Right doc) s
@@ -1051,9 +1082,11 @@ handleDocumentDuplicated env seqNo eDoc =
                             (\ d w ->
                                 ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
                                 , w
-                                    { duplicatingDocId             = Nothing
-                                    , pendingListReloadAfterCreate = False
-                                    , filterState                  = if shouldReloadList then defaultFilterState else w.filterState
+                                    { list     = w.list
+                                        { pendingListReloadAfterCreate = False
+                                        , filterState                  = if shouldReloadList then defaultFilterState else w.list.filterState
+                                        }
+                                    , organize = w.organize { duplicatingDocId = Nothing }
                                     }
                                 )
                             )
@@ -1066,14 +1099,14 @@ handleDocumentDuplicated env seqNo eDoc =
                 io_ (env.offlineStore.broadcastTabEvent (TabDocSaved (authModeUserId modeBefore) Nothing doc.id doc.revision))
                 io_ (env.sendEditorCmd CmdFocus)
             Left err
-                | isNetworkError err, Just srcId <- wsBefore.duplicatingDocId -> do
+                | isNetworkError err, Just srcId <- wsBefore.organize.duplicatingDocId -> do
                     modifyDeviceM (\ d -> d { networkStatus = NetworkOffline })
                     duplicateDocumentOffline env (authModeUserId modeBefore) srcId
                     scheduleReconnectProbeIfOnline env
                 | otherwise ->
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Just (formatApiClientError env.messages err) }
-                        , w { duplicatingDocId = Nothing }
+                        , w { organize = w.organize { duplicatingDocId = Nothing } }
                         )
 
 -- | 'OfflineDuplicateSourceLoaded' アクションを処理する: オフライン複製時の IndexedDB 本文キャッシュ取得結果
@@ -1086,21 +1119,21 @@ handleOfflineDuplicateSourceLoaded ::
 handleOfflineDuplicateSourceLoaded env seqNo docId eCached = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (seqNo == st.device.authSessionSeq && ws.duplicatingDocId == Just docId) $
+        when (seqNo == st.device.authSessionSeq && ws.organize.duplicatingDocId == Just docId) $
             let uid :: UserId
                 uid = authModeUserId mode
             in  case eCached of
                     Right (Just cd)
                         | cd.ownerId == uid && not (isTrashed cd.document) ->
                             let effectiveDoc :: Document
-                                effectiveDoc = case Map.lookup docId ws.pendingSaves of
+                                effectiveDoc = case Map.lookup docId ws.sync.pendingSaves of
                                     Just ps | ps.ownerId == uid -> overlayPendingSaveOnDocument ps cd.document
                                     _                           -> cd.document
                             in  createLocalDuplicateFromDoc env uid effectiveDoc
                     _ ->
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Just env.messages.organizeUi.errOfflineDuplicateNotCached }
-                            , w { duplicatingDocId = Nothing }
+                            , w { organize = w.organize { duplicatingDocId = Nothing } }
                             )
 
 -- | 'LocalDocumentDuplicated' アクションを処理する: オフライン複製ローカル文書の確定結果
@@ -1115,7 +1148,7 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
     for_ (workspaceMaybe stBefore) $ \ wsBefore ->
         when (seqNo == stBefore.device.authSessionSeq) $ do
             let fromTrash :: Bool
-                fromTrash = wsBefore.filterState.status == StatusTrashed
+                fromTrash = wsBefore.list.filterState.status == StatusTrashed
 
                 cachedRec :: CachedDocument
                 cachedRec = CachedDocument
@@ -1134,11 +1167,15 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
                             (\ d w ->
                                 ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
                                 , w
-                                    { duplicatingDocId             = Nothing
-                                    , pendingListReloadAfterCreate = False
-                                    , filterState                  = if fromTrash then defaultFilterState else w.filterState
-                                    , pendingSaves                 = enqueuePendingSave pendingItem w.pendingSaves
-                                    , pendingOfflineWrites         = w.pendingOfflineWrites + 1
+                                    { list     = w.list
+                                        { pendingListReloadAfterCreate = False
+                                        , filterState                  = if fromTrash then defaultFilterState else w.list.filterState
+                                        }
+                                    , organize = w.organize { duplicatingDocId = Nothing }
+                                    , sync     = w.sync
+                                        { pendingSaves         = enqueuePendingSave pendingItem w.sync.pendingSaves
+                                        , pendingOfflineWrites = w.sync.pendingOfflineWrites + 1
+                                        }
                                     }
                                 )
                             )
@@ -1148,11 +1185,13 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
                     withCounts = modifyWorkspace
                         (\ w ->
                             let cachedFolderRes :: FolderListResponse
-                                cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId w.filterState.status w.cachedDocSummaries
+                                cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId w.list.filterState.status w.cache.cachedDocSummaries
                             in  w
+                                { organize = w.organize
                                     { availableFolders     = cachedFolderRes.folders
                                     , folderCountsResponse = cachedFolderRes
                                     }
+                                }
                         )
                         base
                 in  if fromTrash
@@ -1161,10 +1200,12 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
                                 activeSummaries = filterOfflineSummariesForState pendingItem.ownerId withCounts
                             in  modifyWorkspace
                                     (\ w -> w
-                                        { documentSummaries     = activeSummaries
-                                        , totalDocuments        = length activeSummaries
-                                        , documentsNextCursor   = Nothing
-                                        , isServingOfflineCache = True
+                                        { list  = w.list
+                                            { documentSummaries   = activeSummaries
+                                            , totalDocuments      = length activeSummaries
+                                            , documentsNextCursor = Nothing
+                                            }
+                                        , cache = w.cache { isServingOfflineCache = True }
                                         }
                                     )
                                     withCounts
@@ -1187,14 +1228,14 @@ handleRequestOpenSearchResult env docId = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let parsed :: ParsedSearchQuery
-            parsed = parseSearchQueryText (Txt.strip ws.filterState.searchInput)
+            parsed = parseSearchQueryText (Txt.strip ws.list.filterState.searchInput)
 
             mJump :: Maybe PendingSearchJump
             mJump = case parsed.includeTerms of
                 [] -> Nothing
                 (firstTerm : _) ->
                     let mHitLine :: Maybe Int
-                        mHitLine = fmap positiveIntValue (Map.lookup docId ws.savedSearch.listSearchMatches >>= (.firstHitLine))
+                        mHitLine = fmap positiveIntValue (Map.lookup docId ws.organize.savedSearch.listSearchMatches >>= (.firstHitLine))
                     in  Just PendingSearchJump
                             { docId      = docId
                             , searchTerm = searchTermRaw firstTerm
@@ -1202,7 +1243,7 @@ handleRequestOpenSearchResult env docId = do
                             }
         requestOpenDocumentWithJump env mJump docId
         stAfter <- get
-        when (selectedDocId stAfter == Just docId && withWorkspaceOr False (isJust . (.savedSearch.pendingSearchJump)) stAfter) $
+        when (selectedDocId stAfter == Just docId && withWorkspaceOr False (isJust . (.organize.savedSearch.pendingSearchJump)) stAfter) $
             applyPendingSearchJumpIfMatched env
 
 -- | 'RequestOpenDocument' アクションを処理する: 文書を開く要求 (未保存変更があれば確認ダイアログ)
@@ -1225,11 +1266,11 @@ handleOpenWikiLinkTitle env rawTitle = do
         Nothing
             | isJust (authModeSession mode)
                 && st.device.networkStatus == NetworkOnline
-                && not ws.workspaceLoad.listDataLoaded ->
+                && not ws.account.workspaceLoad.listDataLoaded ->
                 case (mkSearchQuery (Txt.strip rawTitle), mkListLimit maxListLimit) of
                     (Right mSearchQ, Right maxLim) -> do
                         let nextSeq :: ReqSeq WikiLinkLookupTag
-                            nextSeq = nextReqSeq ws.workspaceLoad.wikiLinkLookupSeq
+                            nextSeq = nextReqSeq ws.account.workspaceLoad.wikiLinkLookupSeq
 
                             lookupQ :: DocumentListQuery
                             lookupQ = defaultDocumentListQuery
@@ -1237,13 +1278,13 @@ handleOpenWikiLinkTitle env rawTitle = do
                                 , search = mSearchQ
                                 , limit  = maxLim
                                 }
-                        modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { wikiLinkLookupSeq = nextSeq } })
+                        modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { wikiLinkLookupSeq = nextSeq } } })
                         withAuthedApi env (\ api -> DocumentsAct . WikiLinkLookupLoaded st.device.authSessionSeq nextSeq rawTitle <$> listDocuments api lookupQ)
                     _ ->
                         modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
-            | not ws.workspaceLoad.fullOfflineStoreLoaded
+            | not ws.account.workspaceLoad.fullOfflineStoreLoaded
                 && (st.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)) -> do
-                modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } })
+                modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } } })
                 ensureFullOfflineStoreLoaded env
             | otherwise ->
                 modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
@@ -1260,7 +1301,7 @@ handleWikiLinkLookupLoaded env seqNo lookupSeq rawTitle eResp =
     guardAuthResponse env seqNo eResp $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.workspaceLoad.wikiLinkLookupSeq == lookupSeq) $ case eResp of
+            when (ws.account.workspaceLoad.wikiLinkLookupSeq == lookupSeq) $ case eResp of
                 Right resp ->
                     let targetNorm :: Text
                         targetNorm = normalizeDocLinkTitle rawTitle
@@ -1277,8 +1318,8 @@ handleWikiLinkLookupLoaded env seqNo lookupSeq rawTitle eResp =
                             Just sm -> handleRequestOpenDocument env sm.id
                             Nothing -> modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
                 Left err
-                    | isNetworkError err && not ws.workspaceLoad.fullOfflineStoreLoaded -> do
-                        modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } })
+                    | isNetworkError err && not ws.account.workspaceLoad.fullOfflineStoreLoaded -> do
+                        modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { pendingWikiLinkTitle = Just rawTitle } } })
                         ensureFullOfflineStoreLoaded env
                     | otherwise ->
                         modify (setAutoDismissNotice (env.messages.editorToolsUi.backlinksUnresolvedNoticePrefix <> rawTitle))
@@ -1301,11 +1342,12 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
     guardAuthResponse env seqNo eRes $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.backlinksState.backlinksSeq == blSeq && selectedDocId st == Just targetId) $
+            when (ws.drafts.backlinksState.backlinksSeq == blSeq && selectedDocId st == Just targetId) $
                 case eRes of
                     Right resp ->
                         modifyWorkspaceM $ \ w -> w
-                            { backlinksState = w.backlinksState
+                            { drafts = w.drafts
+                                { backlinksState = w.drafts.backlinksState
                                 { backlinksDocId = Just targetId
                                 , backlinksData  = AsyncReady BacklinksData
                                     { items         = resp.backlinks
@@ -1314,13 +1356,15 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                                     , fromCache     = False
                                     }
                                 }
+                                }
                             }
                     Left err
                         | isNetworkError err, Just curDoc <- selectedDocumentMaybe st ->
                             let fallback :: BacklinksResponse
                                 fallback = computeOfflineBacklinksForState curDoc st
                             in  modifyWorkspaceM $ \ w -> w
-                                    { backlinksState = w.backlinksState
+                                { drafts = w.drafts
+                                    { backlinksState = w.drafts.backlinksState
                                         { backlinksDocId = Just targetId
                                         , backlinksData  = AsyncReady BacklinksData
                                             { items         = fallback.backlinks
@@ -1330,17 +1374,20 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                                             }
                                         }
                                     }
+                                }
                         | otherwise ->
                             modifyWorkspaceM $ \ w -> w
-                                { backlinksState = w.backlinksState
+                                { drafts = w.drafts
+                                    { backlinksState = w.drafts.backlinksState
                                     { backlinksDocId = Just targetId
-                                    , backlinksData  = failAsyncLoad () w.backlinksState.backlinksData
+                                    , backlinksData  = failAsyncLoad () w.drafts.backlinksState.backlinksData
+                                    }
                                     }
                                 }
 
 requestOpenDocumentWithJump :: ClientEnv -> Maybe PendingSearchJump -> DocumentId -> Effect () () ClientState ClientAction
 requestOpenDocumentWithJump env mJump docId = do
-    modifyWorkspaceM (\ w -> w { savedSearch = w.savedSearch { pendingSearchJump = mJump } })
+    modifyWorkspaceM (\ w -> w { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = mJump } } })
     st <- get
     for_ (workspaceMaybe st) $ \ _ws ->
         if selectedDocId st == Just docId
@@ -1351,8 +1398,10 @@ requestOpenDocumentWithJump env mJump docId = do
                         , lastError = Nothing
                         }
                     , w
-                        { openingDocumentId = Nothing
-                        , mobilePane        = PaneEditor
+                        { editor = w.editor
+                            { openingDocumentId = Nothing
+                            , mobilePane        = PaneEditor
+                            }
                         }
                     )
                 syncBrowserUrl env HistoryPush (RouteDocument docId)
@@ -1360,7 +1409,7 @@ requestOpenDocumentWithJump env mJump docId = do
                 -- オンラインかつ未編集時のみバックグラウンドでサーバ最新版へ非破壊リフレッシュする。
                 refreshSelectedDocumentIfClean env
             else if isCurrentDocumentDirty st
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavOpenDocument docId)) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavOpenDocument docId)) } })
                 else executeNavigation env (NavOpenDocument docId)
 
 -- | 'SelectedDocumentRefreshed' アクションを処理する: 同一文書再オープン・手動更新時の選択中文書再取得結果受信 (認証セッション世代番号, リフレッシュ世代番号, 文書 ID, 結果)
@@ -1374,11 +1423,11 @@ handleSelectedDocumentRefreshed ::
 handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
     guardAuthResponse env seqNo eDoc $ do
         st <- get
-        for_ (workspaceWithMode st) $ \ (mode, ws) -> case ws.activeEditor of
+        for_ (workspaceWithMode st) $ \ (mode, ws) -> case ws.editor.activeEditor of
             Just ed
-                | refreshSeq == ws.selectedRefreshSeq
+                | refreshSeq == ws.editor.selectedRefreshSeq
                     && ed.selectedDoc.id == docId
-                    && isNothing ws.openingDocumentId ->
+                    && isNothing ws.editor.openingDocumentId ->
                     let uid :: UserId
                         uid = authModeUserId mode
 
@@ -1386,18 +1435,18 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                         curDoc = ed.selectedDoc
 
                         hasLocalPending :: Bool
-                        hasLocalPending = Map.member docId ws.pendingSaves
+                        hasLocalPending = Map.member docId ws.sync.pendingSaves
 
                         isBusyOrDirty :: Bool
                         isBusyOrDirty =
                             isCurrentDocumentDirty st
                                 || isDraftDirty curDoc ed.draft
                                 || ed.hasPendingEditorBody
-                                || isJust ws.activeSave
-                                || isJust ws.mutatingDocumentId
-                                || isJust ws.restoringRevisionDoc
+                                || isJust ws.editor.activeSave
+                                || isJust ws.editor.mutatingDocumentId
+                                || isJust ws.editor.restoringRevisionDoc
                                 || isJust (conflictMergeMaybe st)
-                                || ws.syncingDocId == Just docId
+                                || ws.sync.syncingDocId == Just docId
                                 || hasLocalPending
                     in  case eDoc of
                             Right doc -> do
@@ -1425,7 +1474,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                         docChanged = bodyChanged || editorConfigChanged || metaChanged
 
                                         reconcileRes :: DraftReconcileResult
-                                        reconcileRes = reconcileDocumentWithDraft doc (Map.lookup doc.id ws.storedDrafts)
+                                        reconcileRes = reconcileDocumentWithDraft doc (Map.lookup doc.id ws.drafts.storedDrafts)
 
                                         clearCacheNotice :: Maybe StatusNotice -> Maybe StatusNotice
                                         clearCacheNotice mNotice = case mNotice of
@@ -1448,41 +1497,47 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                             in  setAutoDismissNotice env.messages.noticeDraftRestored $ syncAllDirtyFlags $ modifyWorkspaceWithDevice
                                                                     (\ d w ->
                                                                         let presentInList :: Bool
-                                                                            presentInList = any (\ item -> item.id == doc.id) w.documentSummaries
+                                                                            presentInList = any (\ item -> item.id == doc.id) w.list.documentSummaries
 
                                                                             nextSummaries :: [DocumentSummary]
                                                                             nextSummaries
-                                                                                | not presentInList = w.documentSummaries
-                                                                                | matchesDocumentStatus w.filterState.status doc.deletedAt =
-                                                                                    sortDocumentSummaries w.filterState.sortOrder
-                                                                                        (summary : filter (\ item -> item.id /= doc.id) w.documentSummaries)
+                                                                                | not presentInList = w.list.documentSummaries
+                                                                                | matchesDocumentStatus w.list.filterState.status doc.deletedAt =
+                                                                                    sortDocumentSummaries w.list.filterState.sortOrder
+                                                                                        (summary : filter (\ item -> item.id /= doc.id) w.list.documentSummaries)
                                                                                 | otherwise =
-                                                                                    filter (\ item -> item.id /= doc.id) w.documentSummaries
+                                                                                    filter (\ item -> item.id /= doc.id) w.list.documentSummaries
 
                                                                             removedCount :: Int
-                                                                            removedCount = max 0 (length w.documentSummaries - length nextSummaries)
+                                                                            removedCount = max 0 (length w.list.documentSummaries - length nextSummaries)
 
                                                                             nextTotal :: Int
-                                                                            nextTotal = max 0 (w.totalDocuments - removedCount)
+                                                                            nextTotal = max 0 (w.list.totalDocuments - removedCount)
 
                                                                             nextHistory :: RevisionHistoryState
                                                                             nextHistory =
-                                                                                if w.revisionHistory.isOpen
-                                                                                    then w.revisionHistory
-                                                                                    else resetRevisionHistory w.revisionHistory
+                                                                                if w.tools.revisionHistory.isOpen
+                                                                                    then w.tools.revisionHistory
+                                                                                    else resetRevisionHistory w.tools.revisionHistory
                                                                         in  ( d
                                                                                 { editorSyncVersion = d.editorSyncVersion + 1
                                                                                 , connectionStatus  = ConnOnline
                                                                                 , networkStatus     = NetworkOnline
                                                                                 }
                                                                             , w
-                                                                                { activeEditor            = Just (mkActiveEditor doc restoredDraft (computeTextStats (toText restoredDraft.body)))
-                                                                                , documentSummaries       = nextSummaries
-                                                                                , totalDocuments          = nextTotal
-                                                                                , draftSyncState          = DraftSyncSaved sd.savedAt
-                                                                                , restoredDraftDocId      = Just doc.id
-                                                                                , staleDraftPrompt        = Nothing
-                                                                                , revisionHistory         = nextHistory
+                                                                                { list   = w.list
+                                                                                    { documentSummaries = nextSummaries
+                                                                                    , totalDocuments    = nextTotal
+                                                                                    }
+                                                                                , editor = w.editor
+                                                                                    { activeEditor = Just (mkActiveEditor doc restoredDraft (computeTextStats (toText restoredDraft.body)))
+                                                                                    }
+                                                                                , drafts = w.drafts
+                                                                                    { draftSyncState     = DraftSyncSaved sd.savedAt
+                                                                                    , restoredDraftDocId = Just doc.id
+                                                                                    , staleDraftPrompt   = Nothing
+                                                                                    }
+                                                                                , tools  = w.tools { revisionHistory = nextHistory }
                                                                                 }
                                                                             )
                                                                     )
@@ -1491,33 +1546,33 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                             modifyWorkspaceWithDevice
                                                                 (\ d w ->
                                                                     let presentInList :: Bool
-                                                                        presentInList = any (\ item -> item.id == doc.id) w.documentSummaries
+                                                                        presentInList = any (\ item -> item.id == doc.id) w.list.documentSummaries
 
                                                                         nextSummaries :: [DocumentSummary]
                                                                         nextSummaries
-                                                                            | not presentInList = w.documentSummaries
-                                                                            | matchesDocumentStatus w.filterState.status doc.deletedAt =
-                                                                                sortDocumentSummaries w.filterState.sortOrder
-                                                                                    (summary : filter (\ item -> item.id /= doc.id) w.documentSummaries)
+                                                                            | not presentInList = w.list.documentSummaries
+                                                                            | matchesDocumentStatus w.list.filterState.status doc.deletedAt =
+                                                                                sortDocumentSummaries w.list.filterState.sortOrder
+                                                                                    (summary : filter (\ item -> item.id /= doc.id) w.list.documentSummaries)
                                                                             | otherwise =
-                                                                                filter (\ item -> item.id /= doc.id) w.documentSummaries
+                                                                                filter (\ item -> item.id /= doc.id) w.list.documentSummaries
 
                                                                         removedCount :: Int
-                                                                        removedCount = max 0 (length w.documentSummaries - length nextSummaries)
+                                                                        removedCount = max 0 (length w.list.documentSummaries - length nextSummaries)
 
                                                                         nextTotal :: Int
-                                                                        nextTotal = max 0 (w.totalDocuments - removedCount)
+                                                                        nextTotal = max 0 (w.list.totalDocuments - removedCount)
 
                                                                         nextHistory :: RevisionHistoryState
                                                                         nextHistory =
-                                                                            if w.revisionHistory.isOpen
-                                                                                then w.revisionHistory
-                                                                                else resetRevisionHistory w.revisionHistory
+                                                                            if w.tools.revisionHistory.isOpen
+                                                                                then w.tools.revisionHistory
+                                                                                else resetRevisionHistory w.tools.revisionHistory
 
                                                                         nextStoredDrafts :: Map DocumentId StoredDraft
                                                                         nextStoredDrafts = case reconcileRes of
-                                                                            RedundantLocalDraft -> Map.delete doc.id w.storedDrafts
-                                                                            _                   -> w.storedDrafts
+                                                                            RedundantLocalDraft -> Map.delete doc.id w.drafts.storedDrafts
+                                                                            _                   -> w.drafts.storedDrafts
 
                                                                         nextStalePrompt :: Maybe StoredDraft
                                                                         nextStalePrompt = case reconcileRes of
@@ -1525,7 +1580,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             _                        -> Nothing
 
                                                                         nextEditor :: Maybe ActiveEditor
-                                                                        nextEditor = Just $ case w.activeEditor of
+                                                                        nextEditor = Just $ case w.editor.activeEditor of
                                                                             Just curEd | not bodyChanged ->
                                                                                 curEd
                                                                                     { selectedDoc          = doc
@@ -1545,12 +1600,16 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             , statusNotice      = clearCacheNotice d.statusNotice
                                                                             }
                                                                         , w
-                                                                            { activeEditor            = nextEditor
-                                                                            , documentSummaries       = nextSummaries
-                                                                            , totalDocuments          = nextTotal
-                                                                            , storedDrafts            = nextStoredDrafts
-                                                                            , staleDraftPrompt        = nextStalePrompt
-                                                                            , revisionHistory         = nextHistory
+                                                                            { list   = w.list
+                                                                                { documentSummaries = nextSummaries
+                                                                                , totalDocuments    = nextTotal
+                                                                                }
+                                                                            , editor = w.editor { activeEditor = nextEditor }
+                                                                            , drafts = w.drafts
+                                                                                { storedDrafts     = nextStoredDrafts
+                                                                                , staleDraftPrompt = nextStalePrompt
+                                                                                }
+                                                                            , tools  = w.tools { revisionHistory = nextHistory }
                                                                             }
                                                                         )
                                                                 )
@@ -1566,37 +1625,45 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                     when (bodyChanged || editorConfigChanged) $
                                                         syncEditorFromCurrentState env bodyChanged
                                             stAfter <- get
-                                            when (docChanged && withWorkspaceOr False (\ w -> w.revisionHistory.isOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
+                                            when (docChanged && withWorkspaceOr False (\ w -> w.tools.revisionHistory.isOpen && w.tools.revisionHistory.documentId == Just doc.id) stAfter) $
                                                 loadRevisionListForDocument env doc.id False
                             Left err
                                 | isNotFoundError err && not isBusyOrDirty -> do
                                     let mOrphanDraft :: Maybe StoredDraft
-                                        mOrphanDraft = Map.lookup docId ws.storedDrafts
+                                        mOrphanDraft = Map.lookup docId ws.drafts.storedDrafts
                                     modify $ \ s ->
                                         modifyWorkspaceWithDevice
                                             (\ d w ->
                                                 let remaining :: [DocumentSummary]
-                                                    remaining = filter (\ item -> item.id /= docId) w.documentSummaries
+                                                    remaining = filter (\ item -> item.id /= docId) w.list.documentSummaries
 
                                                     removedCount :: Int
-                                                    removedCount = max 0 (length w.documentSummaries - length remaining)
+                                                    removedCount = max 0 (length w.list.documentSummaries - length remaining)
                                                 in  ( d
                                                         { statusNotice = Nothing
                                                         , lastError    = Just (formatApiClientError env.messages err)
                                                         }
                                                     , w
-                                                        { documentSummaries  = remaining
-                                                        , totalDocuments     = max 0 (w.totalDocuments - removedCount)
-                                                        , cachedDocLru       = lruDelete docId w.cachedDocLru
-                                                        , cachedDocSummaries = Map.delete docId w.cachedDocSummaries
-                                                        , quickPalette       = w.quickPalette { recentDocIds = removeMruItem docId w.quickPalette.recentDocIds }
-                                                        , storedDrafts       = case mOrphanDraft of
-                                                            Just _  -> w.storedDrafts
-                                                            Nothing -> Map.delete docId w.storedDrafts
-                                                        , orphanedDrafts     = case mOrphanDraft of
-                                                            Just sd -> Map.insert docId sd w.orphanedDrafts
-                                                            Nothing -> w.orphanedDrafts
-                                                        , mobilePane         = PaneList
+                                                        { list   = w.list
+                                                            { documentSummaries = remaining
+                                                            , totalDocuments    = max 0 (w.list.totalDocuments - removedCount)
+                                                            }
+                                                        , editor = w.editor { mobilePane = PaneList }
+                                                        , drafts = w.drafts
+                                                            { storedDrafts   = case mOrphanDraft of
+                                                            Just _  -> w.drafts.storedDrafts
+                                                            Nothing -> Map.delete docId w.drafts.storedDrafts
+                                                            , orphanedDrafts = case mOrphanDraft of
+                                                            Just sd -> Map.insert docId sd w.drafts.orphanedDrafts
+                                                            Nothing -> w.drafts.orphanedDrafts
+                                                            }
+                                                        , cache  = w.cache
+                                                            { cachedDocLru       = lruDelete docId w.cache.cachedDocLru
+                                                            , cachedDocSummaries = Map.delete docId w.cache.cachedDocSummaries
+                                                            }
+                                                        , tools  = w.tools
+                                                            { quickPalette = w.tools.quickPalette { recentDocIds = removeMruItem docId w.tools.quickPalette.recentDocIds }
+                                                            }
                                                         }
                                                     )
                                             )
@@ -1627,23 +1694,25 @@ handleDocumentLoaded env seqNo docId eDoc =
                 uid = authModeUserId modeBefore
 
                 isCurrentOpen :: Bool
-                isCurrentOpen = wsBefore.openingDocumentId == Just docId
+                isCurrentOpen = wsBefore.editor.openingDocumentId == Just docId
 
                 mHistoryMode :: Maybe HistoryMode
                 mHistoryMode = stBefore.device.routing.openingHistoryMode
 
                 wasDeepLink :: Bool
                 wasDeepLink = stBefore.device.routing.openingFromDeepLink
-            if isCurrentOpen && wsBefore.workspaceLoad.pendingDocBootstrapId == Just docId
+            if isCurrentOpen && wsBefore.account.workspaceLoad.pendingDocBootstrapId == Just docId
                 then modifyWorkspaceM $ \ w -> w
-                    { workspaceLoad = w.workspaceLoad
+                    { account = w.account
+                        { workspaceLoad = w.account.workspaceLoad
                         { deferredDocLoadResp = Just (seqNo, docId, eDoc)
+                        }
                         }
                     }
                 else case eDoc of
                     Right serverDoc -> do
                         let mPending :: Maybe PendingSyncSave
-                            mPending = Map.lookup docId wsBefore.pendingSaves
+                            mPending = Map.lookup docId wsBefore.sync.pendingSaves
 
                             doc :: Document
                             doc = maybe serverDoc (`applyPendingSaveToDocument` serverDoc) mPending
@@ -1651,7 +1720,7 @@ handleDocumentLoaded env seqNo docId eDoc =
                             shouldCleanRedundant :: Bool
                             shouldCleanRedundant =
                                 isCurrentOpen
-                                    && reconcileDocumentWithDraft doc (Map.lookup doc.id wsBefore.storedDrafts) == RedundantLocalDraft
+                                    && reconcileDocumentWithDraft doc (Map.lookup doc.id wsBefore.drafts.storedDrafts) == RedundantLocalDraft
                         modify $ modifyDevice (\ d -> d { connectionStatus = ConnOnline, networkStatus = NetworkOnline })
                             . applyDocumentLoaded env.messages docId (Right doc)
                         when (isNothing mPending) (cacheDocumentLocally env doc)
@@ -1665,12 +1734,12 @@ handleDocumentLoaded env seqNo docId eDoc =
                                 schedulePostOpenIdleHydration env
                             else syncEditorFromCurrentState env False
                     Left err
-                        | isNetworkError err, isCurrentOpen, Just cached <- lruLookup docId wsBefore.cachedDocLru, cached.ownerId == uid -> do
+                        | isNetworkError err, isCurrentOpen, Just cached <- lruLookup docId wsBefore.cache.cachedDocLru, cached.ownerId == uid -> do
                             let wasAutoOpen :: Bool
-                                wasAutoOpen = wsBefore.autoOpeningDraftId == Just docId
+                                wasAutoOpen = wsBefore.editor.autoOpeningDraftId == Just docId
 
                                 effectiveDoc :: Document
-                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup docId wsBefore.pendingSaves)
+                                effectiveDoc = maybe cached.document (`applyPendingSaveToDocument` cached.document) (Map.lookup docId wsBefore.sync.pendingSaves)
                             modify $ \ s ->
                                 let opened :: ClientState
                                     opened = applyDocumentLoaded env.messages docId (Right effectiveDoc) (touchCachedDoc docId s)
@@ -1682,9 +1751,9 @@ handleDocumentLoaded env seqNo docId eDoc =
                             schedulePostOpenIdleHydration env
                         | isNetworkError err
                             , isCurrentOpen
-                            , Map.member docId wsBefore.cachedDocSummaries || Map.member docId wsBefore.pendingSaves ->
+                            , Map.member docId wsBefore.cache.cachedDocSummaries || Map.member docId wsBefore.sync.pendingSaves ->
                             let wasAutoOpen :: Bool
-                                wasAutoOpen = wsBefore.autoOpeningDraftId == Just docId
+                                wasAutoOpen = wsBefore.editor.autoOpeningDraftId == Just docId
                             in  io (OfflineSyncAct . CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument uid docId)
                         | otherwise -> do
                             when (isNotFoundError err) $
@@ -1699,10 +1768,10 @@ handleRequestCreateDocument :: ClientEnv -> Effect () () ClientState ClientActio
 handleRequestCreateDocument env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        if isSwrPending st || ws.isCreatingDocument || ws.isImportingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating
+        if isSwrPending st || ws.list.isCreatingDocument || ws.list.isImportingDocument || isJust ws.organize.duplicatingDocId || ws.organize.bulkOrganize.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating
             then pure ()
             else if isCurrentDocumentDirty st
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavCreateDocument) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavCreateDocument) } })
                 else executeNavigation env NavCreateDocument
 
 -- | 'RequestCreateDocumentInFolder' アクションを処理する: 指定フォルダ配下への新規文書作成要求 (M66)
@@ -1710,10 +1779,10 @@ handleRequestCreateDocumentInFolder :: ClientEnv -> FolderPath -> Effect () () C
 handleRequestCreateDocumentInFolder env targetFolder = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        if isSwrPending st || ws.isCreatingDocument || ws.isImportingDocument || isJust ws.duplicatingDocId || ws.bulkOrganize.isMutating || ws.bulkTrash.isBulkTrashMutating
+        if isSwrPending st || ws.list.isCreatingDocument || ws.list.isImportingDocument || isJust ws.organize.duplicatingDocId || ws.organize.bulkOrganize.isMutating || ws.transfer.bulkTrash.isBulkTrashMutating
             then pure ()
             else if isCurrentDocumentDirty st
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavCreateInFolder targetFolder)) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavCreateInFolder targetFolder)) } })
                 else executeNavigation env (NavCreateInFolder targetFolder)
 
 -- | 'DocumentCreated' アクションを処理する: @POST /api/documents@ の結果受信 (認証セッション世代番号, 結果)
@@ -1727,18 +1796,20 @@ handleDocumentCreated env seqNo eDoc =
         stBefore <- get
         for_ (workspaceMaybe stBefore) $ \ wsBefore -> do
             let mPendingFolder :: Maybe FolderPath
-                mPendingFolder = wsBefore.bulkOrganize.pendingCreateFolder
+                mPendingFolder = wsBefore.organize.bulkOrganize.pendingCreateFolder
 
                 mPendingTplReq :: Maybe CreateDocumentRequest
-                mPendingTplReq = wsBefore.templateModal.pendingCreateReq
+                mPendingTplReq = wsBefore.tools.templateModal.pendingCreateReq
             case eDoc of
                 Left err | isNetworkError err -> do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { networkStatus = NetworkOffline }
                         , w
-                            { isCreatingDocument           = False
-                            , pendingListReloadAfterCreate = False
-                            , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
+                            { list     = w.list
+                                { isCreatingDocument           = False
+                                , pendingListReloadAfterCreate = False
+                                }
+                            , organize = w.organize { bulkOrganize = w.organize.bulkOrganize { pendingCreateFolder = Nothing } }
                             }
                         )
                     case mPendingTplReq of
@@ -1747,14 +1818,14 @@ handleDocumentCreated env seqNo eDoc =
                     scheduleReconnectProbeIfOnline env
                 _ -> do
                     let shouldReloadList :: Bool
-                        shouldReloadList = wsBefore.pendingListReloadAfterCreate
+                        shouldReloadList = wsBefore.list.pendingListReloadAfterCreate
                     modify $ \ s ->
                         let base :: ClientState
                             base = modifyWorkspace
                                 (\ w -> w
-                                    { pendingListReloadAfterCreate = False
-                                    , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
-                                    , templateModal                = w.templateModal { pendingCreateReq = Nothing }
+                                    { list     = w.list { pendingListReloadAfterCreate = False }
+                                    , organize = w.organize { bulkOrganize = w.organize.bulkOrganize { pendingCreateFolder = Nothing } }
+                                    , tools    = w.tools { templateModal = w.tools.templateModal { pendingCreateReq = Nothing } }
                                     }
                                 )
                                 (applyDocumentCreated env.messages eDoc s)
@@ -1763,7 +1834,7 @@ handleDocumentCreated env seqNo eDoc =
                                 (Right _, Just _) -> setAutoDismissNotice env.messages.templateUi.noticeDocCreatedFromTemplate base
                                 _                 -> base
                         in  case eDoc of
-                                Right _ | shouldReloadList -> modifyWorkspace (\ w -> w { filterState = defaultFilterState }) withNotice
+                                Right _ | shouldReloadList -> modifyWorkspace (\ w -> w { list = w.list { filterState = defaultFilterState } }) withNotice
                                 _                          -> withNotice
                     syncEditorFromCurrentState env False
                     case eDoc of
@@ -1788,11 +1859,11 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
     for_ (workspaceMaybe stBefore) $ \ wsBefore ->
         when (seqNo == stBefore.device.authSessionSeq) $ do
             let fromTrash :: Bool
-                fromTrash = wsBefore.filterState.status == StatusTrashed
+                fromTrash = wsBefore.list.filterState.status == StatusTrashed
 
                 createdNotice :: Text
                 createdNotice =
-                    if isJust wsBefore.templateModal.pendingCreateReq
+                    if isJust wsBefore.tools.templateModal.pendingCreateReq
                         then env.messages.templateUi.noticeDocCreatedOfflineTpl
                         else env.messages.noticeCreatedOffline
 
@@ -1813,12 +1884,16 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                             (\ d w ->
                                 ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
                                 , w
-                                    { pendingListReloadAfterCreate = False
-                                    , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
-                                    , templateModal                = w.templateModal { pendingCreateReq = Nothing }
-                                    , filterState                  = if fromTrash then defaultFilterState else w.filterState
-                                    , pendingSaves                 = enqueuePendingSave pendingItem w.pendingSaves
-                                    , pendingOfflineWrites         = w.pendingOfflineWrites + 1
+                                    { list     = w.list
+                                        { pendingListReloadAfterCreate = False
+                                        , filterState                  = if fromTrash then defaultFilterState else w.list.filterState
+                                        }
+                                    , organize = w.organize { bulkOrganize = w.organize.bulkOrganize { pendingCreateFolder = Nothing } }
+                                    , sync     = w.sync
+                                        { pendingSaves         = enqueuePendingSave pendingItem w.sync.pendingSaves
+                                        , pendingOfflineWrites = w.sync.pendingOfflineWrites + 1
+                                        }
+                                    , tools    = w.tools { templateModal = w.tools.templateModal { pendingCreateReq = Nothing } }
                                     }
                                 )
                             )
@@ -1828,11 +1903,13 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                     withCounts = modifyWorkspace
                         (\ w ->
                             let cachedFolderRes :: FolderListResponse
-                                cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId w.filterState.status w.cachedDocSummaries
+                                cachedFolderRes = collectFolderListFromSummaries pendingItem.ownerId w.list.filterState.status w.cache.cachedDocSummaries
                             in  w
+                                { organize = w.organize
                                     { availableFolders     = cachedFolderRes.folders
                                     , folderCountsResponse = cachedFolderRes
                                     }
+                                }
                         )
                         base
                 in  if fromTrash
@@ -1841,10 +1918,12 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                                 activeSummaries = filterOfflineSummariesForState pendingItem.ownerId withCounts
                             in  modifyWorkspace
                                     (\ w -> w
-                                        { documentSummaries     = activeSummaries
-                                        , totalDocuments        = length activeSummaries
-                                        , documentsNextCursor   = Nothing
-                                        , isServingOfflineCache = True
+                                        { list  = w.list
+                                            { documentSummaries   = activeSummaries
+                                            , totalDocuments      = length activeSummaries
+                                            , documentsNextCursor = Nothing
+                                            }
+                                        , cache = w.cache { isServingOfflineCache = True }
                                         }
                                     )
                                     withCounts
@@ -1866,7 +1945,7 @@ handleReturnToList env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, _ws) ->
         if isCurrentDocumentDirty st
-            then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavReturnToList) })
+            then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavReturnToList) } })
             else do
                 flushSelectedCursorPosition env
                 io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
@@ -1874,7 +1953,7 @@ handleReturnToList env = do
                     . modifyWorkspaceWithDevice
                         (\ d w ->
                             ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
-                            , w { mobilePane = PaneList }
+                            , w { editor = w.editor { mobilePane = PaneList } }
                             )
                         )
                 syncBrowserUrl env HistoryPush RouteHome
@@ -1895,9 +1974,11 @@ handleConfirmDiscardNavigation env = do
                         mDiscardDocId = selectedDocId st
                     modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
                         (\ w -> w
-                            { pendingNavAfterSave       = Nothing
-                            , pendingImportDiscardDocId = mDiscardDocId
-                            , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
+                            { ui      = w.ui
+                                { pendingNavAfterSave       = Nothing
+                                , pendingImportDiscardDocId = mDiscardDocId
+                                }
+                            , account = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                             }
                         )
                     executeNavigation env NavImportDocument
@@ -1906,9 +1987,11 @@ handleConfirmDiscardNavigation env = do
                         mDiscardDocId = selectedDocId st
                     modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
                         (\ w -> w
-                            { pendingNavAfterSave       = Nothing
-                            , pendingImportDiscardDocId = mDiscardDocId
-                            , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
+                            { ui      = w.ui
+                                { pendingNavAfterSave       = Nothing
+                                , pendingImportDiscardDocId = mDiscardDocId
+                                }
+                            , account = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                             }
                         )
                     executeNavigation env (NavDropImport pickRes unsupNames)
@@ -1933,13 +2016,17 @@ handleConfirmDiscardNavigation env = do
                         let base :: ClientState
                             base = clearConfirmIf isConfirmPendingNav $ modifyWorkspace
                                 (\ w -> w
-                                    { pendingNavAfterSave       = Nothing
-                                    , pendingImportDiscardDocId = Nothing
-                                    , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
-                                    , storedDrafts              = maybe w.storedDrafts (`Map.delete` w.storedDrafts) mDiscardDocId
-                                    , draftSyncState            = DraftSyncIdle
-                                    , restoredDraftDocId        = Nothing
-                                    , staleDraftPrompt          = Nothing
+                                    { drafts  = w.drafts
+                                        { storedDrafts       = maybe w.drafts.storedDrafts (`Map.delete` w.drafts.storedDrafts) mDiscardDocId
+                                        , draftSyncState     = DraftSyncIdle
+                                        , restoredDraftDocId = Nothing
+                                        , staleDraftPrompt   = Nothing
+                                        }
+                                    , ui      = w.ui
+                                        { pendingNavAfterSave       = Nothing
+                                        , pendingImportDiscardDocId = Nothing
+                                        }
+                                    , account = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                                     }
                                 )
                                 s
@@ -1947,7 +2034,7 @@ handleConfirmDiscardNavigation env = do
                                 then modifyWorkspaceWithDevice
                                     (\ d w ->
                                         ( d { editorSyncVersion = d.editorSyncVersion + 1 }
-                                        , w { activeEditor = fmap (mkCleanActiveEditor . (.selectedDoc)) w.activeEditor }
+                                        , w { editor = w.editor { activeEditor = fmap (mkCleanActiveEditor . (.selectedDoc)) w.editor.activeEditor } }
                                         )
                                     )
                                     base
@@ -1962,12 +2049,12 @@ handleCancelPendingNavigation env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         abortPendingNavHandle env (pendingNavigationMaybe st)
-        abortPendingNavHandle env (fmap snd ws.pendingNavAfterSave)
+        abortPendingNavHandle env (fmap snd ws.ui.pendingNavAfterSave)
         modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
             (\ w -> w
-                { pendingNavAfterSave = Nothing
-                , savedSearch         = w.savedSearch { pendingSearchJump = Nothing }
-                , workspaceLoad       = w.workspaceLoad { logoutProtectedWarning = False }
+                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                , ui       = w.ui { pendingNavAfterSave = Nothing }
+                , account  = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                 }
             )
 
@@ -1981,7 +2068,7 @@ handleConfirmSaveAndNavigate env = do
             Just NavLogout
                 | isOfflineLogoutContext st -> pure ()
             Just nav ->
-                case ws.activeEditor of
+                case ws.editor.activeEditor of
                     Just ed
                         | isCurrentDocumentDirty st || isDraftDirty ed.selectedDoc ed.draft ->
                             let doc :: Document
@@ -1994,16 +2081,18 @@ handleConfirmSaveAndNavigate env = do
                                         nav == NavSaveMergedAsNew && not ms.isSavingMerge && not ms.isSavingAsNew
                                     Just MergeLoading{} -> False
                             in  if not (isTrashed doc)
-                                    && isNothing ws.activeSave
-                                    && isNothing ws.restoringRevisionDoc
+                                    && isNothing ws.editor.activeSave
+                                    && isNothing ws.editor.restoringRevisionDoc
                                     && mergeAllowsSave
-                                    && ws.syncingDocId /= Just doc.id
+                                    && ws.sync.syncingDocId /= Just doc.id
                                     then do
                                         modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
                                             (\ w -> w
-                                                { pendingNavAfterSave       = Just (doc.id, nav)
-                                                , pendingImportDiscardDocId = Nothing
-                                                , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
+                                                { ui      = w.ui
+                                                    { pendingNavAfterSave       = Just (doc.id, nav)
+                                                    , pendingImportDiscardDocId = Nothing
+                                                    }
+                                                , account = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                                                 }
                                             )
                                         triggerSaveCurrentDocument env
@@ -2011,18 +2100,22 @@ handleConfirmSaveAndNavigate env = do
                                         abortPendingNavHandle env (Just nav)
                                         modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
                                             (\ w -> w
-                                                { pendingNavAfterSave       = Nothing
-                                                , savedSearch               = w.savedSearch { pendingSearchJump = Nothing }
-                                                , pendingImportDiscardDocId = Nothing
-                                                , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
+                                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                                , ui       = w.ui
+                                                    { pendingNavAfterSave       = Nothing
+                                                    , pendingImportDiscardDocId = Nothing
+                                                    }
+                                                , account  = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                                                 }
                                             )
                     _ -> do
                         modify $ clearConfirmIf isConfirmPendingNav . modifyWorkspace
                             (\ w -> w
-                                { pendingNavAfterSave       = Nothing
-                                , pendingImportDiscardDocId = Nothing
-                                , workspaceLoad             = w.workspaceLoad { logoutProtectedWarning = False }
+                                { ui      = w.ui
+                                    { pendingNavAfterSave       = Nothing
+                                    , pendingImportDiscardDocId = Nothing
+                                    }
+                                , account = w.account { workspaceLoad = w.account.workspaceLoad { logoutProtectedWarning = False } }
                                 }
                             )
                         executeNavigation env nav
@@ -2044,7 +2137,7 @@ handleUpdateDraftFormat env nextFmt = do
     for_ (workspaceMaybe stBefore) $ \ wsBefore -> do
         let shouldReSyncPreviewSearch :: Bool
             shouldReSyncPreviewSearch =
-                wsBefore.editorViewMode == ModePreview && wsBefore.searchPanel.isOpen
+                wsBefore.editor.editorViewMode == ModePreview && wsBefore.editor.searchPanel.isOpen
         modify $ \ st ->
             let updated :: ClientState
                 updated = clearAutoDismissNotice $ syncMetaDirtyFlag $ mapActiveEditor
@@ -2055,7 +2148,7 @@ handleUpdateDraftFormat env nextFmt = do
                     else updated
         syncLocalDraftMetaForCurrentState env
         syncEditorFromCurrentState env False
-        when (shouldReSyncPreviewSearch && not (Txt.null wsBefore.searchPanel.query)) $
+        when (shouldReSyncPreviewSearch && not (Txt.null wsBefore.editor.searchPanel.query)) $
             io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
 
 -- | 'UpdateDraftFolder' アクションを処理する: フォルダ入力変更
@@ -2070,7 +2163,7 @@ handleUpdateDraftFolder env txt = do
 handleSelectDraftFolderSuggestion :: ClientEnv -> FolderPath -> Effect () () ClientState ClientAction
 handleSelectDraftFolderSuggestion env fp = do
     stBefore <- get
-    for_ (workspaceMaybe stBefore) $ \ wsBefore -> case wsBefore.activeEditor of
+    for_ (workspaceMaybe stBefore) $ \ wsBefore -> case wsBefore.editor.activeEditor of
         Just ed | not (isTrashed ed.selectedDoc) -> do
             let nextFolder :: Text
                 nextFolder = applyFolderSuggestion ed.draft.folderInput fp
@@ -2092,10 +2185,10 @@ handleUpdateDraftTags env txt = do
 handleToggleDraftTagSuggestion :: ClientEnv -> Tag -> Effect () () ClientState ClientAction
 handleToggleDraftTagSuggestion env tg = do
     stBefore <- get
-    for_ (workspaceMaybe stBefore) $ \ wsBefore -> case wsBefore.activeEditor of
+    for_ (workspaceMaybe stBefore) $ \ wsBefore -> case wsBefore.editor.activeEditor of
         Just ed | not (isTrashed ed.selectedDoc) -> do
             let nextTags :: Text
-                nextTags = applyTagSuggestion wsBefore.availableTags ed.draft.tagsInput tg
+                nextTags = applyTagSuggestion wsBefore.organize.availableTags ed.draft.tagsInput tg
             modify $ \ st -> clearAutoDismissNotice $ syncMetaDirtyFlag $ mapActiveEditor
                 (\ curEd -> curEd { draft = setDraftTags nextTags curEd.draft })
                 st
@@ -2123,13 +2216,13 @@ handleSetEditorViewMode env mode = do
             nextMode = if isSplitBlockedOnNarrow then ModeEdit else mode
 
             enteredPreviewWithSearch :: Bool
-            enteredPreviewWithSearch = nextMode == ModePreview && wsBefore.searchPanel.isOpen
+            enteredPreviewWithSearch = nextMode == ModePreview && wsBefore.editor.searchPanel.isOpen
 
             leftPreviewWithSearch :: Bool
             leftPreviewWithSearch =
-                wsBefore.editorViewMode == ModePreview
+                wsBefore.editor.editorViewMode == ModePreview
                     && nextMode /= ModePreview
-                    && wsBefore.searchPanel.isOpen
+                    && wsBefore.editor.searchPanel.isOpen
 
             shouldPersist :: Bool
             shouldPersist = not isSplitBlockedOnNarrow
@@ -2137,13 +2230,19 @@ handleSetEditorViewMode env mode = do
             let updated :: ClientState
                 updated = modifyWorkspace
                     (\ w -> w
-                        { editorViewMode          = nextMode
-                        , splitFallbackSuppressed = not shouldPersist && w.splitFallbackSuppressed
-                        , viewModeTouchedDocIds   = case selectedDocId st of
-                            Just docId | shouldPersist -> Set.insert docId w.viewModeTouchedDocIds
-                            _                          -> w.viewModeTouchedDocIds
-                        , searchPanel             = if enteredPreviewWithSearch then w.searchPanel { showReplace = False } else w.searchPanel
-                        , macroUiState            = if nextMode == ModePreview then w.macroUiState { repeatError = Nothing } else w.macroUiState
+                        { editor = w.editor
+                            { editorViewMode          = nextMode
+                            , splitFallbackSuppressed = not shouldPersist && w.editor.splitFallbackSuppressed
+                            , searchPanel             = if enteredPreviewWithSearch then w.editor.searchPanel { showReplace = False } else w.editor.searchPanel
+                            }
+                        , cache  = w.cache
+                            { viewModeTouchedDocIds = case selectedDocId st of
+                            Just docId | shouldPersist -> Set.insert docId w.cache.viewModeTouchedDocIds
+                            _                          -> w.cache.viewModeTouchedDocIds
+                            }
+                        , tools  = w.tools
+                            { macroUiState = if nextMode == ModePreview then w.tools.macroUiState { repeatError = Nothing } else w.tools.macroUiState
+                            }
                         }
                     )
                     st
@@ -2154,13 +2253,13 @@ handleSetEditorViewMode env mode = do
             for_ (selectedDocId stBefore) (\ docId -> persistExplicitDocViewMode env docId nextMode)
         when enteredPreviewWithSearch $ do
             io_ (env.sendEditorCmd CmdClearSearch)
-            unless (Txt.null wsBefore.searchPanel.query) $
+            unless (Txt.null wsBefore.editor.searchPanel.query) $
                 io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
         when leftPreviewWithSearch $ do
             stNow <- get
             for_ (workspaceMaybe stNow) $ \ wsNow ->
                 let sp :: SearchPanelState
-                    sp = wsNow.searchPanel
+                    sp = wsNow.editor.searchPanel
                 in  io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
                         { query         = sp.query
                         , replacement   = sp.replacement
@@ -2195,7 +2294,7 @@ handleDocumentSaved env seqNo docId eDoc =
                             -- ユーザーの最新ドラフトを旧版で無言上書きしないよう昇格のみ行いドラフトを保護する。
                             idempotencyReplayMismatch :: Bool
                             idempotencyReplayMismatch =
-                                idChanged && isLocalDocumentId docId && case wsBefore.activeSave of
+                                idChanged && isLocalDocumentId docId && case wsBefore.editor.activeSave of
                                     Just saveOp
                                         | saveOp.docId == docId -> case validateEditorDraft saveOp.sentDraft of
                                             Right req ->
@@ -2222,36 +2321,36 @@ handleDocumentSaved env seqNo docId eDoc =
                                         nextS = modifyWorkspaceWithDevice
                                             (\ d w ->
                                                 let hadLocal :: Bool
-                                                    hadLocal = any (\ item -> item.id == docId) w.documentSummaries
+                                                    hadLocal = any (\ item -> item.id == docId) w.list.documentSummaries
 
                                                     hadServer :: Bool
-                                                    hadServer = any (\ item -> item.id == doc.id) w.documentSummaries
+                                                    hadServer = any (\ item -> item.id == doc.id) w.list.documentSummaries
 
                                                     nextSummaries :: [DocumentSummary]
-                                                    nextSummaries = case w.filterState.status of
-                                                        StatusTrashed -> filter (\ item -> item.id /= docId) w.documentSummaries
+                                                    nextSummaries = case w.list.filterState.status of
+                                                        StatusTrashed -> filter (\ item -> item.id /= docId) w.list.documentSummaries
                                                         _ ->
                                                             if hadLocal || hadServer
-                                                                then sortDocumentSummaries w.filterState.sortOrder
-                                                                    (toDocumentSummary doc : filter (\ item -> item.id /= docId && item.id /= doc.id) w.documentSummaries)
-                                                                else w.documentSummaries
+                                                                then sortDocumentSummaries w.list.filterState.sortOrder
+                                                                    (toDocumentSummary doc : filter (\ item -> item.id /= docId && item.id /= doc.id) w.list.documentSummaries)
+                                                                else w.list.documentSummaries
 
                                                     nextTotal :: Int
-                                                    nextTotal = case w.filterState.status of
+                                                    nextTotal = case w.list.filterState.status of
                                                         StatusTrashed
-                                                            | hadLocal  -> max 0 (w.totalDocuments - 1)
-                                                            | otherwise -> w.totalDocuments
+                                                            | hadLocal  -> max 0 (w.list.totalDocuments - 1)
+                                                            | otherwise -> w.list.totalDocuments
                                                         _
-                                                            | hadLocal && hadServer -> max 0 (w.totalDocuments - 1)
-                                                            | otherwise             -> w.totalDocuments
+                                                            | hadLocal && hadServer -> max 0 (w.list.totalDocuments - 1)
+                                                            | otherwise             -> w.list.totalDocuments
 
                                                     nextStoredDrafts :: Map DocumentId StoredDraft
                                                     nextStoredDrafts =
                                                         let withoutOld :: Map DocumentId StoredDraft
-                                                            withoutOld = Map.delete docId w.storedDrafts
+                                                            withoutOld = Map.delete docId w.drafts.storedDrafts
                                                         in  if isSameSelected
                                                                 then withoutOld
-                                                                else case Map.lookup docId w.storedDrafts of
+                                                                else case Map.lookup docId w.drafts.storedDrafts of
                                                                     Just oldSd ->
                                                                         let migrated :: StoredDraft
                                                                             migrated = StoredDraft
@@ -2273,50 +2372,61 @@ handleDocumentSaved env seqNo docId eDoc =
                                                             }
                                                         }
                                                     , w
-                                                        { activeSave               = Nothing
-                                                        , documentSummaries        = nextSummaries
-                                                        , totalDocuments           = nextTotal
-                                                        , activeEditor             = if isSameSelected
-                                                            then fmap (\ ed -> ed { selectedDoc = doc }) w.activeEditor
-                                                            else w.activeEditor
-                                                        , openingDocumentId        = if w.openingDocumentId == Just docId then Just doc.id else w.openingDocumentId
-                                                        , restoredDraftDocId       = if w.restoredDraftDocId == Just docId then Just doc.id else w.restoredDraftDocId
-                                                        , activeConfirm            = case w.activeConfirm of
+                                                        { list    = w.list
+                                                            { documentSummaries = nextSummaries
+                                                            , totalDocuments    = nextTotal
+                                                            }
+                                                        , editor  = w.editor
+                                                            { activeSave        = Nothing
+                                                            , activeEditor      = if isSameSelected
+                                                            then fmap (\ ed -> ed { selectedDoc = doc }) w.editor.activeEditor
+                                                            else w.editor.activeEditor
+                                                            , openingDocumentId = if w.editor.openingDocumentId == Just docId then Just doc.id else w.editor.openingDocumentId
+                                                            , writingStats      = w.editor.writingStats { writingGoals = renameWritingGoalInMap docId doc.id w.editor.writingStats.writingGoals }
+                                                            }
+                                                        , drafts  = w.drafts
+                                                            { restoredDraftDocId = if w.drafts.restoredDraftDocId == Just docId then Just doc.id else w.drafts.restoredDraftDocId
+                                                            , storedDrafts       = nextStoredDrafts
+                                                            }
+                                                        , cache   = w.cache
+                                                            { docViewModes          = if idChanged
+                                                                then renameDocViewModeInMap docId doc.id w.cache.docViewModes
+                                                                else w.cache.docViewModes
+                                                            , viewModeTouchedDocIds = if idChanged
+                                                                then renameDocIdInSet docId doc.id w.cache.viewModeTouchedDocIds
+                                                                else w.cache.viewModeTouchedDocIds
+                                                            , cachedDocLru          = lruDelete docId w.cache.cachedDocLru
+                                                            , cachedDocSummaries    = Map.delete docId w.cache.cachedDocSummaries
+                                                            }
+                                                        , sync    = w.sync
+                                                            { pendingSaves             = Map.delete docId (Map.delete doc.id w.sync.pendingSaves)
+                                                            , syncConflicts            = Map.delete docId (Map.delete doc.id w.sync.syncConflicts)
+                                                            , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id w.sync.failedOfflineWriteDocIds)
+                                                            , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id w.sync.pendingSaveRollbacks)
+                                                            , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id w.sync.conflictWriteRollbacks)
+                                                            }
+                                                        , cursorState = w.cursorState
+                                                            { cursorPositions        = renameCursorPositionInMap uidBefore docId doc.id w.cursorState.cursorPositions
+                                                            , dirtyCursorDocIds      = if idChanged && (Set.member docId w.cursorState.dirtyCursorDocIds || Map.member docId w.cursorState.cursorPositions)
+                                                                then Set.insert doc.id (Set.delete docId w.cursorState.dirtyCursorDocIds)
+                                                                else w.cursorState.dirtyCursorDocIds
+                                                            , cursorTouchedInSession = if idChanged
+                                                                then renameDocIdInSet docId doc.id w.cursorState.cursorTouchedInSession
+                                                                else w.cursorState.cursorTouchedInSession
+                                                            , cursorNeedsStamp       = if idChanged
+                                                                then renameDocIdInSet docId doc.id w.cursorState.cursorNeedsStamp
+                                                                else w.cursorState.cursorNeedsStamp
+                                                            }
+                                                        , ui      = w.ui
+                                                            { activeConfirm       = case w.ui.activeConfirm of
                                                             Just (DlgSoftDelete did)      | did == docId -> Nothing
                                                             Just (DlgPermanentDelete did) | did == docId -> Nothing
                                                             other                                        -> other
-                                                        , storedDrafts             = nextStoredDrafts
-                                                        , cursorPositions          = renameCursorPositionInMap uidBefore docId doc.id w.cursorPositions
-                                                        , dirtyCursorDocIds        =
-                                                            if idChanged && (Set.member docId w.dirtyCursorDocIds || Map.member docId w.cursorPositions)
-                                                                then Set.insert doc.id (Set.delete docId w.dirtyCursorDocIds)
-                                                                else w.dirtyCursorDocIds
-                                                        , cursorTouchedInSession   =
-                                                            if idChanged
-                                                                then renameDocIdInSet docId doc.id w.cursorTouchedInSession
-                                                                else w.cursorTouchedInSession
-                                                        , cursorNeedsStamp         =
-                                                            if idChanged
-                                                                then renameDocIdInSet docId doc.id w.cursorNeedsStamp
-                                                                else w.cursorNeedsStamp
-                                                        , docViewModes             =
-                                                            if idChanged
-                                                                then renameDocViewModeInMap docId doc.id w.docViewModes
-                                                                else w.docViewModes
-                                                        , viewModeTouchedDocIds    =
-                                                            if idChanged
-                                                                then renameDocIdInSet docId doc.id w.viewModeTouchedDocIds
-                                                                else w.viewModeTouchedDocIds
-                                                        , writingStats             = w.writingStats { writingGoals = renameWritingGoalInMap docId doc.id w.writingStats.writingGoals }
-                                                        , quickPalette             = w.quickPalette { recentDocIds = renameMruItem docId doc.id w.quickPalette.recentDocIds }
-                                                        , pendingSaves             = Map.delete docId (Map.delete doc.id w.pendingSaves)
-                                                        , cachedDocLru             = lruDelete docId w.cachedDocLru
-                                                        , cachedDocSummaries       = Map.delete docId w.cachedDocSummaries
-                                                        , syncConflicts            = Map.delete docId (Map.delete doc.id w.syncConflicts)
-                                                        , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id w.failedOfflineWriteDocIds)
-                                                        , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id w.pendingSaveRollbacks)
-                                                        , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id w.conflictWriteRollbacks)
-                                                        , pendingNavAfterSave      = Nothing
+                                                            , pendingNavAfterSave = Nothing
+                                                            }
+                                                        , tools   = w.tools
+                                                            { quickPalette = w.tools.quickPalette { recentDocIds = renameMruItem docId doc.id w.tools.quickPalette.recentDocIds }
+                                                            }
                                                         }
                                                     )
                                             )
@@ -2326,12 +2436,12 @@ handleDocumentSaved env seqNo docId eDoc =
                                             then syncDirtyFlagsKeepPending nextS
                                             else nextS
                                 cacheDocumentLocally env doc
-                                abortPendingNavHandle env (fmap snd wsBefore.pendingNavAfterSave)
+                                abortPendingNavHandle env (fmap snd wsBefore.ui.pendingNavAfterSave)
                                 stAfter <- get
                                 let mMigratedDraft :: Maybe StoredDraft
                                     mMigratedDraft =
                                         if not wasSelectedBefore
-                                            then workspaceMaybe stAfter >>= (Map.lookup doc.id . (.storedDrafts))
+                                            then workspaceMaybe stAfter >>= (Map.lookup doc.id . (.drafts.storedDrafts))
                                             else Nothing
                                 io_ $ do
                                     for_ (currentUserId stAfter) $ \ uid -> do
@@ -2348,8 +2458,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                     for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                     when (selectedDocId stBefore == Just docId) $
                                         env.sendEditorCmd (CmdRenameDocumentId (toText docId) (toText doc.id))
-                                when (Map.member docId wsBefore.writingStats.writingGoals && docId /= doc.id) $ do
-                                    modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+                                when (Map.member docId wsBefore.editor.writingStats.writingGoals && docId /= doc.id) $ do
+                                    modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
                                     persistCurrentUserPrefs env
                                 when (selectedDocId stAfter == Just doc.id && isShowingDocumentUrl stAfter) $
                                     syncBrowserUrl env HistoryReplace (RouteDocument doc.id)
@@ -2369,53 +2479,56 @@ handleDocumentSaved env seqNo docId eDoc =
                                                         }
                                                     }
                                                 , w
-                                                    { pendingSaves             = Map.delete docId (Map.delete doc.id w.pendingSaves)
-                                                    , cursorPositions          =
-                                                        if idChanged
-                                                            then renameCursorPositionInMap uidBefore docId doc.id w.cursorPositions
-                                                            else w.cursorPositions
-                                                    , dirtyCursorDocIds        =
-                                                        if idChanged && (Set.member docId w.dirtyCursorDocIds || Map.member docId w.cursorPositions)
-                                                            then Set.insert doc.id (Set.delete docId w.dirtyCursorDocIds)
-                                                            else w.dirtyCursorDocIds
-                                                    , cursorTouchedInSession   =
-                                                        if idChanged
-                                                            then renameDocIdInSet docId doc.id w.cursorTouchedInSession
-                                                            else w.cursorTouchedInSession
-                                                    , cursorNeedsStamp         =
-                                                        if idChanged
-                                                            then renameDocIdInSet docId doc.id w.cursorNeedsStamp
-                                                            else w.cursorNeedsStamp
-                                                    , docViewModes             =
-                                                        if idChanged
-                                                            then renameDocViewModeInMap docId doc.id w.docViewModes
-                                                            else w.docViewModes
-                                                    , viewModeTouchedDocIds    =
-                                                        if idChanged
-                                                            then renameDocIdInSet docId doc.id w.viewModeTouchedDocIds
-                                                            else w.viewModeTouchedDocIds
-                                                    , writingStats             = w.writingStats
+                                                    { editor  = w.editor
+                                                        { writingStats      = w.editor.writingStats
                                                         { writingGoals =
                                                             if idChanged
-                                                                then renameWritingGoalInMap docId doc.id w.writingStats.writingGoals
-                                                                else w.writingStats.writingGoals
+                                                                then renameWritingGoalInMap docId doc.id w.editor.writingStats.writingGoals
+                                                                else w.editor.writingStats.writingGoals
                                                         }
-                                                    , quickPalette             = w.quickPalette
+                                                        , openingDocumentId = if idChanged && w.editor.openingDocumentId == Just docId
+                                                            then Just doc.id
+                                                            else w.editor.openingDocumentId
+                                                        }
+                                                    , cache   = w.cache
+                                                        { docViewModes          = if idChanged
+                                                            then renameDocViewModeInMap docId doc.id w.cache.docViewModes
+                                                            else w.cache.docViewModes
+                                                        , viewModeTouchedDocIds = if idChanged
+                                                            then renameDocIdInSet docId doc.id w.cache.viewModeTouchedDocIds
+                                                            else w.cache.viewModeTouchedDocIds
+                                                        , cachedDocLru          = if idChanged then lruDelete docId w.cache.cachedDocLru else w.cache.cachedDocLru
+                                                        , cachedDocSummaries    = if idChanged then Map.delete docId w.cache.cachedDocSummaries else w.cache.cachedDocSummaries
+                                                        }
+                                                    , sync    = w.sync
+                                                        { pendingSaves             = Map.delete docId (Map.delete doc.id w.sync.pendingSaves)
+                                                        , syncConflicts            = Map.delete docId (Map.delete doc.id w.sync.syncConflicts)
+                                                        , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id w.sync.failedOfflineWriteDocIds)
+                                                        , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id w.sync.pendingSaveRollbacks)
+                                                        , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id w.sync.conflictWriteRollbacks)
+                                                        }
+                                                    , cursorState = w.cursorState
+                                                        { cursorPositions        = if idChanged
+                                                            then renameCursorPositionInMap uidBefore docId doc.id w.cursorState.cursorPositions
+                                                            else w.cursorState.cursorPositions
+                                                        , dirtyCursorDocIds      = if idChanged && (Set.member docId w.cursorState.dirtyCursorDocIds || Map.member docId w.cursorState.cursorPositions)
+                                                            then Set.insert doc.id (Set.delete docId w.cursorState.dirtyCursorDocIds)
+                                                            else w.cursorState.dirtyCursorDocIds
+                                                        , cursorTouchedInSession = if idChanged
+                                                            then renameDocIdInSet docId doc.id w.cursorState.cursorTouchedInSession
+                                                            else w.cursorState.cursorTouchedInSession
+                                                        , cursorNeedsStamp       = if idChanged
+                                                            then renameDocIdInSet docId doc.id w.cursorState.cursorNeedsStamp
+                                                            else w.cursorState.cursorNeedsStamp
+                                                        }
+                                                    , tools   = w.tools
+                                                        { quickPalette = w.tools.quickPalette
                                                         { recentDocIds =
                                                             if idChanged
-                                                                then renameMruItem docId doc.id w.quickPalette.recentDocIds
-                                                                else w.quickPalette.recentDocIds
+                                                                then renameMruItem docId doc.id w.tools.quickPalette.recentDocIds
+                                                                else w.tools.quickPalette.recentDocIds
                                                         }
-                                                    , cachedDocLru             = if idChanged then lruDelete docId w.cachedDocLru else w.cachedDocLru
-                                                    , cachedDocSummaries       = if idChanged then Map.delete docId w.cachedDocSummaries else w.cachedDocSummaries
-                                                    , syncConflicts            = Map.delete docId (Map.delete doc.id w.syncConflicts)
-                                                    , failedOfflineWriteDocIds = Set.delete docId (Set.delete doc.id w.failedOfflineWriteDocIds)
-                                                    , pendingSaveRollbacks     = Map.delete docId (Map.delete doc.id w.pendingSaveRollbacks)
-                                                    , conflictWriteRollbacks   = Map.delete docId (Map.delete doc.id w.conflictWriteRollbacks)
-                                                    , openingDocumentId        =
-                                                        if idChanged && w.openingDocumentId == Just docId
-                                                            then Just doc.id
-                                                            else w.openingDocumentId
+                                                        }
                                                     }
                                                 )
                                             )
@@ -2425,7 +2538,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                 let mMigratedDraft :: Maybe StoredDraft
                                     mMigratedDraft =
                                         if idChanged && selectedDocId stAfter /= Just doc.id
-                                            then workspaceMaybe stAfter >>= (Map.lookup doc.id . (.storedDrafts))
+                                            then workspaceMaybe stAfter >>= (Map.lookup doc.id . (.drafts.storedDrafts))
                                             else Nothing
                                 io_ $ do
                                     for_ (currentUserId stAfter) $ \ uid -> do
@@ -2440,8 +2553,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                             env.offlineStore.renameDocViewMode uid docId doc.id
                                             env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id
                                     for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
-                                when (idChanged && Map.member docId wsBefore.writingStats.writingGoals) $ do
-                                    modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+                                when (idChanged && Map.member docId wsBefore.editor.writingStats.writingGoals) $ do
+                                    modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
                                     persistCurrentUserPrefs env
                                 if selectedDocId stAfter == Just doc.id
                                     then do
@@ -2456,16 +2569,16 @@ handleDocumentSaved env seqNo docId eDoc =
                                         for_ (currentUserId stAfter) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
                                 for_ (currentUserId stAfter) $ \ uid ->
                                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
-                                when (withWorkspaceOr False (\ w -> w.revisionHistory.isOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
+                                when (withWorkspaceOr False (\ w -> w.tools.revisionHistory.isOpen && w.tools.revisionHistory.documentId == Just doc.id) stAfter) $
                                     loadRevisionListForDocument env doc.id False
-                                when (withWorkspaceOr False (\ w -> w.inspectorTab == Just InspectorOrganize) stAfter && selectedDocId stAfter == Just doc.id) $
+                                when (withWorkspaceOr False (\ w -> w.ui.inspectorTab == Just InspectorOrganize) stAfter && selectedDocId stAfter == Just doc.id) $
                                     requestDocumentBacklinks env doc
                                 reloadTagsAndFolders env
                                 flushDirtyCursorsToServer env
-                                case (wsBefore.activeSave, wsBefore.pendingNavAfterSave) of
+                                case (wsBefore.editor.activeSave, wsBefore.ui.pendingNavAfterSave) of
                                     (Just saveOp, Just (navDocId, nav))
                                         | saveOp.docId == docId && navDocId == docId -> do
-                                            modifyWorkspaceM (\ w -> w { pendingNavAfterSave = Nothing })
+                                            modifyWorkspaceM (\ w -> w { ui = w.ui { pendingNavAfterSave = Nothing } })
                                             if isCurrentDocumentDirty stAfter
                                                 then abortPendingNavHandle env (Just nav)
                                                 else case nav of
@@ -2480,18 +2593,21 @@ handleDocumentSaved env seqNo docId eDoc =
                                     (_, Just (navDocId, nav))
                                         | navDocId == docId -> do
                                             abortPendingNavHandle env (Just nav)
-                                            modifyWorkspaceM (\ w -> w { pendingNavAfterSave = Nothing, savedSearch = w.savedSearch { pendingSearchJump = Nothing } })
+                                            modifyWorkspaceM (\ w -> w
+                                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                                , ui       = w.ui { pendingNavAfterSave = Nothing }
+                                                })
                                     _ -> pure ()
                     Left err
-                        | isNetworkError err, Just saveOp <- wsBefore.activeSave, saveOp.docId == docId -> do
+                        | isNetworkError err, Just saveOp <- wsBefore.editor.activeSave, saveOp.docId == docId -> do
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { networkStatus = NetworkOffline }
-                                , w { activeSave = Nothing }
+                                , w { editor = w.editor { activeSave = Nothing } }
                                 )
                             queueOfflineDraftSaveWithRevisionMeta env docId (Just saveOp.baseDocument) saveOp.sentDraft saveOp.revisionNote saveOp.snapshotLabel
                             scheduleReconnectProbeIfOnline env
-                        | isConflictError err, Just saveOp <- wsBefore.activeSave, saveOp.docId == docId -> do
-                            abortPendingNavHandle env (fmap snd wsBefore.pendingNavAfterSave)
+                        | isConflictError err, Just saveOp <- wsBefore.editor.activeSave, saveOp.docId == docId -> do
+                            abortPendingNavHandle env (fmap snd wsBefore.ui.pendingNavAfterSave)
                             let (conflictKind, reasonText) =
                                     if isDocumentInTrashError err
                                         then (ConflictInTrash, env.messages.errSyncInTrashReason)
@@ -2501,27 +2617,30 @@ handleDocumentSaved env seqNo docId eDoc =
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing }
                                 , w
-                                    { activeSave          = Nothing
-                                    , pendingNavAfterSave = Nothing
-                                    , savedSearch         = w.savedSearch { pendingSearchJump = Nothing }
+                                    { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                    , editor   = w.editor { activeSave = Nothing }
+                                    , ui       = w.ui { pendingNavAfterSave = Nothing }
                                     }
                                 )
                             stashSaveConflictFromDraftWithMeta env docId (Just saveOp.baseDocument) saveOp.sentDraft saveOp.revisionNote saveOp.snapshotLabel conflictKind reasonText
-                        | isNotFoundError err, Just saveOp <- wsBefore.activeSave, saveOp.docId == docId -> do
-                            abortPendingNavHandle env (fmap snd wsBefore.pendingNavAfterSave)
+                        | isNotFoundError err, Just saveOp <- wsBefore.editor.activeSave, saveOp.docId == docId -> do
+                            abortPendingNavHandle env (fmap snd wsBefore.ui.pendingNavAfterSave)
                             io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) (Just uidBefore) (Just docId))
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing }
                                 , w
-                                    { activeSave          = Nothing
-                                    , pendingNavAfterSave = Nothing
-                                    , savedSearch         = w.savedSearch { pendingSearchJump = Nothing }
+                                    { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                    , editor   = w.editor { activeSave = Nothing }
+                                    , ui       = w.ui { pendingNavAfterSave = Nothing }
                                     }
                                 )
                             stashSaveConflictFromDraftWithMeta env docId (Just saveOp.baseDocument) saveOp.sentDraft saveOp.revisionNote saveOp.snapshotLabel ConflictServerNotFound env.messages.errSyncNotFoundReason
                         | otherwise -> do
-                            abortPendingNavHandle env (fmap snd wsBefore.pendingNavAfterSave)
-                            modify $ modifyWorkspace (\ w -> w { pendingNavAfterSave = Nothing, savedSearch = w.savedSearch { pendingSearchJump = Nothing } })
+                            abortPendingNavHandle env (fmap snd wsBefore.ui.pendingNavAfterSave)
+                            modify $ modifyWorkspace (\ w -> w
+                                { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                , ui       = w.ui { pendingNavAfterSave = Nothing }
+                                })
                                 . applyDocumentSaved env.messages docId (Left err)
 
 -- | 'SoftDeleteDocument' アクションを処理する: 文書をゴミ箱へ移動 (@DELETE /api/documents/{id}@; 未保存ドラフトがある場合は確認モーダル経由)
@@ -2533,11 +2652,11 @@ handleSoftDeleteDocument env docId = do
             let hasUnsaved :: Bool
                 hasUnsaved =
                     isLocalDocumentId docId
-                        || Map.member docId ws.storedDrafts
-                        || Map.member docId ws.pendingSaves
+                        || Map.member docId ws.drafts.storedDrafts
+                        || Map.member docId ws.sync.pendingSaves
                         || (selectedDocId st == Just docId && isCurrentDocumentDirty st)
             if hasUnsaved
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgSoftDelete docId) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgSoftDelete docId) } })
                 else executeSoftDelete env docId
 
 isSoftDeleteConfirm :: ConfirmDialog -> Bool
@@ -2579,13 +2698,17 @@ handleDocumentSoftDeleted env seqNo docId eDoc =
                 cacheDocumentLocally env doc
                 modify $ \ s ->
                     let nextBulkSelected :: Set DocumentId
-                        nextBulkSelected = withWorkspaceOr Set.empty (Set.delete docId . (.bulkOrganize.selectedDocIds)) s
+                        nextBulkSelected = withWorkspaceOr Set.empty (Set.delete docId . (.organize.bulkOrganize.selectedDocIds)) s
                     in  clearBulkConfirmIfEmpty nextBulkSelected $ modifyWorkspace
                             (\ w -> w
-                                { pendingSaves           = Map.delete docId w.pendingSaves
-                                , conflictWriteRollbacks = Map.delete docId w.conflictWriteRollbacks
-                                , bulkOrganize           = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { selectedDocIds = nextBulkSelected
+                                    }
+                                    }
+                                , sync     = w.sync
+                                    { pendingSaves           = Map.delete docId w.sync.pendingSaves
+                                    , conflictWriteRollbacks = Map.delete docId w.sync.conflictWriteRollbacks
                                     }
                                 }
                             )
@@ -2609,13 +2732,13 @@ handleRestoreDocument env docId = do
         Just session
             | st.device.networkStatus == NetworkOnline
                 && not (isSwrPending st)
-                && not ws.bulkTrash.isBulkTrashMutating
-                && not ws.bulkOrganize.isMutating
-                && isNothing ws.mutatingDocumentId
-                && isNothing ws.restoringRevisionDoc -> do
+                && not ws.transfer.bulkTrash.isBulkTrashMutating
+                && not ws.organize.bulkOrganize.isMutating
+                && isNothing ws.editor.mutatingDocumentId
+                && isNothing ws.editor.restoringRevisionDoc -> do
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Nothing }
-                    , w { mutatingDocumentId = Just docId }
+                    , w { editor = w.editor { mutatingDocumentId = Just docId } }
                     )
                 withAuthedApi env (\ api -> DocumentsAct . DocumentRestored st.device.authSessionSeq docId <$> restoreDocument api session.csrfToken docId)
         _ -> pure ()
@@ -2636,11 +2759,13 @@ handleDocumentRestored env seqNo docId eDoc =
                 cacheDocumentLocally env doc
                 modify $ \ s ->
                     let nextBulkSelected :: Set DocumentId
-                        nextBulkSelected = withWorkspaceOr Set.empty (Set.delete docId . (.bulkOrganize.selectedDocIds)) s
+                        nextBulkSelected = withWorkspaceOr Set.empty (Set.delete docId . (.organize.bulkOrganize.selectedDocIds)) s
                     in  clearBulkConfirmIfEmpty nextBulkSelected $ modifyWorkspace
                             (\ w -> w
-                                { bulkOrganize = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { selectedDocIds = nextBulkSelected
+                                    }
                                     }
                                 }
                             )
@@ -2657,7 +2782,7 @@ handleRequestPermanentDelete docId = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, _ws) ->
         when (not (isSwrPending st) && (isLocalDocumentId docId || (isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline))) $
-            modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPermanentDelete docId) })
+            modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPermanentDelete docId) } })
 
 -- | 'CancelPermanentDelete' アクションを処理する: 完全削除の確認ダイアログを閉じる
 handleCancelPermanentDelete :: Effect () () ClientState ClientAction
@@ -2672,20 +2797,20 @@ handleConfirmPermanentDelete env docId = do
         unless (isSwrPending st) $ if isLocalDocumentId docId
             then do
                 modify (clearConfirmIf isPermanentDeleteConfirm)
-                when (isNothing ws.activeSave && ws.syncingDocId /= Just docId) $
+                when (isNothing ws.editor.activeSave && ws.sync.syncingDocId /= Just docId) $
                     discardLocalUnsyncedDocument env docId
             else case authModeSession mode of
                 Just session
                     | st.device.networkStatus == NetworkOnline
-                        && not ws.bulkTrash.isBulkTrashMutating
-                        && not ws.bulkOrganize.isMutating
-                        && isNothing ws.mutatingDocumentId
-                        && isNothing ws.restoringRevisionDoc -> do
+                        && not ws.transfer.bulkTrash.isBulkTrashMutating
+                        && not ws.organize.bulkOrganize.isMutating
+                        && isNothing ws.editor.mutatingDocumentId
+                        && isNothing ws.editor.restoringRevisionDoc -> do
                         modify $ clearConfirmIf isPermanentDeleteConfirm
                             . modifyWorkspaceWithDevice
                                 (\ d w ->
                                     ( d { lastError = Nothing }
-                                    , w { mutatingDocumentId = Just docId }
+                                    , w { editor = w.editor { mutatingDocumentId = Just docId } }
                                     )
                                 )
                         withAuthedApi env (\ api -> DocumentsAct . DocumentPermanentlyDeleted st.device.authSessionSeq docId <$> permanentDeleteDocument api session.csrfToken docId)
@@ -2713,33 +2838,44 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                 Right () -> do
                     modifyWorkspaceM $ \ w ->
                         let nextBulkSelected :: Set DocumentId
-                            nextBulkSelected = Set.delete docId w.bulkOrganize.selectedDocIds
+                            nextBulkSelected = Set.delete docId w.organize.bulkOrganize.selectedDocIds
                         in  w
-                                { cachedDocLru             = lruDelete docId w.cachedDocLru
-                                , cachedDocSummaries       = Map.delete docId w.cachedDocSummaries
-                                , pendingSaves             = Map.delete docId w.pendingSaves
-                                , syncConflicts            = Map.delete docId w.syncConflicts
-                                , failedOfflineWriteDocIds = Set.delete docId w.failedOfflineWriteDocIds
-                                , pendingSaveRollbacks     = Map.delete docId w.pendingSaveRollbacks
-                                , conflictWriteRollbacks   = Map.delete docId w.conflictWriteRollbacks
-                                , orphanedDrafts           = Map.delete docId w.orphanedDrafts
-                                , cursorPositions          = Map.delete docId w.cursorPositions
-                                , dirtyCursorDocIds        = Set.delete docId w.dirtyCursorDocIds
-                                , cursorTouchedInSession   = Set.delete docId w.cursorTouchedInSession
-                                , cursorNeedsStamp         = Set.delete docId w.cursorNeedsStamp
-                                , docViewModes             = Map.delete docId w.docViewModes
-                                , viewModeTouchedDocIds    = Set.delete docId w.viewModeTouchedDocIds
-                                , writingStats             = w.writingStats { writingGoals = Map.delete docId w.writingStats.writingGoals }
-                                , bulkOrganize             = w.bulkOrganize
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
                                     { selectedDocIds = nextBulkSelected
                                     }
-                                , activeConfirm            =
-                                    if Set.null nextBulkSelected && w.activeConfirm == Just DlgBulkPermanentDelete
-                                        then Nothing
-                                        else w.activeConfirm
                                 }
-                    when (Map.member docId wsBefore.writingStats.writingGoals) $ do
-                        modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+                            , editor   = w.editor
+                                { writingStats = w.editor.writingStats { writingGoals = Map.delete docId w.editor.writingStats.writingGoals }
+                                }
+                            , drafts   = w.drafts { orphanedDrafts = Map.delete docId w.drafts.orphanedDrafts }
+                            , cache    = w.cache
+                                { cachedDocLru          = lruDelete docId w.cache.cachedDocLru
+                                , cachedDocSummaries    = Map.delete docId w.cache.cachedDocSummaries
+                                , docViewModes          = Map.delete docId w.cache.docViewModes
+                                , viewModeTouchedDocIds = Set.delete docId w.cache.viewModeTouchedDocIds
+                                }
+                            , sync     = w.sync
+                                { pendingSaves             = Map.delete docId w.sync.pendingSaves
+                                , syncConflicts            = Map.delete docId w.sync.syncConflicts
+                                , failedOfflineWriteDocIds = Set.delete docId w.sync.failedOfflineWriteDocIds
+                                , pendingSaveRollbacks     = Map.delete docId w.sync.pendingSaveRollbacks
+                                , conflictWriteRollbacks   = Map.delete docId w.sync.conflictWriteRollbacks
+                                }
+                            , cursorState  = w.cursorState
+                                { cursorPositions        = Map.delete docId w.cursorState.cursorPositions
+                                , dirtyCursorDocIds      = Set.delete docId w.cursorState.dirtyCursorDocIds
+                                , cursorTouchedInSession = Set.delete docId w.cursorState.cursorTouchedInSession
+                                , cursorNeedsStamp       = Set.delete docId w.cursorState.cursorNeedsStamp
+                                }
+                            , ui       = w.ui
+                                { activeConfirm = if Set.null nextBulkSelected && w.ui.activeConfirm == Just DlgBulkPermanentDelete
+                                        then Nothing
+                                        else w.ui.activeConfirm
+                                }
+                            }
+                    when (Map.member docId wsBefore.editor.writingStats.writingGoals) $ do
+                        modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
                         persistCurrentUserPrefs env
                     io_ (env.offlineStore.deleteCachedDocument uid docId)
                     io_ (env.offlineStore.deletePendingSave uid docId)
@@ -2765,17 +2901,19 @@ handleCancelBulkTrash :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelBulkTrash env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when ws.bulkTrash.isBulkTrashMutating $ do
+        when ws.transfer.bulkTrash.isBulkTrashMutating $ do
             modify $ setAutoDismissNotice env.messages.noticeBulkTrashCancelled . modifyWorkspace
                 (\ w -> w
-                    { bulkTrash      = w.bulkTrash
+                    { transfer = w.transfer
+                        { bulkTrash      = w.transfer.bulkTrash
                         { isBulkTrashMutating = False
-                        , bulkTrashSeq        = nextReqSeq w.bulkTrash.bulkTrashSeq
+                        , bulkTrashSeq        = nextReqSeq w.transfer.bulkTrash.bulkTrashSeq
                         , bulkTrashProgress   = Nothing
                         }
-                    , activeBatchJob = case w.activeBatchJob of
+                        , activeBatchJob = case w.transfer.activeBatchJob of
                         Just JobBulkTrash{} -> Nothing
                         other               -> other
+                        }
                     }
                 )
             reloadDocumentsForCurrentFilter env
@@ -2793,19 +2931,21 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
     guardAuthResponse env seqNo eIds $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.bulkTrash.isBulkTrashMutating && ws.bulkTrash.bulkTrashSeq == trashSeq) $
+            when (ws.transfer.bulkTrash.isBulkTrashMutating && ws.transfer.bulkTrash.bulkTrashSeq == trashSeq) $
                 case eIds of
                     Left apiErr ->
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                             , w
-                                { bulkTrash      = w.bulkTrash
+                                { transfer = w.transfer
+                                    { bulkTrash      = w.transfer.bulkTrash
                                     { isBulkTrashMutating = False
                                     , bulkTrashProgress   = Nothing
                                     }
-                                , activeBatchJob = case w.activeBatchJob of
+                                    , activeBatchJob = case w.transfer.activeBatchJob of
                                     Just JobBulkTrash{} -> Nothing
                                     other               -> other
+                                    }
                                 }
                             )
                     Right ids ->
@@ -2814,10 +2954,12 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                         in  if totalCnt == 0
                                 then do
                                     modifyWorkspaceM $ \ w -> w
-                                        { bulkTrash      = w.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }
-                                        , activeBatchJob = case w.activeBatchJob of
+                                        { transfer = w.transfer
+                                            { bulkTrash      = w.transfer.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }
+                                            , activeBatchJob = case w.transfer.activeBatchJob of
                                             Just JobBulkTrash{} -> Nothing
                                             other               -> other
+                                            }
                                         }
                                     if isEmptyTrash
                                         then io (pure (DocumentsAct (BulkEmptyTrashFinished seqNo (Right ([], 0)))))
@@ -2834,8 +2976,10 @@ handleBulkTrashTargetsLoaded env seqNo trashSeq isEmptyTrash eIds =
                                             , failCount    = 0
                                             }
                                     modifyWorkspaceM $ \ w -> w
-                                        { bulkTrash      = w.bulkTrash { bulkTrashProgress = Just (0, totalCnt) }
-                                        , activeBatchJob = Just (JobBulkTrash initJob)
+                                        { transfer = w.transfer
+                                            { bulkTrash      = w.transfer.bulkTrash { bulkTrashProgress = Just (0, totalCnt) }
+                                            , activeBatchJob = Just (JobBulkTrash initJob)
+                                            }
                                         }
                                     stepBulkTrashOperation env seqNo initJob
 
@@ -2849,9 +2993,9 @@ handleBulkTrashStepCompleted ::
 handleBulkTrashStepCompleted env seqNo trashSeq eBatch =
     guardAuthResponse env seqNo eBatch $ do
         st <- get
-        for_ (workspaceMaybe st) $ \ ws -> case ws.activeBatchJob of
+        for_ (workspaceMaybe st) $ \ ws -> case ws.transfer.activeBatchJob of
             Just (JobBulkTrash job)
-                | ws.bulkTrash.isBulkTrashMutating && ws.bulkTrash.bulkTrashSeq == trashSeq && job.jobSeq == trashSeq -> do
+                | ws.transfer.bulkTrash.isBulkTrashMutating && ws.transfer.bulkTrash.bulkTrashSeq == trashSeq && job.jobSeq == trashSeq -> do
                     (nextOkAcc, nextFailCnt) <- case eBatch of
                         Right batchResp -> do
                             if job.isEmptyTrash
@@ -2876,9 +3020,11 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                     , w
-                        { bulkTrash = w.bulkTrash
+                        { transfer = w.transfer
+                            { bulkTrash = w.transfer.bulkTrash
                             { isBulkTrashMutating = False
                             , bulkTrashProgress   = Nothing
+                            }
                             }
                         }
                     )
@@ -2911,9 +3057,11 @@ handleBulkRestoreAllTrashFinished env seqNo eRes =
                                             else Nothing
                                     }
                                 , w
-                                    { bulkTrash = w.bulkTrash
+                                    { transfer = w.transfer
+                                        { bulkTrash = w.transfer.bulkTrash
                                         { isBulkTrashMutating = False
                                         , bulkTrashProgress   = Nothing
+                                        }
                                         }
                                     }
                                 )
@@ -2928,8 +3076,8 @@ handleRequestEmptyTrash :: Effect () () ClientState ClientAction
 handleRequestEmptyTrash = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (not ws.bulkTrash.isBulkTrashMutating && not (isSwrPending st) && isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline) $
-            modifyWorkspaceM (\ w -> w { activeConfirm = Just DlgEmptyTrash })
+        when (not ws.transfer.bulkTrash.isBulkTrashMutating && not (isSwrPending st) && isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline) $
+            modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just DlgEmptyTrash } })
 
 -- | 'CancelEmptyTrash' アクションを処理する: 「ゴミ箱を空にする」確認ダイアログを閉じる
 handleCancelEmptyTrash :: Effect () () ClientState ClientAction
@@ -2954,9 +3102,11 @@ handleBulkEmptyTrashFinished env seqNo eRes =
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                     , w
-                        { bulkTrash = w.bulkTrash
+                        { transfer = w.transfer
+                            { bulkTrash = w.transfer.bulkTrash
                             { isBulkTrashMutating = False
                             , bulkTrashProgress   = Nothing
+                            }
                             }
                         }
                     )
@@ -2989,9 +3139,11 @@ handleBulkEmptyTrashFinished env seqNo eRes =
                                             else Nothing
                                     }
                                 , w
-                                    { bulkTrash = w.bulkTrash
+                                    { transfer = w.transfer
+                                        { bulkTrash = w.transfer.bulkTrash
                                         { isBulkTrashMutating = False
                                         , bulkTrashProgress   = Nothing
+                                        }
                                         }
                                     }
                                 )
@@ -3003,27 +3155,27 @@ handleBulkEmptyTrashFinished env seqNo eRes =
 
 resolvePinTargetState :: DocumentId -> WorkspaceState -> Maybe (Bool, Bool)
 resolvePinTargetState targetId ws =
-    case ws.activeEditor of
+    case ws.editor.activeEditor of
         Just ed | ed.selectedDoc.id == targetId ->
             Just (ed.selectedDoc.isPinned, isTrashed ed.selectedDoc)
-        _ -> case lruLookup targetId ws.cachedDocLru of
+        _ -> case lruLookup targetId ws.cache.cachedDocLru of
             Just cd -> Just (cd.document.isPinned, isTrashed cd.document)
-            Nothing -> case Map.lookup targetId ws.cachedDocSummaries of
+            Nothing -> case Map.lookup targetId ws.cache.cachedDocSummaries of
                 Just cs -> Just (cs.summary.isPinned, isJust cs.summary.deletedAt)
                 Nothing ->
                     fmap (\ s -> (s.isPinned, isJust s.deletedAt))
-                        (find (\ s -> s.id == targetId) ws.documentSummaries)
+                        (find (\ s -> s.id == targetId) ws.list.documentSummaries)
 
 applyOfflinePinToggle :: ClientEnv -> UserId -> DocumentId -> Bool -> Effect () () ClientState ClientAction
 applyOfflinePinToggle env uid targetId nextPinned = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let mDoc :: Maybe Document
-            mDoc = case ws.activeEditor of
+            mDoc = case ws.editor.activeEditor of
                 Just ed | ed.selectedDoc.id == targetId -> Just ed.selectedDoc
-                _ -> case lruLookup targetId ws.cachedDocLru of
+                _ -> case lruLookup targetId ws.cache.cachedDocLru of
                     Just cd | cd.ownerId == uid -> Just cd.document
-                    _ -> case Map.lookup targetId ws.pendingSaves of
+                    _ -> case Map.lookup targetId ws.sync.pendingSaves of
                         Just ps | ps.ownerId == uid -> Just (documentFromPendingSave ps)
                         _                           -> Nothing
         case mDoc of
@@ -3033,7 +3185,7 @@ applyOfflinePinToggle env uid targetId nextPinned = do
             Nothing -> do
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Nothing }
-                    , w { pinningDocIds = Set.insert targetId w.pinningDocIds }
+                    , w { organize = w.organize { pinningDocIds = Set.insert targetId w.organize.pinningDocIds } }
                     )
                 io (DocumentsAct . OfflinePinSourceLoaded st.device.authSessionSeq targetId nextPinned <$> env.offlineStore.getCachedDocument uid targetId)
 
@@ -3042,7 +3194,7 @@ persistOfflinePinToggle env uid doc nextPinned = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let mPrevPending :: Maybe PendingSyncSave
-            mPrevPending = Map.lookup doc.id ws.pendingSaves
+            mPrevPending = Map.lookup doc.id ws.sync.pendingSaves
 
             baseDoc :: Document
             baseDoc = case mPrevPending of
@@ -3110,10 +3262,12 @@ persistOfflinePinToggle env uid doc nextPinned = do
                     (\ d w ->
                         ( d { lastError = Nothing }
                         , w
-                            { pendingSaves         = enqueuePendingSave pendingItem w.pendingSaves
-                            , pendingOfflineWrites = w.pendingOfflineWrites + 1
-                            , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (baseDoc, mPrevPending) w.pendingSaveRollbacks
-                            , syncSkippedDocIds    = Set.delete doc.id w.syncSkippedDocIds
+                            { sync = w.sync
+                                { pendingSaves         = enqueuePendingSave pendingItem w.sync.pendingSaves
+                                , pendingOfflineWrites = w.sync.pendingOfflineWrites + 1
+                                , pendingSaveRollbacks = Map.insertWith (\ _ old -> old) doc.id (baseDoc, mPrevPending) w.sync.pendingSaveRollbacks
+                                , syncSkippedDocIds    = Set.delete doc.id w.sync.syncSkippedDocIds
+                                }
                             }
                         )
                     )
@@ -3132,20 +3286,20 @@ executeSoftDelete env docId = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
         if isLocalDocumentId docId
-            then when (isNothing ws.activeSave && ws.syncingDocId /= Just docId) $
+            then when (isNothing ws.editor.activeSave && ws.sync.syncingDocId /= Just docId) $
                 discardLocalUnsyncedDocument env docId
             else case authModeSession mode of
                 Just session
                     | st.device.networkStatus == NetworkOnline
-                        && not ws.bulkTrash.isBulkTrashMutating
-                        && not ws.bulkOrganize.isMutating
-                        && isNothing ws.mutatingDocumentId
-                        && isNothing ws.activeSave
-                        && isNothing ws.restoringRevisionDoc
-                        && ws.syncingDocId /= Just docId -> do
+                        && not ws.transfer.bulkTrash.isBulkTrashMutating
+                        && not ws.organize.bulkOrganize.isMutating
+                        && isNothing ws.editor.mutatingDocumentId
+                        && isNothing ws.editor.activeSave
+                        && isNothing ws.editor.restoringRevisionDoc
+                        && ws.sync.syncingDocId /= Just docId -> do
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing }
-                            , w { mutatingDocumentId = Just docId }
+                            , w { editor = w.editor { mutatingDocumentId = Just docId } }
                             )
                         withAuthedApi env (\ api -> DocumentsAct . DocumentSoftDeleted st.device.authSessionSeq docId <$> softDeleteDocument api session.csrfToken docId)
                 _ -> pure ()
@@ -3158,18 +3312,18 @@ startBulkTrashOperation env isEmptyTrash = do
             && st.device.networkStatus == NetworkOnline
             && not (isSwrPending st)
             && not (hasActiveBatchJob st)
-            && not ws.bulkOrganize.isMutating
-            && isNothing ws.activeSave
-            && isNothing ws.mutatingDocumentId
-            && isNothing ws.restoringRevisionDoc ->
-            case buildListQueryFromFilter (setFilterStatus StatusTrashed ws.filterState) of
+            && not ws.organize.bulkOrganize.isMutating
+            && isNothing ws.editor.activeSave
+            && isNothing ws.editor.mutatingDocumentId
+            && isNothing ws.editor.restoringRevisionDoc ->
+            case buildListQueryFromFilter (setFilterStatus StatusTrashed ws.list.filterState) of
                 Left vErr ->
                     modify $ clearConfirmIf (== DlgEmptyTrash) . modifyDevice (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
                 Right baseQuery -> do
                     let seqNo :: SessionSeq
                         seqNo = st.device.authSessionSeq
                         nextTrashSeq :: ReqSeq BulkTrashTag
-                        nextTrashSeq = nextReqSeq ws.bulkTrash.bulkTrashSeq
+                        nextTrashSeq = nextReqSeq ws.transfer.bulkTrash.bulkTrashSeq
                     modify $ clearConfirmIf (== DlgEmptyTrash) . modifyWorkspaceWithDevice
                         (\ d w ->
                             ( d
@@ -3177,10 +3331,12 @@ startBulkTrashOperation env isEmptyTrash = do
                                 , statusNotice = Nothing
                                 }
                             , w
-                                { bulkTrash = w.bulkTrash
+                                { transfer = w.transfer
+                                    { bulkTrash = w.transfer.bulkTrash
                                     { isBulkTrashMutating = True
                                     , bulkTrashSeq        = nextTrashSeq
                                     , bulkTrashProgress   = Just (0, 0)
+                                    }
                                     }
                                 }
                             )
@@ -3196,12 +3352,14 @@ stepBulkTrashOperation ::
 stepBulkTrashOperation env seqNo job = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.bulkTrash.isBulkTrashMutating && ws.bulkTrash.bulkTrashSeq == job.jobSeq) $
+        when (ws.transfer.bulkTrash.isBulkTrashMutating && ws.transfer.bulkTrash.bulkTrashSeq == job.jobSeq) $
             case splitAt maxBatchDocumentIds job.remainingIds of
                 ([], _) -> do
                     modifyWorkspaceM $ \ w -> w
-                        { bulkTrash      = w.bulkTrash { bulkTrashProgress = Just (job.totalCount, job.totalCount) }
-                        , activeBatchJob = Nothing
+                        { transfer = w.transfer
+                            { bulkTrash      = w.transfer.bulkTrash { bulkTrashProgress = Just (job.totalCount, job.totalCount) }
+                            , activeBatchJob = Nothing
+                            }
                         }
                     let finalRes = Right (reverse job.okAcc, job.failCount)
                     if job.isEmptyTrash
@@ -3226,12 +3384,14 @@ stepBulkTrashOperation env seqNo job = do
                             , remainingIds = rest
                             }
                     modifyWorkspaceM $ \ w -> w
-                        { bulkTrash      = w.bulkTrash { bulkTrashProgress = Just (doneCnt, job.totalCount) }
-                        , activeBatchJob = Just (JobBulkTrash nextJob)
+                        { transfer = w.transfer
+                            { bulkTrash      = w.transfer.bulkTrash { bulkTrashProgress = Just (doneCnt, job.totalCount) }
+                            , activeBatchJob = Just (JobBulkTrash nextJob)
+                            }
                         }
                     case authModeSession mode of
                         Nothing ->
-                            modifyWorkspaceM (\ w -> w { bulkTrash = w.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }, activeBatchJob = Nothing })
+                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { bulkTrash = w.transfer.bulkTrash { isBulkTrashMutating = False, bulkTrashProgress = Nothing }, activeBatchJob = Nothing } })
                         Just session ->
                             withAuthedApi env $ \ api -> do
                                 eRes <- batchMutateDocuments api session.csrfToken batchReq
@@ -3243,33 +3403,37 @@ handleBulkOrganizeAction env op = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) -> do
         let bo :: BulkOrganizeState
-            bo = ws.bulkOrganize
+            bo = ws.organize.bulkOrganize
 
             org :: OrganizeUiMessages
             org = env.messages.organizeUi
         case op of
             BulkToggleSelectMode ->
-                when (not (isSwrPending st) && not bo.isMutating && not ws.bulkTrash.isBulkTrashMutating) $
+                when (not (isSwrPending st) && not bo.isMutating && not ws.transfer.bulkTrash.isBulkTrashMutating) $
                     if bo.bulkSelectMode
                         then modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspace
                             (\ w -> w
-                                { bulkOrganize = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { bulkSelectMode  = False
                                     , selectedDocIds  = Set.empty
                                     , activePanel     = BulkPanelNone
                                     , bulkFolderInput = ""
                                     , bulkTagsInput   = ""
                                     }
+                                    }
                                 }
                             )
                         else modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspace
                             (\ w -> w
-                                { bulkOrganize = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { bulkSelectMode           = True
                                     , selectedDocIds           = Set.empty
                                     , activePanel              = BulkPanelNone
                                     , managingFolder           = Nothing
                                     , confirmingFolderTrashDel = False
+                                    }
                                     }
                                 }
                             )
@@ -3277,17 +3441,21 @@ handleBulkOrganizeAction env op = do
                 when (bo.bulkSelectMode && not bo.isMutating) $
                     if Set.member docId bo.selectedDocIds
                         then modifyWorkspaceM $ \ w -> w
-                            { bulkOrganize = w.bulkOrganize { selectedDocIds = Set.delete docId w.bulkOrganize.selectedDocIds }
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = Set.delete docId w.organize.bulkOrganize.selectedDocIds }
+                                }
                             }
                         else if Set.size bo.selectedDocIds >= maxBatchDocumentIds
                             then modify (setAutoDismissNotice org.bulkSelectLimitNotice)
                             else modifyWorkspaceM $ \ w -> w
-                                { bulkOrganize = w.bulkOrganize { selectedDocIds = Set.insert docId w.bulkOrganize.selectedDocIds }
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = Set.insert docId w.organize.bulkOrganize.selectedDocIds }
+                                    }
                                 }
             BulkSelectAllVisible ->
                 when (bo.bulkSelectMode && not bo.isMutating) $ do
                     let visibleIds :: [DocumentId]
-                        visibleIds = map (.id) ws.documentSummaries
+                        visibleIds = map (.id) ws.list.documentSummaries
 
                         additional :: [DocumentId]
                         additional = [ did | did <- visibleIds, not (Set.member did bo.selectedDocIds) ]
@@ -3305,7 +3473,7 @@ handleBulkOrganizeAction env op = do
                         nextSet = foldr Set.insert bo.selectedDocIds toAdd
                     modify $ \ s ->
                         let updated :: ClientState
-                            updated = modifyWorkspace (\ w -> w { bulkOrganize = w.bulkOrganize { selectedDocIds = nextSet } }) s
+                            updated = modifyWorkspace (\ w -> w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = nextSet } } }) s
                         in  if wasCapped
                                 then setAutoDismissNotice org.bulkSelectLimitNotice updated
                                 else updated
@@ -3313,9 +3481,11 @@ handleBulkOrganizeAction env op = do
                 unless bo.isMutating $
                     modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspace
                         (\ w -> w
-                            { bulkOrganize = w.bulkOrganize
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
                                 { selectedDocIds = Set.empty
                                 , activePanel    = BulkPanelNone
+                                }
                                 }
                             }
                         )
@@ -3324,15 +3494,17 @@ handleBulkOrganizeAction env op = do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing }
                         , w
-                            { bulkOrganize = w.bulkOrganize
-                                { activePanel = if w.bulkOrganize.activePanel == nextPanel then BulkPanelNone else nextPanel
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
+                                { activePanel = if w.organize.bulkOrganize.activePanel == nextPanel then BulkPanelNone else nextPanel
+                                }
                                 }
                             }
                         )
             BulkUpdateFolderInput txt ->
-                modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { bulkFolderInput = txt } })
+                modifyWorkspaceM (\ w -> w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { bulkFolderInput = txt } } })
             BulkUpdateTagsInput txt ->
-                modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { bulkTagsInput = txt } })
+                modifyWorkspaceM (\ w -> w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { bulkTagsInput = txt } } })
             BulkSubmitMoveFolder ->
                 unless (isBulkMutationBlocked st) $
                     case parseFolderInput bo.bulkFolderInput of
@@ -3369,10 +3541,10 @@ handleBulkOrganizeAction env op = do
             BulkSubmitRestore ->
                 submitBatchAction env BatchRestore
             BulkRequestPermanentDelete ->
-                when (bo.bulkSelectMode && not bo.isMutating && not (isSwrPending st) && not (Set.null bo.selectedDocIds) && ws.filterState.status == StatusTrashed) $
+                when (bo.bulkSelectMode && not bo.isMutating && not (isSwrPending st) && not (Set.null bo.selectedDocIds) && ws.list.filterState.status == StatusTrashed) $
                     if st.device.networkStatus /= NetworkOnline || isNothing (authModeSession mode)
                         then modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
-                        else modifyWorkspaceWithDeviceM (\ d w -> (d { lastError = Nothing }, w { activeConfirm = Just DlgBulkPermanentDelete }))
+                        else modifyWorkspaceWithDeviceM (\ d w -> (d { lastError = Nothing }, w { ui = w.ui { activeConfirm = Just DlgBulkPermanentDelete } }))
             BulkCancelPermanentDelete ->
                 modify (clearConfirmIf (== DlgBulkPermanentDelete))
             BulkConfirmPermanentDelete -> do
@@ -3384,35 +3556,43 @@ handleBulkOrganizeAction env op = do
                         then modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
                         else if bo.managingFolder == Just fp
                             then modifyWorkspaceM $ \ w -> w
-                                { bulkOrganize = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { managingFolder           = Nothing
                                     , folderRenameInput        = ""
                                     , confirmingFolderTrashDel = False
+                                    }
                                     }
                                 }
                             else modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing }
                                 , w
-                                    { bulkOrganize = w.bulkOrganize
+                                    { organize = w.organize
+                                        { bulkOrganize = w.organize.bulkOrganize
                                         { managingFolder           = Just fp
                                         , folderRenameInput        = toText fp
                                         , confirmingFolderTrashDel = False
+                                        }
                                         }
                                     }
                                 )
             BulkCloseFolderManage ->
                 modifyWorkspaceM $ \ w -> w
-                    { bulkOrganize = w.bulkOrganize
+                    { organize = w.organize
+                        { bulkOrganize = w.organize.bulkOrganize
                         { managingFolder           = Nothing
                         , folderRenameInput        = ""
                         , confirmingFolderTrashDel = False
                         }
+                        }
                     }
             BulkUpdateFolderRenameInput txt ->
                 modifyWorkspaceM $ \ w -> w
-                    { bulkOrganize = w.bulkOrganize
+                    { organize = w.organize
+                        { bulkOrganize = w.organize.bulkOrganize
                         { folderRenameInput        = txt
                         , confirmingFolderTrashDel = False
+                        }
                         }
                     }
             BulkSubmitRenameFolder ->
@@ -3431,7 +3611,7 @@ handleBulkOrganizeAction env op = do
                                             Right validReq -> do
                                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                                     ( d { lastError = Nothing }
-                                                    , w { bulkOrganize = w.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } }
+                                                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } } }
                                                     )
                                                 withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.device.authSessionSeq (Just (fromFp, toFp)) Nothing False <$> renameFolder api session.csrfToken validReq)
                             _ ->
@@ -3444,7 +3624,7 @@ handleBulkOrganizeAction env op = do
                             Just session | st.device.networkStatus == NetworkOnline -> do
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Nothing }
-                                    , w { bulkOrganize = w.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } }
+                                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } } }
                                     )
                                 let req :: DeleteFolderRequest
                                     req = DeleteFolderRequest
@@ -3456,7 +3636,7 @@ handleBulkOrganizeAction env op = do
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
             BulkRequestDeleteFolderTrash ->
                 when (isJust bo.managingFolder && not bo.isMutating) $
-                    modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { confirmingFolderTrashDel = True } })
+                    modifyWorkspaceM (\ w -> w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { confirmingFolderTrashDel = True } } })
             BulkConfirmDeleteFolderTrash ->
                 for_ bo.managingFolder $ \ targetFp ->
                     if isBulkMutationBlocked st
@@ -3465,7 +3645,7 @@ handleBulkOrganizeAction env op = do
                             Just session | st.device.networkStatus == NetworkOnline -> do
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Nothing }
-                                    , w { bulkOrganize = w.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } }
+                                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True, confirmingFolderTrashDel = False } } }
                                     )
                                 let req :: DeleteFolderRequest
                                     req = DeleteFolderRequest
@@ -3479,11 +3659,13 @@ handleBulkOrganizeAction env op = do
                 unless (bo.isMutating || (not bo.isTagManagerOpen && isSwrPending st)) $
                     if bo.isTagManagerOpen
                         then modifyWorkspaceM $ \ w -> w
-                            { bulkOrganize = w.bulkOrganize
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
                                 { isTagManagerOpen    = False
                                 , managingTag         = Nothing
                                 , tagRenameInput      = ""
                                 , confirmingTagDelete = False
+                                }
                                 }
                             }
                         else if st.device.networkStatus /= NetworkOnline || isNothing (authModeSession mode)
@@ -3491,11 +3673,13 @@ handleBulkOrganizeAction env op = do
                             else modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { lastError = Nothing }
                                 , w
-                                    { bulkOrganize = w.bulkOrganize
+                                    { organize = w.organize
+                                        { bulkOrganize = w.organize.bulkOrganize
                                         { isTagManagerOpen    = True
                                         , managingTag         = Nothing
                                         , tagRenameInput      = ""
                                         , confirmingTagDelete = False
+                                        }
                                         }
                                     }
                                 )
@@ -3503,35 +3687,43 @@ handleBulkOrganizeAction env op = do
                 unless bo.isMutating $
                     if bo.managingTag == Just tg
                         then modifyWorkspaceM $ \ w -> w
-                            { bulkOrganize = w.bulkOrganize
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
                                 { managingTag         = Nothing
                                 , tagRenameInput      = ""
                                 , confirmingTagDelete = False
+                                }
                                 }
                             }
                         else modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing }
                             , w
-                                { bulkOrganize = w.bulkOrganize
+                                { organize = w.organize
+                                    { bulkOrganize = w.organize.bulkOrganize
                                     { managingTag         = Just tg
                                     , tagRenameInput      = toText tg
                                     , confirmingTagDelete = False
+                                    }
                                     }
                                 }
                             )
             BulkCloseManageTag ->
                 modifyWorkspaceM $ \ w -> w
-                    { bulkOrganize = w.bulkOrganize
+                    { organize = w.organize
+                        { bulkOrganize = w.organize.bulkOrganize
                         { managingTag         = Nothing
                         , tagRenameInput      = ""
                         , confirmingTagDelete = False
                         }
+                        }
                     }
             BulkUpdateTagRenameInput txt ->
                 modifyWorkspaceM $ \ w -> w
-                    { bulkOrganize = w.bulkOrganize
+                    { organize = w.organize
+                        { bulkOrganize = w.organize.bulkOrganize
                         { tagRenameInput      = txt
                         , confirmingTagDelete = False
+                        }
                         }
                     }
             BulkSubmitRenameTag ->
@@ -3550,14 +3742,14 @@ handleBulkOrganizeAction env op = do
                                             Right validReq -> do
                                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                                     ( d { lastError = Nothing }
-                                                    , w { bulkOrganize = w.bulkOrganize { isMutating = True, confirmingTagDelete = False } }
+                                                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True, confirmingTagDelete = False } } }
                                                     )
                                                 withAuthedApi env (\ api -> DocumentsAct . TagMutationFinished st.device.authSessionSeq fromTag (Just toTag) <$> renameTag api session.csrfToken validReq)
                             _ ->
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
             BulkRequestDeleteTag ->
                 when (isJust bo.managingTag && not bo.isMutating) $
-                    modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { confirmingTagDelete = True } })
+                    modifyWorkspaceM (\ w -> w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { confirmingTagDelete = True } } })
             BulkConfirmDeleteTag ->
                 for_ bo.managingTag $ \ targetTag ->
                     if isBulkMutationBlocked st
@@ -3566,7 +3758,7 @@ handleBulkOrganizeAction env op = do
                             Just session | st.device.networkStatus == NetworkOnline -> do
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Nothing }
-                                    , w { bulkOrganize = w.bulkOrganize { isMutating = True, confirmingTagDelete = False } }
+                                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True, confirmingTagDelete = False } } }
                                     )
                                 withAuthedApi env (\ api -> DocumentsAct . TagMutationFinished st.device.authSessionSeq targetTag Nothing <$> deleteTag api session.csrfToken targetTag)
                             _ ->
@@ -3586,7 +3778,7 @@ handleBulkActionFinished env seqNo batchAct eResp =
                 modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspaceWithDevice
                     (\ d w ->
                         ( d { lastError = Just (formatApiClientError env.messages apiErr) }
-                        , w { bulkOrganize = w.bulkOrganize { isMutating = False } }
+                        , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = False } } }
                         )
                     )
             Right resp -> do
@@ -3621,12 +3813,14 @@ handleBulkActionFinished env seqNo batchAct eResp =
                     (\ d w ->
                         ( d { lastError = Nothing }
                         , w
-                            { bulkOrganize = w.bulkOrganize
+                            { organize = w.organize
+                                { bulkOrganize = w.organize.bulkOrganize
                                 { isMutating      = False
                                 , selectedDocIds  = Set.empty
                                 , activePanel     = BulkPanelNone
                                 , bulkFolderInput = ""
                                 , bulkTagsInput   = ""
+                                }
                                 }
                             }
                         )
@@ -3649,7 +3843,7 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
             Left apiErr ->
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
-                    , w { bulkOrganize = w.bulkOrganize { isMutating = False, confirmingFolderTrashDel = False } }
+                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = False, confirmingFolderTrashDel = False } } }
                     )
             Right resp -> do
                 stBefore <- get
@@ -3666,8 +3860,8 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
                         affectedCachedIds :: [DocumentId]
                         affectedCachedIds =
                             [ did
-                            | (did, cs) <- Map.toList wsBefore.cachedDocSummaries
-                            , not (Map.member did wsBefore.pendingSaves)
+                            | (did, cs) <- Map.toList wsBefore.cache.cachedDocSummaries
+                            , not (Map.member did wsBefore.sync.pendingSaves)
                             , not isTrashDelete || isNothing cs.summary.deletedAt
                             , matchesTargetFolder cs.summary.folder
                             ]
@@ -3676,7 +3870,7 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
                         affectedVisibleTrashIds =
                             [ sm.id
                             | isTrashDelete
-                            , sm <- wsBefore.documentSummaries
+                            , sm <- wsBefore.list.documentSummaries
                             , not (isLocalDocumentId sm.id)
                             , isNothing sm.deletedAt
                             , matchesTargetFolder sm.folder
@@ -3709,7 +3903,7 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
                     modify $ setAutoDismissNotice noticeText . modifyWorkspaceWithDevice
                         (\ d w ->
                             let nextFolderSel :: FolderSelection
-                                nextFolderSel = case (mRename, mDelete, w.filterState.folderSelection) of
+                                nextFolderSel = case (mRename, mDelete, w.list.filterState.folderSelection) of
                                     (Just (fromFp, toFp), _, FolderSelectPath curFp) ->
                                         FolderSelectPath (remapFolderPath fromFp toFp curFp)
                                     (_, Just delFp, FolderSelectPath curFp)
@@ -3718,18 +3912,20 @@ handleFolderMutationFinished env seqNo mRename mDelete isTrashDelete eResp =
 
                                 nextCollapsed :: Set FolderPath
                                 nextCollapsed = case (mRename, mDelete) of
-                                    (Just (fromFp, toFp), _) -> Set.map (remapFolderPath fromFp toFp) w.collapsedFolders
-                                    (_, Just delFp)          -> Set.filter (not . isFolderPrefixOf delFp) w.collapsedFolders
-                                    _                        -> w.collapsedFolders
+                                    (Just (fromFp, toFp), _) -> Set.map (remapFolderPath fromFp toFp) w.organize.collapsedFolders
+                                    (_, Just delFp)          -> Set.filter (not . isFolderPrefixOf delFp) w.organize.collapsedFolders
+                                    _                        -> w.organize.collapsedFolders
                             in  ( d { lastError = Nothing }
                                 , w
-                                    { filterState      = w.filterState { folderSelection = nextFolderSel }
-                                    , collapsedFolders = nextCollapsed
-                                    , bulkOrganize     = w.bulkOrganize
+                                    { list     = w.list { filterState = w.list.filterState { folderSelection = nextFolderSel } }
+                                    , organize = w.organize
+                                        { collapsedFolders = nextCollapsed
+                                        , bulkOrganize     = w.organize.bulkOrganize
                                         { isMutating               = False
                                         , managingFolder           = Nothing
                                         , folderRenameInput        = ""
                                         , confirmingFolderTrashDel = False
+                                        }
                                         }
                                     }
                                 )
@@ -3751,7 +3947,7 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
             Left apiErr ->
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
-                    , w { bulkOrganize = w.bulkOrganize { isMutating = False, confirmingTagDelete = False } }
+                    , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = False, confirmingTagDelete = False } } }
                     )
             Right resp -> do
                 stBefore <- get
@@ -3765,8 +3961,8 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
                         affectedCachedIds :: [DocumentId]
                         affectedCachedIds =
                             [ did
-                            | (did, cs) <- Map.toList wsBefore.cachedDocSummaries
-                            , not (Map.member did wsBefore.pendingSaves)
+                            | (did, cs) <- Map.toList wsBefore.cache.cachedDocSummaries
+                            , not (Map.member did wsBefore.sync.pendingSaves)
                             , hasFromTag (tagSetToList cs.summary.tags)
                             ]
 
@@ -3787,7 +3983,7 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
                     modify $ setAutoDismissNotice noticeText . modifyWorkspaceWithDevice
                         (\ d w ->
                             let nextTagFilter :: TagFilter
-                                nextTagFilter = case w.filterState.tagSelection of
+                                nextTagFilter = case w.list.filterState.tagSelection of
                                     TagFilterTags ts mode ->
                                         let mapped :: [Tag]
                                             mapped = case mToTag of
@@ -3797,12 +3993,14 @@ handleTagMutationFinished env seqNo fromTag mToTag eResp =
                                     other -> other
                             in  ( d { lastError = Nothing }
                                 , w
-                                    { filterState  = w.filterState { tagSelection = nextTagFilter }
-                                    , bulkOrganize = w.bulkOrganize
+                                    { list     = w.list { filterState = w.list.filterState { tagSelection = nextTagFilter } }
+                                    , organize = w.organize
+                                        { bulkOrganize = w.organize.bulkOrganize
                                         { isMutating          = False
                                         , managingTag         = Nothing
                                         , tagRenameInput      = ""
                                         , confirmingTagDelete = False
+                                        }
                                         }
                                     }
                                 )
@@ -3814,11 +4012,11 @@ isBulkMutationBlocked :: ClientState -> Bool
 isBulkMutationBlocked st = withWorkspaceOr True
     (\ ws ->
         isSwrPending st
-            || ws.bulkOrganize.isMutating
-            || ws.bulkTrash.isBulkTrashMutating
-            || isJust ws.activeSave
-            || isJust ws.mutatingDocumentId
-            || isJust ws.restoringRevisionDoc
+            || ws.organize.bulkOrganize.isMutating
+            || ws.transfer.bulkTrash.isBulkTrashMutating
+            || isJust ws.editor.activeSave
+            || isJust ws.editor.mutatingDocumentId
+            || isJust ws.editor.restoringRevisionDoc
     )
     st
 
@@ -3831,7 +4029,7 @@ submitBatchAction env batchAct = do
                 Just session | st.device.networkStatus == NetworkOnline ->
                     let rawReq :: DocumentBatchRequest
                         rawReq = DocumentBatchRequest
-                            { documentIds = Set.toList ws.bulkOrganize.selectedDocIds
+                            { documentIds = Set.toList ws.organize.bulkOrganize.selectedDocIds
                             , action      = batchAct
                             }
                     in  case validateDocumentBatchRequest rawReq of
@@ -3841,7 +4039,7 @@ submitBatchAction env batchAct = do
                                 modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspaceWithDevice
                                     (\ d w ->
                                         ( d { lastError = Nothing }
-                                        , w { bulkOrganize = w.bulkOrganize { isMutating = True } }
+                                        , w { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { isMutating = True } } }
                                         )
                                     )
                                 withAuthedApi env (\ api -> DocumentsAct . BulkActionFinished st.device.authSessionSeq batchAct <$> batchMutateDocuments api session.csrfToken validReq)
@@ -3864,8 +4062,8 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
 
             touchedGoalsOrMru :: Bool
             touchedGoalsOrMru =
-                any (`Map.member` ws.writingStats.writingGoals) affectedIds
-                    || any (`Set.member` idSet) ws.quickPalette.recentDocIds
+                any (`Map.member` ws.editor.writingStats.writingGoals) affectedIds
+                    || any (`Set.member` idSet) ws.tools.quickPalette.recentDocIds
         modify $ \ s ->
             let base :: ClientState
                 base = if clearSelected then clearSelectedDocumentState s else s
@@ -3877,36 +4075,48 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
                 dropSetIds xs = Set.difference xs idSet
 
                 nextBulkSelected :: Set DocumentId
-                nextBulkSelected = withWorkspaceOr Set.empty (dropSetIds . (.bulkOrganize.selectedDocIds)) base
+                nextBulkSelected = withWorkspaceOr Set.empty (dropSetIds . (.organize.bulkOrganize.selectedDocIds)) base
             in  clearBulkConfirmIfEmpty nextBulkSelected $ clearConfirmForDocIds True idSet $ modifyWorkspace
                     (\ w -> w
-                        { bulkOrganize             = w.bulkOrganize { selectedDocIds = nextBulkSelected }
-                        , cachedDocLru             = lruWithoutKeys w.cachedDocLru idSet
-                        , cachedDocSummaries       = dropIds w.cachedDocSummaries
-                        , storedDrafts             = dropIds w.storedDrafts
-                        , orphanedDrafts           = dropIds w.orphanedDrafts
-                        , pendingSaves             = dropIds w.pendingSaves
-                        , syncSkippedDocIds        = dropSetIds w.syncSkippedDocIds
-                        , failedOfflineWriteDocIds = dropSetIds w.failedOfflineWriteDocIds
-                        , pendingSaveRollbacks     = dropIds w.pendingSaveRollbacks
-                        , syncConflicts            = dropIds w.syncConflicts
-                        , conflictWriteRollbacks   = dropIds w.conflictWriteRollbacks
-                        , cursorPositions          = dropIds w.cursorPositions
-                        , dirtyCursorDocIds        = dropSetIds w.dirtyCursorDocIds
-                        , cursorTouchedInSession   = dropSetIds w.cursorTouchedInSession
-                        , cursorNeedsStamp         = dropSetIds w.cursorNeedsStamp
-                        , docViewModes             = dropIds w.docViewModes
-                        , viewModeTouchedDocIds    = dropSetIds w.viewModeTouchedDocIds
-                        , writingStats             = w.writingStats { writingGoals = dropIds w.writingStats.writingGoals }
-                        , quickPalette             = w.quickPalette
-                            { recentDocIds      = foldr removeMruItem w.quickPalette.recentDocIds affectedIds
-                            , quickSwitcherDocs = filter (\ d -> not (Set.member d.id idSet)) w.quickPalette.quickSwitcherDocs
+                        { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = nextBulkSelected } }
+                        , editor   = w.editor
+                            { writingStats = w.editor.writingStats { writingGoals = dropIds w.editor.writingStats.writingGoals }
+                            }
+                        , drafts   = w.drafts
+                            { storedDrafts   = dropIds w.drafts.storedDrafts
+                            , orphanedDrafts = dropIds w.drafts.orphanedDrafts
+                            }
+                        , cache    = w.cache
+                            { cachedDocLru          = lruWithoutKeys w.cache.cachedDocLru idSet
+                            , cachedDocSummaries    = dropIds w.cache.cachedDocSummaries
+                            , docViewModes          = dropIds w.cache.docViewModes
+                            , viewModeTouchedDocIds = dropSetIds w.cache.viewModeTouchedDocIds
+                            }
+                        , sync     = w.sync
+                            { pendingSaves             = dropIds w.sync.pendingSaves
+                            , syncSkippedDocIds        = dropSetIds w.sync.syncSkippedDocIds
+                            , failedOfflineWriteDocIds = dropSetIds w.sync.failedOfflineWriteDocIds
+                            , pendingSaveRollbacks     = dropIds w.sync.pendingSaveRollbacks
+                            , syncConflicts            = dropIds w.sync.syncConflicts
+                            , conflictWriteRollbacks   = dropIds w.sync.conflictWriteRollbacks
+                            }
+                        , cursorState  = w.cursorState
+                            { cursorPositions        = dropIds w.cursorState.cursorPositions
+                            , dirtyCursorDocIds      = dropSetIds w.cursorState.dirtyCursorDocIds
+                            , cursorTouchedInSession = dropSetIds w.cursorState.cursorTouchedInSession
+                            , cursorNeedsStamp       = dropSetIds w.cursorState.cursorNeedsStamp
+                            }
+                        , tools    = w.tools
+                            { quickPalette = w.tools.quickPalette
+                            { recentDocIds      = foldr removeMruItem w.tools.quickPalette.recentDocIds affectedIds
+                            , quickSwitcherDocs = filter (\ d -> not (Set.member d.id idSet)) w.tools.quickPalette.quickSwitcherDocs
+                            }
                             }
                         }
                     )
                     base
         when touchedGoalsOrMru $ do
-            modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+            modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
             persistCurrentUserPrefs env
         for_ affectedIds $ \ did -> do
             io_ (env.offlineStore.deleteCachedDocument uid did)
@@ -3936,7 +4146,7 @@ cleanupSoftDeletedDocs env affectedIds = do
             clearSelected = maybe False (`Set.member` idSet) (selectedDocId st)
 
             touchedMru :: Bool
-            touchedMru = any (`Set.member` idSet) ws.quickPalette.recentDocIds
+            touchedMru = any (`Set.member` idSet) ws.tools.quickPalette.recentDocIds
         modify $ \ s ->
             let base :: ClientState
                 base = if clearSelected then clearSelectedDocumentState s else s
@@ -3948,28 +4158,34 @@ cleanupSoftDeletedDocs env affectedIds = do
                 dropSetIds xs = Set.difference xs idSet
 
                 nextBulkSelected :: Set DocumentId
-                nextBulkSelected = withWorkspaceOr Set.empty (dropSetIds . (.bulkOrganize.selectedDocIds)) base
+                nextBulkSelected = withWorkspaceOr Set.empty (dropSetIds . (.organize.bulkOrganize.selectedDocIds)) base
             in  clearBulkConfirmIfEmpty nextBulkSelected $ clearConfirmForDocIds False idSet $ modifyWorkspace
                     (\ w -> w
-                        { bulkOrganize             = w.bulkOrganize { selectedDocIds = nextBulkSelected }
-                        , cachedDocLru             = lruWithoutKeys w.cachedDocLru idSet
-                        , cachedDocSummaries       = dropIds w.cachedDocSummaries
-                        , storedDrafts             = dropIds w.storedDrafts
-                        , pendingSaves             = dropIds w.pendingSaves
-                        , syncSkippedDocIds        = dropSetIds w.syncSkippedDocIds
-                        , failedOfflineWriteDocIds = dropSetIds w.failedOfflineWriteDocIds
-                        , pendingSaveRollbacks     = dropIds w.pendingSaveRollbacks
-                        , syncConflicts            = dropIds w.syncConflicts
-                        , conflictWriteRollbacks   = dropIds w.conflictWriteRollbacks
-                        , quickPalette             = w.quickPalette
-                            { recentDocIds      = foldr removeMruItem w.quickPalette.recentDocIds affectedIds
-                            , quickSwitcherDocs = filter (\ d -> not (Set.member d.id idSet)) w.quickPalette.quickSwitcherDocs
+                        { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = nextBulkSelected } }
+                        , drafts   = w.drafts { storedDrafts = dropIds w.drafts.storedDrafts }
+                        , cache    = w.cache
+                            { cachedDocLru       = lruWithoutKeys w.cache.cachedDocLru idSet
+                            , cachedDocSummaries = dropIds w.cache.cachedDocSummaries
+                            }
+                        , sync     = w.sync
+                            { pendingSaves             = dropIds w.sync.pendingSaves
+                            , syncSkippedDocIds        = dropSetIds w.sync.syncSkippedDocIds
+                            , failedOfflineWriteDocIds = dropSetIds w.sync.failedOfflineWriteDocIds
+                            , pendingSaveRollbacks     = dropIds w.sync.pendingSaveRollbacks
+                            , syncConflicts            = dropIds w.sync.syncConflicts
+                            , conflictWriteRollbacks   = dropIds w.sync.conflictWriteRollbacks
+                            }
+                        , tools    = w.tools
+                            { quickPalette = w.tools.quickPalette
+                            { recentDocIds      = foldr removeMruItem w.tools.quickPalette.recentDocIds affectedIds
+                            , quickSwitcherDocs = filter (\ d -> not (Set.member d.id idSet)) w.tools.quickPalette.quickSwitcherDocs
+                            }
                             }
                         }
                     )
                     base
         when touchedMru $ do
-            modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+            modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
             persistCurrentUserPrefs env
         for_ affectedIds $ \ did -> do
             io_ (env.offlineStore.deleteCachedDocument uid did)
@@ -4005,12 +4221,14 @@ cleanupRestoredDocs env affectedIds = do
                 dropIds m = foldr Map.delete m affectedIds
 
                 nextBulkSelected :: Set DocumentId
-                nextBulkSelected = withWorkspaceOr Set.empty (\ w -> Set.difference w.bulkOrganize.selectedDocIds idSet) base
+                nextBulkSelected = withWorkspaceOr Set.empty (\ w -> Set.difference w.organize.bulkOrganize.selectedDocIds idSet) base
             in  clearBulkConfirmIfEmpty nextBulkSelected $ modifyWorkspace
                     (\ w -> w
-                        { bulkOrganize       = w.bulkOrganize { selectedDocIds = nextBulkSelected }
-                        , cachedDocLru       = lruWithoutKeys w.cachedDocLru idSet
-                        , cachedDocSummaries = dropIds w.cachedDocSummaries
+                        { organize = w.organize { bulkOrganize = w.organize.bulkOrganize { selectedDocIds = nextBulkSelected } }
+                        , cache    = w.cache
+                            { cachedDocLru       = lruWithoutKeys w.cache.cachedDocLru idSet
+                            , cachedDocSummaries = dropIds w.cache.cachedDocSummaries
+                            }
                         }
                     )
                     base
@@ -4029,7 +4247,7 @@ invalidateMetadataCachesForDocs env affectedSet = do
             uid = authModeUserId mode
 
             evictIds :: [DocumentId]
-            evictIds = [ did | did <- Set.toList affectedSet, not (Map.member did ws.pendingSaves) ]
+            evictIds = [ did | did <- Set.toList affectedSet, not (Map.member did ws.sync.pendingSaves) ]
 
             selectedAffected :: Bool
             selectedAffected = maybe False (`Set.member` affectedSet) (selectedDocId st)
@@ -4038,9 +4256,11 @@ invalidateMetadataCachesForDocs env affectedSet = do
                 let evictSet :: Set DocumentId
                     evictSet = Set.fromList evictIds
                 in  w
-                        { cachedDocLru       = lruWithoutKeys w.cachedDocLru evictSet
-                        , cachedDocSummaries = Map.withoutKeys w.cachedDocSummaries evictSet
+                    { cache = w.cache
+                        { cachedDocLru       = lruWithoutKeys w.cache.cachedDocLru evictSet
+                        , cachedDocSummaries = Map.withoutKeys w.cache.cachedDocSummaries evictSet
                         }
+                    }
             for_ evictIds $ \ did -> do
                 io_ (env.offlineStore.deleteCachedDocument uid did)
                 io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing did initialRevisionNumber))

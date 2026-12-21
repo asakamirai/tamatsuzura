@@ -164,6 +164,16 @@ import           TamaTsuzura.Client.State
     , StatusNotice(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
+    , WsAccountState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
+    , WsCacheState(..)
+    , WsCursorState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , WritingStatsState(..)
     , authModeIsSwrPending
@@ -218,21 +228,21 @@ shouldGuardUnload state = withWorkspaceOr False checkWs state
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
         isCurrentDocumentDirty state
-            || ws.pendingOfflineWrites > 0
-            || not (Set.null ws.failedOfflineWriteDocIds)
-            || isJust ws.activeSave
-            || isJust ws.syncingDocId
-            || isJust ws.mutatingDocumentId
-            || not (Set.null ws.pinningDocIds)
-            || isJust ws.duplicatingDocId
-            || isJust ws.restoringRevisionDoc
-            || ws.bulkTrash.isBulkTrashMutating
-            || ws.bulkOrganize.isMutating
-            || ws.isImportingDocument
-            || ws.backupZip.isRestoring
-            || ws.templateModal.saving
-            || isJust ws.templateModal.deletingId
-            || case ws.activeModal of
+            || ws.sync.pendingOfflineWrites > 0
+            || not (Set.null ws.sync.failedOfflineWriteDocIds)
+            || isJust ws.editor.activeSave
+            || isJust ws.sync.syncingDocId
+            || isJust ws.editor.mutatingDocumentId
+            || not (Set.null ws.organize.pinningDocIds)
+            || isJust ws.organize.duplicatingDocId
+            || isJust ws.editor.restoringRevisionDoc
+            || ws.transfer.bulkTrash.isBulkTrashMutating
+            || ws.organize.bulkOrganize.isMutating
+            || ws.list.isImportingDocument
+            || ws.transfer.backupZip.isRestoring
+            || ws.tools.templateModal.saving
+            || isJust ws.tools.templateModal.deletingId
+            || case ws.ui.activeModal of
                 Just (ModalConflictMerge (MergeReady ms)) -> ms.isSavingMerge
                 _                                         -> False
 
@@ -257,7 +267,7 @@ computeBrowserTitle msgs state =
                 Nothing ->
                     msgs.appTitle
         SessionWorkspace _ ws ->
-            case ws.activeEditor of
+            case ws.editor.activeEditor of
                 Just ed | isEditorPaneVisible state ->
                     let doc :: Document
                         doc = ed.selectedDoc
@@ -297,7 +307,7 @@ canUseSideBySideDiff state =
 -- | 現在の画面幅・密度設定と希望モードから実効的な差分表示モードを決定する。
 effectiveDiffDisplayMode :: ClientState -> DiffDisplayMode
 effectiveDiffDisplayMode state
-    | canUseSideBySideDiff state = withWorkspaceOr DiffModeUnified (.diffViewMode) state
+    | canUseSideBySideDiff state = withWorkspaceOr DiffModeUnified (.transfer.diffViewMode) state
     | otherwise                  = DiffModeUnified
 
 -- | エディタ下段の拡張クイックバーを現在展開表示すべきかを判定する。
@@ -316,17 +326,17 @@ effectiveQuickBarCommands state = withWorkspaceOr [] resolveForWs state
     catalog = state.device.extensionCatalog
 
     resolveForWs :: WorkspaceState -> [(ExtensionCatalogEntry, ExtensionCommandInfo)]
-    resolveForWs ws = case ws.extRuntime.pinnedQuickCommands of
+    resolveForWs ws = case ws.tools.extRuntime.pinnedQuickCommands of
         Nothing ->
             [ (entry, cmd)
             | entry <- catalog
-            , Set.member entry.metadata.extensionId ws.extRuntime.enabledExtensions
+            , Set.member entry.metadata.extensionId ws.tools.extRuntime.enabledExtensions
             , cmd <- take 1 entry.commands
             ]
         Just pins ->
             [ (entry, cmd)
             | (extId, cmdId) <- pins
-            , Set.member extId ws.extRuntime.enabledExtensions
+            , Set.member extId ws.tools.extRuntime.enabledExtensions
             , Just (entry, cmd) <- [lookupCatalogCmd extId cmdId]
             ]
 
@@ -352,7 +362,7 @@ knownSaveHookCommandKeys state = Set.fromList
 -- PC ブラウザ広幅・モバイル狭幅・標準／コンパクトを問わず既定で折りたたみとし、
 -- セッション内のトグル操作 ('ToggleListFilters') によって展開／折りたたみを切り替える。
 isListFiltersExpanded :: ClientState -> Bool
-isListFiltersExpanded = withWorkspaceOr False (\ ws -> fromMaybe False ws.listFiltersExpandedOverride)
+isListFiltersExpanded = withWorkspaceOr False (\ ws -> fromMaybe False ws.organize.listFiltersExpandedOverride)
 
 -- | 詳細フィルタ領域内に隠れる非既定条件（フォルダ・タグ/タグなし・形式・ピン留め・並び順）の適用件数を数える。
 -- 折りたたみ時の可視インジケータ表示に用いる。
@@ -400,13 +410,13 @@ shouldRenderListPane st = case st.session of
     canShowListPane :: WorkspaceState -> Bool
     canShowListPane ws
         | dev.routing.initialRoutePending             = False
-        | ws.zenModeActive                            = False
-        | isNarrow                                    = ws.mobilePane == PaneList
+        | ws.ui.zenModeActive                            = False
+        | isNarrow                                    = ws.editor.mobilePane == PaneList
         | dev.displaySettings.device.sidebarCollapsed = False
         | (not dev.viewportNarrowResolved || not dev.displaySettingsResolved)
             && (isJust dev.routing.pendingDeepLinkDocId
-                || isJust ws.openingDocumentId
-                || ws.mobilePane == PaneEditor) = False
+                || isJust ws.editor.openingDocumentId
+                || ws.editor.mobilePane == PaneEditor) = False
         | otherwise = True
 
 -- | キャッシュ先行表示 (SWR) 中で、まだオンライン認証 (CSRF トークン) が確定していない状態か判定する (M73 Phase 2)。
@@ -428,24 +438,24 @@ shouldAutoFocusEditorOnOpen :: ClientState -> Bool
 shouldAutoFocusEditorOnOpen state = withWorkspaceOr False checkWs state
   where
     checkWs :: WorkspaceState -> Bool
-    checkWs ws = case ws.activeEditor of
+    checkWs ws = case ws.editor.activeEditor of
         Nothing -> False
         Just ed ->
             not (isTrashed ed.selectedDoc)
                 && not state.device.isNarrowViewport
                 && not state.device.hasCoarsePointer
-                && ws.editorViewMode /= ModePreview
-                && not ws.revisionHistory.isOpen
-                && not ws.searchPanel.isOpen
-                && isNothing ws.activeModal
-                && isNothing ws.activeConfirm
+                && ws.editor.editorViewMode /= ModePreview
+                && not ws.tools.revisionHistory.isOpen
+                && not ws.editor.searchPanel.isOpen
+                && isNothing ws.ui.activeModal
+                && isNothing ws.ui.activeConfirm
 
 -- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
 -- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
 lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
 lookupClampedCursorPosition docId bodyText state = do
     (mode, ws) <- workspaceWithMode state
-    pos <- Map.lookup docId ws.cursorPositions
+    pos <- Map.lookup docId ws.cursorState.cursorPositions
     if pos.ownerId == authModeUserId mode
         then Just (clampCursorOffsetToBody bodyText pos.cursorOffset, normalizeScrollTop pos.scrollTop)
         else Nothing
@@ -460,7 +470,7 @@ buildEditorSyncPayload msgs shouldResetHistory =
 buildEditorSyncPayloadForOpen :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
 buildEditorSyncPayloadForOpen msgs shouldResetHistory state = do
     ws <- workspaceMaybe state
-    ed <- ws.activeEditor
+    ed <- ws.editor.activeEditor
     let doc :: Document
         doc = ed.selectedDoc
 
@@ -475,7 +485,7 @@ buildEditorSyncPayloadForOpen msgs shouldResetHistory state = do
         , body                = bodyText
         , format              = ed.draft.format
         , readOnly            = isTrashed doc
-        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.customShortcuts
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
         , resetHistory        = shouldResetHistory
         , selection           = Nothing
         , initialCursorOffset = fmap fst mRestored
@@ -492,14 +502,14 @@ buildEditorSyncPayloadWithSelection ::
     -> Maybe EditorSyncPayload
 buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = do
     ws <- workspaceMaybe state
-    ed <- ws.activeEditor
+    ed <- ws.editor.activeEditor
     Just EditorSyncPayload
         { docId               = toText ed.selectedDoc.id
         , version             = state.device.editorSyncVersion
         , body                = toText ed.draft.body
         , format              = ed.draft.format
         , readOnly            = isTrashed ed.selectedDoc
-        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.customShortcuts
+        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
         , resetHistory        = shouldResetHistory
         , selection           = mSel
         , initialCursorOffset = Nothing
@@ -513,14 +523,14 @@ buildShortcutSyncPayload msgs state =
     let (customMap, enabledExtCmds, activeMacroSlots) = case workspaceMaybe state of
             Nothing -> (Map.empty, [], [])
             Just ws ->
-                ( ws.customShortcuts
+                ( ws.tools.customShortcuts
                 , [ (entry.metadata.extensionId, cmd.commandId, isMarkdownOnlyScope cmd.formatScope)
                   | entry <- state.device.extensionCatalog
-                  , Set.member entry.metadata.extensionId ws.extRuntime.enabledExtensions
+                  , Set.member entry.metadata.extensionId ws.tools.extRuntime.enabledExtensions
                   , cmd <- entry.commands
                   ]
                 , [ slot.slotId
-                  | slot <- ws.macroStore.slots
+                  | slot <- ws.tools.macroStore.slots
                   , not (null slot.steps)
                   ]
                 )
@@ -573,7 +583,7 @@ buildQuickDocCandidates msgs state = case state.session of
             ownerCachedSummaries :: [CachedDocumentSummary]
             ownerCachedSummaries =
                 [ cd
-                | cd <- Map.elems ws.cachedDocSummaries
+                | cd <- Map.elems ws.cache.cachedDocSummaries
                 , cd.ownerId == uid
                 ]
 
@@ -581,9 +591,9 @@ buildQuickDocCandidates msgs state = case state.session of
             cachedDocIdSet = Set.fromList (map (\ cd -> cd.summary.id) ownerCachedSummaries)
 
             effectiveQuery :: Text
-            effectiveQuery = case resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery of
+            effectiveQuery = case resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery of
                 PaletteInputDocs q -> q
-                _                  -> ws.quickPalette.commandPaletteQuery
+                _                  -> ws.tools.quickPalette.commandPaletteQuery
 
             isOnlineAuthed :: Bool
             isOnlineAuthed =
@@ -593,30 +603,30 @@ buildQuickDocCandidates msgs state = case state.session of
             liveQuickSwitcherDocs :: [DocumentSummary]
             liveQuickSwitcherDocs =
                 if isOnlineAuthed
-                    then ws.quickPalette.quickSwitcherDocs
+                    then ws.tools.quickPalette.quickSwitcherDocs
                     else []
 
             mergedActiveDocs :: [DocumentSummary]
             mergedActiveDocs =
                 mergeQuickDocSummaries
-                    (liveQuickSwitcherDocs <> ws.documentSummaries)
+                    (liveQuickSwitcherDocs <> ws.list.documentSummaries)
                     (map (.summary) ownerCachedSummaries)
-                    (toDocumentSummary . (.selectedDoc) <$> ws.activeEditor)
+                    (toDocumentSummary . (.selectedDoc) <$> ws.editor.activeEditor)
 
             serverMatchedIds :: Set DocumentId
             serverMatchedIds
                 | isOnlineAuthed
                     && not (Txt.null (Txt.strip effectiveQuery))
-                    && Txt.strip ws.quickPalette.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
+                    && Txt.strip ws.tools.quickPalette.quickSwitcherSearchQuery == Txt.strip effectiveQuery =
                     Set.fromList (map (.id) liveQuickSwitcherDocs)
                 | otherwise = Set.empty
 
             mCurrentId :: Maybe DocumentId
-            mCurrentId = fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
+            mCurrentId = fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor
         in  rankQuickDocCandidatesWithServerMatches
                 effectiveQuery
                 msgs.untitledDocument
-                ws.quickPalette.recentDocIds
+                ws.tools.quickPalette.recentDocIds
                 mCurrentId
                 cachedDocIdSet
                 serverMatchedIds
@@ -629,14 +639,14 @@ buildQuickHeadingCandidates :: ClientState -> Text -> [QuickHeadingCandidate]
 buildQuickHeadingCandidates state rawHeadingQuery = withWorkspaceOr [] buildForWs state
   where
     buildForWs :: WorkspaceState -> [QuickHeadingCandidate]
-    buildForWs ws = case ws.activeEditor of
+    buildForWs ws = case ws.editor.activeEditor of
         Just ed | ed.draft.format == FormatMarkdown ->
             let rawBody :: Text
                 rawBody = toText ed.draft.body
 
                 headings :: [OutlineHeading]
                 headings
-                    | ws.outline.hasCachedOutline && ws.outline.cachedOutlineSource == rawBody = map (.heading) ws.outline.cachedOutlineEntries
+                    | ws.editor.outline.hasCachedOutline && ws.editor.outline.cachedOutlineSource == rawBody = map (.heading) ws.editor.outline.cachedOutlineEntries
                     | otherwise                                                              = extractOutlineHeadingsFast rawBody
 
                 activeIdx :: Maybe Int
@@ -647,12 +657,14 @@ buildQuickHeadingCandidates state rawHeadingQuery = withWorkspaceOr [] buildForW
 -- | クイックスイッチャーの一時検索結果キャッシュおよび進行中リクエスト・デバウンス世代を破棄する。
 resetQuickSwitcherSearchState :: ClientState -> ClientState
 resetQuickSwitcherSearchState = modifyWorkspace $ \ ws -> ws
-    { quickPalette = ws.quickPalette
+    { tools = ws.tools
+        { quickPalette = ws.tools.quickPalette
         { quickSwitcherDocs        = []
         , quickSwitcherSearchQuery = ""
         , quickSwitcherLoading     = False
-        , quickSwitcherReqSeq      = nextReqSeq ws.quickPalette.quickSwitcherReqSeq
-        , quickSwitcherDebSeq      = nextReqSeq ws.quickPalette.quickSwitcherDebSeq
+        , quickSwitcherReqSeq      = nextReqSeq ws.tools.quickPalette.quickSwitcherReqSeq
+        , quickSwitcherDebSeq      = nextReqSeq ws.tools.quickPalette.quickSwitcherDebSeq
+        }
         }
     }
 
@@ -760,7 +772,7 @@ writingStatsDebounceMs = 450
 -- | 現在選択中の文書に設定されている目標文字数を取得する。
 currentDocWritingGoal :: ClientState -> Maybe Int
 currentDocWritingGoal = withWorkspaceOr Nothing $ \ ws ->
-    ws.activeEditor >>= (\ ed -> Map.lookup ed.selectedDoc.id ws.writingStats.writingGoals)
+    ws.editor.activeEditor >>= (\ ed -> Map.lookup ed.selectedDoc.id ws.editor.writingStats.writingGoals)
 
 -- | 選択文書が編集可能状態（ゴミ箱外・エディタ表示中・非プレビュー専用・履歴閉鎖中）かを判定する。
 canRunEditableHelper :: ClientState -> Bool
@@ -768,15 +780,15 @@ canRunEditableHelper st = withWorkspaceOr False checkWs st
   where
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
-        maybe False (\ ed -> not (isTrashed ed.selectedDoc)) ws.activeEditor
+        maybe False (\ ed -> not (isTrashed ed.selectedDoc)) ws.editor.activeEditor
             && isEditorPaneVisible st
-            && ws.editorViewMode /= ModePreview
-            && not ws.revisionHistory.isOpen
+            && ws.editor.editorViewMode /= ModePreview
+            && not ws.tools.revisionHistory.isOpen
 
 -- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
 canRunMarkdownHelper :: ClientState -> Bool
 canRunMarkdownHelper st =
-    canRunEditableHelper st && withWorkspaceOr False (\ ws -> maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor) st
+    canRunEditableHelper st && withWorkspaceOr False (\ ws -> maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.editor.activeEditor) st
 
 -- | コード折りたたみ操作（全折畳・全展開）は本文を変更しない表示操作のため、
 -- ゴミ箱内の読み取り専用 Markdown 文書でもエディタ表示中であれば許可する。
@@ -785,10 +797,10 @@ canFoldMarkdownEditor st = withWorkspaceOr False checkWs st
   where
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
-        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.editor.activeEditor
             && isEditorPaneVisible st
-            && ws.editorViewMode /= ModePreview
-            && not ws.revisionHistory.isOpen
+            && ws.editor.editorViewMode /= ModePreview
+            && not ws.tools.revisionHistory.isOpen
             && isNothing (settingsModalTabMaybe st)
 
 -- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
@@ -798,9 +810,9 @@ canToggleOutlinePanel st = withWorkspaceOr False checkWs st
   where
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
-        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+        maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.editor.activeEditor
             && isEditorPaneVisible st
-            && not ws.revisionHistory.isOpen
+            && not ws.tools.revisionHistory.isOpen
             && isNothing (settingsModalTabMaybe st)
 
 -- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
@@ -810,9 +822,9 @@ canToggleZenMode st = withWorkspaceOr False checkWs st
   where
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
-        isJust ws.activeEditor
+        isJust ws.editor.activeEditor
             && isEditorPaneVisible st
-            && not ws.revisionHistory.isOpen
+            && not ws.tools.revisionHistory.isOpen
             && not (isSettingsModalBusy st)
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
@@ -823,20 +835,22 @@ toggleZenModeState s = case workspaceMaybe s of
     Nothing -> s
     Just ws ->
         let nextZen :: Bool
-            nextZen = not ws.zenModeActive
+            nextZen = not ws.ui.zenModeActive
 
             base :: ClientState
             base = if nextZen then closeAllMenus (closeSettingsModalStateIfIdle s) else closeOverflowMenusOnly s
         in  modifyWorkspace
                 (\ w -> w
-                    { zenModeActive = nextZen
-                    , inspectorTab  = if nextZen then Nothing else w.inspectorTab
+                    { ui = w.ui
+                        { zenModeActive = nextZen
+                        , inspectorTab  = if nextZen then Nothing else w.ui.inspectorTab
+                        }
                     })
                 base
 
 -- | 現在の画面幅・モバイルペイン選択状態でエディタペインが画面上に表示されているかを判定する。
 isEditorPaneVisible :: ClientState -> Bool
-isEditorPaneVisible st = not (st.device.isNarrowViewport && withWorkspaceOr True (\ ws -> ws.mobilePane == PaneList) st)
+isEditorPaneVisible st = not (st.device.isNarrowViewport && withWorkspaceOr True (\ ws -> ws.editor.mobilePane == PaneList) st)
 
 -- | 現在エディタがキーボードマクロの録画・再生を受け付けられる状態かを判定する。
 -- ビュー層 ('View.hs') と更新層 ('App.hs') で判定を単一ソース化するために公開する。
@@ -844,15 +858,15 @@ isEditorEditableForMacro :: ClientState -> Bool
 isEditorEditableForMacro stNow = withWorkspaceOr False checkWs stNow
   where
     checkWs :: WorkspaceState -> Bool
-    checkWs ws = case ws.activeEditor of
+    checkWs ws = case ws.editor.activeEditor of
         Just ed ->
             not (isTrashed ed.selectedDoc)
                 && isEditorPaneVisible stNow
-                && ws.editorViewMode /= ModePreview
-                && not ws.revisionHistory.isOpen
-                && isNothing ws.activeSave
-                && isNothing ws.mutatingDocumentId
-                && isNothing ws.restoringRevisionDoc
+                && ws.editor.editorViewMode /= ModePreview
+                && not ws.tools.revisionHistory.isOpen
+                && isNothing ws.editor.activeSave
+                && isNothing ws.editor.mutatingDocumentId
+                && isNothing ws.editor.restoringRevisionDoc
         Nothing ->
             False
 
@@ -862,13 +876,13 @@ isSettingsTabOpen tab st = settingsModalTabMaybe st == Just tab
 
 -- | 共通文書インスペクタが指定タブで開かれているかを判定する (M78 RF-UI-03)。
 isInspectorTabOpen :: InspectorTab -> ClientState -> Bool
-isInspectorTabOpen tab = withWorkspaceOr False (\ ws -> ws.inspectorTab == Just tab)
+isInspectorTabOpen tab = withWorkspaceOr False (\ ws -> ws.ui.inspectorTab == Just tab)
 
 -- | 統合設定モーダル内で中断不可な処理（アカウント変更・キャッシュ再構築等）が進行中かを判定する。
 isSettingsModalBusy :: ClientState -> Bool
 isSettingsModalBusy st =
     st.device.versionInfo.isRebuildingCache
-        || withWorkspaceOr False (isAccountSettingsBusy . (.accountSettings)) st
+        || withWorkspaceOr False (isAccountSettingsBusy . (.account.accountSettings)) st
 
 -- | 進行中のアカウント変更・キャッシュ再構築がない場合のみ統合設定モーダルを閉じ、
 -- パスワード入力値や確認ステップ等の一時状態を安全に初期化する (M78 RF-UI-01)。
@@ -891,9 +905,11 @@ closeSettingsModalStateIfIdle s
                 SessionWorkspace m ws -> ClientState
                     { device  = nextDev
                     , session = SessionWorkspace m ws
-                        { activeModal     = Nothing
-                        , accountSettings = emptyAccountSettingsState
-                            { sessionsFetchSeq = nextReqSeq ws.accountSettings.sessionsFetchSeq
+                        { ui      = ws.ui { activeModal = Nothing }
+                        , account = ws.account
+                            { accountSettings = emptyAccountSettingsState
+                            { sessionsFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                            }
                             }
                         }
                     }
@@ -927,7 +943,7 @@ availableSettingsTabs st = case st.session of
 -- | 背景キーボード操作やショートカット実行を抑止すべきモーダルダイアログが開いているかを判定する。
 hasBlockingModalOpen :: ClientState -> Bool
 hasBlockingModalOpen st = case st.session of
-    SessionWorkspace _ ws           -> isJust ws.activeConfirm || maybe False isBlockingActiveModal ws.activeModal
+    SessionWorkspace _ ws           -> isJust ws.ui.activeConfirm || maybe False isBlockingActiveModal ws.ui.activeModal
     SessionUnauthenticated _ mTab _ -> isJust mTab
     SessionPublicShare _ _ mTab     -> isJust mTab
     SessionBooting                  -> False
@@ -936,9 +952,9 @@ hasBlockingModalOpen st = case st.session of
 -- 複数ファイルインポート・ゴミ箱一括操作）がいずれか進行中かを判定する (M79 RF-CLH-05)。
 hasActiveBatchJob :: ClientState -> Bool
 hasActiveBatchJob = withWorkspaceOr False $ \ ws ->
-    isJust ws.activeBatchJob
-        || ws.bulkExport.isBulkExporting
-        || ws.backupZip.isZipExporting
-        || ws.backupZip.isRestoring
-        || ws.isImportingDocument
-        || ws.bulkTrash.isBulkTrashMutating
+    isJust ws.transfer.activeBatchJob
+        || ws.transfer.bulkExport.isBulkExporting
+        || ws.transfer.backupZip.isZipExporting
+        || ws.transfer.backupZip.isRestoring
+        || ws.list.isImportingDocument
+        || ws.transfer.bulkTrash.isBulkTrashMutating

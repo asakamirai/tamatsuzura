@@ -62,6 +62,11 @@ import           TamaTsuzura.Client.State
     , VersionInfoModalState(..)
     , ViewCacheState(..)
     , WorkspaceAuthMode(..)
+    , WsAccountState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , WritingStatsState(..)
     , advanceResetCountersFrom
@@ -207,42 +212,52 @@ clearSelectedDocumentState =
   where
     clearWs :: WorkspaceState -> WorkspaceState
     clearWs ws = ws
-        { activeEditor            = Nothing
-        , editorViewMode          = ModeEdit
-        , splitFallbackSuppressed = False
-        , draftSyncState          = DraftSyncIdle
-        , restoredDraftDocId      = Nothing
-        , staleDraftPrompt        = Nothing
-        , revisionHistory         = resetRevisionHistory ws.revisionHistory
-        , inspectorTab            = Nothing
-        , extRuntime              = ws.extRuntime
-            { lintDiagnostics = []
-            , lastLintCommand = Nothing
-            }
-        , quickPalette            = ws.quickPalette
-            { commandPaletteQuery = ""
-            }
-        , searchPanel             = emptySearchPanelState
-        , activeMenu              = if ws.activeMenu == Just MenuWritingStats then Nothing else ws.activeMenu
-        , writingStats            = ws.writingStats
+        { editor  = ws.editor
+            { activeEditor            = Nothing
+            , editorViewMode          = ModeEdit
+            , splitFallbackSuppressed = False
+            , searchPanel             = emptySearchPanelState
+            , writingStats            = ws.editor.writingStats
             { goalInput                = ""
             , goalInputError           = Nothing
             , cachedWritingStatsSource = ""
             , cachedWritingStatsFormat = FormatMarkdown
             , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
             , cachedWritingStats       = emptyWritingStats
-            , writingStatsDebounceSeq  = nextReqSeq ws.writingStats.writingStatsDebounceSeq
+            , writingStatsDebounceSeq  = nextReqSeq ws.editor.writingStats.writingStatsDebounceSeq
             }
-        , backlinksState          = resetBacklinksState ws.backlinksState
-        , previewCache            = ws.previewCache { previewDebounceSeq = nextReqSeq ws.previewCache.previewDebounceSeq }
-        , viewCache               = ws.viewCache
-            { vcDraftBodySeq = ws.viewCache.vcDraftBodySeq + 1
+            , previewCache            = ws.editor.previewCache { previewDebounceSeq = nextReqSeq ws.editor.previewCache.previewDebounceSeq }
+            }
+        , drafts  = ws.drafts
+            { draftSyncState     = DraftSyncIdle
+            , restoredDraftDocId = Nothing
+            , staleDraftPrompt   = Nothing
+            , backlinksState     = resetBacklinksState ws.drafts.backlinksState
+            }
+        , ui      = ws.ui
+            { inspectorTab = Nothing
+            , activeMenu   = if ws.ui.activeMenu == Just MenuWritingStats then Nothing else ws.ui.activeMenu
+            }
+        , tools   = ws.tools
+            { revisionHistory = resetRevisionHistory ws.tools.revisionHistory
+            , extRuntime      = ws.tools.extRuntime
+            { lintDiagnostics = []
+            , lastLintCommand = Nothing
+            }
+            , quickPalette    = ws.tools.quickPalette
+            { commandPaletteQuery = ""
+            }
+            }
+        , account = ws.account
+            { viewCache = ws.account.viewCache
+            { vcDraftBodySeq = ws.account.viewCache.vcDraftBodySeq + 1
             , vcExportModal  = Nothing
             , vcPalette      = Nothing
             , vcDiffRender   = Map.delete DiffSlotRevDetail
                 (Map.delete DiffSlotRevCompare
                     (Map.delete DiffSlotRevDraft
-                        (Map.delete DiffSlotSaveDiff ws.viewCache.vcDiffRender)))
+                        (Map.delete DiffSlotSaveDiff ws.account.viewCache.vcDiffRender)))
+            }
             }
         }
 

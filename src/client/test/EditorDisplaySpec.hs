@@ -433,6 +433,17 @@ import           TestHelpers
     , mkSampleUserId
     , mkSampleAuthSession
     , DeviceState(..)
+    , WsCacheState(..)
+    , WsCursorState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
+    , WsAccountState(..)
     , WorkspaceState(..)
     , expectWorkspace
     , isUnauthenticatedSession
@@ -660,8 +671,8 @@ spec = do
                 baseState :: ClientState
                 baseState = withWs
                     (\ ws -> ws
-                        { activeEditor    = Just (mkCleanActiveEditor shortBodyDoc)
-                        , cursorPositions = Map.singleton shortBodyDoc.id posSaved
+                        { editor  = ws.editor { activeEditor = Just (mkCleanActiveEditor shortBodyDoc) }
+                        , cursorState = ws.cursorState { cursorPositions = Map.singleton shortBodyDoc.id posSaved }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             -- Desktop wide non-coarse editable -> autoFocus = True and clamped cursor (2 inside emoji -> 1)
@@ -683,20 +694,20 @@ spec = do
                 Nothing -> expectationFailure "Expected Just EditorSyncPayload"
 
             -- Owner mismatch prevents cursor leakage
-            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" (withWs (\ ws -> ws { cursorPositions = Map.singleton shortBodyDoc.id posOtherOwner }) baseState)
+            lookupClampedCursorPosition shortBodyDoc.id "a\x1F600\&b" (withWs (\ ws -> ws { cursorState = ws.cursorState { cursorPositions = Map.singleton shortBodyDoc.id posOtherOwner } }) baseState)
                 `shouldBe` Nothing
 
             -- Mobile narrow / coarse pointer / read-only / preview / panels / modals suppress autoFocus
             shouldAutoFocusEditorOnOpen (withDev (\ d -> d { isNarrowViewport = True }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withDev (\ d -> d { hasCoarsePointer = True }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (mapActiveEditor (\ ed -> ed { selectedDoc = withDocDeletedAt (Just sampleUtcTime) shortBodyDoc }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { editorViewMode = ModePreview }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { searchPanel = setSearchPanelOpen True ws.searchPanel }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just ModalCommandPalette }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just ModalExport }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabAccount) }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { tools = ws.tools { revisionHistory = setRevisionHistoryOpen True ws.tools.revisionHistory } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { editor = ws.editor { searchPanel = setSearchPanelOpen True ws.editor.searchPanel } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just ModalCommandPalette } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just ModalExport } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabAccount) } }) baseState) `shouldBe` False
 
         it "waits for CursorPositionsLoaded before opening initial deep-link document and restores saved cursor/scroll" $ do
             sessionAlice <- mkSampleAuthSession "user-alice-boot" "alice_boot" Nothing
@@ -727,10 +738,12 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { offlineStoreLoading    = True
-                            , draftsLoading          = True
-                            , cursorPositionsLoading = True
-                            , cachedDocLru           = lruCacheSingleton longDoc.id cachedRec
+                            { drafts  = ws.drafts { draftsLoading = True }
+                            , cache   = ws.cache
+                                { offlineStoreLoading = True
+                                , cachedDocLru        = lruCacheSingleton longDoc.id cachedRec
+                                }
+                            , cursorState = ws.cursorState { cursorPositionsLoading = True }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             -- OfflineSummariesLoaded + DraftsLoaded arrive first -> still waiting on CursorPositionsLoaded
@@ -740,12 +753,12 @@ spec = do
                 ]
                 bootState
             selectedDocumentMaybe sWaiting `shouldBe` Nothing
-            wsField (.cursorPositionsLoading) sWaiting `shouldBe` Just True
+            wsField (.cursorState.cursorPositionsLoading) sWaiting `shouldBe` Just True
 
             -- Now CursorPositionsLoaded arrives -> deep-link doc opens with restored cursor & scroll (autoFocus = True on PC)
             (sOpened, _) <- runActionQueue env [OfflineSyncAct (CursorPositionsLoaded (mkSessionSeq 2) userAlice.id (Right [savedPos]))] sWaiting
             selectedDocId sOpened `shouldBe` Just longDoc.id
-            wsField (.cursorPositionsLoading) sOpened `shouldBe` Just False
+            wsField (.cursorState.cursorPositionsLoading) sOpened `shouldBe` Just False
             cmds <- readIORef cmdRef
             let restoredSyncs :: [EditorSyncPayload]
                 restoredSyncs = [ p | CmdSyncDocument p <- cmds, p.docId == toText longDoc.id ]
@@ -783,14 +796,14 @@ spec = do
                         }
                     }
                 startState :: ClientState
-                startState = withWs (\ ws -> ws { activeEditor = Just (mkCleanActiveEditor docB) })
+                startState = withWs (\ ws -> ws { editor = ws.editor { activeEditor = Just (mkCleanActiveEditor docB) } })
                     (mkAuthenticatedStateFor sessionAlice)
             -- Debounced cursor move persists via putCursorPosition and registers activeCursorContext
             (sMoved, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False Nothing)) ]
                 startState
             wsMoved <- expectWorkspace sMoved
-            fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id wsMoved.cursorPositions)
+            fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id wsMoved.cursorState.cursorPositions)
                 `shouldBe` Just (5, 120)
             puts <- readIORef putsRef
             map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) puts `shouldBe` [(docB.id, 5, 120)]
@@ -809,8 +822,8 @@ spec = do
                 [ OfflineSyncAct (TabEventReceived (TabDocSaved userAlice.id (Just docB.id) serverDoc.id initialRevisionNumber)) ]
                 sFlushed
             wsPromoted <- expectWorkspace sPromoted
-            Map.lookup docB.id wsPromoted.cursorPositions `shouldBe` Nothing
-            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverDoc.id wsPromoted.cursorPositions)
+            Map.lookup docB.id wsPromoted.cursorState.cursorPositions `shouldBe` Nothing
+            fmap (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) (Map.lookup serverDoc.id wsPromoted.cursorState.cursorPositions)
                 `shouldBe` Just (serverDoc.id, 6, 140)
             renames <- readIORef renamesRef
             renames `shouldBe` [(userAlice.id, docB.id, serverDoc.id)]
@@ -819,7 +832,7 @@ spec = do
             (sSoftDeleted, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted userAlice.id serverDoc.id (TabSoftDelete (Just sampleUtcTime)))) ]
                 sPromoted
-            wsField (Map.member serverDoc.id . (.cursorPositions)) sSoftDeleted `shouldBe` Just True
+            wsField (Map.member serverDoc.id . (.cursorState.cursorPositions)) sSoftDeleted `shouldBe` Just True
             deletesAfterSoft <- readIORef deletesRef
             deletesAfterSoft `shouldBe` []
 
@@ -827,18 +840,18 @@ spec = do
             (sPermDeleted, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted userAlice.id serverDoc.id TabPermanentDelete)) ]
                 sSoftDeleted
-            wsField (Map.member serverDoc.id . (.cursorPositions)) sPermDeleted `shouldBe` Just False
+            wsField (Map.member serverDoc.id . (.cursorState.cursorPositions)) sPermDeleted `shouldBe` Just False
             deletesAfterPerm <- readIORef deletesRef
             deletesAfterPerm `shouldBe` [(userAlice.id, serverDoc.id)]
 
             -- Regression (Critical #1): stray EvtCursorPositionChanged arriving while activeEditor == Nothing
             -- (e.g. from unmount after permanent delete or account switch) must not resurrect deleted records
             let clearedState :: ClientState
-                clearedState = withWs (\ ws -> ws { activeEditor = Nothing }) sPermDeleted
+                clearedState = withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) sPermDeleted
             (sAfterStray, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True Nothing)) ]
                 clearedState
-            wsField (Map.member serverDoc.id . (.cursorPositions)) sAfterStray `shouldBe` Just False
+            wsField (Map.member serverDoc.id . (.cursorState.cursorPositions)) sAfterStray `shouldBe` Just False
 
         it "preserves cursor across Doc A -> Doc B -> Doc A switches, updates preview on CursorPositionsLoaded open, and handles direct delete/promotion paths" $ do
             sessionAlice <- mkSampleAuthSession "user-alice-flow" "alice_flow" Nothing
@@ -884,23 +897,25 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { editorViewMode         = ModeSplit
-                            , docViewModes           = Map.singleton docA.id ModeSplit
-                            , offlineStoreLoading    = False
-                            , draftsLoading          = False
-                            , cursorPositionsLoading = True
-                            , cachedDocLru           = lruCacheSingleton docA.id cachedA
+                            { editor  = ws.editor { editorViewMode = ModeSplit }
+                            , drafts  = ws.drafts { draftsLoading = False }
+                            , cache   = ws.cache
+                                { docViewModes        = Map.singleton docA.id ModeSplit
+                                , offlineStoreLoading = False
+                                , cachedDocLru        = lruCacheSingleton docA.id cachedA
+                                }
+                            , cursorState = ws.cursorState { cursorPositionsLoading = True }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (sSplitOpened, _) <- runActionQueue env [OfflineSyncAct (CursorPositionsLoaded (mkSessionSeq 1) userAlice.id (Right [savedPosA]))] bootSplit
             selectedDocId sSplitOpened `shouldBe` Just docA.id
             wsSplitOpened <- expectWorkspace sSplitOpened
-            wsSplitOpened.previewCache.hasCachedPreview `shouldBe` True
-            null wsSplitOpened.previewCache.cachedPreviewBlocks `shouldBe` False
+            wsSplitOpened.editor.previewCache.hasCachedPreview `shouldBe` True
+            null wsSplitOpened.editor.previewCache.cachedPreviewBlocks `shouldBe` False
 
             -- 2. Move cursor in Doc A -> switch to Doc B -> switch back to Doc A restores Doc A's cursor/scroll
             let sOnlineA = withDev (\ d -> d { networkStatus = NetworkOnline })
-                    $ withWs (\ ws -> ws { editorViewMode = ModeEdit }) sSplitOpened
+                    $ withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModeEdit } }) sSplitOpened
             (sMovedA, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False Nothing)) ]
                 sOnlineA
@@ -921,7 +936,7 @@ spec = do
             writeIORef cmdRef []
             writeIORef docARef docAV2
             wsReopenedA <- expectWorkspace sReopenedA
-            let nextRefSeq = wsReopenedA.selectedRefreshSeq
+            let nextRefSeq = wsReopenedA.editor.selectedRefreshSeq
             (sRefreshed, _) <- runActionQueue env
                 [ DocumentsAct (SelectedDocumentRefreshed (mkSessionSeq 1) nextRefSeq docA.id (Right docAV2)) ]
                 sReopenedA
@@ -934,24 +949,28 @@ spec = do
                 posDocB  = DocumentCursorPosition userAlice.id docB.id 7 90 sampleUtcTime
                 sWithMany = withWs
                     (\ ws -> ws
-                        { cursorPositions = Map.fromList
+                        { cursorState  = ws.cursorState
+                            { cursorPositions = Map.fromList
                             [ (docA.id, savedPosA)
                             , (docB.id, posDocB)
                             , (rawLocal.id, posLocal)
                             ]
-                        , bulkTrash = ws.bulkTrash
+                            }
+                        , transfer = ws.transfer
+                            { bulkTrash      = ws.transfer.bulkTrash
                             { isBulkTrashMutating = True
                             , bulkTrashSeq        = mkReqSeq 3
                             }
-                        , activeBatchJob = Just (JobBulkTrash (BulkTrashJobState (mkReqSeq 3) True 1 1 [] [] 0))
+                            , activeBatchJob = Just (JobBulkTrash (BulkTrashJobState (mkReqSeq 3) True 1 1 [] [] 0))
+                            }
                         })
                     sRefreshed
             (sAfterPurgeA, _) <- runActionQueue env [DocumentsAct (DocumentPermanentlyDeleted (mkSessionSeq 1) docA.id (Right ()))] sWithMany
-            wsField (Map.member docA.id . (.cursorPositions)) sAfterPurgeA `shouldBe` Just False
+            wsField (Map.member docA.id . (.cursorState.cursorPositions)) sAfterPurgeA `shouldBe` Just False
             (sAfterBulkB, _) <- runActionQueue env
                 [ DocumentsAct (BulkTrashStepCompleted (mkSessionSeq 1) (mkReqSeq 3) (Right (DocumentBatchResponse [docB.id] []))) ]
                 sAfterPurgeA
-            wsField (Map.member docB.id . (.cursorPositions)) sAfterBulkB `shouldBe` Just False
+            wsField (Map.member docB.id . (.cursorState.cursorPositions)) sAfterBulkB `shouldBe` Just False
             dels <- readIORef deletesRef
             dels `shouldSatisfy` elem (userAlice.id, docA.id)
             dels `shouldSatisfy` elem (userAlice.id, docB.id)
@@ -959,14 +978,16 @@ spec = do
             -- 5. Direct explicit save of local-* document migrates cursor position to server ID
             let sSavingLocal = withWs
                     (\ ws -> ws
-                        { activeEditor = Just (mkCleanActiveEditor rawLocal)
-                        , activeSave   = Just (mkActiveSaveOp rawLocal (draftFromDocument rawLocal))
+                        { editor = ws.editor
+                            { activeEditor = Just (mkCleanActiveEditor rawLocal)
+                            , activeSave   = Just (mkActiveSaveOp rawLocal (draftFromDocument rawLocal))
+                            }
                         })
                     sAfterBulkB
             (sSavedPromoted, _) <- runActionQueue env [DocumentsAct (DocumentSaved (mkSessionSeq 1) rawLocal.id (Right rawPromoted))] sSavingLocal
             wsSavedPromoted <- expectWorkspace sSavedPromoted
-            Map.lookup rawLocal.id wsSavedPromoted.cursorPositions `shouldBe` Nothing
-            fmap (.cursorOffset) (Map.lookup rawPromoted.id wsSavedPromoted.cursorPositions) `shouldBe` Just 4
+            Map.lookup rawLocal.id wsSavedPromoted.cursorState.cursorPositions `shouldBe` Nothing
+            fmap (.cursorOffset) (Map.lookup rawPromoted.id wsSavedPromoted.cursorState.cursorPositions) `shouldBe` Just 4
             rens <- readIORef renamesRef
             rens `shouldSatisfy` elem (userAlice.id, rawLocal.id, rawPromoted.id)
 
@@ -1028,7 +1049,7 @@ spec = do
             authBase <- mkAuthenticatedState
             let stDoc :: ClientState
                 stDoc = withWs
-                    (\ ws -> ws { activeSave = Just (mkActiveSaveOp doc (draftFromDocument doc)) })
+                    (\ ws -> ws { editor = ws.editor { activeSave = Just (mkActiveSaveOp doc (draftFromDocument doc)) } })
                     (applyDocumentCreated jaMessages (Right doc) authBase)
             -- 1. Saving document issues auto-dismiss notice and starts timer
             (sSaved, _) <- runUpdateStep env (DocumentsAct (DocumentSaved stDoc.device.authSessionSeq doc.id (Right doc))) stDoc
@@ -1074,7 +1095,7 @@ spec = do
             -- 7. Auto -> Auto overwrite restarts timer with incremented seq, and NoticeAutoDismissExpired clears matching seq only
             writeIORef timerLogRef []
             let stOverBase :: ClientState
-                stOverBase = withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp doc (draftFromDocument doc)) }) sDismissed
+                stOverBase = withWs (\ ws -> ws { editor = ws.editor { activeSave = Just (mkActiveSaveOp doc (draftFromDocument doc)) } }) sDismissed
             (sAuto1, _) <- runUpdateStep env (DocumentsAct (DocumentSaved stOverBase.device.authSessionSeq doc.id (Right doc))) stOverBase
             let autoSeq1 :: ReqSeq NoticeTag
                 autoSeq1 = sAuto1.device.noticeSeqCounter
@@ -1094,14 +1115,14 @@ spec = do
             readIORef timerLogRef `shouldReturn` ["cancel"]
             -- 8. Sticky notices survive applyDocumentLoaded (e.g. offline boot auto-open) while auto-dismiss notices clear
             let stWithSticky :: ClientState
-                stWithSticky = withWs (\ ws -> ws { openingDocumentId = Just doc.id })
+                stWithSticky = withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just doc.id } })
                     (setStickyNotice jaMessages.noticeOfflineAuthRestored authBase)
                 stLoadedSticky :: ClientState
                 stLoadedSticky = applyDocumentLoaded jaMessages doc.id (Right doc) stWithSticky
             statusNoticeMessage stLoadedSticky `shouldBe` Just jaMessages.noticeOfflineAuthRestored
             fmap (.persistence) stLoadedSticky.device.statusNotice `shouldBe` Just NoticeSticky
             let stWithAuto :: ClientState
-                stWithAuto = withWs (\ ws -> ws { openingDocumentId = Just doc.id })
+                stWithAuto = withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just doc.id } })
                     (setAutoDismissNotice jaMessages.noticeSaved authBase)
                 stLoadedAuto :: ClientState
                 stLoadedAuto = applyDocumentLoaded jaMessages doc.id (Right doc) stWithAuto
@@ -1340,19 +1361,21 @@ spec = do
                 stWithSentinel :: ClientState
                 stWithSentinel = withWs
                     (\ ws -> ws
-                        { writingStats = ws.writingStats
+                        { editor = ws.editor
+                            { writingStats = ws.editor.writingStats
                             { cachedWritingStatsSource = "stale-source"
                             , cachedWritingStats       = sentinelStats
+                            }
                             }
                         })
                     stOpen
             (stAfterCursor, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtCursorMoved (activeEditorStatsOrEmpty stOpen)))] stWithSentinel
-            wsField (.writingStats.cachedWritingStats) stAfterCursor `shouldBe` Just sentinelStats
+            wsField (.editor.writingStats.cachedWritingStats) stAfterCursor `shouldBe` Just sentinelStats
 
             -- Opening popover lazily computes WritingStats and renders metrics + selection count
             (stPopover, _) <- runActionQueue env [EditorAct ToggleStatsPopover] stAfterCursor
             isStatsPopoverOpen stPopover `shouldBe` True
-            wsField (.writingStats.cachedWritingStats) stPopover `shouldBe` Just (computeWritingStats bodyTxt)
+            wsField (.editor.writingStats.cachedWritingStats) stPopover `shouldBe` Just (computeWritingStats bodyTxt)
             let popoverHtml :: Text
                 popoverHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPopover (viewClient jaMessages stPopover)))
             popoverHtml `shouldSatisfy` Txt.isInfixOf "tt-stats-popover"
@@ -1368,7 +1391,7 @@ spec = do
 
             -- Invalid goal sets validation error with aria-invalid/aria-describedby without persisting
             (stBadGoal, _) <- runActionQueue env [EditorAct (UpdateWritingGoalInput "0"), EditorAct ApplyWritingGoal] stPopover
-            wsField (.writingStats.goalInputError) stBadGoal `shouldBe` Just (Just jaMessages.writingStatsUi.statsGoalInvalidError)
+            wsField (.editor.writingStats.goalInputError) stBadGoal `shouldBe` Just (Just jaMessages.writingStatsUi.statsGoalInvalidError)
             readIORef savedPrefsRef `shouldReturn` []
             let badGoalHtml :: Text
                 badGoalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBadGoal (viewClient jaMessages stBadGoal)))
@@ -1379,8 +1402,8 @@ spec = do
             -- Valid goal persists in UserExtensionPrefs and renders progress bar + statusbar pill
             (stGoalSet, _) <- runActionQueue env [EditorAct (UpdateWritingGoalInput "20"), EditorAct ApplyWritingGoal] stBadGoal
             wsGoalSet <- expectWorkspace stGoalSet
-            wsGoalSet.writingStats.goalInputError `shouldBe` Nothing
-            Map.lookup doc.id wsGoalSet.writingStats.writingGoals `shouldBe` Just 20
+            wsGoalSet.editor.writingStats.goalInputError `shouldBe` Nothing
+            Map.lookup doc.id wsGoalSet.editor.writingStats.writingGoals `shouldBe` Just 20
             saved1 <- readIORef savedPrefsRef
             fmap (\ (_, p) -> p.writingGoals) saved1 `shouldBe` [Map.singleton doc.id 20]
             let goalHtml :: Text
@@ -1391,12 +1414,12 @@ spec = do
 
             -- Preset & ClearGoal update and persist cleanly
             (stPreset, _) <- runActionQueue env [EditorAct (SetWritingGoalPreset 5000)] stGoalSet
-            wsField (Map.lookup doc.id . (.writingStats.writingGoals)) stPreset `shouldBe` Just (Just 5000)
+            wsField (Map.lookup doc.id . (.editor.writingStats.writingGoals)) stPreset `shouldBe` Just (Just 5000)
             let presetHtml :: Text
                 presetHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stPreset (viewClient jaMessages stPreset)))
             presetHtml `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
             (stCleared, _) <- runActionQueue env [EditorAct ClearWritingGoal] stPreset
-            wsField (Map.lookup doc.id . (.writingStats.writingGoals)) stCleared `shouldBe` Just Nothing
+            wsField (Map.lookup doc.id . (.editor.writingStats.writingGoals)) stCleared `shouldBe` Just Nothing
 
             -- Opening header/toolbar overflow menu automatically closes statsPopoverOpen
             (stPopoverReopen, _) <- runActionQueue env [EditorAct ToggleStatsPopover] stCleared
@@ -1418,24 +1441,26 @@ spec = do
             let stGoalWithSentinel :: ClientState
                 stGoalWithSentinel = withWs
                     (\ ws -> ws
-                        { writingStats = ws.writingStats
+                        { editor = ws.editor
+                            { writingStats = ws.editor.writingStats
                             { cachedWritingStatsSource = "stale-dirty-source"
                             , cachedWritingStats       = sentinelStats
+                            }
                             }
                         })
                     stGoalClosed
             (stAfterDirty, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBodyDirty (activeEditorStatsOrEmpty stGoalClosed) (Just (toText doc.id)) (Just stGoalClosed.device.editorSyncVersion)))] stGoalWithSentinel
-            wsField (.writingStats.cachedWritingStats) stAfterDirty `shouldBe` Just sentinelStats
+            wsField (.editor.writingStats.cachedWritingStats) stAfterDirty `shouldBe` Just sentinelStats
             let updatedBodyTxt :: Text
                 updatedBodyTxt = "あいうえおかきくけこ"
             (stAfterChanged, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBodyChanged updatedBodyTxt (computeTextStats updatedBodyTxt) (Just (toText doc.id)) (Just stGoalClosed.device.editorSyncVersion)))] stAfterDirty
-            wsField (.writingStats.cachedWritingStats) stAfterChanged `shouldBe` Just (computeWritingStats updatedBodyTxt)
+            wsField (.editor.writingStats.cachedWritingStats) stAfterChanged `shouldBe` Just (computeWritingStats updatedBodyTxt)
 
             -- Permanent delete removes stored writing goal and persists updated prefs
             (stWithGoalAgain, _) <- runActionQueue env [EditorAct (SetWritingGoalPreset 2000)] stAfterChanged
             writeIORef savedPrefsRef []
             (stDeleted, _) <- runActionQueue env [DocumentsAct (DocumentPermanentlyDeleted stWithGoalAgain.device.authSessionSeq doc.id (Right ()))] stWithGoalAgain
-            wsField (Map.member doc.id . (.writingStats.writingGoals)) stDeleted `shouldBe` Just False
+            wsField (Map.member doc.id . (.editor.writingStats.writingGoals)) stDeleted `shouldBe` Just False
             savedAfterDel <- readIORef savedPrefsRef
             fmap (\ (u, p) -> (u, p.writingGoals)) savedAfterDel `shouldBe` [(uidAlice, Map.empty)]
 
@@ -1462,7 +1487,7 @@ spec = do
                 stLocal :: ClientState
                 stLocal = mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True })
                     $ withDev (\ d -> d { editorSyncVersion = 1 })
-                    $ withWs (\ ws -> ws { writingStats = setWritingGoals (Map.singleton localDoc.id 3000) ws.writingStats })
+                    $ withWs (\ ws -> ws { editor = ws.editor { writingStats = setWritingGoals (Map.singleton localDoc.id 3000) ws.editor.writingStats } })
                     $ applyDocumentCreated jaMessages (Right localDoc) authBase
 
             -- ToggleStatsPopover flushes pending body before computing WritingStats
@@ -1470,25 +1495,25 @@ spec = do
             isStatsPopoverOpen stFlushedPop `shouldBe` True
             (activeDraftOrEmpty stFlushedPop).body `shouldBe` DocumentBody flushedBody
             wsFlushedPop <- expectWorkspace stFlushedPop
-            wsFlushedPop.writingStats.cachedWritingStats `shouldBe` computeWritingStats flushedBody
+            wsFlushedPop.editor.writingStats.cachedWritingStats `shouldBe` computeWritingStats flushedBody
 
             -- DocumentSaved local-* promotion increments userPrefsMutationSeq so stale UserExtensionPrefsLoaded cannot revert migrated goal
             let preSaveSeq :: ReqSeq UserPrefsMutationTag
-                preSaveSeq = wsFlushedPop.prefsSync.userPrefsMutationSeq
+                preSaveSeq = wsFlushedPop.account.prefsSync.userPrefsMutationSeq
                 stSaving :: ClientState
-                stSaving = withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp localDoc (activeDraftOrEmpty stFlushedPop)) }) stFlushedPop
+                stSaving = withWs (\ ws -> ws { editor = ws.editor { activeSave = Just (mkActiveSaveOp localDoc (activeDraftOrEmpty stFlushedPop)) } }) stFlushedPop
             (stPromoted, _) <- runActionQueue envFlush [DocumentsAct (DocumentSaved stSaving.device.authSessionSeq localDoc.id (Right serverDoc))] stSaving
             wsPromoted <- expectWorkspace stPromoted
-            Map.lookup serverDoc.id wsPromoted.writingStats.writingGoals `shouldBe` Just 3000
-            Map.member localDoc.id wsPromoted.writingStats.writingGoals `shouldBe` False
-            wsPromoted.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSaveSeq)
+            Map.lookup serverDoc.id wsPromoted.editor.writingStats.writingGoals `shouldBe` Just 3000
+            Map.member localDoc.id wsPromoted.editor.writingStats.writingGoals `shouldBe` False
+            wsPromoted.account.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSaveSeq)
             let stalePrefs :: UserExtensionPrefs
                 stalePrefs = defaultUserExtensionPrefs
                     { enabledIds   = Set.empty
                     , writingGoals = Map.singleton localDoc.id 3000
                     }
             (stAfterStalePrefs, _) <- runActionQueue envFlush [PrefsSyncAct (UserExtensionPrefsLoaded stPromoted.device.authSessionSeq preSaveSeq uidAlice (Right (Just stalePrefs)))] stPromoted
-            wsField (Map.lookup serverDoc.id . (.writingStats.writingGoals)) stAfterStalePrefs `shouldBe` Just (Just 3000)
+            wsField (Map.lookup serverDoc.id . (.editor.writingStats.writingGoals)) stAfterStalePrefs `shouldBe` Just (Just 3000)
 
             -- SyncItemCompleted local-* promotion also increments userPrefsMutationSeq
             let localPending :: PendingSyncSave
@@ -1512,25 +1537,27 @@ spec = do
                 stSyncing :: ClientState
                 stSyncing = withWs
                     (\ ws -> ws
-                        { pendingSaves = Map.singleton localDoc.id localPending
-                        , syncingDocId = Just localDoc.id
+                        { sync = ws.sync
+                            { pendingSaves = Map.singleton localDoc.id localPending
+                            , syncingDocId = Just localDoc.id
+                            }
                         })
                     stLocal
             wsSyncing <- expectWorkspace stSyncing
             let preSyncSeq :: ReqSeq UserPrefsMutationTag
-                preSyncSeq = wsSyncing.prefsSync.userPrefsMutationSeq
+                preSyncSeq = wsSyncing.account.prefsSync.userPrefsMutationSeq
             (stSyncPromoted, _) <- runActionQueue envFlush [OfflineSyncAct (SyncItemCompleted stSyncing.device.authSessionSeq localDoc.id (Right serverDoc))] stSyncing
             wsSyncPromoted <- expectWorkspace stSyncPromoted
-            Map.lookup serverDoc.id wsSyncPromoted.writingStats.writingGoals `shouldBe` Just 3000
-            wsSyncPromoted.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSyncSeq)
+            Map.lookup serverDoc.id wsSyncPromoted.editor.writingStats.writingGoals `shouldBe` Just 3000
+            wsSyncPromoted.account.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> preSyncSeq)
 
             -- Cross-tab permanent delete & TabDocReloaded 404 remove writingGoals
             (stTabDeleted, _) <- runActionQueue envFlush [OfflineSyncAct (TabEventReceived (TabDocDeleted uidAlice serverDoc.id TabPermanentDelete))] stPromoted
-            wsField (Map.member serverDoc.id . (.writingStats.writingGoals)) stTabDeleted `shouldBe` Just False
+            wsField (Map.member serverDoc.id . (.editor.writingStats.writingGoals)) stTabDeleted `shouldBe` Just False
             let notFoundErr :: ApiClientError
                 notFoundErr = ClientApiError 404 (mkApiError ErrNotFound "not found" Nothing)
             (stReload404, _) <- runActionQueue envFlush [OfflineSyncAct (TabDocReloaded stPromoted.device.authSessionSeq serverDoc.id True (Left notFoundErr))] stPromoted
-            wsField (Map.member serverDoc.id . (.writingStats.writingGoals)) stReload404 `shouldBe` Just False
+            wsField (Map.member serverDoc.id . (.editor.writingStats.writingGoals)) stReload404 `shouldBe` Just False
 
             -- applyExtensionCommand accurately recomputes selectedCodePoints across body-changed & body-unchanged branches
             let mkMockExt :: ExtensionId -> CommandId -> (DocumentBody -> ExtensionResult) -> Extension
@@ -1774,8 +1801,10 @@ spec = do
             let stMdOpen :: ClientState
                 stMdOpen = withWs
                     (\ ws -> ws
-                        { activeModal = Just (ModalSettings SettingsTabDisplay)
-                        , activeMenu  = Just MenuEditorToolbar
+                        { ui = ws.ui
+                            { activeModal = Just (ModalSettings SettingsTabDisplay)
+                            , activeMenu  = Just MenuEditorToolbar
+                            }
                         })
                     (applyDocumentCreated jaMessages (Right mdDoc) stLoaded)
             (stInvOff, _) <- runActionQueue env [DisplayAct (SetShowInvisibles False)] stMdOpen
@@ -1786,7 +1815,7 @@ spec = do
 
             -- FoldAllEditor / UnfoldAllEditor dispatch on Markdown Edit/Split when Settings modal is closed and close overflow menu
             let stMdClosed :: ClientState
-                stMdClosed = withWs (\ ws -> ws { activeModal = Nothing }) stInvOff
+                stMdClosed = withWs (\ ws -> ws { ui = ws.ui { activeModal = Nothing } }) stInvOff
             writeIORef cmdsRef []
             (stFolded, _) <- runActionQueue env [EditorAct FoldAllEditor, EditorAct UnfoldAllEditor] stMdClosed
             isMenuOpen MenuEditorToolbar stFolded `shouldBe` False
@@ -1794,17 +1823,17 @@ spec = do
 
             -- Guarded in Preview mode, History/Settings modals, narrow PaneList, no-doc, and PlainText documents
             writeIORef cmdsRef []
-            (stPrev, _) <- runActionQueue env [EditorAct FoldAllEditor, EditorAct UnfoldAllEditor] (withWs (\ ws -> ws { editorViewMode = ModePreview }) stMdClosed)
+            (stPrev, _) <- runActionQueue env [EditorAct FoldAllEditor, EditorAct UnfoldAllEditor] (withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) stMdClosed)
             isMenuOpen MenuEditorToolbar stPrev `shouldBe` False
             readIORef cmdsRef `shouldReturn` []
 
             let stHistoryOpen :: ClientState
-                stHistoryOpen = withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) stMdClosed
+                stHistoryOpen = withWs (\ ws -> ws { tools = ws.tools { revisionHistory = setRevisionHistoryOpen True ws.tools.revisionHistory } }) stMdClosed
                 stExtOpen :: ClientState
-                stExtOpen = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) stMdClosed
+                stExtOpen = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) } }) stMdClosed
                 stNarrowList :: ClientState
                 stNarrowList = withDev (\ d -> d { isNarrowViewport = True })
-                    $ withWs (\ ws -> ws { mobilePane = PaneList }) stMdClosed
+                    $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) stMdClosed
             forM_ [stHistoryOpen, stExtOpen, stNarrowList, authBase] $ \ guardedSt -> do
                 writeIORef cmdsRef []
                 (_, _) <- runActionQueue env [EditorAct FoldAllEditor, EditorAct UnfoldAllEditor] guardedSt
@@ -2014,17 +2043,17 @@ spec = do
                     (\ sm -> sm { format = FormatPlainText, lifecycle = sm.lifecycle })
                     (withDocBody (DocumentBody "# Not markdown") docBase)
                 stMd :: ClientState
-                stMd = withWs (\ ws -> ws { activeMenu = Just MenuEditorToolbar })
+                stMd = withWs (\ ws -> ws { ui = ws.ui { activeMenu = Just MenuEditorToolbar } })
                     (applyDocumentCreated jaMessages (Right mdDoc) authBase)
 
             -- 1. ToggleOutlinePanel opens unified Inspector on Outline tab, closes overflow menus, and caches headings
             (stOpen, _) <- runActionQueue env [DisplayAct ToggleOutlinePanel] stMd
             wsOpen <- expectWorkspace stOpen
-            wsOpen.inspectorTab `shouldBe` Just InspectorOutline
+            wsOpen.ui.inspectorTab `shouldBe` Just InspectorOutline
             isMenuOpen MenuEditorToolbar stOpen `shouldBe` False
             isMenuOpen MenuHeader stOpen `shouldBe` False
-            wsOpen.outline.hasCachedOutline `shouldBe` True
-            map (\ e -> e.heading.sourceLine) wsOpen.outline.cachedOutlineEntries `shouldBe` [1, 4, 7]
+            wsOpen.editor.outline.hasCachedOutline `shouldBe` True
+            map (\ e -> e.heading.sourceLine) wsOpen.editor.outline.cachedOutlineEntries `shouldBe` [1, 4, 7]
 
             -- 2. JumpToOutlineHeading in ModeEdit (desktop): updates cursorLine, focuses editor, no preview command
             writeIORef cmdsRef []
@@ -2052,13 +2081,13 @@ spec = do
                 stBig = applyDocumentCreated jaMessages (Right bigDoc) authBase
             (stBigSplit, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModeSplit), DisplayAct ToggleOutlinePanel] stBig
             wsBigSplit <- expectWorkspace stBigSplit
-            wsBigSplit.previewCache.previewRenderLimit `shouldBe` 250
-            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (map (.block) (take 250 wsBigSplit.previewCache.cachedPreviewBlocks)) `shouldBe` True
-            hasHeadingAnchorInBlocks "tt-md-h-最終節" (map (.block) (take 250 wsBigSplit.previewCache.cachedPreviewBlocks)) `shouldBe` False
+            wsBigSplit.editor.previewCache.previewRenderLimit `shouldBe` 250
+            hasHeadingAnchorInBlocks "tt-md-h-冒頭" (map (.block) (take 250 wsBigSplit.editor.previewCache.cachedPreviewBlocks)) `shouldBe` True
+            hasHeadingAnchorInBlocks "tt-md-h-最終節" (map (.block) (take 250 wsBigSplit.editor.previewCache.cachedPreviewBlocks)) `shouldBe` False
 
             writeIORef cmdsRef []
             (stBigEarly, _) <- runActionQueue env [DisplayAct (JumpToOutlineHeading 1 "tt-md-h-冒頭")] stBigSplit
-            wsField (.previewCache.previewRenderLimit) stBigEarly `shouldBe` Just 250
+            wsField (.editor.previewCache.previewRenderLimit) stBigEarly `shouldBe` Just 250
             readIORef cmdsRef `shouldReturn`
                 [ CmdScrollToLine 1 True
                 , CmdScrollPreviewToAnchor "tt-md-h-冒頭"
@@ -2066,7 +2095,7 @@ spec = do
 
             writeIORef cmdsRef []
             (stBigJumped, _) <- runActionQueue env [DisplayAct (JumpToOutlineHeading 523 "tt-md-h-最終節")] stBigEarly
-            wsField (.previewCache.previewRenderLimit) stBigJumped `shouldBe` Just maxBound
+            wsField (.editor.previewCache.previewRenderLimit) stBigJumped `shouldBe` Just maxBound
             readIORef cmdsRef `shouldReturn`
                 [ CmdScrollToLine 523 True
                 , CmdScrollPreviewToAnchor "tt-md-h-最終節"
@@ -2085,33 +2114,33 @@ spec = do
             -- 6. Narrow/coarse mobile jump does NOT force focus (avoids unwanted virtual keyboard popup)
             let stMobile :: ClientState
                 stMobile = withDev (\ d -> d { isNarrowViewport = True, hasCoarsePointer = True })
-                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) stOpen
+                    $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) stOpen
             writeIORef cmdsRef []
             (_, _) <- runActionQueue env [DisplayAct (JumpToOutlineHeading 4 "tt-md-h-第一節")] stMobile
             readIORef cmdsRef `shouldReturn` [CmdScrollToLine 4 False]
 
             -- 7. Shortcut EvtBuiltinShortcut ScToggleOutline toggles closed, and CloseOutlinePanel closes cleanly
             (stClosedByShortcut, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleOutline))] stOpen
-            wsField (.inspectorTab) stClosedByShortcut `shouldBe` Just Nothing
+            wsField (.ui.inspectorTab) stClosedByShortcut `shouldBe` Just Nothing
             (stReopened, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleOutline))] stClosedByShortcut
-            wsField (.inspectorTab) stReopened `shouldBe` Just (Just InspectorOutline)
+            wsField (.ui.inspectorTab) stReopened `shouldBe` Just (Just InspectorOutline)
             (stClosed, _) <- runActionQueue env [DisplayAct CloseOutlinePanel] stReopened
-            wsField (.inspectorTab) stClosed `shouldBe` Just Nothing
+            wsField (.ui.inspectorTab) stClosed `shouldBe` Just Nothing
 
             -- 8. Guards block ToggleOutlinePanel and JumpToOutlineHeading for PlainText, History, Extensions, PaneList, unauthenticated
             let stPlain :: ClientState
                 stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
                 stHistory :: ClientState
-                stHistory = withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) stMd
+                stHistory = withWs (\ ws -> ws { tools = ws.tools { revisionHistory = setRevisionHistoryOpen True ws.tools.revisionHistory } }) stMd
                 stExt :: ClientState
-                stExt = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) stMd
+                stExt = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) } }) stMd
                 stNarrowList :: ClientState
                 stNarrowList = withDev (\ d -> d { isNarrowViewport = True })
-                    $ withWs (\ ws -> ws { mobilePane = PaneList }) stMd
+                    $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) stMd
             forM_ [stPlain, stHistory, stExt, stNarrowList, authBase] $ \ guardedSt -> do
                 writeIORef cmdsRef []
                 (stAfterToggle, _) <- runActionQueue env [DisplayAct ToggleOutlinePanel, DisplayAct (JumpToOutlineHeading 1 "tt-md-h-x")] guardedSt
-                wsField (.inspectorTab) stAfterToggle `shouldBe` Just Nothing
+                wsField (.ui.inspectorTab) stAfterToggle `shouldBe` Just Nothing
                 readIORef cmdsRef `shouldReturn` []
 
             -- 9. Empty Markdown document shows outline empty hint when open; PlainText shows plain-text hint when explicitly opening Outline tab
@@ -2227,9 +2256,11 @@ spec = do
                 stMd :: ClientState
                 stMd = withWs
                     (\ ws -> ws
-                        { activeModal  = Just (ModalSettings SettingsTabDisplay)
-                        , inspectorTab = Just InspectorOrganize
-                        , activeMenu   = Just MenuEditorToolbar
+                        { ui = ws.ui
+                            { activeModal  = Just (ModalSettings SettingsTabDisplay)
+                            , inspectorTab = Just InspectorOrganize
+                            , activeMenu   = Just MenuEditorToolbar
+                            }
                         })
                     (applyDocumentCreated jaMessages (Right mdDoc) authBase)
 
@@ -2276,9 +2307,9 @@ spec = do
             -- 3. ToggleZenMode enters Zen mode, closes competing modals/inspector/popovers, renders tt-app-zen & exit button
             (stZen, _) <- runActionQueue env [DisplayAct ToggleZenMode] stCustomized
             wsZen <- expectWorkspace stZen
-            wsZen.zenModeActive `shouldBe` True
+            wsZen.ui.zenModeActive `shouldBe` True
             settingsModalTabMaybe stZen `shouldBe` Nothing
-            wsZen.inspectorTab `shouldBe` Nothing
+            wsZen.ui.inspectorTab `shouldBe` Nothing
             isStatsPopoverOpen stZen `shouldBe` False
             isMenuOpen MenuEditorToolbar stZen `shouldBe` False
             let zenHtml :: Text
@@ -2288,25 +2319,25 @@ spec = do
 
             -- 4. ExitZenMode and EvtBuiltinShortcut ScToggleZenMode toggle cleanly; Zen mode also works on PlainText
             (stExited, _) <- runActionQueue env [DisplayAct ExitZenMode] stZen
-            wsField (.zenModeActive) stExited `shouldBe` Just False
+            wsField (.ui.zenModeActive) stExited `shouldBe` Just False
             (stViaShortcut, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleZenMode))] stExited
-            wsField (.zenModeActive) stViaShortcut `shouldBe` Just True
+            wsField (.ui.zenModeActive) stViaShortcut `shouldBe` Just True
             (stOffShortcut, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleZenMode))] stViaShortcut
-            wsField (.zenModeActive) stOffShortcut `shouldBe` Just False
+            wsField (.ui.zenModeActive) stOffShortcut `shouldBe` Just False
 
             let stPlain :: ClientState
                 stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
             (stPlainZen, _) <- runActionQueue env [DisplayAct ToggleZenMode] stPlain
-            wsField (.zenModeActive) stPlainZen `shouldBe` Just True
+            wsField (.ui.zenModeActive) stPlainZen `shouldBe` Just True
 
             -- 5. Auto-exit invariant: leaving editor or opening History/Extensions exits Zen mode automatically
             (stAfterReturn, _) <- runActionQueue env [DocumentsAct ReturnToList]
-                (withDev (\ d -> d { isNarrowViewport = True }) $ withWs (\ ws -> ws { mobilePane = PaneEditor }) stZen)
-            wsField (.zenModeActive) stAfterReturn `shouldBe` Just False
+                (withDev (\ d -> d { isNarrowViewport = True }) $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) stZen)
+            wsField (.ui.zenModeActive) stAfterReturn `shouldBe` Just False
             (stAfterExt, _) <- runActionQueue env [ExtensionAct ToggleExtensionsPanel] stZen
-            wsField (.zenModeActive) stAfterExt `shouldBe` Just False
+            wsField (.ui.zenModeActive) stAfterExt `shouldBe` Just False
             (stUnauthBlocked, _) <- runActionQueue env [DisplayAct ToggleZenMode] authBase
-            wsField (.zenModeActive) stUnauthBlocked `shouldBe` Just False
+            wsField (.ui.zenModeActive) stUnauthBlocked `shouldBe` Just False
 
 
     describe "M48 Phase 2: Split pane resize, desktop sidebar collapse, AST source-line attributes, and scroll sync" $ do
@@ -2421,7 +2452,7 @@ spec = do
             authBase <- mkAuthenticatedState
             doc <- mkSampleDocument "doc-m48-p2" "分割ペイン検証"
             let stBase :: ClientState
-                stBase = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabDisplay) })
+                stBase = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabDisplay) } })
                     (applyDocumentCreated jaMessages (Right doc) authBase)
 
             -- 1. ToggleDesktopSidebar persists collapsed/expanded state and renders accessible header button + sidebar id
@@ -2579,13 +2610,13 @@ spec = do
 
             -- Open Doc A (unremembered -> ModeEdit, no write), switch to ModeSplit -> persisted & broadcast
             (stA0, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] st0
-            wsField (.editorViewMode) stA0 `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) stA0 `shouldBe` Just ModeEdit
             readIORef savedVmRef `shouldReturn` []
 
             (stASplit, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModeSplit)] stA0
             wsASplit <- expectWorkspace stASplit
-            wsASplit.editorViewMode `shouldBe` ModeSplit
-            Map.lookup docA.id wsASplit.docViewModes `shouldBe` Just ModeSplit
+            wsASplit.editor.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id wsASplit.cache.docViewModes `shouldBe` Just ModeSplit
             saved1 <- readIORef savedVmRef
             map (\ r -> (r.docId, r.viewMode)) saved1 `shouldBe` [(docA.id, ModeSplit)]
             tabEvs1 <- readIORef tabEvRef
@@ -2594,7 +2625,7 @@ spec = do
             -- Switch to unremembered Doc B -> opens in ModeEdit (no spurious write), then toggle via shortcut twice -> ModePreview
             writeIORef savedVmRef []
             (stB0, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id)] stASplit
-            wsField (.editorViewMode) stB0 `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) stB0 `shouldBe` Just ModeEdit
             readIORef savedVmRef `shouldReturn` []
             (stBPrev, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))
@@ -2602,25 +2633,25 @@ spec = do
                 ]
                 stB0
             wsBPrev <- expectWorkspace stBPrev
-            wsBPrev.editorViewMode `shouldBe` ModePreview
-            Map.lookup docB.id wsBPrev.docViewModes `shouldBe` Just ModePreview
+            wsBPrev.editor.editorViewMode `shouldBe` ModePreview
+            Map.lookup docB.id wsBPrev.cache.docViewModes `shouldBe` Just ModePreview
 
             -- Switch back to Doc A -> restores ModeSplit with preview cache; switch to Doc B -> restores ModePreview without autoFocus & closes search
             writeIORef savedVmRef []
             (stARestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] stBPrev
             wsARestored <- expectWorkspace stARestored
-            wsARestored.editorViewMode `shouldBe` ModeSplit
-            wsARestored.previewCache.hasCachedPreview `shouldBe` True
+            wsARestored.editor.editorViewMode `shouldBe` ModeSplit
+            wsARestored.editor.previewCache.hasCachedPreview `shouldBe` True
             readIORef savedVmRef `shouldReturn` []
 
             let stARestoredWithSearch :: ClientState
-                stARestoredWithSearch = withWs (\ ws -> ws { searchPanel = setSearchPanelOpen True ws.searchPanel }) stARestored
+                stARestoredWithSearch = withWs (\ ws -> ws { editor = ws.editor { searchPanel = setSearchPanelOpen True ws.editor.searchPanel } }) stARestored
             writeIORef cmdRef []
             (stBRestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id)] stARestoredWithSearch
             wsBRestored <- expectWorkspace stBRestored
-            wsBRestored.editorViewMode `shouldBe` ModePreview
-            wsBRestored.searchPanel.isOpen `shouldBe` True
-            wsBRestored.searchPanel.showReplace `shouldBe` False
+            wsBRestored.editor.editorViewMode `shouldBe` ModePreview
+            wsBRestored.editor.searchPanel.isOpen `shouldBe` True
+            wsBRestored.editor.searchPanel.showReplace `shouldBe` False
             cmdsB <- readIORef cmdRef
             case cmdsB of
                 (CmdClearSearch : CmdSyncDocument p : _) | p.docId == toText docB.id ->
@@ -2632,62 +2663,62 @@ spec = do
             writeIORef savedVmRef []
             (stAPlain, _) <- runActionQueue env [DocumentsAct (UpdateDraftFormat FormatPlainText)] stARestored
             wsAPlain <- expectWorkspace stAPlain
-            wsAPlain.editorViewMode `shouldBe` ModeSplit
-            wsAPlain.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
-            Map.lookup docA.id wsAPlain.docViewModes `shouldBe` Just ModeSplit
+            wsAPlain.editor.editorViewMode `shouldBe` ModeSplit
+            wsAPlain.editor.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            Map.lookup docA.id wsAPlain.cache.docViewModes `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
             (stABackMd, _) <- runActionQueue env [DocumentsAct (UpdateDraftFormat FormatMarkdown)] stAPlain
             wsABackMd <- expectWorkspace stABackMd
-            wsABackMd.editorViewMode `shouldBe` ModeSplit
-            wsABackMd.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
+            wsABackMd.editor.editorViewMode `shouldBe` ModeSplit
+            wsABackMd.editor.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
             readIORef savedVmRef `shouldReturn` []
 
             (stP, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docP.id)] stARestored
-            wsField (.editorViewMode) stP `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) stP `shouldBe` Just ModeEdit
             (stPPrev, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModePreview)] stP
             wsPPrev <- expectWorkspace stPPrev
-            wsPPrev.editorViewMode `shouldBe` ModePreview
-            Map.lookup docP.id wsPPrev.docViewModes `shouldBe` Just ModePreview
+            wsPPrev.editor.editorViewMode `shouldBe` ModePreview
+            Map.lookup docP.id wsPPrev.cache.docViewModes `shouldBe` Just ModePreview
             writeIORef savedVmRef []
             (stAAfterP, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] stPPrev
-            wsField (.editorViewMode) stAAfterP `shouldBe` Just ModeSplit
+            wsField (.editor.editorViewMode) stAAfterP `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
             (stPRestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docP.id)] stAAfterP
             wsPRestored <- expectWorkspace stPRestored
-            wsPRestored.editorViewMode `shouldBe` ModePreview
-            wsPRestored.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            wsPRestored.editor.editorViewMode `shouldBe` ModePreview
+            wsPRestored.editor.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
             readIORef savedVmRef `shouldReturn` []
 
             -- Narrow viewport resize temporarily falls back ModeSplit -> ModeEdit without overwriting memory,
             -- blocks explicit ModeSplit writes on narrow, and restores ModeSplit on widening back
             (stNarrow, _) <- runActionQueue env [LifecycleAct (ViewportNarrowChanged True)] stARestored
             wsNarrow <- expectWorkspace stNarrow
-            wsNarrow.editorViewMode `shouldBe` ModeEdit
-            wsNarrow.splitFallbackSuppressed `shouldBe` True
-            Map.lookup docA.id wsNarrow.docViewModes `shouldBe` Just ModeSplit
+            wsNarrow.editor.editorViewMode `shouldBe` ModeEdit
+            wsNarrow.editor.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id wsNarrow.cache.docViewModes `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
 
             (stNarrowBlocked, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModeSplit)] stNarrow
             wsNarrowBlocked <- expectWorkspace stNarrowBlocked
-            wsNarrowBlocked.editorViewMode `shouldBe` ModeEdit
-            Map.lookup docA.id wsNarrowBlocked.docViewModes `shouldBe` Just ModeSplit
+            wsNarrowBlocked.editor.editorViewMode `shouldBe` ModeEdit
+            Map.lookup docA.id wsNarrowBlocked.cache.docViewModes `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
 
             (stWideAgain, _) <- runActionQueue env [LifecycleAct (ViewportNarrowChanged False)] stNarrowBlocked
             wsWideAgain <- expectWorkspace stWideAgain
-            wsWideAgain.editorViewMode `shouldBe` ModeSplit
-            wsWideAgain.splitFallbackSuppressed `shouldBe` False
-            wsWideAgain.previewCache.hasCachedPreview `shouldBe` True
+            wsWideAgain.editor.editorViewMode `shouldBe` ModeSplit
+            wsWideAgain.editor.splitFallbackSuppressed `shouldBe` False
+            wsWideAgain.editor.previewCache.hasCachedPreview `shouldBe` True
 
             -- Opening a ModeSplit-remembered doc directly while narrow falls back safely and keeps memory intact
             let stNarrowIdle :: ClientState
                 stNarrowIdle = withDev (\ d -> d { isNarrowViewport = True })
-                    $ withWs (\ ws -> ws { activeEditor = Nothing, editorViewMode = ModeEdit }) stARestored
+                    $ withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing, editorViewMode = ModeEdit } }) stARestored
             (stOpenedNarrow, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] stNarrowIdle
             wsOpenedNarrow <- expectWorkspace stOpenedNarrow
-            wsOpenedNarrow.editorViewMode `shouldBe` ModeEdit
-            wsOpenedNarrow.splitFallbackSuppressed `shouldBe` True
-            Map.lookup docA.id wsOpenedNarrow.docViewModes `shouldBe` Just ModeSplit
+            wsOpenedNarrow.editor.editorViewMode `shouldBe` ModeEdit
+            wsOpenedNarrow.editor.splitFallbackSuppressed `shouldBe` True
+            Map.lookup docA.id wsOpenedNarrow.cache.docViewModes `shouldBe` Just ModeSplit
 
         it "toggles device-local rememberDocViewMode in advanced display settings UI without mutating stored records or server prefs sync" $ do
             sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -2708,8 +2739,8 @@ spec = do
                 st0 :: ClientState
                 st0 = withWs
                     (\ ws -> ws
-                        { activeModal  = Just (ModalSettings SettingsTabDisplay)
-                        , docViewModes = Map.singleton docA.id ModeSplit
+                        { cache = ws.cache { docViewModes = Map.singleton docA.id ModeSplit }
+                        , ui    = ws.ui { activeModal = Just (ModalSettings SettingsTabDisplay) }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
 
@@ -2724,23 +2755,23 @@ spec = do
             -- Turning OFF saves DisplaySettings locally without marking server prefs dirty
             (stOff, _) <- runActionQueue env [DisplayAct (SetRememberDocViewMode False)] st0
             stOff.device.displaySettings.device.rememberDocViewMode `shouldBe` False
-            wsField (.prefsSync.prefsDirty) stOff `shouldBe` Just False
+            wsField (.account.prefsSync.prefsDirty) stOff `shouldBe` Just False
             savedDs <- readIORef savedDsRef
             map (\ ds -> ds.device.rememberDocViewMode) savedDs `shouldBe` [False]
 
             -- While OFF, opening Doc A opens in ModeEdit, and manual switches do NOT overwrite stored ModeSplit
             (stOffOpened, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] stOff
-            wsField (.editorViewMode) stOffOpened `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) stOffOpened `shouldBe` Just ModeEdit
             (stOffSwitched, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModePreview)] stOffOpened
             wsOffSwitched <- expectWorkspace stOffSwitched
-            wsOffSwitched.editorViewMode `shouldBe` ModePreview
-            Map.lookup docA.id wsOffSwitched.docViewModes `shouldBe` Just ModeSplit
+            wsOffSwitched.editor.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id wsOffSwitched.cache.docViewModes `shouldBe` Just ModeSplit
             readIORef savedVmRef `shouldReturn` []
 
             -- Turning ON again and reopening Doc A (after leaving Doc A) restores the preserved ModeSplit
             (stBackOn, _) <- runActionQueue env [DisplayAct (SetRememberDocViewMode True)] stOffSwitched
-            (stRestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] (withWs (\ ws -> ws { activeEditor = Nothing }) stBackOn)
-            wsField (.editorViewMode) stRestored `shouldBe` Just ModeSplit
+            (stRestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docA.id)] (withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) stBackOn)
+            wsField (.editor.editorViewMode) stRestored `shouldBe` Just ModeSplit
 
         it "waits for DocViewModesLoaded at bootstrap, applies delayed loads to untouched open docs, and protects already-touched docs" $ do
             sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -2761,10 +2792,12 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { offlineStoreLoading    = True
-                            , draftsLoading          = True
-                            , cursorPositionsLoading = True
-                            , docViewModesLoading    = True
+                            { drafts  = ws.drafts { draftsLoading = True }
+                            , cache   = ws.cache
+                                { offlineStoreLoading = True
+                                , docViewModesLoading = True
+                                }
+                            , cursorState = ws.cursorState { cursorPositionsLoading = True }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
 
@@ -2776,26 +2809,28 @@ spec = do
                 ]
                 bootState
             selectedDocumentMaybe stStillWaiting `shouldBe` Nothing
-            wsField (.docViewModesLoading) stStillWaiting `shouldBe` Just True
+            wsField (.cache.docViewModesLoading) stStillWaiting `shouldBe` Just True
 
             -- Once DocViewModesLoaded arrives, deep-link doc opens immediately in remembered ModePreview
             (stBootOpened, _) <- runActionQueue baseEnv
                 [ OfflineSyncAct (DocViewModesLoaded (mkSessionSeq 1) sessionAlice.user.id (Right [savedVm])) ]
                 stStillWaiting
             wsBootOpened <- expectWorkspace stBootOpened
-            wsBootOpened.docViewModesLoading `shouldBe` False
+            wsBootOpened.cache.docViewModesLoading `shouldBe` False
             selectedDocId stBootOpened `shouldBe` Just docA.id
-            wsBootOpened.editorViewMode `shouldBe` ModePreview
-            wsBootOpened.previewCache.hasCachedPreview `shouldBe` True
+            wsBootOpened.editor.editorViewMode `shouldBe` ModePreview
+            wsBootOpened.editor.previewCache.hasCachedPreview `shouldBe` True
 
             -- Delayed DocViewModesLoaded after manual open applies to untouched doc (retaining preview search with replace hidden)
             let stManualOpen :: ClientState
                 stManualOpen = withWs
                     (\ ws -> ws
-                        { docViewModesLoading = True
-                        , activeEditor        = Just (mkCleanActiveEditor docA)
-                        , editorViewMode      = ModeEdit
-                        , searchPanel         = setSearchPanelOpen True emptySearchPanelState
+                        { editor = ws.editor
+                            { activeEditor   = Just (mkCleanActiveEditor docA)
+                            , editorViewMode = ModeEdit
+                            , searchPanel    = setSearchPanelOpen True emptySearchPanelState
+                            }
+                        , cache  = ws.cache { docViewModesLoading = True }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             writeIORef cmdRef []
@@ -2803,27 +2838,29 @@ spec = do
                 [ OfflineSyncAct (DocViewModesLoaded (mkSessionSeq 1) sessionAlice.user.id (Right [savedVm])) ]
                 stManualOpen
             wsDelayedApplied <- expectWorkspace stDelayedApplied
-            wsDelayedApplied.editorViewMode `shouldBe` ModePreview
-            wsDelayedApplied.searchPanel.isOpen `shouldBe` True
-            wsDelayedApplied.searchPanel.showReplace `shouldBe` False
-            wsDelayedApplied.previewCache.hasCachedPreview `shouldBe` True
+            wsDelayedApplied.editor.editorViewMode `shouldBe` ModePreview
+            wsDelayedApplied.editor.searchPanel.isOpen `shouldBe` True
+            wsDelayedApplied.editor.searchPanel.showReplace `shouldBe` False
+            wsDelayedApplied.editor.previewCache.hasCachedPreview `shouldBe` True
             readIORef cmdRef `shouldReturn` [CmdClearSearch]
 
             -- If user already switched mode manually before DocViewModesLoaded arrives, delayed load must NOT overwrite
             let stManualTouched :: ClientState
                 stManualTouched = withWs
                     (\ ws -> ws
-                        { editorViewMode        = ModeSplit
-                        , docViewModes          = Map.singleton docA.id ModeSplit
-                        , viewModeTouchedDocIds = Set.singleton docA.id
+                        { editor = ws.editor { editorViewMode = ModeSplit }
+                        , cache  = ws.cache
+                            { docViewModes          = Map.singleton docA.id ModeSplit
+                            , viewModeTouchedDocIds = Set.singleton docA.id
+                            }
                         })
                     stManualOpen
             (stProtected, _) <- runActionQueue baseEnv
                 [ OfflineSyncAct (DocViewModesLoaded (mkSessionSeq 1) sessionAlice.user.id (Right [savedVm])) ]
                 stManualTouched
             wsProtected <- expectWorkspace stProtected
-            wsProtected.editorViewMode `shouldBe` ModeSplit
-            Map.lookup docA.id wsProtected.docViewModes `shouldBe` Just ModeSplit
+            wsProtected.editor.editorViewMode `shouldBe` ModeSplit
+            Map.lookup docA.id wsProtected.cache.docViewModes `shouldBe` Just ModeSplit
 
         it "handles local-* ID promotion rename, soft-delete retention, permanent-delete cleanup, multi-tab sync, and logout reset" $ do
             sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
@@ -2869,9 +2906,11 @@ spec = do
                     (\ d -> d { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { rememberDocViewMode = False }) defaultDisplaySettings })
                     $ withWs
                         (\ ws -> ws
-                            { activeEditor   = Just (mkCleanActiveEditor localDoc)
-                            , editorViewMode = ModeSplit
-                            , docViewModes   = Map.fromList [(localId, ModeSplit), (trashedDoc.id, ModePreview)]
+                            { editor = ws.editor
+                                { activeEditor   = Just (mkCleanActiveEditor localDoc)
+                                , editorViewMode = ModeSplit
+                                }
+                            , cache  = ws.cache { docViewModes = Map.fromList [(localId, ModeSplit), (trashedDoc.id, ModePreview)] }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
 
@@ -2880,8 +2919,8 @@ spec = do
                 [ DocumentsAct (DocumentSaved (mkSessionSeq 1) localId (Right promotedDoc)) ]
                 stLocal
             wsPromoted <- expectWorkspace stPromoted
-            Map.lookup localId wsPromoted.docViewModes `shouldBe` Nothing
-            Map.lookup promotedDoc.id wsPromoted.docViewModes `shouldBe` Just ModeSplit
+            Map.lookup localId wsPromoted.cache.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id wsPromoted.cache.docViewModes `shouldBe` Just ModeSplit
             readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
 
             -- 2. Soft-deleted (trashed) Markdown document retains and restores its remembered ModePreview when enabled
@@ -2890,21 +2929,21 @@ spec = do
                     (\ d -> d { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { rememberDocViewMode = True }) defaultDisplaySettings })
                     stPromoted
             (stTrashedOpened, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument trashedDoc.id)] stForTrash
-            wsField (.editorViewMode) stTrashedOpened `shouldBe` Just ModePreview
+            wsField (.editor.editorViewMode) stTrashedOpened `shouldBe` Just ModePreview
 
             -- 3. Multi-tab TabDocViewModeUpdated updates map without forcing current tab's active editorViewMode
             (stAfterTabEv, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocViewModeUpdated sessionAlice.user.id trashedDoc.id ModeEdit)) ]
                 stTrashedOpened
             wsAfterTabEv <- expectWorkspace stAfterTabEv
-            wsAfterTabEv.editorViewMode `shouldBe` ModePreview
-            Map.lookup trashedDoc.id wsAfterTabEv.docViewModes `shouldBe` Just ModeEdit
+            wsAfterTabEv.editor.editorViewMode `shouldBe` ModePreview
+            Map.lookup trashedDoc.id wsAfterTabEv.cache.docViewModes `shouldBe` Just ModeEdit
 
             -- 4. Permanent delete cleans up state map & calls deleteDocViewMode
             (stAfterPermDel, _) <- runActionQueue env
                 [ DocumentsAct (DocumentPermanentlyDeleted (mkSessionSeq 1) promotedDoc.id (Right ())) ]
                 stAfterTabEv
-            wsField (Map.lookup promotedDoc.id . (.docViewModes)) stAfterPermDel `shouldBe` Just Nothing
+            wsField (Map.lookup promotedDoc.id . (.cache.docViewModes)) stAfterPermDel `shouldBe` Just Nothing
             readIORef deletesRef `shouldReturn` [(sessionAlice.user.id, promotedDoc.id)]
 
             -- 5. Logout drops WorkspaceState (including docViewModes), invokes clearUserOfflineData, and preserves device-local rememberDocViewMode
@@ -3004,10 +3043,12 @@ spec = do
                 stBootRoute = withDev (\ d -> d { routing = d.routing { initialRoutePending = True } })
                     $ withWs
                         (\ ws -> ws
-                            { offlineStoreLoading    = False
-                            , draftsLoading          = False
-                            , cursorPositionsLoading = False
-                            , docViewModesLoading    = True
+                            { drafts  = ws.drafts { draftsLoading = False }
+                            , cache   = ws.cache
+                                { offlineStoreLoading = False
+                                , docViewModesLoading = True
+                                }
+                            , cursorState = ws.cursorState { cursorPositionsLoading = False }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (stAfterRoute, _) <- runActionQueue env [LifecycleAct (InitialRouteLoaded ("/documents/" <> toText docA.id))] stBootRoute
@@ -3015,7 +3056,7 @@ spec = do
             stAfterRoute.device.routing.pendingDeepLinkDocId `shouldBe` Just docA.id
             (stAfterVmBoot, _) <- runActionQueue env [OfflineSyncAct (DocViewModesLoaded (mkSessionSeq 1) sessionAlice.user.id (Right [savedVmA]))] stAfterRoute
             selectedDocId stAfterVmBoot `shouldBe` Just docA.id
-            wsField (.editorViewMode) stAfterVmBoot `shouldBe` Just ModePreview
+            wsField (.editor.editorViewMode) stAfterVmBoot `shouldBe` Just ModePreview
 
             -- 2. Critical #2: Offline sync (NetworkOnline / TriggerSyncQueue) must wait for docViewModesLoading=False,
             --    then promote local-* -> server id and migrate docViewModes & viewModeTouchedDocIds cleanly
@@ -3029,26 +3070,28 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { offlineStoreLoading    = False
-                            , draftsLoading          = False
-                            , cursorPositionsLoading = False
-                            , docViewModesLoading    = True
-                            , pendingSaves           = Map.singleton localId pendingLocal
-                            , cachedDocLru           = lruCacheSingleton localId (CachedDocument sessionAlice.user.id localDoc sampleUtcTime)
-                            , cachedDocSummaries     = Map.singleton localId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary localDoc) sampleUtcTime)
-                            , viewModeTouchedDocIds  = Set.singleton localId
+                            { drafts  = ws.drafts { draftsLoading = False }
+                            , cache   = ws.cache
+                                { offlineStoreLoading   = False
+                                , docViewModesLoading   = True
+                                , cachedDocLru          = lruCacheSingleton localId (CachedDocument sessionAlice.user.id localDoc sampleUtcTime)
+                                , cachedDocSummaries    = Map.singleton localId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary localDoc) sampleUtcTime)
+                                , viewModeTouchedDocIds = Set.singleton localId
+                                }
+                            , sync    = ws.sync { pendingSaves = Map.singleton localId pendingLocal }
+                            , cursorState = ws.cursorState { cursorPositionsLoading = False }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (stBlockedSync, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline), OfflineSyncAct TriggerSyncQueue] stPendingBoot
-            wsField (.syncingDocId) stBlockedSync `shouldBe` Just Nothing
+            wsField (.sync.syncingDocId) stBlockedSync `shouldBe` Just Nothing
             reqsWhileWaiting <- readIORef httpReqsRef
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) reqsWhileWaiting `shouldBe` False
 
             (stAfterSyncVm, _) <- runActionQueue env [OfflineSyncAct (DocViewModesLoaded (mkSessionSeq 1) sessionAlice.user.id (Right [savedVmLocal]))] stBlockedSync
             wsAfterSyncVm <- expectWorkspace stAfterSyncVm
-            Map.lookup localId wsAfterSyncVm.docViewModes `shouldBe` Nothing
-            Map.lookup promotedDoc.id wsAfterSyncVm.docViewModes `shouldBe` Just ModeSplit
-            Set.member promotedDoc.id wsAfterSyncVm.viewModeTouchedDocIds `shouldBe` True
+            Map.lookup localId wsAfterSyncVm.cache.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id wsAfterSyncVm.cache.docViewModes `shouldBe` Just ModeSplit
+            Set.member promotedDoc.id wsAfterSyncVm.cache.viewModeTouchedDocIds `shouldBe` True
             readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
 
             -- 3. TabDocSaved promotion also renames docViewModes & viewModeTouchedDocIds
@@ -3056,17 +3099,19 @@ spec = do
             let stTabPromote :: ClientState
                 stTabPromote = withWs
                     (\ ws -> ws
-                        { docViewModes          = Map.singleton localId ModePreview
-                        , viewModeTouchedDocIds = Set.singleton localId
+                        { cache = ws.cache
+                            { docViewModes          = Map.singleton localId ModePreview
+                            , viewModeTouchedDocIds = Set.singleton localId
+                            }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             (stAfterTabPromote, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocSaved sessionAlice.user.id (Just localId) promotedDoc.id initialRevisionNumber)) ]
                 stTabPromote
             wsAfterTabPromote <- expectWorkspace stAfterTabPromote
-            Map.lookup localId wsAfterTabPromote.docViewModes `shouldBe` Nothing
-            Map.lookup promotedDoc.id wsAfterTabPromote.docViewModes `shouldBe` Just ModePreview
-            Set.member promotedDoc.id wsAfterTabPromote.viewModeTouchedDocIds `shouldBe` True
+            Map.lookup localId wsAfterTabPromote.cache.docViewModes `shouldBe` Nothing
+            Map.lookup promotedDoc.id wsAfterTabPromote.cache.docViewModes `shouldBe` Just ModePreview
+            Set.member promotedDoc.id wsAfterTabPromote.cache.viewModeTouchedDocIds `shouldBe` True
             readIORef renamesRef `shouldReturn` [(sessionAlice.user.id, localId, promotedDoc.id)]
 
             -- 4. Major #2: ApplyConflictLocalCopy from another doc never leaks ModePreview or splitFallbackSuppressed;
@@ -3074,34 +3119,40 @@ spec = do
             let stConflictFromOther :: ClientState
                 stConflictFromOther = withWs
                     (\ ws -> ws
-                        { activeEditor            = Just (mkCleanActiveEditor docA)
-                        , editorViewMode          = ModePreview
-                        , splitFallbackSuppressed = True
-                        , syncConflicts           = Map.singleton docB.id conflictB
-                        , cachedDocLru            = lruCacheSingleton docB.id (CachedDocument sessionAlice.user.id docB sampleUtcTime)
+                        { editor = ws.editor
+                            { activeEditor            = Just (mkCleanActiveEditor docA)
+                            , editorViewMode          = ModePreview
+                            , splitFallbackSuppressed = True
+                            }
+                        , cache  = ws.cache
+                            { cachedDocLru = lruCacheSingleton docB.id (CachedDocument sessionAlice.user.id docB sampleUtcTime)
+                            }
+                        , sync   = ws.sync { syncConflicts = Map.singleton docB.id conflictB }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             (stAppliedConflict, _) <- runActionQueue env [OfflineSyncAct (ApplyConflictLocalCopy docB.id)] stConflictFromOther
             selectedDocId stAppliedConflict `shouldBe` Just docB.id
             wsAppliedConflict <- expectWorkspace stAppliedConflict
-            wsAppliedConflict.editorViewMode `shouldBe` ModeEdit
-            wsAppliedConflict.splitFallbackSuppressed `shouldBe` False
+            wsAppliedConflict.editor.editorViewMode `shouldBe` ModeEdit
+            wsAppliedConflict.editor.splitFallbackSuppressed `shouldBe` False
 
             let stMergeFresh :: ClientState
                 stMergeFresh = withWs
                     (\ ws -> ws
-                        { activeEditor = Nothing
-                        , docViewModes = Map.singleton docB.id ModePreview
-                        , searchPanel  = setSearchPanelOpen True emptySearchPanelState
+                        { editor = ws.editor
+                            { activeEditor = Nothing
+                            , searchPanel  = setSearchPanelOpen True emptySearchPanelState
+                            }
+                        , cache  = ws.cache { docViewModes = Map.singleton docB.id ModePreview }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             writeIORef cmdRef []
             (stMergeOpened, _) <- runActionQueue env [DraftCenterMergeAct (ConflictMergeSaved (mkSessionSeq 1) docB.id (Right docB))] stMergeFresh
             selectedDocId stMergeOpened `shouldBe` Just docB.id
             wsMergeOpened <- expectWorkspace stMergeOpened
-            wsMergeOpened.editorViewMode `shouldBe` ModePreview
-            wsMergeOpened.searchPanel.isOpen `shouldBe` True
-            wsMergeOpened.searchPanel.showReplace `shouldBe` False
+            wsMergeOpened.editor.editorViewMode `shouldBe` ModePreview
+            wsMergeOpened.editor.searchPanel.isOpen `shouldBe` True
+            wsMergeOpened.editor.searchPanel.showReplace `shouldBe` False
             cmdsMerge <- readIORef cmdRef
             cmdsMerge `shouldContain` [CmdClearSearch]
 
@@ -3110,14 +3161,16 @@ spec = do
             let stVertBase :: ClientState
                 stVertBase = withWs
                     (\ ws -> ws
-                        { activeEditor   = Just (mkCleanActiveEditor docA)
-                        , editorViewMode = ModeEdit
+                        { editor = ws.editor
+                            { activeEditor   = Just (mkCleanActiveEditor docA)
+                            , editorViewMode = ModeEdit
+                            }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             (stVertAfter, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdToggleVerticalPreview)] stVertBase
             wsVertAfter <- expectWorkspace stVertAfter
-            wsVertAfter.editorViewMode `shouldBe` ModePreview
-            Map.lookup docA.id wsVertAfter.docViewModes `shouldBe` Just ModePreview
+            wsVertAfter.editor.editorViewMode `shouldBe` ModePreview
+            Map.lookup docA.id wsVertAfter.cache.docViewModes `shouldBe` Just ModePreview
             savedVert <- readIORef savedVmRef
             map (\ r -> (r.docId, r.viewMode)) savedVert `shouldBe` [(docA.id, ModePreview)]
 
@@ -3126,34 +3179,40 @@ spec = do
             let stCleanupBase :: ClientState
                 stCleanupBase = withWs
                     (\ ws -> ws
-                        { bulkTrash = ws.bulkTrash
-                            { isBulkTrashMutating = True
-                            , bulkTrashSeq        = mkReqSeq 5
-                            }
-                        , activeBatchJob     = Just (JobBulkTrash (BulkTrashJobState (mkReqSeq 5) True 1 1 [] [] 0))
-                        , docViewModes       = Map.fromList
+                        { cache    = ws.cache
+                            { docViewModes       = Map.fromList
                             [ (docA.id, ModeSplit)
                             , (docB.id, ModePreview)
                             , (localDiscardId, ModeSplit)
                             ]
-                        , pendingSaves       = Map.singleton localDiscardId (mkPending localDiscardId True localDoc.title localDoc.body)
-                        , cachedDocSummaries = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
+                            , cachedDocSummaries = Map.singleton localDiscardId (CachedDocumentSummary sessionAlice.user.id (toDocumentSummary (mkLocalDoc localDiscardId)) sampleUtcTime)
+                            }
+                        , sync     = ws.sync
+                            { pendingSaves = Map.singleton localDiscardId (mkPending localDiscardId True localDoc.title localDoc.body)
+                            }
+                        , transfer = ws.transfer
+                            { bulkTrash      = ws.transfer.bulkTrash
+                            { isBulkTrashMutating = True
+                            , bulkTrashSeq        = mkReqSeq 5
+                            }
+                            , activeBatchJob = Just (JobBulkTrash (BulkTrashJobState (mkReqSeq 5) True 1 1 [] [] 0))
+                            }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             (stAfterBulk, _) <- runActionQueue env
                 [ DocumentsAct (BulkTrashStepCompleted (mkSessionSeq 1) (mkReqSeq 5) (Right (DocumentBatchResponse [docA.id] []))) ]
                 stCleanupBase
-            wsField (Map.lookup docA.id . (.docViewModes)) stAfterBulk `shouldBe` Just Nothing
+            wsField (Map.lookup docA.id . (.cache.docViewModes)) stAfterBulk `shouldBe` Just Nothing
 
             -- Soft delete via TabDocDeleted preserves docB; permanent delete removes docB
             (stAfterTabSoft, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id (TabSoftDelete (Just sampleLaterUtcTime)))) ]
                 stAfterBulk
-            wsField (Map.lookup docB.id . (.docViewModes)) stAfterTabSoft `shouldBe` Just (Just ModePreview)
+            wsField (Map.lookup docB.id . (.cache.docViewModes)) stAfterTabSoft `shouldBe` Just (Just ModePreview)
             (stAfterTabPerm, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted sessionAlice.user.id docB.id TabPermanentDelete)) ]
                 stAfterTabSoft
-            wsField (Map.lookup docB.id . (.docViewModes)) stAfterTabPerm `shouldBe` Just Nothing
+            wsField (Map.lookup docB.id . (.cache.docViewModes)) stAfterTabPerm `shouldBe` Just Nothing
 
             -- Local unsynced discard removes localDiscardId
             (stAfterDiscard, _) <- runActionQueue env
@@ -3161,7 +3220,7 @@ spec = do
                 , DocumentsAct (ConfirmSoftDeleteDocument localDiscardId)
                 ]
                 stAfterTabPerm
-            wsField (Map.lookup localDiscardId . (.docViewModes)) stAfterDiscard `shouldBe` Just Nothing
+            wsField (Map.lookup localDiscardId . (.cache.docViewModes)) stAfterDiscard `shouldBe` Just Nothing
             dels <- readIORef deletesRef
             dels `shouldContain` [(sessionAlice.user.id, docA.id)]
             dels `shouldContain` [(sessionAlice.user.id, docB.id)]
@@ -3174,8 +3233,8 @@ spec = do
                     (\ d -> d { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { rememberDocViewMode = False }) defaultDisplaySettings })
                     $ withWs
                         (\ ws -> ws
-                            { openingDocumentId = Just docA.id
-                            , docViewModes      = Map.singleton docA.id ModeSplit
+                            { editor = ws.editor { openingDocumentId = Just docA.id }
+                            , cache  = ws.cache { docViewModes = Map.singleton docA.id ModeSplit }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (st401After, _) <- runActionQueue env
@@ -3254,7 +3313,7 @@ spec = do
             let stSingle :: ClientState
                 stSingle = mapActiveEditor (\ ed -> ed { editorStats = emptyEditorStats { selectionCount = 1 } })
                     $ withEditorDoc docBase
-                    $ withWs (\ ws -> ws { activeMenu = Just MenuEditorToolbar }) (mkAuthenticatedStateFor sessionAlice)
+                    $ withWs (\ ws -> ws { ui = ws.ui { activeMenu = Just MenuEditorToolbar } }) (mkAuthenticatedStateFor sessionAlice)
                 stMulti :: ClientState
                 stMulti = mapActiveEditor (\ ed -> ed { editorStats = emptyEditorStats { selectionCount = 3, selectedCodePoints = 6 } }) stSingle
                 htmlSingle :: Text
@@ -3283,21 +3342,23 @@ spec = do
                     $ withDev (\ d -> d { editorSyncVersion = 1 })
                     $ withWs
                         (\ ws -> ws
-                            { activeEditor   = Just (mkCleanActiveEditor docBase)
-                            , editorViewMode = ModeSplit
-                            , previewCache   = ws.previewCache
+                            { editor = ws.editor
+                                { activeEditor   = Just (mkCleanActiveEditor docBase)
+                                , editorViewMode = ModeSplit
+                                , previewCache   = ws.editor.previewCache
                                 { previewRenderLimit = defaultPreviewRenderLimit
                                 , previewDebounceSeq = mkReqSeq 7
                                 }
-                            , activeMenu     = Just MenuEditorToolbar
+                                }
+                            , ui     = ws.ui { activeMenu = Just MenuEditorToolbar }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (stAfterSplitPrint, _) <- runActionQueue envWithPending [EditorAct PrintCurrentDocument] stSplitPending
             wsAfterSplitPrint <- expectWorkspace stAfterSplitPrint
-            wsAfterSplitPrint.previewCache.previewRenderLimit `shouldBe` maxBound
-            wsAfterSplitPrint.previewCache.previewDebounceSeq `shouldBe` mkReqSeq 8
+            wsAfterSplitPrint.editor.previewCache.previewRenderLimit `shouldBe` maxBound
+            wsAfterSplitPrint.editor.previewCache.previewDebounceSeq `shouldBe` mkReqSeq 8
             isMenuOpen MenuEditorToolbar stAfterSplitPrint `shouldBe` False
-            length wsAfterSplitPrint.previewCache.cachedPreviewBlocks `shouldBe` 300
+            length wsAfterSplitPrint.editor.previewCache.cachedPreviewBlocks `shouldBe` 300
             readIORef cmdRef `shouldReturn` [CmdPrintWindow]
 
             -- Short ModeEdit (lineCount <= 200) does not show long-edit warning
@@ -3306,8 +3367,10 @@ spec = do
                 stShortEdit = mapActiveEditor (\ ed -> ed { editorStats = emptyEditorStats { lineCount = 200 } })
                     $ withWs
                         (\ ws -> ws
-                            { activeEditor   = Just (mkCleanActiveEditor docLong)
-                            , editorViewMode = ModeEdit
+                            { editor = ws.editor
+                                { activeEditor   = Just (mkCleanActiveEditor docLong)
+                                , editorViewMode = ModeEdit
+                                }
                             })
                         (mkAuthenticatedStateFor sessionAlice)
             (stAfterShortEdit, _) <- runActionQueue env0 [EditorAct PrintCurrentDocument] stShortEdit
@@ -3333,8 +3396,10 @@ spec = do
                 stPlain :: ClientState
                 stPlain = withWs
                     (\ ws -> ws
-                        { activeEditor   = Just (mkCleanActiveEditor docPlain)
-                        , editorViewMode = ModeEdit
+                        { editor = ws.editor
+                            { activeEditor   = Just (mkCleanActiveEditor docPlain)
+                            , editorViewMode = ModeEdit
+                            }
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             _ <- runActionQueue env [EditorAct EditorIndentMore, EditorAct EditorIndentLess] stPlain
@@ -3382,7 +3447,7 @@ spec = do
             (sBackupErr, _) <- runActionQueue envOnline
                 [BackupZipAct (BackupJsonFilePicked authBase.device.authSessionSeq (FilePickError (ImportFileErrorWithName "oversized-backup.json" (ImportFileTooLarge 60000000 52428800))))]
                 authBase
-            wsField (.backupZip.parseError) sBackupErr
+            wsField (.transfer.backupZip.parseError) sBackupErr
                 `shouldBe` Just (Just ("oversized-backup.json: " <> jaMessages.backupZipUi.errBackupFileTooLarge))
 
         it "queries /api/tags?status=..., guards stale TagsLoaded by status, displays deletedAt and deleted_desc/asc sort in trash, and resets deleted sort when leaving trash" $ do
@@ -3423,17 +3488,17 @@ spec = do
             (sTrash, _) <- runActionQueue envTrash [DocumentsAct (RequestStatusFilter StatusTrashed)] authBase
             reqsTrash <- readIORef reqRef
             any (\ r -> r.url == "/api/tags?status=trashed") reqsTrash `shouldBe` True
-            wsField (.availableTags) sTrash `shouldBe` Just [tagTrash]
+            wsField (.organize.availableTags) sTrash `shouldBe` Just [tagTrash]
 
             -- Stale TagsLoaded for StatusActive must be ignored while on StatusTrashed
             (sAfterStaleTag, _) <- runUpdateStep envTrash
                 (DocumentsAct (TagsLoaded sTrash.device.authSessionSeq StatusActive (Right (mkSimpleTagListResponse [tagActive]))))
                 sTrash
-            wsField (.availableTags) sAfterStaleTag `shouldBe` Just [tagTrash]
+            wsField (.organize.availableTags) sAfterStaleTag `shouldBe` Just [tagTrash]
 
             -- Trash list renders deletedAt prefix and (with detail filters expanded) deleted_desc / deleted_asc sort options
             let sTrashExpanded :: ClientState
-                sTrashExpanded = withWs (\ ws -> ws { listFiltersExpandedOverride = Just True }) sTrash
+                sTrashExpanded = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just True } }) sTrash
                 htmlTrash :: Text
                 htmlTrash = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sTrashExpanded (viewClient jaMessages sTrashExpanded)))
             htmlTrash `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.docDeletedAtPrefix
@@ -3442,11 +3507,11 @@ spec = do
 
             -- Selecting SortDeletedDesc in Trash and switching back to StatusActive resets sortOrder to SortUpdatedDesc
             (sTrashSorted, _) <- runActionQueue envTrash [DocumentsAct (SelectSortOrder SortDeletedDesc)] sTrash
-            wsField (.filterState.sortOrder) sTrashSorted `shouldBe` Just SortDeletedDesc
+            wsField (.list.filterState.sortOrder) sTrashSorted `shouldBe` Just SortDeletedDesc
             (sBackActive, _) <- runActionQueue envTrash [DocumentsAct (RequestStatusFilter StatusActive)] sTrashSorted
             wsBackActive <- expectWorkspace sBackActive
-            wsBackActive.filterState.sortOrder `shouldBe` SortUpdatedDesc
-            wsBackActive.availableTags `shouldBe` [tagActive]
+            wsBackActive.list.filterState.sortOrder `shouldBe` SortUpdatedDesc
+            wsBackActive.organize.availableTags `shouldBe` [tagActive]
 
         it "prefers dynamic ExtensionResult.summary in formatExtensionSummary and falls back when Nothing or blank" $ do
             formatExtensionSummary jaMessages (Just (jaEnText "動的サマリ: 3 件" "Dynamic summary: 3 items"))
@@ -3507,8 +3572,8 @@ spec = do
             (sRecovered, _) <- runActionQueue envRecover [DocumentsAct SaveCurrentDocument] stEditing
             sRecovered.device.networkStatus `shouldBe` NetworkOnline
             wsRecovered <- expectWorkspace sRecovered
-            Map.null wsRecovered.pendingSaves `shouldBe` True
-            wsRecovered.syncRetryAttempt `shouldBe` 0
+            Map.null wsRecovered.sync.pendingSaves `shouldBe` True
+            wsRecovered.sync.syncRetryAttempt `shouldBe` 0
             readIORef delaysRef `shouldReturn` [2000, 4000]
             readIORef healthAttemptsRef `shouldReturn` 2
             readIORef putAttemptsRef `shouldReturn` 2
@@ -3570,11 +3635,11 @@ spec = do
                     }
                 stQueued429 :: ClientState
                 stQueued429 = withDev (\ d -> d { networkStatus = NetworkOnline })
-                    $ withWs (\ ws -> ws { pendingSaves = Map.singleton doc.id pending429 }) authBase
+                    $ withWs (\ ws -> ws { sync = ws.sync { pendingSaves = Map.singleton doc.id pending429 } }) authBase
             (sAfter429, _) <- runActionQueue env429 [OfflineSyncAct TriggerSyncQueue] stQueued429
             wsAfter429 <- expectWorkspace sAfter429
-            Map.null wsAfter429.pendingSaves `shouldBe` True
-            wsAfter429.syncRetryAttempt `shouldBe` 0
+            Map.null wsAfter429.sync.pendingSaves `shouldBe` True
+            wsAfter429.sync.syncRetryAttempt `shouldBe` 0
             readIORef rateAttemptsRef `shouldReturn` 3
             readIORef rateDelaysRef `shouldReturn` [2000, 4000]
 
@@ -3621,18 +3686,20 @@ spec = do
                 stTwoQueued = withDev (\ d -> d { networkStatus = NetworkOnline })
                     $ withWs
                         (\ ws -> ws
-                            { syncRetryAttempt = maxSyncRetryAttempts
-                            , pendingSaves     = Map.fromList [(doc.id, pending429), (docTwo.id, pendingDocTwo)]
+                            { sync = ws.sync
+                                { syncRetryAttempt = maxSyncRetryAttempts
+                                , pendingSaves     = Map.fromList [(doc.id, pending429), (docTwo.id, pendingDocTwo)]
+                                }
                             })
                         authBase
             -- Item 1 succeeds while item 2 fails with 429 twice -> item 1 success resets syncRetryAttempt so item 2 retries and succeeds!
             writeIORef doc1AttRef 5
             (sAfterTwo, _) <- runActionQueue envTwoBase
                 [OfflineSyncAct (SyncItemCompleted authBase.device.authSessionSeq doc.id (Right docRev2))]
-                (withWs (\ ws -> ws { syncingDocId = Just doc.id, syncingItem = Just pending429 }) stTwoQueued)
+                (withWs (\ ws -> ws { sync = ws.sync { syncingDocId = Just doc.id, syncingItem = Just pending429 } }) stTwoQueued)
             wsAfterTwo <- expectWorkspace sAfterTwo
-            Map.null wsAfterTwo.pendingSaves `shouldBe` True
-            wsAfterTwo.syncRetryAttempt `shouldBe` 0
+            Map.null wsAfterTwo.sync.pendingSaves `shouldBe` True
+            wsAfterTwo.sync.syncRetryAttempt `shouldBe` 0
             readIORef doc2AttRef `shouldReturn` 3
 
             -- Empty-queue SyncReconnectProbed (Right healthOk) resets syncRetryAttempt to 0
@@ -3640,16 +3707,18 @@ spec = do
                 stStuckRetryEmpty = withDev (\ d -> d { networkStatus = NetworkOffline })
                     $ withWs
                         (\ ws -> ws
-                            { syncRetryAttempt = maxSyncRetryAttempts
-                            , syncRetrySeq     = mkReqSeq 7
-                            , pendingSaves     = Map.empty
+                            { sync = ws.sync
+                                { syncRetryAttempt = maxSyncRetryAttempts
+                                , syncRetrySeq     = mkReqSeq 7
+                                , pendingSaves     = Map.empty
+                                }
                             })
                         authBase
             (sEmptyProbed, _) <- runUpdateStep envTwoBase
                 (OfflineSyncAct (SyncReconnectProbed authBase.device.authSessionSeq (mkReqSeq 7) maxSyncRetryAttempts (Right healthOk)))
                 stStuckRetryEmpty
             sEmptyProbed.device.networkStatus `shouldBe` NetworkOnline
-            wsField (.syncRetryAttempt) sEmptyProbed `shouldBe` Just 0
+            wsField (.sync.syncRetryAttempt) sEmptyProbed `shouldBe` Just 0
 
 
     describe "M63 Phase 3: Accessibility landmarks, skip link, roving tabindex, and ARIA wiring" $ do
@@ -3668,10 +3737,14 @@ spec = do
             let stWithDoc :: ClientState
                 stWithDoc = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary doc]
-                        , totalDocuments    = 1
-                        , activeEditor      = Just (mkCleanActiveEditor doc)
-                        , editorViewMode    = ModeSplit
+                        { list   = ws.list
+                            { documentSummaries = [toDocumentSummary doc]
+                            , totalDocuments    = 1
+                            }
+                        , editor = ws.editor
+                            { activeEditor   = Just (mkCleanActiveEditor doc)
+                            , editorViewMode = ModeSplit
+                            }
                         })
                     stAuth
 
@@ -3705,9 +3778,9 @@ spec = do
 
             -- Empty & loading document list states also render #tt-doc-list-panel tabpanel
             let htmlEmpty :: Text
-                htmlEmpty = renderHtml (withWs (\ ws -> ws { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = False }) stAuth)
+                htmlEmpty = renderHtml (withWs (\ ws -> ws { list = ws.list { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = False } }) stAuth)
                 htmlLoading :: Text
-                htmlLoading = renderHtml (withWs (\ ws -> ws { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = True }) stAuth)
+                htmlLoading = renderHtml (withWs (\ ws -> ws { list = ws.list { documentSummaries = [], totalDocuments = 0, isLoadingDocuments = True } }) stAuth)
             htmlEmpty `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
             htmlLoading `shouldSatisfy` Txt.isInfixOf "id=\"tt-doc-list-panel\" role=\"tabpanel\""
 
@@ -3756,8 +3829,9 @@ spec = do
                 stRev :: ClientState
                 stRev = withWs
                     (\ ws -> ws
-                        { activeEditor    = Just (mkCleanActiveEditor doc)
-                        , revisionHistory = emptyRevisionHistoryState
+                        { editor = ws.editor { activeEditor = Just (mkCleanActiveEditor doc) }
+                        , tools  = ws.tools
+                            { revisionHistory = emptyRevisionHistoryState
                             { isOpen           = True
                             , documentId       = Just doc.id
                             , revisions        = [toRevisionSummary revDetail]
@@ -3765,6 +3839,7 @@ spec = do
                             , selectedRevision = Just doc.revision
                             , revisionDetail   = Just revDetail
                             , activeTab        = RevTabDiff
+                            }
                             }
                         })
                     stAuth
@@ -3775,9 +3850,11 @@ spec = do
                 stPal :: ClientState
                 stPal = withWs
                     (\ ws -> ws
-                        { activeModal  = Just ModalCommandPalette
-                        , quickPalette = ws.quickPalette
+                        { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                        , tools = ws.tools
+                            { quickPalette = ws.tools.quickPalette
                             { paletteMode = PaletteModeCommands
+                            }
                             }
                         })
                     stAuth
@@ -3788,16 +3865,18 @@ spec = do
                 stTreeVisible :: ClientState
                 stTreeVisible = withWs
                     (\ ws -> ws
-                        { folderCountsResponse        = folderResp
-                        , filterState                 = defaultFilterState { folderSelection = FolderSelectPath fpSub }
-                        , listFiltersExpandedOverride = Just True
+                        { list     = ws.list { filterState = defaultFilterState { folderSelection = FolderSelectPath fpSub } }
+                        , organize = ws.organize
+                            { folderCountsResponse        = folderResp
+                            , listFiltersExpandedOverride = Just True
+                            }
                         })
                     stAuth
                 htmlTreeVisible :: Text
                 htmlTreeVisible = renderHtml stTreeVisible
 
                 stTreeCollapsed :: ClientState
-                stTreeCollapsed = withWs (\ ws -> ws { collapsedFolders = Set.singleton fpWork }) stTreeVisible
+                stTreeCollapsed = withWs (\ ws -> ws { organize = ws.organize { collapsedFolders = Set.singleton fpWork } }) stTreeVisible
                 htmlTreeCollapsed :: Text
                 htmlTreeCollapsed = renderHtml stTreeCollapsed
 
@@ -3881,29 +3960,33 @@ spec = do
             let stOpen :: ClientState
                 stOpen = withWs
                     (\ ws -> ws
-                        { editorViewMode = ModeEdit
-                        , inspectorTab   = Just InspectorOutline
-                        , writingStats   = ws.writingStats
+                        { editor = ws.editor
+                            { editorViewMode = ModeEdit
+                            , writingStats   = ws.editor.writingStats
                             { writingGoals   = Map.singleton doc.id 100
                             , goalInputError = Nothing
                             }
+                            }
+                        , ui     = ws.ui { inspectorTab = Just InspectorOutline }
                         })
                     (applyDocumentCreated jaMessages (Right doc) authBase)
                 stSynced0 :: ClientState
                 stSynced0 = withWs
                     (\ ws -> ws
-                        { previewCache = ws.previewCache
+                        { editor = ws.editor
+                            { previewCache = ws.editor.previewCache
                             { hasCachedPreview    = False
                             , cachedPreviewBlocks = []
                             }
-                        , outline = ws.outline
+                            , outline      = ws.editor.outline
                             { hasCachedOutline     = True
                             , cachedOutlineSource  = toText doc.body
                             , cachedOutlineEntries = map (`OutlineEntry` 0) (extractOutlineHeadingsFast (toText doc.body))
                             }
-                        , writingStats = ws.writingStats
+                            , writingStats = ws.editor.writingStats
                             { cachedWritingStatsSource = toText doc.body
                             , cachedWritingStats       = computeWritingStats (toText doc.body)
+                            }
                             }
                         })
                     stOpen
@@ -3916,32 +3999,32 @@ spec = do
             --    must NOT synchronously recompute outline or writing stats, and must emit both Flush actions.
             (stAfterStep, emitted) <- runUpdateStep env evt stSynced0
             wsAfterStep <- expectWorkspace stAfterStep
-            wsAfterStep.previewCache.hasCachedPreview `shouldBe` False
-            wsAfterStep.outline.cachedOutlineSource `shouldBe` toText doc.body
-            wsAfterStep.writingStats.cachedWritingStatsSource `shouldBe` toText doc.body
-            emitted `shouldContain` [EditorAct (FlushSplitPreview wsAfterStep.previewCache.previewDebounceSeq)]
-            emitted `shouldContain` [EditorAct (FlushWritingStats wsAfterStep.writingStats.writingStatsDebounceSeq)]
+            wsAfterStep.editor.previewCache.hasCachedPreview `shouldBe` False
+            wsAfterStep.editor.outline.cachedOutlineSource `shouldBe` toText doc.body
+            wsAfterStep.editor.writingStats.cachedWritingStatsSource `shouldBe` toText doc.body
+            emitted `shouldContain` [EditorAct (FlushSplitPreview wsAfterStep.editor.previewCache.previewDebounceSeq)]
+            emitted `shouldContain` [EditorAct (FlushWritingStats wsAfterStep.editor.writingStats.writingStatsDebounceSeq)]
 
             -- 2. Stale sequence numbers are ignored
-            (stAfterStale, _) <- runUpdateStep env (EditorAct (FlushSplitPreview (mkReqSeq (wsAfterStep.previewCache.previewDebounceSeq.unWrap - 1)))) stAfterStep
-            wsField (.outline.cachedOutlineSource) stAfterStale `shouldBe` Just (toText doc.body)
-            (stAfterStaleStats, _) <- runUpdateStep env (EditorAct (FlushWritingStats (mkReqSeq (wsAfterStep.writingStats.writingStatsDebounceSeq.unWrap - 1)))) stAfterStale
-            wsField (.writingStats.cachedWritingStatsSource) stAfterStaleStats `shouldBe` Just (toText doc.body)
+            (stAfterStale, _) <- runUpdateStep env (EditorAct (FlushSplitPreview (mkReqSeq (wsAfterStep.editor.previewCache.previewDebounceSeq.unWrap - 1)))) stAfterStep
+            wsField (.editor.outline.cachedOutlineSource) stAfterStale `shouldBe` Just (toText doc.body)
+            (stAfterStaleStats, _) <- runUpdateStep env (EditorAct (FlushWritingStats (mkReqSeq (wsAfterStep.editor.writingStats.writingStatsDebounceSeq.unWrap - 1)))) stAfterStale
+            wsField (.editor.writingStats.cachedWritingStatsSource) stAfterStaleStats `shouldBe` Just (toText doc.body)
 
             -- 3. Matching FlushSplitPreview updates outline via fast scanner without populating preview AST
-            (stFlushedOutline, _) <- runUpdateStep env (EditorAct (FlushSplitPreview wsAfterStep.previewCache.previewDebounceSeq)) stAfterStep
+            (stFlushedOutline, _) <- runUpdateStep env (EditorAct (FlushSplitPreview wsAfterStep.editor.previewCache.previewDebounceSeq)) stAfterStep
             wsFlushedOutline <- expectWorkspace stFlushedOutline
-            wsFlushedOutline.previewCache.hasCachedPreview `shouldBe` False
-            wsFlushedOutline.previewCache.cachedPreviewBlocks `shouldBe` []
-            wsFlushedOutline.outline.hasCachedOutline `shouldBe` True
-            wsFlushedOutline.outline.cachedOutlineSource `shouldBe` newBody
-            map (.heading) wsFlushedOutline.outline.cachedOutlineEntries `shouldBe` extractOutlineHeadingsFast newBody
+            wsFlushedOutline.editor.previewCache.hasCachedPreview `shouldBe` False
+            wsFlushedOutline.editor.previewCache.cachedPreviewBlocks `shouldBe` []
+            wsFlushedOutline.editor.outline.hasCachedOutline `shouldBe` True
+            wsFlushedOutline.editor.outline.cachedOutlineSource `shouldBe` newBody
+            map (.heading) wsFlushedOutline.editor.outline.cachedOutlineEntries `shouldBe` extractOutlineHeadingsFast newBody
 
             -- 4. Matching FlushWritingStats updates cachedWritingStats
-            (stFlushedStats, _) <- runUpdateStep env (EditorAct (FlushWritingStats wsAfterStep.writingStats.writingStatsDebounceSeq)) stFlushedOutline
+            (stFlushedStats, _) <- runUpdateStep env (EditorAct (FlushWritingStats wsAfterStep.editor.writingStats.writingStatsDebounceSeq)) stFlushedOutline
             wsFlushedStats <- expectWorkspace stFlushedStats
-            wsFlushedStats.writingStats.cachedWritingStatsSource `shouldBe` newBody
-            wsFlushedStats.writingStats.cachedWritingStats `shouldBe` computeWritingStats newBody
+            wsFlushedStats.editor.writingStats.cachedWritingStatsSource `shouldBe` newBody
+            wsFlushedStats.editor.writingStats.cachedWritingStats `shouldBe` computeWritingStats newBody
 
             -- 5. Opening stats popover before debounce fires computes stats synchronously
             let body2 :: Text
@@ -3949,12 +4032,12 @@ spec = do
                 evt2 :: ClientAction
                 evt2 = EditorAct (EditorEventReceived (EvtBodyChanged body2 (computeTextStats body2) (Just (toText doc.id)) (Just stFlushedStats.device.editorSyncVersion)))
             (stPending2, _) <- runUpdateStep env evt2 stFlushedStats
-            wsField (.writingStats.cachedWritingStatsSource) stPending2 `shouldBe` Just newBody
+            wsField (.editor.writingStats.cachedWritingStatsSource) stPending2 `shouldBe` Just newBody
             (stOpenedPopover, _) <- runUpdateStep env (EditorAct ToggleStatsPopover) stPending2
             isStatsPopoverOpen stOpenedPopover `shouldBe` True
             wsOpenedPopover <- expectWorkspace stOpenedPopover
-            wsOpenedPopover.writingStats.cachedWritingStatsSource `shouldBe` body2
-            wsOpenedPopover.writingStats.cachedWritingStats `shouldBe` computeWritingStats body2
+            wsOpenedPopover.editor.writingStats.cachedWritingStatsSource `shouldBe` body2
+            wsOpenedPopover.editor.writingStats.cachedWritingStats `shouldBe` computeWritingStats body2
 
 
     describe "M70 Phase 1: Mobile List One-Handed Bottom Dock, Structured Overflow, Advanced Sheet, Keyboard Quick Actions & Touch Modal Focus" $ do
@@ -3975,8 +4058,8 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { mobilePane  = PaneList
-                            , filterState = defaultFilterState { onlyPinned = True }
+                            { list   = ws.list { filterState = defaultFilterState { onlyPinned = True } }
+                            , editor = ws.editor { mobilePane = PaneList }
                             })
                         authBase
 
@@ -4052,10 +4135,14 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { mobilePane   = PaneEditor
-                            , activeEditor = Just (mkCleanActiveEditor docMd)
-                            , activeMenu   = Just MenuEditorToolbar
-                            , activeModal  = Just (ModalSettings SettingsTabDisplay)
+                            { editor = ws.editor
+                                { mobilePane   = PaneEditor
+                                , activeEditor = Just (mkCleanActiveEditor docMd)
+                                }
+                            , ui     = ws.ui
+                                { activeMenu  = Just MenuEditorToolbar
+                                , activeModal = Just (ModalSettings SettingsTabDisplay)
+                                }
                             })
                         authBase
                 htmlEditable :: Text
@@ -4081,7 +4168,7 @@ spec = do
             Txt.isInfixOf "tt-settings-tabs" htmlEditable `shouldBe` True
             Txt.isInfixOf "tt-display-advanced-backdrop" htmlEditable `shouldBe` False
             let htmlModalClosed :: Text
-                htmlModalClosed = renderHtml (withWs (\ ws -> ws { activeModal = Nothing }) stEditableBottom)
+                htmlModalClosed = renderHtml (withWs (\ ws -> ws { ui = ws.ui { activeModal = Nothing } }) stEditableBottom)
             Txt.isInfixOf "tt-settings-modal" htmlModalClosed `shouldBe` False
 
             -- Keyboard accessory Search & Preview inside .tt-md-helper-bar when expanded
@@ -4126,8 +4213,8 @@ spec = do
                 baseSt :: ClientState
                 baseSt = withWs
                     (\ ws -> ws
-                        { activeEditor = Just (mkCleanActiveEditor doc)
-                        , macroStore   = defaultMacroStore { slots = [macroSlot], activeSlotId = macroSlot.slotId }
+                        { editor = ws.editor { activeEditor = Just (mkCleanActiveEditor doc) }
+                        , tools  = ws.tools { macroStore = defaultMacroStore { slots = [macroSlot], activeSlotId = macroSlot.slotId } }
                         })
                     authBase
                 touchSt :: ClientState
@@ -4137,7 +4224,7 @@ spec = do
                         , hasCoarsePointer    = True
                         , hasExternalKeyboard = False
                         })
-                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) baseSt
+                    $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) baseSt
                 touchExtKbdSt :: ClientState
                 touchExtKbdSt = withDev (\ d -> d { hasExternalKeyboard = True }) touchSt
 
@@ -4256,11 +4343,11 @@ spec = do
                 htmlSepia :: Text
                 htmlSepia = renderHtml
                     $ withDev (\ d -> d { displaySettings = sepiaXl })
-                    $ withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabDisplay) }) authBase
+                    $ withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabDisplay) } }) authBase
                 htmlHc :: Text
                 htmlHc = renderHtml
                     $ withDev (\ d -> d { displaySettings = hcXl })
-                    $ withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabDisplay) }) authBase
+                    $ withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabDisplay) } }) authBase
             Txt.isInfixOf "tt-display-theme-segmented" htmlSepia `shouldBe` True
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "aria-pressed=\"true\""
             buttonAttrsFor jaMessages.editorToolsUi.displayThemeSepia htmlSepia `shouldSatisfy` Txt.isInfixOf "tt-seg-btn-active"
@@ -4345,7 +4432,7 @@ spec = do
             -- Explicit SetUiLocale LocaleJa while in ModePreview updates placeholder via CmdSyncShortcuts
             -- without bumping editorSyncVersion (preserving CodeMirror Undo/Redo preservedMountState)
             let previewEn :: ClientState
-                previewEn = withWs (\ ws -> ws { editorViewMode = ModePreview }) stEn
+                previewEn = withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) stEn
             writeIORef cmdRef []
             (stExplicitJa, _) <- runActionQueue env [DisplayAct (SetUiLocale LocaleJa)] previewEn
             resolveStateLocale stExplicitJa `shouldBe` ResolvedLocaleJa
@@ -4436,8 +4523,8 @@ spec = do
                 enState = withDev (\ d -> d { displaySettings = defaultDisplaySettings { synced = defaultSyncedDisplayPrefs { theme = ThemeSystem, locale = LocaleEn } } })
                     $ withWs
                         (\ ws -> ws
-                            { activeModal    = Just (ModalSettings SettingsTabDisplay)
-                            , editorViewMode = ModeSplit
+                            { editor = ws.editor { editorViewMode = ModeSplit }
+                            , ui     = ws.ui { activeModal = Just (ModalSettings SettingsTabDisplay) }
                             })
                         (applyDocumentCreated enMessages (Right docWithFeatures) authBase)
                 enHtml :: Text

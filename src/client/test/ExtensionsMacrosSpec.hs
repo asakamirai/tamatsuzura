@@ -317,6 +317,7 @@ import           Test.QuickCheck                      (elements, forAll, listOf,
 import           TestHelpers
     ( encodeStrict
     , setDisplayDevice
+    , setWsCustomShortcuts
     , setRevisionHistoryOpen
     , ActiveEditor(..)
     , ActiveMenu(..)
@@ -356,6 +357,12 @@ import           TestHelpers
     , mkAuthenticatedState
     , mkUnauthenticatedState
     , DeviceState(..)
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , SessionResetCounters(..)
     , freshWorkspaceState
@@ -377,13 +384,13 @@ spec = do
             (env, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "no-http")) (pure (Right [])) (pure FilePickCancelled)
             let s0 :: ClientState
                 s0 = withWs (\ ws -> ws
-                    { revisionHistory = emptyRevisionHistoryState { isOpen = True, documentId = Just doc.id }
+                    { tools = ws.tools { revisionHistory = emptyRevisionHistoryState { isOpen = True, documentId = Just doc.id } }
                     })
                     (withEditorDocAndDraft doc (withDraftBody (DocumentBody "#見出し\n* 項目\nＴａｍａ　１２３\n") (draftFromDocument doc)) baseState)
             -- Opening extensions tab in unified Settings modal closes revision history panel
             (sOpen, _) <- runActionQueue env [ExtensionAct ToggleExtensionsPanel] s0
             settingsModalTabMaybe sOpen `shouldBe` Just SettingsTabExtensions
-            wsField (.revisionHistory.isOpen) sOpen `shouldBe` Just False
+            wsField (.tools.revisionHistory.isOpen) sOpen `shouldBe` Just False
 
             -- Disabled opt-in extension (text-transform) is rejected before execution
             (sRejected, _) <- runActionQueue env [ExtensionAct (RunExtensionCommand (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum"))] sOpen
@@ -392,7 +399,7 @@ spec = do
 
             -- Enabling text-transform allows running its commands and updates view/status bar
             (sEnabled, _) <- runActionQueue env [ExtensionAct (ToggleExtensionEnabled (ExtensionId "text-transform"))] sRejected
-            wsField (Set.member (ExtensionId "text-transform") . (.extRuntime.enabledExtensions)) sEnabled `shouldBe` Just True
+            wsField (Set.member (ExtensionId "text-transform") . (.tools.extRuntime.enabledExtensions)) sEnabled `shouldBe` Just True
 
             let htmlPanel :: Text
                 htmlPanel = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sEnabled (viewClient jaMessages sEnabled)))
@@ -411,7 +418,9 @@ spec = do
             (env, _, cmdRef, savedDraftsRef, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "no-http")) (pure (Right [])) (pure FilePickCancelled)
             let s0 :: ClientState
                 s0 = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.insert (ExtensionId "text-transform") ws.extRuntime.enabledExtensions }
+                    { tools = ws.tools
+                        { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.insert (ExtensionId "text-transform") ws.tools.extRuntime.enabledExtensions }
+                        }
                     })
                     (withEditorDocAndDraft doc (withDraftBody (DocumentBody "#   見出し   \n* 項目\nＴａｍａ　１２３\n") (draftFromDocument doc)) baseState)
             (s1, _) <- runActionQueue env
@@ -459,26 +468,28 @@ spec = do
 
             let sOpen :: ClientState
                 sOpen = withWs (\ ws -> ws
-                    { activeModal = Just (ModalSettings SettingsTabExtensions)
-                    , extRuntime  = ws.extRuntime
-                        { enabledExtensions = Set.insert (ExtensionId "text-transform") ws.extRuntime.enabledExtensions
+                    { ui    = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) }
+                    , tools = ws.tools
+                        { extRuntime = ws.tools.extRuntime
+                        { enabledExtensions = Set.insert (ExtensionId "text-transform") ws.tools.extRuntime.enabledExtensions
+                        }
                         }
                     }) (withEditorDoc doc1 baseState)
             wsOpen <- expectWorkspace sOpen
 
             -- Reverse mutual exclusion: opening revision history closes settings/extensions modal
             (sRevOpen, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] sOpen
-            wsField (.revisionHistory.isOpen) sRevOpen `shouldBe` Just True
+            wsField (.tools.revisionHistory.isOpen) sRevOpen `shouldBe` Just True
             settingsModalTabMaybe sRevOpen `shouldBe` Nothing
 
             -- Unknown extension ID does not pollute enabledExtensions
             (sUnknownToggle, _) <- runActionQueue env [ExtensionAct (ToggleExtensionEnabled (ExtensionId "unknown-ext"))] sOpen
             wsUnknownToggle <- expectWorkspace sUnknownToggle
-            wsUnknownToggle.extRuntime.enabledExtensions `shouldBe` wsOpen.extRuntime.enabledExtensions
+            wsUnknownToggle.tools.extRuntime.enabledExtensions `shouldBe` wsOpen.tools.extRuntime.enabledExtensions
 
             -- Document load / create / soft-delete / permanent-delete / status switch close SettingsTabExtensions
             let sAfterLoad :: ClientState
-                sAfterLoad = applyDocumentLoaded jaMessages doc2.id (Right doc2) (withWs (\ ws -> ws { openingDocumentId = Just doc2.id }) sOpen)
+                sAfterLoad = applyDocumentLoaded jaMessages doc2.id (Right doc2) (withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just doc2.id } }) sOpen)
 
                 sAfterCreate :: ClientState
                 sAfterCreate = applyDocumentCreated jaMessages (Right doc2) sOpen
@@ -498,7 +509,7 @@ spec = do
             settingsModalTabMaybe sExpired `shouldBe` Nothing
             isUnauthenticatedSession sExpired `shouldBe` True
             workspaceMaybe sExpired `shouldBe` Nothing
-            Set.size (freshWorkspaceState sExpired.device.extensionCatalog sExpired.device.resetCounters False False).extRuntime.enabledExtensions `shouldBe` 3
+            Set.size (freshWorkspaceState sExpired.device.extensionCatalog sExpired.device.resetCounters False False).tools.extRuntime.enabledExtensions `shouldBe` 3
 
             (sSwitchedTab, _) <- runActionQueue env [DocumentsAct (RequestStatusFilter StatusTrashed)] sOpen
             settingsModalTabMaybe sSwitchedTab `shouldBe` Nothing
@@ -510,10 +521,10 @@ spec = do
                 blockedStates :: [ClientState]
                 blockedStates =
                     [ mapActiveEditor (\ ed -> ed { selectedDoc = withDocDeletedAt (Just sampleUtcTime) doc1 }) sOpen
-                    , withWs (\ ws -> ws { activeSave = Just (mkActiveSaveOp doc1 (activeDraftOrEmpty sOpen)) }) sOpen
-                    , withWs (\ ws -> ws { mutatingDocumentId = Just doc1.id }) sOpen
-                    , withWs (\ ws -> ws { restoringRevisionDoc = Just doc1.id }) sOpen
-                    , withWs (\ ws -> ws { activeEditor = Nothing }) sOpen
+                    , withWs (\ ws -> ws { editor = ws.editor { activeSave = Just (mkActiveSaveOp doc1 (activeDraftOrEmpty sOpen)) } }) sOpen
+                    , withWs (\ ws -> ws { editor = ws.editor { mutatingDocumentId = Just doc1.id } }) sOpen
+                    , withWs (\ ws -> ws { editor = ws.editor { restoringRevisionDoc = Just doc1.id } }) sOpen
+                    , withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) sOpen
                     ]
             mapM_ (\ st -> do
                 writeIORef cmdRef []
@@ -529,7 +540,7 @@ spec = do
                 htmlOpen = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sOpen (viewClient jaMessages sOpen)))
 
                 sPlain :: ClientState
-                sPlain = setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty sOpen)) (withWs (\ ws -> ws { activeModal = Nothing }) sOpen)
+                sPlain = setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty sOpen)) (withWs (\ ws -> ws { ui = ws.ui { activeModal = Nothing } }) sOpen)
 
                 htmlPlain :: Text
                 htmlPlain = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sPlain (viewClient jaMessages sPlain)))
@@ -571,7 +582,7 @@ spec = do
             -- Closing Settings -> Extensions keeps mobilePane intact
             (sNoDocClosed, _) <- runActionQueue env0 [ExtensionAct ToggleExtensionsPanel] sNoDocOpen
             settingsModalTabMaybe sNoDocClosed `shouldBe` Nothing
-            wsField (.mobilePane) sNoDocClosed `shouldBe` Just PaneList
+            wsField (.editor.mobilePane) sNoDocClosed `shouldBe` Just PaneList
 
             -- formatExtensionError resolves LocalizedText per locale, and enMessages renders extension panel in English via LocalizedText
             formatExtensionError enMessages (ExtensionExecutionError ExtErrNoTargetFound (jaEnText "見出しがありません。" "No headings found."))
@@ -585,7 +596,7 @@ spec = do
             -- Opening extensions modal from mobile list view while a doc is selected opens SettingsTabExtensions overlay cleanly
             docMob <- mkSampleDocument "doc-mob-ext" "モバイル文書"
             let sMobList :: ClientState
-                sMobList = withWs (\ ws -> ws { mobilePane = PaneList }) (withEditorDoc docMob authBase)
+                sMobList = withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) (withEditorDoc docMob authBase)
             (sMobOpen, _) <- runActionQueue env0 [ExtensionAct ToggleExtensionsPanel] sMobList
             settingsModalTabMaybe sMobOpen `shouldBe` Just SettingsTabExtensions
 
@@ -618,7 +629,7 @@ spec = do
             cmds `shouldSatisfy` elem (CmdInsertRubySnippet "｜" "《" "》")
 
             -- Run bundled ruby-tools normalize-ruby command (enabled by default)
-            wsField (Set.member (ExtensionId "ruby-tools") . (.extRuntime.enabledExtensions)) activeState `shouldBe` Just True
+            wsField (Set.member (ExtensionId "ruby-tools") . (.tools.extRuntime.enabledExtensions)) activeState `shouldBe` Just True
             (sNorm, _) <- runActionQueue env
                 [ ExtensionAct (UpdateExtensionParam (ExtensionId "ruby-tools") (CommandId "normalize-ruby") "bouten_mode" "ruby_dots")
                 , ExtensionAct (RunExtensionCommand (ExtensionId "ruby-tools") (CommandId "normalize-ruby"))
@@ -932,63 +943,65 @@ spec = do
             docMd  <- mkSampleDocument "doc-m30-preview" "Preview Doc"
             let baseSt :: ClientState
                 baseSt = withWs (\ ws -> ws
-                    { editorViewMode = ModeEdit
-                    , searchPanel    = mkTestSearchPanel "test" 1 1 Nothing
+                    { editor = ws.editor
+                        { editorViewMode = ModeEdit
+                        , searchPanel    = mkTestSearchPanel "test" 1 1 Nothing
+                        }
                     }) (withEditorDoc docMd authSt)
             -- Wide viewport: Edit -> Split -> Preview (keeps search open for preview search) -> Edit
             (s1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) baseSt
             ws1 <- expectWorkspace s1
-            ws1.editorViewMode `shouldBe` ModeSplit
-            ws1.searchPanel.isOpen `shouldBe` True
+            ws1.editor.editorViewMode `shouldBe` ModeSplit
+            ws1.editor.searchPanel.isOpen `shouldBe` True
             (s2, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) s1
             ws2 <- expectWorkspace s2
-            ws2.editorViewMode `shouldBe` ModePreview
-            ws2.searchPanel.isOpen `shouldBe` True
-            ws2.searchPanel.showReplace `shouldBe` False
+            ws2.editor.editorViewMode `shouldBe` ModePreview
+            ws2.editor.searchPanel.isOpen `shouldBe` True
+            ws2.editor.searchPanel.showReplace `shouldBe` False
             cmdsAfterPreview <- readIORef cmdRef
             cmdsAfterPreview `shouldSatisfy` elem CmdClearSearch
             (s3, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) s2
             ws3 <- expectWorkspace s3
-            ws3.editorViewMode `shouldBe` ModeEdit
-            ws3.searchPanel.isOpen `shouldBe` True
+            ws3.editor.editorViewMode `shouldBe` ModeEdit
+            ws3.editor.searchPanel.isOpen `shouldBe` True
             -- Returning from ModePreview -> ModeEdit on desktop sends CmdFocus for keyboard continuity
             cmdsAfterReturn <- readIORef cmdRef
             cmdsAfterReturn `shouldSatisfy` elem CmdFocus
 
             -- Narrow viewport: Edit <-> Preview directly without CmdFocus (no unwanted soft keyboard)
             writeIORef cmdRef []
-            (sn1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { mobilePane = PaneEditor }) baseSt))
-            wsField (.editorViewMode) sn1 `shouldBe` Just ModePreview
+            (sn1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) baseSt))
+            wsField (.editor.editorViewMode) sn1 `shouldBe` Just ModePreview
             (sn2, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) sn1
-            wsField (.editorViewMode) sn2 `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) sn2 `shouldBe` Just ModeEdit
             narrowCmds <- readIORef cmdRef
             narrowCmds `shouldNotSatisfy` elem CmdFocus
 
             -- Narrow PaneList (hidden editor shell) keeps ScTogglePreview guarded,
             -- while M50 allows ScCommandPalette on any authenticated screen including mobile PaneList
-            (sListPrev, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { mobilePane = PaneList }) baseSt))
-            wsField (.editorViewMode) sListPrev `shouldBe` Just ModeEdit
-            (sListPal, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScCommandPalette))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { mobilePane = PaneList }) baseSt))
+            (sListPrev, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) baseSt))
+            wsField (.editor.editorViewMode) sListPrev `shouldBe` Just ModeEdit
+            (sListPal, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScCommandPalette))) (withDev (\ d -> d { isNarrowViewport = True }) (withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) baseSt))
             isCommandPaletteOpen sListPal `shouldBe` True
-            wsField (.quickPalette.paletteMode) sListPal `shouldBe` Just PaletteModeCommands
+            wsField (.tools.quickPalette.paletteMode) sListPal `shouldBe` Just PaletteModeCommands
 
             -- Trashed (read-only) Markdown document can still toggle preview (and does not CmdFocus on return)
             let trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleUtcTime) docMd
             (sr1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (mapActiveEditor (\ ed -> ed { selectedDoc = trashedDoc }) baseSt)
-            wsField (.editorViewMode) sr1 `shouldBe` Just ModeSplit
+            wsField (.editor.editorViewMode) sr1 `shouldBe` Just ModeSplit
 
             -- Plain text cycles preview too (M67 Phase 1), while history panel and extensions panel ignore ScTogglePreview
             let plainSt :: ClientState
                 plainSt = setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty baseSt)) baseSt
             (sp1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) plainSt
-            wsField (.editorViewMode) sp1 `shouldBe` Just ModeSplit
+            wsField (.editor.editorViewMode) sp1 `shouldBe` Just ModeSplit
             (sp2, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) sp1
-            wsField (.editorViewMode) sp2 `shouldBe` Just ModePreview
-            (sh1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) baseSt)
-            wsField (.editorViewMode) sh1 `shouldBe` Just ModeEdit
-            (se1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) baseSt)
-            wsField (.editorViewMode) se1 `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) sp2 `shouldBe` Just ModePreview
+            (sh1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { tools = ws.tools { revisionHistory = setRevisionHistoryOpen True ws.tools.revisionHistory } }) baseSt)
+            wsField (.editor.editorViewMode) sh1 `shouldBe` Just ModeEdit
+            (se1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) } }) baseSt)
+            wsField (.editor.editorViewMode) se1 `shouldBe` Just ModeEdit
 
             -- Pending debounced editor body is flushed before ScTogglePreview updates preview cache
             let pendingBody :: PendingEditorBody
@@ -1002,11 +1015,11 @@ spec = do
                 flushEnv = env { consumePendingBody = pure (Just pendingBody) }
             (sFlushed, _) <- runActionQueue flushEnv
                 [ EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview)) ]
-                (mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True }) (withWs (\ ws -> ws { editorViewMode = ModeSplit }) baseSt))
+                (mapActiveEditor (\ ed -> ed { hasPendingEditorBody = True }) (withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModeSplit } }) baseSt))
             wsFlushed <- expectWorkspace sFlushed
-            wsFlushed.editorViewMode `shouldBe` ModePreview
+            wsFlushed.editor.editorViewMode `shouldBe` ModePreview
             toText (activeDraftOrEmpty sFlushed).body `shouldBe` "# Flushed Heading"
-            wsFlushed.previewCache.cachedPreviewSource `shouldBe` "# Flushed Heading"
+            wsFlushed.editor.previewCache.cachedPreviewSource `shouldBe` "# Flushed Heading"
 
         it "dispatches smart Markdown helper commands only when editable Markdown is active" $ do
             (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
@@ -1014,7 +1027,7 @@ spec = do
             docMd  <- mkSampleDocument "doc-m30-helper" "Helper Doc"
             let mdSt :: ClientState
                 mdSt = withWs (\ ws -> ws
-                    { editorViewMode = ModeEdit
+                    { editor = ws.editor { editorViewMode = ModeEdit }
                     }) (withEditorDoc docMd authSt)
             _ <- runActionQueue env
                 [ EditorAct (ToggleInlineFormat InlineFmtBold)
@@ -1036,7 +1049,7 @@ spec = do
             -- Guarded in plain text (Markdown-only formats), ModePreview, and trashed read-only documents
             writeIORef cmdRef []
             _ <- runUpdateStep env (EditorAct (ToggleInlineFormat InlineFmtBold)) (setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty mdSt)) mdSt)
-            _ <- runUpdateStep env (EditorAct (SetHeadingLevel Heading1)) (withWs (\ ws -> ws { editorViewMode = ModePreview }) mdSt)
+            _ <- runUpdateStep env (EditorAct (SetHeadingLevel Heading1)) (withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) mdSt)
             _ <- runUpdateStep env (EditorAct InsertLinkSnippet) (mapActiveEditor (\ ed -> ed { selectedDoc = withDocDeletedAt (Just sampleUtcTime) docMd }) mdSt)
             guardedCmds <- readIORef cmdRef
             guardedCmds `shouldBe` []
@@ -1044,7 +1057,7 @@ spec = do
             -- M45: Ruby and bouten helpers work in PlainText while still guarded in read-only trashed docs
             writeIORef cmdRef []
             let plainEditSt :: ClientState
-                plainEditSt = setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty mdSt)) (withWs (\ ws -> ws { activeMenu = Just MenuEditorToolbar }) mdSt)
+                plainEditSt = setActiveDraft (withDraftFormat FormatPlainText (activeDraftOrEmpty mdSt)) (withWs (\ ws -> ws { ui = ws.ui { activeMenu = Just MenuEditorToolbar } }) mdSt)
             (plainAfter, _) <- runActionQueue env
                 [ EditorAct (ApplyRubySnippet "｜" "《" "》")
                 , EditorAct (ToggleInlineFormat InlineFmtBouten)
@@ -1094,7 +1107,7 @@ spec = do
             docMd <- mkSampleDocument "doc-m30-modal" "Modal Doc"
             let docSt :: ClientState
                 docSt = withWs (\ ws -> ws
-                    { activeModal = Just ModalCommandPalette
+                    { ui = ws.ui { activeModal = Just ModalCommandPalette }
                     }) (withEditorDoc docMd authSt)
             (sExcl, _) <- runUpdateStep env (DisplayAct ToggleShortcutsModal) docSt
             settingsModalTabMaybe sExcl `shouldBe` Just SettingsTabShortcuts
@@ -1122,7 +1135,7 @@ spec = do
 
             -- Blocking modals (e.g. confirm empty trash) suppress opening shortcuts help
             let blockingSt :: ClientState
-                blockingSt = withWs (\ ws -> ws { activeConfirm = Just DlgEmptyTrash }) docSt
+                blockingSt = withWs (\ ws -> ws { ui = ws.ui { activeConfirm = Just DlgEmptyTrash } }) docSt
             (sBlocked, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScShortcutsHelp))) blockingSt
             settingsModalTabMaybe sBlocked `shouldBe` Nothing
 
@@ -1136,7 +1149,7 @@ spec = do
             docMd  <- mkSampleDocument "doc-m30-view" "View Doc"
             let stdSt :: ClientState
                 stdSt = withDev (\ d -> d { shortcutPlatform = PlatformStandard }) $
-                    withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabShortcuts) }) $
+                    withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) } }) $
                         withEditorDoc docMd authSt
                 macSt :: ClientState
                 macSt = withDev (\ d -> d { shortcutPlatform = PlatformMac }) stdSt
@@ -1415,15 +1428,15 @@ spec = do
             wsMac <- expectWorkspace stMac
             -- Stale mutationSeq is ignored
             (sStale, _) <- runActionQueue baseEnv
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) (mkReqSeq (wsMac.prefsSync.userPrefsMutationSeq.unWrap + 99)) uidAlice (Right (Just loadedWithForbidden))) ]
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) (mkReqSeq (wsMac.account.prefsSync.userPrefsMutationSeq.unWrap + 99)) uidAlice (Right (Just loadedWithForbidden))) ]
                 stMac
-            wsField (.customShortcuts) sStale `shouldBe` Just Map.empty
+            wsField (.tools.customShortcuts) sStale `shouldBe` Just Map.empty
 
             -- Matching mutationSeq applies sanitized shortcuts and emits CmdSyncShortcuts
             (sLoaded, _) <- runActionQueue baseEnv
-                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsMac.prefsSync.userPrefsMutationSeq uidAlice (Right (Just loadedWithForbidden))) ]
+                [ PrefsSyncAct (UserExtensionPrefsLoaded (mkSessionSeq 1) wsMac.account.prefsSync.userPrefsMutationSeq uidAlice (Right (Just loadedWithForbidden))) ]
                 stMac
-            wsField (.customShortcuts) sLoaded `shouldBe` Just (Map.singleton
+            wsField (.tools.customShortcuts) sLoaded `shouldBe` Just (Map.singleton
                 (TargetExtension (ExtensionId "ruby-tools") (CommandId "strip-ruby"))
                 (OverrideChord (KeyChord True False True (KeyLetter 'R'))))
             cmdsAfterLoad <- readIORef cmdRef
@@ -1447,7 +1460,7 @@ spec = do
 
             -- Disabled extension shortcut is safely ignored without error
             let stExtDisabled :: ClientState
-                stExtDisabled = withWs (\ ws -> ws { extRuntime = ws.extRuntime { enabledExtensions = Set.empty } }) sLoaded
+                stExtDisabled = withWs (\ ws -> ws { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.empty } } }) sLoaded
             (sDisabledRun, _) <- runActionQueue baseEnv
                 [ EditorAct (EditorEventReceived (EvtRunExtensionShortcut (ExtensionId "ruby-tools") (CommandId "strip-ruby"))) ]
                 stExtDisabled
@@ -1534,20 +1547,20 @@ spec = do
                     ]
                 stStart :: ClientState
                 stStart = withWs (\ ws -> ws
-                    { customShortcuts = customInit
-                    , activeModal     = Just (ModalSettings SettingsTabShortcuts)
+                    { ui    = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) }
+                    , tools = setWsCustomShortcuts customInit ws.tools
                     }) authBase
             wsStart <- expectWorkspace stStart
 
             -- ToggleExtensionEnabled and UpdateExtensionParam preserve customShortcuts, bump mutationSeq, and broadcast TabUserPrefsUpdated
             (stAfterToggle, _) <- runActionQueue env [ExtensionAct (ToggleExtensionEnabled (ExtensionId "text-transform"))] stStart
             wsAfterToggle <- expectWorkspace stAfterToggle
-            wsAfterToggle.customShortcuts `shouldBe` customInit
-            wsAfterToggle.prefsSync.userPrefsMutationSeq `shouldBe` nextReqSeq wsStart.prefsSync.userPrefsMutationSeq
+            wsAfterToggle.tools.customShortcuts `shouldBe` customInit
+            wsAfterToggle.account.prefsSync.userPrefsMutationSeq `shouldBe` nextReqSeq wsStart.account.prefsSync.userPrefsMutationSeq
             (stAfterParam, _) <- runActionQueue env [ExtensionAct (UpdateExtensionParam extFmt (CommandId "insert-toc") "max_depth" "2")] stAfterToggle
             wsAfterParam <- expectWorkspace stAfterParam
-            wsAfterParam.customShortcuts `shouldBe` customInit
-            wsAfterParam.prefsSync.userPrefsMutationSeq `shouldBe` nextReqSeq (nextReqSeq wsStart.prefsSync.userPrefsMutationSeq)
+            wsAfterParam.tools.customShortcuts `shouldBe` customInit
+            wsAfterParam.account.prefsSync.userPrefsMutationSeq `shouldBe` nextReqSeq (nextReqSeq wsStart.account.prefsSync.userPrefsMutationSeq)
             savedAll <- readIORef savedPrefsRef
             length savedAll `shouldBe` 2
             all (\ (u, p) -> u == uidAlice && p.customShortcuts == customInit) savedAll `shouldBe` True
@@ -1557,21 +1570,21 @@ spec = do
             -- TabUserPrefsUpdated reloads prefs for matching user and ignores other users
             let updatedFromOtherTab :: UserExtensionPrefs
                 updatedFromOtherTab = defaultUserExtensionPrefs
-                    { enabledIds      = wsAfterParam.extRuntime.enabledExtensions
-                    , commandParams   = wsAfterParam.extRuntime.extensionParams
+                    { enabledIds      = wsAfterParam.tools.extRuntime.enabledExtensions
+                    , commandParams   = wsAfterParam.tools.extRuntime.extensionParams
                     , customShortcuts = Map.singleton (TargetBuiltin ScItalic) OverrideDisabled
                     }
             writeIORef reloadedPrefsRef (Just updatedFromOtherTab)
             (stOtherUserIgnored, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidBob))] stAfterParam
-            wsField (.customShortcuts) stOtherUserIgnored `shouldBe` Just customInit
+            wsField (.tools.customShortcuts) stOtherUserIgnored `shouldBe` Just customInit
             (stReloadedTab, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidAlice))] stAfterParam
-            wsField (.customShortcuts) stReloadedTab `shouldBe` Just (Map.singleton (TargetBuiltin ScItalic) OverrideDisabled)
+            wsField (.tools.customShortcuts) stReloadedTab `shouldBe` Just (Map.singleton (TargetBuiltin ScItalic) OverrideDisabled)
 
             -- Late PlatformDetected PlatformMac re-sanitizes macOS-forbidden Mod+H
             (stMacSanitized, _) <- runActionQueue env [LifecycleAct (PlatformDetected PlatformMac)] stStart
             wsMacSanitized <- expectWorkspace stMacSanitized
-            Map.lookup (TargetBuiltin ScBold) wsMacSanitized.customShortcuts `shouldBe` Nothing
-            Map.member (TargetExtension extFmt (CommandId "format-markdown")) wsMacSanitized.customShortcuts `shouldBe` True
+            Map.lookup (TargetBuiltin ScBold) wsMacSanitized.tools.customShortcuts `shouldBe` Nothing
+            Map.member (TargetExtension extFmt (CommandId "format-markdown")) wsMacSanitized.tools.customShortcuts `shouldBe` True
 
             -- Closing shortcuts modal via CloseShortcutsModal emits CmdSetShortcutRecording False
             writeIORef cmdRef []
@@ -1595,7 +1608,7 @@ spec = do
             -- EvtRunExtensionShortcut respects FormatPlainText (markdownOnly) and read-only trashed document guards
             let stPlain :: ClientState
                 stPlain = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.singleton extFmt }
+                    { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.singleton extFmt } }
                     }) (withEditorDoc docPlain authBase)
             (stPlainAfter, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtRunExtensionShortcut extFmt (CommandId "format-markdown"))) ]
@@ -1605,7 +1618,7 @@ spec = do
 
             let stTrashed :: ClientState
                 stTrashed = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.singleton extRuby }
+                    { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.singleton extRuby } }
                     }) (withEditorDoc docTrashed authBase)
             (stTrashedAfter, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtRunExtensionShortcut extRuby (CommandId "strip-ruby"))) ]
@@ -1632,27 +1645,27 @@ spec = do
                         }
                     }
                 stOpen :: ClientState
-                stOpen = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabShortcuts) }) authBase
+                stOpen = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) } }) authBase
 
             -- Narrow + coarse pointer (touch smartphone) cannot enter edit mode
             let stMobileTouch :: ClientState
                 stMobileTouch = withDev (\ d -> d { isNarrowViewport = True, hasCoarsePointer = True }) stOpen
             (stMobAfter, _) <- runActionQueue env [ShortcutEditorAct OpToggleEditMode] stMobileTouch
-            wsField (.shortcutEditor.isEditMode) stMobAfter `shouldBe` Just False
+            wsField (.tools.shortcutEditor.isEditMode) stMobAfter `shouldBe` Just False
 
             -- PC toggles edit mode on and starts recording ScBold
             (stEdit, _) <- runActionQueue env [ShortcutEditorAct OpToggleEditMode] stOpen
-            wsField (.shortcutEditor.isEditMode) stEdit `shouldBe` Just True
+            wsField (.tools.shortcutEditor.isEditMode) stEdit `shouldBe` Just True
             writeIORef cmdRef []
             (stRec, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stEdit
-            wsField (.shortcutEditor.recordingTarget) stRec `shouldBe` Just (Just (TargetBuiltin ScBold))
+            wsField (.tools.shortcutEditor.recordingTarget) stRec `shouldBe` Just (Just (TargetBuiltin ScBold))
             cmdsRec <- readIORef cmdRef
             elem (CmdSetShortcutRecording True) cmdsRec `shouldBe` True
 
             -- Cancel recording via Escape event
             writeIORef cmdRef []
             (stCancelled, _) <- runActionQueue env [EditorAct (EditorEventReceived EvtShortcutRecordCancelled)] stRec
-            wsField (.shortcutEditor.recordingTarget) stCancelled `shouldBe` Just Nothing
+            wsField (.tools.shortcutEditor.recordingTarget) stCancelled `shouldBe` Just Nothing
             cmdsCancel <- readIORef cmdRef
             elem (CmdSetShortcutRecording False) cmdsCancel `shouldBe` True
 
@@ -1660,15 +1673,15 @@ spec = do
             (stRec2, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stCancelled
             (stUnsup, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutRecordUnsupported "Enter"))] stRec2
             wsUnsup <- expectWorkspace stUnsup
-            wsUnsup.shortcutEditor.recordingTarget `shouldBe` Nothing
-            wsUnsup.shortcutEditor.validationError `shouldBe` Just (jaMessages.shortcutUi.errShortcutUnsupportedKey <> "Enter")
+            wsUnsup.tools.shortcutEditor.recordingTarget `shouldBe` Nothing
+            wsUnsup.tools.shortcutEditor.validationError `shouldBe` Just (jaMessages.shortcutUi.errShortcutUnsupportedKey <> "Enter")
 
             -- Forbidden key (Mod+C) shows reserved key error
             (stRec3, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stUnsup
             (stForbid, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "Mod+C"))] stRec3
             wsForbid <- expectWorkspace stForbid
-            wsForbid.shortcutEditor.validationError `shouldBe` Just jaMessages.shortcutUi.errShortcutReservedKey
-            wsForbid.customShortcuts `shouldBe` Map.empty
+            wsForbid.tools.shortcutEditor.validationError `shouldBe` Just jaMessages.shortcutUi.errShortcutReservedKey
+            wsForbid.tools.customShortcuts `shouldBe` Map.empty
 
             -- Non-conflicting key (Mod+Shift+B) applies immediately, persists, broadcasts, and syncs editor
             writeIORef savedPrefsRef []
@@ -1677,7 +1690,7 @@ spec = do
             (stRec4, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stForbid
             (stApplied, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+B"))] stRec4
             wsApplied <- expectWorkspace stApplied
-            Map.lookup (TargetBuiltin ScBold) wsApplied.customShortcuts
+            Map.lookup (TargetBuiltin ScBold) wsApplied.tools.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False True (KeyLetter 'B')))
             saved1 <- readIORef savedPrefsRef
             length saved1 `shouldBe` 1
@@ -1693,66 +1706,66 @@ spec = do
             (stRec5, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stApplied
             (stConflict, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "Mod+I"))] stRec5
             wsConflict <- expectWorkspace stConflict
-            fmap (.conflictingTargets) wsConflict.shortcutEditor.pendingConflict `shouldBe` Just [TargetBuiltin ScItalic]
-            Map.lookup (TargetBuiltin ScItalic) wsConflict.customShortcuts `shouldBe` Nothing
+            fmap (.conflictingTargets) wsConflict.tools.shortcutEditor.pendingConflict `shouldBe` Just [TargetBuiltin ScItalic]
+            Map.lookup (TargetBuiltin ScItalic) wsConflict.tools.customShortcuts `shouldBe` Nothing
 
             -- Cancel conflict clears banner without applying
             (stCancelConf, _) <- runActionQueue env [ShortcutEditorAct OpCancelConflict] stConflict
-            wsField (.shortcutEditor.pendingConflict) stCancelConf `shouldBe` Just Nothing
+            wsField (.tools.shortcutEditor.pendingConflict) stCancelConf `shouldBe` Just Nothing
 
             -- Confirm conflict overwrites ScBold -> Mod+I and disables ScItalic
             (stConfirmed, _) <- runActionQueue env [ShortcutEditorAct OpConfirmConflict] stConflict
             wsConfirmed <- expectWorkspace stConfirmed
-            wsConfirmed.shortcutEditor.pendingConflict `shouldBe` Nothing
-            Map.lookup (TargetBuiltin ScBold) wsConfirmed.customShortcuts
+            wsConfirmed.tools.shortcutEditor.pendingConflict `shouldBe` Nothing
+            Map.lookup (TargetBuiltin ScBold) wsConfirmed.tools.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False False (KeyLetter 'I')))
-            Map.lookup (TargetBuiltin ScItalic) wsConfirmed.customShortcuts
+            Map.lookup (TargetBuiltin ScItalic) wsConfirmed.tools.customShortcuts
                 `shouldBe` Just OverrideDisabled
 
             -- ResetShortcutTarget ScItalic detects conflict with ScBold (Mod+I) and prompts before disabling ScBold
             (stResetPrompt, _) <- runActionQueue env [ShortcutEditorAct (OpResetTarget (TargetBuiltin ScItalic))] stConfirmed
             wsResetPrompt <- expectWorkspace stResetPrompt
-            wsResetPrompt.shortcutEditor.pendingConflict `shouldBe` Just PendingShortcutConflict
+            wsResetPrompt.tools.shortcutEditor.pendingConflict `shouldBe` Just PendingShortcutConflict
                 { conflictTarget     = TargetBuiltin ScItalic
                 , conflictChord      = KeyChord True False False (KeyLetter 'I')
                 , conflictingTargets = [TargetBuiltin ScBold]
                 , conflictIsReset    = True
                 }
-            Map.lookup (TargetBuiltin ScBold) wsResetPrompt.customShortcuts
+            Map.lookup (TargetBuiltin ScBold) wsResetPrompt.tools.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False False (KeyLetter 'I')))
             let htmlResetConflict :: Text
                 htmlResetConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stResetPrompt (viewClient jaMessages stResetPrompt)))
             htmlResetConflict `shouldSatisfy` Txt.isInfixOf jaMessages.shortcutUi.shortcutsActionConfirmReset
             (stResetOne, _) <- runActionQueue env [ShortcutEditorAct OpConfirmConflict] stResetPrompt
             wsResetOne <- expectWorkspace stResetOne
-            wsResetOne.shortcutEditor.pendingConflict `shouldBe` Nothing
-            Map.lookup (TargetBuiltin ScItalic) wsResetOne.customShortcuts `shouldBe` Nothing
-            Map.lookup (TargetBuiltin ScBold) wsResetOne.customShortcuts `shouldBe` Just OverrideDisabled
+            wsResetOne.tools.shortcutEditor.pendingConflict `shouldBe` Nothing
+            Map.lookup (TargetBuiltin ScItalic) wsResetOne.tools.customShortcuts `shouldBe` Nothing
+            Map.lookup (TargetBuiltin ScBold) wsResetOne.tools.customShortcuts `shouldBe` Just OverrideDisabled
 
             -- DisableShortcutTarget ScSave -> OpRequestResetAll prompts, OpCancelResetAll aborts, OpResetAll restores Map.empty
             (stDisabledSave, _) <- runActionQueue env [ShortcutEditorAct (OpDisableTarget (TargetBuiltin ScSave))] stResetOne
             wsDisabledSave <- expectWorkspace stDisabledSave
-            Map.lookup (TargetBuiltin ScSave) wsDisabledSave.customShortcuts `shouldBe` Just OverrideDisabled
+            Map.lookup (TargetBuiltin ScSave) wsDisabledSave.tools.customShortcuts `shouldBe` Just OverrideDisabled
             (stConfirmResetAll, _) <- runActionQueue env [ShortcutEditorAct OpRequestResetAll] stDisabledSave
-            wsField (.shortcutEditor.confirmingResetAll) stConfirmResetAll `shouldBe` Just True
+            wsField (.tools.shortcutEditor.confirmingResetAll) stConfirmResetAll `shouldBe` Just True
             let htmlConfirmResetAll :: Text
                 htmlConfirmResetAll = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfirmResetAll (viewClient jaMessages stConfirmResetAll)))
             htmlConfirmResetAll `shouldSatisfy` Txt.isInfixOf "tt-shortcuts-reset-all-confirm"
             htmlConfirmResetAll `shouldSatisfy` Txt.isInfixOf jaMessages.shortcutUi.shortcutsResetAllConfirmAction
             (stCancelResetAll, _) <- runActionQueue env [ShortcutEditorAct OpCancelResetAll] stConfirmResetAll
             wsCancelResetAll <- expectWorkspace stCancelResetAll
-            wsCancelResetAll.shortcutEditor.confirmingResetAll `shouldBe` False
-            Map.lookup (TargetBuiltin ScSave) wsCancelResetAll.customShortcuts `shouldBe` Just OverrideDisabled
+            wsCancelResetAll.tools.shortcutEditor.confirmingResetAll `shouldBe` False
+            Map.lookup (TargetBuiltin ScSave) wsCancelResetAll.tools.customShortcuts `shouldBe` Just OverrideDisabled
             (stResetAll, _) <- runActionQueue env [ShortcutEditorAct OpResetAll] stConfirmResetAll
             wsResetAll <- expectWorkspace stResetAll
-            wsResetAll.shortcutEditor.confirmingResetAll `shouldBe` False
-            wsResetAll.customShortcuts `shouldBe` Map.empty
+            wsResetAll.tools.shortcutEditor.confirmingResetAll `shouldBe` False
+            wsResetAll.tools.customShortcuts `shouldBe` Map.empty
 
             -- Closing modal while recording resets shortcutEditor and sends CmdSetShortcutRecording False
             (stRecClose, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stResetAll
             writeIORef cmdRef []
             (stClosed, _) <- runActionQueue env [DisplayAct CloseShortcutsModal] stRecClose
-            wsField (.shortcutEditor) stClosed `shouldBe` Just emptyShortcutEditorState
+            wsField (.tools.shortcutEditor) stClosed `shouldBe` Just emptyShortcutEditorState
             cmdsClosed <- readIORef cmdRef
             elem (CmdSetShortcutRecording False) cmdsClosed `shouldBe` True
 
@@ -1760,7 +1773,7 @@ spec = do
             (stRecResize, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stResetAll
             writeIORef cmdRef []
             (stNarrowTouch, _) <- runActionQueue env [LifecycleAct (ViewportNarrowChanged True), LifecycleAct (CoarsePointerChanged True)] stRecResize
-            wsField (.shortcutEditor) stNarrowTouch `shouldBe` Just emptyShortcutEditorState
+            wsField (.tools.shortcutEditor) stNarrowTouch `shouldBe` Just emptyShortcutEditorState
             cmdsResize <- readIORef cmdRef
             elem (CmdSetShortcutRecording False) cmdsResize `shouldBe` True
 
@@ -1772,13 +1785,13 @@ spec = do
             (stRecExt, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording extTextTarget)] stResetAll
             (stBoundExt, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+L"))] stRecExt
             wsBoundExt <- expectWorkspace stBoundExt
-            Map.lookup extTextTarget wsBoundExt.customShortcuts
+            Map.lookup extTextTarget wsBoundExt.tools.customShortcuts
                 `shouldBe` Just (OverrideChord (KeyChord True False True (KeyLetter 'L')))
 
             -- Assign same key to ScBold while text-transform is disabled -> conflict banner cites inactive extension
             (stRecConflictExt, _) <- runActionQueue env [ShortcutEditorAct (OpStartRecording (TargetBuiltin ScBold))] stBoundExt
             (stConfInactiveExt, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "Mod+Shift+L"))] stRecConflictExt
-            wsField (fmap (.conflictingTargets) . (.shortcutEditor.pendingConflict)) stConfInactiveExt `shouldBe` Just (Just [extTextTarget])
+            wsField (fmap (.conflictingTargets) . (.tools.shortcutEditor.pendingConflict)) stConfInactiveExt `shouldBe` Just (Just [extTextTarget])
             let htmlConflict :: Text
                 htmlConflict = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfInactiveExt (viewClient jaMessages stConfInactiveExt)))
             Txt.isInfixOf "tt-shortcuts-conflict-box" htmlConflict `shouldBe` True
@@ -1787,7 +1800,7 @@ spec = do
             -- Clearing extension binding via DisableShortcutTarget deletes the key cleanly (not OverrideDisabled)
             (stClearedExt, _) <- runActionQueue env [ShortcutEditorAct (OpDisableTarget extTextTarget)] stBoundExt
             wsClearedExt <- expectWorkspace stClearedExt
-            Map.lookup extTextTarget wsClearedExt.customShortcuts `shouldBe` Nothing
+            Map.lookup extTextTarget wsClearedExt.tools.customShortcuts `shouldBe` Nothing
 
         it "renders dynamic tooltips (empty-key safe), extension shortcuts in modal/command palette, and hides edit toggle on narrow touch devices" $ do
             authBase <- mkAuthenticatedState
@@ -1807,14 +1820,16 @@ spec = do
                     ]
                 stBase :: ClientState
                 stBase = withWs (\ ws -> ws
-                    { customShortcuts = customMap
-                    , activeModal     = Just (ModalSettings SettingsTabShortcuts)
-                    , shortcutEditor  = emptyShortcutEditorState
+                    { ui    = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) }
+                    , tools = ws.tools
+                        { customShortcuts = customMap
+                        , shortcutEditor  = emptyShortcutEditorState
                         { isEditMode         = True
                         , recordingTarget    = Just (TargetBuiltin ScItalic)
                         , pendingConflict    = Just (PendingShortcutConflict (TargetBuiltin ScBold) (KeyChord True False False (KeyLetter 'I')) [TargetBuiltin ScItalic] False)
                         , validationError    = Just jaMessages.shortcutUi.errShortcutReservedKey
                         , confirmingResetAll = False
+                        }
                         }
                     }) (withEditorDoc doc authBase)
                 renderClientHtml :: ClientState -> Text
@@ -1826,7 +1841,7 @@ spec = do
 
             -- Uncustomized view mode keeps M30 clean view (no extension section or reset-all button)
             let stUncustomizedView :: ClientState
-                stUncustomizedView = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabShortcuts) }) authBase
+                stUncustomizedView = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) } }) authBase
                 htmlUncustomized :: Text
                 htmlUncustomized = renderClientHtml stUncustomizedView
             Txt.isInfixOf "tt-shortcuts-modal" htmlUncustomized `shouldBe` True
@@ -1850,7 +1865,7 @@ spec = do
             -- Command palette renders custom shortcut kbd badge for bound extension command
             let stPalette :: ClientState
                 stPalette = withWs (\ ws -> ws
-                    { activeModal = Just ModalCommandPalette
+                    { ui = ws.ui { activeModal = Just ModalCommandPalette }
                     }) stBase
                 htmlPalette :: Text
                 htmlPalette = renderClientHtml stPalette
@@ -2083,11 +2098,11 @@ spec = do
             (sOtherIgnored, _) <- runActionQueue envWithReload
                 [ OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidBob)) ]
                 authBase
-            wsField (.macroStore) sOtherIgnored `shouldBe` Just defaultMacroStore
+            wsField (.tools.macroStore) sOtherIgnored `shouldBe` Just defaultMacroStore
             (sTabSynced, _) <- runActionQueue envWithReload
                 [ OfflineSyncAct (TabEventReceived (TabUserPrefsUpdated uidAlice)) ]
                 authBase
-            wsField (.macroStore) sTabSynced `shouldBe` Just storeWithSlot
+            wsField (.tools.macroStore) sTabSynced `shouldBe` Just storeWithSlot
             (sLoggedOut, _) <- runActionQueue envWithReload [AuthAct (LoggedOut (mkSessionSeq 1) (Right ()))] sTabSynced
             isUnauthenticatedSession sLoggedOut `shouldBe` True
             workspaceMaybe sLoggedOut `shouldBe` Nothing
@@ -2112,15 +2127,17 @@ spec = do
                     }
                 stEditing :: ClientState
                 stEditing = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"] }
+                    { tools = ws.tools
+                        { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.fromList [ExtensionId "ruby-tools", ExtensionId "markdown-formatter"] }
+                        }
                     }) (withEditorDoc (withDocBody (DocumentBody "｜漢字《かんじ》") doc1) authBase)
 
             -- 1. ToggleMacroRecording starts recording on active quickSlotId with monotonic recordId
             (stRec1, _) <- runActionQueue env [MacroAct ToggleMacroRecording] stEditing
             wsRec1 <- expectWorkspace stRec1
-            wsRec1.macroUiState.recording `shouldBe` True
-            wsRec1.macroUiState.activeRecordId `shouldBe` Just 1
-            wsRec1.macroUiState.recordingSlot `shouldBe` Just quickSlotId
+            wsRec1.tools.macroUiState.recording `shouldBe` True
+            wsRec1.tools.macroUiState.activeRecordId `shouldBe` Just 1
+            wsRec1.tools.macroUiState.recordingSlot `shouldBe` Just quickSlotId
             cmdsStart <- readIORef cmdRef
             elem (CmdMacroStartRecording 1 quickSlotId) cmdsStart `shouldBe` True
 
@@ -2138,8 +2155,8 @@ spec = do
             writeIORef cmdRef []
             (stPrev, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModePreview)] stRecExt
             wsPrev <- expectWorkspace stPrev
-            wsPrev.editorViewMode `shouldBe` ModePreview
-            wsPrev.macroUiState.recording `shouldBe` False
+            wsPrev.editor.editorViewMode `shouldBe` ModePreview
+            wsPrev.tools.macroUiState.recording `shouldBe` False
             cmdsPrev <- readIORef cmdRef
             elem CmdMacroStopRecording cmdsPrev `shouldBe` True
 
@@ -2154,15 +2171,15 @@ spec = do
             (stStaleRec, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtMacroRecorded 999 quickSlotId recordedSteps False)) ]
                 stRecExt
-            wsField (.macroStore) stStaleRec `shouldBe` Just defaultMacroStore
+            wsField (.tools.macroStore) stStaleRec `shouldBe` Just defaultMacroStore
 
             (stSaved, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtMacroRecorded 1 quickSlotId recordedSteps False)) ]
                 stRecExt
             wsSaved <- expectWorkspace stSaved
-            wsSaved.macroUiState.recording `shouldBe` False
-            wsSaved.macroUiState.activeRecordId `shouldBe` Nothing
-            fmap (.steps) (getActiveMacroSlot wsSaved.macroStore) `shouldBe` Just recordedSteps
+            wsSaved.tools.macroUiState.recording `shouldBe` False
+            wsSaved.tools.macroUiState.activeRecordId `shouldBe` Nothing
+            fmap (.steps) (getActiveMacroSlot wsSaved.tools.macroStore) `shouldBe` Just recordedSteps
             savedPrefs <- readIORef savedPrefsRef
             length savedPrefs `shouldBe` 1
             case savedPrefs of
@@ -2174,7 +2191,7 @@ spec = do
             -- 5. Cooperative replay: PlayActiveMacroOnce -> EvtMacroReplayNeedExtension -> CmdMacroReplayExtResult -> EvtMacroReplayFinished
             writeIORef cmdRef []
             (stPlaying, _) <- runActionQueue env [MacroAct PlayActiveMacroOnce] stSaved
-            wsField (.macroUiState.activeReplayId) stPlaying `shouldBe` Just (Just 1)
+            wsField (.tools.macroUiState.activeReplayId) stPlaying `shouldBe` Just (Just 1)
             cmdsPlay <- readIORef cmdRef
             elem (CmdMacroPlay (MacroReplayRequest 1 quickSlotId recordedSteps (MacroPlayCount 1))) cmdsPlay
                 `shouldBe` True
@@ -2192,7 +2209,7 @@ spec = do
                 isExtReplayErr (CmdMacroReplayExtResult r) = not r.ok
                 isExtReplayErr _                           = False
                 stExtDisabled :: ClientState
-                stExtDisabled = withWs (\ ws -> ws { extRuntime = ws.extRuntime { enabledExtensions = Set.empty } }) stNeedExt
+                stExtDisabled = withWs (\ ws -> ws { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.empty } } }) stNeedExt
             writeIORef cmdRef []
             (_, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtMacroReplayNeedExtension 1 (ExtensionId "ruby-tools") (CommandId "strip-ruby") Nothing "｜猫《ねこ》" 0 0)) ]
@@ -2213,13 +2230,13 @@ spec = do
             (stFinished, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtMacroReplayFinished (MacroReplayFinishedPayload 1 quickSlotId 3 MacroStopReachedEnd True))) ]
                 stNeedExt
-            wsField (.macroUiState.activeReplayId) stFinished `shouldBe` Just Nothing
+            wsField (.tools.macroUiState.activeReplayId) stFinished `shouldBe` Just Nothing
             statusNoticeMessage stFinished `shouldBe` Just "マクロを 3 回再生し、文書末尾まで完了しました。"
 
             -- Switching documents while recording emits CmdMacroStopRecording (preserving steps)
             (stRecDoc1, _) <- runActionQueue env [MacroAct ToggleMacroRecording] stFinished
             writeIORef cmdRef []
-            (stDoc2, _) <- runActionQueue env [DocumentsAct (DocumentLoaded (mkSessionSeq 1) doc2.id (Right doc2))] (withWs (\ ws -> ws { openingDocumentId = Just doc2.id }) stRecDoc1)
+            (stDoc2, _) <- runActionQueue env [DocumentsAct (DocumentLoaded (mkSessionSeq 1) doc2.id (Right doc2))] (withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just doc2.id } }) stRecDoc1)
             selectedDocId stDoc2 `shouldBe` Just doc2.id
             cmdsDocSwitch <- readIORef cmdRef
             elem CmdMacroStopRecording cmdsDocSwitch `shouldBe` True
@@ -2236,10 +2253,10 @@ spec = do
                 stFinished
             wsSlotOps <- expectWorkspace stSlotOps
             isMacroManagerModalOpen stSlotOps `shouldBe` False
-            wsSlotOps.macroStore.lastRepeatUntilEnd `shouldBe` True
-            length wsSlotOps.macroStore.slots `shouldBe` 2
+            wsSlotOps.tools.macroStore.lastRepeatUntilEnd `shouldBe` True
+            length wsSlotOps.tools.macroStore.slots `shouldBe` 2
             let namedId :: MacroSlotId
-                namedId = wsSlotOps.macroStore.activeSlotId
+                namedId = wsSlotOps.tools.macroStore.activeSlotId
             (stRenamedDel, _) <- runActionQueue env
                 [ MacroAct (StartRenameMacroSlot namedId)
                 , MacroAct (UpdateMacroRenameInput "リネーム後")
@@ -2247,22 +2264,22 @@ spec = do
                 ]
                 stSlotOps
             wsRenamedDel <- expectWorkspace stRenamedDel
-            fmap (.name) (findMacroSlot namedId wsRenamedDel.macroStore) `shouldBe` Just "リネーム後"
+            fmap (.name) (findMacroSlot namedId wsRenamedDel.tools.macroStore) `shouldBe` Just "リネーム後"
             (stDeleted, _) <- runActionQueue env [MacroAct (DeleteMacroSlot namedId)] stRenamedDel
             wsDeleted <- expectWorkspace stDeleted
-            wsDeleted.macroStore.activeSlotId `shouldBe` quickSlotId
-            findMacroSlot namedId wsDeleted.macroStore `shouldBe` Nothing
+            wsDeleted.tools.macroStore.activeSlotId `shouldBe` quickSlotId
+            findMacroSlot namedId wsDeleted.tools.macroStore `shouldBe` Nothing
 
             -- C2 regression: DocumentSoftDeleted stops recording BEFORE CmdResetEditor and never sticks recording=True
             (stRecDel, _) <- runActionQueue env [MacroAct ToggleMacroRecording] stFinished
             wsRecDel <- expectWorkspace stRecDel
             let activeRecIdForDel :: Maybe Int
-                activeRecIdForDel = wsRecDel.macroUiState.activeRecordId
+                activeRecIdForDel = wsRecDel.tools.macroUiState.activeRecordId
             writeIORef cmdRef []
             (stSoftDeleted, _) <- runActionQueue env
                 [ DocumentsAct (DocumentSoftDeleted (mkSessionSeq 1) doc1.id (Right (withDocDeletedAt (Just sampleUtcTime) doc1))) ]
                 stRecDel
-            wsField (.macroUiState.recording) stSoftDeleted `shouldBe` Just False
+            wsField (.tools.macroUiState.recording) stSoftDeleted `shouldBe` Just False
             cmdsAfterDel <- readIORef cmdRef
             case break (== CmdMacroStopRecording) cmdsAfterDel of
                 (_, CmdMacroStopRecording : restCmds) ->
@@ -2276,7 +2293,7 @@ spec = do
                 stNarrowRec :: ClientState
                 stNarrowRec =
                     withDev (\ d -> d { isNarrowViewport = True }) $
-                        withWs (\ ws -> ws { mobilePane = PaneEditor }) $
+                        withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) $
                             mapActiveEditor
                                 (\ ed -> ed
                                     { selectedDoc = cleanDoc1
@@ -2287,8 +2304,8 @@ spec = do
             writeIORef cmdRef []
             (stReturnedList, _) <- runActionQueue env [DocumentsAct ReturnToList] stNarrowRec
             wsReturnedList <- expectWorkspace stReturnedList
-            wsReturnedList.mobilePane `shouldBe` PaneList
-            wsReturnedList.macroUiState.recording `shouldBe` False
+            wsReturnedList.editor.mobilePane `shouldBe` PaneList
+            wsReturnedList.tools.macroUiState.recording `shouldBe` False
             cmdsReturn <- readIORef cmdRef
             elem CmdMacroStopRecording cmdsReturn `shouldBe` True
 
@@ -2330,8 +2347,8 @@ spec = do
                     Left _        -> defaultMacroStore
                 stBase :: ClientState
                 stBase = withWs (\ ws -> ws
-                    { macroStore = storeWithSlots
-                    , activeMenu = Just MenuEditorToolbar
+                    { ui    = ws.ui { activeMenu = Just MenuEditorToolbar }
+                    , tools = ws.tools { macroStore = storeWithSlots }
                     }) (withEditorDoc doc authBase)
 
             -- 1. Recording indicator in statusbar & toolbar overflow menu macro buttons
@@ -2353,7 +2370,10 @@ spec = do
 
             -- 2. Command palette includes macro entries with shortcut hints
             let stPalette :: ClientState
-                stPalette = withWs (\ ws -> ws { activeModal = Just ModalCommandPalette, quickPalette = ws.quickPalette { commandPaletteQuery = "マクロ" } }) stBase
+                stPalette = withWs (\ ws -> ws
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools { quickPalette = ws.tools.quickPalette { commandPaletteQuery = "マクロ" } }
+                    }) stBase
                 htmlPalette :: Text
                 htmlPalette = renderStateHtml stPalette
             htmlPalette `shouldSatisfy` Txt.isInfixOf "マクロ録画開始"
@@ -2401,9 +2421,9 @@ spec = do
             let storeNamedOnly :: MacroStore
                 storeNamedOnly = setActiveMacroSlot quickSlotId (deleteMacroSlot quickSlotId storeWithSlots)
                 stNamedOnly :: ClientState
-                stNamedOnly = withWs (\ ws -> ws { macroStore = storeNamedOnly }) stBase
+                stNamedOnly = withWs (\ ws -> ws { tools = ws.tools { macroStore = storeNamedOnly } }) stBase
             (stRepeatFallback, _) <- runActionQueue baseEnv [MacroAct (OpenMacroRepeatModal Nothing)] stNamedOnly
-            wsField (.macroUiState.repeatSlotId) stRepeatFallback `shouldBe` Just namedId
+            wsField (.tools.macroUiState.repeatSlotId) stRepeatFallback `shouldBe` Just namedId
             let htmlFallback :: Text
                 htmlFallback = renderStateHtml stRepeatFallback
             htmlFallback `shouldSatisfy` Txt.isInfixOf "見出し整形"
@@ -2417,7 +2437,7 @@ spec = do
                 ]
                 stBase
             isMacroManagerModalOpen stDelSelectedRepeat `shouldBe` True
-            wsField (.macroUiState.repeatSlotId) stDelSelectedRepeat `shouldBe` Just quickSlotId
+            wsField (.tools.macroUiState.repeatSlotId) stDelSelectedRepeat `shouldBe` Just quickSlotId
             (stExecFallbackRepeat, _) <- runActionQueue baseEnv
                 [ MacroAct (UpdateMacroRepeatCountInput "2")
                 , MacroAct ExecuteMacroRepeat
@@ -2425,20 +2445,23 @@ spec = do
                 stDelSelectedRepeat
             wsExecFallbackRepeat <- expectWorkspace stExecFallbackRepeat
             isMacroManagerModalOpen stExecFallbackRepeat `shouldBe` False
-            wsExecFallbackRepeat.macroUiState.repeatSlotId `shouldBe` quickSlotId
-            wsExecFallbackRepeat.macroUiState.activeReplayId `shouldSatisfy` isJust
+            wsExecFallbackRepeat.tools.macroUiState.repeatSlotId `shouldBe` quickSlotId
+            wsExecFallbackRepeat.tools.macroUiState.activeReplayId `shouldSatisfy` isJust
             stExecFallbackRepeat.device.lastError `shouldBe` Nothing
 
             -- 6. Empty store shows empty notices and disables repeat run / save-as-new buttons
             let stEmptyStore :: ClientState
-                stEmptyStore = withWs (\ ws -> ws { macroStore = defaultMacroStore }) stBase
+                stEmptyStore = withWs (\ ws -> ws { tools = ws.tools { macroStore = defaultMacroStore } }) stBase
             (stEmptyRepeat, _) <- runActionQueue baseEnv [MacroAct (OpenMacroRepeatModal Nothing)] stEmptyStore
             let htmlEmptyRepeat :: Text
                 htmlEmptyRepeat = renderStateHtml stEmptyRepeat
             htmlEmptyRepeat `shouldSatisfy` Txt.isInfixOf "再生できるマクロ操作が記録されていません。"
-            (stEmptyMgr, _) <- runActionQueue baseEnv [MacroAct OpenMacroManagerModal] (withWs (\ ws -> ws { activeModal = Just ModalCommandPalette, quickPalette = ws.quickPalette { commandPaletteQuery = "abc" } }) stEmptyStore)
+            (stEmptyMgr, _) <- runActionQueue baseEnv [MacroAct OpenMacroManagerModal] (withWs (\ ws -> ws
+                { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                , tools = ws.tools { quickPalette = ws.tools.quickPalette { commandPaletteQuery = "abc" } }
+                }) stEmptyStore)
             isCommandPaletteOpen stEmptyMgr `shouldBe` False
-            wsField (.quickPalette.commandPaletteQuery) stEmptyMgr `shouldBe` Just ""
+            wsField (.tools.quickPalette.commandPaletteQuery) stEmptyMgr `shouldBe` Just ""
             let htmlEmptyMgr :: Text
                 htmlEmptyMgr = renderStateHtml stEmptyMgr
             htmlEmptyMgr `shouldSatisfy` Txt.isInfixOf "まだ記録されたマクロはありません。"
@@ -2449,7 +2472,7 @@ spec = do
             (stTrashedRepeat, _) <- runActionQueue baseEnv [MacroAct (OpenMacroRepeatModal Nothing)] stTrashed
             isMacroManagerModalOpen stTrashedRepeat `shouldBe` False
             (stLeftDoc, _) <- runActionQueue baseEnv [DocumentsAct (SetEditorViewMode ModePreview)] stRepeatOpen
-            wsField (.macroUiState.repeatError) stLeftDoc `shouldBe` Just Nothing
+            wsField (.tools.macroUiState.repeatError) stLeftDoc `shouldBe` Just Nothing
 
 
     describe "M50 Phase 1: Quick switcher & command palette data model, fuzzy/MRU ranking, and ScQuickSwitcher shortcut" $ do
@@ -2673,7 +2696,7 @@ spec = do
                 (pure FilePickCancelled)
             authBase <- mkAuthenticatedState
             let stWithMenus :: ClientState
-                stWithMenus = withWs (\ ws -> ws { activeMenu = Just MenuHeader }) authBase
+                stWithMenus = withWs (\ ws -> ws { ui = ws.ui { activeMenu = Just MenuHeader } }) authBase
             (stAfterEvt, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScQuickSwitcher))] stWithMenus
             isMenuOpen MenuHeader stAfterEvt `shouldBe` False
             isMenuOpen MenuEditorToolbar stAfterEvt `shouldBe` False
@@ -2698,38 +2721,40 @@ spec = do
             docB <- mkSampleDocument "m50-p2-doc-b" "注文の多い料理店"
             let stNoDoc :: ClientState
                 stNoDoc = withWs (\ ws -> ws
-                    { activeEditor      = Nothing
-                    , documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
-                    , mobilePane        = PaneList
+                    { list   = ws.list { documentSummaries = [toDocumentSummary docA, toDocumentSummary docB] }
+                    , editor = ws.editor
+                        { activeEditor = Nothing
+                        , mobilePane   = PaneList
+                        }
                     }) authBase
 
             -- 1. Unselected document + mobile PaneList can launch Quick Switcher and Command Palette
             (stQuick, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScQuickSwitcher))] stNoDoc
             wsQuick <- expectWorkspace stQuick
             isCommandPaletteOpen stQuick `shouldBe` True
-            wsQuick.quickPalette.paletteMode `shouldBe` PaletteModeQuickSwitcher
-            wsQuick.quickPalette.paletteActiveIndex `shouldBe` 0
+            wsQuick.tools.quickPalette.paletteMode `shouldBe` PaletteModeQuickSwitcher
+            wsQuick.tools.quickPalette.paletteActiveIndex `shouldBe` 0
             cmdsOpen <- readIORef cmdRef
             cmdsOpen `shouldContain` [CmdFocusCommandPaletteInput]
 
             -- 2. Switching to Commands mode clears query & resets active index; pressing same shortcut again toggles closed
             (stWithQuery, _) <- runActionQueue env [PaletteAct (UpdateCommandPaletteQuery "銀河"), EditorAct (EditorEventReceived (EvtPaletteKeyNav "next"))] stQuick
-            wsField (.quickPalette.commandPaletteQuery) stWithQuery `shouldBe` Just "銀河"
+            wsField (.tools.quickPalette.commandPaletteQuery) stWithQuery `shouldBe` Just "銀河"
             (stCmdMode, _) <- runActionQueue env [PaletteAct (SetPaletteMode PaletteModeCommands)] stWithQuery
             wsCmdMode <- expectWorkspace stCmdMode
             isCommandPaletteOpen stCmdMode `shouldBe` True
-            wsCmdMode.quickPalette.paletteMode `shouldBe` PaletteModeCommands
-            wsCmdMode.quickPalette.commandPaletteQuery `shouldBe` ""
-            wsCmdMode.quickPalette.paletteActiveIndex `shouldBe` 0
+            wsCmdMode.tools.quickPalette.paletteMode `shouldBe` PaletteModeCommands
+            wsCmdMode.tools.quickPalette.commandPaletteQuery `shouldBe` ""
+            wsCmdMode.tools.quickPalette.paletteActiveIndex `shouldBe` 0
 
             -- 3. ArrowDown / ArrowUp emit CmdScrollActivePaletteOption and wrap safely
             writeIORef cmdRef []
             (stNav1, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtPaletteKeyNav "next"))] stCmdMode
-            wsField (.quickPalette.paletteActiveIndex) stNav1 `shouldBe` Just 1
+            wsField (.tools.quickPalette.paletteActiveIndex) stNav1 `shouldBe` Just 1
             cmdsNav <- readIORef cmdRef
             cmdsNav `shouldContain` [CmdScrollActivePaletteOption]
             (stNav0, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtPaletteKeyNav "prev"))] stNav1
-            wsField (.quickPalette.paletteActiveIndex) stNav0 `shouldBe` Just 0
+            wsField (.tools.quickPalette.paletteActiveIndex) stNav0 `shouldBe` Just 0
 
             -- 4. ToggleCommandPalette while already in PaletteModeCommands closes the palette
             (stClosed, _) <- runActionQueue env [PaletteAct ToggleCommandPalette] stNav0
@@ -2737,7 +2762,7 @@ spec = do
 
             -- 5. Blocking modal (e.g. confirmEmptyTrash) prevents opening palette over destructive confirmation
             let stBlocking :: ClientState
-                stBlocking = withWs (\ ws -> ws { activeConfirm = Just DlgEmptyTrash }) stNoDoc
+                stBlocking = withWs (\ ws -> ws { ui = ws.ui { activeConfirm = Just DlgEmptyTrash } }) stNoDoc
             (stBlocked, _) <- runActionQueue env [PaletteAct OpenQuickSwitcher] stBlocking
             isCommandPaletteOpen stBlocked `shouldBe` False
 
@@ -2755,18 +2780,20 @@ spec = do
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) docTrash
                 stWithCache :: ClientState
                 stWithCache = withWs (\ ws -> ws
-                    { documentSummaries  = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary trashedDoc]
-                    , cachedDocSummaries = Map.fromList
+                    { list   = ws.list { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary trashedDoc] }
+                    , editor = ws.editor { openingDocumentId = Just doc2.id }
+                    , cache  = ws.cache
+                        { cachedDocSummaries = Map.fromList
                         [ (doc3.id, CachedDocumentSummary aliceUid (toDocumentSummary doc3) sampleLaterUtcTime)
                         , (docOther.id, CachedDocumentSummary otherUid (toDocumentSummary docOther) sampleLaterUtcTime)
                         ]
-                    , openingDocumentId  = Just doc2.id
+                        }
                     }) authBase
 
             -- Opening an active doc records MRU; trashed doc is excluded from candidates & MRU
             let stOpened2 :: ClientState
                 stOpened2 = applyDocumentLoaded jaMessages doc2.id (Right doc2) stWithCache
-            wsField (.quickPalette.recentDocIds) stOpened2 `shouldBe` Just [doc2.id]
+            wsField (.tools.quickPalette.recentDocIds) stOpened2 `shouldBe` Just [doc2.id]
             let cands :: [QuickDocCandidate]
                 cands = buildQuickDocCandidates jaMessages stOpened2
             Set.fromList (map (\ c -> c.summary.id) cands) `shouldBe` Set.fromList [doc1.id, doc2.id, doc3.id]
@@ -2776,11 +2803,11 @@ spec = do
             -- Soft delete removes document from MRU; create adds to MRU
             let stSoftDel :: ClientState
                 stSoftDel = applyDocumentSoftDeleted jaMessages doc2.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc2)) stOpened2
-            wsField (.quickPalette.recentDocIds) stSoftDel `shouldBe` Just []
+            wsField (.tools.quickPalette.recentDocIds) stSoftDel `shouldBe` Just []
             doc4 <- mkSampleDocument "m50-p2-doc-4" "新規作成文書"
             let stCreated :: ClientState
                 stCreated = applyDocumentCreated jaMessages (Right doc4) stSoftDel
-            wsField (.quickPalette.recentDocIds) stCreated `shouldBe` Just [doc4.id]
+            wsField (.tools.quickPalette.recentDocIds) stCreated `shouldBe` Just [doc4.id]
 
             -- Selecting another doc while current draft is dirty opens unsaved navigation confirmation (M18/M25)
             (env, _, _, _, _, _) <- mkFullMockClientEnv
@@ -2789,10 +2816,12 @@ spec = do
                 (pure FilePickCancelled)
             let stDirty :: ClientState
                 stDirty = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeQuickSwitcher
                         , commandPaletteQuery = ""
+                        }
                         }
                     }) $ mapActiveEditor
                     (\ ed -> ed
@@ -2815,9 +2844,9 @@ spec = do
                 envWithRouter :: ClientEnv
                 envWithRouter = env { router = recordingRouter }
                 stMobileList :: ClientState
-                stMobileList = withWs (\ ws -> ws { mobilePane = PaneList }) stDirty
+                stMobileList = withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) stDirty
             (stBackToEditor, _) <- runActionQueue envWithRouter [PaletteAct (SelectQuickSwitcherDocument doc2.id)] stMobileList
-            wsField (.mobilePane) stBackToEditor `shouldBe` Just PaneEditor
+            wsField (.editor.mobilePane) stBackToEditor `shouldBe` Just PaneEditor
             pendingNavigationMaybe stBackToEditor `shouldBe` Nothing
             pushedRoutes <- readIORef routeLogRef
             pushedRoutes `shouldContain` [(HistoryPush, "/documents/m50-p2-doc-2")]
@@ -2825,30 +2854,38 @@ spec = do
             -- MRU lifecycle: trashed load, TabDocDeleted, local discard, TabDocSaved ID promotion, and logout reset
             let stTrashedLoad :: ClientState
                 stTrashedLoad = applyDocumentLoaded jaMessages doc2.id (Right (withDocDeletedAt (Just sampleLaterUtcTime) doc2))
-                    (withWs (\ ws -> ws { openingDocumentId = Just doc2.id }) stOpened2)
-            wsField (.quickPalette.recentDocIds) stTrashedLoad `shouldBe` Just []
+                    (withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just doc2.id } }) stOpened2)
+            wsField (.tools.quickPalette.recentDocIds) stTrashedLoad `shouldBe` Just []
 
             localId <- expectRight (mkLocalDocumentId sampleLaterUtcTime 1)
             let stWithLocalMru :: ClientState
-                stWithLocalMru = withWs (\ ws -> ws { activeModal = Nothing, quickPalette = setRecentDocIds [localId, doc2.id] ws.quickPalette }) stOpened2
+                stWithLocalMru = withWs (\ ws -> ws
+                    { ui    = ws.ui { activeModal = Nothing }
+                    , tools = ws.tools { quickPalette = setRecentDocIds [localId, doc2.id] ws.tools.quickPalette }
+                    }) stOpened2
             (stPromoted, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabDocSaved aliceUid (Just localId) doc1.id initialRevisionNumber))] stWithLocalMru
-            wsField (.quickPalette.recentDocIds) stPromoted `shouldBe` Just [doc1.id, doc2.id]
+            wsField (.tools.quickPalette.recentDocIds) stPromoted `shouldBe` Just [doc1.id, doc2.id]
 
             (stTabDeleted, _) <- runActionQueue env [OfflineSyncAct (TabEventReceived (TabDocDeleted aliceUid doc1.id TabPermanentDelete))] stPromoted
-            wsField (.quickPalette.recentDocIds) stTabDeleted `shouldBe` Just [doc2.id]
+            wsField (.tools.quickPalette.recentDocIds) stTabDeleted `shouldBe` Just [doc2.id]
 
             localDoc <- mkSampleDocument (toText localId) "オフライン下書き"
             let stLocalSelected :: ClientState
                 stLocalSelected = withWs (\ ws -> ws
-                    { documentSummaries = [toDocumentSummary localDoc]
-                    , quickPalette      = setRecentDocIds [localId, doc2.id] ws.quickPalette
+                    { list  = ws.list { documentSummaries = [toDocumentSummary localDoc] }
+                    , tools = ws.tools { quickPalette = setRecentDocIds [localId, doc2.id] ws.tools.quickPalette }
                     }) (withEditorDoc localDoc stOpened2)
             (stLocalDiscarded, _) <- runActionQueue env [DocumentsAct (ConfirmSoftDeleteDocument localId)] stLocalSelected
-            wsField (.quickPalette.recentDocIds) stLocalDiscarded `shouldBe` Just [doc2.id]
+            wsField (.tools.quickPalette.recentDocIds) stLocalDiscarded `shouldBe` Just [doc2.id]
 
             let stResetUnauth :: ClientState
                 stResetUnauth = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing
-                    (withWs (\ ws -> ws { activeModal = Nothing, quickPalette = ws.quickPalette { recentCmdKeys = [PalKeyApp AppCmdPrintDocument], commandPaletteQuery = "" } }) stOpened2)
+                    (withWs (\ ws -> ws
+                        { ui    = ws.ui { activeModal = Nothing }
+                        , tools = ws.tools
+                            { quickPalette = ws.tools.quickPalette { recentCmdKeys = [PalKeyApp AppCmdPrintDocument], commandPaletteQuery = "" }
+                            }
+                        }) stOpened2)
             isUnauthenticatedSession stResetUnauth `shouldBe` True
             workspaceMaybe stResetUnauth `shouldBe` Nothing
 
@@ -2873,11 +2910,15 @@ spec = do
                     }
                 stReady :: ClientState
                 stReady = withWs (\ ws -> ws
-                    { editorViewMode = ModeEdit
-                    , mobilePane     = PaneList
-                    , macroStore     = defaultMacroStore
+                    { editor = ws.editor
+                        { editorViewMode = ModeEdit
+                        , mobilePane     = PaneList
+                        }
+                    , tools  = ws.tools
+                        { macroStore = defaultMacroStore
                         { activeSlotId = namedSlot.slotId
                         , slots        = [namedSlot, emptySlot]
+                        }
                         }
                     }) (withEditorDoc doc authBase)
 
@@ -2896,7 +2937,7 @@ spec = do
 
             -- Without a document selected, doc-scoped commands (e.g. Print, Save) are disabled while global commands stay enabled
             let stNoDoc :: ClientState
-                stNoDoc = withWs (\ ws -> ws { activeEditor = Nothing }) stReady
+                stNoDoc = withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) stReady
                 noDocCmds :: [QuickCommandCandidate ClientAction]
                 noDocCmds = buildPaletteCommands jaMessages stNoDoc
             any (\ c -> c.key == PalKeyApp AppCmdPrintDocument && c.isDisabled) noDocCmds `shouldBe` True
@@ -2908,8 +2949,8 @@ spec = do
             wsPrinted <- expectWorkspace stPrinted
             cmdsPrint <- readIORef cmdRef
             cmdsPrint `shouldContain` [CmdPrintWindow]
-            wsPrinted.mobilePane `shouldBe` PaneEditor
-            take 1 wsPrinted.quickPalette.recentCmdKeys `shouldBe` [PalKeyApp AppCmdPrintDocument]
+            wsPrinted.editor.mobilePane `shouldBe` PaneEditor
+            take 1 wsPrinted.tools.quickPalette.recentCmdKeys `shouldBe` [PalKeyApp AppCmdPrintDocument]
 
             -- Executing AppCmdCycleTheme & AppCmdCycleLayoutDensity cycle cleanly
             (stTheme1, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdCycleTheme)] stReady
@@ -2922,12 +2963,12 @@ spec = do
             -- Executing AppCmdToggleVerticalPreview switches horizontal -> vertical and ModeEdit -> ModePreview
             (stVert, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdToggleVerticalPreview)] stReady
             stVert.device.displaySettings.synced.previewWritingDirection `shouldBe` WritingVertical
-            wsField (.editorViewMode) stVert `shouldBe` Just ModePreview
+            wsField (.editor.editorViewMode) stVert `shouldBe` Just ModePreview
 
             -- Executing ExecutePaletteMacroSlot starts replay for that specific slot and boosts it in MRU
             writeIORef cmdRef []
             (stSlotRun, _) <- runActionQueue env [PaletteAct (ExecutePaletteMacroSlot namedSlot.slotId)] stReady
-            wsField (take 1 . (.quickPalette.recentCmdKeys)) stSlotRun `shouldBe` Just [PalKeyMacroRunSlot namedSlot.slotId]
+            wsField (take 1 . (.tools.quickPalette.recentCmdKeys)) stSlotRun `shouldBe` Just [PalKeyMacroRunSlot namedSlot.slotId]
             cmdsSlot <- readIORef cmdRef
             let isMacroPlayCmd :: EditorCommand -> Bool
                 isMacroPlayCmd CmdMacroPlay{} = True
@@ -2940,7 +2981,7 @@ spec = do
             -- Deleting a macro slot prunes its MRU entry from recentCmdKeys
             (stAfterSlotDelete, _) <- runActionQueue env [MacroAct (DeleteMacroSlot namedSlot.slotId)] stSlotRun
             wsAfterSlotDelete <- expectWorkspace stAfterSlotDelete
-            wsAfterSlotDelete.quickPalette.recentCmdKeys `shouldNotSatisfy` elem (PalKeyMacroRunSlot namedSlot.slotId)
+            wsAfterSlotDelete.tools.quickPalette.recentCmdKeys `shouldNotSatisfy` elem (PalKeyMacroRunSlot namedSlot.slotId)
 
             -- AppCmdSyncNow stays enabled while offline (aligned with viewSyncStatusIndicator / TriggerSyncQueue)
             let stOffline :: ClientState
@@ -2956,84 +2997,92 @@ spec = do
                 cmdIdTrim = CommandId "trim"
                 stWithTrailing :: ClientState
                 stWithTrailing = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { editor = ws.editor { mobilePane = PaneList }
+                    , ui     = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools  = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeCommands
                         , commandPaletteQuery = ""
                         }
-                    , mobilePane   = PaneList
+                        }
                     }) (setActiveDraft (draftFromDocument (withDocBody (DocumentBody "abc   \ndef  ") doc)) stReady)
             (stExtDone, _) <- runActionQueue env [PaletteAct (ExecutePaletteExtensionCommand extIdTrim cmdIdTrim)] stWithTrailing
             wsExtDone <- expectWorkspace stExtDone
             isCommandPaletteOpen stExtDone `shouldBe` False
-            wsExtDone.mobilePane `shouldBe` PaneEditor
+            wsExtDone.editor.mobilePane `shouldBe` PaneEditor
             (activeDraftOrEmpty stExtDone).body `shouldBe` DocumentBody "abc\ndef"
-            take 1 wsExtDone.quickPalette.recentCmdKeys `shouldBe` [PalKeyExt extIdTrim cmdIdTrim]
+            take 1 wsExtDone.tools.quickPalette.recentCmdKeys `shouldBe` [PalKeyExt extIdTrim cmdIdTrim]
 
             -- ExecutePaletteMacroBasic MacroBasicOpenManager opens manager modal and records MRU
-            (stMacroMgr, _) <- runActionQueue env [PaletteAct (ExecutePaletteMacroBasic MacroBasicOpenManager)] (withWs (\ ws -> ws { activeModal = Just ModalCommandPalette }) stReady)
+            (stMacroMgr, _) <- runActionQueue env [PaletteAct (ExecutePaletteMacroBasic MacroBasicOpenManager)] (withWs (\ ws -> ws { ui = ws.ui { activeModal = Just ModalCommandPalette } }) stReady)
             isCommandPaletteOpen stMacroMgr `shouldBe` False
             isMacroManagerModalOpen stMacroMgr `shouldBe` True
-            wsField (take 1 . (.quickPalette.recentCmdKeys)) stMacroMgr `shouldBe` Just [PalKeyMacroOpenManager]
+            wsField (take 1 . (.tools.quickPalette.recentCmdKeys)) stMacroMgr `shouldBe` Just [PalKeyMacroOpenManager]
 
             -- Keyboard confirm (EvtPaletteKeyNav "confirm") executes enabled command and blocks disabled commands without mutating MRU
             let stConfirmEnabled :: ClientState
                 stConfirmEnabled = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeCommands
                         , commandPaletteQuery = "配色テーマ"
                         , paletteActiveIndex  = 0
+                        }
                         }
                     }) stNoDoc
             (stConfirmedTheme, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtPaletteKeyNav "confirm"))] stConfirmEnabled
             isCommandPaletteOpen stConfirmedTheme `shouldBe` False
             stConfirmedTheme.device.displaySettings.synced.theme `shouldBe` ThemeLight
-            wsField (take 1 . (.quickPalette.recentCmdKeys)) stConfirmedTheme `shouldBe` Just [PalKeyApp AppCmdCycleTheme]
+            wsField (take 1 . (.tools.quickPalette.recentCmdKeys)) stConfirmedTheme `shouldBe` Just [PalKeyApp AppCmdCycleTheme]
 
             writeIORef cmdRef []
             let stConfirmDisabled :: ClientState
                 stConfirmDisabled = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { editor = ws.editor { mobilePane = PaneList }
+                    , ui     = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools  = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeCommands
                         , commandPaletteQuery = "現在の文書を印刷"
                         , paletteActiveIndex  = 0
                         }
-                    , mobilePane   = PaneList
+                        }
                     }) stNoDoc
             (stStillOpen, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtPaletteKeyNav "confirm"))] stConfirmDisabled
             wsStillOpen <- expectWorkspace stStillOpen
             isCommandPaletteOpen stStillOpen `shouldBe` True
-            wsStillOpen.quickPalette.recentCmdKeys `shouldBe` []
-            wsStillOpen.mobilePane `shouldBe` PaneList
+            wsStillOpen.tools.quickPalette.recentCmdKeys `shouldBe` []
+            wsStillOpen.editor.mobilePane `shouldBe` PaneList
             readIORef cmdRef `shouldReturn` []
 
             -- Direct dispatch of disabled app/extension/macro commands is a complete no-op (no MRU pollution or pane flip)
             let stPreviewNoMacro :: ClientState
                 stPreviewNoMacro = withWs (\ ws -> ws
-                    { editorViewMode  = ModePreview
-                    , revisionHistory = setRevisionHistoryOpen True ws.revisionHistory
-                    , mobilePane      = PaneList
-                    , activeModal     = Just ModalCommandPalette
+                    { editor = ws.editor
+                        { editorViewMode = ModePreview
+                        , mobilePane     = PaneList
+                        }
+                    , ui     = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools  = ws.tools { revisionHistory = setRevisionHistoryOpen True ws.tools.revisionHistory }
                     }) stReady
-            (stNoOpApp, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdPrintDocument)] (withWs (\ ws -> ws { mobilePane = PaneList }) stNoDoc)
+            (stNoOpApp, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdPrintDocument)] (withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneList } }) stNoDoc)
             wsNoOpApp <- expectWorkspace stNoOpApp
-            wsNoOpApp.quickPalette.recentCmdKeys `shouldBe` []
-            wsNoOpApp.mobilePane `shouldBe` PaneList
+            wsNoOpApp.tools.quickPalette.recentCmdKeys `shouldBe` []
+            wsNoOpApp.editor.mobilePane `shouldBe` PaneList
             (stNoOpExt, _) <- runActionQueue env [PaletteAct (ExecutePaletteExtensionCommand extIdTrim cmdIdTrim)] stPreviewNoMacro
             wsNoOpExt <- expectWorkspace stNoOpExt
-            wsNoOpExt.quickPalette.recentCmdKeys `shouldBe` []
-            wsNoOpExt.mobilePane `shouldBe` PaneList
+            wsNoOpExt.tools.quickPalette.recentCmdKeys `shouldBe` []
+            wsNoOpExt.editor.mobilePane `shouldBe` PaneList
             isCommandPaletteOpen stNoOpExt `shouldBe` True
             (stNoOpMacroBasic, _) <- runActionQueue env [PaletteAct (ExecutePaletteMacroBasic MacroBasicPlayActive)] stPreviewNoMacro
             wsNoOpMacroBasic <- expectWorkspace stNoOpMacroBasic
-            wsNoOpMacroBasic.quickPalette.recentCmdKeys `shouldBe` []
-            wsNoOpMacroBasic.mobilePane `shouldBe` PaneList
+            wsNoOpMacroBasic.tools.quickPalette.recentCmdKeys `shouldBe` []
+            wsNoOpMacroBasic.editor.mobilePane `shouldBe` PaneList
             (stNoOpMacroSlot, _) <- runActionQueue env [PaletteAct (ExecutePaletteMacroSlot emptySlot.slotId)] stReady
             wsNoOpMacroSlot <- expectWorkspace stNoOpMacroSlot
-            wsNoOpMacroSlot.quickPalette.recentCmdKeys `shouldBe` []
-            wsNoOpMacroSlot.mobilePane `shouldBe` PaneList
+            wsNoOpMacroSlot.tools.quickPalette.recentCmdKeys `shouldBe` []
+            wsNoOpMacroSlot.editor.mobilePane `shouldBe` PaneList
 
         it "renders WAI-ARIA 1.2 combobox/listbox markup, unselected launch triggers, empty-match safety, and custom shortcut/macro items in View.hs" $ do
             authBase <- mkAuthenticatedState
@@ -3050,8 +3099,8 @@ spec = do
                     }
                 stNoDocClosed :: ClientState
                 stNoDocClosed = withWs (\ ws -> ws
-                    { activeEditor      = Nothing
-                    , documentSummaries = [toDocumentSummary docA]
+                    { list   = ws.list { documentSummaries = [toDocumentSummary docA] }
+                    , editor = ws.editor { activeEditor = Nothing }
                     }) authBase
                 htmlTriggers :: Text
                 htmlTriggers = renderClientHtml stNoDocClosed
@@ -3065,12 +3114,14 @@ spec = do
             -- Quick Switcher modal renders when authenticated even with selectedDocument == Nothing
             let stQuickOpen :: ClientState
                 stQuickOpen = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeQuickSwitcher
                         , paletteActiveIndex  = 0
                         , recentDocIds        = [docA.id]
                         , commandPaletteQuery = ""
+                        }
                         }
                     }) stNoDocClosed
                 htmlQuick :: Text
@@ -3093,7 +3144,7 @@ spec = do
 
             -- 0-match query omits aria-activedescendant, marks aria-expanded="false", and retains #tt-command-palette-listbox in DOM
             let stZeroMatch :: ClientState
-                stZeroMatch = withWs (\ ws -> ws { quickPalette = ws.quickPalette { commandPaletteQuery = "該当しない文書名xyz" } }) stQuickOpen
+                stZeroMatch = withWs (\ ws -> ws { tools = ws.tools { quickPalette = ws.tools.quickPalette { commandPaletteQuery = "該当しない文書名xyz" } } }) stQuickOpen
                 htmlZero :: Text
                 htmlZero = renderClientHtml stZeroMatch
             Txt.isInfixOf "aria-activedescendant=" htmlZero `shouldBe` False
@@ -3104,10 +3155,12 @@ spec = do
             -- Command mode with no doc selected renders aria-disabled="true" on doc-scoped commands
             let stCmdNoDoc :: ClientState
                 stCmdNoDoc = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeCommands
                         , commandPaletteQuery = ""
+                        }
                         }
                     }) stNoDocClosed
                 htmlCmdNoDoc :: Text
@@ -3117,14 +3170,16 @@ spec = do
             -- Command mode renders named macro slot item + category badges + keyboard hint
             let stCmdOpen :: ClientState
                 stCmdOpen = withWs (\ ws -> ws
-                    { activeModal  = Just ModalCommandPalette
-                    , quickPalette = ws.quickPalette
+                    { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                    , tools = ws.tools
+                        { quickPalette = ws.tools.quickPalette
                         { paletteMode         = PaletteModeCommands
                         , commandPaletteQuery = ""
                         }
-                    , macroStore   = defaultMacroStore
+                        , macroStore   = defaultMacroStore
                         { activeSlotId = namedSlot.slotId
                         , slots        = [namedSlot]
+                        }
                         }
                     }) (withEditorDoc docA stNoDocClosed)
                 htmlCmd :: Text
@@ -3153,9 +3208,9 @@ spec = do
                 extStr = ExtensionId "markdown-structure-tools"
             -- All 3 new extensions default to opt-in (disabled)
             wsAuthBase <- expectWorkspace authBase
-            Set.member extMs wsAuthBase.extRuntime.enabledExtensions `shouldBe` False
-            Set.member extTbl wsAuthBase.extRuntime.enabledExtensions `shouldBe` False
-            Set.member extStr wsAuthBase.extRuntime.enabledExtensions `shouldBe` False
+            Set.member extMs wsAuthBase.tools.extRuntime.enabledExtensions `shouldBe` False
+            Set.member extTbl wsAuthBase.tools.extRuntime.enabledExtensions `shouldBe` False
+            Set.member extStr wsAuthBase.tools.extRuntime.enabledExtensions `shouldBe` False
 
             -- Enable all 3 and execute one command from each
             (stAfter, _) <- runActionQueue env
@@ -3191,8 +3246,8 @@ spec = do
                 authBase = withDev (\ d -> d
                     { displaySettings = setDisplayDevice (defaultDeviceLayoutPrefs { extQuickBarMode = ExtQuickBarExpanded }) defaultDisplaySettings
                     }) $ withWs (\ ws -> ws
-                    { activeModal = Just (ModalSettings SettingsTabExtensions)
-                    }) (withEditorDoc doc authInit)
+                        { ui = ws.ui { activeModal = Just (ModalSettings SettingsTabExtensions) }
+                        }) (withEditorDoc doc authInit)
                 extTrim = ExtensionId "trim-trailing-spaces"
                 extMd   = ExtensionId "markdown-formatter"
                 extRuby = ExtensionId "ruby-tools"
@@ -3202,16 +3257,16 @@ spec = do
                 cmdNorm = CommandId "normalize-ruby"
 
             -- Default mode (Nothing) shows first command per enabled extension (3 items)
-            wsField (.extRuntime.pinnedQuickCommands) authBase `shouldBe` Just Nothing
+            wsField (.tools.extRuntime.pinnedQuickCommands) authBase `shouldBe` Just Nothing
             map (\ (e, c) -> (e.metadata.extensionId, c.commandId)) (effectiveQuickBarCommands authBase)
                 `shouldBe` [(extTrim, cmdTrim), (extMd, cmdFmt), (extRuby, cmdNorm)]
 
             -- Pinning a 2nd command (insert-toc) materializes custom pins and removes take 1 restriction
             (stPinned, _) <- runActionQueue env [ExtensionAct (TogglePinQuickBarCommand extMd cmdToc)] authBase
-            wsField (.extRuntime.pinnedQuickCommands) stPinned
+            wsField (.tools.extRuntime.pinnedQuickCommands) stPinned
                 `shouldBe` Just (Just [(extTrim, cmdTrim), (extMd, cmdFmt), (extRuby, cmdNorm), (extMd, cmdToc)])
             let stBarView :: ClientState
-                stBarView = withWs (\ ws -> ws { activeModal = Nothing }) stPinned
+                stBarView = withWs (\ ws -> ws { ui = ws.ui { activeModal = Nothing } }) stPinned
                 htmlWithBoth :: Text
                 htmlWithBoth = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBarView (viewClient jaMessages stBarView)))
             htmlWithBoth `shouldSatisfy` Txt.isInfixOf "Markdown 書式整形"
@@ -3219,7 +3274,7 @@ spec = do
 
             -- Move insert-toc up once -> swaps with normalize-ruby
             (stMoved, _) <- runActionQueue env [ExtensionAct (MovePinQuickBarCommand extMd cmdToc (-1))] stPinned
-            wsField (.extRuntime.pinnedQuickCommands) stMoved
+            wsField (.tools.extRuntime.pinnedQuickCommands) stMoved
                 `shouldBe` Just (Just [(extTrim, cmdTrim), (extMd, cmdFmt), (extMd, cmdToc), (extRuby, cmdNorm)])
 
             -- Disable markdown-formatter -> hidden from effectiveQuickBarCommands, yet Move up on normalize-ruby skips disabled items without deleting them
@@ -3228,7 +3283,7 @@ spec = do
                 , ExtensionAct (MovePinQuickBarCommand extRuby cmdNorm (-1))
                 ]
                 stMoved
-            wsField (.extRuntime.pinnedQuickCommands) stSkipDisabled
+            wsField (.tools.extRuntime.pinnedQuickCommands) stSkipDisabled
                 `shouldBe` Just (Just [(extRuby, cmdNorm), (extMd, cmdFmt), (extMd, cmdToc), (extTrim, cmdTrim)])
             map (\ (e, c) -> (e.metadata.extensionId, c.commandId)) (effectiveQuickBarCommands stSkipDisabled)
                 `shouldBe` [(extRuby, cmdNorm), (extTrim, cmdTrim)]
@@ -3246,7 +3301,7 @@ spec = do
             htmlPanelEmpty `shouldSatisfy` Txt.isInfixOf "tt-ext-qb-reset-btn"
 
             (stReset, _) <- runActionQueue env [ExtensionAct ResetQuickBarCommands] stEmptyQb
-            wsField (.extRuntime.pinnedQuickCommands) stReset `shouldBe` Just Nothing
+            wsField (.tools.extRuntime.pinnedQuickCommands) stReset `shouldBe` Just Nothing
 
             -- IndexedDB JSON & M54 server payload round-trip
             written <- readIORef prefsWrittenRef
@@ -3294,7 +3349,9 @@ spec = do
                 extStr = ExtensionId "markdown-structure-tools"
                 stBase :: ClientState
                 stBase = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.insert extStr ws.extRuntime.enabledExtensions }
+                    { tools = ws.tools
+                        { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.insert extStr ws.tools.extRuntime.enabledExtensions }
+                        }
                     }) $ setActiveDraft
                     EditorDraft
                         { titleInput  = "新タイトル"
@@ -3367,11 +3424,15 @@ spec = do
                 cmdPrefix = CommandId "prefix-suffix-lines"
                 stOpen :: ClientState
                 stOpen = withWs (\ ws -> ws
-                    { prefsSync  = ws.prefsSync
+                    { tools   = ws.tools
+                        { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.insert extTf ws.tools.extRuntime.enabledExtensions }
+                        }
+                    , account = ws.account
+                        { prefsSync = ws.account.prefsSync
                         { prefsLocalLoaded  = True
                         , prefsServerLoaded = True
                         }
-                    , extRuntime = ws.extRuntime { enabledExtensions = Set.insert extTf ws.extRuntime.enabledExtensions }
+                        }
                     }) $ mapActiveEditor
                     (\ ed -> ed
                         { draft     = withDraftBody (DocumentBody "line1   \nline2\t\n") (draftFromDocument doc)
@@ -3380,7 +3441,7 @@ spec = do
                     (applyDocumentCreated jaMessages (Right doc) authBase)
             -- Opt in Format on Save hook for trim-trailing-spaces/trim
             (stHookOn, _) <- runActionQueue env [ExtensionAct (ToggleSaveHookCommand extTrim cmdTrim)] stOpen
-            wsField (.extRuntime.saveHookCommands) stHookOn `shouldBe` Just [(extTrim, cmdTrim)]
+            wsField (.tools.extRuntime.saveHookCommands) stHookOn `shouldBe` Just [(extTrim, cmdTrim)]
 
             -- SaveCurrentDocument runs save hook BEFORE sending PUT /api/documents/{id}
             (stAfterSave, _) <- runActionQueue env [DocumentsAct SaveCurrentDocument] stHookOn
@@ -3442,7 +3503,7 @@ spec = do
                 stPromptDone
             wsSanitizedParams <- expectWorkspace stSanitizedParams
             let lintParamMap :: Map.Map Text Text
-                lintParamMap = Map.findWithDefault Map.empty (extLint, cmdLint) wsSanitizedParams.extRuntime.extensionParams
+                lintParamMap = Map.findWithDefault Map.empty (extLint, cmdLint) wsSanitizedParams.tools.extRuntime.extensionParams
             Map.lookup "max_sentence_chars" lintParamMap `shouldBe` Just "500"
             fmap Txt.length (Map.lookup "custom_ng_words" lintParamMap) `shouldBe` Just 1024
             fmap (Txt.any (== '\0')) (Map.lookup "custom_ng_words" lintParamMap) `shouldBe` Just False
@@ -3460,15 +3521,17 @@ spec = do
                 cmdLint = CommandId "lint-japanese-prose"
                 stLintBase :: ClientState
                 stLintBase = withWs (\ ws -> ws
-                    { extRuntime = ws.extRuntime { enabledExtensions = Set.insert extLint ws.extRuntime.enabledExtensions }
+                    { tools = ws.tools
+                        { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.insert extLint ws.tools.extRuntime.enabledExtensions }
+                        }
                     }) $ setActiveDraft
                     (withDraftBody (DocumentBody "見れるし食べれない。できるし、できるし、出来る。\n") (draftFromDocument doc))
                     (applyDocumentCreated jaMessages (Right doc) authBase)
             -- Run lint command -> populates diagnostics, opens Inspector on Diagnostics tab, dispatches CmdSetDiagnostics with active locale
             (stLinted, _) <- runActionQueue env [ExtensionAct (RunExtensionCommand extLint cmdLint)] stLintBase
             wsLinted <- expectWorkspace stLinted
-            wsLinted.inspectorTab `shouldBe` Just InspectorDiagnostics
-            length wsLinted.extRuntime.lintDiagnostics `shouldBe` 3
+            wsLinted.ui.inspectorTab `shouldBe` Just InspectorDiagnostics
+            length wsLinted.tools.extRuntime.lintDiagnostics `shouldBe` 3
             cmdsAfterLint <- readIORef editorCmdsRef
             any (\case CmdSetDiagnostics ResolvedLocaleJa ds -> length ds == 3; _ -> False) cmdsAfterLint `shouldBe` True
 
@@ -3478,7 +3541,7 @@ spec = do
             wsLintedEn <- expectWorkspace stLintedEn
             cmdsAfterLocaleSwitch <- readIORef editorCmdsRef
             any (\case CmdSetDiagnostics ResolvedLocaleEn ds -> length ds == 3; _ -> False) cmdsAfterLocaleSwitch `shouldBe` True
-            encodeEditorCommandJson (CmdSetDiagnostics ResolvedLocaleEn wsLintedEn.extRuntime.lintDiagnostics)
+            encodeEditorCommandJson (CmdSetDiagnostics ResolvedLocaleEn wsLintedEn.tools.extRuntime.lintDiagnostics)
                 `shouldSatisfy` Txt.isInfixOf "ra-nuki"
 
             -- View renders lint panel & statusbar counter & Quick Fix buttons
@@ -3491,8 +3554,8 @@ spec = do
 
             -- JumpToDiagnostic switches out of ModePreview into ModeEdit and dispatches CmdSelectUtf16Range
             writeIORef editorCmdsRef []
-            (stJumped, _) <- runActionQueue env [ExtensionAct (JumpToDiagnostic 0)] (withWs (\ ws -> ws { editorViewMode = ModePreview }) stLinted)
-            wsField (.editorViewMode) stJumped `shouldBe` Just ModeEdit
+            (stJumped, _) <- runActionQueue env [ExtensionAct (JumpToDiagnostic 0)] (withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) stLinted)
+            wsField (.editor.editorViewMode) stJumped `shouldBe` Just ModeEdit
             (activeEditorStatsOrEmpty stJumped).selectionStart `shouldBe` 0
             (activeEditorStatsOrEmpty stJumped).selectionEnd `shouldBe` 3
             cmdsJump <- readIORef editorCmdsRef
@@ -3507,32 +3570,32 @@ spec = do
                 , ExtensionAct (ApplyDiagnosticQuickFix 0)
                 ]
                 stLinted
-            wsField (.extRuntime.lintDiagnostics) stAfterEdit `shouldBe` Just []
+            wsField (.tools.extRuntime.lintDiagnostics) stAfterEdit `shouldBe` Just []
             toText (activeDraftOrEmpty stAfterEdit).body `shouldBe` editedBody
             cmdsEditClear <- readIORef editorCmdsRef
             any (\case CmdSetDiagnostics _ [] -> True; _ -> False) cmdsEditClear `shouldBe` True
 
             -- ToggleLintPanel closes SettingsTabExtensions when opening Inspector Diagnostics tab
-            (stLintPanelToggled, _) <- runActionQueue env [ExtensionAct ToggleLintPanel] (withWs (\ ws -> ws { inspectorTab = Nothing, activeModal = Just (ModalSettings SettingsTabExtensions) }) stLinted)
-            wsField (.inspectorTab) stLintPanelToggled `shouldBe` Just (Just InspectorDiagnostics)
+            (stLintPanelToggled, _) <- runActionQueue env [ExtensionAct ToggleLintPanel] (withWs (\ ws -> ws { ui = ws.ui { inspectorTab = Nothing, activeModal = Just (ModalSettings SettingsTabExtensions) } }) stLinted)
+            wsField (.ui.inspectorTab) stLintPanelToggled `shouldBe` Just (Just InspectorDiagnostics)
             settingsModalTabMaybe stLintPanelToggled `shouldBe` Nothing
 
             -- Single Quick Fix replaces first ranuki and automatically re-runs lint (remaining 2 diagnostics!)
             (stFixedOne, _) <- runActionQueue env [ExtensionAct (ApplyDiagnosticQuickFix 0)] stJumped
             toText (activeDraftOrEmpty stFixedOne).body `shouldBe` "見られるし食べれない。できるし、できるし、出来る。\n"
-            wsField (length . (.extRuntime.lintDiagnostics)) stFixedOne `shouldBe` Just 2
+            wsField (length . (.tools.extRuntime.lintDiagnostics)) stFixedOne `shouldBe` Just 2
 
             -- Apply All Quick Fixes fixes remaining 2 items and re-runs lint -> 0 diagnostics!
             (stFixedAll, _) <- runActionQueue env [ExtensionAct ApplyAllDiagnosticQuickFixes] stFixedOne
             toText (activeDraftOrEmpty stFixedAll).body `shouldBe` "見られるし食べられない。できるし、できるし、できる。\n"
-            wsField (.extRuntime.lintDiagnostics) stFixedAll `shouldBe` Just []
+            wsField (.tools.extRuntime.lintDiagnostics) stFixedAll `shouldBe` Just []
 
             -- ClearLintDiagnostics closes diagnostics inspector tab and sends CmdSetDiagnostics []
             writeIORef editorCmdsRef []
             (stCleared, _) <- runActionQueue env [ExtensionAct ClearLintDiagnostics] stLinted
             wsCleared <- expectWorkspace stCleared
-            wsCleared.extRuntime.lintDiagnostics `shouldBe` []
-            wsCleared.inspectorTab `shouldBe` Nothing
+            wsCleared.tools.extRuntime.lintDiagnostics `shouldBe` []
+            wsCleared.ui.inspectorTab `shouldBe` Nothing
             cmdsClear <- readIORef editorCmdsRef
             any (\case CmdSetDiagnostics _ [] -> True; _ -> False) cmdsClear `shouldBe` True
 
@@ -3685,13 +3748,15 @@ spec = do
                 macroChord = KeyChord False False False (KeyFunction 9)
                 st0 :: ClientState
                 st0 = withWs (\ ws -> ws
-                    { macroStore      = store0
-                    , customShortcuts = Map.singleton (TargetMacroSlot namedSlotId) (OverrideChord macroChord)
-                    , extRuntime      = ws.extRuntime
+                    { ui    = ws.ui { activeModal = Just ModalMacroManager }
+                    , tools = ws.tools
+                        { macroStore      = store0
+                        , customShortcuts = Map.singleton (TargetMacroSlot namedSlotId) (OverrideChord macroChord)
+                        , extRuntime      = ws.tools.extRuntime
                         { enabledExtensions = Set.singleton (ExtensionId "text-transform")
                         , extensionParams   = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "【"), ("suffix", "】"), ("skip_blank", "true")])
                         }
-                    , activeModal     = Just ModalMacroManager
+                        }
                     }) (withEditorDoc docWithBody authBase)
                 renderHtml :: ClientState -> Text
                 renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
@@ -3708,38 +3773,38 @@ spec = do
             -- Step reorder & delete actions mutate store
             (stMoved, _) <- runActionQueue env [MacroAct (MoveMacroStep namedSlotId 0 1)] st0
             wsMoved <- expectWorkspace stMoved
-            fmap (take 2 . (.steps)) (findMacroSlot namedSlotId wsMoved.macroStore)
+            fmap (take 2 . (.steps)) (findMacroSlot namedSlotId wsMoved.tools.macroStore)
                 `shouldBe` Just [MacroInsertText "s2", MacroInsertText "s1"]
             (stStepDel, _) <- runActionQueue env [MacroAct (DeleteMacroStep namedSlotId 0)] stMoved
             wsStepDel <- expectWorkspace stStepDel
-            fmap (length . (.steps)) (findMacroSlot namedSlotId wsStepDel.macroStore) `shouldBe` Just 9
+            fmap (length . (.steps)) (findMacroSlot namedSlotId wsStepDel.tools.macroStore) `shouldBe` Just 9
 
             -- Slot duplicate creates a new slot
             (stDup, _) <- runActionQueue env [MacroAct (DuplicateMacroSlot namedSlotId)] stStepDel
-            wsField (length . (.macroStore.slots)) stDup `shouldBe` Just 2
+            wsField (length . (.tools.macroStore.slots)) stDup `shouldBe` Just 2
 
             -- 2-step delete confirm: Request -> shows banner -> Cancel clears -> Request -> Delete removes slot AND TargetMacroSlot shortcut
             (stAskDel, _) <- runActionQueue env [MacroAct (RequestDeleteMacroSlot namedSlotId)] stDup
-            wsField (.macroUiState.confirmDeleteSlotId) stAskDel `shouldBe` Just (Just namedSlotId)
+            wsField (.tools.macroUiState.confirmDeleteSlotId) stAskDel `shouldBe` Just (Just namedSlotId)
             Txt.isInfixOf "tt-macro-delete-confirm" (renderHtml stAskDel) `shouldBe` True
             (stCancelDel, _) <- runActionQueue env [MacroAct CancelDeleteMacroSlot] stAskDel
-            wsField (.macroUiState.confirmDeleteSlotId) stCancelDel `shouldBe` Just Nothing
+            wsField (.tools.macroUiState.confirmDeleteSlotId) stCancelDel `shouldBe` Just Nothing
             (stDeleted, _) <- runActionQueue env [MacroAct (RequestDeleteMacroSlot namedSlotId), MacroAct (DeleteMacroSlot namedSlotId)] stCancelDel
             wsDeleted <- expectWorkspace stDeleted
-            findMacroSlot namedSlotId wsDeleted.macroStore `shouldBe` Nothing
-            Map.lookup (TargetMacroSlot namedSlotId) wsDeleted.customShortcuts `shouldBe` Nothing
+            findMacroSlot namedSlotId wsDeleted.tools.macroStore `shouldBe` Nothing
+            Map.lookup (TargetMacroSlot namedSlotId) wsDeleted.tools.customShortcuts `shouldBe` Nothing
 
             -- Direct macro slot shortcut triggers CmdMacroPlay for that slot
             writeIORef cmdRef []
             (stSlotPlay, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtMacroPlaySlotShortcut namedSlotId))] st0
-            wsField (.macroUiState.activeReplayId) stSlotPlay `shouldBe` Just (Just 1)
+            wsField (.tools.macroUiState.activeReplayId) stSlotPlay `shouldBe` Just (Just 1)
             cmdsSlotPlay <- readIORef cmdRef
             any (\case CmdMacroPlay req -> req.slotId == namedSlotId; _ -> False) cmdsSlotPlay `shouldBe` True
             -- Status bar shows replaying pill & CancelMacroReplay sends CmdMacroCancelReplay
             Txt.isInfixOf "tt-macro-replaying-pill" (renderHtml stSlotPlay) `shouldBe` True
             writeIORef cmdRef []
             (stCancelled, _) <- runActionQueue env [MacroAct CancelMacroReplay] stSlotPlay
-            wsField (.macroUiState.activeReplayId) stCancelled `shouldBe` Just Nothing
+            wsField (.tools.macroUiState.activeReplayId) stCancelled `shouldBe` Just Nothing
             cmdsCancel <- readIORef cmdRef
             elem CmdMacroCancelReplay cmdsCancel `shouldBe` True
 
@@ -3747,8 +3812,8 @@ spec = do
             writeIORef cmdRef []
             let stRecording :: ClientState
                 stRecording = withWs (\ ws -> ws
-                    { activeModal  = Nothing
-                    , macroUiState = emptyMacroUiState { recording = True, activeRecordId = Just 1 }
+                    { ui    = ws.ui { activeModal = Nothing }
+                    , tools = ws.tools { macroUiState = emptyMacroUiState { recording = True, activeRecordId = Just 1 } }
                     }) st0
             (stRecExt, _) <- runActionQueue env
                 [ ExtensionAct (RunExtensionCommand (ExtensionId "text-transform") (CommandId "prefix-suffix-lines"))
@@ -3763,8 +3828,10 @@ spec = do
             -- Change live params to different markers, then replay with recorded snapshot -> must use 【】!
             let stChangedLiveParams :: ClientState
                 stChangedLiveParams = withWs (\ ws -> ws
-                    { extRuntime   = ws.extRuntime { extensionParams = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "("), ("suffix", ")"), ("skip_blank", "true")]) }
-                    , macroUiState = emptyMacroUiState { activeReplayId = Just 5 }
+                    { tools = ws.tools
+                        { extRuntime   = ws.tools.extRuntime { extensionParams = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "("), ("suffix", ")"), ("skip_blank", "true")]) }
+                        , macroUiState = emptyMacroUiState { activeReplayId = Just 5 }
+                        }
                     }) stRecExt
             writeIORef cmdRef []
             (_, _) <- runActionQueue env
@@ -3792,9 +3859,11 @@ spec = do
                     ]
                 stModal :: ClientState
                 stModal = withWs (\ ws -> ws
-                    { macroStore      = macroStore1
-                    , customShortcuts = customMap
-                    , activeModal     = Just (ModalSettings SettingsTabShortcuts)
+                    { ui    = ws.ui { activeModal = Just (ModalSettings SettingsTabShortcuts) }
+                    , tools = ws.tools
+                        { macroStore      = macroStore1
+                        , customShortcuts = customMap
+                        }
                     }) (withEditorDoc doc authBase)
                 renderHtml :: ClientState -> Text
                 renderHtml s = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s (viewClient jaMessages s)))
@@ -3820,21 +3889,21 @@ spec = do
             -- Reverse lookup captures chord, filters to matching target, and clears cleanly
             writeIORef cmdRef []
             (stRevWait, _) <- runActionQueue env [ShortcutEditorAct OpToggleReverseLookup] stModal
-            wsField (.shortcutEditor.reverseLookupActive) stRevWait `shouldBe` Just True
+            wsField (.tools.shortcutEditor.reverseLookupActive) stRevWait `shouldBe` Just True
             cmdsRevOn <- readIORef cmdRef
             elem (CmdSetShortcutRecording True) cmdsRevOn `shouldBe` True
             writeIORef cmdRef []
             (stRevHit, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtShortcutKeyRecorded "F8"))] stRevWait
             wsRevHit <- expectWorkspace stRevHit
-            wsRevHit.shortcutEditor.reverseLookupActive `shouldBe` False
-            wsRevHit.shortcutEditor.reverseLookupChord `shouldBe` Just (KeyChord False False False (KeyFunction 8))
+            wsRevHit.tools.shortcutEditor.reverseLookupActive `shouldBe` False
+            wsRevHit.tools.shortcutEditor.reverseLookupChord `shouldBe` Just (KeyChord False False False (KeyFunction 8))
             let htmlRev :: Text
                 htmlRev = renderHtml stRevHit
             Txt.isInfixOf "tt-shortcuts-reverse-banner" htmlRev `shouldBe` True
             Txt.isInfixOf "data-shortcut-target=\"macro:slot-a\"" htmlRev `shouldBe` True
             Txt.isInfixOf "data-shortcut-target=\"builtin:save\"" htmlRev `shouldBe` False
             (stRevClear, _) <- runActionQueue env [ShortcutEditorAct OpClearReverseLookup] stRevHit
-            wsField (.shortcutEditor.reverseLookupChord) stRevClear `shouldBe` Just Nothing
+            wsField (.tools.shortcutEditor.reverseLookupChord) stRevClear `shouldBe` Just Nothing
 
             -- Narrow touch hides edit toggle by default but shows opt-in button; opt-in & hardware detect unlock editing
             let stTouch :: ClientState
@@ -3846,7 +3915,7 @@ spec = do
 
             (stTouchOptIn, _) <- runActionQueue env [ShortcutEditorAct OpEnableTouchKeyboardCustomize] stTouch
             stTouchOptIn.device.hasExternalKeyboard `shouldBe` True
-            wsField (.shortcutEditor.isEditMode) stTouchOptIn `shouldBe` Just True
+            wsField (.tools.shortcutEditor.isEditMode) stTouchOptIn `shouldBe` Just True
             Txt.isInfixOf "tt-shortcuts-edit-toggle" (renderHtml stTouchOptIn) `shouldBe` True
 
             (stTouchHwDetect, _) <- runActionQueue env [EditorAct (EditorEventReceived EvtHardwareKeyboardDetected)] stTouch
@@ -3855,11 +3924,11 @@ spec = do
 
             -- New builtin shortcut events dispatch properly
             let stEditor :: ClientState
-                stEditor = withWs (\ ws -> ws { activeModal = Nothing }) stModal
+                stEditor = withWs (\ ws -> ws { ui = ws.ui { activeModal = Nothing } }) stModal
             (stSide, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleSidebar))] stEditor
             stSide.device.displaySettings.device.sidebarCollapsed `shouldBe` True
             (stMeta, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleMetadata))] stEditor
-            wsField (.inspectorTab) stMeta `shouldBe` Just (Just InspectorOrganize)
+            wsField (.ui.inspectorTab) stMeta `shouldBe` Just (Just InspectorOrganize)
             (stVert, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtBuiltinShortcut ScToggleVerticalPreview))] stEditor
             stVert.device.displaySettings.synced.previewWritingDirection `shouldBe` WritingVertical
             writeIORef cmdRef []
@@ -3870,7 +3939,7 @@ spec = do
 
             -- Command palette displays custom shortcut badge for bound macro slot & newly bound builtin
             let stPal :: ClientState
-                stPal = withWs (\ ws -> ws { activeModal = Just ModalCommandPalette }) stEditor
+                stPal = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just ModalCommandPalette } }) stEditor
                 htmlPal :: Text
                 htmlPal = renderHtml stPal
             Txt.isInfixOf "<kbd class=\"tt-kbd\">F8</kbd>" htmlPal `shouldBe` True

@@ -50,6 +50,15 @@ import           TamaTsuzura.Client.State
     , StatusNotice(..)
     , VersionInfoModalState(..)
     , WorkspaceAuthMode
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , authModeIsSwrPending
     , authModeIsSwrUnconfirmed
@@ -424,22 +433,22 @@ viewHeader msgs state =
       where
         createLabel :: MisoString
         createLabel =
-            if ws.isCreatingDocument
+            if ws.list.isCreatingDocument
                 then lbls.lblActionCreating
                 else lbls.lblActionNewDocument
 
         createCompactLabel :: MisoString
         createCompactLabel =
-            if ws.isCreatingDocument
+            if ws.list.isCreatingDocument
                 then lbls.lblActionCreatingCompact
                 else lbls.lblActionNewDocumentCompact
 
         isCreatingOrImporting :: Bool
         isCreatingOrImporting =
-            ws.isCreatingDocument
-                || ws.isImportingDocument
-                || isJust ws.duplicatingDocId
-                || ws.isLoggingOut
+            ws.list.isCreatingDocument
+                || ws.list.isImportingDocument
+                || isJust ws.organize.duplicatingDocId
+                || ws.ui.isLoggingOut
                 || authModeIsSwrPending authMode
 
 -- | ヘッダおよび狭幅モバイル文書一覧下部メニューで共有するオーバーフロー項目一覧を描画する (M70 Phase 1 / M78 RF-UI-02)。
@@ -480,7 +489,7 @@ viewHeaderMenuItems msgs state =
                     else "tt-btn tt-btn-secondary tt-btn-compact tt-launcher-trigger-btn"
                 )
             , HP.aria_ "label" lbls.lblActionUnifiedLauncherAria
-            , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
+            , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.tools.customShortcuts msgs.editorToolsUi.actionUnifiedLauncher ScQuickSwitcher))
             , HP.aria_ "expanded" (if isCommandPaletteOpen state then "true" else "false")
             , HE.onClick (PaletteAct OpenQuickSwitcher)
             ]
@@ -500,7 +509,7 @@ viewHeaderMenuItems msgs state =
               , HP.title_ (ms (toText userProf <> " - " <> msgs.accountSettingsTitle))
               , HP.aria_ "expanded" (if isSettingsTabOpen SettingsTabAccount state then "true" else "false")
               , HE.onClick (DisplayAct (OpenSettingsModal SettingsTabAccount))
-              ] <> disabledAttr (ws.isLoggingOut || state.device.versionInfo.isRebuildingCache || authModeIsSwrPending authMode)
+              ] <> disabledAttr (ws.ui.isLoggingOut || state.device.versionInfo.isRebuildingCache || authModeIsSwrPending authMode)
             )
             [ text (ms (displayUserLabel userProf)) ]
         , H.button_
@@ -509,7 +518,7 @@ viewHeaderMenuItems msgs state =
               , HE.onClick (AuthAct RequestLogout)
               ]
                 <> [ HP.title_ lbls.lblTooltipLogoutOfflineLocal | isOfflineMode ]
-                <> disabledAttr (ws.isLoggingOut || authModeIsSwrUnconfirmed authMode)
+                <> disabledAttr (ws.ui.isLoggingOut || authModeIsSwrUnconfirmed authMode)
             )
             [ text logoutLabel ]
         ]
@@ -525,12 +534,12 @@ viewHeaderMenuItems msgs state =
 
         logoutLabel :: MisoString
         logoutLabel =
-            if ws.isLoggingOut
+            if ws.ui.isLoggingOut
                 then lbls.lblActionLoggingOut
                 else lbls.lblActionLogout
 
         isRefreshing :: Bool
-        isRefreshing = ws.isLoadingDocuments || state.device.connectionStatus == ConnChecking || ws.isLoggingOut
+        isRefreshing = ws.list.isLoadingDocuments || state.device.connectionStatus == ConnChecking || ws.ui.isLoggingOut
 
         templateModalButton :: View () () ClientState ClientAction
         templateModalButton =
@@ -546,7 +555,7 @@ viewHeaderMenuItems msgs state =
                       , HP.title_ lbls.lblActionOpenTemplateModalAria
                       , HP.aria_ "expanded" (if isTemplateModalOpen state then "true" else "false")
                       , HE.onClick (TemplateAct TemplateOpenModal)
-                      ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode)
+                      ] <> disabledAttr (ws.ui.isLoggingOut || authModeIsSwrPending authMode)
                     )
                     [ text lbls.lblActionOpenTemplateModal ]
 
@@ -567,7 +576,7 @@ viewHeaderMenuItems msgs state =
                       , HP.title_ lbls.lblActionOpenDraftCenterAria
                       , HP.aria_ "expanded" (if isDraftCenterOpen state then "true" else "false")
                       , HE.onClick (DraftCenterMergeAct OpenDraftCenter)
-                      ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode)
+                      ] <> disabledAttr (ws.ui.isLoggingOut || authModeIsSwrPending authMode)
                     )
                     [ H.span_ [] [ text lbls.lblActionOpenDraftCenter ]
                     , if itemCount > 0
@@ -611,7 +620,7 @@ viewSyncStatusIndicator msgs lbls state = case state.session of
     _                            -> []
   where
     renderStatus :: WorkspaceAuthMode -> WorkspaceState -> [View () () ClientState ClientAction]
-    renderStatus authMode ws = case computeSyncStatus ws.syncingDocId ws.pendingSaves ws.syncConflicts of
+    renderStatus authMode ws = case computeSyncStatus ws.sync.syncingDocId ws.sync.pendingSaves ws.sync.syncConflicts of
         SyncIdle -> []
         SyncSyncing count ->
             [ H.span_ [ HP.class_ "tt-badge tt-badge-syncing", HP.role_ "status" ]
@@ -624,7 +633,7 @@ viewSyncStatusIndicator msgs lbls state = case state.session of
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                   , HE.onClick (OfflineSyncAct TriggerSyncQueue)
-                  ] <> disabledAttr (isJust ws.activeSave || isJust ws.syncingDocId || authModeIsSwrPending authMode)
+                  ] <> disabledAttr (isJust ws.editor.activeSave || isJust ws.sync.syncingDocId || authModeIsSwrPending authMode)
                 )
                 [ text lbls.lblActionSyncNow ]
             ]
@@ -632,16 +641,16 @@ viewSyncStatusIndicator msgs lbls state = case state.session of
             [ H.span_ [ HP.class_ "tt-badge tt-badge-conflict", HP.role_ "alert" ]
                 [ text (ms (msgs.syncStatusConflictPrefix <> Txt.pack (show count) <> msgs.documentsCountUnit)) ]
             ]
-                <> if Map.null ws.pendingSaves
+                <> if Map.null ws.sync.pendingSaves
                     then []
                     else
                         [ H.span_ [ HP.class_ "tt-badge tt-badge-pending", HP.role_ "status" ]
-                            [ text (ms (msgs.syncStatusPendingPrefix <> Txt.pack (show (Map.size ws.pendingSaves)) <> msgs.documentsCountUnit)) ]
+                            [ text (ms (msgs.syncStatusPendingPrefix <> Txt.pack (show (Map.size ws.sync.pendingSaves)) <> msgs.documentsCountUnit)) ]
                         , H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                               , HE.onClick (OfflineSyncAct TriggerSyncQueue)
-                              ] <> disabledAttr (isJust ws.activeSave || isJust ws.syncingDocId || authModeIsSwrPending authMode)
+                              ] <> disabledAttr (isJust ws.editor.activeSave || isJust ws.sync.syncingDocId || authModeIsSwrPending authMode)
                             )
                             [ text lbls.lblActionSyncNow ]
                         ]
@@ -658,14 +667,14 @@ viewNotifications msgs state =
           ]
             <> case state.session of
                 SessionWorkspace authMode ws ->
-                    map (viewOrphanedDraftBanner msgs state authMode ws) (Map.elems ws.orphanedDrafts)
-                        <> map (viewSyncConflictBanner msgs state authMode ws) (Map.elems ws.syncConflicts)
+                    map (viewOrphanedDraftBanner msgs state authMode ws) (Map.elems ws.drafts.orphanedDrafts)
+                        <> map (viewSyncConflictBanner msgs state authMode ws) (Map.elems ws.sync.syncConflicts)
                 _ -> []
         )
 
 viewMultiImportProgressBanner :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewMultiImportProgressBanner msgs state = case state.session of
-    SessionWorkspace _ ws -> case (ws.isImportingDocument, ws.multiImport.multiImportProgress) of
+    SessionWorkspace _ ws -> case (ws.list.isImportingDocument, ws.transfer.multiImport.multiImportProgress) of
         (True, Just (doneCnt, totalCnt)) ->
             let pct :: Int
                 pct = if totalCnt > 0 then min 100 ((doneCnt * 100) `div` totalCnt) else 0
@@ -703,7 +712,7 @@ viewMultiImportProgressBanner msgs state = case state.session of
 
 viewOfflineCacheBanner :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewOfflineCacheBanner msgs state = case state.session of
-    SessionWorkspace _ ws | ws.isServingOfflineCache ->
+    SessionWorkspace _ ws | ws.cache.isServingOfflineCache ->
         H.div_ [ HP.class_ "tt-banner tt-banner-info", HP.role_ "status" ]
             [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (staticLabelsFor msgs).lblOfflineCacheBanner ] ]
     _ ->
@@ -736,7 +745,7 @@ viewSyncConflictBanner msgs state authMode ws conflict =
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                           , HE.onClick (OfflineSyncAct (RecoverConflictAsNewDocument conflict.docId))
-                          ] <> disabledAttr (state.device.networkStatus == NetworkOffline || isNothing (authModeSession authMode) || authModeIsSwrPending authMode || ws.isCreatingDocument || ws.isImportingDocument)
+                          ] <> disabledAttr (state.device.networkStatus == NetworkOffline || isNothing (authModeSession authMode) || authModeIsSwrPending authMode || ws.list.isCreatingDocument || ws.list.isImportingDocument)
                         )
                         [ text (ms msgs.actionRecoverConflictAsNew) ]
                    ]
@@ -780,7 +789,7 @@ viewOrphanedDraftBanner msgs state authMode ws sd =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
                       , HE.onClick (OfflineSyncAct (RecoverOrphanedDraft sd.docId))
-                      ] <> disabledAttr (state.device.networkStatus == NetworkOffline || ws.isCreatingDocument || ws.isImportingDocument || isNothing (authModeSession authMode))
+                      ] <> disabledAttr (state.device.networkStatus == NetworkOffline || ws.list.isCreatingDocument || ws.list.isImportingDocument || isNothing (authModeSession authMode))
                     )
                     [ text (ms msgs.actionRecoverOrphanDraft) ]
                 , H.button_

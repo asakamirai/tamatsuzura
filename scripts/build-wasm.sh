@@ -125,6 +125,24 @@ bundle_wasm_assets() {
 
   node "${post_link}" -i "${staged_wasm}" -o "${wasm_stage_dir}/ghc_wasm_jsffi.js"
 
+  # Strip the ghc_wasm_jsffi custom section (~112 KiB) once post-link.mjs has extracted
+  # the JS glue; the browser runtime never reads this custom section (M84 P-BOOT-02).
+  local pre_strip_bytes post_strip_bytes
+  pre_strip_bytes="$(wc -c < "${staged_wasm}" | tr -d ' ')"
+  if command -v wasm-tools >/dev/null 2>&1; then
+    wasm-tools strip -d ghc_wasm_jsffi "${staged_wasm}" -o "${tmp_wasm}"
+    mv "${tmp_wasm}" "${staged_wasm}"
+  elif command -v llvm-objcopy >/dev/null 2>&1; then
+    llvm-objcopy --remove-section=ghc_wasm_jsffi "${staged_wasm}" "${tmp_wasm}"
+    mv "${tmp_wasm}" "${staged_wasm}"
+  else
+    echo "Warning: Neither wasm-tools nor llvm-objcopy found; skipping ghc_wasm_jsffi custom section strip." >&2
+  fi
+  post_strip_bytes="$(wc -c < "${staged_wasm}" | tr -d ' ')"
+  if [ "${post_strip_bytes}" -lt "${pre_strip_bytes}" ]; then
+    echo "Stripped ghc_wasm_jsffi custom section: ${pre_strip_bytes} -> ${post_strip_bytes} bytes."
+  fi
+
   if [ -d "src/client/web" ] && [ -f "src/client/web/package.json" ]; then
     local need_install=0
     if [ ! -d "src/client/web/node_modules" ] || [ ! -x "src/client/web/node_modules/.bin/esbuild" ]; then

@@ -90,6 +90,9 @@ import           TamaTsuzura.Client.State
     , SessionResetCounters(..)
     , SessionState(..)
     , WorkspaceAuthMode(..)
+    , WsUiState(..)
+    , WsCursorState(..)
+    , WsEditorState(..)
     , WorkspaceState(..)
     , advanceResetCountersFrom
     , authModeSession
@@ -146,10 +149,10 @@ triggerRevalidateOfflineAuth :: ClientEnv -> Bool -> Effect () () ClientState Cl
 triggerRevalidateOfflineAuth env isManual = do
     st <- get
     case st.session of
-        SessionWorkspace ModeOffline{} ws | not ws.isRevalidatingAuth -> do
+        SessionWorkspace ModeOffline{} ws | not ws.ui.isRevalidatingAuth -> do
             let seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
-            modifyWorkspaceM (\ w -> w { isRevalidatingAuth = True })
+            modifyWorkspaceM (\ w -> w { ui = w.ui { isRevalidatingAuth = True } })
             io (AuthAct . AuthSessionRevalidated seqNo isManual <$> getCurrentUser env.apiClient)
         _ -> pure ()
 
@@ -166,7 +169,7 @@ handleSessionExpired env = do
     when (isNothing (publicShareViewMaybe st)) $
         syncBrowserUrl env HistoryReplace RouteHome
     case st.session of
-        SessionWorkspace mode ws | Just ed <- ws.activeEditor -> do
+        SessionWorkspace mode ws | Just ed <- ws.editor.activeEditor -> do
             let uid :: UserId
                 uid = authModeUserId mode
 
@@ -188,7 +191,7 @@ handleSessionExpired env = do
                                     }
                         _ -> ed.draft
                 now <- env.getCurrentUtcTime
-                let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id ws.cursorPositions of
+                let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id ws.cursorState.cursorPositions of
                         Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
                         _                             -> (ed.editorStats.selectionEnd, 0)
                 env.offlineStore.flushCursorPosition DocumentCursorPosition
@@ -352,18 +355,18 @@ executeLogout :: ClientEnv -> Effect () () ClientState ClientAction
 executeLogout env = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | not ws.isLoggingOut -> case authModeSession mode of
+        SessionWorkspace mode ws | not ws.ui.isLoggingOut -> case authModeSession mode of
             Just session ->
                 if st.device.networkStatus == NetworkOffline
-                    then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavLogout) })
+                    then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavLogout) } })
                     else do
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing, statusNotice = Nothing }
-                            , w { isLoggingOut = True }
+                            , w { ui = w.ui { isLoggingOut = True } }
                             )
                         withAuthedApi env (\ api -> AuthAct . LoggedOut st.device.authSessionSeq <$> logoutUser api session.csrfToken)
             Nothing ->
-                modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavLogout) })
+                modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavLogout) } })
         _ -> pure ()
 
 -- | 有効な @/shared/<token>@ ルートへ遷移し、未認証公開閲覧 API を取得開始する (M71 Phase 3)。

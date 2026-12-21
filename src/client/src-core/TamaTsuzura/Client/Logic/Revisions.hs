@@ -39,6 +39,11 @@ import           TamaTsuzura.Client.State
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , SessionState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , clearConfirmIf
@@ -82,14 +87,14 @@ applyRevisionListLoaded ::
     -> ClientState
 applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isOpen        -> state
-        | reqSeq /= ws.revisionHistory.listRequestSeq -> state
-        | ws.revisionHistory.documentId /= Just docId -> state
+        | not ws.tools.revisionHistory.isOpen        -> state
+        | reqSeq /= ws.tools.revisionHistory.listRequestSeq -> state
+        | ws.tools.revisionHistory.documentId /= Just docId -> state
         | selectedDocId state /= Just docId           -> state
         | otherwise -> case result of
             Right res ->
                 let rh :: RevisionHistoryState
-                    rh = ws.revisionHistory
+                    rh = ws.tools.revisionHistory
 
                     mergedRevisions :: [RevisionSummary]
                     mergedRevisions
@@ -119,7 +124,8 @@ applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.ses
                 in  ClientState
                         { device  = state.device { lastError = Nothing }
                         , session = SessionWorkspace mode ws
-                            { revisionHistory = rh
+                            { tools = ws.tools
+                                { revisionHistory = rh
                                 { isLoadingList    = False
                                 , isLoadingMore    = False
                                 , revisions        = mergedRevisions
@@ -128,15 +134,18 @@ applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.ses
                                 , selectedRevision = nextSelected
                                 , revisionDetail   = nextDetail
                                 }
+                                }
                             }
                         }
             Left err ->
                 ClientState
                     { device  = state.device { lastError = Just (formatApiClientError msgs err) }
                     , session = SessionWorkspace mode ws
-                        { revisionHistory = ws.revisionHistory
+                        { tools = ws.tools
+                            { revisionHistory = ws.tools.revisionHistory
                             { isLoadingList = False
                             , isLoadingMore = False
+                            }
                             }
                         }
                     }
@@ -154,14 +163,14 @@ applyRevisionDetailLoaded ::
     -> ClientState
 applyRevisionDetailLoaded msgs reqSeq docId revNo result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isOpen              -> state
-        | reqSeq /= ws.revisionHistory.detailRequestSeq     -> state
-        | ws.revisionHistory.documentId /= Just docId       -> state
-        | ws.revisionHistory.selectedRevision /= Just revNo -> state
+        | not ws.tools.revisionHistory.isOpen              -> state
+        | reqSeq /= ws.tools.revisionHistory.detailRequestSeq     -> state
+        | ws.tools.revisionHistory.documentId /= Just docId       -> state
+        | ws.tools.revisionHistory.selectedRevision /= Just revNo -> state
         | otherwise -> case result of
             Right detail ->
                 let rh :: RevisionHistoryState
-                    rh = ws.revisionHistory
+                    rh = ws.tools.revisionHistory
 
                     (draftParsed, draftAdd, draftRem) =
                         if rh.activeTab == RevTabDraftDiff
@@ -170,7 +179,8 @@ applyRevisionDetailLoaded msgs reqSeq docId revNo result state = case state.sess
                 in  ClientState
                         { device  = state.device { lastError = Nothing }
                         , session = SessionWorkspace mode ws
-                            { revisionHistory = rh
+                            { tools = ws.tools
+                                { revisionHistory = rh
                                 { isLoadingDetail  = False
                                 , revisionDetail   = Just detail
                                 , draftDiffParsed  = draftParsed
@@ -179,15 +189,18 @@ applyRevisionDetailLoaded msgs reqSeq docId revNo result state = case state.sess
                                 , bodyDisplayLimit = defaultRevBodyDisplayLimit
                                 , diffLineLimit    = defaultDiffLineLimit
                                 }
+                                }
                             }
                         }
             Left err ->
                 ClientState
                     { device  = state.device { lastError = Just (formatApiClientError msgs err) }
                     , session = SessionWorkspace mode ws
-                        { revisionHistory = ws.revisionHistory
+                        { tools = ws.tools
+                            { revisionHistory = ws.tools.revisionHistory
                             { isLoadingDetail = False
                             , revisionDetail  = Nothing
+                            }
                             }
                         }
                     }
@@ -203,12 +216,12 @@ applyRevisionMetaSaved ::
     -> ClientState
 applyRevisionMetaSaved msgs docId revNo result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isOpen        -> state
-        | ws.revisionHistory.documentId /= Just docId -> state
+        | not ws.tools.revisionHistory.isOpen        -> state
+        | ws.tools.revisionHistory.documentId /= Just docId -> state
         | otherwise -> case result of
             Right updatedSummary ->
                 let rh :: RevisionHistoryState
-                    rh = ws.revisionHistory
+                    rh = ws.tools.revisionHistory
 
                     replaceOrFilter :: RevisionSummary -> [RevisionSummary]
                     replaceOrFilter item
@@ -246,13 +259,15 @@ applyRevisionMetaSaved msgs docId revNo result state = case state.session of
                 in  setAutoDismissNotice msgs.diffUi.noticeRevisionMetaSaved ClientState
                         { device  = state.device { lastError = Nothing }
                         , session = SessionWorkspace mode ws
-                            { revisionHistory = rh
+                            { tools = ws.tools
+                                { revisionHistory = rh
                                 { revisions      = nextRevisions
                                 , totalRevisions = nextTotal
                                 , revisionDetail = nextDetail
                                 , editingMetaRev = Nothing
                                 , editMetaError  = Nothing
                                 , isSavingMeta   = False
+                                }
                                 }
                             }
                         }
@@ -262,9 +277,11 @@ applyRevisionMetaSaved msgs docId revNo result state = case state.session of
                 in  ClientState
                         { device  = state.device { lastError = Just errMsg }
                         , session = SessionWorkspace mode ws
-                            { revisionHistory = ws.revisionHistory
+                            { tools = ws.tools
+                                { revisionHistory = ws.tools.revisionHistory
                                 { isSavingMeta  = False
                                 , editMetaError = Just errMsg
+                                }
                                 }
                             }
                         }
@@ -281,18 +298,20 @@ applyRevisionCompareLoaded ::
     -> ClientState
 applyRevisionCompareLoaded msgs reqSeq docId result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isOpen           -> state
-        | reqSeq /= ws.revisionHistory.compareRequestSeq -> state
-        | ws.revisionHistory.documentId /= Just docId    -> state
+        | not ws.tools.revisionHistory.isOpen           -> state
+        | reqSeq /= ws.tools.revisionHistory.compareRequestSeq -> state
+        | ws.tools.revisionHistory.documentId /= Just docId    -> state
         | otherwise -> case result of
             Right cmpRes ->
                 ClientState
                     { device  = state.device { lastError = Nothing }
                     , session = SessionWorkspace mode ws
-                        { revisionHistory = ws.revisionHistory
+                        { tools = ws.tools
+                            { revisionHistory = ws.tools.revisionHistory
                             { isLoadingCompare = False
                             , compareResult    = Just cmpRes
                             , diffLineLimit    = defaultDiffLineLimit
+                            }
                             }
                         }
                     }
@@ -300,9 +319,11 @@ applyRevisionCompareLoaded msgs reqSeq docId result state = case state.session o
                 ClientState
                     { device  = state.device { lastError = Just (formatApiClientError msgs err) }
                     , session = SessionWorkspace mode ws
-                        { revisionHistory = ws.revisionHistory
+                        { tools = ws.tools
+                            { revisionHistory = ws.tools.revisionHistory
                             { isLoadingCompare = False
                             , compareResult    = Nothing
+                            }
                             }
                         }
                     }
@@ -319,27 +340,27 @@ applyRevisionRestored ::
     -> ClientState
 applyRevisionRestored msgs targetId result state = case state.session of
     SessionWorkspace mode ws
-        | ws.restoringRevisionDoc /= Just targetId -> state
+        | ws.editor.restoringRevisionDoc /= Just targetId -> state
         | otherwise -> case result of
             Right doc ->
                 let summary :: DocumentSummary
                     summary = toDocumentSummary doc
 
                     nextSummaries :: [DocumentSummary]
-                    nextSummaries = case ws.filterState.status of
-                        StatusTrashed -> ws.documentSummaries
+                    nextSummaries = case ws.list.filterState.status of
+                        StatusTrashed -> ws.list.documentSummaries
                         _             ->
-                            if any (\ item -> item.id == doc.id) ws.documentSummaries
-                                then sortDocumentSummaries ws.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) ws.documentSummaries)
-                                else ws.documentSummaries
+                            if any (\ item -> item.id == doc.id) ws.list.documentSummaries
+                                then sortDocumentSummaries ws.list.filterState.sortOrder (summary : filter (\ item -> item.id /= doc.id) ws.list.documentSummaries)
+                                else ws.list.documentSummaries
 
                     isSameSelected :: Bool
                     isSameSelected = selectedDocId state == Just targetId
 
                     nextRevisionHistory :: RevisionHistoryState
-                    nextRevisionHistory = ws.revisionHistory
-                        { selectedRevision = if isSameSelected then Just doc.revision else ws.revisionHistory.selectedRevision
-                        , revisionDetail   = if isSameSelected then Nothing else ws.revisionHistory.revisionDetail
+                    nextRevisionHistory = ws.tools.revisionHistory
+                        { selectedRevision = if isSameSelected then Just doc.revision else ws.tools.revisionHistory.selectedRevision
+                        , revisionDetail   = if isSameSelected then Nothing else ws.tools.revisionHistory.revisionDetail
                         , editingMetaRev   = Nothing
                         , editNoteInput    = ""
                         , editLabelInput   = ""
@@ -352,22 +373,30 @@ applyRevisionRestored msgs targetId result state = case state.session of
                             , lastError         = Nothing
                             }
                         , session = SessionWorkspace mode ws
-                            { restoringRevisionDoc     = Nothing
-                            , documentSummaries        = nextSummaries
-                            , activeEditor             = if isSameSelected then Just (mkCleanActiveEditor doc) else ws.activeEditor
-                            , storedDrafts             = Map.delete targetId ws.storedDrafts
-                            , pendingSaves             = Map.delete targetId ws.pendingSaves
-                            , syncConflicts            = Map.delete targetId ws.syncConflicts
-                            , syncSkippedDocIds        = Set.delete targetId ws.syncSkippedDocIds
-                            , failedOfflineWriteDocIds = Set.delete targetId ws.failedOfflineWriteDocIds
-                            , pendingSaveRollbacks     = Map.delete targetId ws.pendingSaveRollbacks
-                            , conflictWriteRollbacks   = Map.delete targetId ws.conflictWriteRollbacks
-                            , draftSyncState           = if isSameSelected then DraftSyncIdle else ws.draftSyncState
-                            , restoredDraftDocId       = if isSameSelected then Nothing else ws.restoredDraftDocId
-                            , staleDraftPrompt         = if isSameSelected then Nothing else ws.staleDraftPrompt
-                            , revisionHistory          = nextRevisionHistory
-                            , extRuntime               = ws.extRuntime
-                                { lintDiagnostics = if isSameSelected then [] else ws.extRuntime.lintDiagnostics
+                            { list   = ws.list { documentSummaries = nextSummaries }
+                            , editor = ws.editor
+                                { restoringRevisionDoc = Nothing
+                                , activeEditor         = if isSameSelected then Just (mkCleanActiveEditor doc) else ws.editor.activeEditor
+                                }
+                            , drafts = ws.drafts
+                                { storedDrafts       = Map.delete targetId ws.drafts.storedDrafts
+                                , draftSyncState     = if isSameSelected then DraftSyncIdle else ws.drafts.draftSyncState
+                                , restoredDraftDocId = if isSameSelected then Nothing else ws.drafts.restoredDraftDocId
+                                , staleDraftPrompt   = if isSameSelected then Nothing else ws.drafts.staleDraftPrompt
+                                }
+                            , sync   = ws.sync
+                                { pendingSaves             = Map.delete targetId ws.sync.pendingSaves
+                                , syncConflicts            = Map.delete targetId ws.sync.syncConflicts
+                                , syncSkippedDocIds        = Set.delete targetId ws.sync.syncSkippedDocIds
+                                , failedOfflineWriteDocIds = Set.delete targetId ws.sync.failedOfflineWriteDocIds
+                                , pendingSaveRollbacks     = Map.delete targetId ws.sync.pendingSaveRollbacks
+                                , conflictWriteRollbacks   = Map.delete targetId ws.sync.conflictWriteRollbacks
+                                }
+                            , tools  = ws.tools
+                                { revisionHistory = nextRevisionHistory
+                                , extRuntime      = ws.tools.extRuntime
+                                { lintDiagnostics = if isSameSelected then [] else ws.tools.extRuntime.lintDiagnostics
+                                }
                                 }
                             }
                         }
@@ -376,6 +405,6 @@ applyRevisionRestored msgs targetId result state = case state.session of
             Left err ->
                 clearConfirmIf isConfirmRestoreRevision ClientState
                     { device  = state.device { lastError = Just (formatApiClientError msgs err) }
-                    , session = SessionWorkspace mode ws { restoringRevisionDoc = Nothing }
+                    , session = SessionWorkspace mode ws { editor = ws.editor { restoringRevisionDoc = Nothing } }
                     }
     _ -> state

@@ -224,6 +224,15 @@ import           TamaTsuzura.Client.State
     , ShortcutEditorState(..)
     , SystemDiagnosticsClient(..)
     , VersionInfoModalState(..)
+    , WsAccountState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsOrganizeState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
+    , WsListState(..)
+    , WsSyncState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , authModeSession
@@ -295,7 +304,7 @@ handleClientPreferencesLoaded env tzOff ds = do
     modify $ \ st ->
         let hasUserPrefs :: Bool
             hasUserPrefs = withWorkspaceOr False
-                (\ ws -> ws.prefsSync.prefsLocalLoaded || ws.prefsSync.prefsServerLoaded || ws.prefsSync.userPrefsMutationSeq > initialReqSeq)
+                (\ ws -> ws.account.prefsSync.prefsLocalLoaded || ws.account.prefsSync.prefsServerLoaded || ws.account.prefsSync.userPrefsMutationSeq > initialReqSeq)
                 st
 
             effectiveDs :: DisplaySettings
@@ -330,7 +339,7 @@ handleGuestDisplaySettingsLoaded guestDs =
 handleSetSyncDisplaySettings :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
 handleSetSyncDisplaySettings env enabled = do
     st <- get
-    when (not (withWorkspaceOr False (.isLoggingOut) st) && not (isPublicShareSession st)) $ do
+    when (not (withWorkspaceOr False (.ui.isLoggingOut) st) && not (isPublicShareSession st)) $ do
         let curDs :: DisplaySettings
             curDs = st.device.displaySettings
 
@@ -341,9 +350,11 @@ handleSetSyncDisplaySettings env enabled = do
                 }
         modify $ \ s -> modifyWorkspace
             (\ w -> w
-                { prefsSync = w.prefsSync
-                    { prefsUserDisplayLoadedOrEdited = not enabled && w.prefsSync.prefsUserDisplayLoadedOrEdited
-                    , prefsPreEditDisplay            = if enabled then Nothing else w.prefsSync.prefsPreEditDisplay
+                { account = w.account
+                    { prefsSync = w.account.prefsSync
+                    { prefsUserDisplayLoadedOrEdited = not enabled && w.account.prefsSync.prefsUserDisplayLoadedOrEdited
+                    , prefsPreEditDisplay            = if enabled then Nothing else w.account.prefsSync.prefsPreEditDisplay
+                    }
                     }
                 }
             )
@@ -354,15 +365,15 @@ handleSetSyncDisplaySettings env enabled = do
             for_ (workspaceWithMode stAfter) $ \ (mode, ws) ->
                 case authModeSession mode of
                     Just _
-                        | stAfter.device.networkStatus == NetworkOnline && not ws.isLoggingOut ->
-                            if ws.prefsSync.prefsPushInFlight
-                                then modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsNeedPullAfterPush = True } })
+                        | stAfter.device.networkStatus == NetworkOnline && not ws.ui.isLoggingOut ->
+                            if ws.account.prefsSync.prefsPushInFlight
+                                then modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsNeedPullAfterPush = True } } })
                                 else triggerPreferencesPullOnly env
                     _ ->
-                        for_ (ws.prefsSync.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
+                        for_ (ws.account.prefsSync.prefsLastSyncedPayload >>= (.display)) $ \ cachedSd -> do
                             modifyWorkspaceWithDeviceM $ \ d w ->
                                 ( d { displaySettings = applySyncedDisplaySettings cachedSd d.displaySettings }
-                                , w { prefsSync = w.prefsSync { prefsUserDisplayLoadedOrEdited = True } }
+                                , w { account = w.account { prefsSync = w.account.prefsSync { prefsUserDisplayLoadedOrEdited = True } } }
                                 )
                             syncDisplaySettingsToDomAndEditor env
 
@@ -399,15 +410,15 @@ handleCycleThemeMode env = do
 handleToggleInspector :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleInspector env = do
     st <- get
-    for_ (workspaceMaybe st) $ \ ws -> case ws.inspectorTab of
+    for_ (workspaceMaybe st) $ \ ws -> case ws.ui.inspectorTab of
         Just _ ->
             modify (closeOverflowMenusOnly . closeInspectorState)
         Nothing ->
             let targetTab :: InspectorTab
                 targetTab
-                    | ws.lastInspectorTab == InspectorOutline && (activeDraftOrEmpty st).format /= FormatMarkdown =
+                    | ws.ui.lastInspectorTab == InspectorOutline && (activeDraftOrEmpty st).format /= FormatMarkdown =
                         InspectorOrganize
-                    | otherwise = ws.lastInspectorTab
+                    | otherwise = ws.ui.lastInspectorTab
             in  openOrToggleInspectorTab env targetTab False
 
 -- | 'OpenInspectorTab' アクションを処理する: 共通文書インスペクタを指定タブで開く／切り替える (M78 RF-UI-03)
@@ -429,8 +440,8 @@ handleToggleListBottomMenu =
         Nothing -> st
         Just ws ->
             let nextMenu :: Maybe ActiveMenu
-                nextMenu = if ws.activeMenu == Just MenuListBottom then Nothing else Just MenuListBottom
-            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
+                nextMenu = if ws.ui.activeMenu == Just MenuListBottom then Nothing else Just MenuListBottom
+            in  modifyWorkspace (\ w -> w { ui = w.ui { activeMenu = nextMenu } }) (closeAllMenus st)
 
 -- | 'ToggleToolbarMenu' アクションを処理する: モバイルエディタツールバーの「その他」メニュー開閉
 handleToggleToolbarMenu :: Effect () () ClientState ClientAction
@@ -439,8 +450,8 @@ handleToggleToolbarMenu =
         Nothing -> st
         Just ws ->
             let nextMenu :: Maybe ActiveMenu
-                nextMenu = if ws.activeMenu == Just MenuEditorToolbar then Nothing else Just MenuEditorToolbar
-            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
+                nextMenu = if ws.ui.activeMenu == Just MenuEditorToolbar then Nothing else Just MenuEditorToolbar
+            in  modifyWorkspace (\ w -> w { ui = w.ui { activeMenu = nextMenu } }) (closeAllMenus st)
 
 -- | 'CloseOverflowMenus' アクションを処理する: ヘッダ・一覧下部・ツールバー・サイドバー行メニューを閉じる
 handleCloseOverflowMenus :: Effect () () ClientState ClientAction
@@ -455,16 +466,16 @@ handleToggleDocRowMenu docId =
         Just ws ->
             let nextMenu :: Maybe ActiveMenu
                 nextMenu =
-                    if ws.activeMenu == Just (MenuDocRow docId)
+                    if ws.ui.activeMenu == Just (MenuDocRow docId)
                         then Nothing
                         else Just (MenuDocRow docId)
-            in  modifyWorkspace (\ w -> w { activeMenu = nextMenu }) (closeAllMenus st)
+            in  modifyWorkspace (\ w -> w { ui = w.ui { activeMenu = nextMenu } }) (closeAllMenus st)
 
 -- | 'CloseDocRowMenu' アクションを処理する: サイドバー文書行の「…」メニューを閉じる
 handleCloseDocRowMenu :: Effect () () ClientState ClientAction
 handleCloseDocRowMenu =
-    modifyWorkspaceM $ \ ws -> case ws.activeMenu of
-        Just MenuDocRow{} -> ws { activeMenu = Nothing }
+    modifyWorkspaceM $ \ ws -> case ws.ui.activeMenu of
+        Just MenuDocRow{} -> ws { ui = ws.ui { activeMenu = Nothing } }
         _                 -> ws
 
 -- | 'ViewportNarrowChanged' アクションを処理する: ビューポート幅のモバイル狭幅 (@max-width: 899px@) 変化通知
@@ -484,27 +495,31 @@ handleViewportNarrowChanged env isNarrow = do
             nextSession = case st.session of
                 SessionWorkspace mode ws ->
                     let (nextMode, nextSplitSuppressed)
-                            | isNarrow && ws.editorViewMode == ModeSplit =
+                            | isNarrow && ws.editor.editorViewMode == ModeSplit =
                                 (ModeEdit, True)
                             | not isNarrow
-                                && ws.splitFallbackSuppressed
-                                && ws.editorViewMode == ModeEdit
-                                && isJust ws.activeEditor =
+                                && ws.editor.splitFallbackSuppressed
+                                && ws.editor.editorViewMode == ModeEdit
+                                && isJust ws.editor.activeEditor =
                                 (ModeSplit, False)
                             | not isNarrow =
-                                (ws.editorViewMode, False)
+                                (ws.editor.editorViewMode, False)
                             | otherwise =
-                                (ws.editorViewMode, ws.splitFallbackSuppressed)
+                                (ws.editor.editorViewMode, ws.editor.splitFallbackSuppressed)
                     in  SessionWorkspace mode ws
+                        { editor = ws.editor
                             { editorViewMode          = nextMode
                             , splitFallbackSuppressed = nextSplitSuppressed
-                            , activeMenu              = case ws.activeMenu of
+                            }
+                        , ui     = ws.ui
+                            { activeMenu = case ws.ui.activeMenu of
                                 Just MenuHeader        | isNarrow -> Just MenuHeader
                                 Just MenuListBottom    | isNarrow -> Just MenuListBottom
                                 Just MenuEditorToolbar | isNarrow -> Just MenuEditorToolbar
                                 Just MenuWritingStats             -> Just MenuWritingStats
                                 _                                 -> Nothing
                             }
+                        }
                 SessionUnauthenticated form mTab menuOpen ->
                     SessionUnauthenticated form mTab (isNarrow && menuOpen)
                 other -> other
@@ -514,7 +529,7 @@ handleViewportNarrowChanged env isNarrow = do
         when (not isNarrow
                 && not stAfter.device.routing.initialRoutePending
                 && isNothing stAfter.device.routing.pendingDeepLinkDocId
-                && (isJust wsAfter.activeEditor || isNothing wsAfter.openingDocumentId)
+                && (isJust wsAfter.editor.activeEditor || isNothing wsAfter.editor.openingDocumentId)
                 && shouldRenderListPane stAfter) $
             ensureSidebarWorkspaceLoaded env
 
@@ -530,14 +545,16 @@ handleViewportCompactChanged isCompact =
         in  modifyWorkspace
                 (\ ws ->
                     let (nextMode, nextSplitSuppressed)
-                            | isCompact && ws.editorViewMode == ModeSplit =
+                            | isCompact && ws.editor.editorViewMode == ModeSplit =
                                 (ModeEdit, True)
                             | otherwise =
-                                (ws.editorViewMode, ws.splitFallbackSuppressed)
+                                (ws.editor.editorViewMode, ws.editor.splitFallbackSuppressed)
                     in  ws
+                        { editor = ws.editor
                             { editorViewMode          = nextMode
                             , splitFallbackSuppressed = nextSplitSuppressed
                             }
+                        }
                 )
                 (modifyDevice (const nextDev) st)
 
@@ -554,8 +571,10 @@ handlePlatformDetected env platform = do
             knownCmdKeys = knownExtensionCommandKeys st
         in  modifyWorkspace
                 (\ ws -> ws
-                    { customShortcuts = sanitizeCustomShortcuts platform knownCmdKeys ws.customShortcuts
-                    , shortcutEditor  = ws.shortcutEditor { pendingConflict = Nothing }
+                    { tools = ws.tools
+                        { customShortcuts = sanitizeCustomShortcuts platform knownCmdKeys ws.tools.customShortcuts
+                        , shortcutEditor  = ws.tools.shortcutEditor { pendingConflict = Nothing }
+                        }
                     }
                 )
                 (modifyDevice (\ d -> d { shortcutPlatform = platform }) st)
@@ -584,14 +603,14 @@ handleSetEditorFontSize env nextSize =
 -- | 'SetLayoutDensity' アクションを処理する: UI レイアウト密度 (自動・標準・コンパクト) の変更
 handleSetLayoutDensity :: ClientEnv -> LayoutDensity -> Effect () () ClientState ClientAction
 handleSetLayoutDensity env nextDensity = do
-    modifyWorkspaceM (\ w -> w { listFiltersExpandedOverride = Nothing })
+    modifyWorkspaceM (\ w -> w { organize = w.organize { listFiltersExpandedOverride = Nothing } })
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { layoutDensity = nextDensity })
 
 -- | 'SetMobileToolbarPosition' アクションを処理する: スマートフォン狭幅向け操作バー配置 (上部・下部右手・下部左手) の変更
 handleSetMobileToolbarPosition :: ClientEnv -> MobileToolbarPosition -> Effect () () ClientState ClientAction
 handleSetMobileToolbarPosition env nextPos = do
     when (nextPos == ToolbarTop) $
-        modifyWorkspaceM (\ w -> if w.activeMenu == Just MenuListBottom then w { activeMenu = Nothing } else w)
+        modifyWorkspaceM (\ w -> if w.ui.activeMenu == Just MenuListBottom then w { ui = w.ui { activeMenu = Nothing } } else w)
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { mobileToolbarPosition = nextPos })
 
 -- | 'SetShowInvisibles' アクションを処理する: エディタ内の不可視文字（全角・半角スペース・タブ・行末空白・改行）可視化の切替
@@ -640,7 +659,7 @@ handleSetTypewriterScroll env enabled =
 -- | 'ToggleDesktopSidebar' アクションを処理する: デスクトップ広幅 (@>= 900px@) での文書一覧サイドバー折りたたみ／展開の切替
 handleToggleDesktopSidebar :: ClientEnv -> Effect () () ClientState ClientAction
 handleToggleDesktopSidebar env = do
-    modifyWorkspaceM (\ w -> case w.activeMenu of Just MenuDocRow{} -> w { activeMenu = Nothing }; _ -> w)
+    modifyWorkspaceM (\ w -> case w.ui.activeMenu of Just MenuDocRow{} -> w { ui = w.ui { activeMenu = Nothing } }; _ -> w)
     applyDeviceLocalDisplayUpdate env (\ ds -> ds { sidebarCollapsed = not ds.sidebarCollapsed })
     stAfter <- get
     when (shouldRenderListPane stAfter) $
@@ -700,11 +719,11 @@ handleSetIdleAutoSaveInterval env interval = do
     stAfter <- get
     for_ (workspaceMaybe stAfter) $ \ ws -> do
         let nextSeq :: ReqSeq IdleAutoSaveTag
-            nextSeq = nextReqSeq ws.draftCenter.idleAutoSaveSeq
-        modifyWorkspaceM (\ w -> w { draftCenter = w.draftCenter { idleAutoSaveSeq = nextSeq } })
-        case (idleAutoSaveIntervalMs interval, ws.activeEditor) of
+            nextSeq = nextReqSeq ws.drafts.draftCenter.idleAutoSaveSeq
+        modifyWorkspaceM (\ w -> w { drafts = w.drafts { draftCenter = w.drafts.draftCenter { idleAutoSaveSeq = nextSeq } } })
+        case (idleAutoSaveIntervalMs interval, ws.editor.activeEditor) of
             (Just delayVal, Just ed)
-                | not ws.isLoggingOut
+                | not ws.ui.isLoggingOut
                     && not (isTrashed ed.selectedDoc)
                     && isCurrentDocumentDirty stAfter ->
                     io $ do
@@ -721,24 +740,24 @@ handleIdleAutoSaveTimerFired env authSeq idleSeq docId = do
     for_ (workspaceMaybe st) $ \ ws -> do
         let isBusy :: Bool
             isBusy =
-                isJust ws.activeSave
-                    || isJust ws.mutatingDocumentId
-                    || isJust ws.restoringRevisionDoc
-                    || isJust ws.duplicatingDocId
-                    || isJust ws.syncingDocId
-                    || ws.isImportingDocument
-                    || ws.isCreatingDocument
-                    || ws.bulkTrash.isBulkTrashMutating
-                    || ws.bulkOrganize.isMutating
-                    || isJust ws.activeModal
-                    || isJust ws.activeConfirm
+                isJust ws.editor.activeSave
+                    || isJust ws.editor.mutatingDocumentId
+                    || isJust ws.editor.restoringRevisionDoc
+                    || isJust ws.organize.duplicatingDocId
+                    || isJust ws.sync.syncingDocId
+                    || ws.list.isImportingDocument
+                    || ws.list.isCreatingDocument
+                    || ws.transfer.bulkTrash.isBulkTrashMutating
+                    || ws.organize.bulkOrganize.isMutating
+                    || isJust ws.ui.activeModal
+                    || isJust ws.ui.activeConfirm
         when (st.device.authSessionSeq == authSeq
-                && ws.draftCenter.idleAutoSaveSeq == idleSeq
+                && ws.drafts.draftCenter.idleAutoSaveSeq == idleSeq
                 && st.device.displaySettings.device.idleAutoSaveInterval /= IdleAutoSaveOff
-                && not ws.isLoggingOut
+                && not ws.ui.isLoggingOut
                 && not (isSwrPending st)
                 && not isBusy) $
-            case ws.activeEditor of
+            case ws.editor.activeEditor of
                 Just ed
                     | ed.selectedDoc.id == docId
                         && not (isTrashed ed.selectedDoc)
@@ -764,7 +783,7 @@ handleToggleZenMode env = do
 -- | 'ExitZenMode' アクションを処理する: 集中（Zen）モードの解除
 handleExitZenMode :: ClientEnv -> Effect () () ClientState ClientAction
 handleExitZenMode env = do
-    modifyWorkspaceM (\ w -> w { zenModeActive = False })
+    modifyWorkspaceM (\ w -> w { ui = w.ui { zenModeActive = False } })
     stAfter <- get
     when (shouldRenderListPane stAfter) $
         ensureSidebarWorkspaceLoaded env
@@ -785,7 +804,7 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
         let canJump :: Bool
             canJump =
                 if isCommandPaletteOpen st
-                    then maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
+                    then maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.editor.activeEditor
                     else canToggleOutlinePanel st
         when canJump $ do
             let targetLine :: Int
@@ -793,24 +812,24 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
 
                 shouldFocusEditor :: Bool
                 shouldFocusEditor =
-                    ws.editorViewMode /= ModePreview
+                    ws.editor.editorViewMode /= ModePreview
                         && not st.device.isNarrowViewport
                         && not st.device.hasCoarsePointer
-                        && maybe False (not . isTrashed . (.selectedDoc)) ws.activeEditor
+                        && maybe False (not . isTrashed . (.selectedDoc)) ws.editor.activeEditor
 
                 previewBlocks :: [MarkdownBlock]
                 previewBlocks =
-                    if ws.previewCache.hasCachedPreview
-                        then map (.block) ws.previewCache.cachedPreviewBlocks
+                    if ws.editor.previewCache.hasCachedPreview
+                        then map (.block) ws.editor.previewCache.cachedPreviewBlocks
                         else map (.block) (parseMarkdownLocated (toText (activeDraftOrEmpty st).body))
 
                 shouldExpandPreview :: Bool
                 shouldExpandPreview =
-                    ws.editorViewMode /= ModeEdit
-                        && ws.previewCache.previewRenderLimit < maxBound
+                    ws.editor.editorViewMode /= ModeEdit
+                        && ws.editor.previewCache.previewRenderLimit < maxBound
                         && not (Txt.null anchorId)
-                        && not (null (drop ws.previewCache.previewRenderLimit previewBlocks))
-                        && not (hasHeadingAnchorInBlocks anchorId (take ws.previewCache.previewRenderLimit previewBlocks))
+                        && not (null (drop ws.editor.previewCache.previewRenderLimit previewBlocks))
+                        && not (hasHeadingAnchorInBlocks anchorId (take ws.editor.previewCache.previewRenderLimit previewBlocks))
             modify $ \ s ->
                 let base :: ClientState
                     base =
@@ -820,27 +839,31 @@ handleJumpToOutlineHeading env sourceLine anchorId = do
                                     cleaned = closeModalIf (== ModalCommandPalette) (resetQuickSwitcherSearchState s)
                                 in  modifyWorkspace
                                         (\ w -> w
-                                            { quickPalette    = w.quickPalette
+                                            { editor = w.editor { mobilePane = PaneEditor }
+                                            , tools  = w.tools
+                                                { quickPalette    = w.tools.quickPalette
                                                 { commandPaletteQuery = ""
                                                 , paletteActiveIndex  = 0
                                                 }
-                                            , mobilePane      = PaneEditor
-                                            , revisionHistory = resetRevisionHistory w.revisionHistory
+                                                , revisionHistory = resetRevisionHistory w.tools.revisionHistory
+                                                }
                                             }
                                         )
                                         cleaned
                             else s
                 in  modifyWorkspace
                         (\ w -> w
-                            { previewCache = w.previewCache
-                                { previewRenderLimit = if shouldExpandPreview then maxBound else w.previewCache.previewRenderLimit
+                            { editor = w.editor
+                                { previewCache = w.editor.previewCache
+                                { previewRenderLimit = if shouldExpandPreview then maxBound else w.editor.previewCache.previewRenderLimit
+                                }
                                 }
                             }
                         )
                         (mapActiveEditor (\ ed -> ed { editorStats = ed.editorStats { cursorLine = targetLine, cursorCol = 1 } }) base)
             io_ $ do
                 env.sendEditorCmd (CmdScrollToLine targetLine shouldFocusEditor)
-                when (ws.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
+                when (ws.editor.editorViewMode /= ModeEdit && not (Txt.null anchorId)) $
                     env.sendEditorCmd (CmdScrollPreviewToAnchor anchorId)
 
 -- | 'ToggleMdHelperBar' アクションを処理する: Markdown 入力補助バーの展開・折りたたみ切替
@@ -862,7 +885,7 @@ handleToggleExtQuickBar env = do
 -- | 'ToggleListFilters' アクションを処理する: 文書一覧サイドバーの詳細フィルタ・フォルダ階層ツリー領域の展開・折りたたみ切替
 handleToggleListFilters :: Effect () () ClientState ClientAction
 handleToggleListFilters =
-    modify (\ s -> modifyWorkspace (\ w -> w { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) }) s)
+    modify (\ s -> modifyWorkspace (\ w -> w { organize = w.organize { listFiltersExpandedOverride = Just (not (isListFiltersExpanded s)) } }) s)
 
 -- | 'ToggleShortcutsModal' アクションを処理する: 統合設定モーダル（ショートカットタブ）を開閉する
 handleToggleShortcutsModal :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1125,22 +1148,26 @@ handleShortcutEditorAction env op = do
     for_ (workspaceMaybe st) $ \ ws -> do
         let stopRecordingIfNeeded :: Effect () () ClientState ClientAction
             stopRecordingIfNeeded =
-                when (isJust ws.shortcutEditor.recordingTarget || ws.shortcutEditor.reverseLookupActive) $
+                when (isJust ws.tools.shortcutEditor.recordingTarget || ws.tools.shortcutEditor.reverseLookupActive) $
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
 
             commitCustomMap :: CustomShortcutMap -> Effect () () ClientState ClientAction
             commitCustomMap nextCustom =
                 unless (isSwrPending st) $ do
                     modifyWorkspaceM $ \ w -> w
-                        { customShortcuts        = nextCustom
-                        , prefsSync              = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
-                        , shortcutsTransferError = Nothing
-                        , shortcutEditor         = w.shortcutEditor
+                        { tools   = w.tools
+                            { customShortcuts        = nextCustom
+                            , shortcutsTransferError = Nothing
+                            , shortcutEditor         = w.tools.shortcutEditor
                             { recordingTarget     = Nothing
                             , reverseLookupActive = False
                             , pendingConflict     = Nothing
                             , validationError     = Nothing
                             , confirmingResetAll  = False
+                            }
+                            }
+                        , account = w.account
+                            { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq }
                             }
                         }
                     stopRecordingIfNeeded
@@ -1153,9 +1180,10 @@ handleShortcutEditorAction env op = do
                         canEnter = canCustomizeShortcuts st
 
                         nextEdit :: Bool
-                        nextEdit = not ws.shortcutEditor.isEditMode && canEnter
+                        nextEdit = not ws.tools.shortcutEditor.isEditMode && canEnter
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor         = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor         = w.tools.shortcutEditor
                             { isEditMode          = nextEdit
                             , recordingTarget     = Nothing
                             , reverseLookupActive = False
@@ -1163,7 +1191,8 @@ handleShortcutEditorAction env op = do
                             , validationError     = Nothing
                             , confirmingResetAll  = False
                             }
-                        , shortcutsTransferError = Nothing
+                            , shortcutsTransferError = Nothing
+                            }
                         }
                     stopRecordingIfNeeded
             OpStartRecording target -> do
@@ -1174,10 +1203,11 @@ handleShortcutEditorAction env op = do
                     knownTarget = case target of
                         TargetBuiltin{}             -> True
                         TargetExtension extId cmdId -> Set.member (extId, cmdId) (knownExtensionCommandKeys st)
-                        TargetMacroSlot sid         -> isJust (findMacroSlot sid ws.macroStore)
+                        TargetMacroSlot sid         -> isJust (findMacroSlot sid ws.tools.macroStore)
                 when (canEdit && knownTarget) $ do
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { isEditMode          = True
                             , recordingTarget     = Just target
                             , reverseLookupActive = False
@@ -1185,45 +1215,50 @@ handleShortcutEditorAction env op = do
                             , validationError     = Nothing
                             , confirmingResetAll  = False
                             }
+                            }
                         }
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
             OpCancelRecording ->
-                when (isJust ws.shortcutEditor.recordingTarget || ws.shortcutEditor.reverseLookupActive) $ do
+                when (isJust ws.tools.shortcutEditor.recordingTarget || ws.tools.shortcutEditor.reverseLookupActive) $ do
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { recordingTarget     = Nothing
                             , reverseLookupActive = False
                             , validationError     = Nothing
                             }
+                            }
                         }
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
-            OpConfirmConflict -> case ws.shortcutEditor.pendingConflict of
+            OpConfirmConflict -> case ws.tools.shortcutEditor.pendingConflict of
                 Nothing -> pure ()
                 Just pending ->
                     if pending.conflictIsReset
                         then commitCustomMap $ resetShortcutTarget
                             st.device.shortcutPlatform
-                            ws.customShortcuts
+                            ws.tools.customShortcuts
                             (knownExtensionCommandKeys st)
                             pending.conflictTarget
                         else commitCustomMap $ applyShortcutOverride
                             st.device.shortcutPlatform
-                            ws.customShortcuts
+                            ws.tools.customShortcuts
                             (knownExtensionCommandKeys st)
                             pending.conflictTarget
                             (OverrideChord pending.conflictChord)
             OpCancelConflict ->
                 modifyWorkspaceM $ \ w -> w
-                    { shortcutEditor = w.shortcutEditor
+                    { tools = w.tools
+                        { shortcutEditor = w.tools.shortcutEditor
                         { pendingConflict = Nothing
                         , validationError = Nothing
+                        }
                         }
                     }
             OpDisableTarget target ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) $
                     commitCustomMap $ applyShortcutOverride
                         st.device.shortcutPlatform
-                        ws.customShortcuts
+                        ws.tools.customShortcuts
                         (knownExtensionCommandKeys st)
                         target
                         OverrideDisabled
@@ -1233,11 +1268,11 @@ handleShortcutEditorAction env op = do
                         knownCmds = knownExtensionCommandKeys st
 
                         conflicts :: [ShortcutTarget]
-                        conflicts = findResetConflicts st.device.shortcutPlatform ws.customShortcuts knownCmds target
+                        conflicts = findResetConflicts st.device.shortcutPlatform ws.tools.customShortcuts knownCmds target
                     if null conflicts
                         then commitCustomMap $ resetShortcutTarget
                             st.device.shortcutPlatform
-                            ws.customShortcuts
+                            ws.tools.customShortcuts
                             knownCmds
                             target
                         else do
@@ -1253,7 +1288,7 @@ handleShortcutEditorAction env op = do
                                             colliding =
                                                 [ ch
                                                 | ch <- defChords
-                                                , not (null (findConflictingTargets st.device.shortcutPlatform ws.customShortcuts knownCmds target ch))
+                                                , not (null (findConflictingTargets st.device.shortcutPlatform ws.tools.customShortcuts knownCmds target ch))
                                                 ]
                                         in  case colliding <> defChords of
                                                 (ch : _) -> Just ch
@@ -1262,13 +1297,14 @@ handleShortcutEditorAction env op = do
                                 Nothing ->
                                     commitCustomMap $ resetShortcutTarget
                                         st.device.shortcutPlatform
-                                        ws.customShortcuts
+                                        ws.tools.customShortcuts
                                         knownCmds
                                         target
                                 Just chord -> do
                                     stopRecordingIfNeeded
                                     modifyWorkspaceM $ \ w -> w
-                                        { shortcutEditor = w.shortcutEditor
+                                        { tools = w.tools
+                                            { shortcutEditor = w.tools.shortcutEditor
                                             { recordingTarget     = Nothing
                                             , reverseLookupActive = False
                                             , pendingConflict     = Just PendingShortcutConflict
@@ -1280,40 +1316,47 @@ handleShortcutEditorAction env op = do
                                             , validationError     = Nothing
                                             , confirmingResetAll  = False
                                             }
+                                            }
                                         }
             OpRequestResetAll ->
-                when (isSettingsTabOpen SettingsTabShortcuts st && not (Map.null ws.customShortcuts)) $ do
+                when (isSettingsTabOpen SettingsTabShortcuts st && not (Map.null ws.tools.customShortcuts)) $ do
                     stopRecordingIfNeeded
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { recordingTarget     = Nothing
                             , reverseLookupActive = False
                             , pendingConflict     = Nothing
                             , validationError     = Nothing
                             , confirmingResetAll  = True
                             }
+                            }
                         }
             OpCancelResetAll ->
                 modifyWorkspaceM $ \ w -> w
-                    { shortcutEditor = w.shortcutEditor
+                    { tools = w.tools
+                        { shortcutEditor = w.tools.shortcutEditor
                         { confirmingResetAll = False
+                        }
                         }
                     }
             OpResetAll ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) (commitCustomMap Map.empty)
             OpExportShortcutsJson ->
-                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut) $ do
+                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.ui.isLoggingOut) $ do
                     let seqNo :: SessionSeq
                         seqNo = st.device.authSessionSeq
 
                         customSnapshot :: CustomShortcutMap
-                        customSnapshot = ws.customShortcuts
+                        customSnapshot = ws.tools.customShortcuts
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutsTransferError = Nothing
-                        , shortcutEditor         = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutsTransferError = Nothing
+                            , shortcutEditor         = w.tools.shortcutEditor
                             { recordingTarget     = Nothing
                             , reverseLookupActive = False
                             , confirmingResetAll  = False
+                            }
                             }
                         }
                     stopRecordingIfNeeded
@@ -1321,14 +1364,16 @@ handleShortcutEditorAction env op = do
                         now <- env.getCurrentUtcTime
                         ShortcutEditorAct . ShortcutsJsonExported seqNo <$> env.fileTransfer.exportFile (buildShortcutsExportSpec now customSnapshot)
             OpImportShortcutsJson ->
-                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut) $ do
+                when (isSettingsTabOpen SettingsTabShortcuts st && not ws.ui.isLoggingOut) $ do
                     let seqNo :: SessionSeq
                         seqNo = st.device.authSessionSeq
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { recordingTarget     = Nothing
                             , reverseLookupActive = False
                             , confirmingResetAll  = False
+                            }
                             }
                         }
                     stopRecordingIfNeeded
@@ -1336,48 +1381,58 @@ handleShortcutEditorAction env op = do
             OpUpdateSearchQuery rawQ ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) $
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { searchQuery = Txt.take 128 rawQ
+                            }
                             }
                         }
             OpToggleModifiedOnly ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) $
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
-                            { modifiedOnly = not w.shortcutEditor.modifiedOnly
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
+                            { modifiedOnly = not w.tools.shortcutEditor.modifiedOnly
+                            }
                             }
                         }
             OpToggleReverseLookup ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) $
-                    if ws.shortcutEditor.reverseLookupActive
+                    if ws.tools.shortcutEditor.reverseLookupActive
                         then do
                             modifyWorkspaceM $ \ w -> w
-                                { shortcutEditor = w.shortcutEditor
+                                { tools = w.tools
+                                    { shortcutEditor = w.tools.shortcutEditor
                                     { reverseLookupActive = False
                                     , validationError     = Nothing
+                                    }
                                     }
                                 }
                             io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                         else when (canCustomizeShortcuts st) $ do
                             modifyWorkspaceM $ \ w -> w
-                                { shortcutEditor = w.shortcutEditor
+                                { tools = w.tools
+                                    { shortcutEditor = w.tools.shortcutEditor
                                     { recordingTarget     = Nothing
                                     , reverseLookupActive = True
                                     , pendingConflict     = Nothing
                                     , validationError     = Nothing
                                     , confirmingResetAll  = False
                                     }
+                                    }
                                 }
                             io_ (env.sendEditorCmd (CmdSetShortcutRecording True))
             OpClearReverseLookup ->
                 when (isSettingsTabOpen SettingsTabShortcuts st) $ do
                     let wasWaiting :: Bool
-                        wasWaiting = ws.shortcutEditor.reverseLookupActive
+                        wasWaiting = ws.tools.shortcutEditor.reverseLookupActive
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutEditor = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutEditor = w.tools.shortcutEditor
                             { reverseLookupActive = False
                             , reverseLookupChord  = Nothing
                             , validationError     = Nothing
+                            }
                             }
                         }
                     when wasWaiting (io_ (env.sendEditorCmd (CmdSetShortcutRecording False)))
@@ -1385,7 +1440,7 @@ handleShortcutEditorAction env op = do
                 when (isSettingsTabOpen SettingsTabShortcuts st) $
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { hasExternalKeyboard = True }
-                        , w { shortcutEditor = w.shortcutEditor { isEditMode = True } }
+                        , w { tools = w.tools { shortcutEditor = w.tools.shortcutEditor { isEditMode = True } } }
                         )
             ShortcutsJsonExported seqNo res ->
                 handleShortcutsJsonExported env seqNo res
@@ -1398,33 +1453,37 @@ handleShortcutsJsonExported env seqNo res = do
     when (st.device.authSessionSeq == seqNo && isWorkspaceSession st) $ case res of
         Right () ->
             modify $ setAutoDismissNotice env.messages.prefsSyncUi.noticeShortcutsExported
-                . modifyWorkspace (\ w -> w { shortcutsTransferError = Nothing })
+                . modifyWorkspace (\ w -> w { tools = w.tools { shortcutsTransferError = Nothing } })
         Left errTxt ->
             when (isSettingsTabOpen SettingsTabShortcuts st) $
                 modifyWorkspaceM $ \ w -> w
-                    { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") }
+                    { tools = w.tools { shortcutsTransferError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")") } }
 
 handleShortcutsJsonFilePicked :: ClientEnv -> SessionSeq -> FilePickResult -> Effect () () ClientState ClientAction
 handleShortcutsJsonFilePicked env seqNo pickRes = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (st.device.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && not ws.isLoggingOut && not (isSwrPending st)) $
+        when (st.device.authSessionSeq == seqNo && isSettingsTabOpen SettingsTabShortcuts st && not ws.ui.isLoggingOut && not (isSwrPending st)) $
             case pickRes of
                 FilePickCancelled -> pure ()
                 FilePickError importErr ->
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
-                        , shortcutEditor         = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutsTransferError = Just (formatPrefsPickError env.messages importErr)
+                            , shortcutEditor         = w.tools.shortcutEditor
                             { pendingConflict    = Nothing
                             , confirmingResetAll = False
+                            }
                             }
                         }
                 FilePickSelectedMany [] (firstErr : _) ->
                     modifyWorkspaceM $ \ w -> w
-                        { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
-                        , shortcutEditor         = w.shortcutEditor
+                        { tools = w.tools
+                            { shortcutsTransferError = Just (formatPrefsPickError env.messages firstErr)
+                            , shortcutEditor         = w.tools.shortcutEditor
                             { pendingConflict    = Nothing
                             , confirmingResetAll = False
+                            }
                             }
                         }
                 FilePickSelectedMany [] [] -> pure ()
@@ -1443,14 +1502,16 @@ applyImportedShortcutsFile env rawContent = do
         case parseShortcutsImportJson st.device.shortcutPlatform (knownExtensionCommandKeys st) rawContent of
             Left err ->
                 modifyWorkspaceM $ \ w -> w
-                    { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
-                    , shortcutEditor         = w.shortcutEditor
+                    { tools = w.tools
+                        { shortcutsTransferError = Just (formatPrefsTransferError env.messages err)
+                        , shortcutEditor         = w.tools.shortcutEditor
                         { pendingConflict    = Nothing
                         , confirmingResetAll = False
                         }
+                        }
                     }
             Right res -> do
-                when (isJust ws.shortcutEditor.recordingTarget) $
+                when (isJust ws.tools.shortcutEditor.recordingTarget) $
                     io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                 let skippedNote :: Text
                     skippedNote
@@ -1470,14 +1531,18 @@ applyImportedShortcutsFile env rawContent = do
                                 <> skippedNote
                 modify $ setAutoDismissNotice noticeMsg . modifyWorkspace
                     (\ w -> w
-                        { customShortcuts        = res.importedShortcuts
-                        , prefsSync              = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
-                        , shortcutsTransferError = Nothing
-                        , shortcutEditor         = w.shortcutEditor
+                        { tools   = w.tools
+                            { customShortcuts        = res.importedShortcuts
+                            , shortcutsTransferError = Nothing
+                            , shortcutEditor         = w.tools.shortcutEditor
                             { recordingTarget    = Nothing
                             , pendingConflict    = Nothing
                             , validationError    = Nothing
                             , confirmingResetAll = False
+                            }
+                            }
+                        , account = w.account
+                            { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq }
                             }
                         }
                     )

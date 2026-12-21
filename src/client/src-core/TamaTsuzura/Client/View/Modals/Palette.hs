@@ -61,6 +61,8 @@ import           TamaTsuzura.Client.State
     , DeviceState(..)
     , EditorDraft(..)
     , QuickPaletteState(..)
+    , WsEditorState(..)
+    , WsToolsState(..)
     , WorkspaceState(..)
     , activeEditorStatsOrEmpty
     )
@@ -87,7 +89,7 @@ viewCommandPaletteModal msgs state ws =
         pUi = msgs.paletteUi
 
         effectiveInput :: EffectivePaletteInput
-        effectiveInput = resolveEffectivePaletteInput ws.quickPalette.paletteMode ws.quickPalette.commandPaletteQuery
+        effectiveInput = resolveEffectivePaletteInput ws.tools.quickPalette.paletteMode ws.tools.quickPalette.commandPaletteQuery
 
         isQuickTabActive :: Bool
         isQuickTabActive = case effectiveInput of
@@ -129,11 +131,11 @@ viewCommandPaletteModal msgs state ws =
             PaletteInputDocs{}     -> pUi.quickSwitcherEmpty
             PaletteInputCommands{} -> msgs.commandPaletteEmpty
             PaletteInputHeadings{} ->
-                if maybe True (\ ed -> ed.draft.format /= FormatMarkdown) ws.activeEditor
+                if maybe True (\ ed -> ed.draft.format /= FormatMarkdown) ws.editor.activeEditor
                     then pUi.headingModeEmptyNoDoc
                     else pUi.headingModeEmptyNoMatch
             PaletteInputGoToLine{} ->
-                if isNothing ws.activeEditor
+                if isNothing ws.editor.activeEditor
                     then pUi.goToLinePromptNoDoc
                     else lineRangeGuideText
 
@@ -155,7 +157,7 @@ viewCommandPaletteModal msgs state ws =
         mGoToLineTarget :: Maybe (Int, Int)
         mGoToLineTarget = case effectiveInput of
             PaletteInputGoToLine _ (Just rawLine)
-                | isJust ws.activeEditor ->
+                | isJust ws.editor.activeEditor ->
                     Just (rawLine, max 1 (min totalDocLines rawLine))
             _ -> Nothing
 
@@ -182,7 +184,7 @@ viewCommandPaletteModal msgs state ws =
             PaletteInputGoToLine{} -> maybe 0 (const 1) mGoToLineTarget
 
         activeIdx :: Int
-        activeIdx = clampActiveIndex totalCount ws.quickPalette.paletteActiveIndex
+        activeIdx = clampActiveIndex totalCount ws.tools.quickPalette.paletteActiveIndex
 
         optionIdFor :: Int -> Text
         optionIdFor idx = "tt-palette-opt-" <> Txt.pack (show idx)
@@ -277,14 +279,14 @@ viewCommandPaletteModal msgs state ws =
                 shortcutLabels = case cand.shortcutId of
                     Just scId ->
                         map (formatKeyChordDisplay state.device.shortcutPlatform)
-                            (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetBuiltin scId))
+                            (effectiveKeyChords state.device.shortcutPlatform ws.tools.customShortcuts (TargetBuiltin scId))
                     Nothing -> case cand.key of
                         PalKeyExt extId cmdId ->
                             map (formatKeyChordDisplay state.device.shortcutPlatform)
-                                (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetExtension extId cmdId))
+                                (effectiveKeyChords state.device.shortcutPlatform ws.tools.customShortcuts (TargetExtension extId cmdId))
                         PalKeyMacroRunSlot slotId ->
                             map (formatKeyChordDisplay state.device.shortcutPlatform)
-                                (effectiveKeyChords state.device.shortcutPlatform ws.customShortcuts (TargetMacroSlot slotId))
+                                (effectiveKeyChords state.device.shortcutPlatform ws.tools.customShortcuts (TargetMacroSlot slotId))
                         _ -> []
 
                 rightBadges :: [View () () ClientState ClientAction]
@@ -418,7 +420,7 @@ viewCommandPaletteModal msgs state ws =
 
         isQuickDocsLoading :: Bool
         isQuickDocsLoading = case effectiveInput of
-            PaletteInputDocs{} -> ws.quickPalette.quickSwitcherLoading
+            PaletteInputDocs{} -> ws.tools.quickPalette.quickSwitcherLoading
             _                  -> False
 
         statusCountText :: Text
@@ -463,7 +465,7 @@ viewCommandPaletteModal msgs state ws =
                   , HP.aria_ "controls" "tt-command-palette-listbox"
                   , textProp "autocomplete" "off"
                   , textProp "spellcheck" "false"
-                  , HP.value_ (ms ws.quickPalette.commandPaletteQuery)
+                  , HP.value_ (ms ws.tools.quickPalette.commandPaletteQuery)
                   , HP.placeholder_ (ms inputPlaceholder)
                   , HE.onInput (PaletteAct . UpdateCommandPaletteQuery . toTextFromMiso)
                   ] <> activeDescAttr

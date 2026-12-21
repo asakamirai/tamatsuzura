@@ -37,6 +37,17 @@ module TamaTsuzura.Client.State
     , PriorSessionAuth(..)
     , WorkspaceAuthMode(..)
     , DeviceState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsEditorState(..)
+    , WsDraftState(..)
+    , WsCacheState(..)
+    , WsSyncState(..)
+    , WsCursorState(..)
+    , WsUiState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsAccountState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , authModeSession
@@ -1318,10 +1329,10 @@ advanceResetCountersFrom st =
         base = st.device.resetCounters
     in  case st.session of
             SessionWorkspace _ ws -> base
-                { rcPreviewDebounceSeq      = nextReqSeq ws.previewCache.previewDebounceSeq
-                , rcWritingStatsDebounceSeq = nextReqSeq ws.writingStats.writingStatsDebounceSeq
-                , rcMacroRecordSeq          = ws.macroUiState.recordSeq + 1
-                , rcMacroReplaySeq          = ws.macroUiState.replaySeq + 1
+                { rcPreviewDebounceSeq      = nextReqSeq ws.editor.previewCache.previewDebounceSeq
+                , rcWritingStatsDebounceSeq = nextReqSeq ws.editor.writingStats.writingStatsDebounceSeq
+                , rcMacroRecordSeq          = ws.tools.macroUiState.recordSeq + 1
+                , rcMacroReplaySeq          = ws.tools.macroUiState.replaySeq + 1
                 }
             SessionPublicShare pv _ _ -> base
                 { rcPublicShareFetchSeq = nextReqSeq pv.fetchSeq
@@ -1573,7 +1584,7 @@ mkActiveSaveOp baseDoc draftVal = ActiveSaveOp
 
 -- | 指定文書 ID に対する保存リクエストが現在進行中かを判定する。
 isSavingDocId :: DocumentId -> ClientState -> Bool
-isSavingDocId targetId = withWorkspaceOr False (\ ws -> fmap (.docId) ws.activeSave == Just targetId)
+isSavingDocId targetId = withWorkspaceOr False (\ ws -> fmap (.docId) ws.editor.activeSave == Just targetId)
 
 -- | エディタで現在編集中の未確定ドラフト状態。
 -- タイトル・フォルダ・タグは入力途中の未完成文字列を壊さずに保持するため生 'Text' とし、
@@ -2333,24 +2344,24 @@ data ConfirmDialog
 -- | 指定したメニューが現在開いているかを判定する。
 isMenuOpen :: ActiveMenu -> ClientState -> Bool
 isMenuOpen target st = case st.session of
-    SessionWorkspace _ ws             -> ws.activeMenu == Just target
+    SessionWorkspace _ ws             -> ws.ui.activeMenu == Just target
     SessionUnauthenticated _ _ isOpen -> target == MenuHeader && isOpen
     _                                 -> False
 
 -- | 現在開いている文書行メニューの対象文書 ID を取得する。
 openDocRowMenuMaybe :: ClientState -> Maybe DocumentId
-openDocRowMenuMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeMenu of
+openDocRowMenuMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeMenu of
     Just (MenuDocRow did) -> Just did
     _                     -> Nothing
 
 -- | 執筆統計ポップオーバーが開いているかを判定する。
 isStatsPopoverOpen :: ClientState -> Bool
-isStatsPopoverOpen = withWorkspaceOr False (\ ws -> ws.activeMenu == Just MenuWritingStats)
+isStatsPopoverOpen = withWorkspaceOr False (\ ws -> ws.ui.activeMenu == Just MenuWritingStats)
 
 -- | オーバーフローまたは文書行メニュー（執筆統計ポップオーバー以外）が開いているかを判定する。
 isOverflowMenuOpen :: ClientState -> Bool
 isOverflowMenuOpen st = case st.session of
-    SessionWorkspace _ ws -> case ws.activeMenu of
+    SessionWorkspace _ ws -> case ws.ui.activeMenu of
         Just MenuHeader        -> True
         Just MenuListBottom    -> True
         Just MenuEditorToolbar -> True
@@ -2362,10 +2373,10 @@ isOverflowMenuOpen st = case st.session of
 -- | オーバーフロー・文書行メニューのみを閉じ、執筆統計ポップオーバーは維持する。
 closeOverflowMenusOnly :: ClientState -> ClientState
 closeOverflowMenusOnly st = case st.session of
-    SessionWorkspace m ws -> case ws.activeMenu of
+    SessionWorkspace m ws -> case ws.ui.activeMenu of
         Just MenuWritingStats -> st
         Nothing               -> st
-        Just _                -> st { session = SessionWorkspace m ws { activeMenu = Nothing } }
+        Just _                -> st { session = SessionWorkspace m ws { ui = ws.ui { activeMenu = Nothing } } }
     SessionUnauthenticated form mTab True ->
         st { session = SessionUnauthenticated form mTab False }
     _ -> st
@@ -2373,15 +2384,15 @@ closeOverflowMenusOnly st = case st.session of
 -- | すべてのメニュー・ポップオーバーを閉じ、目標文字数入力エラーをクリアする。
 closeAllMenus :: ClientState -> ClientState
 closeAllMenus st = case st.session of
-    SessionWorkspace m ws -> case ws.activeMenu of
+    SessionWorkspace m ws -> case ws.ui.activeMenu of
         Nothing               -> st
         Just MenuWritingStats -> st
             { session = SessionWorkspace m ws
-                { activeMenu   = Nothing
-                , writingStats = ws.writingStats { goalInputError = Nothing }
+                { editor = ws.editor { writingStats = ws.editor.writingStats { goalInputError = Nothing } }
+                , ui     = ws.ui { activeMenu = Nothing }
                 }
             }
-        Just _                -> st { session = SessionWorkspace m ws { activeMenu = Nothing } }
+        Just _                -> st { session = SessionWorkspace m ws { ui = ws.ui { activeMenu = Nothing } } }
     SessionUnauthenticated form mTab True ->
         st { session = SessionUnauthenticated form mTab False }
     _ -> st
@@ -2391,43 +2402,43 @@ toggleHeaderMenuState :: ClientState -> ClientState
 toggleHeaderMenuState st = case st.session of
     SessionWorkspace _ ws ->
         let nextMenu :: Maybe ActiveMenu
-            nextMenu = if ws.activeMenu == Just MenuHeader then Nothing else Just MenuHeader
-        in  modifyWorkspace (\ curWs -> curWs { activeMenu = nextMenu }) (closeAllMenus st)
+            nextMenu = if ws.ui.activeMenu == Just MenuHeader then Nothing else Just MenuHeader
+        in  modifyWorkspace (\ curWs -> curWs { ui = curWs.ui { activeMenu = nextMenu } }) (closeAllMenus st)
     SessionUnauthenticated form mTab isOpen ->
         st { session = SessionUnauthenticated form mTab (not isOpen) }
     _ -> st
 
 -- | 未保存遷移確認ダイアログが開いていれば遷移先を取り出す。
 pendingNavigationMaybe :: ClientState -> Maybe PendingNavigation
-pendingNavigationMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeConfirm of
+pendingNavigationMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeConfirm of
     Just (DlgPendingNav nav) -> Just nav
     _                        -> Nothing
 
 -- | ゴミ箱移動確認ダイアログが開いていれば対象文書 ID を取り出す。
 confirmSoftDeleteMaybe :: ClientState -> Maybe DocumentId
-confirmSoftDeleteMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeConfirm of
+confirmSoftDeleteMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeConfirm of
     Just (DlgSoftDelete did) -> Just did
     _                        -> Nothing
 
 -- | 完全削除確認ダイアログが開いていれば対象文書 ID を取り出す。
 confirmPermanentDeleteMaybe :: ClientState -> Maybe DocumentId
-confirmPermanentDeleteMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeConfirm of
+confirmPermanentDeleteMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeConfirm of
     Just (DlgPermanentDelete did) -> Just did
     _                             -> Nothing
 
 -- | 過去リビジョン復元確認ダイアログが開いていれば対象リビジョン番号を取り出す。
 confirmRestoreRevMaybe :: ClientState -> Maybe RevisionNumber
-confirmRestoreRevMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeConfirm of
+confirmRestoreRevMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeConfirm of
     Just (DlgRestoreRevision revNo) -> Just revNo
     _                               -> Nothing
 
 -- | 「ゴミ箱を空にする」確認ダイアログが開いているかを判定する。
 isConfirmEmptyTrashOpen :: ClientState -> Bool
-isConfirmEmptyTrashOpen = withWorkspaceOr False (\ ws -> ws.activeConfirm == Just DlgEmptyTrash)
+isConfirmEmptyTrashOpen = withWorkspaceOr False (\ ws -> ws.ui.activeConfirm == Just DlgEmptyTrash)
 
 -- | 複数選択一括完全削除確認ダイアログが開いているかを判定する。
 isConfirmBulkPermanentDeleteOpen :: ClientState -> Bool
-isConfirmBulkPermanentDeleteOpen = withWorkspaceOr False (\ ws -> ws.activeConfirm == Just DlgBulkPermanentDelete)
+isConfirmBulkPermanentDeleteOpen = withWorkspaceOr False (\ ws -> ws.ui.activeConfirm == Just DlgBulkPermanentDelete)
 
 -- | 確認ダイアログが過去リビジョン復元確認かを判定する。
 isConfirmRestoreRevision :: ConfirmDialog -> Bool
@@ -2441,8 +2452,8 @@ isConfirmPendingNav _               = False
 
 -- | 現在の確認ダイアログが述語に一致する場合のみ閉じる（他種別の確認ダイアログを誤消去しない）。
 clearConfirmIf :: (ConfirmDialog -> Bool) -> ClientState -> ClientState
-clearConfirmIf p = modifyWorkspace $ \ ws -> case ws.activeConfirm of
-    Just dlg | p dlg -> ws { activeConfirm = Nothing }
+clearConfirmIf p = modifyWorkspace $ \ ws -> case ws.ui.activeConfirm of
+    Just dlg | p dlg -> ws { ui = ws.ui { activeConfirm = Nothing } }
     _                -> ws
 
 -- | 指定文書 ID 集合に対するゴミ箱移動／完全削除確認ダイアログが開いていれば閉じる。
@@ -2491,7 +2502,7 @@ data ActiveModal
 -- | 統合設定モーダルが開いていれば現在アクティブなタブを取り出す。
 settingsModalTabMaybe :: ClientState -> Maybe SettingsTab
 settingsModalTabMaybe st = case st.session of
-    SessionWorkspace _ ws          -> case ws.activeModal of
+    SessionWorkspace _ ws          -> case ws.ui.activeModal of
         Just (ModalSettings tab) -> Just tab
         _                        -> Nothing
     SessionUnauthenticated _ mTab _ -> mTab
@@ -2503,8 +2514,10 @@ openSettingsModalTab :: SettingsTab -> ClientState -> ClientState
 openSettingsModalTab tab st = case st.session of
     SessionWorkspace m ws -> st
         { session = SessionWorkspace m ws
-            { activeModal = Just (ModalSettings tab)
-            , activeMenu  = Nothing
+            { ui = ws.ui
+                { activeModal = Just (ModalSettings tab)
+                , activeMenu  = Nothing
+                }
             }
         }
     SessionUnauthenticated form _ _ ->
@@ -2515,47 +2528,47 @@ openSettingsModalTab tab st = case st.session of
 
 -- | 3-way マージモーダルが開いていればその状態を取り出す。
 conflictMergeMaybe :: ClientState -> Maybe ConflictMergeState
-conflictMergeMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeModal of
+conflictMergeMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeModal of
     Just (ModalConflictMerge ms) -> Just ms
     _                            -> Nothing
 
 -- | 拡張コマンド対話パラメータ入力モーダルが開いていればその状態を取り出す。
 extParamPromptMaybe :: ClientState -> Maybe ExtensionParamPromptState
-extParamPromptMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.activeModal of
+extParamPromptMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeModal of
     Just (ModalExtensionParamPrompt pr) -> Just pr
     _                                   -> Nothing
 
 -- | バックアップ復元・ZIP 出力モーダルが開いているかを判定する。
 isBackupModalOpen :: ClientState -> Bool
-isBackupModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalBackupZip)
+isBackupModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalBackupZip)
 
 -- | 保存前差分確認モーダルが開いているかを判定する。
 isDiffModalOpen :: ClientState -> Bool
-isDiffModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalDiffBeforeSave)
+isDiffModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalDiffBeforeSave)
 
 -- | マクロ管理モーダルが開いているかを判定する。
 isMacroManagerModalOpen :: ClientState -> Bool
-isMacroManagerModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalMacroManager)
+isMacroManagerModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalMacroManager)
 
 -- | コマンドパレット／クイックスイッチャーが開いているかを判定する。
 isCommandPaletteOpen :: ClientState -> Bool
-isCommandPaletteOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalCommandPalette)
+isCommandPaletteOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalCommandPalette)
 
 -- | 形式変換エクスポートモーダルが開いているかを判定する。
 isExportModalOpen :: ClientState -> Bool
-isExportModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalExport)
+isExportModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalExport)
 
 -- | 文書テンプレートモーダルが開いているかを判定する。
 isTemplateModalOpen :: ClientState -> Bool
-isTemplateModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalTemplate)
+isTemplateModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalTemplate)
 
 -- | 公開共有管理モーダルが開いているかを判定する。
 isShareModalOpen :: ClientState -> Bool
-isShareModalOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalShare)
+isShareModalOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalShare)
 
 -- | ドラフトセンターモーダルが開いているかを判定する。
 isDraftCenterOpen :: ClientState -> Bool
-isDraftCenterOpen = withWorkspaceOr False (\ ws -> ws.activeModal == Just ModalDraftCenter)
+isDraftCenterOpen = withWorkspaceOr False (\ ws -> ws.ui.activeModal == Just ModalDraftCenter)
 
 -- | 背景ショートカットを抑止すべきブロッキングモーダルかを判定する。
 -- コマンドパレットおよびエクスポートモーダルは既存の 'hasBlockingModalOpen' 契約に合わせ非ブロッキングとする。
@@ -2582,8 +2595,8 @@ isExtParamPromptModal _                           = False
 -- | 現在のモーダルが述語に一致する場合のみ閉じる（別モーダルを誤消去しない）。
 closeModalIf :: (ActiveModal -> Bool) -> ClientState -> ClientState
 closeModalIf p st = case st.session of
-    SessionWorkspace m ws -> case ws.activeModal of
-        Just modal | p modal -> st { session = SessionWorkspace m ws { activeModal = Nothing } }
+    SessionWorkspace m ws -> case ws.ui.activeModal of
+        Just modal | p modal -> st { session = SessionWorkspace m ws { ui = ws.ui { activeModal = Nothing } } }
         _                    -> st
     SessionUnauthenticated form (Just tab) menuOpen
         | p (ModalSettings tab) -> st { session = SessionUnauthenticated form Nothing menuOpen }
@@ -2594,27 +2607,29 @@ closeModalIf p st = case st.session of
 -- | 保存前差分確認モーダルを閉じ、キャッシュ済み差分を解放する。
 closeDiffBeforeSaveModal :: ClientState -> ClientState
 closeDiffBeforeSaveModal = modifyWorkspace $ \ ws -> ws
-    { activeModal    = if ws.activeModal == Just ModalDiffBeforeSave then Nothing else ws.activeModal
-    , diffBeforeSave = closeDiffBeforeSaveState ws.diffBeforeSave
+    { ui       = ws.ui
+        { activeModal = if ws.ui.activeModal == Just ModalDiffBeforeSave then Nothing else ws.ui.activeModal
+        }
+    , transfer = ws.transfer { diffBeforeSave = closeDiffBeforeSaveState ws.transfer.diffBeforeSave }
     }
 
 -- | 公開共有管理モーダルを閉じ、世代番号を進めてモーダル内状態を初期化する。
 closeDocumentShareModal :: ClientState -> ClientState
 closeDocumentShareModal = modifyWorkspace $ \ ws -> ws
-    { activeModal = if ws.activeModal == Just ModalShare then Nothing else ws.activeModal
-    , shareModal  = resetDocumentShareModalState ws.shareModal
+    { ui       = ws.ui { activeModal = if ws.ui.activeModal == Just ModalShare then Nothing else ws.ui.activeModal }
+    , transfer = ws.transfer { shareModal = resetDocumentShareModalState ws.transfer.shareModal }
     }
 
 -- | 3-way マージモーダルが開いている場合のみ内部状態を更新する。
 mapConflictMergeModal :: (ConflictMergeState -> ConflictMergeState) -> ClientState -> ClientState
-mapConflictMergeModal f = modifyWorkspace $ \ ws -> case ws.activeModal of
-    Just (ModalConflictMerge ms) -> ws { activeModal = Just (ModalConflictMerge (f ms)) }
+mapConflictMergeModal f = modifyWorkspace $ \ ws -> case ws.ui.activeModal of
+    Just (ModalConflictMerge ms) -> ws { ui = ws.ui { activeModal = Just (ModalConflictMerge (f ms)) } }
     _                            -> ws
 
 -- | 拡張コマンド対話パラメータ入力モーダルが開いている場合のみ内部状態を更新する。
 mapExtParamPromptModal :: (ExtensionParamPromptState -> ExtensionParamPromptState) -> ClientState -> ClientState
-mapExtParamPromptModal f = modifyWorkspace $ \ ws -> case ws.activeModal of
-    Just (ModalExtensionParamPrompt pr) -> ws { activeModal = Just (ModalExtensionParamPrompt (f pr)) }
+mapExtParamPromptModal f = modifyWorkspace $ \ ws -> case ws.ui.activeModal of
+    Just (ModalExtensionParamPrompt pr) -> ws { ui = ws.ui { activeModal = Just (ModalExtensionParamPrompt (f pr)) } }
     _                                   -> ws
 
 -- | 選択中文書と編集中ドラフト・ダーティ状態・Undo/Redo・統計を一体化する状態レコード (M79 RF-CLH-04)。
@@ -2654,43 +2669,43 @@ mkActiveEditor doc dr stats = ActiveEditor
 
 -- | 現在開いている保存済み文書を取り出す。
 selectedDocumentMaybe :: ClientState -> Maybe Document
-selectedDocumentMaybe = withWorkspaceOr Nothing (\ ws -> fmap (.selectedDoc) ws.activeEditor)
+selectedDocumentMaybe = withWorkspaceOr Nothing (\ ws -> fmap (.selectedDoc) ws.editor.activeEditor)
 
 -- | 現在開いている保存済み文書の ID を取り出す。
 selectedDocId :: ClientState -> Maybe DocumentId
-selectedDocId = withWorkspaceOr Nothing (\ ws -> fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor)
+selectedDocId = withWorkspaceOr Nothing (\ ws -> fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor)
 
 -- | 現在編集中のドラフトを取り出す（文書未選択またはワークスペース外では空ドラフト）。
 activeDraftOrEmpty :: ClientState -> EditorDraft
-activeDraftOrEmpty = withWorkspaceOr emptyEditorDraft (\ ws -> maybe emptyEditorDraft (.draft) ws.activeEditor)
+activeDraftOrEmpty = withWorkspaceOr emptyEditorDraft (\ ws -> maybe emptyEditorDraft (.draft) ws.editor.activeEditor)
 
 -- | 現在のエディタ統計を取り出す（文書未選択またはワークスペース外では初期統計）。
 activeEditorStatsOrEmpty :: ClientState -> EditorStats
-activeEditorStatsOrEmpty = withWorkspaceOr emptyEditorStats (\ ws -> maybe emptyEditorStats (.editorStats) ws.activeEditor)
+activeEditorStatsOrEmpty = withWorkspaceOr emptyEditorStats (\ ws -> maybe emptyEditorStats (.editorStats) ws.editor.activeEditor)
 
 -- | 選択中文書に本文ダーティ変更があるか判定する。
 isActiveBodyDirty :: ClientState -> Bool
-isActiveBodyDirty = withWorkspaceOr False (\ ws -> maybe False (.bodyDirty) ws.activeEditor)
+isActiveBodyDirty = withWorkspaceOr False (\ ws -> maybe False (.bodyDirty) ws.editor.activeEditor)
 
 -- | 選択中文書にメタデータダーティ変更があるか判定する。
 isActiveMetaDirty :: ClientState -> Bool
-isActiveMetaDirty = withWorkspaceOr False (\ ws -> maybe False (.metaDirty) ws.activeEditor)
+isActiveMetaDirty = withWorkspaceOr False (\ ws -> maybe False (.metaDirty) ws.editor.activeEditor)
 
 -- | CodeMirror 6 側でデバウンス待ちの未同期本文変更があるか判定する。
 hasPendingBody :: ClientState -> Bool
-hasPendingBody = withWorkspaceOr False (\ ws -> maybe False (.hasPendingEditorBody) ws.activeEditor)
+hasPendingBody = withWorkspaceOr False (\ ws -> maybe False (.hasPendingEditorBody) ws.editor.activeEditor)
 
 -- | エディタで Undo 可能か判定する。
 canEditorUndo :: ClientState -> Bool
-canEditorUndo = withWorkspaceOr False (\ ws -> maybe False (.canUndo) ws.activeEditor)
+canEditorUndo = withWorkspaceOr False (\ ws -> maybe False (.canUndo) ws.editor.activeEditor)
 
 -- | エディタで Redo 可能か判定する。
 canEditorRedo :: ClientState -> Bool
-canEditorRedo = withWorkspaceOr False (\ ws -> maybe False (.canRedo) ws.activeEditor)
+canEditorRedo = withWorkspaceOr False (\ ws -> maybe False (.canRedo) ws.editor.activeEditor)
 
 -- | 文書選択中の場合のみ 'ActiveEditor' を更新する。
 mapActiveEditor :: (ActiveEditor -> ActiveEditor) -> ClientState -> ClientState
-mapActiveEditor f = modifyWorkspace (\ ws -> ws { activeEditor = fmap f ws.activeEditor })
+mapActiveEditor f = modifyWorkspace (\ ws -> ws { editor = ws.editor { activeEditor = fmap f ws.editor.activeEditor } })
 
 -- | 文書選択中の場合のみ編集中ドラフトを差し替える。
 setActiveDraft :: EditorDraft -> ClientState -> ClientState
@@ -2760,38 +2775,10 @@ data DeviceState = DeviceState
       -- ^ セッション横断で単調増加を維持する非 @authSessionSeq@ ガード世代カウンタ群
     } deriving (Eq)
 
--- | 認証済みワークスペース固有のユーザーデータ・編集中状態・モーダル・オフラインキャッシュ群 (M79 RF-CLH-02)。
--- 'SessionWorkspace' の内側にのみ封じ込めることで、ログアウト／401 失効／別ユーザー切替／公開共有遷移時の
--- 旧ユーザーデータ残留を型レベルで不可能にする。
-data WorkspaceState = WorkspaceState
-    { isLoggingOut                 :: !Bool
-      -- ^ ログアウト API 実行中フラグ
-    , isRevalidatingAuth           :: !Bool
-      -- ^ オフラインキャッシュ認証からの @GET /api/auth/me@ 再認証実行中フラグ (二重送信防止)
-    , isCheckingVisibilityAuth     :: !Bool
-      -- ^ タブフォアグラウンド復帰時 (@visibilitychange: visible@) の認証整合チェック実行中フラグ (二重送信防止)
-    , mobilePane                   :: !MobilePane
-      -- ^ モバイル画面での現在表示ペイン
-    , editorViewMode               :: !EditorViewMode
-      -- ^ 編集 / 分割 / プレビューの表示モード
-    , filterState                  :: !FilterState
+-- | 'WorkspaceState' サブレコード: 文書一覧・フィルタ・ページネーション・作成／取込状態 (M84 Phase 1)。
+data WsListState = WsListState
+    { filterState                  :: !FilterState
       -- ^ 文書一覧のフィルタ・検索状態
-    , availableTags                :: ![Tag]
-      -- ^ サーバから取得した既存タグ一覧
-    , availableTagCounts           :: !(Map Tag Int)
-      -- ^ 各タグの所属文書件数マップ (M66)
-    , availableFolders             :: ![FolderPath]
-      -- ^ サーバから取得した既存フォルダ一覧
-    , folderCountsResponse         :: !FolderListResponse
-      -- ^ フォルダ階層ツリー表示用のフォルダ別件数・ルート未分類件数・合計件数
-    , bulkOrganize                 :: !BulkOrganizeState
-      -- ^ 複数選択一括操作・フォルダ管理・タグ管理の UI 状態 (M66)
-    , collapsedFolders             :: !(Set FolderPath)
-      -- ^ サイドバーのフォルダ階層ツリーで折りたたまれている親フォルダパス集合
-    , pinningDocIds                :: !(Set DocumentId)
-      -- ^ 現在 @PUT /api/documents/{id}/pin@ またはオフラインピン読込中の文書 ID 集合 (連打防止)
-    , duplicatingDocId             :: !(Maybe DocumentId)
-      -- ^ 現在複製処理中の元文書 ID (二重送信防止)
     , documentSummaries            :: ![DocumentSummary]
       -- ^ 取得済みの文書サマリ一覧
     , totalDocuments               :: !Int
@@ -2810,174 +2797,270 @@ data WorkspaceState = WorkspaceState
       -- ^ 新規文書作成中フラグ
     , isImportingDocument          :: !Bool
       -- ^ ローカルファイルインポート中フラグ
-    , bulkExport                   :: !BulkExportState
-      -- ^ 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態
-    , bulkTrash                    :: !BulkTrashState
-      -- ^ ゴミ箱一括操作および削除確認モーダルの状態
-    , activeBatchJob               :: !(Maybe ActiveBatchJob)
-      -- ^ 進行中の排他非同期バッチジョブ継続状態 (一括出力・ZIP 出力・復元・複数取込・ゴミ箱一括操作, M79 RF-CLH-05)
     , pendingListReloadAfterCreate :: !Bool
       -- ^ ゴミ箱タブからの新規作成完了後に稼働中一覧を再取得するフラグ (POST/GET レース防止)
     , pendingListReloadAfterImport :: !Bool
       -- ^ ゴミ箱タブからのインポート完了後に稼働中一覧を再取得するフラグ
-    , openingDocumentId            :: !(Maybe DocumentId)
-      -- ^ 現在 GET 中の文書 ID (レース時の古い応答を無視するためのガード)
-    , selectedRefreshSeq           :: !(ReqSeq DocRefreshTag)
-      -- ^ 選択中文書の最新化 GET リクエスト世代番号 (同一文書再オープン・手動更新時の古い応答破棄用)
-    , autoOpeningDraftId           :: !(Maybe DocumentId)
-      -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
-    , activeSave                   :: !(Maybe ActiveSaveOp)
-      -- ^ 現在進行中の文書保存リクエストコンテキスト (送信ドラフト・ベース文書・リビジョンメタデータ, M79 RF-CLH-04)
-    , mutatingDocumentId           :: !(Maybe DocumentId)
-      -- ^ 現在ゴミ箱移動・復元・完全削除中の文書 ID
-    , restoringRevisionDoc         :: !(Maybe DocumentId)
-      -- ^ 現在過去リビジョン復元中の文書 ID (パネル開閉・文書切替を跨いで二重送信と競合を防止)
-    , activeEditor                 :: !(Maybe ActiveEditor)
-      -- ^ 現在開いている文書と編集ドラフト・ダーティ状態・Undo/Redo・統計の一体状態 (M79 RF-CLH-04)
-    , previewCache                 :: !PreviewCacheState
-      -- ^ Markdown／プレーンテキストプレビューのデバウンス・メモ化キャッシュ状態
-    , outline                      :: !OutlineState
-      -- ^ ライブアウトラインパネルの開閉および見出しキャッシュ状態
-    , storedDrafts                 :: !(Map DocumentId StoredDraft)
-      -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
-    , draftSyncState               :: !DraftSyncState
-      -- ^ 現在編集中文書のローカルドラフト退避ステータス
-    , restoredDraftDocId           :: !(Maybe DocumentId)
-      -- ^ 未保存ドラフト復元バナーを表示中の対象文書 ID
-    , staleDraftPrompt             :: !(Maybe StoredDraft)
-      -- ^ サーバ側更新済みまたはゴミ箱内文書に残存する未適用ドラフト
-    , orphanedDrafts               :: !(Map DocumentId StoredDraft)
-      -- ^ サーバ側で 404 だった未保存ドラフト一覧 (複数件を個別に新規文書として救出可能)
-    , cachedDocLru                 :: !(LruCache DocumentId CachedDocument)
-      -- ^ メモリ上に LRU 上限付きでキャッシュされている現在ログイン中ユーザーの本文付き文書 (M79 RF-CLH-04)
-    , cachedDocSummaries           :: !(Map DocumentId CachedDocumentSummary)
-      -- ^ 起動時に IndexedDB から読み込んだ本文抜きの軽量キャッシュメタデータ一覧 (32-bit Wasm メモリ最適化用)
-    , pendingSaves                 :: !(Map DocumentId PendingSyncSave)
-      -- ^ オフライン中に保存された現在ログイン中ユーザーの未同期保存キュー (文書 ID キー)
-    , syncConflicts                :: !(Map DocumentId SyncConflict)
-      -- ^ 409 競合等でサーバを上書きせず安全退避されたローカル変更 (文書 ID キー)
-    , syncingDocId                 :: !(Maybe DocumentId)
-      -- ^ 現在バックグラウンド同期 PUT/POST 実行中の文書 ID
-    , syncingItem                  :: !(Maybe PendingSyncSave)
-      -- ^ 現在バックグラウンド同期中のスナップショット (同期完了時に後続保存を誤削除しないため保持)
-    , syncSkippedDocIds            :: !(Set DocumentId)
-      -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
-    , syncRetryAttempt             :: !Int
-      -- ^ 一時通信エラー／5xx／429 に対する指数バックオフ自動再試行の現在回数 (0 = 未予約)
-    , syncRetrySeq                 :: !(ReqSeq SyncRetryTag)
-      -- ^ 自動再試行タイマーおよび再接続プローブの世代番号 (古い遅延応答の破棄用)
-    , syncLockState                :: !SyncLockState
-      -- ^ クロス・タブ排他同期ロック (@navigator.locks@ / リース) の排他状態機械 (M79 RF-CLH-04)
-    , isServingOfflineCache        :: !Bool
-      -- ^ 現在の文書一覧がオフラインキャッシュから表示されているか
-    , offlineStoreLoading          :: !Bool
-      -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
-    , draftsLoading                :: !Bool
-      -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
-    , cursorPositionsLoading       :: !Bool
-      -- ^ 起動時の IndexedDB カーソル・スクロール位置一覧読み込み (@CursorPositionsLoaded@) 完了待ちか
-    , cursorPositions              :: !(Map DocumentId DocumentCursorPosition)
-      -- ^ 現在ログイン中ユーザーの文書別カーソル・スクロール位置キャッシュ (文書 ID キー)
-    , dirtyCursorDocIds            :: !(Set DocumentId)
-      -- ^ サーバ未送信のカーソル・スクロール位置変更がある文書 ID 集合 (バッチ同期用)
-    , cursorPushInFlight           :: !Bool
-      -- ^ @PUT /api/auth/preferences/cursors@ バッチ送信実行中フラグ (二重送信抑止)
-    , cursorTouchedInSession       :: !(Set DocumentId)
-      -- ^ 現セッション内でユーザーが明示的にカーソル移動した文書 ID (遅延サーバ応答による巻き戻し防止)
-    , cursorNeedsStamp             :: !(Set DocumentId)
-      -- ^ 移動日時未添付イベントにより 'CursorPositionTimestamped' 待機中の文書 ID 集合
-    , cursorPendingServerResp      :: !(Maybe CursorPositionsResponse)
-      -- ^ 'CursorPositionsLoaded' 完了前に先行到着した 'ServerCursorPositionsLoaded' の保留応答 (IndexedDB 上書きレース防止)
-    , docViewModesLoading          :: !Bool
-      -- ^ 起動時の IndexedDB 文書別表示モード一覧読み込み (@DocViewModesLoaded@) 完了待ちか
-    , docViewModes                 :: !(Map DocumentId EditorViewMode)
-      -- ^ 現在ログイン中ユーザーの文書別 Markdown 表示モード記憶キャッシュ (端末内 IndexedDB ローカル保存・サーバ非同期)
-    , viewModeTouchedDocIds        :: !(Set DocumentId)
-      -- ^ 現セッション内でユーザーが明示的に表示モードを切り替えた文書 ID 集合 (@DocViewModesLoaded@ 遅延到着時の上書き防止)
-    , splitFallbackSuppressed      :: !Bool
-      -- ^ 狭幅ビューポートへの縮小・狭幅オープンにより 'ModeSplit' が一時的に 'ModeEdit' へフォールバック中か (広幅復帰時の再復元用)
-    , pendingOfflineWrites         :: !Int
-      -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
-    , failedOfflineWriteDocIds     :: !(Set DocumentId)
-      -- ^ 重要 IndexedDB 書き込み失敗が未解消の文書 ID 集合 (文書単位で離脱保護を維持)
-    , pendingSaveRollbacks         :: !(Map DocumentId (Document, Maybe PendingSyncSave))
-      -- ^ オフライン保存の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
-    , conflictWriteRollbacks       :: !(Map DocumentId (Maybe PendingSyncSave, Maybe SyncConflict))
-      -- ^ 競合退避の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
-    , activeModal                  :: !(Maybe ActiveModal)
-      -- ^ 現在表示中の排他モーダルダイアログ (M79 RF-CLH-03)
-    , mergeRequestSeq              :: !(ReqSeq MergeTag)
-      -- ^ 3-way マージ読み込みリクエストの世代番号
-    , draftCenter                  :: !DraftCenterState
-      -- ^ ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)
-    , writingStats                 :: !WritingStatsState
-      -- ^ 執筆統計ポップオーバー・文書別目標文字数・遅延メモ化キャッシュ状態
-    , inspectorTab                 :: !(Maybe InspectorTab)
-      -- ^ 共通文書インスペクタ（アウトライン／整理・バックリンク／校正診断）の現在アクティブタブ ('Nothing' で閉鎖、M78 RF-UI-03)
-    , lastInspectorTab             :: !InspectorTab
-      -- ^ インスペクタ再オープン時に復元する直近タブ
-    , searchPanel                  :: !SearchPanelState
-      -- ^ エディタ内検索・置換パネルの状態
-    , revisionHistory              :: !RevisionHistoryState
-      -- ^ 過去リビジョン履歴閲覧・復元パネルの状態
-    , extRuntime                   :: !ExtensionRuntimeState
-      -- ^ 拡張機能有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69)
-    , quickPalette                 :: !QuickPaletteState
-      -- ^ 統合コマンドパレット・文書クイックスイッチャーおよび MRU 履歴状態 (M50 / M65)
-    , activeConfirm                :: !(Maybe ConfirmDialog)
-      -- ^ 現在表示中の排他二段階確認ダイアログ (M79 RF-CLH-03)
-    , pendingNavAfterSave          :: !(Maybe (DocumentId, PendingNavigation))
-      -- ^ 「保存して移動」選択後、対象文書の保存完了時に実行する遷移先
-    , pendingImportDiscardDocId    :: !(Maybe DocumentId)
-      -- ^ 未保存確認モーダルでインポート続行を選んだ際に、実際のインポート成功時のみ破棄する旧文書 ID
-    , zenModeActive                :: !Bool
-      -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
-    , activeMenu                   :: !(Maybe ActiveMenu)
-      -- ^ 現在展開中の排他メニュー／ポップオーバー (M79 RF-CLH-03)
-    , listFiltersExpandedOverride  :: !(Maybe Bool)
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: タグ・フォルダ・ピン留め・複製・一括操作・保存済み検索状態 (M84 Phase 1)。
+data WsOrganizeState = WsOrganizeState
+    { availableTags               :: ![Tag]
+      -- ^ サーバから取得した既存タグ一覧
+    , availableTagCounts          :: !(Map Tag Int)
+      -- ^ 各タグの所属文書件数マップ (M66)
+    , availableFolders            :: ![FolderPath]
+      -- ^ サーバから取得した既存フォルダ一覧
+    , folderCountsResponse        :: !FolderListResponse
+      -- ^ フォルダ階層ツリー表示用のフォルダ別件数・ルート未分類件数・合計件数
+    , bulkOrganize                :: !BulkOrganizeState
+      -- ^ 複数選択一括操作・フォルダ管理・タグ管理の UI 状態 (M66)
+    , collapsedFolders            :: !(Set FolderPath)
+      -- ^ サイドバーのフォルダ階層ツリーで折りたたまれている親フォルダパス集合
+    , pinningDocIds               :: !(Set DocumentId)
+      -- ^ 現在 @PUT /api/documents/{id}/pin@ またはオフラインピン読込中の文書 ID 集合 (連打防止)
+    , duplicatingDocId            :: !(Maybe DocumentId)
+      -- ^ 現在複製処理中の元文書 ID (二重送信防止)
+    , listFiltersExpandedOverride :: !(Maybe Bool)
       -- ^ 文書一覧サイドバーの詳細フィルタ＆フォルダ階層ツリー展開状態のセッション内上書き
-    , customShortcuts              :: !CustomShortcutMap
-      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 38 操作 + 拡張コマンド)
-    , macroStore                   :: !MacroStore
-      -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
-    , macroUiState                 :: !MacroUiState
-      -- ^ キーボードマクロ録画・再生・モーダルの実行時状態
-    , prefsSync                    :: !PrefsSyncState
-      -- ^ マルチ端末ユーザー設定同期 (M54) の状態機械および 3-way マージ用ベースライン保持状態
-    , accountSettings              :: !AccountSettingsState
-      -- ^ アカウント設定モーダル (表示名・パスワード・ストレージ使用量・ゴミ箱保持期間・全端末セッション管理) の状態
-    , trashRetentionDays           :: !(Maybe Int)
-      -- ^ 認証済みユーザーのゴミ箱自動期限削除保持日数 (サイドバーの残り日数バッジ表示用、M71 Phase 1)
-    , trashNowUtc                  :: !(Maybe UTCTime)
-      -- ^ ゴミ箱残り日数表示の基準 UTC 時刻 (ストレージ使用量取得またはゴミ箱タブ遷移時に更新)
-    , shortcutEditor               :: !ShortcutEditorState
-      -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
-    , shortcutsTransferError       :: !(Maybe Text)
-      -- ^ ショートカット定義 JSON エクスポート／インポート時のエラー文言 (モバイルタッチ端末でも表示維持)
-    , workspaceLoad                :: !WorkspaceLoadState
-      -- ^ 文書ダイレクト起動時のオンデマンド遅延ロードおよびセッション固有初期化状態 (M73 Phase 1)
-    , backupZip                    :: !BackupZipModalState
-      -- ^ JSON / ZIP バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
-    , importParseFrontmatter       :: !Bool
-      -- ^ 通常 @.md@ インポート時に先頭 YAML Frontmatter をメタデータ復元するオプトイン設定 (既定 'False')
-    , multiImport                  :: !MultiImportState
-      -- ^ 複数ファイル逐次インポートの進捗・セッションハンドル・中断管理状態
-    , diffViewMode                 :: !DiffDisplayMode
-      -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side)
-    , diffBeforeSave               :: !DiffBeforeSaveState
-      -- ^ 保存前差分確認モーダルの状態
-    , savedSearch                  :: !SavedSearchState
+    , savedSearch                 :: !SavedSearchState
       -- ^ サイドバー横断検索のスニペット・ジャンプ保留および保存済み検索（スマートビュー）状態 (M65)
-    , templates                    :: ![DocumentTemplate]
-      -- ^ ユーザーの文書テンプレート一覧 (サーバ正本＋IndexedDB オフラインキャッシュ, M66 Phase 3)
-    , templateModal                :: !TemplateModalState
-      -- ^ 文書テンプレート選択・作成・編集モーダルの UI 状態 (M66 Phase 3)
-    , backlinksState               :: !BacklinksState
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: アクティブ文書・表示モード・保存／読込・プレビュー／アウトライン／統計／検索状態 (M84 Phase 1)。
+data WsEditorState = WsEditorState
+    { mobilePane              :: !MobilePane
+      -- ^ モバイル画面での現在表示ペイン
+    , editorViewMode          :: !EditorViewMode
+      -- ^ 編集 / 分割 / プレビューの表示モード
+    , splitFallbackSuppressed :: !Bool
+      -- ^ 狭幅ビューポートへの縮小・狭幅オープンにより 'ModeSplit' が一時的に 'ModeEdit' へフォールバック中か (広幅復帰時の再復元用)
+    , openingDocumentId       :: !(Maybe DocumentId)
+      -- ^ 現在 GET 中の文書 ID (レース時の古い応答を無視するためのガード)
+    , selectedRefreshSeq      :: !(ReqSeq DocRefreshTag)
+      -- ^ 選択中文書の最新化 GET リクエスト世代番号 (同一文書再オープン・手動更新時の古い応答破棄用)
+    , autoOpeningDraftId      :: !(Maybe DocumentId)
+      -- ^ 起動時の自動ドラフト復元で GET 中の文書 ID
+    , activeSave              :: !(Maybe ActiveSaveOp)
+      -- ^ 現在進行中の文書保存リクエストコンテキスト (送信ドラフト・ベース文書・リビジョンメタデータ, M79 RF-CLH-04)
+    , mutatingDocumentId      :: !(Maybe DocumentId)
+      -- ^ 現在ゴミ箱移動・復元・完全削除中の文書 ID
+    , restoringRevisionDoc    :: !(Maybe DocumentId)
+      -- ^ 現在過去リビジョン復元中の文書 ID (パネル開閉・文書切替を跨いで二重送信と競合を防止)
+    , activeEditor            :: !(Maybe ActiveEditor)
+      -- ^ 現在開いている文書と編集ドラフト・ダーティ状態・Undo/Redo・統計の一体状態 (M79 RF-CLH-04)
+    , previewCache            :: !PreviewCacheState
+      -- ^ Markdown／プレーンテキストプレビューのデバウンス・メモ化キャッシュ状態
+    , outline                 :: !OutlineState
+      -- ^ ライブアウトラインパネルの開閉および見出しキャッシュ状態
+    , writingStats            :: !WritingStatsState
+      -- ^ 執筆統計ポップオーバー・文書別目標文字数・遅延メモ化キャッシュ状態
+    , searchPanel             :: !SearchPanelState
+      -- ^ エディタ内検索・置換パネルの状態
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: 未保存ドラフト・ドラフトセンター・バックリンク状態 (M84 Phase 1)。
+data WsDraftState = WsDraftState
+    { storedDrafts       :: !(Map DocumentId StoredDraft)
+      -- ^ IndexedDB に退避されている現在ログイン中ユーザーの未保存ドラフト (文書 ID キー)
+    , draftSyncState     :: !DraftSyncState
+      -- ^ 現在編集中文書のローカルドラフト退避ステータス
+    , restoredDraftDocId :: !(Maybe DocumentId)
+      -- ^ 未保存ドラフト復元バナーを表示中の対象文書 ID
+    , staleDraftPrompt   :: !(Maybe StoredDraft)
+      -- ^ サーバ側更新済みまたはゴミ箱内文書に残存する未適用ドラフト
+    , orphanedDrafts     :: !(Map DocumentId StoredDraft)
+      -- ^ サーバ側で 404 だった未保存ドラフト一覧 (複数件を個別に新規文書として救出可能)
+    , draftsLoading      :: !Bool
+      -- ^ 起動時の IndexedDB ドラフト一覧読み込み (@DraftsLoaded@) 完了待ちか
+    , draftCenter        :: !DraftCenterState
+      -- ^ ドラフトセンターモーダルおよびオプトインのアイドル自動保存世代管理状態 (M68 Phase 2)
+    , backlinksState     :: !BacklinksState
       -- ^ 現在選択中ドキュメントのバックリンク一覧取得・表示状態 (M67 Phase 3)
-    , shareModal                   :: !DocumentShareModalState
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: オフライン文書キャッシュ・文書別表示モード記憶状態 (M84 Phase 1)。
+data WsCacheState = WsCacheState
+    { cachedDocLru          :: !(LruCache DocumentId CachedDocument)
+      -- ^ メモリ上に LRU 上限付きでキャッシュされている現在ログイン中ユーザーの本文付き文書 (M79 RF-CLH-04)
+    , cachedDocSummaries    :: !(Map DocumentId CachedDocumentSummary)
+      -- ^ 起動時に IndexedDB から読み込んだ本文抜きの軽量キャッシュメタデータ一覧 (32-bit Wasm メモリ最適化用)
+    , isServingOfflineCache :: !Bool
+      -- ^ 現在の文書一覧がオフラインキャッシュから表示されているか
+    , offlineStoreLoading   :: !Bool
+      -- ^ 起動時の IndexedDB オフラインストア読み込み (@OfflineSummariesLoaded@) 完了待ちか
+    , docViewModesLoading   :: !Bool
+      -- ^ 起動時の IndexedDB 文書別表示モード一覧読み込み (@DocViewModesLoaded@) 完了待ちか
+    , docViewModes          :: !(Map DocumentId EditorViewMode)
+      -- ^ 現在ログイン中ユーザーの文書別 Markdown 表示モード記憶キャッシュ (端末内 IndexedDB ローカル保存・サーバ非同期)
+    , viewModeTouchedDocIds :: !(Set DocumentId)
+      -- ^ 現セッション内でユーザーが明示的に表示モードを切り替えた文書 ID 集合 (@DocViewModesLoaded@ 遅延到着時の上書き防止)
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: 未同期保存キュー・競合・バックグラウンド同期・オフライン書込保護状態 (M84 Phase 1)。
+data WsSyncState = WsSyncState
+    { pendingSaves             :: !(Map DocumentId PendingSyncSave)
+      -- ^ オフライン中に保存された現在ログイン中ユーザーの未同期保存キュー (文書 ID キー)
+    , syncConflicts            :: !(Map DocumentId SyncConflict)
+      -- ^ 409 競合等でサーバを上書きせず安全退避されたローカル変更 (文書 ID キー)
+    , syncingDocId             :: !(Maybe DocumentId)
+      -- ^ 現在バックグラウンド同期 PUT/POST 実行中の文書 ID
+    , syncingItem              :: !(Maybe PendingSyncSave)
+      -- ^ 現在バックグラウンド同期中のスナップショット (同期完了時に後続保存を誤削除しないため保持)
+    , syncSkippedDocIds        :: !(Set DocumentId)
+      -- ^ 現在の同期パス内で一時エラー (5xx 等) となった文書 ID (Head-of-line blocking 回避用)
+    , syncRetryAttempt         :: !Int
+      -- ^ 一時通信エラー／5xx／429 に対する指数バックオフ自動再試行の現在回数 (0 = 未予約)
+    , syncRetrySeq             :: !(ReqSeq SyncRetryTag)
+      -- ^ 自動再試行タイマーおよび再接続プローブの世代番号 (古い遅延応答の破棄用)
+    , syncLockState            :: !SyncLockState
+      -- ^ クロス・タブ排他同期ロック (@navigator.locks@ / リース) の排他状態機械 (M79 RF-CLH-04)
+    , pendingOfflineWrites     :: !Int
+      -- ^ 完了待ちの重要 IndexedDB 書き込み件数 (@beforeunload@ 早期解除防止用)
+    , failedOfflineWriteDocIds :: !(Set DocumentId)
+      -- ^ 重要 IndexedDB 書き込み失敗が未解消の文書 ID 集合 (文書単位で離脱保護を維持)
+    , pendingSaveRollbacks     :: !(Map DocumentId (Document, Maybe PendingSyncSave))
+      -- ^ オフライン保存の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
+    , conflictWriteRollbacks   :: !(Map DocumentId (Maybe PendingSyncSave, Maybe SyncConflict))
+      -- ^ 競合退避の IndexedDB 書き込み失敗時に保存前状態へロールバックするためのスナップショット
+    , mergeRequestSeq          :: !(ReqSeq MergeTag)
+      -- ^ 3-way マージ読み込みリクエストの世代番号
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: 文書別カーソル・スクロール位置キャッシュおよび同期状態 (M84 Phase 1)。
+data WsCursorState = WsCursorState
+    { cursorPositionsLoading  :: !Bool
+      -- ^ 起動時の IndexedDB カーソル・スクロール位置一覧読み込み (@CursorPositionsLoaded@) 完了待ちか
+    , cursorPositions         :: !(Map DocumentId DocumentCursorPosition)
+      -- ^ 現在ログイン中ユーザーの文書別カーソル・スクロール位置キャッシュ (文書 ID キー)
+    , dirtyCursorDocIds       :: !(Set DocumentId)
+      -- ^ サーバ未送信のカーソル・スクロール位置変更がある文書 ID 集合 (バッチ同期用)
+    , cursorPushInFlight      :: !Bool
+      -- ^ @PUT /api/auth/preferences/cursors@ バッチ送信実行中フラグ (二重送信抑止)
+    , cursorTouchedInSession  :: !(Set DocumentId)
+      -- ^ 現セッション内でユーザーが明示的にカーソル移動した文書 ID (遅延サーバ応答による巻き戻し防止)
+    , cursorNeedsStamp        :: !(Set DocumentId)
+      -- ^ 移動日時未添付イベントにより 'CursorPositionTimestamped' 待機中の文書 ID 集合
+    , cursorPendingServerResp :: !(Maybe CursorPositionsResponse)
+      -- ^ 'CursorPositionsLoaded' 完了前に先行到着した 'ServerCursorPositionsLoaded' の保留応答 (IndexedDB 上書きレース防止)
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: 認証補助フラグ・排他モーダル／確認／メニュー・インスペクタ・Zen 状態 (M84 Phase 1)。
+data WsUiState = WsUiState
+    { isLoggingOut              :: !Bool
+      -- ^ ログアウト API 実行中フラグ
+    , isRevalidatingAuth        :: !Bool
+      -- ^ オフラインキャッシュ認証からの @GET /api/auth/me@ 再認証実行中フラグ (二重送信防止)
+    , isCheckingVisibilityAuth  :: !Bool
+      -- ^ タブフォアグラウンド復帰時 (@visibilitychange: visible@) の認証整合チェック実行中フラグ (二重送信防止)
+    , activeModal               :: !(Maybe ActiveModal)
+      -- ^ 現在表示中の排他モーダルダイアログ (M79 RF-CLH-03)
+    , activeConfirm             :: !(Maybe ConfirmDialog)
+      -- ^ 現在表示中の排他二段階確認ダイアログ (M79 RF-CLH-03)
+    , activeMenu                :: !(Maybe ActiveMenu)
+      -- ^ 現在展開中の排他メニュー／ポップオーバー (M79 RF-CLH-03)
+    , inspectorTab              :: !(Maybe InspectorTab)
+      -- ^ 共通文書インスペクタ（アウトライン／整理・バックリンク／校正診断）の現在アクティブタブ ('Nothing' で閉鎖、M78 RF-UI-03)
+    , lastInspectorTab          :: !InspectorTab
+      -- ^ インスペクタ再オープン時に復元する直近タブ
+    , zenModeActive             :: !Bool
+      -- ^ 集中（Zen）モード（ヘッダ・サイドバー・ツールバー・ステータスバー非表示）が有効か
+    , pendingNavAfterSave       :: !(Maybe (DocumentId, PendingNavigation))
+      -- ^ 「保存して移動」選択後、対象文書の保存完了時に実行する遷移先
+    , pendingImportDiscardDocId :: !(Maybe DocumentId)
+      -- ^ 未保存確認モーダルでインポート続行を選んだ際に、実際のインポート成功時のみ破棄する旧文書 ID
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: リビジョン履歴・拡張・パレット・ショートカット・マクロ・テンプレート状態 (M84 Phase 1)。
+data WsToolsState = WsToolsState
+    { revisionHistory        :: !RevisionHistoryState
+      -- ^ 過去リビジョン履歴閲覧・復元パネルの状態
+    , extRuntime             :: !ExtensionRuntimeState
+      -- ^ 拡張機能有効化／クイックバー設定・保存前フック・校正診断ランタイム状態 (M5 / M69)
+    , quickPalette           :: !QuickPaletteState
+      -- ^ 統合コマンドパレット・文書クイックスイッチャーおよび MRU 履歴状態 (M50 / M65)
+    , customShortcuts        :: !CustomShortcutMap
+      -- ^ ユーザー別のカスタムショートカット設定マップ (標準 38 操作 + 拡張コマンド)
+    , macroStore             :: !MacroStore
+      -- ^ ユーザー別のキーボードマクロ複数スロット・直前再生設定
+    , macroUiState           :: !MacroUiState
+      -- ^ キーボードマクロ録画・再生・モーダルの実行時状態
+    , shortcutEditor         :: !ShortcutEditorState
+      -- ^ ショートカット一覧モーダル内のカスタマイズ編集・キー録音状態
+    , shortcutsTransferError :: !(Maybe Text)
+      -- ^ ショートカット定義 JSON エクスポート／インポート時のエラー文言 (モバイルタッチ端末でも表示維持)
+    , templates              :: ![DocumentTemplate]
+      -- ^ ユーザーの文書テンプレート一覧 (サーバ正本＋IndexedDB オフラインキャッシュ, M66 Phase 3)
+    , templateModal          :: !TemplateModalState
+      -- ^ 文書テンプレート選択・作成・編集モーダルの UI 状態 (M66 Phase 3)
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: 一括エクスポート／ゴミ箱・バックアップ／ZIP・複数取込・差分・共有モーダル状態 (M84 Phase 1)。
+data WsTransferState = WsTransferState
+    { bulkExport             :: !BulkExportState
+      -- ^ 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態
+    , bulkTrash              :: !BulkTrashState
+      -- ^ ゴミ箱一括操作および削除確認モーダルの状態
+    , activeBatchJob         :: !(Maybe ActiveBatchJob)
+      -- ^ 進行中の排他非同期バッチジョブ継続状態 (一括出力・ZIP 出力・復元・複数取込・ゴミ箱一括操作, M79 RF-CLH-05)
+    , backupZip              :: !BackupZipModalState
+      -- ^ JSON / ZIP バックアップ復元インポートおよびフォルダ階層 ZIP 一括出力モーダルの状態
+    , importParseFrontmatter :: !Bool
+      -- ^ 通常 @.md@ インポート時に先頭 YAML Frontmatter をメタデータ復元するオプトイン設定 (既定 'False')
+    , multiImport            :: !MultiImportState
+      -- ^ 複数ファイル逐次インポートの進捗・セッションハンドル・中断管理状態
+    , diffViewMode           :: !DiffDisplayMode
+      -- ^ 差分表示の希望レイアウトモード (Unified / Side-by-Side)
+    , diffBeforeSave         :: !DiffBeforeSaveState
+      -- ^ 保存前差分確認モーダルの状態
+    , shareModal             :: !DocumentShareModalState
       -- ^ 読み取り専用公開リンク共有管理モーダルの UI 状態 (M71 Phase 3)
-    , viewCache                    :: !ViewCacheState
+    } deriving (Eq)
+
+-- | 'WorkspaceState' サブレコード: マルチ端末設定同期・アカウント設定・ゴミ箱保持・遅延ロード・View キャッシュ状態 (M84 Phase 1)。
+data WsAccountState = WsAccountState
+    { prefsSync          :: !PrefsSyncState
+      -- ^ マルチ端末ユーザー設定同期 (M54) の状態機械および 3-way マージ用ベースライン保持状態
+    , accountSettings    :: !AccountSettingsState
+      -- ^ アカウント設定モーダル (表示名・パスワード・ストレージ使用量・ゴミ箱保持期間・全端末セッション管理) の状態
+    , trashRetentionDays :: !(Maybe Int)
+      -- ^ 認証済みユーザーのゴミ箱自動期限削除保持日数 (サイドバーの残り日数バッジ表示用、M71 Phase 1)
+    , trashNowUtc        :: !(Maybe UTCTime)
+      -- ^ ゴミ箱残り日数表示の基準 UTC 時刻 (ストレージ使用量取得またはゴミ箱タブ遷移時に更新)
+    , workspaceLoad      :: !WorkspaceLoadState
+      -- ^ 文書ダイレクト起動時のオンデマンド遅延ロードおよびセッション固有初期化状態 (M73 Phase 1)
+    , viewCache          :: !ViewCacheState
       -- ^ View 層ホットパスの統合メモ化キャッシュ状態 (M75 Phase 3 / RF-CLH-07)
+    } deriving (Eq)
+
+-- | 認証済みワークスペース固有のユーザーデータ・編集中状態・モーダル・オフラインキャッシュ群 (M79 RF-CLH-02)。
+-- 'SessionWorkspace' の内側にのみ封じ込めることで、ログアウト／401 失効／別ユーザー切替／公開共有遷移時の
+-- 旧ユーザーデータ残留を型レベルで不可能にする。
+-- M84 Phase 1: 107 フィールドを 11 ドメインサブレコードへ分割し、単一フィールド更新時の 107 ワード全コピーを廃して
+-- GHC Wasm バイナリサイズと GC 割当圧力を削減する。
+data WorkspaceState = WorkspaceState
+    { list        :: !WsListState
+      -- ^ 文書一覧・フィルタ・ページネーション・作成／取込状態
+    , organize    :: !WsOrganizeState
+      -- ^ タグ・フォルダ・ピン留め・複製・一括操作・保存済み検索状態
+    , editor      :: !WsEditorState
+      -- ^ アクティブ文書・表示モード・保存／読込・プレビュー／アウトライン／統計／検索状態
+    , drafts      :: !WsDraftState
+      -- ^ 未保存ドラフト・ドラフトセンター・バックリンク状態
+    , cache       :: !WsCacheState
+      -- ^ オフライン文書キャッシュ・文書別表示モード記憶状態
+    , sync        :: !WsSyncState
+      -- ^ 未同期保存キュー・競合・バックグラウンド同期・オフライン書込保護状態
+    , cursorState :: !WsCursorState
+      -- ^ 文書別カーソル・スクロール位置キャッシュおよび同期状態
+    , ui          :: !WsUiState
+      -- ^ 認証補助フラグ・排他モーダル／確認／メニュー・インスペクタ・Zen 状態
+    , tools       :: !WsToolsState
+      -- ^ リビジョン履歴・拡張・パレット・ショートカット・マクロ・テンプレート状態
+    , transfer    :: !WsTransferState
+      -- ^ 一括エクスポート／ゴミ箱・バックアップ／ZIP・複数取込・差分・共有モーダル状態
+    , account     :: !WsAccountState
+      -- ^ マルチ端末設定同期・アカウント設定・ゴミ箱保持・遅延ロード・View キャッシュ状態
     } deriving (Eq)
 
 -- | 画面・認証ライフサイクルの排他直和型 (M79 RF-CLH-02)。
@@ -3010,116 +3093,138 @@ freshWorkspaceState ::
     -> Bool
     -> WorkspaceState
 freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache = WorkspaceState
-    { isLoggingOut                 = False
-    , isRevalidatingAuth           = False
-    , isCheckingVisibilityAuth     = False
-    , mobilePane                   = if hasPendingDeepLink then PaneEditor else PaneList
-    , editorViewMode               = ModeEdit
-    , filterState                  = defaultFilterState
-    , availableTags                = []
-    , availableTagCounts           = Map.empty
-    , availableFolders             = []
-    , folderCountsResponse         = emptyFolderListResponse
-    , bulkOrganize                 = emptyBulkOrganizeState
-    , collapsedFolders             = Set.empty
-    , pinningDocIds                = Set.empty
-    , duplicatingDocId             = Nothing
-    , documentSummaries            = []
-    , totalDocuments               = 0
-    , documentsNextCursor          = Nothing
-    , listRequestSeq               = initialReqSeq
-    , listSearchDebounceSeq        = initialReqSeq
-    , isLoadingDocuments           = False
-    , isLoadingMoreDocuments       = False
-    , isCreatingDocument           = False
-    , isImportingDocument          = False
-    , bulkExport                   = emptyBulkExportState
-    , bulkTrash                    = emptyBulkTrashState
-    , activeBatchJob               = Nothing
-    , pendingListReloadAfterCreate = False
-    , pendingListReloadAfterImport = False
-    , openingDocumentId            = Nothing
-    , selectedRefreshSeq           = initialReqSeq
-    , autoOpeningDraftId           = Nothing
-    , activeSave                   = Nothing
-    , mutatingDocumentId           = Nothing
-    , restoringRevisionDoc         = Nothing
-    , activeEditor                 = Nothing
-    , previewCache                 = emptyPreviewCacheState { previewDebounceSeq = counters.rcPreviewDebounceSeq }
-    , outline                      = emptyOutlineState
-    , storedDrafts                 = Map.empty
-    , draftSyncState               = DraftSyncIdle
-    , restoredDraftDocId           = Nothing
-    , staleDraftPrompt             = Nothing
-    , orphanedDrafts               = Map.empty
-    , cachedDocLru                 = emptyLruCache maxInMemoryCachedDocs
-    , cachedDocSummaries           = Map.empty
-    , pendingSaves                 = Map.empty
-    , syncConflicts                = Map.empty
-    , syncingDocId                 = Nothing
-    , syncingItem                  = Nothing
-    , syncSkippedDocIds            = Set.empty
-    , syncRetryAttempt             = 0
-    , syncRetrySeq                 = initialReqSeq
-    , syncLockState                = SyncLockFree
-    , isServingOfflineCache        = isOfflineCache
-    , offlineStoreLoading          = False
-    , draftsLoading                = False
-    , cursorPositionsLoading       = False
-    , cursorPositions              = Map.empty
-    , dirtyCursorDocIds            = Set.empty
-    , cursorPushInFlight           = False
-    , cursorTouchedInSession       = Set.empty
-    , cursorNeedsStamp             = Set.empty
-    , cursorPendingServerResp      = Nothing
-    , docViewModesLoading          = False
-    , docViewModes                 = Map.empty
-    , viewModeTouchedDocIds        = Set.empty
-    , splitFallbackSuppressed      = False
-    , pendingOfflineWrites         = 0
-    , failedOfflineWriteDocIds     = Set.empty
-    , pendingSaveRollbacks         = Map.empty
-    , conflictWriteRollbacks       = Map.empty
-    , activeModal                  = Nothing
-    , mergeRequestSeq              = initialReqSeq
-    , draftCenter                  = emptyDraftCenterState
-    , writingStats                 = emptyWritingStatsState { writingStatsDebounceSeq = counters.rcWritingStatsDebounceSeq }
-    , inspectorTab                 = Nothing
-    , lastInspectorTab             = InspectorOutline
-    , searchPanel                  = emptySearchPanelState
-    , revisionHistory              = emptyRevisionHistoryState
-    , extRuntime                   = initialExtensionRuntimeState catalog
-    , quickPalette                 = emptyQuickPaletteState
-    , activeConfirm                = Nothing
-    , pendingNavAfterSave          = Nothing
-    , pendingImportDiscardDocId    = Nothing
-    , zenModeActive                = False
-    , activeMenu                   = Nothing
-    , listFiltersExpandedOverride  = Nothing
-    , customShortcuts              = Map.empty
-    , macroStore                   = defaultMacroStore
-    , macroUiState                 = emptyMacroUiState
-        { recordSeq = counters.rcMacroRecordSeq
-        , replaySeq = counters.rcMacroReplaySeq
+    { list        = WsListState
+        { filterState                  = defaultFilterState
+        , documentSummaries            = []
+        , totalDocuments               = 0
+        , documentsNextCursor          = Nothing
+        , listRequestSeq               = initialReqSeq
+        , listSearchDebounceSeq        = initialReqSeq
+        , isLoadingDocuments           = False
+        , isLoadingMoreDocuments       = False
+        , isCreatingDocument           = False
+        , isImportingDocument          = False
+        , pendingListReloadAfterCreate = False
+        , pendingListReloadAfterImport = False
         }
-    , prefsSync                    = emptyPrefsSyncState
-    , accountSettings              = emptyAccountSettingsState
-    , trashRetentionDays           = Nothing
-    , trashNowUtc                  = Nothing
-    , shortcutEditor               = emptyShortcutEditorState
-    , shortcutsTransferError       = Nothing
-    , workspaceLoad                = initialWorkspaceLoadState
-    , backupZip                    = initialBackupZipModalState
-    , importParseFrontmatter       = False
-    , multiImport                  = emptyMultiImportState
-    , diffViewMode                 = DiffModeUnified
-    , diffBeforeSave               = initialDiffBeforeSaveState
-    , savedSearch                  = emptySavedSearchState
-    , templates                    = []
-    , templateModal                = emptyTemplateModalState
-    , backlinksState               = emptyBacklinksState
-    , shareModal                   = emptyDocumentShareModalState
-    , viewCache                    = emptyViewCacheState
+    , organize    = WsOrganizeState
+        { availableTags               = []
+        , availableTagCounts          = Map.empty
+        , availableFolders            = []
+        , folderCountsResponse        = emptyFolderListResponse
+        , bulkOrganize                = emptyBulkOrganizeState
+        , collapsedFolders            = Set.empty
+        , pinningDocIds               = Set.empty
+        , duplicatingDocId            = Nothing
+        , listFiltersExpandedOverride = Nothing
+        , savedSearch                 = emptySavedSearchState
+        }
+    , editor      = WsEditorState
+        { mobilePane              = if hasPendingDeepLink then PaneEditor else PaneList
+        , editorViewMode          = ModeEdit
+        , splitFallbackSuppressed = False
+        , openingDocumentId       = Nothing
+        , selectedRefreshSeq      = initialReqSeq
+        , autoOpeningDraftId      = Nothing
+        , activeSave              = Nothing
+        , mutatingDocumentId      = Nothing
+        , restoringRevisionDoc    = Nothing
+        , activeEditor            = Nothing
+        , previewCache            = emptyPreviewCacheState { previewDebounceSeq = counters.rcPreviewDebounceSeq }
+        , outline                 = emptyOutlineState
+        , writingStats            = emptyWritingStatsState { writingStatsDebounceSeq = counters.rcWritingStatsDebounceSeq }
+        , searchPanel             = emptySearchPanelState
+        }
+    , drafts      = WsDraftState
+        { storedDrafts       = Map.empty
+        , draftSyncState     = DraftSyncIdle
+        , restoredDraftDocId = Nothing
+        , staleDraftPrompt   = Nothing
+        , orphanedDrafts     = Map.empty
+        , draftsLoading      = False
+        , draftCenter        = emptyDraftCenterState
+        , backlinksState     = emptyBacklinksState
+        }
+    , cache       = WsCacheState
+        { cachedDocLru          = emptyLruCache maxInMemoryCachedDocs
+        , cachedDocSummaries    = Map.empty
+        , isServingOfflineCache = isOfflineCache
+        , offlineStoreLoading   = False
+        , docViewModesLoading   = False
+        , docViewModes          = Map.empty
+        , viewModeTouchedDocIds = Set.empty
+        }
+    , sync        = WsSyncState
+        { pendingSaves             = Map.empty
+        , syncConflicts            = Map.empty
+        , syncingDocId             = Nothing
+        , syncingItem              = Nothing
+        , syncSkippedDocIds        = Set.empty
+        , syncRetryAttempt         = 0
+        , syncRetrySeq             = initialReqSeq
+        , syncLockState            = SyncLockFree
+        , pendingOfflineWrites     = 0
+        , failedOfflineWriteDocIds = Set.empty
+        , pendingSaveRollbacks     = Map.empty
+        , conflictWriteRollbacks   = Map.empty
+        , mergeRequestSeq          = initialReqSeq
+        }
+    , cursorState = WsCursorState
+        { cursorPositionsLoading  = False
+        , cursorPositions         = Map.empty
+        , dirtyCursorDocIds       = Set.empty
+        , cursorPushInFlight      = False
+        , cursorTouchedInSession  = Set.empty
+        , cursorNeedsStamp        = Set.empty
+        , cursorPendingServerResp = Nothing
+        }
+    , ui          = WsUiState
+        { isLoggingOut              = False
+        , isRevalidatingAuth        = False
+        , isCheckingVisibilityAuth  = False
+        , activeModal               = Nothing
+        , activeConfirm             = Nothing
+        , activeMenu                = Nothing
+        , inspectorTab              = Nothing
+        , lastInspectorTab          = InspectorOutline
+        , zenModeActive             = False
+        , pendingNavAfterSave       = Nothing
+        , pendingImportDiscardDocId = Nothing
+        }
+    , tools       = WsToolsState
+        { revisionHistory        = emptyRevisionHistoryState
+        , extRuntime             = initialExtensionRuntimeState catalog
+        , quickPalette           = emptyQuickPaletteState
+        , customShortcuts        = Map.empty
+        , macroStore             = defaultMacroStore
+        , macroUiState           = emptyMacroUiState
+            { recordSeq = counters.rcMacroRecordSeq
+            , replaySeq = counters.rcMacroReplaySeq
+            }
+        , shortcutEditor         = emptyShortcutEditorState
+        , shortcutsTransferError = Nothing
+        , templates              = []
+        , templateModal          = emptyTemplateModalState
+        }
+    , transfer    = WsTransferState
+        { bulkExport             = emptyBulkExportState
+        , bulkTrash              = emptyBulkTrashState
+        , activeBatchJob         = Nothing
+        , backupZip              = initialBackupZipModalState
+        , importParseFrontmatter = False
+        , multiImport            = emptyMultiImportState
+        , diffViewMode           = DiffModeUnified
+        , diffBeforeSave         = initialDiffBeforeSaveState
+        , shareModal             = emptyDocumentShareModalState
+        }
+    , account     = WsAccountState
+        { prefsSync          = emptyPrefsSyncState
+        , accountSettings    = emptyAccountSettingsState
+        , trashRetentionDays = Nothing
+        , trashNowUtc        = Nothing
+        , workspaceLoad      = initialWorkspaceLoadState
+        , viewCache          = emptyViewCacheState
+        }
     }
 
 -- | 拡張一覧のメタデータ・コマンド情報を取り込んで初期クライアント状態を構築する。
@@ -3534,6 +3639,17 @@ deriving instance Show VersionInfoModalState
 deriving instance Show PriorSessionAuth
 deriving instance Show WorkspaceAuthMode
 deriving instance Show DeviceState
+deriving instance Show WsListState
+deriving instance Show WsOrganizeState
+deriving instance Show WsEditorState
+deriving instance Show WsDraftState
+deriving instance Show WsCacheState
+deriving instance Show WsSyncState
+deriving instance Show WsCursorState
+deriving instance Show WsUiState
+deriving instance Show WsToolsState
+deriving instance Show WsTransferState
+deriving instance Show WsAccountState
 deriving instance Show WorkspaceState
 deriving instance Show SessionState
 deriving instance Show MobilePane

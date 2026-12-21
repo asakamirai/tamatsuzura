@@ -139,6 +139,16 @@ import           TamaTsuzura.Client.State
     , VersionInfoModalState(..)
     , WorkspaceAuthMode(..)
     , WorkspaceLoadState(..)
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsCursorState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , asyncReadyMaybe
@@ -224,7 +234,7 @@ triggerRefreshWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 triggerRefreshWorkspace env = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | isJust (authModeSession mode) -> case buildListQueryFromFilter ws.filterState of
+        SessionWorkspace mode ws | isJust (authModeSession mode) -> case buildListQueryFromFilter ws.list.filterState of
             Left vErr ->
                 modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
             Right listQuery -> do
@@ -232,29 +242,35 @@ triggerRefreshWorkspace env = do
                     authSeq = st.device.authSessionSeq
 
                     nextSeq :: ReqSeq DocsListTag
-                    nextSeq = nextReqSeq ws.listRequestSeq
+                    nextSeq = nextReqSeq ws.list.listRequestSeq
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d
                         { connectionStatus = ConnChecking
                         , lastError        = Nothing
                         }
                     , w
-                        { listRequestSeq         = nextSeq
-                        , syncRetryAttempt       = 0
-                        , syncRetrySeq           = nextReqSeq w.syncRetrySeq
-                        , isLoadingDocuments     = True
-                        , isLoadingMoreDocuments = False
-                        , workspaceLoad          = w.workspaceLoad
+                        { list    = w.list
+                            { listRequestSeq         = nextSeq
+                            , isLoadingDocuments     = True
+                            , isLoadingMoreDocuments = False
+                            }
+                        , sync    = w.sync
+                            { syncRetryAttempt = 0
+                            , syncRetrySeq     = nextReqSeq w.sync.syncRetrySeq
+                            }
+                        , account = w.account
+                            { workspaceLoad = w.account.workspaceLoad
                             { listDataRequested    = True
                             , tagsFoldersRequested = True
                             , templatesRequested   = True
+                            }
                             }
                         }
                     )
                 io (AuthAct . HealthChecked <$> fetchHealth env.apiClient)
                 withAuthedApi env (\ api -> DocumentsAct . DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
-                withAuthedApi env (\ api -> DocumentsAct . TagsLoaded authSeq ws.filterState.status <$> listTagsWithStatus api ws.filterState.status)
-                withAuthedApi env (\ api -> DocumentsAct . FoldersLoaded authSeq ws.filterState.status <$> listFoldersWithStatus api ws.filterState.status)
+                withAuthedApi env (\ api -> DocumentsAct . TagsLoaded authSeq ws.list.filterState.status <$> listTagsWithStatus api ws.list.filterState.status)
+                withAuthedApi env (\ api -> DocumentsAct . FoldersLoaded authSeq ws.list.filterState.status <$> listFoldersWithStatus api ws.list.filterState.status)
                 loadUserTemplatesFromServer env
                 refreshSelectedDocumentIfClean env
         _ -> pure ()
@@ -268,25 +284,25 @@ refreshSelectedDocumentIfClean env = do
     case st.session of
         SessionWorkspace mode ws
             | isJust (authModeSession mode)
-            , Just ed <- ws.activeEditor
+            , Just ed <- ws.editor.activeEditor
             , st.device.networkStatus == NetworkOnline
                 && not (isLocalDocumentId ed.selectedDoc.id)
-                && not (Map.member ed.selectedDoc.id ws.pendingSaves)
+                && not (Map.member ed.selectedDoc.id ws.sync.pendingSaves)
                 && not (isCurrentDocumentDirty st)
                 && not (isDraftDirty ed.selectedDoc ed.draft)
                 && not ed.hasPendingEditorBody
-                && isNothing ws.openingDocumentId
-                && isNothing ws.activeSave
-                && isNothing ws.mutatingDocumentId
-                && isNothing ws.restoringRevisionDoc
+                && isNothing ws.editor.openingDocumentId
+                && isNothing ws.editor.activeSave
+                && isNothing ws.editor.mutatingDocumentId
+                && isNothing ws.editor.restoringRevisionDoc
                 && isNothing (conflictMergeMaybe st)
-                && ws.syncingDocId /= Just ed.selectedDoc.id -> do
+                && ws.sync.syncingDocId /= Just ed.selectedDoc.id -> do
                 let doc :: Document
                     doc = ed.selectedDoc
 
                     nextRefreshSeq :: ReqSeq DocRefreshTag
-                    nextRefreshSeq = nextReqSeq ws.selectedRefreshSeq
-                modifyWorkspaceM (\ w -> w { selectedRefreshSeq = nextRefreshSeq })
+                    nextRefreshSeq = nextReqSeq ws.editor.selectedRefreshSeq
+                modifyWorkspaceM (\ w -> w { editor = w.editor { selectedRefreshSeq = nextRefreshSeq } })
                 withAuthedApi env (\ api -> DocumentsAct . SelectedDocumentRefreshed st.device.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
         _ -> pure ()
 
@@ -296,8 +312,8 @@ reloadTagsAndFolders env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let targetStatus :: DocumentStatusFilter
-            targetStatus = ws.filterState.status
-        modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { tagsFoldersRequested = True } })
+            targetStatus = ws.list.filterState.status
+        modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { tagsFoldersRequested = True } } })
         withAuthedApi env (\ api -> DocumentsAct . TagsLoaded st.device.authSessionSeq targetStatus <$> listTagsWithStatus api targetStatus)
         withAuthedApi env (\ api -> DocumentsAct . FoldersLoaded st.device.authSessionSeq targetStatus <$> listFoldersWithStatus api targetStatus)
 
@@ -305,7 +321,7 @@ reloadTagsAndFolders env = do
 -- 再取得開始時に進行中の検索入力デバウンス世代を進めることで、他フィルタ操作直後の二重リロードを防ぐ。
 reloadDocumentsForCurrentFilter :: ClientEnv -> Effect () () ClientState ClientAction
 reloadDocumentsForCurrentFilter env = do
-    modifyWorkspaceM (\ w -> w { listSearchDebounceSeq = nextReqSeq w.listSearchDebounceSeq })
+    modifyWorkspaceM (\ w -> w { list = w.list { listSearchDebounceSeq = nextReqSeq w.list.listSearchDebounceSeq } })
     st <- get
     case st.session of
         SessionWorkspace mode ws ->
@@ -317,26 +333,31 @@ reloadDocumentsForCurrentFilter env = do
                     Just _
                         | st.device.networkStatus == NetworkOffline ->
                             applyLocalCachedList uid st ws
-                        | otherwise -> case buildListQueryFromFilter ws.filterState of
+                        | otherwise -> case buildListQueryFromFilter ws.list.filterState of
                             Left vErr ->
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatValidationError env.messages vErr) }
-                                    , w { pendingNavAfterSave = Nothing, savedSearch = w.savedSearch { pendingSearchJump = Nothing } }
+                                    , w
+                                        { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                        , ui       = w.ui { pendingNavAfterSave = Nothing }
+                                        }
                                     )
                             Right listQuery -> do
                                 let authSeq :: SessionSeq
                                     authSeq = st.device.authSessionSeq
 
                                     nextSeq :: ReqSeq DocsListTag
-                                    nextSeq = nextReqSeq ws.listRequestSeq
+                                    nextSeq = nextReqSeq ws.list.listRequestSeq
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = if isStickyRouteError env.messages d.lastError then d.lastError else Nothing }
                                     , w
-                                        { listRequestSeq         = nextSeq
-                                        , documentsNextCursor    = Nothing
-                                        , isLoadingDocuments     = True
-                                        , isLoadingMoreDocuments = False
-                                        , workspaceLoad          = w.workspaceLoad { listDataRequested = True }
+                                        { list    = w.list
+                                            { listRequestSeq         = nextSeq
+                                            , documentsNextCursor    = Nothing
+                                            , isLoadingDocuments     = True
+                                            , isLoadingMoreDocuments = False
+                                            }
+                                        , account = w.account { workspaceLoad = w.account.workspaceLoad { listDataRequested = True } }
                                         }
                                     )
                                 withAuthedApi env (\ api -> DocumentsAct . DocumentsLoaded authSeq nextSeq <$> listDocuments api listQuery)
@@ -345,7 +366,7 @@ reloadDocumentsForCurrentFilter env = do
     applyLocalCachedList :: UserId -> ClientState -> WorkspaceState -> Effect () () ClientState ClientAction
     applyLocalCachedList uid st ws = do
         let nextSeq :: ReqSeq DocsListTag
-            nextSeq = nextReqSeq ws.listRequestSeq
+            nextSeq = nextReqSeq ws.list.listRequestSeq
 
             cachedSummaries :: [DocumentSummary]
             cachedSummaries = filterOfflineSummariesForState uid st
@@ -354,31 +375,35 @@ reloadDocumentsForCurrentFilter env = do
             cachedMatches = computeOfflineSearchMatchesForState uid st
 
             cachedTagCounts :: Map Tag Int
-            cachedTagCounts = collectCachedTagCountsByStatus uid ws.filterState.status ws.cachedDocSummaries
+            cachedTagCounts = collectCachedTagCountsByStatus uid ws.list.filterState.status ws.cache.cachedDocSummaries
 
             cachedTags :: [Tag]
-            cachedTags = collectCachedTagsByStatus uid ws.filterState.status ws.cachedDocSummaries
+            cachedTags = collectCachedTagsByStatus uid ws.list.filterState.status ws.cache.cachedDocSummaries
 
             cachedFolderRes :: FolderListResponse
-            cachedFolderRes = collectFolderListFromSummaries uid ws.filterState.status ws.cachedDocSummaries
+            cachedFolderRes = collectFolderListFromSummaries uid ws.list.filterState.status ws.cache.cachedDocSummaries
 
             searchQuery :: Text
-            searchQuery = Txt.strip ws.filterState.searchInput
+            searchQuery = Txt.strip ws.list.filterState.searchInput
         modifyWorkspaceWithDeviceM $ \ d w ->
             ( d { lastError = if isStickyRouteError env.messages d.lastError then d.lastError else Nothing }
             , w
-                { listRequestSeq         = nextSeq
-                , documentSummaries      = cachedSummaries
-                , savedSearch            = w.savedSearch { listSearchMatches = cachedMatches }
-                , totalDocuments         = length cachedSummaries
-                , documentsNextCursor    = Nothing
-                , availableTags          = cachedTags
-                , availableTagCounts     = cachedTagCounts
-                , availableFolders       = cachedFolderRes.folders
-                , folderCountsResponse   = cachedFolderRes
-                , isLoadingDocuments     = False
-                , isLoadingMoreDocuments = False
-                , isServingOfflineCache  = True
+                { list     = w.list
+                    { listRequestSeq         = nextSeq
+                    , documentSummaries      = cachedSummaries
+                    , totalDocuments         = length cachedSummaries
+                    , documentsNextCursor    = Nothing
+                    , isLoadingDocuments     = False
+                    , isLoadingMoreDocuments = False
+                    }
+                , organize = w.organize
+                    { savedSearch          = w.organize.savedSearch { listSearchMatches = cachedMatches }
+                    , availableTags        = cachedTags
+                    , availableTagCounts   = cachedTagCounts
+                    , availableFolders     = cachedFolderRes.folders
+                    , folderCountsResponse = cachedFolderRes
+                    }
+                , cache    = w.cache { isServingOfflineCache = True }
                 }
             )
         unless (Txt.null searchQuery) $
@@ -399,7 +424,7 @@ openOrSwitchSettingsTab env targetTab = do
         blockedByAccountGuard :: Bool
         blockedByAccountGuard =
             targetTab == SettingsTabAccount
-                && (withWorkspaceOr True (.isLoggingOut) st || isSwrPending st)
+                && (withWorkspaceOr True (.ui.isLoggingOut) st || isSwrPending st)
     when (allowed && settingsModalTabMaybe st /= Just targetTab && not blockedByOtherModal && not blockedByAccountGuard && not (isSettingsModalBusy st)) $ do
         let leavingAccount :: Bool
             leavingAccount = settingsModalTabMaybe st == Just SettingsTabAccount && targetTab /= SettingsTabAccount
@@ -408,8 +433,10 @@ openOrSwitchSettingsTab env targetTab = do
             leavingAbout = settingsModalTabMaybe st == Just SettingsTabAbout && targetTab /= SettingsTabAbout
         when leavingAccount $
             modifyWorkspaceM $ \ ws -> ws
-                { accountSettings = emptyAccountSettingsState
-                    { sessionsFetchSeq = nextReqSeq ws.accountSettings.sessionsFetchSeq
+                { account = ws.account
+                    { accountSettings = emptyAccountSettingsState
+                    { sessionsFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                    }
                     }
                 }
         when leavingAbout $
@@ -419,11 +446,12 @@ openOrSwitchSettingsTab env targetTab = do
                 opened = openSettingsModalTab targetTab (closeOverflowMenusOnly s)
             in  modifyWorkspace
                     (\ ws -> ws
-                        { zenModeActive   = targetTab /= SettingsTabExtensions && ws.zenModeActive
-                        , revisionHistory =
-                            if targetTab == SettingsTabExtensions
-                                then resetRevisionHistory ws.revisionHistory
-                                else ws.revisionHistory
+                        { ui    = ws.ui { zenModeActive = targetTab /= SettingsTabExtensions && ws.ui.zenModeActive }
+                        , tools = ws.tools
+                            { revisionHistory = if targetTab == SettingsTabExtensions
+                                then resetRevisionHistory ws.tools.revisionHistory
+                                else ws.tools.revisionHistory
+                            }
                         }
                     )
                     opened
@@ -438,7 +466,7 @@ openOrSwitchSettingsTab env targetTab = do
                         seqNo = stNow.device.authSessionSeq
 
                         nextFetchSeq :: ReqSeq SessionsFetchTag
-                        nextFetchSeq = nextReqSeq ws.accountSettings.sessionsFetchSeq
+                        nextFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
 
                         uid :: UserId
                         uid = userProf.id
@@ -446,13 +474,15 @@ openOrSwitchSettingsTab env targetTab = do
                         canFetchOnline :: Bool
                         canFetchOnline = isJust (authModeSession mode) && stNow.device.networkStatus == NetworkOnline
                     modifyWorkspaceM $ \ w -> w
-                        { accountSettings = emptyAccountSettingsState
+                        { account = w.account
+                            { accountSettings = emptyAccountSettingsState
                             { accountDisplayNameInput = maybe "" toText userProf.displayName
                             , storageUsage            = if canFetchOnline then AsyncLoading Nothing else AsyncIdle
                             , activeSessions          = if canFetchOnline then AsyncLoading Nothing else AsyncIdle
                             , sessionsFetchSeq        = nextFetchSeq
                             , localCacheUsage         = AsyncLoading Nothing
-                            , trashRetentionDraft     = w.trashRetentionDays
+                            , trashRetentionDraft     = w.account.trashRetentionDays
+                            }
                             }
                         }
                     when canFetchOnline $ do
@@ -518,21 +548,23 @@ openOrToggleInspectorTab env targetTab toggleIfSame = do
 
             canOpen :: Bool
             canOpen =
-                isJust ws.activeEditor
+                isJust ws.editor.activeEditor
                     && isEditorPaneVisible st
-                    && not ws.revisionHistory.isOpen
+                    && not ws.tools.revisionHistory.isOpen
                     && not blockedByOtherModal
                     && settingsAllowsInspector
                     && (not toggleIfSame || targetTab /= InspectorOutline || (activeDraftOrEmpty st).format == FormatMarkdown)
         when canOpen $
-            if toggleIfSame && ws.inspectorTab == Just targetTab
+            if toggleIfSame && ws.ui.inspectorTab == Just targetTab
                 then modify (closeOverflowMenusOnly . closeInspectorState)
-                else unless (not toggleIfSame && ws.inspectorTab == Just targetTab) $ do
+                else unless (not toggleIfSame && ws.ui.inspectorTab == Just targetTab) $ do
                     when (isSettingsTabOpen SettingsTabExtensions st) closeSettingsModalIfIdle
                     modify $ \ s -> modifyWorkspace
                         (\ w -> w
-                            { inspectorTab     = Just targetTab
-                            , lastInspectorTab = targetTab
+                            { ui = w.ui
+                                { inspectorTab     = Just targetTab
+                                , lastInspectorTab = targetTab
+                                }
                             }
                         )
                         (closeOverflowMenusOnly s)
@@ -543,8 +575,8 @@ openOrToggleInspectorTab env targetTab toggleIfSame = do
                             for_ (workspaceWithMode stNow) $ \ (modeNow, wsNow) -> do
                                 let needsFetch :: Bool
                                     needsFetch =
-                                        wsNow.backlinksState.backlinksDocId /= Just doc.id
-                                            || (maybe False (.fromCache) (asyncReadyMaybe wsNow.backlinksState.backlinksData)
+                                        wsNow.drafts.backlinksState.backlinksDocId /= Just doc.id
+                                            || (maybe False (.fromCache) (asyncReadyMaybe wsNow.drafts.backlinksState.backlinksData)
                                                     && stNow.device.networkStatus == NetworkOnline
                                                     && isJust (authModeSession modeNow)
                                                     && not (isLocalDocumentId doc.id))
@@ -557,12 +589,12 @@ scheduleReconnectProbeIfOnline :: ClientEnv -> Effect () () ClientState ClientAc
 scheduleReconnectProbeIfOnline env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (ws.syncRetryAttempt < maxSyncRetryAttempts) $ do
+        when (ws.sync.syncRetryAttempt < maxSyncRetryAttempts) $ do
             let nextAttempt :: Int
-                nextAttempt = ws.syncRetryAttempt + 1
+                nextAttempt = ws.sync.syncRetryAttempt + 1
 
                 nextSeq :: ReqSeq SyncRetryTag
-                nextSeq = nextReqSeq ws.syncRetrySeq
+                nextSeq = nextReqSeq ws.sync.syncRetrySeq
 
                 authSeq :: SessionSeq
                 authSeq = st.device.authSessionSeq
@@ -570,8 +602,10 @@ scheduleReconnectProbeIfOnline env = do
                 delayMillis :: Int
                 delayMillis = syncRetryDelayMs nextAttempt
             modifyWorkspaceM $ \ w -> w
-                { syncRetryAttempt = nextAttempt
-                , syncRetrySeq     = nextSeq
+                { sync = w.sync
+                    { syncRetryAttempt = nextAttempt
+                    , syncRetrySeq     = nextSeq
+                    }
                 }
             withSink $ \ sink -> do
                 browserOnline <- env.offlineStore.isBrowserOnline
@@ -585,12 +619,12 @@ scheduleSyncBackoffRetry :: ClientEnv -> Effect () () ClientState ClientAction
 scheduleSyncBackoffRetry env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (ws.syncRetryAttempt < maxSyncRetryAttempts) $ do
+        when (ws.sync.syncRetryAttempt < maxSyncRetryAttempts) $ do
             let nextAttempt :: Int
-                nextAttempt = ws.syncRetryAttempt + 1
+                nextAttempt = ws.sync.syncRetryAttempt + 1
 
                 nextSeq :: ReqSeq SyncRetryTag
-                nextSeq = nextReqSeq ws.syncRetrySeq
+                nextSeq = nextReqSeq ws.sync.syncRetrySeq
 
                 authSeq :: SessionSeq
                 authSeq = st.device.authSessionSeq
@@ -598,8 +632,10 @@ scheduleSyncBackoffRetry env = do
                 delayMillis :: Int
                 delayMillis = syncRetryDelayMs nextAttempt
             modifyWorkspaceM $ \ w -> w
-                { syncRetryAttempt = nextAttempt
-                , syncRetrySeq     = nextSeq
+                { sync = w.sync
+                    { syncRetryAttempt = nextAttempt
+                    , syncRetrySeq     = nextSeq
+                    }
                 }
             io $ do
                 env.delayMs delayMillis
@@ -613,20 +649,20 @@ triggerSyncNext env = do
         SessionWorkspace mode ws -> case authModeSession mode of
             Just session
                 | st.device.networkStatus == NetworkOnline
-                    && not ws.offlineStoreLoading
-                    && not ws.draftsLoading
-                    && not ws.cursorPositionsLoading
-                    && not ws.docViewModesLoading
-                    && isNothing ws.syncingDocId
-                    && isNothing ws.activeSave ->
-                    case nextPendingSyncSaveExcluding ws.syncSkippedDocIds ws.pendingSaves of
+                    && not ws.cache.offlineStoreLoading
+                    && not ws.drafts.draftsLoading
+                    && not ws.cursorState.cursorPositionsLoading
+                    && not ws.cache.docViewModesLoading
+                    && isNothing ws.sync.syncingDocId
+                    && isNothing ws.editor.activeSave ->
+                    case nextPendingSyncSaveExcluding ws.sync.syncSkippedDocIds ws.sync.pendingSaves of
                         Nothing -> do
                             releaseSyncLockIfHeld env
-                            unless (Map.null ws.pendingSaves) (scheduleSyncBackoffRetry env)
+                            unless (Map.null ws.sync.pendingSaves) (scheduleSyncBackoffRetry env)
                         Just _
-                            | isSyncLockHeld ws.syncLockState -> executeSyncNextItem env
-                            | not (isSyncLockAcquiring ws.syncLockState) -> do
-                                modifyWorkspaceM (\ w -> w { syncLockState = SyncLockAcquiring False })
+                            | isSyncLockHeld ws.sync.syncLockState -> executeSyncNextItem env
+                            | not (isSyncLockAcquiring ws.sync.syncLockState) -> do
+                                modifyWorkspaceM (\ w -> w { sync = w.sync { syncLockState = SyncLockAcquiring False } })
                                 io (OfflineSyncAct . SyncLockAcquired st.device.authSessionSeq <$> env.offlineStore.acquireSyncLock session.user.id)
                             | otherwise -> pure ()
             Nothing
@@ -643,18 +679,20 @@ executeSyncNextItem env = do
         SessionWorkspace mode ws
             | Just session <- authModeSession mode
             , st.device.networkStatus == NetworkOnline
-                && not ws.offlineStoreLoading
-                && not ws.draftsLoading
-                && not ws.cursorPositionsLoading
-                && not ws.docViewModesLoading
-                && isNothing ws.syncingDocId
-                && isNothing ws.activeSave ->
-                case nextPendingSyncSaveExcluding ws.syncSkippedDocIds ws.pendingSaves of
+                && not ws.cache.offlineStoreLoading
+                && not ws.drafts.draftsLoading
+                && not ws.cursorState.cursorPositionsLoading
+                && not ws.cache.docViewModesLoading
+                && isNothing ws.sync.syncingDocId
+                && isNothing ws.editor.activeSave ->
+                case nextPendingSyncSaveExcluding ws.sync.syncSkippedDocIds ws.sync.pendingSaves of
                     Nothing -> releaseSyncLockIfHeld env
                     Just item -> do
                         modifyWorkspaceM $ \ w -> w
-                            { syncingDocId = Just item.docId
-                            , syncingItem  = Just item
+                            { sync = w.sync
+                                { syncingDocId = Just item.docId
+                                , syncingItem  = Just item
+                                }
                             }
                         if item.isLocalCreate || isLocalDocumentId item.docId
                             then withAuthedApi env (\ api -> OfflineSyncAct . SyncItemCompleted st.device.authSessionSeq item.docId <$> createDocumentWithIdempotencyKey api session.csrfToken (Just (toText item.docId)) (buildSyncCreateRequest item))
@@ -672,9 +710,9 @@ ensureFullOfflineStoreLoaded :: ClientEnv -> Effect () () ClientState ClientActi
 ensureFullOfflineStoreLoaded env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.workspaceLoad.isDocumentFirstBoot
-                && not ws.workspaceLoad.fullOfflineStoreLoaded
-                && not ws.workspaceLoad.fullOfflineStoreLoading) $ do
+        when (ws.account.workspaceLoad.isDocumentFirstBoot
+                && not ws.account.workspaceLoad.fullOfflineStoreLoaded
+                && not ws.account.workspaceLoad.fullOfflineStoreLoading) $ do
             let uid :: UserId
                 uid = authModeUserId mode
 
@@ -682,17 +720,20 @@ ensureFullOfflineStoreLoaded env = do
                 authSeq = st.device.authSessionSeq
 
                 needPrefs :: Bool
-                needPrefs = not ws.prefsSync.prefsLocalLoaded && not ws.prefsSync.prefsLocalLoading
+                needPrefs = not ws.account.prefsSync.prefsLocalLoaded && not ws.account.prefsSync.prefsLocalLoading
             modifyWorkspaceM $ \ w -> w
-                { offlineStoreLoading    = True
-                , draftsLoading          = True
-                , cursorPositionsLoading = True
-                , docViewModesLoading    = True
-                , prefsSync              =
-                    if needPrefs
-                        then w.prefsSync { prefsLocalLoading = True }
-                        else w.prefsSync
-                , workspaceLoad          = w.workspaceLoad { fullOfflineStoreLoading = True }
+                { drafts  = w.drafts { draftsLoading = True }
+                , cache   = w.cache
+                    { offlineStoreLoading = True
+                    , docViewModesLoading = True
+                    }
+                , cursorState = w.cursorState { cursorPositionsLoading = True }
+                , account = w.account
+                    { prefsSync     = if needPrefs
+                        then w.account.prefsSync { prefsLocalLoading = True }
+                        else w.account.prefsSync
+                    , workspaceLoad = w.account.workspaceLoad { fullOfflineStoreLoading = True }
+                    }
                 }
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
@@ -702,10 +743,10 @@ ensureFullOfflineStoreLoaded env = do
             io (OfflineSyncAct . CursorPositionsLoaded authSeq uid <$> env.offlineStore.listCursorPositions uid)
             io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             when needPrefs $
-                io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-            when (not ws.templateModal.serverLoaded && null ws.templates) $
+                io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.account.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
+            when (not ws.tools.templateModal.serverLoaded && null ws.tools.templates) $
                 io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
-            unless ws.quickPalette.localRecentLoaded $
+            unless ws.tools.quickPalette.localRecentLoaded $
                 io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
 -- | 文書一覧 ('documentSummaries') が未要求であればオンデマンドで取得を開始する。
@@ -713,15 +754,15 @@ ensureDocumentsListLoaded :: ClientEnv -> Effect () () ClientState ClientAction
 ensureDocumentsListLoaded env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.workspaceLoad.isDocumentFirstBoot
-                && not ws.workspaceLoad.listDataRequested
-                && not ws.isLoadingDocuments) $
+        when (ws.account.workspaceLoad.isDocumentFirstBoot
+                && not ws.account.workspaceLoad.listDataRequested
+                && not ws.list.isLoadingDocuments) $
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline ->
                     reloadDocumentsForCurrentFilter env
                 _ -> do
-                    modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { listDataRequested = True } })
-                    if ws.workspaceLoad.fullOfflineStoreLoaded
+                    modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { listDataRequested = True } } })
+                    if ws.account.workspaceLoad.fullOfflineStoreLoaded
                         then reloadDocumentsForCurrentFilter env
                         else ensureFullOfflineStoreLoaded env
 
@@ -730,14 +771,14 @@ ensureTagsAndFoldersLoaded :: ClientEnv -> Effect () () ClientState ClientAction
 ensureTagsAndFoldersLoaded env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.workspaceLoad.isDocumentFirstBoot
-                && not ws.workspaceLoad.tagsFoldersRequested) $
+        when (ws.account.workspaceLoad.isDocumentFirstBoot
+                && not ws.account.workspaceLoad.tagsFoldersRequested) $
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline ->
                     reloadTagsAndFolders env
                 _ -> do
-                    modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { tagsFoldersRequested = True } })
-                    unless ws.workspaceLoad.fullOfflineStoreLoaded $
+                    modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { tagsFoldersRequested = True } } })
+                    unless ws.account.workspaceLoad.fullOfflineStoreLoaded $
                         ensureFullOfflineStoreLoaded env
 
 -- | 文書テンプレート一覧が未要求であればオンデマンドで取得を開始する。
@@ -747,15 +788,15 @@ ensureTemplatesLoaded :: ClientEnv -> Effect () () ClientState ClientAction
 ensureTemplatesLoaded env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when ws.workspaceLoad.isDocumentFirstBoot $ do
-            when (not ws.templateModal.serverLoaded && null ws.templates) $ do
+        when ws.account.workspaceLoad.isDocumentFirstBoot $ do
+            when (not ws.tools.templateModal.serverLoaded && null ws.tools.templates) $ do
                 let uid :: UserId
                     uid = authModeUserId mode
                 io (PrefsSyncAct . CachedTemplatesLoaded st.device.authSessionSeq uid <$> env.offlineStore.loadCachedTemplates uid)
             when (isJust (authModeSession mode)
                     && st.device.networkStatus == NetworkOnline
-                    && not ws.workspaceLoad.templatesRequested
-                    && not ws.templateModal.loading) $
+                    && not ws.account.workspaceLoad.templatesRequested
+                    && not ws.tools.templateModal.loading) $
                 loadUserTemplatesFromServer env
 
 -- | サイドバー可視化時 (一覧画面遷移・PC サイドバー展開・Zen 解除・広幅リサイズ等) に
@@ -768,14 +809,14 @@ ensureSidebarWorkspaceLoaded env = do
     for_ (workspaceWithMode st) $ \ (mode, ws) -> do
         let canBatchBootstrap :: Bool
             canBatchBootstrap =
-                ws.workspaceLoad.isDocumentFirstBoot
+                ws.account.workspaceLoad.isDocumentFirstBoot
                     && isJust (authModeSession mode)
                     && st.device.networkStatus == NetworkOnline
-                    && not ws.workspaceLoad.listDataRequested
-                    && not ws.isLoadingDocuments
-                    && not ws.workspaceLoad.tagsFoldersRequested
-                    && not (hasActiveFilters ws.filterState)
-                    && ws.filterState.sortOrder == defaultDocumentSortOrder
+                    && not ws.account.workspaceLoad.listDataRequested
+                    && not ws.list.isLoadingDocuments
+                    && not ws.account.workspaceLoad.tagsFoldersRequested
+                    && not (hasActiveFilters ws.list.filterState)
+                    && ws.list.filterState.sortOrder == defaultDocumentSortOrder
         if canBatchBootstrap
             then do
                 let uid :: UserId
@@ -785,25 +826,29 @@ ensureSidebarWorkspaceLoaded env = do
                     authSeq = st.device.authSessionSeq
 
                     nextListSeq :: ReqSeq DocsListTag
-                    nextListSeq = nextReqSeq ws.listRequestSeq
+                    nextListSeq = nextReqSeq ws.list.listRequestSeq
 
                     tplSeq :: ReqSeq TemplatesFetchTag
-                    tplSeq = ws.templateModal.requestSeq
+                    tplSeq = ws.tools.templateModal.requestSeq
 
                     sections :: Set BootstrapSection
                     sections = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
                 modifyWorkspaceM $ \ w -> w
-                    { listRequestSeq     = nextListSeq
-                    , isLoadingDocuments = True
-                    , workspaceLoad      = w.workspaceLoad
+                    { list    = w.list
+                        { listRequestSeq     = nextListSeq
+                        , isLoadingDocuments = True
+                        }
+                    , account = w.account
+                        { workspaceLoad = w.account.workspaceLoad
                         { listDataRequested    = True
                         , tagsFoldersRequested = True
+                        }
                         }
                     }
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
-                    LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq tplSeq uid ws.filterState.status sections now
-                        <$> fetchWorkspaceBootstrap api sections (Just ws.filterState.status) Nothing
+                    LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq tplSeq uid ws.list.filterState.status sections now
+                        <$> fetchWorkspaceBootstrap api sections (Just ws.list.filterState.status) Nothing
             else do
                 ensureDocumentsListLoaded env
                 ensureTagsAndFoldersLoaded env
@@ -814,15 +859,15 @@ schedulePostOpenIdleHydration :: ClientEnv -> Effect () () ClientState ClientAct
 schedulePostOpenIdleHydration env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when ws.workspaceLoad.isDocumentFirstBoot $ do
+        when ws.account.workspaceLoad.isDocumentFirstBoot $ do
             when (shouldRenderListPane st) $
                 ensureSidebarWorkspaceLoaded env
             stAfter <- get
             for_ (workspaceMaybe stAfter) $ \ wsAfter ->
-                unless wsAfter.workspaceLoad.bgHydrationScheduled $ do
+                unless wsAfter.account.workspaceLoad.bgHydrationScheduled $ do
                     let seqNo :: SessionSeq
                         seqNo = stAfter.device.authSessionSeq
-                    modifyWorkspaceM (\ w -> w { workspaceLoad = w.workspaceLoad { bgHydrationScheduled = True } })
+                    modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { bgHydrationScheduled = True } } })
                     io $ do
                         env.delayMs postOpenIdleHydrationDelayMs
                         pure (LifecycleAct (PostOpenIdleHydrationFired seqNo))
@@ -923,18 +968,20 @@ loadUserTemplatesFromServer env = do
         SessionWorkspace mode ws
             | isJust (authModeSession mode)
                 && st.device.networkStatus == NetworkOnline
-                && not ws.isLoggingOut -> do
+                && not ws.ui.isLoggingOut -> do
                 let authSeq :: SessionSeq
                     authSeq = st.device.authSessionSeq
 
                     nextTplSeq :: ReqSeq TemplatesFetchTag
-                    nextTplSeq = nextReqSeq ws.templateModal.requestSeq
+                    nextTplSeq = nextReqSeq ws.tools.templateModal.requestSeq
                 modifyWorkspaceM $ \ w -> w
-                    { templateModal = w.templateModal
+                    { tools   = w.tools
+                        { templateModal = w.tools.templateModal
                         { loading    = True
                         , requestSeq = nextTplSeq
                         }
-                    , workspaceLoad = w.workspaceLoad { templatesRequested = True }
+                        }
+                    , account = w.account { workspaceLoad = w.account.workspaceLoad { templatesRequested = True } }
                     }
                 withAuthedApi env (fmap (TemplateAct . TemplatesLoaded authSeq nextTplSeq) . listTemplates)
         _ -> pure ()
@@ -949,29 +996,31 @@ loadRevisionListForDocument env docId isAppend = do
                 authSeq = st.device.authSessionSeq
 
                 nextListSeq :: ReqSeq RevisionListTag
-                nextListSeq = nextReqSeq ws.revisionHistory.listRequestSeq
+                nextListSeq = nextReqSeq ws.tools.revisionHistory.listRequestSeq
 
                 mCursor :: Maybe ListCursor
                 mCursor =
                     if isAppend
-                        then ws.revisionHistory.nextCursor
+                        then ws.tools.revisionHistory.nextCursor
                         else Nothing
 
                 namedOnlyFlag :: Bool
-                namedOnlyFlag = ws.revisionHistory.namedOnly
+                namedOnlyFlag = ws.tools.revisionHistory.namedOnly
 
                 mQuery :: Maybe Text
                 mQuery =
                     let trimmed :: Text
-                        trimmed = Txt.strip ws.revisionHistory.appliedSearchQuery
+                        trimmed = Txt.strip ws.tools.revisionHistory.appliedSearchQuery
                     in  if Txt.null trimmed then Nothing else Just trimmed
             modifyWorkspaceM $ \ w -> w
-                { revisionHistory = w.revisionHistory
+                { tools = w.tools
+                    { revisionHistory = w.tools.revisionHistory
                     { documentId     = Just docId
                     , listRequestSeq = nextListSeq
-                    , nextCursor     = if isAppend then w.revisionHistory.nextCursor else Nothing
+                    , nextCursor     = if isAppend then w.tools.revisionHistory.nextCursor else Nothing
                     , isLoadingList  = not isAppend
                     , isLoadingMore  = isAppend
+                    }
                     }
                 }
             withAuthedApi env (\ api -> RevisionDiffAct . RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing Nothing mCursor)
@@ -988,17 +1037,19 @@ requestDocumentBacklinks env doc = do
                 authSeq = st.device.authSessionSeq
 
                 nextBlSeq :: ReqSeq BacklinksTag
-                nextBlSeq = nextReqSeq ws.backlinksState.backlinksSeq
+                nextBlSeq = nextReqSeq ws.drafts.backlinksState.backlinksSeq
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline && not (isLocalDocumentId doc.id) -> do
                     modifyWorkspaceM $ \ w -> w
-                        { backlinksState = w.backlinksState
+                        { drafts = w.drafts
+                            { backlinksState = w.drafts.backlinksState
                             { backlinksDocId = Just doc.id
                             , backlinksData  =
-                                if w.backlinksState.backlinksDocId == Just doc.id
-                                    then startAsyncLoad w.backlinksState.backlinksData
+                                if w.drafts.backlinksState.backlinksDocId == Just doc.id
+                                    then startAsyncLoad w.drafts.backlinksState.backlinksData
                                     else AsyncLoading Nothing
                             , backlinksSeq   = nextBlSeq
+                            }
                             }
                         }
                     withAuthedApi env (\ api -> DocumentsAct . BacklinksLoaded authSeq nextBlSeq doc.id <$> getDocumentBacklinks api doc.id)
@@ -1006,6 +1057,7 @@ requestDocumentBacklinks env doc = do
                     let resp :: BacklinksResponse
                         resp = computeOfflineBacklinksForState doc st
                     in  modifyWorkspaceM $ \ w -> w
+                        { drafts = w.drafts
                             { backlinksState = BacklinksState
                                 { backlinksDocId = Just doc.id
                                 , backlinksData  = AsyncReady BacklinksData
@@ -1017,4 +1069,5 @@ requestDocumentBacklinks env doc = do
                                 , backlinksSeq   = nextBlSeq
                                 }
                             }
+                        }
         _ -> pure ()

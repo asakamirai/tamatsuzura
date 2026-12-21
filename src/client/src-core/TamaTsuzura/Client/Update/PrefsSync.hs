@@ -136,6 +136,12 @@ import           TamaTsuzura.Client.Action
 import           TamaTsuzura.Client.State
     ( ClientEnv(..)
     , DeviceState(..)
+    , WsAccountState(..)
+    , WsCursorState(..)
+    , WsEditorState(..)
+    , WsOrganizeState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , authModeSession
@@ -193,15 +199,17 @@ persistCurrentUserPrefs env = do
             isOnlineAuthed =
                 isJust (authModeSession modeBefore)
                     && stBefore.device.networkStatus == NetworkOnline
-                    && not wsBefore.isLoggingOut
+                    && not wsBefore.ui.isLoggingOut
         modifyWorkspaceM $ \ w -> w
-            { prefsSync = w.prefsSync
+            { account = w.account
+                { prefsSync = w.account.prefsSync
                 { prefsDirty           = True
                 , prefsConflictRetries = 0
                 , prefsSyncStatus      =
-                    if isOnlineAuthed && w.prefsSync.prefsLocalLoaded
+                    if isOnlineAuthed && w.account.prefsSync.prefsLocalLoaded
                         then PrefsSyncSyncing
                         else PrefsSyncPending
+                }
                 }
             }
         stNow <- get
@@ -209,14 +217,14 @@ persistCurrentUserPrefs env = do
             -- 起動時の IndexedDB user_ext_prefs 読込進行中 (prefsLocalLoading == True) は
             -- 未読込の既定値で既存の IndexedDB 設定を上書き破壊しないよう永続化を遅延し、
             -- UserExtensionPrefsLoaded 到着時の 3-way マージ後に一括永続化する。
-            unless wsNow.prefsSync.prefsLocalLoading $ do
+            unless wsNow.account.prefsSync.prefsLocalLoading $ do
                 let prefs :: UserExtensionPrefs
                     prefs = currentUserExtensionPrefs stNow
                 io_ $ do
                     env.offlineStore.putUserExtensionPrefs uid prefs
                     env.offlineStore.broadcastTabEvent (TabUserPrefsUpdated uid)
-            when (isOnlineAuthed && wsNow.prefsSync.prefsLocalLoaded && not wsNow.prefsSync.prefsLocalLoading && not wsNow.prefsSync.prefsPushInFlight) $
-                if wsNow.prefsSync.prefsServerLoaded
+            when (isOnlineAuthed && wsNow.account.prefsSync.prefsLocalLoaded && not wsNow.account.prefsSync.prefsLocalLoading && not wsNow.account.prefsSync.prefsPushInFlight) $
+                if wsNow.account.prefsSync.prefsServerLoaded
                     then pushUserPreferencesToServer env
                     else withAuthedApi env (fmap (PrefsSyncAct . ServerUserPreferencesLoaded stNow.device.authSessionSeq uid) . fetchUserPreferences)
 
@@ -226,16 +234,16 @@ persistLocalRecentDocIds :: ClientEnv -> Effect () () ClientState ClientAction
 persistLocalRecentDocIds env = do
     stNow <- get
     for_ (workspaceWithMode stNow) $ \ (mode, ws) ->
-        when (ws.quickPalette.localRecentLoaded && not ws.isLoggingOut) $
-            io_ (env.offlineStore.putRecentDocIds (authModeUserId mode) (sanitizeRecentDocIds ws.quickPalette.recentDocIds))
+        when (ws.tools.quickPalette.localRecentLoaded && not ws.ui.isLoggingOut) $
+            io_ (env.offlineStore.putRecentDocIds (authModeUserId mode) (sanitizeRecentDocIds ws.tools.quickPalette.recentDocIds))
 
 -- | 端末ローカル専用のテンプレートキャッシュのみを独立ストア (@cached_templates@) へ保存する (M78 RF-WEB-05)。
 persistCachedTemplates :: ClientEnv -> Effect () () ClientState ClientAction
 persistCachedTemplates env = do
     stNow <- get
     for_ (workspaceWithMode stNow) $ \ (mode, ws) ->
-        unless ws.isLoggingOut $
-            io_ (env.offlineStore.putCachedTemplates (authModeUserId mode) ws.templates)
+        unless ws.ui.isLoggingOut $
+            io_ (env.offlineStore.putCachedTemplates (authModeUserId mode) ws.tools.templates)
 
 -- | マルチ端末同期対象の表示設定フィールド ('SyncedDisplayPrefs') を型安全に更新し、DOM／CodeMirror 反映およびローカル／サーバ永続化を行う。
 applySyncedDisplayUpdate ::
@@ -253,19 +261,21 @@ applySyncedDisplayUpdate env updateFn mEditorCmd = do
     case st.session of
         SessionWorkspace _ ws -> do
             let preEditSnap :: Maybe SyncedDisplaySettings
-                preEditSnap = case ws.prefsSync.prefsPreEditDisplay of
+                preEditSnap = case ws.account.prefsSync.prefsPreEditDisplay of
                     Just existing -> Just existing
                     Nothing       -> Just st.device.displaySettings.synced
             modifyWorkspaceWithDeviceM $ \ d w ->
                 ( d { displaySettings = nextDs }
                 , w
-                    { prefsSync = w.prefsSync
+                    { account = w.account
+                        { prefsSync = w.account.prefsSync
                         { prefsPreEditDisplay =
                             if nextDs.device.syncDisplaySettings
                                 then preEditSnap
-                                else w.prefsSync.prefsPreEditDisplay
+                                else w.account.prefsSync.prefsPreEditDisplay
                         , prefsUserDisplayLoadedOrEdited =
-                            w.prefsSync.prefsUserDisplayLoadedOrEdited || nextDs.device.syncDisplaySettings
+                            w.account.prefsSync.prefsUserDisplayLoadedOrEdited || nextDs.device.syncDisplaySettings
+                        }
                         }
                     }
                 )
@@ -273,7 +283,7 @@ applySyncedDisplayUpdate env updateFn mEditorCmd = do
                 env.offlineStore.saveDisplaySettings nextDs
                 for_ mEditorCmd (\ mkCmd -> env.sendEditorCmd (mkCmd nextSynced))
             when nextDs.device.syncDisplaySettings $ do
-                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq } })
+                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { userPrefsMutationSeq = nextReqSeq w.account.prefsSync.userPrefsMutationSeq } } })
                 persistCurrentUserPrefs env
         _ ->
             if isJust (sessionOrPriorUserId st.session)
@@ -336,23 +346,23 @@ currentUserExtensionPrefs stNow = case workspaceMaybe stNow of
     Just ws ->
         let syncedDisp :: Maybe SyncedDisplaySettings
             syncedDisp
-                | stNow.device.displaySettings.device.syncDisplaySettings && ws.prefsSync.prefsUserDisplayLoadedOrEdited =
+                | stNow.device.displaySettings.device.syncDisplaySettings && ws.account.prefsSync.prefsUserDisplayLoadedOrEdited =
                     Just (extractSyncedDisplaySettings stNow.device.displaySettings)
                 | otherwise =
-                    ws.prefsSync.prefsLastSyncedPayload >>= (.display)
+                    ws.account.prefsSync.prefsLastSyncedPayload >>= (.display)
         in  UserExtensionPrefs
-                { enabledIds          = ws.extRuntime.enabledExtensions
-                , commandParams       = ws.extRuntime.extensionParams
-                , customShortcuts     = ws.customShortcuts
-                , keyboardMacros      = ws.macroStore
-                , writingGoals        = sanitizeWritingGoalsMap ws.writingStats.writingGoals
-                , savedSearches       = sanitizeSavedSearches ws.savedSearch.savedSearches
-                , pinnedQuickCommands = ws.extRuntime.pinnedQuickCommands
-                , saveHookCommands    = ws.extRuntime.saveHookCommands
+                { enabledIds          = ws.tools.extRuntime.enabledExtensions
+                , commandParams       = ws.tools.extRuntime.extensionParams
+                , customShortcuts     = ws.tools.customShortcuts
+                , keyboardMacros      = ws.tools.macroStore
+                , writingGoals        = sanitizeWritingGoalsMap ws.editor.writingStats.writingGoals
+                , savedSearches       = sanitizeSavedSearches ws.organize.savedSearch.savedSearches
+                , pinnedQuickCommands = ws.tools.extRuntime.pinnedQuickCommands
+                , saveHookCommands    = ws.tools.extRuntime.saveHookCommands
                 , syncedDisplay       = syncedDisp
-                , prefsVersion        = max 0 ws.prefsSync.prefsVersion
-                , prefsDirty          = ws.prefsSync.prefsDirty
-                , lastSyncedPayload   = ws.prefsSync.prefsLastSyncedPayload
+                , prefsVersion        = max 0 ws.account.prefsSync.prefsVersion
+                , prefsDirty          = ws.account.prefsSync.prefsDirty
+                , lastSyncedPayload   = ws.account.prefsSync.prefsLastSyncedPayload
                 }
 
 -- | 未変更判定の基準となるゲスト表示設定ベースの初期 'UserPreferencesPayload' を生成する。
@@ -361,10 +371,10 @@ defaultSessionBaselinePayload stNow =
     let baseDisplay :: Maybe SyncedDisplaySettings
         baseDisplay = case workspaceMaybe stNow of
             Nothing -> Nothing
-            Just ws -> case ws.prefsSync.prefsPreEditDisplay of
+            Just ws -> case ws.account.prefsSync.prefsPreEditDisplay of
                 Just preEdit -> Just preEdit
                 Nothing ->
-                    if ws.prefsSync.prefsUserDisplayLoadedOrEdited
+                    if ws.account.prefsSync.prefsUserDisplayLoadedOrEdited
                         then Just (extractSyncedDisplaySettings stNow.device.guestDisplaySettings)
                         else Nothing
     in  userExtensionPrefsToServerPayload UserExtensionPrefs
@@ -387,15 +397,15 @@ hasLocalPrefCustomizations stNow = withWorkspaceOr False checkWs stNow
   where
     checkWs :: WorkspaceState -> Bool
     checkWs ws =
-        ws.prefsSync.prefsDirty
-            || ws.extRuntime.enabledExtensions /= defaultEnabledExtensions stNow.device.extensionCatalog
-            || not (Map.null ws.extRuntime.extensionParams)
-            || not (Map.null ws.customShortcuts)
-            || ws.macroStore /= defaultMacroStore
-            || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) ws.writingStats.writingGoals))
-            || not (null ws.savedSearch.savedSearches)
-            || isJust ws.extRuntime.pinnedQuickCommands
-            || not (null ws.extRuntime.saveHookCommands)
+        ws.account.prefsSync.prefsDirty
+            || ws.tools.extRuntime.enabledExtensions /= defaultEnabledExtensions stNow.device.extensionCatalog
+            || not (Map.null ws.tools.extRuntime.extensionParams)
+            || not (Map.null ws.tools.customShortcuts)
+            || ws.tools.macroStore /= defaultMacroStore
+            || not (Map.null (Map.filterWithKey (\ did _ -> not (isLocalDocumentId did)) ws.editor.writingStats.writingGoals))
+            || not (null ws.organize.savedSearch.savedSearches)
+            || isJust ws.tools.extRuntime.pinnedQuickCommands
+            || not (null ws.tools.extRuntime.saveHookCommands)
             || (stNow.device.displaySettings.device.syncDisplaySettings
                     && extractSyncedDisplaySettings stNow.device.displaySettings /= extractSyncedDisplaySettings stNow.device.guestDisplaySettings)
 
@@ -407,9 +417,9 @@ triggerPreferencesPullOnly env = do
         SessionWorkspace mode ws
             | Just session <- authModeSession mode
             , stNow.device.networkStatus == NetworkOnline
-                && not ws.isLoggingOut
-                && not ws.prefsSync.prefsPushInFlight -> do
-                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
+                && not ws.ui.isLoggingOut
+                && not ws.account.prefsSync.prefsPushInFlight -> do
+                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsSyncStatus = PrefsSyncSyncing } } })
                 withAuthedApi env (fmap (PrefsSyncAct . ServerUserPreferencesLoaded stNow.device.authSessionSeq session.user.id) . fetchUserPreferences)
         _ -> pure ()
 
@@ -420,9 +430,9 @@ triggerPreferencesAndCursorsSync env = do
     case stNow.session of
         SessionWorkspace mode ws
             | Just session <- authModeSession mode
-            , stNow.device.networkStatus == NetworkOnline && not ws.isLoggingOut -> do
-                unless ws.prefsSync.prefsPushInFlight $ do
-                    modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsSyncStatus = PrefsSyncSyncing } })
+            , stNow.device.networkStatus == NetworkOnline && not ws.ui.isLoggingOut -> do
+                unless ws.account.prefsSync.prefsPushInFlight $ do
+                    modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsSyncStatus = PrefsSyncSyncing } } })
                     withAuthedApi env (fmap (PrefsSyncAct . ServerUserPreferencesLoaded stNow.device.authSessionSeq session.user.id) . fetchUserPreferences)
                 flushDirtyCursorsToServer env
                 withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded stNow.device.authSessionSeq session.user.id) . fetchUserCursorPositions)
@@ -440,7 +450,7 @@ applyServerPayloadToState ::
 applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s = case s.session of
     SessionWorkspace mode ws ->
         let converted :: UserExtensionPrefs
-            converted = serverPayloadToUserExtensionPrefs nextVer payload ws.writingStats.writingGoals
+            converted = serverPayloadToUserExtensionPrefs nextVer payload ws.editor.writingStats.writingGoals
 
             allCatalogIds :: Set ExtensionId
             allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) s.device.extensionCatalog)
@@ -466,37 +476,45 @@ applyServerPayloadToState nextVer mUpdatedAt nextDirty nextLastSynced payload s 
         in  ClientState
                 { device  = s.device { displaySettings = nextDisplay }
                 , session = SessionWorkspace mode ws
-                    { extRuntime = ws.extRuntime
+                    { organize = ws.organize
+                        { savedSearch = setSavedSearches (sanitizeSavedSearches converted.savedSearches) ws.organize.savedSearch
+                        }
+                    , editor   = ws.editor
+                        { writingStats = ws.editor.writingStats
+                        { writingGoals = sanitizedGoals
+                        , goalInput    =
+                            if isStatsPopoverOpen s
+                                then ws.editor.writingStats.goalInput
+                                else maybe "" (Txt.pack . show) (selectedDocId s >>= (`Map.lookup` sanitizedGoals))
+                        }
+                        }
+                    , tools    = ws.tools
+                        { extRuntime      = ws.tools.extRuntime
                         { enabledExtensions   = Set.intersection converted.enabledIds allCatalogIds
                         , pinnedQuickCommands = sanitizePinnedQuickCommands knownCmdKeys converted.pinnedQuickCommands
                         , saveHookCommands    = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) converted.saveHookCommands
                         , extensionParams     = sanitizedParams
                         }
-                    , customShortcuts = sanitizedShortcuts
-                    , macroStore      = sanitizeMacroStore converted.keyboardMacros
-                    , writingStats    = ws.writingStats
-                        { writingGoals = sanitizedGoals
-                        , goalInput    =
-                            if isStatsPopoverOpen s
-                                then ws.writingStats.goalInput
-                                else maybe "" (Txt.pack . show) (selectedDocId s >>= (`Map.lookup` sanitizedGoals))
+                        , customShortcuts = sanitizedShortcuts
+                        , macroStore      = sanitizeMacroStore converted.keyboardMacros
+                        , shortcutEditor  = ws.tools.shortcutEditor
+                        { pendingConflict    = Nothing
+                        , confirmingResetAll = False
                         }
-                    , savedSearch     = setSavedSearches (sanitizeSavedSearches converted.savedSearches) ws.savedSearch
-                    , prefsSync       = ws.prefsSync
+                        }
+                    , account  = ws.account
+                        { prefsSync = ws.account.prefsSync
                         { prefsVersion                   = max 0 nextVer
                         , prefsDirty                     = nextDirty
                         , prefsLastSyncedPayload         = nextLastSynced
                         , prefsUserDisplayLoadedOrEdited =
-                            ws.prefsSync.prefsUserDisplayLoadedOrEdited || isJust converted.syncedDisplay
+                            ws.account.prefsSync.prefsUserDisplayLoadedOrEdited || isJust converted.syncedDisplay
                         , prefsServerLoaded              = True
                         , prefsSyncStatus                =
                             if nextDirty
                                 then PrefsSyncPending
                                 else PrefsSyncSynced (max 0 nextVer) mUpdatedAt
                         }
-                    , shortcutEditor  = ws.shortcutEditor
-                        { pendingConflict    = Nothing
-                        , confirmingResetAll = False
                         }
                     }
                 }
@@ -524,12 +542,14 @@ reconcileServerUserPreferences env uid srvResp = do
                             st.device.displaySettings.device.syncDisplaySettings
                                 && extractSyncedDisplaySettings st.device.displaySettings /= extractSyncedDisplaySettings st.device.guestDisplaySettings
                     modifyWorkspaceM $ \ w -> w
-                        { prefsSync = w.prefsSync
+                        { account = w.account
+                            { prefsSync = w.account.prefsSync
                             { prefsVersion                   = 0
                             , prefsDirty                     = True
                             , prefsServerLoaded              = True
-                            , prefsUserDisplayLoadedOrEdited = w.prefsSync.prefsUserDisplayLoadedOrEdited || hasCustomDisplay
+                            , prefsUserDisplayLoadedOrEdited = w.account.prefsSync.prefsUserDisplayLoadedOrEdited || hasCustomDisplay
                             , prefsSyncStatus                = PrefsSyncSyncing
+                            }
                             }
                         }
                     stAfter <- get
@@ -537,23 +557,27 @@ reconcileServerUserPreferences env uid srvResp = do
                     pushUserPreferencesToServer env
                 else
                     modifyWorkspaceM $ \ w -> w
-                        { prefsSync = w.prefsSync
+                        { account = w.account
+                            { prefsSync = w.account.prefsSync
                             { prefsVersion         = 0
                             , prefsDirty           = False
                             , prefsServerLoaded    = True
                             , prefsConflictRetries = 0
                             , prefsSyncStatus      = PrefsSyncSynced 0 Nothing
                             }
+                            }
                         }
-            else if not ws.prefsSync.prefsDirty
+            else if not ws.account.prefsSync.prefsDirty
                 then do
                     let prevDisplay :: DisplaySettings
                         prevDisplay = st.device.displaySettings
                     modify $ \ s -> modifyWorkspace
                         (\ w -> w
-                            { prefsSync = w.prefsSync
+                            { account = w.account
+                                { prefsSync = w.account.prefsSync
                                 { prefsConflictRetries = 0
                                 , prefsPreEditDisplay  = Nothing
+                                }
                                 }
                             }
                         )
@@ -572,13 +596,13 @@ reconcileServerUserPreferences env uid srvResp = do
                     syncEditorShortcuts env
                 else do
                     let effectiveBase :: Maybe UserPreferencesPayload
-                        effectiveBase = case ws.prefsSync.prefsLastSyncedPayload of
+                        effectiveBase = case ws.account.prefsSync.prefsLastSyncedPayload of
                             Just lastSynced -> Just lastSynced
                             Nothing ->
                                 let base0 :: UserPreferencesPayload
-                                    base0 = fromMaybe (defaultSessionBaselinePayload st) ws.prefsSync.prefsLocalBasePayload
+                                    base0 = fromMaybe (defaultSessionBaselinePayload st) ws.account.prefsSync.prefsLocalBasePayload
                                     baseDisp :: Maybe SyncedDisplaySettings
-                                    baseDisp = base0.display <|> ws.prefsSync.prefsPreEditDisplay
+                                    baseDisp = base0.display <|> ws.account.prefsSync.prefsPreEditDisplay
                                 in  Just UserPreferencesPayload
                                         { display           = baseDisp
                                         , enabledExtensions = base0.enabledExtensions
@@ -604,9 +628,11 @@ reconcileServerUserPreferences env uid srvResp = do
                         prevDisplay = st.device.displaySettings
                     modify $ \ s -> modifyWorkspace
                         (\ w -> w
-                            { prefsSync = w.prefsSync
-                                { prefsConflictRetries = if alreadyMatchesServer then 0 else w.prefsSync.prefsConflictRetries
+                            { account = w.account
+                                { prefsSync = w.account.prefsSync
+                                { prefsConflictRetries = if alreadyMatchesServer then 0 else w.account.prefsSync.prefsConflictRetries
                                 , prefsPreEditDisplay  = Nothing
+                                }
                                 }
                             }
                         )
@@ -634,15 +660,15 @@ pushUserPreferencesToServer env = do
         SessionWorkspace mode ws
             | Just session <- authModeSession mode
             , st.device.networkStatus == NetworkOnline
-                && not ws.isLoggingOut
-                && ws.prefsSync.prefsLocalLoaded
-                && ws.prefsSync.prefsServerLoaded
-                && not ws.prefsSync.prefsPushInFlight -> do
+                && not ws.ui.isLoggingOut
+                && ws.account.prefsSync.prefsLocalLoaded
+                && ws.account.prefsSync.prefsServerLoaded
+                && not ws.account.prefsSync.prefsPushInFlight -> do
                 let authSeq :: SessionSeq
                     authSeq = st.device.authSessionSeq
 
                     sentMutSeq :: ReqSeq UserPrefsMutationTag
-                    sentMutSeq = ws.prefsSync.userPrefsMutationSeq
+                    sentMutSeq = ws.account.prefsSync.userPrefsMutationSeq
 
                     uid :: UserId
                     uid = session.user.id
@@ -652,13 +678,15 @@ pushUserPreferencesToServer env = do
 
                     req :: UpdateUserPreferencesRequest
                     req = UpdateUserPreferencesRequest
-                        { baseVersion = Just (max 0 ws.prefsSync.prefsVersion)
+                        { baseVersion = Just (max 0 ws.account.prefsSync.prefsVersion)
                         , preferences = payload
                         }
                 modifyWorkspaceM $ \ w -> w
-                    { prefsSync = w.prefsSync
+                    { account = w.account
+                        { prefsSync = w.account.prefsSync
                         { prefsPushInFlight = True
                         , prefsSyncStatus   = PrefsSyncSyncing
+                        }
                         }
                     }
                 withAuthedApi env (\ api -> PrefsSyncAct . ServerUserPreferencesSaved authSeq sentMutSeq uid <$> updateUserPreferences api session.csrfToken req)
@@ -672,9 +700,9 @@ flushDirtyCursorsToServer env = do
         SessionWorkspace mode ws
             | Just session <- authModeSession mode
             , st.device.networkStatus == NetworkOnline
-                && not ws.isLoggingOut
-                && not ws.cursorPushInFlight
-                && not (Set.null ws.dirtyCursorDocIds) -> do
+                && not ws.ui.isLoggingOut
+                && not ws.cursorState.cursorPushInFlight
+                && not (Set.null ws.cursorState.dirtyCursorDocIds) -> do
                 let uid :: UserId
                     uid = session.user.id
 
@@ -686,20 +714,20 @@ flushDirtyCursorsToServer env = do
                                 (\ did ->
                                     if isLocalDocumentId did
                                         then Nothing
-                                        else case Map.lookup did ws.cursorPositions of
+                                        else case Map.lookup did ws.cursorState.cursorPositions of
                                             Just pos | pos.ownerId == uid -> Just pos
                                             _                             -> Nothing)
-                                (Set.toList ws.dirtyCursorDocIds)
+                                (Set.toList ws.cursorState.dirtyCursorDocIds)
                 if null candidates
                     then
-                        modifyWorkspaceM (\ w -> w { dirtyCursorDocIds = Set.empty })
+                        modifyWorkspaceM (\ w -> w { cursorState = w.cursorState { dirtyCursorDocIds = Set.empty } })
                     else do
                         let authSeq :: SessionSeq
                             authSeq = st.device.authSessionSeq
 
                             needsStampSet :: Set DocumentId
-                            needsStampSet = ws.cursorNeedsStamp
-                        modifyWorkspaceM (\ w -> w { cursorPushInFlight = True })
+                            needsStampSet = ws.cursorState.cursorNeedsStamp
+                        modifyWorkspaceM (\ w -> w { cursorState = w.cursorState { cursorPushInFlight = True } })
                         withAuthedApi env $ \ api -> do
                             now <- env.getCurrentUtcTime
                             let stamped :: [DocumentCursorPosition]
@@ -759,10 +787,10 @@ reconcileServerCursorPositions env uid srvResp = do
     for_ (workspaceMaybe st) $ \ ws -> do
         let eligibleServer :: [SyncedCursorPosition]
             eligibleServer =
-                filter (\ pos -> not (Set.member pos.documentId ws.dirtyCursorDocIds)) srvResp.cursors
+                filter (\ pos -> not (Set.member pos.documentId ws.cursorState.dirtyCursorDocIds)) srvResp.cursors
 
             (mergedMap, updatedEntries) =
-                mergeServerCursorPositions uid eligibleServer ws.cursorPositions
+                mergeServerCursorPositions uid eligibleServer ws.cursorState.cursorPositions
 
             serverTimes :: Map DocumentId UTCTime
             serverTimes = Map.fromListWith max
@@ -779,26 +807,28 @@ reconcileServerCursorPositions env uid srvResp = do
                 , locPos.updatedAt > srvAt
                 ]
         modifyWorkspaceM $ \ w -> w
-            { cursorPositions   = mergedMap
-            , dirtyCursorDocIds = Set.union w.dirtyCursorDocIds locallyNewerIds
+            { cursorState = w.cursorState
+                { cursorPositions   = mergedMap
+                , dirtyCursorDocIds = Set.union w.cursorState.dirtyCursorDocIds locallyNewerIds
+                }
             }
         unless (null updatedEntries) $
             io_ (env.offlineStore.putCursorPositions updatedEntries)
         stAfter <- get
         for_ (workspaceMaybe stAfter) $ \ wsAfter -> do
-            case wsAfter.activeEditor of
+            case wsAfter.editor.activeEditor of
                 Just ed
                     | any (\ p -> p.docId == ed.selectedDoc.id) updatedEntries
-                        && not (Set.member ed.selectedDoc.id wsAfter.cursorTouchedInSession)
-                        && not (Set.member ed.selectedDoc.id wsAfter.dirtyCursorDocIds)
+                        && not (Set.member ed.selectedDoc.id wsAfter.cursorState.cursorTouchedInSession)
+                        && not (Set.member ed.selectedDoc.id wsAfter.cursorState.dirtyCursorDocIds)
                         && not (isCurrentDocumentDirty stAfter)
                         && not ed.hasPendingEditorBody
-                        && isNothing wsAfter.activeSave
+                        && isNothing wsAfter.editor.activeSave
                         && not ed.canUndo
                         && not ed.canRedo ->
                         syncEditorForOpen env True
                 _ -> pure ()
-            unless (Set.null wsAfter.dirtyCursorDocIds) $
+            unless (Set.null wsAfter.cursorState.dirtyCursorDocIds) $
                 flushDirtyCursorsToServer env
 
 -- | 文書切替・離脱前に現在選択中文書の最新カーソル位置を即時確定し、ローカル保存およびサーバ同期対象へ登録する。
@@ -806,14 +836,14 @@ flushSelectedCursorPosition :: ClientEnv -> Effect () () ClientState ClientActio
 flushSelectedCursorPosition env = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | Just ed <- ws.activeEditor ->
+        SessionWorkspace mode ws | Just ed <- ws.editor.activeEditor ->
             let uid :: UserId
                 uid = authModeUserId mode
 
                 docId :: DocumentId
                 docId = ed.selectedDoc.id
 
-                (fallbackOffset, fallbackScroll) = case Map.lookup docId ws.cursorPositions of
+                (fallbackOffset, fallbackScroll) = case Map.lookup docId ws.cursorState.cursorPositions of
                     Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
                     _                             -> (ed.editorStats.selectionEnd, 0)
             in  io_ $ do
@@ -840,18 +870,20 @@ handleServerUserPreferencesLoaded env seqNo uid eRes =
         st <- get
         case st.session of
             SessionWorkspace mode ws
-                | authModeUserId mode == uid && not ws.prefsSync.prefsPushInFlight -> case eRes of
+                | authModeUserId mode == uid && not ws.account.prefsSync.prefsPushInFlight -> case eRes of
                     Right srvResp ->
-                        if ws.prefsSync.prefsLocalLoaded
+                        if ws.account.prefsSync.prefsLocalLoaded
                             then reconcileServerUserPreferences env uid srvResp
-                            else modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsPendingServerResp = Just srvResp } })
+                            else modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsPendingServerResp = Just srvResp } } })
                     Left err ->
                         modifyWorkspaceM $ \ w -> w
-                            { prefsSync = w.prefsSync
+                            { account = w.account
+                                { prefsSync = w.account.prefsSync
                                 { prefsSyncStatus =
                                     if isNetworkError err
-                                        then if w.prefsSync.prefsDirty then PrefsSyncPending else PrefsSyncIdle
+                                        then if w.account.prefsSync.prefsDirty then PrefsSyncPending else PrefsSyncIdle
                                         else PrefsSyncError (formatApiClientError env.messages err)
+                                }
                                 }
                             }
             _ -> pure ()
@@ -869,29 +901,31 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
         stBefore <- get
         case stBefore.session of
             SessionWorkspace mode wsBefore | authModeUserId mode == uid -> do
-                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsPushInFlight = False } })
+                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsPushInFlight = False } } })
                 case eRes of
                     Right srvResp -> do
                         let hasNewerLocalMutation :: Bool
-                            hasNewerLocalMutation = wsBefore.prefsSync.userPrefsMutationSeq /= sentMutSeq
+                            hasNewerLocalMutation = wsBefore.account.prefsSync.userPrefsMutationSeq /= sentMutSeq
 
                             needDeferredPull :: Bool
-                            needDeferredPull = wsBefore.prefsSync.prefsNeedPullAfterPush && not hasNewerLocalMutation
+                            needDeferredPull = wsBefore.account.prefsSync.prefsNeedPullAfterPush && not hasNewerLocalMutation
 
                             srvVer :: Int
                             srvVer = nonNegativeIntValue srvResp.version
                         modifyWorkspaceM $ \ w -> w
-                            { prefsSync = w.prefsSync
+                            { account = w.account
+                                { prefsSync = w.account.prefsSync
                                 { prefsVersion           = srvVer
                                 , prefsDirty             = hasNewerLocalMutation
                                 , prefsLastSyncedPayload = Just srvResp.preferences
                                 , prefsServerLoaded      = True
-                                , prefsNeedPullAfterPush = wsBefore.prefsSync.prefsNeedPullAfterPush && hasNewerLocalMutation
+                                , prefsNeedPullAfterPush = wsBefore.account.prefsSync.prefsNeedPullAfterPush && hasNewerLocalMutation
                                 , prefsConflictRetries   = 0
                                 , prefsSyncStatus        =
                                     if hasNewerLocalMutation
                                         then PrefsSyncPending
                                         else PrefsSyncSynced srvVer srvResp.updatedAt
+                                }
                                 }
                             }
                         stAfter <- get
@@ -903,32 +937,38 @@ handleServerUserPreferencesSaved env seqNo sentMutSeq uid eRes =
                             else when (needDeferredPull && stAfter.device.networkStatus == NetworkOnline) $
                                 triggerPreferencesPullOnly env
                     Left err
-                        | isConflictError err && wsBefore.prefsSync.prefsConflictRetries < maxPrefsConflictRetries -> do
+                        | isConflictError err && wsBefore.account.prefsSync.prefsConflictRetries < maxPrefsConflictRetries -> do
                             modifyWorkspaceM $ \ w -> w
-                                { prefsSync = w.prefsSync
+                                { account = w.account
+                                    { prefsSync = w.account.prefsSync
                                     { prefsDirty             = True
                                     , prefsNeedPullAfterPush = False
-                                    , prefsConflictRetries   = w.prefsSync.prefsConflictRetries + 1
+                                    , prefsConflictRetries   = w.account.prefsSync.prefsConflictRetries + 1
                                     , prefsSyncStatus        = PrefsSyncSyncing
+                                    }
                                     }
                                 }
                             withAuthedApi env (fmap (PrefsSyncAct . ServerUserPreferencesLoaded stBefore.device.authSessionSeq uid) . fetchUserPreferences)
                         | isNetworkError err ->
                             modifyWorkspaceM $ \ w -> w
-                                { prefsSync = w.prefsSync
+                                { account = w.account
+                                    { prefsSync = w.account.prefsSync
                                     { prefsDirty             = True
                                     , prefsNeedPullAfterPush = False
                                     , prefsConflictRetries   = 0
                                     , prefsSyncStatus        = PrefsSyncPending
                                     }
+                                    }
                                 }
                         | otherwise -> do
                             modifyWorkspaceM $ \ w -> w
-                                { prefsSync = w.prefsSync
+                                { account = w.account
+                                    { prefsSync = w.account.prefsSync
                                     { prefsDirty             = True
                                     , prefsNeedPullAfterPush = False
                                     , prefsConflictRetries   = 0
                                     , prefsSyncStatus        = PrefsSyncError (formatApiClientError env.messages err)
+                                    }
                                     }
                                 }
                             stErr <- get
@@ -948,8 +988,8 @@ handleServerCursorPositionsLoaded env seqNo uid eRes =
         case st.session of
             SessionWorkspace mode ws | authModeUserId mode == uid -> case eRes of
                 Right srvResp ->
-                    if ws.cursorPositionsLoading
-                        then modifyWorkspaceM (\ w -> w { cursorPendingServerResp = Just srvResp })
+                    if ws.cursorState.cursorPositionsLoading
+                        then modifyWorkspaceM (\ w -> w { cursorState = w.cursorState { cursorPendingServerResp = Just srvResp } })
                         else reconcileServerCursorPositions env uid srvResp
                 Left _ -> pure ()
             _ -> pure ()
@@ -966,7 +1006,7 @@ handleServerCursorPositionsSaved env seqNo uid sentSnapshot eRes =
     guardAuthResponse env seqNo eRes $ do
         stBefore <- get
         when (currentUserId stBefore == Just uid) $ do
-            modifyWorkspaceM (\ w -> w { cursorPushInFlight = False })
+            modifyWorkspaceM (\ w -> w { cursorState = w.cursorState { cursorPushInFlight = False } })
             case eRes of
                 Right _ -> do
                     modifyWorkspaceM $ \ w ->
@@ -996,18 +1036,20 @@ handleServerCursorPositionsSaved env seqNo uid sentSnapshot eRes =
                                             (dirtyAcc, stampAcc, posAcc)
 
                             (nextDirty, nextNeedsStamp, nextPositions) =
-                                foldl' reconcileOne (w.dirtyCursorDocIds, w.cursorNeedsStamp, w.cursorPositions) (Map.toList sentSnapshot)
+                                foldl' reconcileOne (w.cursorState.dirtyCursorDocIds, w.cursorState.cursorNeedsStamp, w.cursorState.cursorPositions) (Map.toList sentSnapshot)
                         in  w
+                            { cursorState = w.cursorState
                                 { dirtyCursorDocIds = nextDirty
                                 , cursorNeedsStamp  = nextNeedsStamp
                                 , cursorPositions   = nextPositions
                                 }
+                            }
                     stAfter <- get
                     for_ (workspaceMaybe stAfter) $ \ wsAfter -> do
                         let hasValidRemaining :: Bool
                             hasValidRemaining =
-                                any (\ did -> not (isLocalDocumentId did) && Map.member did wsAfter.cursorPositions)
-                                    (Set.toList wsAfter.dirtyCursorDocIds)
+                                any (\ did -> not (isLocalDocumentId did) && Map.member did wsAfter.cursorState.cursorPositions)
+                                    (Set.toList wsAfter.cursorState.dirtyCursorDocIds)
                         when hasValidRemaining (flushDirtyCursorsToServer env)
                 Left _ -> pure ()
 
@@ -1019,10 +1061,10 @@ handleTriggerSyncPreferencesNow env = do
         SessionWorkspace mode ws
             | isJust (authModeSession mode)
                 && st.device.networkStatus == NetworkOnline
-                && not ws.isLoggingOut
-                && not ws.prefsSync.prefsPushInFlight
-                && ws.prefsSync.prefsSyncStatus /= PrefsSyncSyncing -> do
-                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsConflictRetries = 0 } })
+                && not ws.ui.isLoggingOut
+                && not ws.account.prefsSync.prefsPushInFlight
+                && ws.account.prefsSync.prefsSyncStatus /= PrefsSyncSyncing -> do
+                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsConflictRetries = 0 } } })
                 triggerPreferencesAndCursorsSync env
         _ -> pure ()
 
@@ -1038,21 +1080,23 @@ handleCursorPositionTimestamped ::
 handleCursorPositionTimestamped seqNo uid docId off scr movedAt = do
     st <- get
     when (seqNo == st.device.authSessionSeq && currentUserId st == Just uid) $
-        modifyWorkspaceM $ \ w -> case Map.lookup docId w.cursorPositions of
+        modifyWorkspaceM $ \ w -> case Map.lookup docId w.cursorState.cursorPositions of
             Just curPos
                 | curPos.ownerId == uid
                     && curPos.cursorOffset == off
                     && curPos.scrollTop == scr ->
                     w
-                        { cursorPositions  = Map.insert docId DocumentCursorPosition
+                        { cursorState = w.cursorState
+                            { cursorPositions  = Map.insert docId DocumentCursorPosition
                             { ownerId      = curPos.ownerId
                             , docId        = curPos.docId
                             , cursorOffset = curPos.cursorOffset
                             , scrollTop    = curPos.scrollTop
                             , updatedAt    = max curPos.updatedAt movedAt
                             }
-                            w.cursorPositions
-                        , cursorNeedsStamp = Set.delete docId w.cursorNeedsStamp
+                            w.cursorState.cursorPositions
+                            , cursorNeedsStamp = Set.delete docId w.cursorState.cursorNeedsStamp
+                            }
                         }
             _ -> w
 
@@ -1070,27 +1114,27 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
         SessionWorkspace mode wsBefore
             | stBefore.device.authSessionSeq == seqNo && authModeUserId mode == uid -> do
                 let wasInitialBootLoad :: Bool
-                    wasInitialBootLoad = not wsBefore.prefsSync.prefsLocalLoaded
+                    wasInitialBootLoad = not wsBefore.account.prefsSync.prefsLocalLoaded
 
                     canApply :: Bool
-                    canApply = not wsBefore.prefsSync.prefsPushInFlight
+                    canApply = not wsBefore.account.prefsSync.prefsPushInFlight
 
                     mutatedDuringBoot :: Bool
                     mutatedDuringBoot =
                         canApply
                             && wasInitialBootLoad
-                            && wsBefore.prefsSync.prefsLocalLoading
-                            && wsBefore.prefsSync.prefsDirty
-                            && wsBefore.prefsSync.userPrefsMutationSeq > expectedMutSeq
+                            && wsBefore.account.prefsSync.prefsLocalLoading
+                            && wsBefore.account.prefsSync.prefsDirty
+                            && wsBefore.account.prefsSync.userPrefsMutationSeq > expectedMutSeq
 
                     shouldApplyDirect :: Bool
                     shouldApplyDirect =
                         canApply
-                            && wsBefore.prefsSync.userPrefsMutationSeq == expectedMutSeq
+                            && wsBefore.account.prefsSync.userPrefsMutationSeq == expectedMutSeq
 
                     prevDisplay :: DisplaySettings
                     prevDisplay = stBefore.device.displaySettings
-                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsLocalLoaded = True, prefsLocalLoading = False } })
+                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsLocalLoaded = True, prefsLocalLoading = False } } })
                 if mutatedDuringBoot
                     then do
                         case ePrefs of
@@ -1109,16 +1153,18 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                             Map.filterWithKey (\ did _ -> isLocalDocumentId did) loadedPrefs.writingGoals
 
                                         prevServerLoaded :: Bool
-                                        prevServerLoaded = withWorkspaceOr False (.prefsSync.prefsServerLoaded) s
+                                        prevServerLoaded = withWorkspaceOr False (.account.prefsSync.prefsServerLoaded) s
 
                                         prevUserDisplayLoadedOrEdited :: Bool
-                                        prevUserDisplayLoadedOrEdited = withWorkspaceOr False (.prefsSync.prefsUserDisplayLoadedOrEdited) s
+                                        prevUserDisplayLoadedOrEdited = withWorkspaceOr False (.account.prefsSync.prefsUserDisplayLoadedOrEdited) s
 
                                         withLocalGoals :: ClientState
                                         withLocalGoals = modifyWorkspace
                                             (\ w -> w
-                                                { writingStats = setWritingGoals (Map.union w.writingStats.writingGoals localOnlyLoadedGoals) w.writingStats
-                                                , prefsSync    = w.prefsSync { prefsLocalLoading = False }
+                                                { editor  = w.editor
+                                                    { writingStats = setWritingGoals (Map.union w.editor.writingStats.writingGoals localOnlyLoadedGoals) w.editor.writingStats
+                                                    }
+                                                , account = w.account { prefsSync = w.account.prefsSync { prefsLocalLoading = False } }
                                                 }
                                             )
                                             s
@@ -1133,18 +1179,20 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                             withLocalGoals
                                     in  modifyWorkspace
                                             (\ w -> w
-                                                { prefsSync = w.prefsSync
+                                                { account = w.account
+                                                    { prefsSync = w.account.prefsSync
                                                     { prefsServerLoaded              = prevServerLoaded
                                                     , prefsLocalBasePayload          = Just loadedPayload
                                                     , prefsUserDisplayLoadedOrEdited =
                                                         prevUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
+                                                    }
                                                     }
                                                 }
                                             )
                                             applied
                             _ ->
                                 modify $ \ s -> modifyWorkspace
-                                    (\ w -> w { prefsSync = w.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
+                                    (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } } })
                                     s
                         stMergedBoot <- get
                         io_ $ do
@@ -1154,16 +1202,16 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             syncDisplaySettingsToDomAndEditor env
                         syncEditorShortcuts env
                         for_ (workspaceWithMode stMergedBoot) $ \ (modeM, wsM) ->
-                            case wsM.prefsSync.prefsPendingServerResp of
+                            case wsM.account.prefsSync.prefsPendingServerResp of
                                 Just srvResp -> do
-                                    modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsPendingServerResp = Nothing } })
+                                    modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsPendingServerResp = Nothing } } })
                                     reconcileServerUserPreferences env uid srvResp
                                 Nothing ->
                                     when (isJust (authModeSession modeM)
                                             && stMergedBoot.device.networkStatus == NetworkOnline
-                                            && not wsM.isLoggingOut
-                                            && wsM.prefsSync.prefsServerLoaded
-                                            && not wsM.prefsSync.prefsPushInFlight) $
+                                            && not wsM.ui.isLoggingOut
+                                            && wsM.account.prefsSync.prefsServerLoaded
+                                            && not wsM.account.prefsSync.prefsPushInFlight) $
                                         pushUserPreferencesToServer env
                     else do
                         when shouldApplyDirect $ case ePrefs of
@@ -1197,43 +1245,51 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                                             nextStatus :: PrefsSyncStatus
                                             nextStatus
                                                 | loadedPrefs.prefsDirty = PrefsSyncPending
-                                                | loadedPrefs.prefsVersion > 0 = case w.prefsSync.prefsSyncStatus of
+                                                | loadedPrefs.prefsVersion > 0 = case w.account.prefsSync.prefsSyncStatus of
                                                     PrefsSyncSynced prevV prevAt | prevV == loadedPrefs.prefsVersion ->
                                                         PrefsSyncSynced prevV prevAt
                                                     _ ->
                                                         PrefsSyncSynced loadedPrefs.prefsVersion Nothing
-                                                | otherwise = case w.prefsSync.prefsSyncStatus of
+                                                | otherwise = case w.account.prefsSync.prefsSyncStatus of
                                                     PrefsSyncPending -> PrefsSyncIdle
                                                     other            -> other
                                         in  ClientState
                                                 { device  = s.device { displaySettings = nextDisplay }
                                                 , session = SessionWorkspace m w
-                                                    { extRuntime = w.extRuntime
+                                                    { organize = w.organize
+                                                        { savedSearch = setSavedSearches (sanitizeSavedSearches loadedPrefs.savedSearches) w.organize.savedSearch
+                                                        }
+                                                    , editor   = w.editor
+                                                        { writingStats = w.editor.writingStats
+                                                        { writingGoals = sanitizedGoals
+                                                        , goalInput    =
+                                                            if isStatsPopoverOpen s
+                                                                then w.editor.writingStats.goalInput
+                                                                else maybe "" (Txt.pack . show) (selectedDocId s >>= (`Map.lookup` sanitizedGoals))
+                                                        }
+                                                        }
+                                                    , tools    = w.tools
+                                                        { extRuntime      = w.tools.extRuntime
                                                         { enabledExtensions   = Set.intersection loadedPrefs.enabledIds allCatalogIds
                                                         , pinnedQuickCommands = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
                                                         , saveHookCommands    = sanitizeSaveHookCommands (knownSaveHookCommandKeys s) loadedPrefs.saveHookCommands
                                                         , extensionParams     = sanitizedParams
                                                         }
-                                                    , customShortcuts = sanitizedShortcuts
-                                                    , macroStore      = sanitizeMacroStore loadedPrefs.keyboardMacros
-                                                    , writingStats    = w.writingStats
-                                                        { writingGoals = sanitizedGoals
-                                                        , goalInput    =
-                                                            if isStatsPopoverOpen s
-                                                                then w.writingStats.goalInput
-                                                                else maybe "" (Txt.pack . show) (selectedDocId s >>= (`Map.lookup` sanitizedGoals))
+                                                        , customShortcuts = sanitizedShortcuts
+                                                        , macroStore      = sanitizeMacroStore loadedPrefs.keyboardMacros
+                                                        , shortcutEditor  = w.tools.shortcutEditor { pendingConflict = Nothing }
                                                         }
-                                                    , savedSearch     = setSavedSearches (sanitizeSavedSearches loadedPrefs.savedSearches) w.savedSearch
-                                                    , prefsSync       = w.prefsSync
+                                                    , account  = w.account
+                                                        { prefsSync = w.account.prefsSync
                                                         { prefsVersion                   = loadedPrefs.prefsVersion
                                                         , prefsDirty                     = loadedPrefs.prefsDirty
                                                         , prefsLastSyncedPayload         = loadedPrefs.lastSyncedPayload
                                                         , prefsLocalBasePayload          = Just loadedPayload
                                                         , prefsUserDisplayLoadedOrEdited =
-                                                            w.prefsSync.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
+                                                            w.account.prefsSync.prefsUserDisplayLoadedOrEdited || isJust loadedPrefs.syncedDisplay
                                                         , prefsSyncStatus                = nextStatus
                                                         }
-                                                    , shortcutEditor  = w.shortcutEditor { pendingConflict = Nothing }
+                                                        }
                                                     }
                                                 }
                                     _ -> s
@@ -1244,19 +1300,19 @@ handleUserExtensionPrefsLoaded env seqNo expectedMutSeq uid ePrefs = do
                             Right Nothing -> do
                                 when wasInitialBootLoad $
                                     modify $ \ s -> modifyWorkspace
-                                        (\ w -> w { prefsSync = w.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
+                                        (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } } })
                                         s
                                 syncEditorShortcuts env
                             Left _ -> do
                                 when wasInitialBootLoad $
                                     modify $ \ s -> modifyWorkspace
-                                        (\ w -> w { prefsSync = w.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } })
+                                        (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsLocalBasePayload = Just (defaultSessionBaselinePayload s) } } })
                                         s
                                 syncEditorShortcuts env
                         when canApply $ do
                             stAfterLocal <- get
-                            for_ (workspaceMaybe stAfterLocal >>= (.prefsSync.prefsPendingServerResp)) $ \ srvResp -> do
-                                modifyWorkspaceM (\ w -> w { prefsSync = w.prefsSync { prefsPendingServerResp = Nothing } })
+                            for_ (workspaceMaybe stAfterLocal >>= (.account.prefsSync.prefsPendingServerResp)) $ \ srvResp -> do
+                                modifyWorkspaceM (\ w -> w { account = w.account { prefsSync = w.account.prefsSync { prefsPendingServerResp = Nothing } } })
                                 reconcileServerUserPreferences env uid srvResp
         _ -> pure ()
 
@@ -1274,9 +1330,9 @@ handleCachedTemplatesLoaded env authSeq uid eTemplates = do
         SessionWorkspace mode wsBefore
             | stBefore.device.authSessionSeq == authSeq && authModeUserId mode == uid -> case eTemplates of
                 Right loadedTpls ->
-                    if wsBefore.templateModal.serverLoaded
-                        then when (wsBefore.templates /= loadedTpls) (persistCachedTemplates env)
-                        else modifyWorkspaceM (\ w -> w { templates = loadedTpls })
+                    if wsBefore.tools.templateModal.serverLoaded
+                        then when (wsBefore.tools.templates /= loadedTpls) (persistCachedTemplates env)
+                        else modifyWorkspaceM (\ w -> w { tools = w.tools { templates = loadedTpls } })
                 Left _ -> pure ()
         _ -> pure ()
 
@@ -1294,22 +1350,24 @@ handleRecentDocIdsLoaded env authSeq uid eRecent = do
         SessionWorkspace mode wsBefore
             | stBefore.device.authSessionSeq == authSeq
                 && authModeUserId mode == uid
-                && not wsBefore.quickPalette.localRecentLoaded -> case eRecent of
+                && not wsBefore.tools.quickPalette.localRecentLoaded -> case eRecent of
                 Right loadedIds -> do
                     let merged :: [DocumentId]
-                        merged = sanitizeRecentDocIds (wsBefore.quickPalette.recentDocIds <> loadedIds)
+                        merged = sanitizeRecentDocIds (wsBefore.tools.quickPalette.recentDocIds <> loadedIds)
                     modifyWorkspaceM $ \ w -> w
-                        { quickPalette = w.quickPalette
+                        { tools = w.tools
+                            { quickPalette = w.tools.quickPalette
                             { recentDocIds      = merged
                             , localRecentLoaded = True
+                            }
                             }
                         }
                     when (merged /= loadedIds) (persistLocalRecentDocIds env)
                 Left _ -> do
                     modifyWorkspaceM $ \ w -> w
-                        { quickPalette = w.quickPalette { localRecentLoaded = True }
+                        { tools = w.tools { quickPalette = w.tools.quickPalette { localRecentLoaded = True } }
                         }
-                    unless (null wsBefore.quickPalette.recentDocIds) (persistLocalRecentDocIds env)
+                    unless (null wsBefore.tools.quickPalette.recentDocIds) (persistLocalRecentDocIds env)
         _ -> pure ()
 
 -- | ユーザー設定・テンプレートキャッシュ・最近開いた文書・カーソル位置の同期サブアクションを処理する。

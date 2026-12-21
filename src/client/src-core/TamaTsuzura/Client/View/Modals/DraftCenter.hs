@@ -39,6 +39,10 @@ import           TamaTsuzura.Client.State
     ( ClientState(..)
     , DeviceState(..)
     , DraftCenterState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsSyncState(..)
     , WorkspaceState(..)
     , conflictMergeMaybe
     , currentAuthSession
@@ -71,13 +75,13 @@ viewDraftCenterModal msgs state ws =
         storedItems = collectDraftCenterStoredDrafts state
 
         orphans :: [StoredDraft]
-        orphans = Map.elems ws.orphanedDrafts
+        orphans = Map.elems ws.drafts.orphanedDrafts
 
         pendingItems :: [PendingSyncSave]
-        pendingItems = Map.elems ws.pendingSaves
+        pendingItems = Map.elems ws.sync.pendingSaves
 
         conflicts :: [SyncConflict]
-        conflicts = Map.elems ws.syncConflicts
+        conflicts = Map.elems ws.sync.syncConflicts
 
         totalCount :: Int
         totalCount = countDraftCenterItems state
@@ -86,10 +90,10 @@ viewDraftCenterModal msgs state ws =
         isOffline = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         isSaving :: Bool
-        isSaving = isJust ws.activeSave
+        isSaving = isJust ws.editor.activeSave
 
         isDocCreateBusy :: Bool
-        isDocCreateBusy = ws.isCreatingDocument || ws.isImportingDocument
+        isDocCreateBusy = ws.list.isCreatingDocument || ws.list.isImportingDocument
 
         renderStat :: Text -> Int -> Text -> View () () ClientState ClientAction
         renderStat lbl cnt cls =
@@ -233,7 +237,7 @@ viewDraftCenterModal msgs state ws =
 
         discardAllControls :: View () () ClientState ClientAction
         discardAllControls
-            | ws.draftCenter.confirmDiscardAllDrafts =
+            | ws.drafts.draftCenter.confirmDiscardAllDrafts =
                 H.div_ [ HP.class_ "tt-draft-center-section-actions" ]
                     [ H.button_
                         ( [ HP.type_ "button"
@@ -296,7 +300,7 @@ viewDraftCenterModal msgs state ws =
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-draft-center-sync-btn"
                                       , HE.onClick (DraftCenterMergeAct DraftCenterSyncNow)
-                                      ] <> disabledAttr (isOffline || isSaving || isJust ws.syncingDocId)
+                                      ] <> disabledAttr (isOffline || isSaving || isJust ws.sync.syncingDocId)
                                     )
                                     [ text (ms dUi.draftCenterActionSyncAll) ]
                                 ]

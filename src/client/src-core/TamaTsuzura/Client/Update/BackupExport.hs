@@ -256,6 +256,15 @@ import           TamaTsuzura.Client.State
     ( NoticePersistence(..)
     , ClientEnv(..)
     , DeviceState(..)
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
+    , WsEditorState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , authModeSession
@@ -350,36 +359,36 @@ import           TamaTsuzura.Client.Update.Nav
 handleToggleBackupIncludeTrashed :: Effect () () ClientState ClientAction
 handleToggleBackupIncludeTrashed =
     modifyWorkspaceM $ \ w ->
-        if w.bulkExport.isBulkExporting || w.backupZip.isZipExporting || w.backupZip.isRestoring
+        if w.transfer.bulkExport.isBulkExporting || w.transfer.backupZip.isZipExporting || w.transfer.backupZip.isRestoring
             then w
-            else w { backupZip = w.backupZip { backupIncludeTrashed = not w.backupZip.backupIncludeTrashed } }
+            else w { transfer = w.transfer { backupZip = w.transfer.backupZip { backupIncludeTrashed = not w.transfer.backupZip.backupIncludeTrashed } } }
 
 -- | 'ToggleBackupIncludeRevisions' アクションを処理する: JSON バックアップへリビジョン履歴を含めるかを切り替える (M68 Phase 2)
 handleToggleBackupIncludeRevisions :: Effect () () ClientState ClientAction
 handleToggleBackupIncludeRevisions =
     modifyWorkspaceM $ \ w ->
-        if w.bulkExport.isBulkExporting || w.backupZip.isZipExporting || w.backupZip.isRestoring
+        if w.transfer.bulkExport.isBulkExporting || w.transfer.backupZip.isZipExporting || w.transfer.backupZip.isRestoring
             then w
-            else w { backupZip = w.backupZip { backupIncludeRevisions = not w.backupZip.backupIncludeRevisions } }
+            else w { transfer = w.transfer { backupZip = w.transfer.backupZip { backupIncludeRevisions = not w.transfer.backupZip.backupIncludeRevisions } } }
 
 -- | 'RequestBulkExport' アクションを処理する: 稼働中文書（またはオプションによりゴミ箱・リビジョン履歴含む）を JSON バックアップとして一括エクスポートする
 handleRequestBulkExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestBulkExport env = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | not (hasActiveBatchJob st) && not ws.isLoggingOut -> do
+        SessionWorkspace mode ws | not (hasActiveBatchJob st) && not ws.ui.isLoggingOut -> do
             let incTrashed :: Bool
-                incTrashed = ws.backupZip.backupIncludeTrashed
+                incTrashed = ws.transfer.backupZip.backupIncludeTrashed
 
                 seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
 
                 nextExportSeq :: ReqSeq BulkExportTag
-                nextExportSeq = nextReqSeq ws.bulkExport.bulkExportSeq
+                nextExportSeq = nextReqSeq ws.transfer.bulkExport.bulkExportSeq
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline -> do
                     let incRevs :: Bool
-                        incRevs = ws.backupZip.backupIncludeRevisions
+                        incRevs = ws.transfer.backupZip.backupIncludeRevisions
 
                         firstQuery :: DocumentListQuery
                         firstQuery = defaultDocumentListQuery
@@ -398,14 +407,16 @@ handleRequestBulkExport env = do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing, statusNotice = Nothing }
                         , w
-                            { bulkExport = w.bulkExport
+                            { transfer = w.transfer
+                                { bulkExport     = w.transfer.bulkExport
                                 { isBulkExporting           = True
                                 , bulkExportSeq             = nextExportSeq
                                 , bulkExportProgress        = Just (0, 0)
                                 , bulkExportOptions         = (incTrashed, incRevs)
                                 , bulkBatchFetchUnsupported = False
                                 }
-                            , activeBatchJob = Just (JobBulkExportOnline initJob)
+                                , activeBatchJob = Just (JobBulkExportOnline initJob)
+                                }
                             }
                         )
                     withAuthedApi env (\ api -> BackupZipAct . BulkExportPageLoaded seqNo nextExportSeq <$> listDocuments api firstQuery)
@@ -423,14 +434,16 @@ handleRequestBulkExport env = do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing, statusNotice = Nothing }
                         , w
-                            { bulkExport = w.bulkExport
+                            { transfer = w.transfer
+                                { bulkExport     = w.transfer.bulkExport
                                 { isBulkExporting           = True
                                 , bulkExportSeq             = nextExportSeq
                                 , bulkExportProgress        = Just (0, 0)
                                 , bulkExportOptions         = (incTrashed, False)
                                 , bulkBatchFetchUnsupported = False
                                 }
-                            , activeBatchJob = Just (JobBulkExportOffline initJob)
+                                , activeBatchJob = Just (JobBulkExportOffline initJob)
+                                }
                             }
                         )
                     io (BackupZipAct . OfflineBulkExportLoaded seqNo nextExportSeq <$> env.offlineStore.listCachedDocumentSummaries uid)
@@ -447,10 +460,10 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobBulkExportOffline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.befJobSeq == exportSeq
             , BulkOfflineLoadingSummaries <- job.befStage ->
                 let uid :: UserId
@@ -459,12 +472,12 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                         Left err ->
                             io (pure (BackupZipAct (BulkExportFinished seqNo (Right (Left err)))))
                         Right summaries -> do
-                            let (incTrashed, _) = ws.bulkExport.bulkExportOptions
+                            let (incTrashed, _) = ws.transfer.bulkExport.bulkExportOptions
 
                                 memActiveIds :: Set DocumentId
                                 memActiveIds = Set.fromList
                                     [ cd.document.id
-                                    | cd <- lruElems ws.cachedDocLru
+                                    | cd <- lruElems ws.cache.cachedDocLru
                                     , cd.ownerId == uid
                                     , incTrashed || not (isTrashed cd.document)
                                     ]
@@ -486,7 +499,7 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                                 localOnlyPending :: [PendingSyncSave]
                                 localOnlyPending =
                                     [ ps
-                                    | ps <- Map.elems ws.pendingSaves
+                                    | ps <- Map.elems ws.sync.pendingSaves
                                     , ps.ownerId == uid
                                     , not (Set.member ps.docId cachedIdSet)
                                     ]
@@ -502,8 +515,10 @@ handleOfflineBulkExportLoaded env seqNo exportSeq eStored = do
                                             , befStage      = BulkOfflineStartingStream cachedIds localOnlyPending
                                             }
                                     modifyWorkspaceM $ \ w -> w
-                                        { bulkExport     = w.bulkExport { bulkExportProgress = Just (0, totalCnt) }
-                                        , activeBatchJob = Just (JobBulkExportOffline nextJob)
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport { bulkExportProgress = Just (0, totalCnt) }
+                                            , activeBatchJob = Just (JobBulkExportOffline nextJob)
+                                            }
                                         }
                                     io $ do
                                         now <- env.getCurrentUtcTime
@@ -522,10 +537,10 @@ handleOfflineBulkExportStreamStarted env seqNo exportSeq eHandle = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobBulkExportOffline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.befJobSeq == exportSeq
             , BulkOfflineStartingStream cachedIds localOnlyPending <- job.befStage ->
                 case eHandle of
@@ -540,7 +555,7 @@ handleOfflineBulkExportStreamStarted env seqNo exportSeq eHandle = do
                                 { befDoneCount  = 0
                                 , befTotalCount = totalCnt
                                 }
-                        modifyWorkspaceM (\ w -> w { bulkExport = w.bulkExport { bulkExportHandle = Just handle } })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { bulkExport = w.transfer.bulkExport { bulkExportHandle = Just handle } } })
                         stepOfflineBulkExport env seqNo nextJob handle cachedIds localOnlyPending
         _ -> case eHandle of
             Right h -> io_ (env.fileTransfer.abortBulkExport h)
@@ -557,19 +572,19 @@ handleOfflineBulkExportDocLoaded env seqNo exportSeq eCached = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobBulkExportOffline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.befJobSeq == exportSeq
             , BulkOfflineStreaming handle (Just targetId) rest localOnlyPending <- job.befStage ->
                 case eCached of
                     Left err -> do
                         io_ (env.fileTransfer.abortBulkExport handle)
                         io (pure (BackupZipAct (BulkExportFinished seqNo (Right (Left err)))))
-                    Right (Just cd) | cd.ownerId == authModeUserId mode && (fst ws.bulkExport.bulkExportOptions || not (isTrashed cd.document)) -> do
+                    Right (Just cd) | cd.ownerId == authModeUserId mode && (fst ws.transfer.bulkExport.bulkExportOptions || not (isTrashed cd.document)) -> do
                         let effectiveDoc :: Document
-                            effectiveDoc = case findOwnedPendingSave cd.ownerId targetId ws.pendingSaves of
+                            effectiveDoc = case findOwnedPendingSave cd.ownerId targetId ws.sync.pendingSaves of
                                 Just ps -> overlayPendingSaveOnDocument ps cd.document
                                 Nothing -> cd.document
 
@@ -578,7 +593,7 @@ handleOfflineBulkExportDocLoaded env seqNo exportSeq eCached = do
                                 { befDoneCount = job.befDoneCount + 1
                                 , befStage     = BulkOfflineStreaming handle Nothing rest localOnlyPending
                                 }
-                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOffline nextJob) })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOffline nextJob) } })
                         io (BackupZipAct . OfflineBulkExportDocAppended seqNo exportSeq <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
                     Right _ ->
                         -- 削除済みまたはキャッシュ消失済みの場合は総件数から除外して次へ進む
@@ -596,10 +611,10 @@ handleOfflineBulkExportDocAppended env seqNo exportSeq eAppend = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobBulkExportOffline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.befJobSeq == exportSeq
             , BulkOfflineStreaming handle _ rest localOnlyPending <- job.befStage ->
                 case eAppend of
@@ -614,25 +629,27 @@ handleOfflineBulkExportDocAppended env seqNo exportSeq eAppend = do
 handleCancelBulkExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelBulkExport env =
     withWorkspaceM $ \ ws ->
-        when ws.bulkExport.isBulkExporting $ do
+        when ws.transfer.bulkExport.isBulkExporting $ do
             modify $ \ s -> setAutoDismissNotice env.messages.noticeBulkExportCancelled
                 $ modifyWorkspace
                     (\ w -> w
-                        { bulkExport = w.bulkExport
+                        { transfer = w.transfer
+                            { bulkExport     = w.transfer.bulkExport
                             { isBulkExporting    = False
-                            , bulkExportSeq      = nextReqSeq w.bulkExport.bulkExportSeq
+                            , bulkExportSeq      = nextReqSeq w.transfer.bulkExport.bulkExportSeq
                             , bulkExportProgress = Nothing
                             , bulkExportHandle   = Nothing
                             , bulkExportOptions  = (False, False)
                             }
-                        , activeBatchJob = case w.activeBatchJob of
+                            , activeBatchJob = case w.transfer.activeBatchJob of
                             Just JobBulkExportOnline{}  -> Nothing
                             Just JobBulkExportOffline{} -> Nothing
                             other                       -> other
+                            }
                         }
                     )
                     s
-            maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) ws.bulkExport.bulkExportHandle
+            maybe (pure ()) (io_ . env.fileTransfer.abortBulkExport) ws.transfer.bulkExport.bulkExportHandle
 
 -- | 'BulkExportStreamStarted' アクションを処理する: ストリーミング一括エクスポート開始結果 (認証世代, 出力世代, ハンドル結果)
 handleBulkExportStreamStarted ::
@@ -645,10 +662,10 @@ handleBulkExportStreamStarted env seqNo exportSeq eHandle = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobBulkExportOnline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOnline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.beoJobSeq == exportSeq
             , BulkOnlineStartingStream deduped localOnlyPending <- job.beoStage ->
                 case eHandle of
@@ -663,7 +680,7 @@ handleBulkExportStreamStarted env seqNo exportSeq eHandle = do
                                 { beoDoneCount  = 0
                                 , beoTotalCount = totalCnt
                                 }
-                        modifyWorkspaceM (\ w -> w { bulkExport = w.bulkExport { bulkExportHandle = Just handle } })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { bulkExport = w.transfer.bulkExport { bulkExportHandle = Just handle } } })
                         stepBulkExportBodyFetch env seqNo nextJob handle deduped localOnlyPending
         _ -> case eHandle of
             Right h -> io_ (env.fileTransfer.abortBulkExport h)
@@ -679,10 +696,10 @@ handleBulkExportPageLoaded ::
 handleBulkExportPageLoaded env seqNo exportSeq ePage =
     guardAuthResponse env seqNo ePage $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobBulkExportOnline job)
-                    | ws.bulkExport.isBulkExporting
-                    , ws.bulkExport.bulkExportSeq == exportSeq
+                    | ws.transfer.bulkExport.isBulkExporting
+                    , ws.transfer.bulkExport.bulkExportSeq == exportSeq
                     , job.beoJobSeq == exportSeq
                     , BulkOnlineCollecting accSummaries <- job.beoStage ->
                         case ePage of
@@ -690,20 +707,22 @@ handleBulkExportPageLoaded env seqNo exportSeq ePage =
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                                     , w
-                                        { bulkExport = w.bulkExport
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport
                                             { isBulkExporting    = False
                                             , bulkExportProgress = Nothing
                                             , bulkExportHandle   = Nothing
                                             , bulkExportOptions  = (False, False)
                                             }
-                                        , activeBatchJob = Nothing
+                                            , activeBatchJob = Nothing
+                                            }
                                         }
                                     )
                             Right page ->
                                 let merged :: [DocumentSummary]
                                     merged = accSummaries <> page.documents
 
-                                    (incTrashed, _) = ws.bulkExport.bulkExportOptions
+                                    (incTrashed, _) = ws.transfer.bulkExport.bulkExportOptions
                                 in  case page.nextCursor of
                                         Just nextCur | not (null page.documents) -> do
                                             let nextQuery :: DocumentListQuery
@@ -713,7 +732,7 @@ handleBulkExportPageLoaded env seqNo exportSeq ePage =
                                                     , offset = defaultListOffsetValue
                                                     , cursor = Just nextCur
                                                     }
-                                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineCollecting merged }) })
+                                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineCollecting merged }) } })
                                             withAuthedApi env (\ api -> BackupZipAct . BulkExportPageLoaded seqNo exportSeq <$> listDocuments api nextQuery)
                                         _ -> startBulkExportBodyFetch env seqNo job merged
                 _ -> pure ()
@@ -728,10 +747,10 @@ handleBulkExportDocLoaded ::
 handleBulkExportDocLoaded env seqNo exportSeq eDoc =
     guardAuthResponse env seqNo eDoc $
         withWorkspaceWithModeM $ \ mode ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobBulkExportOnline job)
-                    | ws.bulkExport.isBulkExporting
-                    , ws.bulkExport.bulkExportSeq == exportSeq
+                    | ws.transfer.bulkExport.isBulkExporting
+                    , ws.transfer.bulkExport.bulkExportSeq == exportSeq
                     , job.beoJobSeq == exportSeq
                     , BulkOnlineStreaming handle remaining localOnlyPending <- job.beoStage ->
                         case eDoc of
@@ -739,13 +758,15 @@ handleBulkExportDocLoaded env seqNo exportSeq eDoc =
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                                     , w
-                                        { bulkExport = w.bulkExport
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport
                                             { isBulkExporting    = False
                                             , bulkExportProgress = Nothing
                                             , bulkExportHandle   = Nothing
                                             , bulkExportOptions  = (False, False)
                                             }
-                                        , activeBatchJob = Nothing
+                                            , activeBatchJob = Nothing
+                                            }
                                         }
                                     )
                                 io_ (env.fileTransfer.abortBulkExport handle)
@@ -754,7 +775,7 @@ handleBulkExportDocLoaded env seqNo exportSeq eDoc =
                                     uid = authModeUserId mode
 
                                     effectiveDoc :: Document
-                                    effectiveDoc = case findOwnedPendingSave uid doc.id ws.pendingSaves of
+                                    effectiveDoc = case findOwnedPendingSave uid doc.id ws.sync.pendingSaves of
                                         Just ps -> overlayPendingSaveOnDocument ps doc
                                         Nothing -> doc
                                 appendOrFetchBulkExportRevisions env seqNo job handle remaining localOnlyPending effectiveDoc
@@ -772,10 +793,10 @@ handleBulkExportBatchLoaded ::
 handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
     guardAuthResponse env seqNo eBatch $
         withWorkspaceWithModeM $ \ mode ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobBulkExportOnline job)
-                    | ws.bulkExport.isBulkExporting
-                    , ws.bulkExport.bulkExportSeq == exportSeq
+                    | ws.transfer.bulkExport.isBulkExporting
+                    , ws.transfer.bulkExport.bulkExportSeq == exportSeq
                     , job.beoJobSeq == exportSeq
                     , BulkOnlineBatchFetching handle batchTargets afterBatch localOnlyPending <- job.beoStage ->
                         case eBatch of
@@ -783,10 +804,12 @@ handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
                                 | isBatchFetchNotFoundError apiErr
                                 , firstSum : restTargets <- batchTargets -> do
                                     modifyWorkspaceM $ \ w -> w
-                                        { bulkExport = w.bulkExport
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport
                                             { bulkBatchFetchUnsupported = True
                                             }
-                                        , activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle (restTargets <> afterBatch) localOnlyPending })
+                                            , activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle (restTargets <> afterBatch) localOnlyPending })
+                                            }
                                         }
                                     withAuthedApi env $ \ api ->
                                         BackupZipAct . BulkExportDocLoaded seqNo exportSeq
@@ -795,13 +818,15 @@ handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
                                     modifyWorkspaceWithDeviceM $ \ d w ->
                                         ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                                         , w
-                                            { bulkExport = w.bulkExport
+                                            { transfer = w.transfer
+                                                { bulkExport     = w.transfer.bulkExport
                                                 { isBulkExporting    = False
                                                 , bulkExportProgress = Nothing
                                                 , bulkExportHandle   = Nothing
                                                 , bulkExportOptions  = (False, False)
                                                 }
-                                            , activeBatchJob = Nothing
+                                                , activeBatchJob = Nothing
+                                                }
                                             }
                                         )
                                     io_ (env.fileTransfer.abortBulkExport handle)
@@ -820,7 +845,7 @@ handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
                                 case (batchRes.documents, truncatedSummaries) of
                                     ([], firstTrunc : restTrunc) -> do
                                         -- 万一サーバ側で 0 件返却＋切り詰めが発生しても単一取得へフォールバックして進捗を保証する
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle (restTrunc <> afterBatch) localOnlyPending }) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle (restTrunc <> afterBatch) localOnlyPending }) } })
                                         withAuthedApi env $ \ api ->
                                             BackupZipAct . BulkExportDocLoaded seqNo exportSeq
                                                 <$> getDocument api firstTrunc.id
@@ -829,7 +854,7 @@ handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
                                             uidMay = Just (authModeUserId mode)
 
                                             effectiveDocs :: [Document]
-                                            effectiveDocs = map (overlayOwnedPending uidMay ws.pendingSaves) batchRes.documents
+                                            effectiveDocs = map (overlayOwnedPending uidMay ws.sync.pendingSaves) batchRes.documents
 
                                             nextDoneCnt :: Int
                                             nextDoneCnt = job.beoDoneCount + length effectiveDocs
@@ -846,7 +871,7 @@ handleBulkExportBatchLoaded env seqNo exportSeq eBatch =
                                                 , beoTotalCount = nextTotalCnt
                                                 , beoStage      = BulkOnlineStreaming handle nextRemaining localOnlyPending
                                                 }
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
                                         io $ do
                                             eAppended <- appendBatchDocs handle effectiveDocs
                                             pure (BackupZipAct (BulkExportDocAppended seqNo exportSeq eAppended))
@@ -870,10 +895,10 @@ handleBulkExportDocRevisionsLoaded ::
 handleBulkExportDocRevisionsLoaded env seqNo exportSeq eRevPage =
     guardAuthResponse env seqNo eRevPage $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobBulkExportOnline job)
-                    | ws.bulkExport.isBulkExporting
-                    , ws.bulkExport.bulkExportSeq == exportSeq
+                    | ws.transfer.bulkExport.isBulkExporting
+                    , ws.transfer.bulkExport.bulkExportSeq == exportSeq
                     , job.beoJobSeq == exportSeq
                     , BulkOnlineLoadingRevs handle effectiveDoc remaining localOnlyPending accRevs <- job.beoStage ->
                         case eRevPage of
@@ -881,13 +906,15 @@ handleBulkExportDocRevisionsLoaded env seqNo exportSeq eRevPage =
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                                     , w
-                                        { bulkExport = w.bulkExport
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport
                                             { isBulkExporting    = False
                                             , bulkExportProgress = Nothing
                                             , bulkExportHandle   = Nothing
                                             , bulkExportOptions  = (False, False)
                                             }
-                                        , activeBatchJob = Nothing
+                                            , activeBatchJob = Nothing
+                                            }
                                         }
                                     )
                                 io_ (env.fileTransfer.abortBulkExport handle)
@@ -901,7 +928,7 @@ handleBulkExportDocRevisionsLoaded env seqNo exportSeq eRevPage =
                                         Just nextCur
                                             | not (null page.revisions) && remCap > 0
                                             , Right lim <- mkListLimit (min 100 remCap) -> do
-                                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineLoadingRevs handle effectiveDoc remaining localOnlyPending merged }) })
+                                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineLoadingRevs handle effectiveDoc remaining localOnlyPending merged }) } })
                                                 withAuthedApi env $ \ api ->
                                                     BackupZipAct . BulkExportDocRevisionsLoaded seqNo exportSeq
                                                         <$> listDocumentRevisionsFiltered api effectiveDoc.id False Nothing (Just lim) Nothing (Just nextCur)
@@ -921,10 +948,10 @@ handleBulkExportDocRevisionDetailLoaded ::
 handleBulkExportDocRevisionDetailLoaded env seqNo exportSeq eDetail =
     guardAuthResponse env seqNo eDetail $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobBulkExportOnline job)
-                    | ws.bulkExport.isBulkExporting
-                    , ws.bulkExport.bulkExportSeq == exportSeq
+                    | ws.transfer.bulkExport.isBulkExporting
+                    , ws.transfer.bulkExport.bulkExportSeq == exportSeq
                     , job.beoJobSeq == exportSeq
                     , BulkOnlineLoadingRevDetails handle effectiveDoc remaining localOnlyPending accDetails restRevNums <- job.beoStage ->
                         case eDetail of
@@ -932,13 +959,15 @@ handleBulkExportDocRevisionDetailLoaded env seqNo exportSeq eDetail =
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                                     , w
-                                        { bulkExport = w.bulkExport
+                                        { transfer = w.transfer
+                                            { bulkExport     = w.transfer.bulkExport
                                             { isBulkExporting    = False
                                             , bulkExportProgress = Nothing
                                             , bulkExportHandle   = Nothing
                                             , bulkExportOptions  = (False, False)
                                             }
-                                        , activeBatchJob = Nothing
+                                            , activeBatchJob = Nothing
+                                            }
                                         }
                                     )
                                 io_ (env.fileTransfer.abortBulkExport handle)
@@ -957,10 +986,10 @@ handleBulkExportDocAppended env seqNo exportSeq eAppend = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobBulkExportOnline job) <- ws.activeBatchJob
+            | Just (JobBulkExportOnline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.bulkExport.isBulkExporting
-            , ws.bulkExport.bulkExportSeq == exportSeq
+            , ws.transfer.bulkExport.isBulkExporting
+            , ws.transfer.bulkExport.bulkExportSeq == exportSeq
             , job.beoJobSeq == exportSeq
             , BulkOnlineStreaming handle remaining localOnlyPending <- job.beoStage ->
                 case eAppend of
@@ -980,21 +1009,23 @@ handleBulkExportFinished ::
 handleBulkExportFinished env seqNo eResult =
     guardProfileAuthResponse env seqNo eResult $
         withWorkspaceM $ \ ws ->
-            when ws.bulkExport.isBulkExporting $
+            when ws.transfer.bulkExport.isBulkExporting $
                 modify $ \ s ->
                     let base :: ClientState
                         base = modifyWorkspace
                             (\ w -> w
-                                { bulkExport = w.bulkExport
+                                { transfer = w.transfer
+                                    { bulkExport     = w.transfer.bulkExport
                                     { isBulkExporting    = False
                                     , bulkExportProgress = Nothing
                                     , bulkExportHandle   = Nothing
                                     , bulkExportOptions  = (False, False)
                                     }
-                                , activeBatchJob = case w.activeBatchJob of
+                                    , activeBatchJob = case w.transfer.activeBatchJob of
                                     Just JobBulkExportOnline{}  -> Nothing
                                     Just JobBulkExportOffline{} -> Nothing
                                     other                       -> other
+                                    }
                                 }
                             )
                             s
@@ -1020,27 +1051,33 @@ handleOpenBackupZipModal env = do
     for_ (workspaceWithMode st) $ \ (mode, ws) -> do
         let isOtherImportBusy :: Bool
             isOtherImportBusy =
-                ws.isImportingDocument
-                    || ws.isCreatingDocument
-                    || isJust ws.duplicatingDocId
-                    || ws.bulkOrganize.isMutating
-                    || ws.bulkTrash.isBulkTrashMutating
-        when (not ws.isLoggingOut && not (authModeIsSwrPending mode) && not isOtherImportBusy && (not (hasBlockingModalOpen st) || isBackupModalOpen st)) $ do
+                ws.list.isImportingDocument
+                    || ws.list.isCreatingDocument
+                    || isJust ws.organize.duplicatingDocId
+                    || ws.organize.bulkOrganize.isMutating
+                    || ws.transfer.bulkTrash.isBulkTrashMutating
+        when (not ws.ui.isLoggingOut && not (authModeIsSwrPending mode) && not isOtherImportBusy && (not (hasBlockingModalOpen st) || isBackupModalOpen st)) $ do
             let shouldRefreshExisting :: Bool
                 shouldRefreshExisting =
                     not (isBackupModalOpen st)
-                        && (isJust ws.backupZip.parsedBundle || isJust ws.backupZip.parsedZipArchive)
-                        && not ws.backupZip.isRestoring
-                        && not ws.backupZip.isLoadingExisting
+                        && (isJust ws.transfer.backupZip.parsedBundle || isJust ws.transfer.backupZip.parsedZipArchive)
+                        && not ws.transfer.backupZip.isRestoring
+                        && not ws.transfer.backupZip.isLoadingExisting
             modifyWorkspaceM $ \ w -> w
-                { activeModal  = Just ModalBackupZip
-                , backupZip    = w.backupZip
-                    { zipExportError = Nothing
+                { ui       = w.ui
+                    { activeModal = Just ModalBackupZip
+                    , activeMenu  = case w.ui.activeMenu of Just MenuWritingStats -> Just MenuWritingStats; _ -> Nothing
                     }
-                , quickPalette = w.quickPalette
+                , tools    = w.tools
+                    { quickPalette = w.tools.quickPalette
                     { commandPaletteQuery = ""
                     }
-                , activeMenu   = case w.activeMenu of Just MenuWritingStats -> Just MenuWritingStats; _ -> Nothing
+                    }
+                , transfer = w.transfer
+                    { backupZip = w.transfer.backupZip
+                    { zipExportError = Nothing
+                    }
+                    }
                 }
             ensureFullOfflineStoreLoaded env
             if shouldRefreshExisting
@@ -1051,37 +1088,37 @@ handleOpenBackupZipModal env = do
 handleCloseBackupZipModal :: Effect () () ClientState ClientAction
 handleCloseBackupZipModal =
     withWorkspaceM $ \ ws ->
-        when (not ws.backupZip.isZipExporting && not ws.backupZip.isRestoring && not ws.bulkExport.isBulkExporting) $
+        when (not ws.transfer.backupZip.isZipExporting && not ws.transfer.backupZip.isRestoring && not ws.transfer.bulkExport.isBulkExporting) $
             modify (closeModalIf (== ModalBackupZip))
 
 -- | 'SetZipExportScope' アクションを処理する: ZIP 一括出力の対象範囲を切り替える (稼働中全文書 / 現在絞込条件)
 handleSetZipExportScope :: ZipExportScope -> Effect () () ClientState ClientAction
 handleSetZipExportScope nextScope =
     modifyWorkspaceM $ \ w ->
-        if w.backupZip.isZipExporting || w.backupZip.isRestoring || w.bulkExport.isBulkExporting
+        if w.transfer.backupZip.isZipExporting || w.transfer.backupZip.isRestoring || w.transfer.bulkExport.isBulkExporting
             then w
-            else w { backupZip = w.backupZip { zipScope = nextScope, zipExportError = Nothing } }
+            else w { transfer = w.transfer { backupZip = w.transfer.backupZip { zipScope = nextScope, zipExportError = Nothing } } }
 
 -- | 'RequestZipExport' アクションを処理する: フォルダ階層＋YAML Frontmatter 付き ZIP 一括エクスポートを開始する
 handleRequestZipExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleRequestZipExport env = do
     st <- get
     case st.session of
-        SessionWorkspace mode ws | not (hasActiveBatchJob st) && not ws.isLoggingOut -> do
+        SessionWorkspace mode ws | not (hasActiveBatchJob st) && not ws.ui.isLoggingOut -> do
             let effectiveScope :: ZipExportScope
-                effectiveScope = case (ws.backupZip.zipScope, ws.filterState.status) of
+                effectiveScope = case (ws.transfer.backupZip.zipScope, ws.list.filterState.status) of
                     (ZipScopeCurrentFilter, StatusTrashed) -> ZipScopeAllActive
                     (sc, _)                                -> sc
 
                 nextZipSeq :: ReqSeq ZipExportTag
-                nextZipSeq = nextReqSeq ws.backupZip.zipExportSeq
+                nextZipSeq = nextReqSeq ws.transfer.backupZip.zipExportSeq
 
                 seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline -> do
                     let firstQuery :: DocumentListQuery
-                        firstQuery = buildZipListQuery effectiveScope ws.filterState Nothing
+                        firstQuery = buildZipListQuery effectiveScope ws.list.filterState Nothing
 
                         initJob :: ZipExportOnlineJob
                         initJob = ZipExportOnlineJob
@@ -1094,14 +1131,16 @@ handleRequestZipExport env = do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing, statusNotice = Nothing }
                         , w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip      = w.transfer.backupZip
                                 { isZipExporting           = True
                                 , zipExportSeq             = nextZipSeq
                                 , zipExportProgress        = Just (0, 0)
                                 , zipExportError           = Nothing
                                 , zipBatchFetchUnsupported = False
                                 }
-                            , activeBatchJob = Just (JobZipExportOnline initJob)
+                                , activeBatchJob = Just (JobZipExportOnline initJob)
+                                }
                             }
                         )
                     withAuthedApi env (\ api -> BackupZipAct . ZipExportPageLoaded seqNo nextZipSeq <$> listDocuments api firstQuery)
@@ -1110,7 +1149,7 @@ handleRequestZipExport env = do
                         uid = authModeUserId mode
 
                         trimmedQuery :: Text
-                        trimmedQuery = Txt.strip ws.filterState.searchInput
+                        trimmedQuery = Txt.strip ws.list.filterState.searchInput
 
                         initJob :: ZipExportOfflineJob
                         initJob = ZipExportOfflineJob
@@ -1123,14 +1162,16 @@ handleRequestZipExport env = do
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing, statusNotice = Nothing }
                         , w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip      = w.transfer.backupZip
                                 { isZipExporting           = True
                                 , zipExportSeq             = nextZipSeq
                                 , zipExportProgress        = Just (0, 0)
                                 , zipExportError           = Nothing
                                 , zipBatchFetchUnsupported = False
                                 }
-                            , activeBatchJob = Just (JobZipExportOffline initJob)
+                                , activeBatchJob = Just (JobZipExportOffline initJob)
+                                }
                             }
                         )
                     io $ do
@@ -1149,25 +1190,27 @@ handleRequestZipExport env = do
 handleCancelZipExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelZipExport env =
     withWorkspaceM $ \ ws ->
-        when ws.backupZip.isZipExporting $ do
+        when ws.transfer.backupZip.isZipExporting $ do
             modify $ \ s -> setAutoDismissNotice env.messages.backupZipUi.noticeZipExportCancelled
                 $ modifyWorkspace
                     (\ w -> w
-                        { backupZip = w.backupZip
+                        { transfer = w.transfer
+                            { backupZip      = w.transfer.backupZip
                             { isZipExporting    = False
-                            , zipExportSeq      = nextReqSeq w.backupZip.zipExportSeq
+                            , zipExportSeq      = nextReqSeq w.transfer.backupZip.zipExportSeq
                             , zipExportProgress = Nothing
                             , zipExportHandle   = Nothing
                             , zipExportError    = Nothing
                             }
-                        , activeBatchJob = case w.activeBatchJob of
+                            , activeBatchJob = case w.transfer.activeBatchJob of
                             Just JobZipExportOnline{}  -> Nothing
                             Just JobZipExportOffline{} -> Nothing
                             other                      -> other
+                            }
                         }
                     )
                     s
-            maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) ws.backupZip.zipExportHandle
+            maybe (pure ()) (io_ . env.fileTransfer.abortZipExport) ws.transfer.backupZip.zipExportHandle
 
 -- | 'ZipExportPageLoaded' アクションを処理する: ZIP 出力用の文書一覧ページ取得結果 (認証世代, ZIP世代, 結果)
 handleZipExportPageLoaded ::
@@ -1179,22 +1222,24 @@ handleZipExportPageLoaded ::
 handleZipExportPageLoaded env seqNo zipSeq ePage =
     guardAuthResponse env seqNo ePage $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobZipExportOnline job)
-                    | ws.backupZip.isZipExporting
-                    , ws.backupZip.zipExportSeq == zipSeq
+                    | ws.transfer.backupZip.isZipExporting
+                    , ws.transfer.backupZip.zipExportSeq == zipSeq
                     , job.zeoJobSeq == zipSeq
                     , ZipOnlineCollecting accSummaries <- job.zeoStage ->
                         case ePage of
                             Left apiErr ->
                                 modifyWorkspaceM $ \ w -> w
-                                    { backupZip = w.backupZip
+                                    { transfer = w.transfer
+                                        { backupZip      = w.transfer.backupZip
                                         { isZipExporting    = False
                                         , zipExportProgress = Nothing
                                         , zipExportHandle   = Nothing
                                         , zipExportError    = Just (formatApiClientError env.messages apiErr)
                                         }
-                                    , activeBatchJob = Nothing
+                                        , activeBatchJob = Nothing
+                                        }
                                     }
                             Right page ->
                                 let merged :: [DocumentSummary]
@@ -1202,8 +1247,8 @@ handleZipExportPageLoaded env seqNo zipSeq ePage =
                                 in  case page.nextCursor of
                                         Just nextCur | not (null page.documents) -> do
                                             let nextQuery :: DocumentListQuery
-                                                nextQuery = buildZipListQuery job.zeoScope ws.filterState (Just nextCur)
-                                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineCollecting merged }) })
+                                                nextQuery = buildZipListQuery job.zeoScope ws.list.filterState (Just nextCur)
+                                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineCollecting merged }) } })
                                             withAuthedApi env (\ api -> BackupZipAct . ZipExportPageLoaded seqNo zipSeq <$> listDocuments api nextQuery)
                                         _ -> startZipExportBodyFetch env seqNo job merged
                 _ -> pure ()
@@ -1219,10 +1264,10 @@ handleZipExportStreamStarted env seqNo zipSeq eHandle = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobZipExportOnline job) <- ws.activeBatchJob
+            | Just (JobZipExportOnline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zeoJobSeq == zipSeq
             , ZipOnlineStartingStream deduped localOnlyPending usedSeed <- job.zeoStage ->
                 case eHandle of
@@ -1237,7 +1282,7 @@ handleZipExportStreamStarted env seqNo zipSeq eHandle = do
                                 { zeoDoneCount  = 0
                                 , zeoTotalCount = totalCnt
                                 }
-                        modifyWorkspaceM (\ w -> w { backupZip = w.backupZip { zipExportHandle = Just handle } })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { backupZip = w.transfer.backupZip { zipExportHandle = Just handle } } })
                         stepZipExportBodyFetch env seqNo nextJob handle usedSeed deduped localOnlyPending
         _ -> case eHandle of
             Right h -> io_ (env.fileTransfer.abortZipExport h)
@@ -1253,22 +1298,24 @@ handleZipExportDocLoaded ::
 handleZipExportDocLoaded env seqNo zipSeq eDoc =
     guardAuthResponse env seqNo eDoc $
         withWorkspaceWithModeM $ \ mode ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobZipExportOnline job)
-                    | ws.backupZip.isZipExporting
-                    , ws.backupZip.zipExportSeq == zipSeq
+                    | ws.transfer.backupZip.isZipExporting
+                    , ws.transfer.backupZip.zipExportSeq == zipSeq
                     , job.zeoJobSeq == zipSeq
                     , ZipOnlineStreaming handle usedPaths remaining localOnlyPending <- job.zeoStage ->
                         case eDoc of
                             Left apiErr -> do
                                 modifyWorkspaceM $ \ w -> w
-                                    { backupZip = w.backupZip
+                                    { transfer = w.transfer
+                                        { backupZip      = w.transfer.backupZip
                                         { isZipExporting    = False
                                         , zipExportProgress = Nothing
                                         , zipExportHandle   = Nothing
                                         , zipExportError    = Just (formatApiClientError env.messages apiErr)
                                         }
-                                    , activeBatchJob = Nothing
+                                        , activeBatchJob = Nothing
+                                        }
                                     }
                                 io_ (env.fileTransfer.abortZipExport handle)
                             Right doc -> do
@@ -1276,7 +1323,7 @@ handleZipExportDocLoaded env seqNo zipSeq eDoc =
                                     uid = authModeUserId mode
 
                                     effectiveDoc :: Document
-                                    effectiveDoc = case findOwnedPendingSave uid doc.id ws.pendingSaves of
+                                    effectiveDoc = case findOwnedPendingSave uid doc.id ws.sync.pendingSaves of
                                         Just ps -> overlayPendingSaveOnDocument ps doc
                                         Nothing -> doc
 
@@ -1287,7 +1334,7 @@ handleZipExportDocLoaded env seqNo zipSeq eDoc =
                                         { zeoDoneCount = job.zeoDoneCount + 1
                                         , zeoStage     = ZipOnlineStreaming handle nextUsed remaining localOnlyPending
                                         }
-                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline nextJob) })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline nextJob) } })
                                 io (BackupZipAct . ZipExportDocAppended seqNo zipSeq <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
                 _ -> pure ()
 
@@ -1301,10 +1348,10 @@ handleZipExportBatchLoaded ::
 handleZipExportBatchLoaded env seqNo zipSeq eBatch =
     guardAuthResponse env seqNo eBatch $
         withWorkspaceWithModeM $ \ mode ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobZipExportOnline job)
-                    | ws.backupZip.isZipExporting
-                    , ws.backupZip.zipExportSeq == zipSeq
+                    | ws.transfer.backupZip.isZipExporting
+                    , ws.transfer.backupZip.zipExportSeq == zipSeq
                     , job.zeoJobSeq == zipSeq
                     , ZipOnlineBatchFetching handle usedPaths batchTargets afterBatch localOnlyPending <- job.zeoStage ->
                         case eBatch of
@@ -1312,23 +1359,27 @@ handleZipExportBatchLoaded env seqNo zipSeq eBatch =
                                 | isBatchFetchNotFoundError apiErr
                                 , firstSum : restTargets <- batchTargets -> do
                                     modifyWorkspaceM $ \ w -> w
-                                        { backupZip = w.backupZip
+                                        { transfer = w.transfer
+                                            { backupZip      = w.transfer.backupZip
                                             { zipBatchFetchUnsupported = True
                                             }
-                                        , activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths (restTargets <> afterBatch) localOnlyPending })
+                                            , activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths (restTargets <> afterBatch) localOnlyPending })
+                                            }
                                         }
                                     withAuthedApi env $ \ api ->
                                         BackupZipAct . ZipExportDocLoaded seqNo zipSeq
                                             <$> getDocument api firstSum.id
                                 | otherwise -> do
                                     modifyWorkspaceM $ \ w -> w
-                                        { backupZip = w.backupZip
+                                        { transfer = w.transfer
+                                            { backupZip      = w.transfer.backupZip
                                             { isZipExporting    = False
                                             , zipExportProgress = Nothing
                                             , zipExportHandle   = Nothing
                                             , zipExportError    = Just (formatApiClientError env.messages apiErr)
                                             }
-                                        , activeBatchJob = Nothing
+                                            , activeBatchJob = Nothing
+                                            }
                                         }
                                     io_ (env.fileTransfer.abortZipExport handle)
                             Right batchRes -> do
@@ -1345,7 +1396,7 @@ handleZipExportBatchLoaded env seqNo zipSeq eBatch =
                                     missingCount = length (filter (\ sm -> Set.member sm.id missingSet) batchTargets)
                                 case (batchRes.documents, truncatedSummaries) of
                                     ([], firstTrunc : restTrunc) -> do
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths (restTrunc <> afterBatch) localOnlyPending }) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths (restTrunc <> afterBatch) localOnlyPending }) } })
                                         withAuthedApi env $ \ api ->
                                             BackupZipAct . ZipExportDocLoaded seqNo zipSeq
                                                 <$> getDocument api firstTrunc.id
@@ -1354,7 +1405,7 @@ handleZipExportBatchLoaded env seqNo zipSeq eBatch =
                                             uidMay = Just (authModeUserId mode)
 
                                             effectiveDocs :: [Document]
-                                            effectiveDocs = map (overlayOwnedPending uidMay ws.pendingSaves) batchRes.documents
+                                            effectiveDocs = map (overlayOwnedPending uidMay ws.sync.pendingSaves) batchRes.documents
 
                                             nextDoneCnt :: Int
                                             nextDoneCnt = job.zeoDoneCount + length effectiveDocs
@@ -1373,7 +1424,7 @@ handleZipExportBatchLoaded env seqNo zipSeq eBatch =
                                                 , zeoTotalCount = nextTotalCnt
                                                 , zeoStage      = ZipOnlineStreaming handle nextUsed nextRemaining localOnlyPending
                                                 }
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline nextJob) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline nextJob) } })
                                         io $ do
                                             eAppended <- appendZipEntries handle entrySpecs
                                             pure (BackupZipAct (ZipExportDocAppended seqNo zipSeq eAppended))
@@ -1398,10 +1449,10 @@ handleZipExportDocAppended env seqNo zipSeq eAppend = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobZipExportOnline job) <- ws.activeBatchJob
+            | Just (JobZipExportOnline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zeoJobSeq == zipSeq
             , ZipOnlineStreaming handle usedPaths remaining localOnlyPending <- job.zeoStage ->
                 case eAppend of
@@ -1424,10 +1475,10 @@ handleOfflineZipExportLoaded env seqNo zipSeq mBodyMatchIds eStored = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobZipExportOffline job) <- ws.activeBatchJob
+            | Just (JobZipExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zefJobSeq == zipSeq
             , ZipOfflineLoadingSummaries <- job.zefStage ->
                 let uid :: UserId
@@ -1453,8 +1504,10 @@ handleOfflineZipExportLoaded env seqNo zipSeq mBodyMatchIds eStored = do
                                             , zefStage      = ZipOfflineStartingStream targetIds localOnlyPending usedSeed
                                             }
                                     modifyWorkspaceM $ \ w -> w
-                                        { backupZip      = w.backupZip { zipExportProgress = Just (0, totalCnt) }
-                                        , activeBatchJob = Just (JobZipExportOffline nextJob)
+                                        { transfer = w.transfer
+                                            { backupZip      = w.transfer.backupZip { zipExportProgress = Just (0, totalCnt) }
+                                            , activeBatchJob = Just (JobZipExportOffline nextJob)
+                                            }
                                         }
                                     io $ do
                                         now <- env.getCurrentUtcTime
@@ -1473,10 +1526,10 @@ handleOfflineZipExportStreamStarted env seqNo zipSeq eHandle = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobZipExportOffline job) <- ws.activeBatchJob
+            | Just (JobZipExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zefJobSeq == zipSeq
             , ZipOfflineStartingStream targetIds localOnlyPending usedSeed <- job.zefStage ->
                 case eHandle of
@@ -1491,7 +1544,7 @@ handleOfflineZipExportStreamStarted env seqNo zipSeq eHandle = do
                                 { zefDoneCount  = 0
                                 , zefTotalCount = totalCnt
                                 }
-                        modifyWorkspaceM (\ w -> w { backupZip = w.backupZip { zipExportHandle = Just handle } })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { backupZip = w.transfer.backupZip { zipExportHandle = Just handle } } })
                         stepOfflineZipExport env seqNo nextJob handle usedSeed targetIds localOnlyPending
         _ -> case eHandle of
             Right h -> io_ (env.fileTransfer.abortZipExport h)
@@ -1508,10 +1561,10 @@ handleOfflineZipExportDocLoaded env seqNo zipSeq eCached = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobZipExportOffline job) <- ws.activeBatchJob
+            | Just (JobZipExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zefJobSeq == zipSeq
             , ZipOfflineStreaming handle usedPaths (Just targetId) rest localOnlyPending <- job.zefStage ->
                 case eCached of
@@ -1520,7 +1573,7 @@ handleOfflineZipExportDocLoaded env seqNo zipSeq eCached = do
                         io (pure (BackupZipAct (ZipExportFinished seqNo zipSeq (Right (Left err)))))
                     Right (Just cd) | cd.ownerId == authModeUserId mode && not (isTrashed cd.document) -> do
                         let effectiveDoc :: Document
-                            effectiveDoc = case findOwnedPendingSave cd.ownerId targetId ws.pendingSaves of
+                            effectiveDoc = case findOwnedPendingSave cd.ownerId targetId ws.sync.pendingSaves of
                                 Just ps -> overlayPendingSaveOnDocument ps cd.document
                                 Nothing -> cd.document
 
@@ -1531,7 +1584,7 @@ handleOfflineZipExportDocLoaded env seqNo zipSeq eCached = do
                                 { zefDoneCount = job.zefDoneCount + 1
                                 , zefStage     = ZipOfflineStreaming handle nextUsed Nothing rest localOnlyPending
                                 }
-                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOffline nextJob) })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOffline nextJob) } })
                         io (BackupZipAct . OfflineZipExportDocAppended seqNo zipSeq <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
                     Right _ ->
                         stepOfflineZipExport env seqNo (job { zefTotalCount = max job.zefDoneCount (job.zefTotalCount - 1) }) handle usedPaths rest localOnlyPending
@@ -1548,10 +1601,10 @@ handleOfflineZipExportDocAppended env seqNo zipSeq eAppend = do
     st <- get
     case st.session of
         SessionWorkspace _ ws
-            | Just (JobZipExportOffline job) <- ws.activeBatchJob
+            | Just (JobZipExportOffline job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isZipExporting
-            , ws.backupZip.zipExportSeq == zipSeq
+            , ws.transfer.backupZip.isZipExporting
+            , ws.transfer.backupZip.zipExportSeq == zipSeq
             , job.zefJobSeq == zipSeq
             , ZipOfflineStreaming handle usedPaths _ rest localOnlyPending <- job.zefStage ->
                 case eAppend of
@@ -1572,7 +1625,7 @@ handleZipExportFinished ::
 handleZipExportFinished env seqNo zipSeq eResult =
     guardProfileAuthResponse env seqNo eResult $
         withWorkspaceM $ \ ws ->
-            when (ws.backupZip.isZipExporting && ws.backupZip.zipExportSeq == zipSeq) $
+            when (ws.transfer.backupZip.isZipExporting && ws.transfer.backupZip.zipExportSeq == zipSeq) $
                 modify $ \ s ->
                     let bUi :: BackupZipUiMessages
                         bUi = env.messages.backupZipUi
@@ -1585,13 +1638,15 @@ handleZipExportFinished env seqNo zipSeq eResult =
                         finishWithErr :: Maybe Text -> ClientState
                         finishWithErr mErr = modifyWorkspace
                             (\ w -> w
-                                { backupZip = w.backupZip
+                                { transfer = w.transfer
+                                    { backupZip      = w.transfer.backupZip
                                     { isZipExporting    = False
                                     , zipExportProgress = Nothing
                                     , zipExportHandle   = Nothing
                                     , zipExportError    = mErr
                                     }
-                                , activeBatchJob = clearJob w.activeBatchJob
+                                    , activeBatchJob = clearJob w.transfer.activeBatchJob
+                                    }
                                 }
                             )
                             s
@@ -1613,14 +1668,14 @@ handleRequestPickBackupJsonFile env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
         when (not (authModeIsSwrPending mode)
-                && not ws.backupZip.isRestoring
-                && not ws.backupZip.isZipExporting
-                && not ws.isImportingDocument
-                && not ws.isCreatingDocument
-                && isNothing ws.duplicatingDocId
-                && not ws.bulkOrganize.isMutating
-                && not ws.bulkTrash.isBulkTrashMutating
-                && not ws.isLoggingOut) $ do
+                && not ws.transfer.backupZip.isRestoring
+                && not ws.transfer.backupZip.isZipExporting
+                && not ws.list.isImportingDocument
+                && not ws.list.isCreatingDocument
+                && isNothing ws.organize.duplicatingDocId
+                && not ws.organize.bulkOrganize.isMutating
+                && not ws.transfer.bulkTrash.isBulkTrashMutating
+                && not ws.ui.isLoggingOut) $ do
             let seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
             io (BackupZipAct . BackupOrZipFilePicked seqNo <$> env.fileTransfer.pickBackupOrZipFile)
@@ -1637,59 +1692,65 @@ handleBackupOrZipFilePicked env seqNo pickRes = do
     case st.session of
         SessionWorkspace _ ws
             | st.device.authSessionSeq == seqNo
-                && not ws.backupZip.isRestoring
-                && not ws.backupZip.isZipExporting ->
+                && not ws.transfer.backupZip.isRestoring
+                && not ws.transfer.backupZip.isZipExporting ->
                 case pickRes of
                     BackupPickCancelled -> pure ()
                     BackupPickError importErr -> do
-                        abortExistingZipImportHandle env ws.backupZip.parsedZipArchive Nothing
+                        abortExistingZipImportHandle env ws.transfer.backupZip.parsedZipArchive Nothing
                         let errMsg :: Text
                             errMsg = formatBackupPickError env.messages importErr
                         modifyWorkspaceM $ \ w -> w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip = w.transfer.backupZip
                                 { selectedFileName   = Nothing
                                 , parsedBundle       = Nothing
                                 , parsedZipArchive   = Nothing
                                 , parseError         = Just errMsg
                                 , existingSummaries  = Nothing
                                 , isLoadingExisting  = False
-                                , restoreExistingSeq = nextReqSeq w.backupZip.restoreExistingSeq
+                                , restoreExistingSeq = nextReqSeq w.transfer.backupZip.restoreExistingSeq
                                 , restoreFirstError  = Nothing
                                 , restoreReport      = Nothing
                                 }
+                                }
                             }
                     BackupPickZipError fileName parseErr -> do
-                        abortExistingZipImportHandle env ws.backupZip.parsedZipArchive Nothing
+                        abortExistingZipImportHandle env ws.transfer.backupZip.parsedZipArchive Nothing
                         let errMsg :: Text
                             errMsg = formatBackupParseError env.messages.backupZipUi parseErr
                         modifyWorkspaceM $ \ w -> w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip = w.transfer.backupZip
                                 { selectedFileName   = Just fileName
                                 , parsedBundle       = Nothing
                                 , parsedZipArchive   = Nothing
                                 , parseError         = Just errMsg
                                 , existingSummaries  = Nothing
                                 , isLoadingExisting  = False
-                                , restoreExistingSeq = nextReqSeq w.backupZip.restoreExistingSeq
+                                , restoreExistingSeq = nextReqSeq w.transfer.backupZip.restoreExistingSeq
                                 , restoreFirstError  = Nothing
                                 , restoreReport      = Nothing
                                 }
+                                }
                             }
                     BackupPickJson imported -> do
-                        abortExistingZipImportHandle env ws.backupZip.parsedZipArchive Nothing
+                        abortExistingZipImportHandle env ws.transfer.backupZip.parsedZipArchive Nothing
                         applyPickedBackupFile env seqNo imported
                     BackupPickZip fileName handle totalCnt scanEntries scanIssues -> do
-                        abortExistingZipImportHandle env ws.backupZip.parsedZipArchive (Just handle)
+                        abortExistingZipImportHandle env ws.transfer.backupZip.parsedZipArchive (Just handle)
                         let parsedZip :: ParsedZipArchive
                             parsedZip = buildParsedZipArchive handle totalCnt scanEntries scanIssues
                         modifyWorkspaceM $ \ w -> w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip = w.transfer.backupZip
                                 { selectedFileName  = Just fileName
                                 , parsedBundle      = Nothing
                                 , parsedZipArchive  = Just parsedZip
                                 , parseError        = Nothing
                                 , restoreFirstError = Nothing
                                 , restoreReport     = Nothing
+                                }
                                 }
                             }
                         refreshBackupRestoreExistingSummaries env seqNo
@@ -1701,19 +1762,21 @@ handleBackupOrZipFilePicked env seqNo pickRes = do
 handleClearBackupRestoreFile :: ClientEnv -> Effect () () ClientState ClientAction
 handleClearBackupRestoreFile env =
     withWorkspaceM $ \ ws ->
-        unless (ws.backupZip.isRestoring || ws.backupZip.isZipExporting) $ do
-            abortExistingZipImportHandle env ws.backupZip.parsedZipArchive Nothing
+        unless (ws.transfer.backupZip.isRestoring || ws.transfer.backupZip.isZipExporting) $ do
+            abortExistingZipImportHandle env ws.transfer.backupZip.parsedZipArchive Nothing
             modifyWorkspaceM $ \ w -> w
-                { backupZip = w.backupZip
+                { transfer = w.transfer
+                    { backupZip = w.transfer.backupZip
                     { selectedFileName   = Nothing
                     , parsedBundle       = Nothing
                     , parsedZipArchive   = Nothing
                     , parseError         = Nothing
                     , existingSummaries  = Nothing
                     , isLoadingExisting  = False
-                    , restoreExistingSeq = nextReqSeq w.backupZip.restoreExistingSeq
+                    , restoreExistingSeq = nextReqSeq w.transfer.backupZip.restoreExistingSeq
                     , restoreFirstError  = Nothing
                     , restoreReport      = Nothing
+                    }
                     }
                 }
 
@@ -1721,9 +1784,9 @@ handleClearBackupRestoreFile env =
 handleSetBackupRestoreConflictPolicy :: BackupRestoreConflictPolicy -> Effect () () ClientState ClientAction
 handleSetBackupRestoreConflictPolicy nextPolicy =
     modifyWorkspaceM $ \ w ->
-        if w.backupZip.isRestoring || w.backupZip.isZipExporting || w.bulkExport.isBulkExporting
+        if w.transfer.backupZip.isRestoring || w.transfer.backupZip.isZipExporting || w.transfer.bulkExport.isBulkExporting
             then w
-            else w { backupZip = w.backupZip { conflictPolicy = nextPolicy } }
+            else w { transfer = w.transfer { backupZip = w.transfer.backupZip { conflictPolicy = nextPolicy } } }
 
 -- | 'BackupRestoreExistingPageLoaded' アクションを処理する: 重複スキップ判定用の稼働中文書サマリ一覧取得結果 (オンライン)
 handleBackupRestoreExistingPageLoaded ::
@@ -1736,20 +1799,22 @@ handleBackupRestoreExistingPageLoaded ::
 handleBackupRestoreExistingPageLoaded env seqNo existingSeq accSummaries ePage =
     guardAuthResponse env seqNo ePage $
         withWorkspaceWithModeM $ \ mode ws ->
-            when (ws.backupZip.restoreExistingSeq == existingSeq && ws.backupZip.isLoadingExisting) $
+            when (ws.transfer.backupZip.restoreExistingSeq == existingSeq && ws.transfer.backupZip.isLoadingExisting) $
                 let uidMay :: Maybe UserId
                     uidMay = Just (authModeUserId mode)
                 in  case ePage of
                         Left _ ->
                             -- 既存一覧取得が失敗した場合も現在の画面サマリ + ローカル未同期で安全にフォールバックする
                             let fallbackSums :: [DocumentSummary]
-                                fallbackSums = overlayLocalPendingSummaries uidMay ws.pendingSaves ws.documentSummaries
+                                fallbackSums = overlayLocalPendingSummaries uidMay ws.sync.pendingSaves ws.list.documentSummaries
                             in  modifyWorkspaceM $ \ w -> w
-                                    { backupZip = w.backupZip
+                                { transfer = w.transfer
+                                    { backupZip = w.transfer.backupZip
                                         { existingSummaries = Just fallbackSums
                                         , isLoadingExisting = False
                                         }
                                     }
+                                }
                         Right page ->
                             let merged :: [DocumentSummary]
                                 merged = accSummaries <> page.documents
@@ -1765,13 +1830,15 @@ handleBackupRestoreExistingPageLoaded env seqNo existingSeq accSummaries ePage =
                                         in  withAuthedApi env (\ api -> BackupZipAct . BackupRestoreExistingPageLoaded seqNo existingSeq merged <$> listDocuments api nextQuery)
                                     _ ->
                                         let finalSums :: [DocumentSummary]
-                                            finalSums = overlayLocalPendingSummaries uidMay ws.pendingSaves merged
+                                            finalSums = overlayLocalPendingSummaries uidMay ws.sync.pendingSaves merged
                                         in  modifyWorkspaceM $ \ w -> w
-                                                { backupZip = w.backupZip
+                                            { transfer = w.transfer
+                                                { backupZip = w.transfer.backupZip
                                                     { existingSummaries = Just finalSums
                                                     , isLoadingExisting = False
                                                     }
                                                 }
+                                            }
 
 -- | 'BackupRestoreExistingOfflineLoaded' アクションを処理する: 重複スキップ判定用のキャッシュサマリ一覧取得結果 (オフライン)
 handleBackupRestoreExistingOfflineLoaded ::
@@ -1784,8 +1851,8 @@ handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
     case st.session of
         SessionWorkspace mode ws
             | st.device.authSessionSeq == seqNo
-                && ws.backupZip.restoreExistingSeq == existingSeq
-                && ws.backupZip.isLoadingExisting -> do
+                && ws.transfer.backupZip.restoreExistingSeq == existingSeq
+                && ws.transfer.backupZip.isLoadingExisting -> do
                 let uid :: UserId
                     uid = authModeUserId mode
 
@@ -1803,19 +1870,21 @@ handleBackupRestoreExistingOfflineLoaded seqNo existingSeq eStored = do
                                 memMap :: Map DocumentId DocumentSummary
                                 memMap = Map.fromList
                                     [ (cd.document.id, toDocumentSummary cd.document)
-                                    | cd <- lruElems ws.cachedDocLru
+                                    | cd <- lruElems ws.cache.cachedDocLru
                                     , cd.ownerId == uid
                                     , not (isTrashed cd.document)
                                     ]
                             in  Map.elems (Map.union memMap storedMap)
-                        Left _ -> ws.documentSummaries
+                        Left _ -> ws.list.documentSummaries
 
                     finalSums :: [DocumentSummary]
-                    finalSums = overlayLocalPendingSummaries (Just uid) ws.pendingSaves baseSums
+                    finalSums = overlayLocalPendingSummaries (Just uid) ws.sync.pendingSaves baseSums
                 modifyWorkspaceM $ \ w -> w
-                    { backupZip = w.backupZip
+                    { transfer = w.transfer
+                        { backupZip = w.transfer.backupZip
                         { existingSummaries = Just finalSums
                         , isLoadingExisting = False
+                        }
                         }
                     }
         _ -> pure ()
@@ -1827,23 +1896,23 @@ handleStartBackupRestore env = do
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
         when (not (authModeIsSwrPending mode)
                 && not (hasActiveBatchJob st)
-                && not ws.backupZip.isLoadingExisting
-                && not ws.isCreatingDocument
-                && isNothing ws.duplicatingDocId
-                && not ws.bulkOrganize.isMutating
-                && not ws.isLoggingOut) $ do
+                && not ws.transfer.backupZip.isLoadingExisting
+                && not ws.list.isCreatingDocument
+                && isNothing ws.organize.duplicatingDocId
+                && not ws.organize.bulkOrganize.isMutating
+                && not ws.ui.isLoggingOut) $ do
             let existing :: [DocumentSummary]
-                existing = fromMaybe ws.documentSummaries ws.backupZip.existingSummaries
+                existing = fromMaybe ws.list.documentSummaries ws.transfer.backupZip.existingSummaries
 
                 seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
 
                 nextRestoreSeq :: ReqSeq BackupRestoreTag
-                nextRestoreSeq = nextReqSeq ws.backupZip.restoreSeq
-            case (ws.backupZip.parsedBundle, ws.backupZip.parsedZipArchive) of
+                nextRestoreSeq = nextReqSeq ws.transfer.backupZip.restoreSeq
+            case (ws.transfer.backupZip.parsedBundle, ws.transfer.backupZip.parsedZipArchive) of
                 (Just bundle, _) -> do
                     let plan :: BackupRestorePlan
-                        plan = planBackupRestore ws.backupZip.conflictPolicy existing bundle
+                        plan = planBackupRestore ws.transfer.backupZip.conflictPolicy existing bundle
 
                         totalToCreate :: Int
                         totalToCreate = length plan.entriesToImport
@@ -1862,7 +1931,8 @@ handleStartBackupRestore env = do
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing, statusNotice = Nothing }
                             , w
-                                { backupZip = w.backupZip
+                                { transfer = w.transfer
+                                    { backupZip      = w.transfer.backupZip
                                     { isRestoring       = True
                                     , restoreSeq        = nextRestoreSeq
                                     , restoreProgress   = Just (0, totalToCreate)
@@ -1870,13 +1940,14 @@ handleStartBackupRestore env = do
                                     , restoreFirstError = Nothing
                                     , restoreReport     = Nothing
                                     }
-                                , activeBatchJob = Just (JobRestore initJob)
+                                    , activeBatchJob = Just (JobRestore initJob)
+                                    }
                                 }
                             )
                         stepRestore env seqNo initJob
                 (_, Just archive) -> do
                     let zipPlan :: ZipImportPlan
-                        zipPlan = planZipImport ws.backupZip.conflictPolicy existing archive
+                        zipPlan = planZipImport ws.transfer.backupZip.conflictPolicy existing archive
 
                         totalToCreate :: Int
                         totalToCreate = length zipPlan.zipEntriesToImport
@@ -1895,7 +1966,8 @@ handleStartBackupRestore env = do
                         modifyWorkspaceWithDeviceM $ \ d w ->
                             ( d { lastError = Nothing, statusNotice = Nothing }
                             , w
-                                { backupZip = w.backupZip
+                                { transfer = w.transfer
+                                    { backupZip      = w.transfer.backupZip
                                     { isRestoring       = True
                                     , restoreSeq        = nextRestoreSeq
                                     , restoreProgress   = Just (0, totalToCreate)
@@ -1903,7 +1975,8 @@ handleStartBackupRestore env = do
                                     , restoreFirstError = Nothing
                                     , restoreReport     = Nothing
                                     }
-                                , activeBatchJob = Just (JobRestore initJob)
+                                    , activeBatchJob = Just (JobRestore initJob)
+                                    }
                                 }
                             )
                         stepRestore env seqNo initJob
@@ -1913,10 +1986,10 @@ handleStartBackupRestore env = do
 handleCancelBackupRestore :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelBackupRestore env =
     withWorkspaceM $ \ ws ->
-        when ws.backupZip.isRestoring $ do
-            let (createdCnt, skippedCnt, failedCnt) = ws.backupZip.restoreLiveCounts
+        when ws.transfer.backupZip.isRestoring $ do
+            let (createdCnt, skippedCnt, failedCnt) = ws.transfer.backupZip.restoreLiveCounts
                 totalCnt :: Int
-                totalCnt = maybe 0 snd ws.backupZip.restoreProgress
+                totalCnt = maybe 0 snd ws.transfer.backupZip.restoreProgress
 
                 remCnt :: Int
                 remCnt = max 0 (totalCnt - createdCnt - failedCnt)
@@ -1930,21 +2003,23 @@ handleCancelBackupRestore env =
                     , stoppedByQuota = False
                     , wasCancelled   = True
                     , stoppedOffline = False
-                    , firstError     = ws.backupZip.restoreFirstError
+                    , firstError     = ws.transfer.backupZip.restoreFirstError
                     }
             modify $ \ s -> setAutoDismissNotice env.messages.backupZipUi.restoreReportCancelled
                 $ modifyWorkspace
                     (\ w -> w
-                        { backupZip = w.backupZip
+                        { transfer = w.transfer
+                            { backupZip      = w.transfer.backupZip
                             { isRestoring       = False
-                            , restoreSeq        = nextReqSeq w.backupZip.restoreSeq
+                            , restoreSeq        = nextReqSeq w.transfer.backupZip.restoreSeq
                             , restoreProgress   = Nothing
                             , restoreFirstError = Nothing
                             , restoreReport     = Just report
                             }
-                        , activeBatchJob = case w.activeBatchJob of
+                            , activeBatchJob = case w.transfer.activeBatchJob of
                             Just JobRestore{} -> Nothing
                             other             -> other
+                            }
                         }
                     )
                     s
@@ -1960,10 +2035,10 @@ handleRestoreItemCompleted ::
 handleRestoreItemCompleted env seqNo rSeq eDoc =
     guardAuthResponse env seqNo eDoc $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobRestore job)
-                    | ws.backupZip.isRestoring
-                    , ws.backupZip.restoreSeq == rSeq
+                    | ws.transfer.backupZip.isRestoring
+                    , ws.transfer.backupZip.restoreSeq == rSeq
                     , job.rjJobSeq == rSeq ->
                         case eDoc of
                             Right createdDoc -> do
@@ -1979,12 +2054,14 @@ handleRestoreItemCompleted env seqNo rSeq eDoc =
                                     nextJob :: RestoreJobState
                                     nextJob = job { rjCreatedCount = nextCreated }
                                 modifyWorkspaceM $ \ w -> w
-                                    { backupZip = w.backupZip
+                                    { transfer = w.transfer
+                                        { backupZip      = w.transfer.backupZip
                                         { restoreProgress   = Just (doneCnt, job.rjTotalCount)
                                         , restoreLiveCounts = (nextCreated, job.rjSkippedCount, job.rjFailedCount)
-                                        , existingSummaries = fmap (createdSummary :) w.backupZip.existingSummaries
+                                        , existingSummaries = fmap (createdSummary :) w.transfer.backupZip.existingSummaries
                                         }
-                                    , activeBatchJob = Just (JobRestore nextJob)
+                                        , activeBatchJob = Just (JobRestore nextJob)
+                                        }
                                     }
                                 stepRestore env seqNo nextJob
                             Left apiErr ->
@@ -2031,12 +2108,14 @@ handleRestoreItemCompleted env seqNo rSeq eDoc =
                                                                 , rjFirstError  = nextFirstErr
                                                                 }
                                                         modifyWorkspaceM $ \ w -> w
-                                                            { backupZip = w.backupZip
+                                                            { transfer = w.transfer
+                                                                { backupZip      = w.transfer.backupZip
                                                                 { restoreProgress   = Just (doneCnt, job.rjTotalCount)
                                                                 , restoreLiveCounts = (job.rjCreatedCount, job.rjSkippedCount, nextFailed)
                                                                 , restoreFirstError = nextFirstErr
                                                                 }
-                                                            , activeBatchJob = Just (JobRestore nextJob)
+                                                                , activeBatchJob = Just (JobRestore nextJob)
+                                                                }
                                                             }
                                                         stepRestore env seqNo nextJob
                 _ -> case eDoc of
@@ -2045,9 +2124,11 @@ handleRestoreItemCompleted env seqNo rSeq eDoc =
                         let createdSummary :: DocumentSummary
                             createdSummary = toDocumentSummary createdDoc
                         modifyWorkspaceM $ \ w -> w
-                            { backupZip = w.backupZip
-                                { existingSummaries = fmap (createdSummary :) w.backupZip.existingSummaries
-                                , restoreReport     = reconcileCancelledRestoreReport w.backupZip.restoreSeq rSeq w.backupZip.restoreReport
+                            { transfer = w.transfer
+                                { backupZip = w.transfer.backupZip
+                                { existingSummaries = fmap (createdSummary :) w.transfer.backupZip.existingSummaries
+                                , restoreReport     = reconcileCancelledRestoreReport w.transfer.backupZip.restoreSeq rSeq w.transfer.backupZip.restoreReport
+                                }
                                 }
                             }
                         refreshAfterBackupRestore env True
@@ -2064,10 +2145,10 @@ handleRestoreOfflineItemSaved env seqNo rSeq eSaved = do
     st <- get
     case st.session of
         SessionWorkspace mode ws | st.device.authSessionSeq == seqNo ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobRestore job)
-                    | ws.backupZip.isRestoring
-                    , ws.backupZip.restoreSeq == rSeq
+                    | ws.transfer.backupZip.isRestoring
+                    , ws.transfer.backupZip.restoreSeq == rSeq
                     , job.rjJobSeq == rSeq ->
                         case eSaved of
                             Left dbErr ->
@@ -2100,13 +2181,15 @@ handleRestoreOfflineItemSaved env seqNo rSeq eSaved = do
                                         withPending :: ClientState
                                         withPending = modifyWorkspace
                                             (\ w -> w
-                                                { pendingSaves = enqueuePendingSave pendingItem w.pendingSaves
-                                                , backupZip    = w.backupZip
+                                                { sync     = w.sync { pendingSaves = enqueuePendingSave pendingItem w.sync.pendingSaves }
+                                                , transfer = w.transfer
+                                                    { backupZip      = w.transfer.backupZip
                                                     { restoreProgress   = Just (doneCnt, job.rjTotalCount)
                                                     , restoreLiveCounts = (nextCreated, job.rjSkippedCount, job.rjFailedCount)
-                                                    , existingSummaries = fmap (createdSummary :) w.backupZip.existingSummaries
+                                                    , existingSummaries = fmap (createdSummary :) w.transfer.backupZip.existingSummaries
                                                     }
-                                                , activeBatchJob = Just (JobRestore nextJob)
+                                                    , activeBatchJob = Just (JobRestore nextJob)
+                                                    }
                                                 }
                                             )
                                             withLru
@@ -2124,10 +2207,12 @@ handleRestoreOfflineItemSaved env seqNo rSeq eSaved = do
                                 withPending :: ClientState
                                 withPending = modifyWorkspace
                                     (\ w -> w
-                                        { pendingSaves = enqueuePendingSave pendingItem w.pendingSaves
-                                        , backupZip    = w.backupZip
-                                            { existingSummaries = fmap (createdSummary :) w.backupZip.existingSummaries
-                                            , restoreReport     = reconcileCancelledRestoreReport w.backupZip.restoreSeq rSeq w.backupZip.restoreReport
+                                        { sync     = w.sync { pendingSaves = enqueuePendingSave pendingItem w.sync.pendingSaves }
+                                        , transfer = w.transfer
+                                            { backupZip = w.transfer.backupZip
+                                            { existingSummaries = fmap (createdSummary :) w.transfer.backupZip.existingSummaries
+                                            , restoreReport     = reconcileCancelledRestoreReport w.transfer.backupZip.restoreSeq rSeq w.transfer.backupZip.restoreReport
+                                            }
                                             }
                                         }
                                     )
@@ -2148,10 +2233,10 @@ handleZipRestoreEntryRead env seqNo rSeq readRes = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobRestore job) <- ws.activeBatchJob
+            | Just (JobRestore job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.backupZip.isRestoring
-            , ws.backupZip.restoreSeq == rSeq
+            , ws.transfer.backupZip.isRestoring
+            , ws.transfer.backupZip.restoreSeq == rSeq
             , job.rjJobSeq == rSeq
             , RestoreSourceZip zipHandle (Just cand) rest <- job.rjSource -> do
                 let advancedSource :: RestoreSource
@@ -2174,12 +2259,14 @@ handleZipRestoreEntryRead env seqNo rSeq readRes = do
                                 , rjSource      = advancedSource
                                 }
                         modifyWorkspaceM $ \ w -> w
-                            { backupZip = w.backupZip
+                            { transfer = w.transfer
+                                { backupZip      = w.transfer.backupZip
                                 { restoreProgress   = Just (doneCnt, job.rjTotalCount)
                                 , restoreLiveCounts = (job.rjCreatedCount, job.rjSkippedCount, nextFailed)
                                 , restoreFirstError = nextFirstErr
                                 }
-                            , activeBatchJob = Just (JobRestore nextJob)
+                                , activeBatchJob = Just (JobRestore nextJob)
+                                }
                             }
                         stepRestore env seqNo nextJob
                     ZipEntryReadOk _ rawContent ->
@@ -2201,18 +2288,20 @@ handleZipRestoreEntryRead env seqNo rSeq readRes = do
                                         , rjSource      = advancedSource
                                         }
                                 modifyWorkspaceM $ \ w -> w
-                                    { backupZip = w.backupZip
+                                    { transfer = w.transfer
+                                        { backupZip      = w.transfer.backupZip
                                         { restoreProgress   = Just (doneCnt, job.rjTotalCount)
                                         , restoreLiveCounts = (job.rjCreatedCount, job.rjSkippedCount, nextFailed)
                                         , restoreFirstError = nextFirstErr
                                         }
-                                    , activeBatchJob = Just (JobRestore nextJob)
+                                        , activeBatchJob = Just (JobRestore nextJob)
+                                        }
                                     }
                                 stepRestore env seqNo nextJob
                             Right createReq -> do
                                 let nextJob :: RestoreJobState
                                     nextJob = job { rjSource = advancedSource }
-                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobRestore nextJob) })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobRestore nextJob) } })
                                 case authModeSession mode of
                                     Just session | st.device.networkStatus == NetworkOnline ->
                                         withAuthedApi env (\ api -> BackupZipAct . RestoreItemCompleted seqNo rSeq <$> createDocument api session.csrfToken createReq)
@@ -2239,15 +2328,17 @@ handleMultiImportFinished env seqNo eRes =
     guardAuthResponse env seqNo eRes $ do
         stBefore <- get
         let shouldReloadList :: Bool
-            shouldReloadList = withWorkspaceOr False (.pendingListReloadAfterImport) stBefore
+            shouldReloadList = withWorkspaceOr False (.list.pendingListReloadAfterImport) stBefore
         case eRes of
             Left apiErr ->
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Just (formatApiClientError env.messages apiErr) }
                     , w
-                        { isImportingDocument          = False
-                        , pendingListReloadAfterImport = False
-                        , pendingImportDiscardDocId    = Nothing
+                        { list = w.list
+                            { isImportingDocument          = False
+                            , pendingListReloadAfterImport = False
+                            }
+                        , ui   = w.ui { pendingImportDiscardDocId = Nothing }
                         }
                     )
             Right (createdDocs, failCount, mFirstErr) -> do
@@ -2260,7 +2351,7 @@ handleMultiImportFinished env seqNo eRes =
                     okCount = length createdDocs
 
                     mDiscardOldId :: Maybe DocumentId
-                    mDiscardOldId = if okCount > 0 then workspaceMaybe stBefore >>= (.pendingImportDiscardDocId) else Nothing
+                    mDiscardOldId = if okCount > 0 then workspaceMaybe stBefore >>= (.ui.pendingImportDiscardDocId) else Nothing
 
                     failSuffix :: Text
                     failSuffix
@@ -2295,11 +2386,13 @@ handleMultiImportFinished env seqNo eRes =
                             (\ d w ->
                                 ( d { lastError = summaryErr }
                                 , w
-                                    { isImportingDocument          = False
-                                    , pendingListReloadAfterImport = False
-                                    , pendingImportDiscardDocId    = Nothing
-                                    , storedDrafts                 = maybe w.storedDrafts (`Map.delete` w.storedDrafts) mDiscardOldId
-                                    , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else w.filterState
+                                    { list   = w.list
+                                        { isImportingDocument          = False
+                                        , pendingListReloadAfterImport = False
+                                        , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else w.list.filterState
+                                        }
+                                    , drafts = w.drafts { storedDrafts = maybe w.drafts.storedDrafts (`Map.delete` w.drafts.storedDrafts) mDiscardOldId }
+                                    , ui     = w.ui { pendingImportDiscardDocId = Nothing }
                                     }
                                 )
                             )
@@ -2327,10 +2420,10 @@ handleMultiImportFileRead env seqNo importSeq readRes = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
-            | Just (JobMultiImport job) <- ws.activeBatchJob
+            | Just (JobMultiImport job) <- ws.transfer.activeBatchJob
             , st.device.authSessionSeq == seqNo
-            , ws.isImportingDocument
-            , ws.multiImport.multiImportSeq == importSeq
+            , ws.list.isImportingDocument
+            , ws.transfer.multiImport.multiImportSeq == importSeq
             , job.jobSeq == importSeq ->
                 case readRes of
                     FilePickSelected imported ->
@@ -2343,7 +2436,7 @@ handleMultiImportFileRead env seqNo importSeq readRes = do
                             Right createReq -> do
                                 let nextJob :: MultiImportJobState
                                     nextJob = job { currentFileName = imported.fileName }
-                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobMultiImport nextJob) })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobMultiImport nextJob) } })
                                 case authModeSession mode of
                                     Just session | st.device.networkStatus == NetworkOnline ->
                                         withAuthedApi env (\ api -> BackupZipAct . MultiImportItemCompleted seqNo importSeq <$> createDocument api session.csrfToken createReq)
@@ -2378,23 +2471,25 @@ handleMultiImportItemCompleted ::
 handleMultiImportItemCompleted env seqNo importSeq eDoc =
     guardAuthResponse env seqNo eDoc $
         withWorkspaceM $ \ ws ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobMultiImport job)
-                    | ws.isImportingDocument
-                    , ws.multiImport.multiImportSeq == importSeq
+                    | ws.list.isImportingDocument
+                    , ws.transfer.multiImport.multiImportSeq == importSeq
                     , job.jobSeq == importSeq ->
                         case eDoc of
                             Right createdDoc -> do
                                 cacheDocumentLocally env createdDoc
                                 modifyWorkspaceM $ \ w ->
-                                    let (okCnt, failCnt) = w.multiImport.multiImportLiveCounts
+                                    let (okCnt, failCnt) = w.transfer.multiImport.multiImportLiveCounts
                                     in  w
-                                            { multiImport = w.multiImport
+                                        { transfer = w.transfer
+                                            { multiImport = w.transfer.multiImport
                                                 { multiImportProgress   = Just (job.currentIndex + 1, job.totalFiles)
                                                 , multiImportLiveCounts = (okCnt + 1, failCnt)
                                                 , multiImportLastDoc    = Just createdDoc
                                                 }
                                             }
+                                        }
                                 stepSequentialMultiImport env seqNo (job { currentIndex = job.currentIndex + 1 })
                             Left apiErr -> do
                                 let detail :: Text
@@ -2427,10 +2522,10 @@ handleMultiImportOfflineItemSaved env seqNo importSeq eSaved = do
     st <- get
     case st.session of
         SessionWorkspace mode ws | st.device.authSessionSeq == seqNo ->
-            case ws.activeBatchJob of
+            case ws.transfer.activeBatchJob of
                 Just (JobMultiImport job)
-                    | ws.isImportingDocument
-                    , ws.multiImport.multiImportSeq == importSeq
+                    | ws.list.isImportingDocument
+                    , ws.transfer.multiImport.multiImportSeq == importSeq
                     , job.jobSeq == importSeq ->
                         case eSaved of
                             Left dbErr -> do
@@ -2445,15 +2540,17 @@ handleMultiImportOfflineItemSaved env seqNo importSeq eSaved = do
                                         withPending :: ClientState
                                         withPending = modifyWorkspace
                                             (\ w ->
-                                                let (okCnt, failCnt) = w.multiImport.multiImportLiveCounts
+                                                let (okCnt, failCnt) = w.transfer.multiImport.multiImportLiveCounts
                                                 in  w
-                                                        { pendingSaves = enqueuePendingSave pendingItem w.pendingSaves
-                                                        , multiImport  = w.multiImport
+                                                    { sync     = w.sync { pendingSaves = enqueuePendingSave pendingItem w.sync.pendingSaves }
+                                                    , transfer = w.transfer
+                                                        { multiImport = w.transfer.multiImport
                                                             { multiImportProgress   = Just (job.currentIndex + 1, job.totalFiles)
                                                             , multiImportLiveCounts = (okCnt + 1, failCnt)
                                                             , multiImportLastDoc    = Just localDoc
                                                             }
                                                         }
+                                                    }
                                             )
                                             withLru
                                     in  refreshOfflineSummariesInState withPending
@@ -2466,7 +2563,7 @@ handleMultiImportOfflineItemSaved env seqNo importSeq eSaved = do
 
                                 withPending :: ClientState
                                 withPending = modifyWorkspace
-                                    (\ w -> w { pendingSaves = enqueuePendingSave pendingItem w.pendingSaves })
+                                    (\ w -> w { sync = w.sync { pendingSaves = enqueuePendingSave pendingItem w.sync.pendingSaves } })
                                     withLru
                             in  refreshOfflineSummariesInState withPending
                         io_ (env.offlineStore.broadcastTabEvent (TabPendingUpdated (authModeUserId mode)))
@@ -2477,14 +2574,14 @@ handleMultiImportOfflineItemSaved env seqNo importSeq eSaved = do
 handleCancelMultiImport :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelMultiImport env =
     withWorkspaceM $ \ ws ->
-        when (ws.isImportingDocument && isJust ws.multiImport.multiImportProgress) $ do
-            maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) ws.multiImport.multiImportHandle
+        when (ws.list.isImportingDocument && isJust ws.transfer.multiImport.multiImportProgress) $ do
+            maybe (pure ()) (io_ . env.fileTransfer.abortImportSession) ws.transfer.multiImport.multiImportHandle
             finalizeSequentialMultiImport env True False False
 
 -- | 'ToggleImportParseFrontmatter' アクションを処理する: 通常 @.md@ インポート時の YAML Frontmatter 復元設定を切り替える
 handleToggleImportParseFrontmatter :: Effect () () ClientState ClientAction
 handleToggleImportParseFrontmatter =
-    modifyWorkspaceM (\ w -> w { importParseFrontmatter = not w.importParseFrontmatter })
+    modifyWorkspaceM (\ w -> w { transfer = w.transfer { importParseFrontmatter = not w.transfer.importParseFrontmatter } })
 
 -- | 'FileDropped' アクションを処理する: ワークスペースへのドラッグ＆ドロップ取り込みを振り分ける
 handleFileDropped :: ClientEnv -> FileDropEvent -> Effect () () ClientState ClientAction
@@ -2494,11 +2591,11 @@ handleFileDropped env dropEvt = do
             SessionWorkspace mode ws | not (authModeIsSwrPending mode) ->
                 let commonOk :: Bool
                     commonOk =
-                        not ws.isLoggingOut
+                        not ws.ui.isLoggingOut
                             && not (hasActiveBatchJob st)
-                            && not ws.isCreatingDocument
-                            && isNothing ws.duplicatingDocId
-                            && not ws.bulkOrganize.isMutating
+                            && not ws.list.isCreatingDocument
+                            && isNothing ws.organize.duplicatingDocId
+                            && not ws.organize.bulkOrganize.isMutating
                 in  ( commonOk && (not (hasBlockingModalOpen st) || isBackupModalOpen st)
                     , commonOk && not (hasBlockingModalOpen st)
                     )
@@ -2513,14 +2610,20 @@ handleFileDropped env dropEvt = do
                     let seqNo :: SessionSeq
                         seqNo = st.device.authSessionSeq
                     modifyWorkspaceM $ \ w -> w
-                        { activeModal  = Just ModalBackupZip
-                        , backupZip    = w.backupZip
-                            { zipExportError = Nothing
+                        { ui       = w.ui
+                            { activeModal = Just ModalBackupZip
+                            , activeMenu  = case w.ui.activeMenu of Just MenuWritingStats -> Just MenuWritingStats; _ -> Nothing
                             }
-                        , quickPalette = w.quickPalette
+                        , tools    = w.tools
+                            { quickPalette = w.tools.quickPalette
                             { commandPaletteQuery = ""
                             }
-                        , activeMenu   = case w.activeMenu of Just MenuWritingStats -> Just MenuWritingStats; _ -> Nothing
+                            }
+                        , transfer = w.transfer
+                            { backupZip = w.transfer.backupZip
+                            { zipExportError = Nothing
+                            }
+                            }
                         }
                     handleBackupOrZipFilePicked env seqNo bzPick
         FileDropMixedBackup _ ->
@@ -2539,9 +2642,9 @@ handleFileDropped env dropEvt = do
                     FilePickSession handle _ -> io_ (env.fileTransfer.abortImportSession handle)
                     _                        -> pure ()
                 else if isCurrentDocumentDirty st
-                    then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavDropImport pickRes unsupNames)) })
+                    then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavDropImport pickRes unsupNames)) } })
                     else do
-                        modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+                        modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
                         handleImportFilePickedWithUnsupported env pickRes unsupNames
 
 -- | 'DropImportConfirmed' アクションを処理する: 未保存確認ダイアログ経由で承認されたドラッグ＆ドロップテキストファイルを取り込む
@@ -2551,7 +2654,7 @@ handleDropImportConfirmed = handleImportFilePickedWithUnsupported
 -- | 'ExportCurrentDocument' アクションを処理する: 現在編集中の文書を Markdown またはプレーンテキストとしてダウンロードする
 handleExportCurrentDocument :: ClientEnv -> Effect () () ClientState ClientAction
 handleExportCurrentDocument env =
-    withWorkspaceM $ \ ws -> case ws.activeEditor of
+    withWorkspaceM $ \ ws -> case ws.editor.activeEditor of
         Nothing -> pure ()
         Just ed -> do
             let spec :: ExportSpec
@@ -2563,14 +2666,16 @@ handleOpenExportModal :: Effect () () ClientState ClientAction
 handleOpenExportModal =
     modify $ \ s -> case workspaceMaybe s of
         Just ws
-            | isJust ws.activeEditor
+            | isJust ws.editor.activeEditor
                 && not (isSettingsModalBusy s)
                 && not (hasBlockingModalOpen (closeModalIf isSettingsModal s)) ->
                 modifyWorkspace
                     (\ w -> w
-                        { activeModal  = Just ModalExport
-                        , quickPalette = w.quickPalette
+                        { ui    = w.ui { activeModal = Just ModalExport }
+                        , tools = w.tools
+                            { quickPalette = w.tools.quickPalette
                             { commandPaletteQuery = ""
+                            }
                             }
                         }
                     )
@@ -2632,7 +2737,7 @@ handleToggleExportStripMarkdown env =
 handleExecuteConvertedExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleExecuteConvertedExport env = do
     st <- get
-    for_ (workspaceMaybe st >>= (.activeEditor)) $ \ ed -> do
+    for_ (workspaceMaybe st >>= (.editor.activeEditor)) $ \ ed -> do
         let spec :: ExportSpec
             spec = buildConvertedExportSpecWithGfmBreaks st.device.displaySettings.device.markdownGfmBreaks ed.draft.titleInput ed.draft.body ed.draft.format st.device.exportOptions
         modify (closeModalIf (== ModalExport))
@@ -2642,7 +2747,7 @@ handleExecuteConvertedExport env = do
 handleCopyConvertedExport :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyConvertedExport env = do
     st <- get
-    for_ (workspaceMaybe st >>= (.activeEditor)) $ \ ed -> do
+    for_ (workspaceMaybe st >>= (.editor.activeEditor)) $ \ ed -> do
         let spec :: ExportSpec
             spec = buildConvertedExportSpecWithGfmBreaks st.device.displaySettings.device.markdownGfmBreaks ed.draft.titleInput ed.draft.body ed.draft.format st.device.exportOptions
         modify (closeModalIf (== ModalExport))
@@ -2663,7 +2768,7 @@ handleConvertedExportCopied env seqNo eRes = do
 handleCopyConvertedRichHtml :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyConvertedRichHtml env = do
     st <- get
-    for_ (workspaceMaybe st >>= (.activeEditor)) $ \ ed -> do
+    for_ (workspaceMaybe st >>= (.editor.activeEditor)) $ \ ed -> do
         let (htmlFrag, plainFallback) =
                 buildConvertedRichHtmlPayload st.device.displaySettings.device.markdownGfmBreaks ed.draft.body ed.draft.format st.device.exportOptions
         modify (closeModalIf (== ModalExport))
@@ -2698,16 +2803,16 @@ handleRequestImportDocument env = do
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
         unless (authModeIsSwrPending mode
                 || hasActiveBatchJob st
-                || ws.isCreatingDocument
-                || isJust ws.duplicatingDocId
-                || ws.bulkOrganize.isMutating
-                || ws.isLoggingOut) $ do
+                || ws.list.isCreatingDocument
+                || isJust ws.organize.duplicatingDocId
+                || ws.organize.bulkOrganize.isMutating
+                || ws.ui.isLoggingOut) $ do
             when (isBackupModalOpen st) $
                 modify (closeModalIf (== ModalBackupZip))
             if isCurrentDocumentDirty st
-                then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav NavImportDocument) })
+                then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavImportDocument) } })
                 else do
-                    modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+                    modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
                     executeNavigation env NavImportDocument
 
 -- | 'ImportFilePicked' アクションを処理する: ファイル選択ダイアログからの読み込み結果受信
@@ -2718,46 +2823,46 @@ handleImportFilePicked env pickRes =
 handleImportFilePickedWithUnsupported :: ClientEnv -> FilePickResult -> [Text] -> Effect () () ClientState ClientAction
 handleImportFilePickedWithUnsupported env pickRes unsupNames = case pickRes of
     FilePickCancelled ->
-        modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+        modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
     FilePickError err ->
-        modify $ \ s -> modifyWorkspace (\ w -> w { pendingImportDiscardDocId = Nothing })
+        modify $ \ s -> modifyWorkspace (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
             $ modifyDevice (\ d -> d { lastError = Just (formatFileImportError env.messages err) }) s
     FilePickSession handle fileNames -> do
         st <- get
         case st.session of
             SessionWorkspace _ ws
                 | not (hasActiveBatchJob st)
-                    && not ws.isCreatingDocument
-                    && not ws.isLoggingOut ->
+                    && not ws.list.isCreatingDocument
+                    && not ws.ui.isLoggingOut ->
                     let fromTrash :: Bool
-                        fromTrash = ws.filterState.status == StatusTrashed
+                        fromTrash = ws.list.filterState.status == StatusTrashed
 
                         targetFolder :: Maybe FolderPath
-                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.filterState
+                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.list.filterState
 
                         targetTags :: TagSet
-                        targetTags = case ws.filterState.tagSelection of
+                        targetTags = case ws.list.filterState.tagSelection of
                             TagFilterTags ts _ | not fromTrash -> ts
                             _                                  -> emptyTagSet
                     in  startSequentialMultiImport env st.device.authSessionSeq fromTrash targetFolder targetTags handle fileNames unsupNames
             _ -> do
                 io_ (env.fileTransfer.abortImportSession handle)
-                modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+                modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
     FilePickSelectedMany importedFiles readErrors -> do
         st <- get
         case st.session of
             SessionWorkspace mode ws
                 | not (hasActiveBatchJob st)
-                    && not ws.isCreatingDocument
-                    && not ws.isLoggingOut ->
+                    && not ws.list.isCreatingDocument
+                    && not ws.ui.isLoggingOut ->
                     let fromTrash :: Bool
-                        fromTrash = ws.filterState.status == StatusTrashed
+                        fromTrash = ws.list.filterState.status == StatusTrashed
 
                         targetFolder :: Maybe FolderPath
-                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.filterState
+                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.list.filterState
 
                         targetTags :: TagSet
-                        targetTags = case ws.filterState.tagSelection of
+                        targetTags = case ws.list.filterState.tagSelection of
                             TagFilterTags ts _ | not fromTrash -> ts
                             _                                  -> emptyTagSet
 
@@ -2765,7 +2870,7 @@ handleImportFilePickedWithUnsupported env pickRes unsupNames = case pickRes of
                         seqNo = st.device.authSessionSeq
 
                         parseFm :: Bool
-                        parseFm = ws.importParseFrontmatter
+                        parseFm = ws.transfer.importParseFrontmatter
 
                         unsupErrs :: [Text]
                         unsupErrs = map (\ fn -> prefixFileNameForError fn env.messages.backupZipUi.errDropUnsupportedFile) unsupNames
@@ -2774,55 +2879,59 @@ handleImportFilePickedWithUnsupported env pickRes unsupNames = case pickRes of
                                 modifyWorkspaceWithDeviceM $ \ d w ->
                                     ( d { lastError = Nothing, statusNotice = Nothing }
                                     , w
-                                        { isImportingDocument          = True
-                                        , pendingListReloadAfterImport = fromTrash
+                                        { list = w.list
+                                            { isImportingDocument          = True
+                                            , pendingListReloadAfterImport = fromTrash
+                                            }
                                         }
                                     )
                                 withAuthedApi env $ \ api -> BackupZipAct . MultiImportFinished seqNo <$>
                                     runMultiImport env.messages parseFm api session.csrfToken targetFolder targetTags importedFiles (map (formatFileImportError env.messages) readErrors <> unsupErrs)
                             _ ->
                                 runOfflineLocalImport env (authModeUserId mode) seqNo fromTrash targetFolder targetTags parseFm importedFiles (map (formatFileImportError env.messages) readErrors <> unsupErrs)
-            _ -> modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+            _ -> modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
     FilePickSelected imported -> do
         st <- get
         case st.session of
             SessionWorkspace mode ws
                 | not (hasActiveBatchJob st)
-                    && not ws.isCreatingDocument
-                    && not ws.isLoggingOut ->
+                    && not ws.list.isCreatingDocument
+                    && not ws.ui.isLoggingOut ->
                     let fromTrash :: Bool
-                        fromTrash = ws.filterState.status == StatusTrashed
+                        fromTrash = ws.list.filterState.status == StatusTrashed
 
                         targetFolder :: Maybe FolderPath
-                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.filterState
+                        targetFolder = if fromTrash then Nothing else selectedFolderPath ws.list.filterState
 
                         targetTags :: TagSet
-                        targetTags = case ws.filterState.tagSelection of
+                        targetTags = case ws.list.filterState.tagSelection of
                             TagFilterTags ts _ | not fromTrash -> ts
                             _                                  -> emptyTagSet
 
                         parseFm :: Bool
-                        parseFm = ws.importParseFrontmatter
+                        parseFm = ws.transfer.importParseFrontmatter
                     in  case authModeSession mode of
                             Just session | st.device.networkStatus == NetworkOnline ->
                                 case prepareImportedDocumentRequestWithFrontmatter parseFm imported targetFolder targetTags of
                                     Left err ->
                                         modifyWorkspaceWithDeviceM $ \ d w ->
                                             ( d { lastError = Just (formatFileImportError env.messages (withImportFileName imported.fileName err)) }
-                                            , w { pendingImportDiscardDocId = Nothing }
+                                            , w { ui = w.ui { pendingImportDiscardDocId = Nothing } }
                                             )
                                     Right createReq -> do
                                         modifyWorkspaceWithDeviceM $ \ d w ->
                                             ( d { lastError = Nothing, statusNotice = Nothing }
                                             , w
-                                                { isImportingDocument          = True
-                                                , pendingListReloadAfterImport = fromTrash
+                                                { list = w.list
+                                                    { isImportingDocument          = True
+                                                    , pendingListReloadAfterImport = fromTrash
+                                                    }
                                                 }
                                             )
                                         withAuthedApi env (\ api -> BackupZipAct . DocumentImported st.device.authSessionSeq imported.fileName <$> createDocument api session.csrfToken createReq)
                             _ ->
                                 runOfflineLocalImport env (authModeUserId mode) st.device.authSessionSeq fromTrash targetFolder targetTags parseFm [imported] []
-            _ -> modifyWorkspaceM (\ w -> w { pendingImportDiscardDocId = Nothing })
+            _ -> modifyWorkspaceM (\ w -> w { ui = w.ui { pendingImportDiscardDocId = Nothing } })
 
 -- | 'OfflineImportCreated' アクションを処理する: オフラインインポート (@local-*@) の作成・永続化完了応答 (認証世代, 作成レコード群, 失敗件数, 先頭エラー)
 handleOfflineImportCreated ::
@@ -2840,7 +2949,7 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                 okCount = length createdTuples
 
                 mDiscardOldId :: Maybe DocumentId
-                mDiscardOldId = if okCount > 0 then wsBefore.pendingImportDiscardDocId else Nothing
+                mDiscardOldId = if okCount > 0 then wsBefore.ui.pendingImportDiscardDocId else Nothing
 
                 mLastDoc :: Maybe Document
                 mLastDoc = case reverse createdTuples of
@@ -2882,7 +2991,7 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                         (\ acc (_, ps, cd) ->
                             let accLru :: ClientState
                                 accLru = insertCachedDocWithLru cd acc
-                            in  modifyWorkspace (\ w -> w { pendingSaves = enqueuePendingSave ps w.pendingSaves }) accLru
+                            in  modifyWorkspace (\ w -> w { sync = w.sync { pendingSaves = enqueuePendingSave ps w.sync.pendingSaves } }) accLru
                         )
                         withSelected
                         createdTuples
@@ -2892,17 +3001,19 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                         (\ d w ->
                             let nextFilter :: FilterState
                                 nextFilter =
-                                    if wsBefore.pendingListReloadAfterImport && okCount > 0
+                                    if wsBefore.list.pendingListReloadAfterImport && okCount > 0
                                         then defaultFilterState
-                                        else w.filterState
+                                        else w.list.filterState
                             in  ( d { lastError = summaryErr }
                                 , w
-                                    { isImportingDocument          = False
-                                    , pendingListReloadAfterImport = False
-                                    , pendingImportDiscardDocId    = Nothing
-                                    , storedDrafts                 = maybe w.storedDrafts (`Map.delete` w.storedDrafts) mDiscardOldId
-                                    , filterState                  = nextFilter
-                                    , pendingOfflineWrites         = w.pendingOfflineWrites + okCount
+                                    { list   = w.list
+                                        { isImportingDocument          = False
+                                        , pendingListReloadAfterImport = False
+                                        , filterState                  = nextFilter
+                                        }
+                                    , drafts = w.drafts { storedDrafts = maybe w.drafts.storedDrafts (`Map.delete` w.drafts.storedDrafts) mDiscardOldId }
+                                    , sync   = w.sync { pendingOfflineWrites = w.sync.pendingOfflineWrites + okCount }
+                                    , ui     = w.ui { pendingImportDiscardDocId = Nothing }
                                     }
                                 )
                         )
@@ -2914,25 +3025,29 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                                 uid = authModeUserId modeB
 
                                 cachedTags :: [Tag]
-                                cachedTags = collectCachedTagsByStatus uid wsB.filterState.status wsB.cachedDocSummaries
+                                cachedTags = collectCachedTagsByStatus uid wsB.list.filterState.status wsB.cache.cachedDocSummaries
 
                                 cachedFolderRes :: FolderListResponse
-                                cachedFolderRes = collectFolderListFromSummaries uid wsB.filterState.status wsB.cachedDocSummaries
+                                cachedFolderRes = collectFolderListFromSummaries uid wsB.list.filterState.status wsB.cache.cachedDocSummaries
 
                                 activeSummaries :: [DocumentSummary]
                                 activeSummaries = filterOfflineSummariesForState uid base
 
                                 useOfflineList :: Bool
-                                useOfflineList = wsB.isServingOfflineCache || base.device.networkStatus == NetworkOffline
+                                useOfflineList = wsB.cache.isServingOfflineCache || base.device.networkStatus == NetworkOffline
                             in  base
                                     { session = SessionWorkspace modeB wsB
-                                        { availableTags         = cachedTags
-                                        , availableFolders      = cachedFolderRes.folders
-                                        , folderCountsResponse  = cachedFolderRes
-                                        , documentSummaries     = if useOfflineList then activeSummaries else wsB.documentSummaries
-                                        , totalDocuments        = if useOfflineList then length activeSummaries else wsB.totalDocuments
-                                        , documentsNextCursor   = if useOfflineList then Nothing else wsB.documentsNextCursor
-                                        , isServingOfflineCache = useOfflineList || isNothing (authModeSession modeB)
+                                        { list     = wsB.list
+                                            { documentSummaries   = if useOfflineList then activeSummaries else wsB.list.documentSummaries
+                                            , totalDocuments      = if useOfflineList then length activeSummaries else wsB.list.totalDocuments
+                                            , documentsNextCursor = if useOfflineList then Nothing else wsB.list.documentsNextCursor
+                                            }
+                                        , organize = wsB.organize
+                                            { availableTags        = cachedTags
+                                            , availableFolders     = cachedFolderRes.folders
+                                            , folderCountsResponse = cachedFolderRes
+                                            }
+                                        , cache    = wsB.cache { isServingOfflineCache = useOfflineList || isNothing (authModeSession modeB) }
                                         }
                                     }
                         _ -> base
@@ -2960,26 +3075,28 @@ handleDocumentImported env seqNo fileName eDoc =
     guardAuthResponse env seqNo eDoc $ do
         stBefore <- get
         let shouldReloadList :: Bool
-            shouldReloadList = withWorkspaceOr False (.pendingListReloadAfterImport) stBefore
+            shouldReloadList = withWorkspaceOr False (.list.pendingListReloadAfterImport) stBefore
 
             mDiscardOldId :: Maybe DocumentId
             mDiscardOldId = case eDoc of
-                Right _ -> workspaceMaybe stBefore >>= (.pendingImportDiscardDocId)
+                Right _ -> workspaceMaybe stBefore >>= (.ui.pendingImportDiscardDocId)
                 Left _  -> Nothing
         modify $ \ s ->
             let base :: ClientState
                 base = modifyWorkspace
                     (\ w -> w
-                        { isImportingDocument          = False
-                        , pendingListReloadAfterImport = False
-                        , pendingImportDiscardDocId    = Nothing
-                        , storedDrafts                 = maybe w.storedDrafts (`Map.delete` w.storedDrafts) mDiscardOldId
+                        { list   = w.list
+                            { isImportingDocument          = False
+                            , pendingListReloadAfterImport = False
+                            }
+                        , drafts = w.drafts { storedDrafts = maybe w.drafts.storedDrafts (`Map.delete` w.drafts.storedDrafts) mDiscardOldId }
+                        , ui     = w.ui { pendingImportDiscardDocId = Nothing }
                         }
                     )
                     (applyDocumentCreated env.messages eDoc s)
             in  case eDoc of
                     Right _ -> setAutoDismissNotice (env.messages.noticeImportedPrefix <> fileName)
-                        $ modifyWorkspace (\ w -> w { filterState = if shouldReloadList then defaultFilterState else w.filterState }) base
+                        $ modifyWorkspace (\ w -> w { list = w.list { filterState = if shouldReloadList then defaultFilterState else w.list.filterState } }) base
                     Left apiErr ->
                         modifyDevice (\ d -> d { lastError = Just (prefixFileNameForError fileName (formatApiClientError env.messages apiErr)) }) base
         for_ (currentUserId stBefore) $ \ uid ->
@@ -3020,8 +3137,10 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm im
             , statusNotice = Nothing
             }
         , w
-            { isImportingDocument          = True
-            , pendingListReloadAfterImport = fromTrash
+            { list = w.list
+                { isImportingDocument          = True
+                , pendingListReloadAfterImport = fromTrash
+                }
             }
         )
     io $ do
@@ -3111,7 +3230,7 @@ startBulkExportBodyFetch env seqNo job summaries =
             localOnlyPending :: [PendingSyncSave]
             localOnlyPending =
                 [ ps
-                | ps <- Map.elems ws.pendingSaves
+                | ps <- Map.elems ws.sync.pendingSaves
                 , ps.ownerId == uid
                 , not (Set.member ps.docId seenServerIds)
                 ]
@@ -3121,7 +3240,7 @@ startBulkExportBodyFetch env seqNo job summaries =
         if totalCnt == 0
             then io (pure (BackupZipAct (BulkExportFinished seqNo (Right (Right 0)))))
             else do
-                let (incTrashed, incRevs) = ws.bulkExport.bulkExportOptions
+                let (incTrashed, incRevs) = ws.transfer.bulkExport.bulkExportOptions
 
                     nextJob :: BulkExportOnlineJob
                     nextJob = job
@@ -3129,8 +3248,10 @@ startBulkExportBodyFetch env seqNo job summaries =
                         , beoStage      = BulkOnlineStartingStream deduped localOnlyPending
                         }
                 modifyWorkspaceM $ \ w -> w
-                    { bulkExport     = w.bulkExport { bulkExportProgress = Just (0, totalCnt) }
-                    , activeBatchJob = Just (JobBulkExportOnline nextJob)
+                    { transfer = w.transfer
+                        { bulkExport     = w.transfer.bulkExport { bulkExportProgress = Just (0, totalCnt) }
+                        , activeBatchJob = Just (JobBulkExportOnline nextJob)
+                        }
                     }
                 io $ do
                     now <- env.getCurrentUtcTime
@@ -3148,7 +3269,7 @@ appendOrFetchBulkExportRevisions ::
     -> Effect () () ClientState ClientAction
 appendOrFetchBulkExportRevisions env seqNo job handle remaining localOnlyPending effectiveDoc =
     withWorkspaceM $ \ ws -> do
-        let (_, incRevs) = ws.bulkExport.bulkExportOptions
+        let (_, incRevs) = ws.transfer.bulkExport.bulkExportOptions
         if incRevs && not (isLocalDocumentId effectiveDoc.id)
             then do
                 let firstLim :: Maybe ListLimit
@@ -3158,7 +3279,7 @@ appendOrFetchBulkExportRevisions env seqNo job handle remaining localOnlyPending
                     nextJob = job
                         { beoStage = BulkOnlineLoadingRevs handle effectiveDoc remaining localOnlyPending []
                         }
-                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
                 withAuthedApi env $ \ api ->
                     BackupZipAct . BulkExportDocRevisionsLoaded seqNo job.beoJobSeq
                         <$> listDocumentRevisionsFiltered api effectiveDoc.id False Nothing firstLim Nothing Nothing
@@ -3168,7 +3289,7 @@ appendOrFetchBulkExportRevisions env seqNo job handle remaining localOnlyPending
                         { beoDoneCount = job.beoDoneCount + 1
                         , beoStage     = BulkOnlineStreaming handle remaining localOnlyPending
                         }
-                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
                 io (BackupZipAct . BulkExportDocAppended seqNo job.beoJobSeq <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
 
 stepBulkExportRevisionDetail ::
@@ -3188,14 +3309,14 @@ stepBulkExportRevisionDetail env seqNo job handle effectiveDoc remaining localOn
             { beoDoneCount = job.beoDoneCount + 1
             , beoStage     = BulkOnlineStreaming handle remaining localOnlyPending
             }
-    modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+    modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
     io (BackupZipAct . BulkExportDocAppended seqNo job.beoJobSeq <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc (Just (reverse accDetails)))
 stepBulkExportRevisionDetail env seqNo job handle effectiveDoc remaining localOnlyPending accDetails (revNum : restRevNums) = do
     let nextJob :: BulkExportOnlineJob
         nextJob = job
             { beoStage = BulkOnlineLoadingRevDetails handle effectiveDoc remaining localOnlyPending accDetails restRevNums
             }
-    modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+    modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
     withAuthedApi env $ \ api ->
         BackupZipAct . BulkExportDocRevisionDetailLoaded seqNo job.beoJobSeq
             <$> getDocumentRevision api effectiveDoc.id revNum
@@ -3261,12 +3382,14 @@ stepBulkExportBodyFetch ::
     -> Effect () () ClientState ClientAction
 stepBulkExportBodyFetch env seqNo job handle remaining localOnlyPending =
     withWorkspaceWithModeM $ \ mode ws ->
-        when (ws.bulkExport.isBulkExporting && ws.bulkExport.bulkExportSeq == job.beoJobSeq) $
+        when (ws.transfer.bulkExport.isBulkExporting && ws.transfer.bulkExport.bulkExportSeq == job.beoJobSeq) $
             case remaining of
                 [] -> do
                     modifyWorkspaceM $ \ w -> w
-                        { bulkExport     = w.bulkExport { bulkExportProgress = Just (job.beoTotalCount, job.beoTotalCount) }
-                        , activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle [] localOnlyPending })
+                        { transfer = w.transfer
+                            { bulkExport     = w.transfer.bulkExport { bulkExportProgress = Just (job.beoTotalCount, job.beoTotalCount) }
+                            , activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineStreaming handle [] localOnlyPending })
+                            }
                         }
                     io $ do
                         eRest <- appendPendingDocs handle localOnlyPending
@@ -3280,13 +3403,13 @@ stepBulkExportBodyFetch env seqNo job handle remaining localOnlyPending =
                                     Left err -> Left err
                                     Right () -> Right job.beoTotalCount
                 (summary : rest) -> do
-                    modifyWorkspaceM (\ w -> w { bulkExport = w.bulkExport { bulkExportProgress = Just (job.beoDoneCount, job.beoTotalCount) } })
+                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { bulkExport = w.transfer.bulkExport { bulkExportProgress = Just (job.beoDoneCount, job.beoTotalCount) } } })
                     let uid :: UserId
                         uid = authModeUserId mode
 
                         mPending :: Maybe PendingSyncSave
-                        mPending = findOwnedPendingSave uid summary.id ws.pendingSaves
-                    case lruLookup summary.id ws.cachedDocLru of
+                        mPending = findOwnedPendingSave uid summary.id ws.sync.pendingSaves
+                    case lruLookup summary.id ws.cache.cachedDocLru of
                         Just cd
                             | cd.document.revision == summary.revision
                                 && cd.document.updatedAt == summary.updatedAt
@@ -3295,17 +3418,17 @@ stepBulkExportBodyFetch env seqNo job handle remaining localOnlyPending =
                                     effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
                                 in  appendOrFetchBulkExportRevisions env seqNo job handle rest localOnlyPending effectiveDoc
                         _ ->
-                            let (_, incRevs) = ws.bulkExport.bulkExportOptions
-                            in  case (not incRevs && not ws.bulkExport.bulkBatchFetchUnsupported, authModeSession mode) of
+                            let (_, incRevs) = ws.transfer.bulkExport.bulkExportOptions
+                            in  case (not incRevs && not ws.transfer.bulkExport.bulkBatchFetchUnsupported, authModeSession mode) of
                                     (True, Just session) -> do
                                         let (batchTargets, afterBatch) =
-                                                takeUncachedExportBatch False (Just uid) ws.cachedDocLru.entries exportBatchFetchChunkSize (summary : rest)
+                                                takeUncachedExportBatch False (Just uid) ws.cache.cachedDocLru.entries exportBatchFetchChunkSize (summary : rest)
 
                                             nextJob :: BulkExportOnlineJob
                                             nextJob = job
                                                 { beoStage = BulkOnlineBatchFetching handle batchTargets afterBatch localOnlyPending
                                                 }
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
                                         withAuthedApi env $ \ api ->
                                             BackupZipAct . BulkExportBatchLoaded seqNo job.beoJobSeq
                                                 <$> batchFetchDocuments api session.csrfToken (map (.id) batchTargets)
@@ -3314,7 +3437,7 @@ stepBulkExportBodyFetch env seqNo job handle remaining localOnlyPending =
                                             nextJob = job
                                                 { beoStage = BulkOnlineStreaming handle rest localOnlyPending
                                                 }
-                                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOnline nextJob) } })
                                         withAuthedApi env (\ api -> BackupZipAct . BulkExportDocLoaded seqNo job.beoJobSeq <$> getDocument api summary.id)
   where
     appendPendingDocs :: JsHandle BulkStreamTag -> [PendingSyncSave] -> IO (Either Text ())
@@ -3335,12 +3458,14 @@ stepOfflineBulkExport ::
     -> Effect () () ClientState ClientAction
 stepOfflineBulkExport env seqNo job handle remaining localOnlyPending =
     withWorkspaceWithModeM $ \ mode ws ->
-        when (ws.bulkExport.isBulkExporting && ws.bulkExport.bulkExportSeq == job.befJobSeq) $
+        when (ws.transfer.bulkExport.isBulkExporting && ws.transfer.bulkExport.bulkExportSeq == job.befJobSeq) $
             case remaining of
                 [] -> do
                     modifyWorkspaceM $ \ w -> w
-                        { bulkExport     = w.bulkExport { bulkExportProgress = Just (job.befTotalCount, job.befTotalCount) }
-                        , activeBatchJob = Just (JobBulkExportOffline job { befStage = BulkOfflineStreaming handle Nothing [] localOnlyPending })
+                        { transfer = w.transfer
+                            { bulkExport     = w.transfer.bulkExport { bulkExportProgress = Just (job.befTotalCount, job.befTotalCount) }
+                            , activeBatchJob = Just (JobBulkExportOffline job { befStage = BulkOfflineStreaming handle Nothing [] localOnlyPending })
+                            }
                         }
                     io $ do
                         eRest <- appendPendingDocs handle localOnlyPending
@@ -3354,15 +3479,15 @@ stepOfflineBulkExport env seqNo job handle remaining localOnlyPending =
                                     Left err -> Left err
                                     Right () -> Right job.befTotalCount
                 (targetId : rest) -> do
-                    modifyWorkspaceM (\ w -> w { bulkExport = w.bulkExport { bulkExportProgress = Just (job.befDoneCount, job.befTotalCount) } })
+                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { bulkExport = w.transfer.bulkExport { bulkExportProgress = Just (job.befDoneCount, job.befTotalCount) } } })
                     let uid :: UserId
                         uid = authModeUserId mode
 
                         mPending :: Maybe PendingSyncSave
-                        mPending = findOwnedPendingSave uid targetId ws.pendingSaves
+                        mPending = findOwnedPendingSave uid targetId ws.sync.pendingSaves
 
-                        (incTrashed, _) = ws.bulkExport.bulkExportOptions
-                    case lruLookup targetId ws.cachedDocLru of
+                        (incTrashed, _) = ws.transfer.bulkExport.bulkExportOptions
+                    case lruLookup targetId ws.cache.cachedDocLru of
                         Just cd | cd.ownerId == uid && (incTrashed || not (isTrashed cd.document)) -> do
                             let effectiveDoc :: Document
                                 effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
@@ -3372,14 +3497,14 @@ stepOfflineBulkExport env seqNo job handle remaining localOnlyPending =
                                     { befDoneCount = job.befDoneCount + 1
                                     , befStage     = BulkOfflineStreaming handle Nothing rest localOnlyPending
                                     }
-                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOffline nextJob) })
+                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOffline nextJob) } })
                             io (BackupZipAct . OfflineBulkExportDocAppended seqNo job.befJobSeq <$> env.fileTransfer.appendBulkExportDocWithRevisions handle effectiveDoc Nothing)
                         _ -> do
                             let nextJob :: BulkExportOfflineJob
                                 nextJob = job
                                     { befStage = BulkOfflineStreaming handle (Just targetId) rest localOnlyPending
                                     }
-                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOffline nextJob) })
+                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobBulkExportOffline nextJob) } })
                             io (BackupZipAct . OfflineBulkExportDocLoaded seqNo job.befJobSeq <$> env.offlineStore.getCachedDocument uid targetId)
   where
     appendPendingDocs :: JsHandle BulkStreamTag -> [PendingSyncSave] -> IO (Either Text ())
@@ -3444,10 +3569,10 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
     let memActive :: Map DocumentId Document
         memActive = Map.fromList
             [ (cd.document.id, effectiveDoc)
-            | cd <- lruElems ws.cachedDocLru
+            | cd <- lruElems ws.cache.cachedDocLru
             , cd.ownerId == uid
             , not (isTrashed cd.document)
-            , let effectiveDoc = case findOwnedPendingSave uid cd.document.id ws.pendingSaves of
+            , let effectiveDoc = case findOwnedPendingSave uid cd.document.id ws.sync.pendingSaves of
                       Just ps -> overlayPendingSaveOnDocument ps cd.document
                       Nothing -> cd.document
             ]
@@ -3458,7 +3583,7 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
             | cs <- storedSummaries
             , cs.ownerId == uid
             , not (isSummaryTrashed cs.summary)
-            , let effectiveSummary = case findOwnedPendingSave uid cs.summary.id ws.pendingSaves of
+            , let effectiveSummary = case findOwnedPendingSave uid cs.summary.id ws.sync.pendingSaves of
                       Just ps ->
                           DocumentSummary
                               { id        = cs.summary.id
@@ -3482,7 +3607,7 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
         rawLocalOnly :: [PendingSyncSave]
         rawLocalOnly =
             [ ps
-            | ps <- Map.elems ws.pendingSaves
+            | ps <- Map.elems ws.sync.pendingSaves
             , ps.ownerId == uid
             , not (Set.member ps.docId allCachedIdSet)
             ]
@@ -3492,7 +3617,7 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
                 (Set.toList allCachedIdSet, rawLocalOnly)
             ZipScopeCurrentFilter ->
                 let baseOffline :: OfflineDocumentFilter
-                    baseOffline = filterStateToOfflineFilter ws.filterState
+                    baseOffline = filterStateToOfflineFilter ws.list.filterState
 
                     offlineFlt :: OfflineDocumentFilter
                     offlineFlt = OfflineDocumentFilter
@@ -3509,7 +3634,7 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
                     offlineFltNoSearch = offlineFlt { rawSearch = "" }
 
                     parsedSearch :: ParsedSearchQuery
-                    parsedSearch = parseSearchQueryText ws.filterState.searchInput
+                    parsedSearch = parseSearchQueryText ws.list.filterState.searchInput
 
                     memMatched :: [DocumentSummary]
                     memMatched = filterCachedDocumentsByFilter
@@ -3551,7 +3676,7 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
 
                     matchedCachedIdSet :: Set DocumentId
                     matchedCachedIdSet = Set.fromList (map (.id) (memMatched <> metaMatched <> bodyOnlyMatched))
-                in  (Set.toList matchedCachedIdSet, filterPendingSavesForZipScope uid ZipScopeCurrentFilter ws.filterState rawLocalOnly)
+                in  (Set.toList matchedCachedIdSet, filterPendingSavesForZipScope uid ZipScopeCurrentFilter ws.list.filterState rawLocalOnly)
 
         cachedFolders :: [Maybe FolderPath]
         cachedFolders =
@@ -3591,13 +3716,13 @@ startZipExportBodyFetch env seqNo job summaries =
             rawLocal :: [PendingSyncSave]
             rawLocal =
                 [ ps
-                | ps <- Map.elems ws.pendingSaves
+                | ps <- Map.elems ws.sync.pendingSaves
                 , ps.ownerId == uid
                 , not (Set.member ps.docId seenServerIds)
                 ]
 
             localOnlyPending :: [PendingSyncSave]
-            localOnlyPending = filterPendingSavesForZipScope uid job.zeoScope ws.filterState rawLocal
+            localOnlyPending = filterPendingSavesForZipScope uid job.zeoScope ws.list.filterState rawLocal
 
             totalCnt :: Int
             totalCnt = length deduped + length localOnlyPending
@@ -3606,7 +3731,7 @@ startZipExportBodyFetch env seqNo job summaries =
             else do
                 let effectiveSummaryFolders :: [Maybe FolderPath]
                     effectiveSummaryFolders =
-                        [ case findOwnedPendingSave uid sm.id ws.pendingSaves of
+                        [ case findOwnedPendingSave uid sm.id ws.sync.pendingSaves of
                             Just ps -> ps.folder
                             Nothing -> sm.folder
                         | sm <- deduped
@@ -3621,8 +3746,10 @@ startZipExportBodyFetch env seqNo job summaries =
                         , zeoStage      = ZipOnlineStartingStream deduped localOnlyPending usedSeed
                         }
                 modifyWorkspaceM $ \ w -> w
-                    { backupZip      = w.backupZip { zipExportProgress = Just (0, totalCnt) }
-                    , activeBatchJob = Just (JobZipExportOnline nextJob)
+                    { transfer = w.transfer
+                        { backupZip      = w.transfer.backupZip { zipExportProgress = Just (0, totalCnt) }
+                        , activeBatchJob = Just (JobZipExportOnline nextJob)
+                        }
                     }
                 io $ do
                     now <- env.getCurrentUtcTime
@@ -3640,12 +3767,14 @@ stepZipExportBodyFetch ::
     -> Effect () () ClientState ClientAction
 stepZipExportBodyFetch env seqNo job handle usedPaths remaining localOnlyPending =
     withWorkspaceWithModeM $ \ mode ws ->
-        when (ws.backupZip.isZipExporting && ws.backupZip.zipExportSeq == job.zeoJobSeq) $
+        when (ws.transfer.backupZip.isZipExporting && ws.transfer.backupZip.zipExportSeq == job.zeoJobSeq) $
             case remaining of
                 [] -> do
                     modifyWorkspaceM $ \ w -> w
-                        { backupZip      = w.backupZip { zipExportProgress = Just (job.zeoTotalCount, job.zeoTotalCount) }
-                        , activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths [] localOnlyPending })
+                        { transfer = w.transfer
+                            { backupZip      = w.transfer.backupZip { zipExportProgress = Just (job.zeoTotalCount, job.zeoTotalCount) }
+                            , activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineStreaming handle usedPaths [] localOnlyPending })
+                            }
                         }
                     io $ do
                         eRest <- appendPendingZipDocs env handle usedPaths localOnlyPending
@@ -3659,13 +3788,13 @@ stepZipExportBodyFetch env seqNo job handle usedPaths remaining localOnlyPending
                                     Left err -> Left err
                                     Right () -> Right job.zeoTotalCount
                 (summary : rest) -> do
-                    modifyWorkspaceM (\ w -> w { backupZip = w.backupZip { zipExportProgress = Just (job.zeoDoneCount, job.zeoTotalCount) } })
+                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { backupZip = w.transfer.backupZip { zipExportProgress = Just (job.zeoDoneCount, job.zeoTotalCount) } } })
                     let uid :: UserId
                         uid = authModeUserId mode
 
                         mPending :: Maybe PendingSyncSave
-                        mPending = findOwnedPendingSave uid summary.id ws.pendingSaves
-                    case lruLookup summary.id ws.cachedDocLru of
+                        mPending = findOwnedPendingSave uid summary.id ws.sync.pendingSaves
+                    case lruLookup summary.id ws.cache.cachedDocLru of
                         Just cd
                             | cd.ownerId == uid
                                 && cd.document.revision == summary.revision
@@ -3686,19 +3815,19 @@ stepZipExportBodyFetch env seqNo job handle usedPaths remaining localOnlyPending
                                         { zeoDoneCount = job.zeoDoneCount + 1
                                         , zeoStage     = ZipOnlineStreaming handle nextUsed rest localOnlyPending
                                         }
-                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline nextJob) })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline nextJob) } })
                                 io (BackupZipAct . ZipExportDocAppended seqNo job.zeoJobSeq <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
                         _ ->
-                            case (not ws.backupZip.zipBatchFetchUnsupported, authModeSession mode) of
+                            case (not ws.transfer.backupZip.zipBatchFetchUnsupported, authModeSession mode) of
                                 (True, Just session) -> do
                                     let (batchTargets, afterBatch) =
-                                            takeUncachedExportBatch True (Just uid) ws.cachedDocLru.entries exportBatchFetchChunkSize (summary : rest)
+                                            takeUncachedExportBatch True (Just uid) ws.cache.cachedDocLru.entries exportBatchFetchChunkSize (summary : rest)
 
                                         nextJob :: ZipExportOnlineJob
                                         nextJob = job
                                             { zeoStage = ZipOnlineBatchFetching handle usedPaths batchTargets afterBatch localOnlyPending
                                             }
-                                    modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline nextJob) })
+                                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline nextJob) } })
                                     withAuthedApi env $ \ api ->
                                         BackupZipAct . ZipExportBatchLoaded seqNo job.zeoJobSeq
                                             <$> batchFetchDocuments api session.csrfToken (map (.id) batchTargets)
@@ -3707,7 +3836,7 @@ stepZipExportBodyFetch env seqNo job handle usedPaths remaining localOnlyPending
                                         nextJob = job
                                             { zeoStage = ZipOnlineStreaming handle usedPaths rest localOnlyPending
                                             }
-                                    modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline nextJob) })
+                                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOnline nextJob) } })
                                     withAuthedApi env (\ api -> BackupZipAct . ZipExportDocLoaded seqNo job.zeoJobSeq <$> getDocument api summary.id)
 
 stepOfflineZipExport ::
@@ -3721,7 +3850,7 @@ stepOfflineZipExport ::
     -> Effect () () ClientState ClientAction
 stepOfflineZipExport env seqNo job handle usedPaths remaining localOnlyPending =
     withWorkspaceWithModeM $ \ mode ws ->
-        when (ws.backupZip.isZipExporting && ws.backupZip.zipExportSeq == job.zefJobSeq) $
+        when (ws.transfer.backupZip.isZipExporting && ws.transfer.backupZip.zipExportSeq == job.zefJobSeq) $
             case remaining of
                 [] ->
                     if job.zefTotalCount == 0
@@ -3730,8 +3859,10 @@ stepOfflineZipExport env seqNo job handle usedPaths remaining localOnlyPending =
                             io (pure (BackupZipAct (ZipExportFinished seqNo job.zefJobSeq (Right (Right 0)))))
                         else do
                             modifyWorkspaceM $ \ w -> w
-                                { backupZip      = w.backupZip { zipExportProgress = Just (job.zefTotalCount, job.zefTotalCount) }
-                                , activeBatchJob = Just (JobZipExportOffline job { zefStage = ZipOfflineStreaming handle usedPaths Nothing [] localOnlyPending })
+                                { transfer = w.transfer
+                                    { backupZip      = w.transfer.backupZip { zipExportProgress = Just (job.zefTotalCount, job.zefTotalCount) }
+                                    , activeBatchJob = Just (JobZipExportOffline job { zefStage = ZipOfflineStreaming handle usedPaths Nothing [] localOnlyPending })
+                                    }
                                 }
                             io $ do
                                 eRest <- appendPendingZipDocs env handle usedPaths localOnlyPending
@@ -3745,13 +3876,13 @@ stepOfflineZipExport env seqNo job handle usedPaths remaining localOnlyPending =
                                             Left err -> Left err
                                             Right () -> Right job.zefTotalCount
                 (targetId : rest) -> do
-                    modifyWorkspaceM (\ w -> w { backupZip = w.backupZip { zipExportProgress = Just (job.zefDoneCount, job.zefTotalCount) } })
+                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { backupZip = w.transfer.backupZip { zipExportProgress = Just (job.zefDoneCount, job.zefTotalCount) } } })
                     let uid :: UserId
                         uid = authModeUserId mode
 
                         mPending :: Maybe PendingSyncSave
-                        mPending = findOwnedPendingSave uid targetId ws.pendingSaves
-                    case lruLookup targetId ws.cachedDocLru of
+                        mPending = findOwnedPendingSave uid targetId ws.sync.pendingSaves
+                    case lruLookup targetId ws.cache.cachedDocLru of
                         Just cd | cd.ownerId == uid && not (isTrashed cd.document) -> do
                             let effectiveDoc :: Document
                                 effectiveDoc = maybe cd.document (`overlayPendingSaveOnDocument` cd.document) mPending
@@ -3763,14 +3894,14 @@ stepOfflineZipExport env seqNo job handle usedPaths remaining localOnlyPending =
                                     { zefDoneCount = job.zefDoneCount + 1
                                     , zefStage     = ZipOfflineStreaming handle nextUsed Nothing rest localOnlyPending
                                     }
-                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOffline nextJob) })
+                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOffline nextJob) } })
                             io (BackupZipAct . OfflineZipExportDocAppended seqNo job.zefJobSeq <$> env.fileTransfer.appendZipExportEntry handle entrySpec)
                         _ -> do
                             let nextJob :: ZipExportOfflineJob
                                 nextJob = job
                                     { zefStage = ZipOfflineStreaming handle usedPaths (Just targetId) rest localOnlyPending
                                     }
-                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOffline nextJob) })
+                            modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobZipExportOffline nextJob) } })
                             io (BackupZipAct . OfflineZipExportDocLoaded seqNo job.zefJobSeq <$> env.offlineStore.getCachedDocument uid targetId)
 
 appendPendingZipDocs :: ClientEnv -> JsHandle ZipStreamTag -> Set Text -> [PendingSyncSave] -> IO (Either Text ())
@@ -3795,27 +3926,31 @@ applyPickedBackupFile env seqNo imported =
     case parseBackupBundleJson imported.content of
         Left parseErr ->
             modifyWorkspaceM $ \ w -> w
-                { backupZip = w.backupZip
+                { transfer = w.transfer
+                    { backupZip = w.transfer.backupZip
                     { selectedFileName   = Just imported.fileName
                     , parsedBundle       = Nothing
                     , parsedZipArchive   = Nothing
                     , parseError         = Just (formatBackupParseError env.messages.backupZipUi parseErr)
                     , existingSummaries  = Nothing
                     , isLoadingExisting  = False
-                    , restoreExistingSeq = nextReqSeq w.backupZip.restoreExistingSeq
+                    , restoreExistingSeq = nextReqSeq w.transfer.backupZip.restoreExistingSeq
                     , restoreFirstError  = Nothing
                     , restoreReport      = Nothing
+                    }
                     }
                 }
         Right bundle -> do
             modifyWorkspaceM $ \ w -> w
-                { backupZip = w.backupZip
+                { transfer = w.transfer
+                    { backupZip = w.transfer.backupZip
                     { selectedFileName  = Just imported.fileName
                     , parsedBundle      = Just bundle
                     , parsedZipArchive  = Nothing
                     , parseError        = Nothing
                     , restoreFirstError = Nothing
                     , restoreReport     = Nothing
+                    }
                     }
                 }
             refreshBackupRestoreExistingSummaries env seqNo
@@ -3825,12 +3960,14 @@ refreshBackupRestoreExistingSummaries env seqNo = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) -> do
         let nextExistingSeq :: ReqSeq RestoreExistingTag
-            nextExistingSeq = nextReqSeq ws.backupZip.restoreExistingSeq
+            nextExistingSeq = nextReqSeq ws.transfer.backupZip.restoreExistingSeq
         modifyWorkspaceM $ \ w -> w
-            { backupZip = w.backupZip
+            { transfer = w.transfer
+                { backupZip = w.transfer.backupZip
                 { existingSummaries  = Nothing
                 , isLoadingExisting  = True
                 , restoreExistingSeq = nextExistingSeq
+                }
                 }
             }
         case authModeSession mode of
@@ -3921,7 +4058,7 @@ stepRestore ::
 stepRestore env seqNo job = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.backupZip.isRestoring && ws.backupZip.restoreSeq == job.rjJobSeq) $
+        when (ws.transfer.backupZip.isRestoring && ws.transfer.backupZip.restoreSeq == job.rjJobSeq) $
             case job.rjSource of
                 RestoreSourceJson [] ->
                     finishBackupRestore env BackupRestoreReport
@@ -3942,7 +4079,7 @@ stepRestore env seqNo job = do
 
                             nextJob :: RestoreJobState
                             nextJob = job { rjSource = RestoreSourceJson rest }
-                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobRestore nextJob) })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobRestore nextJob) } })
                         case authModeSession mode of
                             Just session | st.device.networkStatus == NetworkOnline ->
                                 withAuthedApi env (\ api -> BackupZipAct . RestoreItemCompleted seqNo job.rjJobSeq <$> createDocument api session.csrfToken createReq)
@@ -3973,7 +4110,7 @@ stepRestore env seqNo job = do
                     | otherwise -> do
                         let nextJob :: RestoreJobState
                             nextJob = job { rjSource = RestoreSourceZip zipHandle (Just cand) rest }
-                        modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobRestore nextJob) })
+                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobRestore nextJob) } })
                         io (BackupZipAct . ZipRestoreEntryRead seqNo job.rjJobSeq <$> env.fileTransfer.readZipImportEntry zipHandle cand.zipCandIndex)
 
 finishBackupRestore :: ClientEnv -> BackupRestoreReport -> Effect () () ClientState ClientAction
@@ -3994,15 +4131,17 @@ finishBackupRestore env report = do
     modify $ \ s ->
         setMaybeNotice noticeTuple $ modifyWorkspace
             (\ w -> w
-                { backupZip = w.backupZip
+                { transfer = w.transfer
+                    { backupZip      = w.transfer.backupZip
                     { isRestoring       = False
                     , restoreProgress   = Nothing
                     , restoreFirstError = Nothing
                     , restoreReport     = Just report
                     }
-                , activeBatchJob = case w.activeBatchJob of
+                    , activeBatchJob = case w.transfer.activeBatchJob of
                     Just JobRestore{} -> Nothing
                     other             -> other
+                    }
                 }
             )
             s
@@ -4126,13 +4265,13 @@ startSequentialMultiImport env seqNo fromTrash targetFolder targetTags handle fi
             unsupErrs = map (\ fn -> prefixFileNameForError fn env.messages.backupZipUi.errDropUnsupportedFile) unsupNames
 
             nextImportSeq :: ReqSeq MultiImportTag
-            nextImportSeq = nextReqSeq ws.multiImport.multiImportSeq
+            nextImportSeq = nextReqSeq ws.transfer.multiImport.multiImportSeq
         if totalFiles == 0
             then do
                 io_ (env.fileTransfer.abortImportSession handle)
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = summarizeImportErrors unsupErrs }
-                    , w { pendingImportDiscardDocId = Nothing }
+                    , w { ui = w.ui { pendingImportDiscardDocId = Nothing } }
                     )
             else do
                 let initJob :: MultiImportJobState
@@ -4144,14 +4283,17 @@ startSequentialMultiImport env seqNo fromTrash targetFolder targetTags handle fi
                         , currentFileName  = ""
                         , targetFolder     = targetFolder
                         , targetTags       = targetTags
-                        , parseFrontmatter = ws.importParseFrontmatter
+                        , parseFrontmatter = ws.transfer.importParseFrontmatter
                         }
                 modifyWorkspaceWithDeviceM $ \ d w ->
                     ( d { lastError = Nothing, statusNotice = Nothing }
                     , w
-                        { isImportingDocument          = True
-                        , pendingListReloadAfterImport = fromTrash
-                        , multiImport                  = MultiImportState
+                        { list     = w.list
+                            { isImportingDocument          = True
+                            , pendingListReloadAfterImport = fromTrash
+                            }
+                        , transfer = w.transfer
+                            { multiImport    = MultiImportState
                             { multiImportSeq        = nextImportSeq
                             , multiImportHandle     = Just handle
                             , multiImportProgress   = Just (0, totalFiles)
@@ -4159,7 +4301,8 @@ startSequentialMultiImport env seqNo fromTrash targetFolder targetTags handle fi
                             , multiImportLastDoc    = Nothing
                             , multiImportErrorsRev  = reverse unsupErrs
                             }
-                        , activeBatchJob               = Just (JobMultiImport initJob)
+                            , activeBatchJob = Just (JobMultiImport initJob)
+                            }
                         }
                     )
                 stepSequentialMultiImport env seqNo initJob
@@ -4172,26 +4315,28 @@ stepSequentialMultiImport ::
 stepSequentialMultiImport env seqNo job = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (st.device.authSessionSeq == seqNo && ws.isImportingDocument && ws.multiImport.multiImportSeq == job.jobSeq) $
+        when (st.device.authSessionSeq == seqNo && ws.list.isImportingDocument && ws.transfer.multiImport.multiImportSeq == job.jobSeq) $
             if job.currentIndex >= job.totalFiles
                 then do
                     io_ (env.fileTransfer.abortImportSession job.handle)
                     finalizeSequentialMultiImport env False False False
                 else do
-                    modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobMultiImport job) })
+                    modifyWorkspaceM (\ w -> w { transfer = w.transfer { activeBatchJob = Just (JobMultiImport job) } })
                     io (BackupZipAct . MultiImportFileRead seqNo job.jobSeq <$> env.fileTransfer.readImportSessionFile job.handle job.currentIndex)
 
 recordSequentialMultiImportFailure :: Text -> Int -> Int -> Effect () () ClientState ClientAction
 recordSequentialMultiImportFailure errMsg doneCnt totalFiles =
     modifyWorkspaceM $ \ w ->
-        let (okCnt, failCnt) = w.multiImport.multiImportLiveCounts
+        let (okCnt, failCnt) = w.transfer.multiImport.multiImportLiveCounts
         in  w
-                { multiImport = w.multiImport
+            { transfer = w.transfer
+                { multiImport = w.transfer.multiImport
                     { multiImportProgress   = Just (doneCnt, totalFiles)
                     , multiImportLiveCounts = (okCnt, failCnt + 1)
-                    , multiImportErrorsRev  = errMsg : w.multiImport.multiImportErrorsRev
+                    , multiImportErrorsRev  = errMsg : w.transfer.multiImport.multiImportErrorsRev
                     }
                 }
+            }
 
 finalizeSequentialMultiImport ::
        ClientEnv
@@ -4205,22 +4350,22 @@ finalizeSequentialMultiImport env wasCancelled stoppedByQuota stoppedOffline = d
         let bUi :: BackupZipUiMessages
             bUi = env.messages.backupZipUi
 
-            (okCount, failCount) = wsBefore.multiImport.multiImportLiveCounts
+            (okCount, failCount) = wsBefore.transfer.multiImport.multiImportLiveCounts
 
             lastCreated :: Maybe Document
-            lastCreated = wsBefore.multiImport.multiImportLastDoc
+            lastCreated = wsBefore.transfer.multiImport.multiImportLastDoc
 
             allErrs :: [Text]
-            allErrs = reverse wsBefore.multiImport.multiImportErrorsRev
+            allErrs = reverse wsBefore.transfer.multiImport.multiImportErrorsRev
 
             mFirstErr :: Maybe Text
             mFirstErr = summarizeImportErrors allErrs
 
             shouldReloadList :: Bool
-            shouldReloadList = wsBefore.pendingListReloadAfterImport
+            shouldReloadList = wsBefore.list.pendingListReloadAfterImport
 
             mDiscardOldId :: Maybe DocumentId
-            mDiscardOldId = if okCount > 0 then wsBefore.pendingImportDiscardDocId else Nothing
+            mDiscardOldId = if okCount > 0 then wsBefore.ui.pendingImportDiscardDocId else Nothing
 
             failSuffix :: Text
             failSuffix
@@ -4267,15 +4412,19 @@ finalizeSequentialMultiImport env wasCancelled stoppedByQuota stoppedOffline = d
                     (\ d w ->
                         ( d { lastError = summaryErr }
                         , w
-                            { isImportingDocument          = False
-                            , pendingListReloadAfterImport = False
-                            , pendingImportDiscardDocId    = Nothing
-                            , multiImport                  = resetMultiImportState w.multiImport
-                            , activeBatchJob               = case w.activeBatchJob of
+                            { list     = w.list
+                                { isImportingDocument          = False
+                                , pendingListReloadAfterImport = False
+                                , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else w.list.filterState
+                                }
+                            , drafts   = w.drafts { storedDrafts = maybe w.drafts.storedDrafts (`Map.delete` w.drafts.storedDrafts) mDiscardOldId }
+                            , ui       = w.ui { pendingImportDiscardDocId = Nothing }
+                            , transfer = w.transfer
+                                { multiImport    = resetMultiImportState w.transfer.multiImport
+                                , activeBatchJob = case w.transfer.activeBatchJob of
                                 Just JobMultiImport{} -> Nothing
                                 other                 -> other
-                            , storedDrafts                 = maybe w.storedDrafts (`Map.delete` w.storedDrafts) mDiscardOldId
-                            , filterState                  = if shouldReloadList && okCount > 0 then defaultFilterState else w.filterState
+                                }
                             }
                         )
                     )
@@ -4283,7 +4432,7 @@ finalizeSequentialMultiImport env wasCancelled stoppedByQuota stoppedOffline = d
                     & setMaybeNotice summaryNotice
             in  case nextState.session of
                     SessionWorkspace modeN wsN
-                        | okCount > 0 && (wsN.isServingOfflineCache || nextState.device.networkStatus == NetworkOffline || isNothing (authModeSession modeN)) ->
+                        | okCount > 0 && (wsN.cache.isServingOfflineCache || nextState.device.networkStatus == NetworkOffline || isNothing (authModeSession modeN)) ->
                             refreshOfflineSummariesInState nextState
                     _ -> nextState
         let uid :: UserId

@@ -63,6 +63,12 @@ import           TamaTsuzura.Client.State
     , QuickPaletteState(..)
     , SavedSearchState(..)
     , TemplateModalState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsToolsState(..)
+    , WsUiState(..)
+    , WsEditorState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
     , authModeSession
     , authModeUserId
@@ -122,7 +128,7 @@ handleTemplateAction env act = case act of
     TemplateOpenModal -> do
         st <- get
         for_ (workspaceWithMode st) $ \ (mode, ws) ->
-            when (not ws.isLoggingOut
+            when (not ws.ui.isLoggingOut
                     && not (isSwrPending st)
                     && (isTemplateModalOpen st || not (hasBlockingModalOpen st))) $ do
                 let authSeq :: SessionSeq
@@ -132,20 +138,22 @@ handleTemplateAction env act = case act of
                         base = closeAllMenus (resetQuickSwitcherSearchState s)
                     in  modifyWorkspace
                             (\ w -> w
-                                { activeModal   = Just ModalTemplate
-                                , quickPalette  = w.quickPalette
+                                { ui    = w.ui { activeModal = Just ModalTemplate }
+                                , tools = w.tools
+                                    { quickPalette  = w.tools.quickPalette
                                     { commandPaletteQuery = ""
                                     , paletteActiveIndex  = 0
                                     }
-                                , templateModal = w.templateModal
+                                    , templateModal = w.tools.templateModal
                                     { confirmDeleteId = Nothing
                                     , formError       = Nothing
+                                    }
                                     }
                                 }
                             )
                             base
                 io (TemplateAct . TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
-                when (not ws.templateModal.serverLoaded && null ws.templates) $ do
+                when (not ws.tools.templateModal.serverLoaded && null ws.tools.templates) $ do
                     let uid :: UserId
                         uid = authModeUserId mode
                     io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
@@ -154,12 +162,14 @@ handleTemplateAction env act = case act of
     TemplateCloseModal -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (not ws.templateModal.saving && isNothing ws.templateModal.deletingId) $
+            when (not ws.tools.templateModal.saving && isNothing ws.tools.templateModal.deletingId) $
                 modify $ \ s -> closeModalIf (== ModalTemplate) $ modifyWorkspace
                     (\ w -> w
-                        { templateModal = w.templateModal
+                        { tools = w.tools
+                            { templateModal = w.tools.templateModal
                             { confirmDeleteId = Nothing
                             , formError       = Nothing
+                            }
                             }
                         }
                     )
@@ -173,18 +183,18 @@ handleTemplateAction env act = case act of
             loadUserTemplatesFromServer env
     TemplateUpdateCreateTitle txt ->
         modifyWorkspaceM $ \ w -> w
-            { templateModal = w.templateModal { createTitleInput = txt }
+            { tools = w.tools { templateModal = w.tools.templateModal { createTitleInput = txt } }
             }
     TemplateTogglePreview tid -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws -> do
             let nextPreview :: Maybe TemplateId
                 nextPreview =
-                    if ws.templateModal.previewId == Just tid
+                    if ws.tools.templateModal.previewId == Just tid
                         then Nothing
                         else Just tid
             modifyWorkspaceM $ \ w -> w
-                { templateModal = w.templateModal { previewId = nextPreview }
+                { tools = w.tools { templateModal = w.tools.templateModal { previewId = nextPreview } }
                 }
             when (isJust nextPreview) $
                 io (TemplateAct . TemplatePreviewTimeLoaded st.device.authSessionSeq <$> env.getCurrentUtcTime)
@@ -194,19 +204,21 @@ handleTemplateAction env act = case act of
             let isBusy :: Bool
                 isBusy =
                     isSwrPending st
-                        || ws.isCreatingDocument
-                        || ws.isImportingDocument
-                        || isJust ws.duplicatingDocId
-                        || ws.bulkOrganize.isMutating
-                        || ws.bulkTrash.isBulkTrashMutating
-                        || ws.templateModal.saving
-                        || isJust ws.templateModal.deletingId
+                        || ws.list.isCreatingDocument
+                        || ws.list.isImportingDocument
+                        || isJust ws.organize.duplicatingDocId
+                        || ws.organize.bulkOrganize.isMutating
+                        || ws.transfer.bulkTrash.isBulkTrashMutating
+                        || ws.tools.templateModal.saving
+                        || isJust ws.tools.templateModal.deletingId
             unless isBusy $
-                case find (\ t -> t.id == tid) ws.templates of
+                case find (\ t -> t.id == tid) ws.tools.templates of
                     Nothing ->
                         modifyWorkspaceM $ \ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { formError = Just env.messages.templateUi.errTemplateNotFoundLocal
+                                }
                                 }
                             }
                     Just tpl -> do
@@ -217,42 +229,45 @@ handleTemplateAction env act = case act of
                             customTitle =
                                 if fromPalette
                                     then ""
-                                    else ws.templateModal.createTitleInput
+                                    else ws.tools.templateModal.createTitleInput
 
                             nextRecent :: [PaletteCommandKey]
                             nextRecent =
                                 if fromPalette
-                                    then recordMruItem maxRecentCommands (PalKeyTemplateCreate tid) ws.quickPalette.recentCmdKeys
-                                    else ws.quickPalette.recentCmdKeys
+                                    then recordMruItem maxRecentCommands (PalKeyTemplateCreate tid) ws.tools.quickPalette.recentCmdKeys
+                                    else ws.tools.quickPalette.recentCmdKeys
                         modify $ \ s ->
                             let base :: ClientState
                                 base = if fromPalette then resetQuickSwitcherSearchState s else s
                             in  closeModalIf (\ m -> m == ModalCommandPalette || m == ModalTemplate) $ modifyWorkspace
                                     (\ w -> w
-                                        { quickPalette  = w.quickPalette
+                                        { tools = w.tools
+                                            { quickPalette  = w.tools.quickPalette
                                             { commandPaletteQuery = ""
                                             , paletteActiveIndex  = 0
                                             , recentCmdKeys       = nextRecent
                                             }
-                                        , templateModal = w.templateModal
+                                            , templateModal = w.tools.templateModal
                                             { confirmDeleteId = Nothing
                                             , formError       = Nothing
+                                            }
                                             }
                                         }
                                     )
                                     base
                         if isCurrentDocumentDirty st
-                            then modifyWorkspaceM (\ w -> w { activeConfirm = Just (DlgPendingNav (NavCreateFromTemplate tpl customTitle)) })
+                            then modifyWorkspaceM (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavCreateFromTemplate tpl customTitle)) } })
                             else executeNavigation env (NavCreateFromTemplate tpl customTitle)
     TemplateStartCreate ->
         modifyWorkspaceM $ \ w -> w
-            { templateModal = clearTemplateForm w.templateModal
+            { tools = w.tools { templateModal = clearTemplateForm w.tools.templateModal }
             }
     TemplateStartEdit tid -> do
         st <- get
-        for_ (workspaceMaybe st >>= \ ws -> find (\ t -> t.id == tid) ws.templates) $ \ tpl ->
+        for_ (workspaceMaybe st >>= \ ws -> find (\ t -> t.id == tid) ws.tools.templates) $ \ tpl ->
             modifyWorkspaceM $ \ w -> w
-                { templateModal = w.templateModal
+                { tools = w.tools
+                    { templateModal = w.tools.templateModal
                     { editingId       = Just tpl.id
                     , confirmDeleteId = Nothing
                     , nameInput       = toText tpl.name
@@ -263,19 +278,21 @@ handleTemplateAction env act = case act of
                     , tagsInput       = formatTagsInput tpl.tags
                     , formError       = Nothing
                     }
+                    }
                 }
     TemplateFillFromCurrentDoc -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            for_ ws.activeEditor $ \ ed ->
+            for_ ws.editor.activeEditor $ \ ed ->
                 let suggestedName :: Text
                     suggestedName
-                        | not (Txt.null (Txt.strip ws.templateModal.nameInput)) = ws.templateModal.nameInput
+                        | not (Txt.null (Txt.strip ws.tools.templateModal.nameInput)) = ws.tools.templateModal.nameInput
                         | not (Txt.null (Txt.strip ed.draft.titleInput))           = Txt.take maxTemplateNameLength (Txt.strip ed.draft.titleInput)
                         | otherwise                                                = ""
                 in  modify $ setAutoDismissNotice env.messages.templateUi.noticeFilledFromCurrentDoc . modifyWorkspace
                         (\ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { nameInput   = suggestedName
                                 , titleInput  = ed.draft.titleInput
                                 , bodyInput   = toText ed.draft.body
@@ -284,83 +301,94 @@ handleTemplateAction env act = case act of
                                 , tagsInput   = ed.draft.tagsInput
                                 , formError   = Nothing
                                 }
+                                }
                             }
                         )
     TemplateUpdateName txt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { nameInput = txt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { nameInput = txt, formError = Nothing } } })
     TemplateUpdateTitlePattern txt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { titleInput = txt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { titleInput = txt, formError = Nothing } } })
     TemplateUpdateBodyPattern txt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { bodyInput = txt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { bodyInput = txt, formError = Nothing } } })
     TemplateUpdateFormat fmt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { formatInput = fmt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { formatInput = fmt, formError = Nothing } } })
     TemplateUpdateFolder txt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { folderInput = txt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { folderInput = txt, formError = Nothing } } })
     TemplateUpdateTags txt ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { tagsInput = txt, formError = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { tagsInput = txt, formError = Nothing } } })
     TemplateSubmitForm -> do
         st <- get
         for_ (workspaceWithMode st) $ \ (mode, ws) ->
-            when (not ws.templateModal.saving && isNothing ws.templateModal.deletingId && not (isSwrPending st)) $
+            when (not ws.tools.templateModal.saving && isNothing ws.tools.templateModal.deletingId && not (isSwrPending st)) $
                 case authModeSession mode of
                     Just session | st.device.networkStatus == NetworkOnline ->
-                        case validateTemplateForm ws.templateModal of
+                        case validateTemplateForm ws.tools.templateModal of
                             Left vErr ->
                                 modifyWorkspaceM $ \ w -> w
-                                    { templateModal = w.templateModal
+                                    { tools = w.tools
+                                        { templateModal = w.tools.templateModal
                                         { formError = Just (formatValidationError env.messages vErr)
+                                        }
                                         }
                                     }
                             Right upsertReq -> do
                                 let authSeq :: SessionSeq
                                     authSeq = st.device.authSessionSeq
                                 modifyWorkspaceM $ \ w -> w
-                                    { templateModal = w.templateModal
+                                    { tools = w.tools
+                                        { templateModal = w.tools.templateModal
                                         { saving    = True
                                         , formError = Nothing
                                         }
+                                        }
                                     }
-                                case ws.templateModal.editingId of
+                                case ws.tools.templateModal.editingId of
                                     Nothing ->
                                         withAuthedApi env (\ api -> TemplateAct . TemplateSaved authSeq False <$> createTemplate api session.csrfToken upsertReq)
                                     Just editId ->
                                         withAuthedApi env (\ api -> TemplateAct . TemplateSaved authSeq True <$> updateTemplate api session.csrfToken editId upsertReq)
                     _ ->
                         modifyWorkspaceM $ \ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { formError = Just env.messages.templateUi.errTemplateRequiresOnline
+                                }
                                 }
                             }
     TemplateRequestDelete tid -> do
         st <- get
         for_ (workspaceWithMode st) $ \ (mode, ws) ->
-            when (not ws.templateModal.saving && isNothing ws.templateModal.deletingId) $
+            when (not ws.tools.templateModal.saving && isNothing ws.tools.templateModal.deletingId) $
                 if st.device.networkStatus == NetworkOnline && isJust (authModeSession mode)
-                    then modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { confirmDeleteId = Just tid, formError = Nothing } })
-                    else modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { formError = Just env.messages.templateUi.errTemplateRequiresOnline } })
+                    then modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { confirmDeleteId = Just tid, formError = Nothing } } })
+                    else modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { formError = Just env.messages.templateUi.errTemplateRequiresOnline } } })
     TemplateCancelDelete ->
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { confirmDeleteId = Nothing } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { confirmDeleteId = Nothing } } })
     TemplateConfirmDelete tid -> do
         st <- get
         for_ (workspaceWithMode st) $ \ (mode, ws) ->
-            when (not ws.templateModal.saving && isNothing ws.templateModal.deletingId && not (isSwrPending st)) $
+            when (not ws.tools.templateModal.saving && isNothing ws.tools.templateModal.deletingId && not (isSwrPending st)) $
                 case authModeSession mode of
                     Just session | st.device.networkStatus == NetworkOnline -> do
                         let authSeq :: SessionSeq
                             authSeq = st.device.authSessionSeq
                         modifyWorkspaceM $ \ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { deletingId      = Just tid
                                 , confirmDeleteId = Nothing
                                 , formError       = Nothing
+                                }
                                 }
                             }
                         withAuthedApi env (\ api -> TemplateAct . TemplateDeleted authSeq tid <$> deleteTemplate api session.csrfToken tid)
                     _ ->
                         modifyWorkspaceM $ \ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { confirmDeleteId = Nothing
                                 , formError       = Just env.messages.templateUi.errTemplateRequiresOnline
+                                }
                                 }
                             }
     TemplatePreviewTimeLoaded a1 a2 ->
@@ -379,7 +407,7 @@ handleTemplatePreviewTimeLoaded :: SessionSeq -> UTCTime -> Effect () () ClientS
 handleTemplatePreviewTimeLoaded authSeq now = do
     st <- get
     when (authSeq == st.device.authSessionSeq) $
-        modifyWorkspaceM (\ w -> w { templateModal = w.templateModal { previewNow = Just now } })
+        modifyWorkspaceM (\ w -> w { tools = w.tools { templateModal = w.tools.templateModal { previewNow = Just now } } })
 
 -- | @GET /api/templates@ の結果を受信し、一覧更新と IndexedDB ローカルキャッシュ永続化を行う。
 handleTemplatesLoaded ::
@@ -392,25 +420,29 @@ handleTemplatesLoaded env authSeq reqSeq eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (reqSeq == ws.templateModal.requestSeq) $ case eRes of
+            when (reqSeq == ws.tools.templateModal.requestSeq) $ case eRes of
                 Right res -> do
                     modifyWorkspaceM $ \ w -> w
-                        { templates     = sortTemplatesDesc res.templates
-                        , templateModal = w.templateModal
+                        { tools = w.tools
+                            { templates     = sortTemplatesDesc res.templates
+                            , templateModal = w.tools.templateModal
                             { serverLoaded = True
                             , loading      = False
+                            }
                             }
                         }
                     persistCachedTemplates env
                 Left err ->
                     modify $ \ s -> modifyWorkspace
                         (\ w -> w
-                            { templateModal = w.templateModal
+                            { tools = w.tools
+                                { templateModal = w.tools.templateModal
                                 { loading   = False
                                 , formError =
                                     if isTemplateModalOpen s
                                         then Just (formatApiClientError env.messages err)
-                                        else w.templateModal.formError
+                                        else w.tools.templateModal.formError
+                                }
                                 }
                             }
                         )
@@ -435,21 +467,25 @@ handleTemplateSaved env authSeq isUpdate eTpl =
                 modify $ setAutoDismissNotice noticeTxt . modifyWorkspace
                     (\ w ->
                         let nextList :: [DocumentTemplate]
-                            nextList = sortTemplatesDesc (savedTpl : filter (\ t -> t.id /= savedTpl.id) w.templates)
+                            nextList = sortTemplatesDesc (savedTpl : filter (\ t -> t.id /= savedTpl.id) w.tools.templates)
                         in  w
+                            { tools = w.tools
                                 { templates     = nextList
-                                , templateModal = (clearTemplateForm w.templateModal)
+                                , templateModal = (clearTemplateForm w.tools.templateModal)
                                     { saving       = False
                                     , serverLoaded = True
                                     }
                                 }
+                            }
                     )
                 persistCachedTemplates env
             Left err ->
                 modifyWorkspaceM $ \ w -> w
-                    { templateModal = w.templateModal
+                    { tools = w.tools
+                        { templateModal = w.tools.templateModal
                         { saving    = False
                         , formError = Just (formatApiClientError env.messages err)
+                        }
                         }
                     }
 
@@ -467,19 +503,20 @@ handleTemplateDeleted env authSeq deletedId eRes =
                 modify $ setAutoDismissNotice env.messages.templateUi.noticeTemplateDeleted . modifyWorkspace
                     (\ w ->
                         let nextList :: [DocumentTemplate]
-                            nextList = filter (\ t -> t.id /= deletedId) w.templates
+                            nextList = filter (\ t -> t.id /= deletedId) w.tools.templates
 
                             wasEditing :: Bool
-                            wasEditing = w.templateModal.editingId == Just deletedId
+                            wasEditing = w.tools.templateModal.editingId == Just deletedId
 
                             baseModal :: TemplateModalState
                             baseModal =
                                 if wasEditing
-                                    then clearTemplateForm w.templateModal
-                                    else w.templateModal
+                                    then clearTemplateForm w.tools.templateModal
+                                    else w.tools.templateModal
                         in  w
+                            { tools = w.tools
                                 { templates     = nextList
-                                , quickPalette  = w.quickPalette { recentCmdKeys = removeMruItem (PalKeyTemplateCreate deletedId) w.quickPalette.recentCmdKeys }
+                                , quickPalette  = w.tools.quickPalette { recentCmdKeys = removeMruItem (PalKeyTemplateCreate deletedId) w.tools.quickPalette.recentCmdKeys }
                                 , templateModal = baseModal
                                     { deletingId      = Nothing
                                     , confirmDeleteId = Nothing
@@ -487,14 +524,17 @@ handleTemplateDeleted env authSeq deletedId eRes =
                                     , serverLoaded    = True
                                     }
                                 }
+                            }
                     )
                 persistCachedTemplates env
             Left err ->
                 modifyWorkspaceM $ \ w -> w
-                    { templateModal = w.templateModal
+                    { tools = w.tools
+                        { templateModal = w.tools.templateModal
                         { deletingId      = Nothing
                         , confirmDeleteId = Nothing
                         , formError       = Just (formatApiClientError env.messages err)
+                        }
                         }
                     }
 
@@ -507,33 +547,41 @@ handleTemplateDocReadyToCreate ::
 handleTemplateDocReadyToCreate env authSeq createReq = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (authSeq == st.device.authSessionSeq && not (isSwrPending st) && not ws.isCreatingDocument && not ws.isImportingDocument) $
+        when (authSeq == st.device.authSessionSeq && not (isSwrPending st) && not ws.list.isCreatingDocument && not ws.list.isImportingDocument) $
             case authModeSession mode of
                 Just session | st.device.networkStatus == NetworkOnline -> do
                     let fromTrash :: Bool
-                        fromTrash = ws.filterState.status == StatusTrashed
+                        fromTrash = ws.list.filterState.status == StatusTrashed
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d
                             { lastError    = Nothing
                             , statusNotice = Nothing
                             }
                         , w
-                            { isCreatingDocument           = True
-                            , pendingListReloadAfterCreate = fromTrash
-                            , savedSearch                  = w.savedSearch { pendingSearchJump = Nothing }
-                            , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
-                            , templateModal                = w.templateModal
+                            { list     = w.list
+                                { isCreatingDocument           = True
+                                , pendingListReloadAfterCreate = fromTrash
+                                }
+                            , organize = w.organize
+                                { savedSearch  = w.organize.savedSearch { pendingSearchJump = Nothing }
+                                , bulkOrganize = w.organize.bulkOrganize { pendingCreateFolder = Nothing }
+                                }
+                            , tools    = w.tools
+                                { templateModal = w.tools.templateModal
                                 { pendingCreateReq = Just createReq
                                 , createTitleInput = ""
+                                }
                                 }
                             }
                         )
                     withAuthedApi env (\ api -> DocumentsAct . DocumentCreated authSeq <$> createDocument api session.csrfToken createReq)
                 _ -> do
                     modifyWorkspaceM $ \ w -> w
-                        { templateModal = w.templateModal
+                        { tools = w.tools
+                            { templateModal = w.tools.templateModal
                             { pendingCreateReq = Just createReq
                             , createTitleInput = ""
+                            }
                             }
                         }
                     createLocalOfflineDocumentFromRequest env createReq

@@ -32,6 +32,8 @@ import           TamaTsuzura.Client.State
     , DeviceState(..)
     , MobilePane(..)
     , SessionState(..)
+    , WsEditorState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -97,14 +99,14 @@ viewClient msgs state = case state.session of
   where
     isZenMode :: Bool
     isZenMode = case state.session of
-        SessionWorkspace _ ws -> ws.zenModeActive
+        SessionWorkspace _ ws -> ws.ui.zenModeActive
         _                     -> False
 
     appClass :: Text
     appClass =
         let baseClass :: Text
             baseClass = case state.session of
-                SessionWorkspace _ ws -> case ws.mobilePane of
+                SessionWorkspace _ ws -> case ws.editor.mobilePane of
                     PaneList   -> "tt-app tt-pane-list"
                     PaneEditor -> "tt-app tt-pane-editor"
                 _ -> "tt-app tt-app-auth"

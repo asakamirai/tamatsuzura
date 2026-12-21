@@ -26,8 +26,8 @@
 ## 次のタスク
 
 ### M84: Android PWA Wasm バイナリ＆メモリフットプリント抜本削減・LMK 耐性強化
-- [ ] **Phase 1**: `ghc_wasm_jsffi` カスタムセクション除去、`cabal.project.wasm` 最適化フラグ比較検証、`WorkspaceState` サブレコード分割およびコード／`data` 削減（`P-BOOT-02`, `P-MEM-01`）（← 次）
-- [ ] **Phase 2**: GHC Wasm RTS チューニング実測ゲート＆導入、モバイル向け Haskell キャッシュ上限縮小・参照解放、`code-languages.js` 遅延化・CodeMirror 履歴有界化（`P-MEM-02`, `P-MEM-03`, `P-MEM-04` 残り）
+- [x] **Phase 1**: `ghc_wasm_jsffi` カスタムセクション除去、`cabal.project.wasm` 最適化フラグ検証・適用（`-funfolding-use-threshold=8 -fno-full-laziness`・`shared: False`）、`WorkspaceState` 11 サブレコード分割（`P-BOOT-02`, `P-MEM-01` — 本番 Wasm `19.25→12.69 MiB` / code `-39.9%`）
+- [ ] **Phase 2**: GHC Wasm RTS チューニング実測ゲート＆導入、モバイル向け Haskell キャッシュ上限縮小・参照解放、`code-languages.js` 遅延化・CodeMirror 履歴有界化（`P-MEM-02`, `P-MEM-03`, `P-MEM-04` 残り）（← 次）
 - [ ] **Phase 3**: `hidden` / `freeze` 時バックグラウンドメモリ解放（Haskell GC＋JS/DOM キャッシュ破棄）、前後実測＆完了アーカイブ（`P-MEM-05`）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

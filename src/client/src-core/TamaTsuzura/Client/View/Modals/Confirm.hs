@@ -45,6 +45,11 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , WorkspaceAuthMode
     , WorkspaceLoadState(..)
+    , WsAccountState(..)
+    , WsDraftState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
     , WorkspaceState(..)
     , authModeSession
     )
@@ -101,7 +106,7 @@ viewConfirmDialog msgs state mode ws dlg = case dlg of
                 "tt-btn tt-btn-danger"
     DlgEmptyTrash ->
         let hasTrashFilter :: Bool
-            hasTrashFilter = hasActiveFilters ws.filterState
+            hasTrashFilter = hasActiveFilters ws.list.filterState
         in  viewConfirmModal
                 (if hasTrashFilter then msgs.confirmEmptyFilteredTrashTitle else msgs.confirmEmptyTrashTitle)
                 (if hasTrashFilter then msgs.confirmEmptyFilteredTrashBody else msgs.confirmEmptyTrashBody)
@@ -112,7 +117,7 @@ viewConfirmDialog msgs state mode ws dlg = case dlg of
                 "tt-btn tt-btn-danger"
     DlgBulkPermanentDelete ->
         let cnt :: Int
-            cnt = Set.size ws.bulkOrganize.selectedDocIds
+            cnt = Set.size ws.organize.bulkOrganize.selectedDocIds
         in  viewConfirmModal
                 msgs.organizeUi.confirmBulkPermanentDelTitle
                 (msgs.organizeUi.confirmBulkPermanentDelPrefix <> Txt.pack (show cnt) <> msgs.organizeUi.confirmBulkPermanentDelSuffix)
@@ -133,16 +138,16 @@ viewConfirmDialog msgs state mode ws dlg = case dlg of
     DlgPendingNav NavLogout ->
         let hasPendingOrConflicts :: Bool
             hasPendingOrConflicts =
-                not (Map.null ws.pendingSaves)
-                    || not (Map.null ws.syncConflicts)
+                not (Map.null ws.sync.pendingSaves)
+                    || not (Map.null ws.sync.syncConflicts)
 
             hasStoredOrOrphanedDrafts :: Bool
             hasStoredOrOrphanedDrafts =
-                not (Map.null ws.storedDrafts)
-                    || not (Map.null ws.orphanedDrafts)
+                not (Map.null ws.drafts.storedDrafts)
+                    || not (Map.null ws.drafts.orphanedDrafts)
 
             hasUnverifiedProtected :: Bool
-            hasUnverifiedProtected = ws.workspaceLoad.logoutProtectedWarning
+            hasUnverifiedProtected = ws.account.workspaceLoad.logoutProtectedWarning
 
             isDirty :: Bool
             isDirty = isCurrentDocumentDirty state

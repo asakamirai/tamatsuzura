@@ -61,6 +61,9 @@ import           TamaTsuzura.Client.State
     , SecretText(..)
     , SessionState(..)
     , ShareExpiryPreset(..)
+    , WsTransferState(..)
+    , WsUiState(..)
+    , WsEditorState(..)
     , WorkspaceState(..)
     , advanceResetCountersFrom
     , authModeSession
@@ -123,34 +126,37 @@ handleShareAction env act = case act of
         st <- get
         when (st.device.authSessionSeq == authSeq) $
             modifyWorkspaceM $ \ ws ->
-                if ws.activeModal == Just ModalShare && ws.shareModal.fetchSeq == seqNo
-                    then ws { shareModal = ws.shareModal { originUrl = originTxt } }
+                if ws.ui.activeModal == Just ModalShare && ws.transfer.shareModal.fetchSeq == seqNo
+                    then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { originUrl = originTxt } } }
                     else ws
     ShareStatusLoaded authSeq seqNo docId eRes ->
         handleShareStatusLoaded env authSeq seqNo docId eRes
     ShareSelectExpiry preset ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare && not ws.shareModal.submitting
-                then ws { shareModal = ws.shareModal { expiryPreset = preset, modalError = Nothing, copiedNotice = False } }
+            if ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting
+                then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { expiryPreset = preset, modalError = Nothing, copiedNotice = False } } }
                 else ws
     ShareInputPasscode raw ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare && not ws.shareModal.submitting
+            if ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting
                 then ws
-                    { shareModal = ws.shareModal
+                    { transfer = ws.transfer
+                        { shareModal = ws.transfer.shareModal
                         { passcodeInput = raw
-                        , clearPasscode = isSecretEmpty raw && ws.shareModal.clearPasscode
+                        , clearPasscode = isSecretEmpty raw && ws.transfer.shareModal.clearPasscode
                         , modalError    = Nothing
+                        }
                         }
                     }
                 else ws
     ShareTogglePasscodeVisibility ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare
+            if ws.ui.activeModal == Just ModalShare
                 then
                     let sm :: DocumentShareModalState
-                        sm = ws.shareModal
+                        sm = ws.transfer.shareModal
                     in  ws
+                        { transfer = ws.transfer
                             { shareModal = DocumentShareModalState
                                 { docId         = sm.docId
                                 , docTitle      = sm.docTitle
@@ -169,15 +175,18 @@ handleShareAction env act = case act of
                                 , copiedNotice  = sm.copiedNotice
                                 }
                             }
+                        }
                 else ws
     ShareToggleClearPasscode flag ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare && not ws.shareModal.submitting
+            if ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting
                 then ws
-                    { shareModal = ws.shareModal
+                    { transfer = ws.transfer
+                        { shareModal = ws.transfer.shareModal
                         { clearPasscode = flag
-                        , passcodeInput = if flag then "" else ws.shareModal.passcodeInput
+                        , passcodeInput = if flag then "" else ws.transfer.shareModal.passcodeInput
                         , modalError    = Nothing
+                        }
                         }
                     }
                 else ws
@@ -185,13 +194,13 @@ handleShareAction env act = case act of
         submitShareMutation env False
     ShareRequestRotate ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare && not ws.shareModal.submitting && not ws.shareModal.loading
-                then ws { shareModal = ws.shareModal { confirmRotate = True, confirmStop = False, modalError = Nothing } }
+            if ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting && not ws.transfer.shareModal.loading
+                then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { confirmRotate = True, confirmStop = False, modalError = Nothing } } }
                 else ws
     ShareCancelRotate ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare
-                then ws { shareModal = ws.shareModal { confirmRotate = False } }
+            if ws.ui.activeModal == Just ModalShare
+                then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { confirmRotate = False } } }
                 else ws
     ShareConfirmRotate ->
         submitShareMutation env True
@@ -199,13 +208,13 @@ handleShareAction env act = case act of
         handleShareSaved env authSeq seqNo docId wasRotate eRes
     ShareRequestStop ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare && not ws.shareModal.submitting && not ws.shareModal.loading
-                then ws { shareModal = ws.shareModal { confirmStop = True, confirmRotate = False, modalError = Nothing } }
+            if ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting && not ws.transfer.shareModal.loading
+                then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { confirmStop = True, confirmRotate = False, modalError = Nothing } } }
                 else ws
     ShareCancelStop ->
         modifyWorkspaceM $ \ ws ->
-            if ws.activeModal == Just ModalShare
-                then ws { shareModal = ws.shareModal { confirmStop = False } }
+            if ws.ui.activeModal == Just ModalShare
+                then ws { transfer = ws.transfer { shareModal = ws.transfer.shareModal { confirmStop = False } } }
                 else ws
     ShareConfirmStop ->
         handleConfirmStopShare env
@@ -260,8 +269,8 @@ handleOpenShareModal env = do
     st <- get
     case workspaceWithMode st of
         Just (mode, ws)
-            | not ws.isLoggingOut && not (isSwrPending st) && (not (hasBlockingModalOpen st) || isShareModalOpen st) ->
-                case ws.activeEditor of
+            | not ws.ui.isLoggingOut && not (isSwrPending st) && (not (hasBlockingModalOpen st) || isShareModalOpen st) ->
+                case ws.editor.activeEditor of
                     Nothing -> pure ()
                     Just ed
                         | isTrashed ed.selectedDoc ->
@@ -275,7 +284,7 @@ handleOpenShareModal env = do
                                 Just _ -> do
                                     let doc = ed.selectedDoc
                                         nextSeq :: ReqSeq ShareFetchTag
-                                        nextSeq = nextReqSeq ws.shareModal.fetchSeq
+                                        nextSeq = nextReqSeq ws.transfer.shareModal.fetchSeq
 
                                         authSeq :: SessionSeq
                                         authSeq = st.device.authSessionSeq
@@ -284,15 +293,16 @@ handleOpenShareModal env = do
                                             (\ d w ->
                                                 ( d { lastError = Nothing }
                                                 , w
-                                                    { activeModal = Just ModalShare
-                                                    , shareModal  = DocumentShareModalState
+                                                    { ui       = w.ui { activeModal = Just ModalShare }
+                                                    , transfer = w.transfer
+                                                        { shareModal = DocumentShareModalState
                                                         { docId               = Just doc.id
                                                         , docTitle            = toText doc.title
                                                         , fetchSeq            = nextSeq
                                                         , loading             = True
                                                         , submitting          = False
                                                         , status              = Nothing
-                                                        , originUrl           = w.shareModal.originUrl
+                                                        , originUrl           = w.transfer.shareModal.originUrl
                                                         , expiryPreset        = ShareExpiryNever
                                                         , passcodeInput       = ""
                                                         , showPasscode        = False
@@ -301,6 +311,7 @@ handleOpenShareModal env = do
                                                         , confirmStop         = False
                                                         , modalError          = Nothing
                                                         , copiedNotice        = False
+                                                        }
                                                         }
                                                     }
                                                 )
@@ -314,7 +325,7 @@ handleCloseShareModal :: Effect () () ClientState ClientAction
 handleCloseShareModal = do
     st <- get
     case workspaceMaybe st of
-        Just ws | ws.activeModal == Just ModalShare && not ws.shareModal.submitting ->
+        Just ws | ws.ui.activeModal == Just ModalShare && not ws.transfer.shareModal.submitting ->
             modify closeDocumentShareModal
         _ -> pure ()
 
@@ -329,22 +340,26 @@ handleShareStatusLoaded env authSeq seqNo docId eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
         case workspaceMaybe st of
-            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.fetchSeq == seqNo && ws.shareModal.docId == Just docId ->
+            Just ws | ws.ui.activeModal == Just ModalShare && ws.transfer.shareModal.fetchSeq == seqNo && ws.transfer.shareModal.docId == Just docId ->
                 case eRes of
                     Right statusRes ->
                         modifyWorkspaceM $ \ w -> w
-                            { shareModal = w.shareModal
+                            { transfer = w.transfer
+                                { shareModal = w.transfer.shareModal
                                 { loading      = False
                                 , status       = Just statusRes
                                 , expiryPreset = defaultPresetForStatus statusRes
                                 , modalError   = Nothing
                                 }
+                                }
                             }
                     Left err ->
                         modifyWorkspaceM $ \ w -> w
-                            { shareModal = w.shareModal
+                            { transfer = w.transfer
+                                { shareModal = w.transfer.shareModal
                                 { loading    = False
                                 , modalError = Just (formatApiClientError env.messages err)
+                                }
                                 }
                             }
             _ -> pure ()
@@ -355,16 +370,16 @@ submitShareMutation env doRotate = do
     case workspaceWithMode st of
         Just (mode, ws) ->
             let sm :: DocumentShareModalState
-                sm = ws.shareModal
-            in  when (ws.activeModal == Just ModalShare && not sm.loading && not sm.submitting && not (isSwrPending st)) $
+                sm = ws.transfer.shareModal
+            in  when (ws.ui.activeModal == Just ModalShare && not sm.loading && not sm.submitting && not (isSwrPending st)) $
                     case (authModeSession mode, sm.docId) of
                         (Just session, Just docId)
                             | st.device.networkStatus /= NetworkOnline ->
-                                modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { modalError = Just env.messages.shareUi.errShareRequiresOnline, confirmRotate = False } })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { shareModal = w.transfer.shareModal { modalError = Just env.messages.shareUi.errShareRequiresOnline, confirmRotate = False } } })
                             | otherwise ->
                                 case parseOptionalNewPasscode sm.passcodeInput.unWrap of
                                     Left errMsg ->
-                                        modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { modalError = Just errMsg, confirmRotate = False } })
+                                        modifyWorkspaceM (\ w -> w { transfer = w.transfer { shareModal = w.transfer.shareModal { modalError = Just errMsg, confirmRotate = False } } })
                                     Right mPasscode -> do
                                         let authSeq :: SessionSeq
                                             authSeq = st.device.authSessionSeq
@@ -383,13 +398,15 @@ submitShareMutation env doRotate = do
                                                 Just pc -> SetPasscode pc
                                                 Nothing -> if sm.clearPasscode then ClearPasscode else KeepPasscode
                                         modifyWorkspaceM $ \ w -> w
-                                            { shareModal = w.shareModal
+                                            { transfer = w.transfer
+                                                { shareModal = w.transfer.shareModal
                                                 { submitting    = True
                                                 , showPasscode  = False
                                                 , confirmRotate = False
                                                 , confirmStop   = False
                                                 , modalError    = Nothing
                                                 , copiedNotice  = False
+                                                }
                                                 }
                                             }
                                         withAuthedApi env $ \ api -> do
@@ -426,11 +443,11 @@ handleShareSaved env authSeq seqNo docId wasRotate eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
         case workspaceMaybe st of
-            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.fetchSeq == seqNo && ws.shareModal.docId == Just docId ->
+            Just ws | ws.ui.activeModal == Just ModalShare && ws.transfer.shareModal.fetchSeq == seqNo && ws.transfer.shareModal.docId == Just docId ->
                 case eRes of
                     Right statusRes -> do
                         let hadPrevious :: Bool
-                            hadPrevious = isJust (ws.shareModal.status >>= (.share))
+                            hadPrevious = isJust (ws.transfer.shareModal.status >>= (.share))
 
                             noticeMsg :: Text
                             noticeMsg
@@ -441,7 +458,8 @@ handleShareSaved env authSeq seqNo docId wasRotate eRes =
                             setAutoDismissNotice noticeMsg
                                 $ modifyWorkspace
                                     (\ w -> w
-                                        { shareModal = w.shareModal
+                                        { transfer = w.transfer
+                                            { shareModal = w.transfer.shareModal
                                             { submitting    = False
                                             , status        = Just statusRes
                                             , expiryPreset  = defaultPresetForStatus statusRes
@@ -453,15 +471,18 @@ handleShareSaved env authSeq seqNo docId wasRotate eRes =
                                             , modalError    = Nothing
                                             , copiedNotice  = False
                                             }
+                                            }
                                         }
                                     )
                                     s
                     Left err ->
                         modifyWorkspaceM $ \ w -> w
-                            { shareModal = w.shareModal
+                            { transfer = w.transfer
+                                { shareModal = w.transfer.shareModal
                                 { submitting    = False
                                 , confirmRotate = False
                                 , modalError    = Just (formatShareMutationError env.messages err)
+                                }
                                 }
                             }
             _ -> pure ()
@@ -472,12 +493,12 @@ handleConfirmStopShare env = do
     case workspaceWithMode st of
         Just (mode, ws) ->
             let sm :: DocumentShareModalState
-                sm = ws.shareModal
-            in  when (ws.activeModal == Just ModalShare && not sm.loading && not sm.submitting && not (isSwrPending st)) $
+                sm = ws.transfer.shareModal
+            in  when (ws.ui.activeModal == Just ModalShare && not sm.loading && not sm.submitting && not (isSwrPending st)) $
                     case (authModeSession mode, sm.docId) of
                         (Just session, Just docId)
                             | st.device.networkStatus /= NetworkOnline ->
-                                modifyWorkspaceM (\ w -> w { shareModal = w.shareModal { modalError = Just env.messages.shareUi.errShareRequiresOnline, confirmStop = False } })
+                                modifyWorkspaceM (\ w -> w { transfer = w.transfer { shareModal = w.transfer.shareModal { modalError = Just env.messages.shareUi.errShareRequiresOnline, confirmStop = False } } })
                             | otherwise -> do
                                 let authSeq :: SessionSeq
                                     authSeq = st.device.authSessionSeq
@@ -485,12 +506,14 @@ handleConfirmStopShare env = do
                                     reqSeq :: ReqSeq ShareFetchTag
                                     reqSeq = sm.fetchSeq
                                 modifyWorkspaceM $ \ w -> w
-                                    { shareModal = w.shareModal
+                                    { transfer = w.transfer
+                                        { shareModal = w.transfer.shareModal
                                         { submitting    = True
                                         , confirmRotate = False
                                         , confirmStop   = False
                                         , modalError    = Nothing
                                         , copiedNotice  = False
+                                        }
                                         }
                                     }
                                 withAuthedApi env (\ api -> ShareAct . ShareDeleted authSeq reqSeq docId <$> deleteDocumentShare api session.csrfToken docId)
@@ -508,14 +531,15 @@ handleShareDeleted env authSeq seqNo docId eRes =
     guardAuthResponse env authSeq eRes $ do
         st <- get
         case workspaceMaybe st of
-            Just ws | ws.activeModal == Just ModalShare && ws.shareModal.fetchSeq == seqNo && ws.shareModal.docId == Just docId ->
+            Just ws | ws.ui.activeModal == Just ModalShare && ws.transfer.shareModal.fetchSeq == seqNo && ws.transfer.shareModal.docId == Just docId ->
                 case eRes of
                     Right () ->
                         modify $ \ s ->
                             setAutoDismissNotice env.messages.shareUi.noticeShareStopped
                                 $ modifyWorkspace
                                     (\ w -> w
-                                        { shareModal = w.shareModal
+                                        { transfer = w.transfer
+                                            { shareModal = w.transfer.shareModal
                                             { submitting    = False
                                             , status        = Just ShareNotShared
                                             , expiryPreset  = ShareExpiryNever
@@ -527,15 +551,18 @@ handleShareDeleted env authSeq seqNo docId eRes =
                                             , modalError    = Nothing
                                             , copiedNotice  = False
                                             }
+                                            }
                                         }
                                     )
                                     s
                     Left err ->
                         modifyWorkspaceM $ \ w -> w
-                            { shareModal = w.shareModal
+                            { transfer = w.transfer
+                                { shareModal = w.transfer.shareModal
                                 { submitting  = False
                                 , confirmStop = False
                                 , modalError  = Just (formatApiClientError env.messages err)
+                                }
                                 }
                             }
             _ -> pure ()
@@ -544,26 +571,28 @@ handleCopyShareUrl :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyShareUrl env = do
     st <- get
     case workspaceMaybe st of
-        Just ws | ws.activeModal == Just ModalShare, Just info <- ws.shareModal.status >>= (.share) -> do
+        Just ws | ws.ui.activeModal == Just ModalShare, Just info <- ws.transfer.shareModal.status >>= (.share) -> do
             let fullUrl :: Text
-                fullUrl = buildShareAbsoluteUrl ws.shareModal.originUrl st.device.routing.appBasePath info.token
-            io (ShareAct . ShareUrlCopied st.device.authSessionSeq ws.shareModal.fetchSeq <$> env.fileTransfer.copyText fullUrl)
+                fullUrl = buildShareAbsoluteUrl ws.transfer.shareModal.originUrl st.device.routing.appBasePath info.token
+            io (ShareAct . ShareUrlCopied st.device.authSessionSeq ws.transfer.shareModal.fetchSeq <$> env.fileTransfer.copyText fullUrl)
         _ -> pure ()
 
 handleShareUrlCopied :: ClientEnv -> SessionSeq -> ReqSeq ShareFetchTag -> Either Text () -> Effect () () ClientState ClientAction
 handleShareUrlCopied env authSeq seqNo eRes = do
     st <- get
     when (st.device.authSessionSeq == authSeq) $ case workspaceMaybe st of
-        Just ws | ws.activeModal == Just ModalShare && ws.shareModal.fetchSeq == seqNo -> case eRes of
+        Just ws | ws.ui.activeModal == Just ModalShare && ws.transfer.shareModal.fetchSeq == seqNo -> case eRes of
             Right () ->
                 modify $ \ s ->
                     setAutoDismissNotice env.messages.shareUi.noticeShareUrlCopied
-                        $ modifyWorkspace (\ w -> w { shareModal = w.shareModal { copiedNotice = True, modalError = Nothing } }) s
+                        $ modifyWorkspace (\ w -> w { transfer = w.transfer { shareModal = w.transfer.shareModal { copiedNotice = True, modalError = Nothing } } }) s
             Left _ ->
                 modifyWorkspaceM $ \ w -> w
-                    { shareModal = w.shareModal
+                    { transfer = w.transfer
+                        { shareModal = w.transfer.shareModal
                         { copiedNotice = False
                         , modalError   = Just env.messages.shareUi.errShareCopyFailed
+                        }
                         }
                     }
         _ -> pure ()

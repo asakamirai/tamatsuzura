@@ -123,6 +123,12 @@ import           TamaTsuzura.Client.State
     , SearchPanelState(..)
     , SessionState(..)
     , ViewCacheState(..)
+    , WsAccountState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , WritingStatsState(..)
     , defaultRevBodyDisplayLimit
@@ -176,23 +182,25 @@ syncWritingStatsCache state = modifyWorkspace syncWs state
     speedCpm = sanitizeReadingSpeedCpm state.device.displaySettings.device.readingSpeedCpm
 
     syncWs :: WorkspaceState -> WorkspaceState
-    syncWs ws = case ws.activeEditor of
+    syncWs ws = case ws.editor.activeEditor of
         Nothing ->
-            if Txt.null ws.writingStats.cachedWritingStatsSource
-                && ws.writingStats.cachedWritingStatsFormat == FormatMarkdown
-                && ws.writingStats.cachedWritingStatsSpeed == defaultReadingSpeedCpm
-                && ws.writingStats.cachedWritingStats == emptyWritingStats
+            if Txt.null ws.editor.writingStats.cachedWritingStatsSource
+                && ws.editor.writingStats.cachedWritingStatsFormat == FormatMarkdown
+                && ws.editor.writingStats.cachedWritingStatsSpeed == defaultReadingSpeedCpm
+                && ws.editor.writingStats.cachedWritingStats == emptyWritingStats
                 then ws
                 else ws
-                    { writingStats = ws.writingStats
+                    { editor = ws.editor
+                        { writingStats = ws.editor.writingStats
                         { cachedWritingStatsSource = ""
                         , cachedWritingStatsFormat = FormatMarkdown
                         , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
                         , cachedWritingStats       = emptyWritingStats
                         }
+                        }
                     }
         Just ed
-            | ws.activeMenu /= Just MenuWritingStats && isNothing (Map.lookup ed.selectedDoc.id ws.writingStats.writingGoals) ->
+            | ws.ui.activeMenu /= Just MenuWritingStats && isNothing (Map.lookup ed.selectedDoc.id ws.editor.writingStats.writingGoals) ->
                 ws
             | otherwise ->
                 let rawBody :: Text
@@ -200,31 +208,35 @@ syncWritingStatsCache state = modifyWorkspace syncWs state
 
                     curFmt :: DocumentFormat
                     curFmt = ed.draft.format
-                in  if rawBody == ws.writingStats.cachedWritingStatsSource
-                        && curFmt == ws.writingStats.cachedWritingStatsFormat
-                        && speedCpm == ws.writingStats.cachedWritingStatsSpeed
+                in  if rawBody == ws.editor.writingStats.cachedWritingStatsSource
+                        && curFmt == ws.editor.writingStats.cachedWritingStatsFormat
+                        && speedCpm == ws.editor.writingStats.cachedWritingStatsSpeed
                         then ws
                         else ws
-                            { writingStats = ws.writingStats
+                            { editor = ws.editor
+                                { writingStats = ws.editor.writingStats
                                 { cachedWritingStatsSource = rawBody
                                 , cachedWritingStatsFormat = curFmt
                                 , cachedWritingStatsSpeed  = speedCpm
                                 , cachedWritingStats       = computeWritingStatsWithOptions curFmt speedCpm rawBody
+                                }
                                 }
                             }
 
 -- | 文書切替やアウトライン閉鎖時にライブアウトラインのキャッシュを O(1) で無効化・解放する。
 invalidateOutlineCache :: ClientState -> ClientState
 invalidateOutlineCache = modifyWorkspace $ \ ws ->
-    if not ws.outline.hasCachedOutline
-        && Txt.null ws.outline.cachedOutlineSource
-        && null ws.outline.cachedOutlineEntries
+    if not ws.editor.outline.hasCachedOutline
+        && Txt.null ws.editor.outline.cachedOutlineSource
+        && null ws.editor.outline.cachedOutlineEntries
         then ws
         else ws
-            { outline = ws.outline
+            { editor = ws.editor
+                { outline = ws.editor.outline
                 { hasCachedOutline     = False
                 , cachedOutlineSource  = ""
                 , cachedOutlineEntries = []
+                }
                 }
             }
 
@@ -236,19 +248,20 @@ syncPreviewCache :: ClientState -> ClientState
 syncPreviewCache = modifyWorkspace syncWs
   where
     syncWs :: WorkspaceState -> WorkspaceState
-    syncWs ws = case ws.activeEditor of
+    syncWs ws = case ws.editor.activeEditor of
         Nothing ->
-            if not ws.previewCache.hasCachedPreview
-                && Txt.null ws.previewCache.cachedPreviewSource
-                && null ws.previewCache.cachedPreviewBlocks
-                && null ws.previewCache.cachedPreviewHeadings
-                && Map.null ws.previewCache.cachedPreviewCodeTokens
-                && not ws.outline.hasCachedOutline
-                && Txt.null ws.outline.cachedOutlineSource
-                && null ws.outline.cachedOutlineEntries
+            if not ws.editor.previewCache.hasCachedPreview
+                && Txt.null ws.editor.previewCache.cachedPreviewSource
+                && null ws.editor.previewCache.cachedPreviewBlocks
+                && null ws.editor.previewCache.cachedPreviewHeadings
+                && Map.null ws.editor.previewCache.cachedPreviewCodeTokens
+                && not ws.editor.outline.hasCachedOutline
+                && Txt.null ws.editor.outline.cachedOutlineSource
+                && null ws.editor.outline.cachedOutlineEntries
                 then ws
                 else ws
-                    { previewCache = ws.previewCache
+                    { editor = ws.editor
+                        { previewCache = ws.editor.previewCache
                         { hasCachedPreview        = False
                         , cachedPreviewFormat     = FormatMarkdown
                         , cachedPreviewSource     = ""
@@ -256,10 +269,11 @@ syncPreviewCache = modifyWorkspace syncWs
                         , cachedPreviewHeadings   = []
                         , cachedPreviewCodeTokens = Map.empty
                         }
-                    , outline = ws.outline
+                        , outline      = ws.editor.outline
                         { hasCachedOutline     = False
                         , cachedOutlineSource  = ""
                         , cachedOutlineEntries = []
+                        }
                         }
                     }
         Just ed -> syncForEditor ws ed
@@ -269,26 +283,30 @@ syncPreviewCache = modifyWorkspace syncWs
         | ed.draft.format /= FormatMarkdown =
             let clearedOutline :: WorkspaceState
                 clearedOutline =
-                    if not ws.outline.hasCachedOutline
-                        && Txt.null ws.outline.cachedOutlineSource
-                        && null ws.outline.cachedOutlineEntries
+                    if not ws.editor.outline.hasCachedOutline
+                        && Txt.null ws.editor.outline.cachedOutlineSource
+                        && null ws.editor.outline.cachedOutlineEntries
                         then ws
                         else ws
-                            { outline = ws.outline
+                            { editor = ws.editor
+                                { outline = ws.editor.outline
                                 { hasCachedOutline     = False
                                 , cachedOutlineSource  = ""
                                 , cachedOutlineEntries = []
                                 }
+                                }
                             }
             in  if previewStale
                     then clearedOutline
-                        { previewCache = clearedOutline.previewCache
+                        { editor = clearedOutline.editor
+                            { previewCache = clearedOutline.editor.previewCache
                             { hasCachedPreview        = True
                             , cachedPreviewFormat     = ed.draft.format
                             , cachedPreviewSource     = rawBody
                             , cachedPreviewBlocks     = parsePlainTextLocated rawBody
                             , cachedPreviewHeadings   = []
                             , cachedPreviewCodeTokens = Map.empty
+                            }
                             }
                         }
                     else clearedOutline
@@ -297,22 +315,24 @@ syncPreviewCache = modifyWorkspace syncWs
         | not previewStale && outlineStale =
             let headings :: [OutlineHeading]
                 headings
-                    | ws.previewCache.hasCachedPreview
-                        && ws.previewCache.cachedPreviewFormat == FormatMarkdown
-                        && ws.previewCache.cachedPreviewSource == rawBody =
-                        ws.previewCache.cachedPreviewHeadings
+                    | ws.editor.previewCache.hasCachedPreview
+                        && ws.editor.previewCache.cachedPreviewFormat == FormatMarkdown
+                        && ws.editor.previewCache.cachedPreviewSource == rawBody =
+                        ws.editor.previewCache.cachedPreviewHeadings
                     | otherwise =
                         extractOutlineHeadingsFast rawBody
 
                 charCounts :: [Int]
                 charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
             in  ws
-                    { outline = ws.outline
+                { editor = ws.editor
+                    { outline = ws.editor.outline
                         { hasCachedOutline     = True
                         , cachedOutlineSource  = rawBody
                         , cachedOutlineEntries = zipWith OutlineEntry headings charCounts
                         }
                     }
+                }
         | otherwise =
             let located :: [LocatedMarkdownBlock]
                 located = parseMarkdownLocated rawBody
@@ -325,7 +345,8 @@ syncPreviewCache = modifyWorkspace syncWs
 
                 withPreview :: WorkspaceState
                 withPreview = ws
-                    { previewCache = ws.previewCache
+                    { editor = ws.editor
+                        { previewCache = ws.editor.previewCache
                         { hasCachedPreview        = True
                         , cachedPreviewFormat     = FormatMarkdown
                         , cachedPreviewSource     = rawBody
@@ -333,39 +354,42 @@ syncPreviewCache = modifyWorkspace syncWs
                         , cachedPreviewHeadings   = headings
                         , cachedPreviewCodeTokens = codeTokens
                         }
+                        }
                     }
             in  if outlineStale
                     then
                         let charCounts :: [Int]
                             charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
                         in  withPreview
-                                { outline = withPreview.outline
+                            { editor = withPreview.editor
+                                { outline = withPreview.editor.outline
                                     { hasCachedOutline     = True
                                     , cachedOutlineSource  = rawBody
                                     , cachedOutlineEntries = zipWith OutlineEntry headings charCounts
                                     }
                                 }
+                            }
                     else withPreview
       where
         rawBody :: Text
         rawBody = toText ed.draft.body
 
         needsPreview :: Bool
-        needsPreview = ws.editorViewMode /= ModeEdit
+        needsPreview = ws.editor.editorViewMode /= ModeEdit
 
         needsOutline :: Bool
-        needsOutline = isJust ws.inspectorTab && ed.draft.format == FormatMarkdown
+        needsOutline = isJust ws.ui.inspectorTab && ed.draft.format == FormatMarkdown
 
         previewStale :: Bool
         previewStale =
             needsPreview
-                && not (ws.previewCache.hasCachedPreview
-                            && ws.previewCache.cachedPreviewFormat == ed.draft.format
-                            && ws.previewCache.cachedPreviewSource == rawBody)
+                && not (ws.editor.previewCache.hasCachedPreview
+                            && ws.editor.previewCache.cachedPreviewFormat == ed.draft.format
+                            && ws.editor.previewCache.cachedPreviewSource == rawBody)
 
         outlineStale :: Bool
         outlineStale =
-            needsOutline && not (ws.outline.hasCachedOutline && ws.outline.cachedOutlineSource == rawBody)
+            needsOutline && not (ws.editor.outline.hasCachedOutline && ws.editor.outline.cachedOutlineSource == rawBody)
 
 -- | プレビュー専用モード (@ModePreview@) の検索一致件数・アクティブ一致番号・ブロック展開上限を同期する。
 -- @mTargetLine@ が 'Just ln' の場合は該当ソース行以降で最初に出現する一致を選択し、
@@ -374,18 +398,18 @@ syncPreviewSearchStatus :: Maybe Int -> ClientState -> ClientState
 syncPreviewSearchStatus mTargetLine state = case workspaceMaybe state of
     Nothing -> state
     Just ws
-        | ws.editorViewMode /= ModePreview || not ws.searchPanel.isOpen -> state
-        | Txt.null ws.searchPanel.query ->
-            modifyWorkspace (\ w -> w { searchPanel = updatePreviewSearchPanel False 0 0 False w.searchPanel }) state
+        | ws.editor.editorViewMode /= ModePreview || not ws.editor.searchPanel.isOpen -> state
+        | Txt.null ws.editor.searchPanel.query ->
+            modifyWorkspace (\ w -> w { editor = w.editor { searchPanel = updatePreviewSearchPanel False 0 0 False w.editor.searchPanel } }) state
         | otherwise ->
             let synced :: ClientState
                 synced = syncPreviewCache state
             in  flip modifyWorkspace synced $ \ sw ->
                     let blocks :: [LocatedMarkdownBlock]
-                        blocks = sw.previewCache.cachedPreviewBlocks
+                        blocks = sw.editor.previewCache.cachedPreviewBlocks
 
                         sp :: SearchPanelState
-                        sp = sw.searchPanel
+                        sp = sw.editor.searchPanel
 
                         probeSpec :: PreviewSearchSpec
                         probeSpec = PreviewSearchSpec
@@ -416,12 +440,14 @@ syncPreviewSearchStatus mTargetLine state = case workspaceMaybe state of
 
                         nextLimit :: Int
                         nextLimit = case locatedRes.psActiveBlockIdx of
-                            Just blkIdx | blkIdx >= sw.previewCache.previewRenderLimit -> blkIdx + 1
-                            _                                                          -> sw.previewCache.previewRenderLimit
+                            Just blkIdx | blkIdx >= sw.editor.previewCache.previewRenderLimit -> blkIdx + 1
+                            _                                                          -> sw.editor.previewCache.previewRenderLimit
                     in  sw
-                            { previewCache = sw.previewCache { previewRenderLimit = nextLimit }
+                        { editor = sw.editor
+                            { previewCache = sw.editor.previewCache { previewRenderLimit = nextLimit }
                             , searchPanel  = updatePreviewSearchPanel False locatedRes.psMatchCount chosenActive locatedRes.psMatchCapped sp
                             }
+                        }
 
 updatePreviewSearchPanel :: Bool -> Int -> Int -> Bool -> SearchPanelState -> SearchPanelState
 updatePreviewSearchPanel showRep cnt act capped sp = SearchPanelState
@@ -447,7 +473,7 @@ stepPreviewSearchMatch forward state =
             Nothing -> synced
             Just ws ->
                 let sp :: SearchPanelState
-                    sp = ws.searchPanel
+                    sp = ws.editor.searchPanel
 
                     cnt :: Int
                     cnt = sp.matchCount
@@ -462,7 +488,7 @@ stepPreviewSearchMatch forward state =
                                     | forward   = if cur < 1 || cur >= cnt then 1 else cur + 1
                                     | otherwise = if cur <= 1 || cur > cnt then cnt else cur - 1
                             in  syncPreviewSearchStatus Nothing
-                                    (modifyWorkspace (\ w -> w { searchPanel = updatePreviewSearchPanel False cnt nextIdx sp.matchCapped sp }) synced)
+                                    (modifyWorkspace (\ w -> w { editor = w.editor { searchPanel = updatePreviewSearchPanel False cnt nextIdx sp.matchCapped sp } }) synced)
 
 -- | 'DiffBeforeSaveContext' を差分キャッシュキー用の整数コードへ正規化する。
 diffContextCode :: DiffBeforeSaveContext -> Int
@@ -473,7 +499,7 @@ diffContextCode SaveDiffContextFull      = -1
 mkRevDetailDiffKey :: ClientState -> RevisionDetail -> DiffRenderKey
 mkRevDetailDiffKey state detail =
     let rh :: RevisionHistoryState
-        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+        rh = maybe emptyRevisionHistoryState (.tools.revisionHistory) (workspaceMaybe state)
 
         raw :: Text
         raw = toText detail.diff
@@ -491,7 +517,7 @@ mkRevDetailDiffKey state detail =
 mkRevCompareDiffKey :: ClientState -> RevisionCompareResponse -> DiffRenderKey
 mkRevCompareDiffKey state cmp =
     let rh :: RevisionHistoryState
-        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+        rh = maybe emptyRevisionHistoryState (.tools.revisionHistory) (workspaceMaybe state)
 
         raw :: Text
         raw = toText cmp.bodyDiff
@@ -510,10 +536,10 @@ mkRevCompareDiffKey state cmp =
 mkRevDraftDiffKey :: ClientState -> DiffRenderKey
 mkRevDraftDiffKey state =
     let rh :: RevisionHistoryState
-        rh = maybe emptyRevisionHistoryState (.revisionHistory) (workspaceMaybe state)
+        rh = maybe emptyRevisionHistoryState (.tools.revisionHistory) (workspaceMaybe state)
 
         vc :: ViewCacheState
-        vc = maybe emptyViewCacheState (.viewCache) (workspaceMaybe state)
+        vc = maybe emptyViewCacheState (.account.viewCache) (workspaceMaybe state)
     in  DiffKeyRevDraft
             rh.documentId
             rh.selectedRevision
@@ -528,10 +554,10 @@ mkRevDraftDiffKey state =
 mkSaveDiffKey :: ClientState -> DiffRenderKey
 mkSaveDiffKey state =
     let ds :: DiffBeforeSaveState
-        ds = maybe initialDiffBeforeSaveState (.diffBeforeSave) (workspaceMaybe state)
+        ds = maybe initialDiffBeforeSaveState (.transfer.diffBeforeSave) (workspaceMaybe state)
 
         vc :: ViewCacheState
-        vc = maybe emptyViewCacheState (.viewCache) (workspaceMaybe state)
+        vc = maybe emptyViewCacheState (.account.viewCache) (workspaceMaybe state)
     in  DiffKeySaveDiff
             (selectedDocId state)
             (fmap (.revision) (selectedDocumentMaybe state))
@@ -587,7 +613,7 @@ syncExportModalCache state = modifyWorkspace syncWs state
     opts = state.device.exportOptions
 
     syncWs :: WorkspaceState -> WorkspaceState
-    syncWs ws = case (ws.activeModal == Just ModalExport, ws.activeEditor) of
+    syncWs ws = case (ws.ui.activeModal == Just ModalExport, ws.editor.activeEditor) of
         (True, Just ed) ->
             let doc :: Document
                 doc = ed.selectedDoc
@@ -599,10 +625,10 @@ syncExportModalCache state = modifyWorkspace syncWs state
                 docFmt = ed.draft.format
 
                 bodySeq :: Int
-                bodySeq = ws.viewCache.vcDraftBodySeq
+                bodySeq = ws.account.viewCache.vcDraftBodySeq
 
                 isFresh :: Bool
-                isFresh = case ws.viewCache.vcExportModal of
+                isFresh = case ws.account.viewCache.vcExportModal of
                     Just cached ->
                         cached.emcDocId == doc.id
                             && cached.emcDraftBodySeq == bodySeq
@@ -631,11 +657,11 @@ syncExportModalCache state = modifyWorkspace syncWs state
                                 , emcSpec         = spec
                                 , emcSiteWarnings = warnings
                                 }
-                        in  ws { viewCache = ws.viewCache { vcExportModal = Just nextCache } }
+                        in  ws { account = ws.account { viewCache = ws.account.viewCache { vcExportModal = Just nextCache } } }
         _ ->
-            if isNothing ws.viewCache.vcExportModal
+            if isNothing ws.account.viewCache.vcExportModal
                 then ws
-                else ws { viewCache = ws.viewCache { vcExportModal = Nothing } }
+                else ws { account = ws.account { viewCache = ws.account.viewCache { vcExportModal = Nothing } } }
 
 -- | 形式変換エクスポートモーダル描画用の変換結果と警告一覧をキャッシュ優先で解決する。
 -- キャッシュ未構築の純粋 View テスト等では安全にオンデマンド算出へフォールバックする。
@@ -650,10 +676,10 @@ resolveExportModalResult ::
 resolveExportModalResult state docTitle docBody docFmt gfmBreaks opts =
     case workspaceMaybe state of
         Just ws
-            | Just docId <- fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
-            , Just cached <- ws.viewCache.vcExportModal
+            | Just docId <- fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor
+            , Just cached <- ws.account.viewCache.vcExportModal
             , cached.emcDocId == docId
-                && cached.emcDraftBodySeq == ws.viewCache.vcDraftBodySeq
+                && cached.emcDraftBodySeq == ws.account.viewCache.vcDraftBodySeq
                 && cached.emcGfmBreaks == gfmBreaks
                 && cached.emcTitle == docTitle
                 && cached.emcFormat == docFmt
@@ -678,10 +704,10 @@ backupPlanSourceKey bz = case (bz.parsedBundle, bz.parsedZipArchive) of
 computeBackupPlanStats :: WorkspaceState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
 computeBackupPlanStats ws =
     let bz :: BackupZipModalState
-        bz = ws.backupZip
+        bz = ws.transfer.backupZip
 
         existing :: [DocumentSummary]
-        existing = fromMaybe ws.documentSummaries bz.existingSummaries
+        existing = fromMaybe ws.list.documentSummaries bz.existingSummaries
     in  case (bz.parsedBundle, bz.parsedZipArchive) of
             (Just bundle, _) ->
                 let plan :: BackupRestorePlan
@@ -713,25 +739,25 @@ syncBackupPlanCache = modifyWorkspace syncWs
   where
     syncWs :: WorkspaceState -> WorkspaceState
     syncWs ws
-        | ws.activeModal /= Just ModalBackupZip =
-            if isNothing ws.viewCache.vcBackupPlan
+        | ws.ui.activeModal /= Just ModalBackupZip =
+            if isNothing ws.account.viewCache.vcBackupPlan
                 then ws
-                else ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
-        | otherwise = case backupPlanSourceKey ws.backupZip of
+                else ws { account = ws.account { viewCache = ws.account.viewCache { vcBackupPlan = Nothing } } }
+        | otherwise = case backupPlanSourceKey ws.transfer.backupZip of
             Nothing ->
-                if isNothing ws.viewCache.vcBackupPlan
+                if isNothing ws.account.viewCache.vcBackupPlan
                     then ws
-                    else ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
+                    else ws { account = ws.account { viewCache = ws.account.viewCache { vcBackupPlan = Nothing } } }
             Just srcKey ->
                 let bz :: BackupZipModalState
-                    bz = ws.backupZip
+                    bz = ws.transfer.backupZip
 
                     fromModal :: Bool
                     fromModal = isJust bz.existingSummaries
 
                     existing :: [DocumentSummary]
-                    existing = fromMaybe ws.documentSummaries bz.existingSummaries
-                in  case ws.viewCache.vcBackupPlan of
+                    existing = fromMaybe ws.list.documentSummaries bz.existingSummaries
+                in  case ws.account.viewCache.vcBackupPlan of
                         Just cached
                             | bz.isRestoring
                                 && cached.bpcPolicy == bz.conflictPolicy
@@ -739,13 +765,13 @@ syncBackupPlanCache = modifyWorkspace syncWs
                                 && cached.bpcFileName == bz.selectedFileName ->
                                 if cached.bpcFrozenForRestore
                                     then ws
-                                    else ws { viewCache = ws.viewCache { vcBackupPlan = Just cached { bpcFrozenForRestore = True } } }
+                                    else ws { account = ws.account { viewCache = ws.account.viewCache { vcBackupPlan = Just cached { bpcFrozenForRestore = True } } } }
                         _ ->
                             let existingSig :: [(DocumentId, DocumentTitle, Maybe FolderPath, DocumentFormat, Bool)]
                                 existingSig = map (\ s -> (s.id, s.title, s.folder, s.format, isSummaryTrashed s)) existing
 
                                 isFresh :: Bool
-                                isFresh = case ws.viewCache.vcBackupPlan of
+                                isFresh = case ws.account.viewCache.vcBackupPlan of
                                     Just cached ->
                                         not cached.bpcFrozenForRestore
                                             && cached.bpcPolicy == bz.conflictPolicy
@@ -757,7 +783,7 @@ syncBackupPlanCache = modifyWorkspace syncWs
                             in  if isFresh
                                     then ws
                                     else case computeBackupPlanStats ws of
-                                        Nothing -> ws { viewCache = ws.viewCache { vcBackupPlan = Nothing } }
+                                        Nothing -> ws { account = ws.account { viewCache = ws.account.viewCache { vcBackupPlan = Nothing } } }
                                         Just stats ->
                                             let nextCache :: BackupPlanCache
                                                 nextCache = BackupPlanCache
@@ -769,14 +795,14 @@ syncBackupPlanCache = modifyWorkspace syncWs
                                                     , bpcFrozenForRestore  = bz.isRestoring
                                                     , bpcStats             = stats
                                                     }
-                                            in  ws { viewCache = ws.viewCache { vcBackupPlan = Just nextCache } }
+                                            in  ws { account = ws.account { viewCache = ws.account.viewCache { vcBackupPlan = Just nextCache } } }
 
 -- | バックアップ／ZIP モーダルの復元プレビュー集計をキャッシュ優先で解決する。
 resolveBackupPlanStats :: ClientState -> Maybe (Int, Int, Int, Int, [BackupEntryIssue])
 resolveBackupPlanStats = withWorkspaceOr Nothing $ \ ws ->
     let bz :: BackupZipModalState
-        bz = ws.backupZip
-    in  case (backupPlanSourceKey bz, ws.viewCache.vcBackupPlan) of
+        bz = ws.transfer.backupZip
+    in  case (backupPlanSourceKey bz, ws.account.viewCache.vcBackupPlan) of
             (Just srcKey, Just cached)
                 | cached.bpcPolicy == bz.conflictPolicy
                     && cached.bpcSourceKey == srcKey
@@ -793,13 +819,13 @@ syncMergePreviewCache :: UiMessages -> ClientState -> ClientState
 syncMergePreviewCache msgs = modifyWorkspace syncWs
   where
     syncWs :: WorkspaceState -> WorkspaceState
-    syncWs ws = case ws.activeModal of
+    syncWs ws = case ws.ui.activeModal of
         Just (ModalConflictMerge (MergeReady mSess)) | mSess.mergeViewTab == MergeTabPreview ->
             let vsBase :: Bool
                 vsBase = mSess.previewBaseline == MergePreviewVsBase
 
                 isFresh :: Bool
-                isFresh = case ws.viewCache.vcMergePreview of
+                isFresh = case ws.account.viewCache.vcMergePreview of
                     Just cached ->
                         cached.mpcDocId == mSess.docId
                             && cached.mpcBaseRevision == mSess.baseRevision
@@ -829,18 +855,18 @@ syncMergePreviewCache msgs = modifyWorkspace syncWs
                                 , mpcRemovedCount   = removedCnt
                                 , mpcUnresolved     = unresolvedCnt
                                 }
-                        in  ws { viewCache = ws.viewCache { vcMergePreview = Just nextCache } }
+                        in  ws { account = ws.account { viewCache = ws.account.viewCache { vcMergePreview = Just nextCache } } }
         _ ->
-            if isNothing ws.viewCache.vcMergePreview
+            if isNothing ws.account.viewCache.vcMergePreview
                 then ws
-                else ws { viewCache = ws.viewCache { vcMergePreview = Nothing } }
+                else ws { account = ws.account { viewCache = ws.account.viewCache { vcMergePreview = Nothing } } }
 
 -- | 3-way マージ結果プレビューの Myers 差分をキャッシュ優先で解決する。
 resolveMergePreviewDiff :: UiMessages -> ClientState -> MergeSession -> (ParsedDiff, Int, Int, Int)
 resolveMergePreviewDiff msgs state mSess =
     let vsBase :: Bool
         vsBase = mSess.previewBaseline == MergePreviewVsBase
-    in  case workspaceMaybe state >>= (\ ws -> ws.viewCache.vcMergePreview) of
+    in  case workspaceMaybe state >>= (\ ws -> ws.account.viewCache.vcMergePreview) of
             Just cached
                 | cached.mpcDocId == mSess.docId
                     && cached.mpcBaseRevision == mSess.baseRevision
@@ -928,10 +954,10 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
     syncWs :: WorkspaceState -> WorkspaceState
     syncWs ws =
         let prevMap :: Map DiffRenderSlot DiffRenderCache
-            prevMap = ws.viewCache.vcDiffRender
+            prevMap = ws.account.viewCache.vcDiffRender
 
             rh :: RevisionHistoryState
-            rh = ws.revisionHistory
+            rh = ws.tools.revisionHistory
 
             reuseOrCompute ::
                    DiffRenderSlot
@@ -971,13 +997,13 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
 
             s4 :: (Map DiffRenderSlot DiffRenderCache, Bool)
             s4
-                | ws.activeModal == Just ModalDiffBeforeSave && isJust ws.activeEditor =
+                | ws.ui.activeModal == Just ModalDiffBeforeSave && isJust ws.editor.activeEditor =
                     let key :: DiffRenderKey
                         key = mkSaveDiffKey state
-                    in  reuseOrCompute DiffSlotSaveDiff key (computeParsedDiffRendered effMode ws.diffBeforeSave.saveDiffLineLimit ws.diffBeforeSave.saveDiffParsed) s3
+                    in  reuseOrCompute DiffSlotSaveDiff key (computeParsedDiffRendered effMode ws.transfer.diffBeforeSave.saveDiffLineLimit ws.transfer.diffBeforeSave.saveDiffParsed) s3
                 | otherwise = s3
 
-            (m5, anyChanged) = case ws.activeModal of
+            (m5, anyChanged) = case ws.ui.activeModal of
                 Just (ModalConflictMerge (MergeReady mSess)) | mSess.mergeViewTab == MergeTabPreview ->
                     let key :: DiffRenderKey
                         key = mkMergePreviewDiffKey msgs state mSess
@@ -987,7 +1013,7 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
                 _ -> s4
         in  if not anyChanged && Map.size m5 == Map.size prevMap
                 then ws
-                else ws { viewCache = ws.viewCache { vcDiffRender = m5 } }
+                else ws { account = ws.account { viewCache = ws.account.viewCache { vcDiffRender = m5 } } }
 
 -- | 指定スロット・キーの差分描画データをキャッシュから O(1) で取得し、未キャッシュ時はフォールバックを評価する。
 resolveDiffRenderedContent ::
@@ -997,7 +1023,7 @@ resolveDiffRenderedContent ::
     -> DiffRenderedContent
     -> DiffRenderedContent
 resolveDiffRenderedContent slot key state fallback =
-    case workspaceMaybe state >>= (\ ws -> Map.lookup slot ws.viewCache.vcDiffRender) of
+    case workspaceMaybe state >>= (\ ws -> Map.lookup slot ws.account.viewCache.vcDiffRender) of
         Just cached | cached.drcKey == key -> cached.drcContent
         _                                  -> fallback
 
@@ -1021,7 +1047,7 @@ syncDocTimestampsCache msgs state = modifyWorkspace syncWs state
     syncWs :: WorkspaceState -> WorkspaceState
     syncWs ws =
         let prev :: DocTimestampsCache
-            prev = ws.viewCache.vcDocTimestamps
+            prev = ws.account.viewCache.vcDocTimestamps
 
             canReusePrev :: Bool
             canReusePrev = prev.dtcTzOffset == tzOffset && prev.dtcDeletedPrefix == delPrefix
@@ -1040,16 +1066,18 @@ syncDocTimestampsCache msgs state = modifyWorkspace syncWs state
                             formatted = formatSummaryRowTimestamp tzOffset delPrefix sm
                         in  (Map.insert sm.id (sm.updatedAt, sm.deletedAt, formatted) acc, True)
 
-            (nextEntries, anyRecomputed) = foldl' stepEntry (Map.empty, False) ws.documentSummaries
+            (nextEntries, anyRecomputed) = foldl' stepEntry (Map.empty, False) ws.list.documentSummaries
         in  if canReusePrev && not anyRecomputed && Map.size nextEntries == Map.size prev.dtcEntries
                 then ws
                 else ws
-                    { viewCache = ws.viewCache
+                    { account = ws.account
+                        { viewCache = ws.account.viewCache
                         { vcDocTimestamps = DocTimestampsCache
                             { dtcTzOffset      = tzOffset
                             , dtcDeletedPrefix = delPrefix
                             , dtcEntries       = nextEntries
                             }
+                        }
                         }
                     }
 
@@ -1063,7 +1091,7 @@ resolveDocRowTimestamp msgs state summary =
         tzOffset = state.device.tzOffsetMinutes
     in  case workspaceMaybe state of
             Just ws
-                | let cache = ws.viewCache.vcDocTimestamps
+                | let cache = ws.account.viewCache.vcDocTimestamps
                 , cache.dtcTzOffset == tzOffset && cache.dtcDeletedPrefix == delPrefix
                 , Just (updAt, delAt, cachedTxt) <- Map.lookup summary.id cache.dtcEntries
                 , updAt == summary.updatedAt && delAt == summary.deletedAt ->

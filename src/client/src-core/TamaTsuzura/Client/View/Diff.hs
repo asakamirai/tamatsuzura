@@ -44,6 +44,13 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , currentAuthSession
@@ -175,10 +182,10 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
         ]
   where
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isRestoring :: Bool
-    isRestoring = isJust ws.restoringRevisionDoc
+    isRestoring = isJust ws.editor.restoringRevisionDoc
 
     loadedCount :: Int
     loadedCount = length rh.revisions
@@ -274,7 +281,7 @@ viewHistoryFilterBar msgs state ws =
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isOnlineAuthed :: Bool
     isOnlineAuthed = isHistoryOnlineAuthed state
@@ -310,10 +317,10 @@ viewRevisionList msgs state ws doc
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isRestoring :: Bool
-    isRestoring = isJust ws.restoringRevisionDoc
+    isRestoring = isJust ws.editor.restoringRevisionDoc
 
     hasMoreRevisions :: Bool
     hasMoreRevisions = isJust rh.nextCursor
@@ -364,7 +371,7 @@ viewRevisionSummaryRow msgs state ws doc summary =
         ]
   where
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isSelected :: Bool
     isSelected = rh.selectedRevision == Just summary.revision
@@ -452,10 +459,10 @@ viewRevisionDetailCol msgs state ws doc readOnly
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isRestoring :: Bool
-    isRestoring = isJust ws.restoringRevisionDoc
+    isRestoring = isJust ws.editor.restoringRevisionDoc
 
 viewRevisionDetailTabButton ::
        RevisionDetailTab
@@ -559,7 +566,7 @@ viewRevisionMetaEditorForm msgs state ws =
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isOnlineAuthed :: Bool
     isOnlineAuthed = isHistoryOnlineAuthed state
@@ -633,7 +640,7 @@ viewRevisionDraftDiffTab msgs state ws detail =
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     curDraft :: EditorDraft
     curDraft = activeDraftOrEmpty state
@@ -738,7 +745,7 @@ viewRevisionCompareTab msgs state ws =
         ]
   where
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     revOption :: Maybe RevisionNumber -> RevisionSummary -> View () () ClientState ClientAction
     revOption mSelectedRev summary =
@@ -836,12 +843,12 @@ viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis =
                         || isSaving
                         || isMutating
                         || rh.isForkingRev
-                        || ws.isCreatingDocument
-                        || ws.isImportingDocument
-                        || isJust ws.duplicatingDocId
-                        || ws.bulkOrganize.isMutating
-                        || ws.bulkTrash.isBulkTrashMutating
-                        || ws.isLoggingOut
+                        || ws.list.isCreatingDocument
+                        || ws.list.isImportingDocument
+                        || isJust ws.organize.duplicatingDocId
+                        || ws.organize.bulkOrganize.isMutating
+                        || ws.transfer.bulkTrash.isBulkTrashMutating
+                        || ws.ui.isLoggingOut
                         || not isOnlineAuthed
                     )
             )
@@ -869,16 +876,16 @@ viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis =
     dUi = msgs.diffUi
 
     rh :: RevisionHistoryState
-    rh = ws.revisionHistory
+    rh = ws.tools.revisionHistory
 
     isSaving :: Bool
-    isSaving = isJust ws.activeSave
+    isSaving = isJust ws.editor.activeSave
 
     isRestoring :: Bool
-    isRestoring = isJust ws.restoringRevisionDoc
+    isRestoring = isJust ws.editor.restoringRevisionDoc
 
     isMutating :: Bool
-    isMutating = isJust ws.mutatingDocumentId
+    isMutating = isJust ws.editor.mutatingDocumentId
 
     isOnlineAuthed :: Bool
     isOnlineAuthed = isHistoryOnlineAuthed state
@@ -1171,7 +1178,7 @@ viewDiffControlsBar msgs state mExtraControl =
         effMode = effectiveDiffDisplayMode state
 
         isFallbackActive :: Bool
-        isFallbackActive = withWorkspaceOr DiffModeUnified (.diffViewMode) state == DiffModeSideBySide && not sbsAllowed
+        isFallbackActive = withWorkspaceOr DiffModeUnified (.transfer.diffViewMode) state == DiffModeSideBySide && not sbsAllowed
 
         modeOpt :: DiffDisplayMode -> Text -> Bool -> Maybe Text -> SegmentedOption
         modeOpt mode labelTxt isDisabled mTitle =
@@ -1221,7 +1228,7 @@ viewDiffBeforeSaveModalWs msgs state ws doc =
         dUi = msgs.diffUi
 
         ds :: DiffBeforeSaveState
-        ds = ws.diffBeforeSave
+        ds = ws.transfer.diffBeforeSave
 
         hasChanges :: Bool
         hasChanges = diffBeforeSaveHasChanges ds
@@ -1238,10 +1245,10 @@ viewDiffBeforeSaveModalWs msgs state ws doc =
 
         isBusy :: Bool
         isBusy =
-            isJust ws.activeSave
-                || isJust ws.mutatingDocumentId
-                || isJust ws.restoringRevisionDoc
-                || ws.syncingDocId == Just doc.id
+            isJust ws.editor.activeSave
+                || isJust ws.editor.mutatingDocumentId
+                || isJust ws.editor.restoringRevisionDoc
+                || ws.sync.syncingDocId == Just doc.id
 
         saveBtnLabel :: Text
         saveBtnLabel

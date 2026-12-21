@@ -49,6 +49,7 @@ import           TamaTsuzura.Client.State
     , MergeViewTab(..)
     , MetadataChoice(..)
     , MetadataField(..)
+    , WsListState(..)
     , WorkspaceState(..)
     )
 import           TamaTsuzura.Client.State.Helpers
@@ -196,7 +197,7 @@ viewMergeModalCardChildren msgs state ws (MergeReady mSess) =
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-secondary tt-merge-save-as-new-btn"
                   , HE.onClick (DraftCenterMergeAct SaveMergedAsNewDocument)
-                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || ws.isCreatingDocument || ws.isImportingDocument)
+                  ] <> disabledAttr (isBusy || unresolvedCount > 0 || isOffline || ws.list.isCreatingDocument || ws.list.isImportingDocument)
                 )
                 [ text (ms saveAsNewLabel) ]
             , H.button_

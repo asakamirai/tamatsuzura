@@ -421,6 +421,16 @@ import           TestHelpers
     , mkSampleUserId
     , mkSampleCsrfToken
     , DeviceState(..)
+    , WsAccountState(..)
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsOrganizeState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
+    , WsTransferState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , expectWorkspace
     , isBootingSession
@@ -445,9 +455,9 @@ spec = do
             length state.device.extensionCatalog `shouldBe` 8
             authSt <- mkAuthenticatedState
             wsAuth <- expectWorkspace authSt
-            wsAuth.mobilePane `shouldBe` PaneList
-            wsAuth.editorViewMode `shouldBe` ModeEdit
-            Set.size wsAuth.extRuntime.enabledExtensions `shouldBe` 3
+            wsAuth.editor.mobilePane `shouldBe` PaneList
+            wsAuth.editor.editorViewMode `shouldBe` ModeEdit
+            Set.size wsAuth.tools.extRuntime.enabledExtensions `shouldBe` 3
             fmap length (validateExtensionRegistry bundledExtensions) `shouldBe` Right 8
 
         it "applies a bundled extension command, bumps sync version, and rejects unknown ids" $ do
@@ -538,7 +548,7 @@ spec = do
             docB <- mkSampleDocument "doc-b" "文書B"
             authBase <- mkAuthenticatedState
             let s0 :: ClientState
-                s0 = withWs (\ ws -> ws { openingDocumentId = Just docB.id }) authBase
+                s0 = withWs (\ ws -> ws { editor = ws.editor { openingDocumentId = Just docB.id } }) authBase
                 -- Stale response for docA must be ignored while waiting for docB
                 afterStale :: ClientState
                 afterStale = applyDocumentLoaded jaMessages docA.id (Right docA) s0
@@ -551,7 +561,7 @@ spec = do
                     let modified :: ClientState
                         modified = applyEditorEvent (EvtBodyChanged "更新本文" emptyEditorStats Nothing Nothing) afterLoadB
                     in  withWs
-                            (\ ws -> ws { activeSave = Just (mkActiveSaveOp docB (activeDraftOrEmpty modified)) })
+                            (\ ws -> ws { editor = ws.editor { activeSave = Just (mkActiveSaveOp docB (activeDraftOrEmpty modified)) } })
                             modified
 
                 savedDocB :: Document
@@ -570,9 +580,11 @@ spec = do
                 inTrashView = withEditorDoc trashedDocB
                     $ withWs
                         (\ ws -> ws
-                            { filterState       = withFilterStatus StatusTrashed defaultFilterState
-                            , documentSummaries = [toDocumentSummary trashedDocB]
-                            , totalDocuments    = 1
+                            { list = ws.list
+                                { filterState       = withFilterStatus StatusTrashed defaultFilterState
+                                , documentSummaries = [toDocumentSummary trashedDocB]
+                                , totalDocuments    = 1
+                                }
                             })
                         afterTrash
 
@@ -583,18 +595,18 @@ spec = do
                 afterPermDel = applyDocumentPermanentlyDeleted jaMessages docB.id (Right ()) inTrashView
             selectedDocumentMaybe afterStale `shouldBe` Nothing
             selectedDocumentMaybe afterLoadB `shouldBe` Just docB
-            wsField (.mobilePane) afterLoadB `shouldBe` Just PaneEditor
+            wsField (.editor.mobilePane) afterLoadB `shouldBe` Just PaneEditor
             isCurrentDocumentDirty edited `shouldBe` True
             isCurrentDocumentDirty afterSave `shouldBe` False
             statusNoticeMessage afterSave `shouldBe` Just jaMessages.noticeSaved
             dismissNotice afterSave `shouldSatisfy` (isNothing . (.device.statusNotice))
             selectedDocumentMaybe afterTrash `shouldBe` Nothing
-            wsField (.mobilePane) afterTrash `shouldBe` Just PaneList
+            wsField (.editor.mobilePane) afterTrash `shouldBe` Just PaneList
             statusNoticeMessage afterTrash `shouldBe` Just jaMessages.noticeMovedToTrash
-            wsField (.documentSummaries) afterRestore `shouldBe` Just []
+            wsField (.list.documentSummaries) afterRestore `shouldBe` Just []
             selectedDocumentMaybe afterRestore `shouldBe` Just savedDocB
             statusNoticeMessage afterRestore `shouldBe` Just jaMessages.noticeRestored
-            wsField (.documentSummaries) afterPermDel `shouldBe` Just []
+            wsField (.list.documentSummaries) afterPermDel `shouldBe` Just []
             selectedDocumentMaybe afterPermDel `shouldBe` Nothing
             statusNoticeMessage afterPermDel `shouldBe` Just jaMessages.noticePermanentlyDeleted
 
@@ -611,9 +623,11 @@ spec = do
                 inFlightState = withEditorDocAndDraft doc typedDuringSave
                     $ withWs
                         (\ ws -> ws
-                            { activeSave        = Just (mkActiveSaveOp doc sentDraft)
-                            , documentSummaries = [toDocumentSummary doc]
-                            , totalDocuments    = 1
+                            { list   = ws.list
+                                { documentSummaries = [toDocumentSummary doc]
+                                , totalDocuments    = 1
+                                }
+                            , editor = ws.editor { activeSave = Just (mkActiveSaveOp doc sentDraft) }
                             })
                         authBase
 
@@ -635,8 +649,10 @@ spec = do
                 inTrashTab :: ClientState
                 inTrashTab = withWs
                     (\ ws -> ws
-                        { filterState       = withFilterStatus StatusTrashed defaultFilterState
-                        , documentSummaries = []
+                        { list = ws.list
+                            { filterState       = withFilterStatus StatusTrashed defaultFilterState
+                            , documentSummaries = []
+                            }
                         })
                     inFlightState
 
@@ -648,7 +664,7 @@ spec = do
             -- Concurrent body edit keeps dirty flag True so user can save again without data loss
             isCurrentDocumentDirty afterSave `shouldBe` True
             -- Saving an active doc while viewing Trash must not inject it into the Trash list
-            wsField (.documentSummaries) afterSaveInTrash `shouldBe` Just []
+            wsField (.list.documentSummaries) afterSaveInTrash `shouldBe` Just []
 
         it "ignores stale DocumentsLoaded responses with outdated request sequence numbers" $ do
             docNew <- mkSampleDocument "doc-latest" "最新一覧"
@@ -657,8 +673,10 @@ spec = do
             let s0 :: ClientState
                 s0 = withWs
                     (\ ws -> ws
-                        { listRequestSeq     = mkReqSeq 3
-                        , isLoadingDocuments = True
+                        { list = ws.list
+                            { listRequestSeq     = mkReqSeq 3
+                            , isLoadingDocuments = True
+                            }
                         })
                     authBase
 
@@ -668,11 +686,11 @@ spec = do
                 afterFresh :: ClientState
                 afterFresh = applyDocumentsResult jaMessages (mkReqSeq 3) (Right (mkDocumentListResponse [toDocumentSummary docNew] 1)) afterStale
             wsStale <- expectWorkspace afterStale
-            wsStale.documentSummaries `shouldBe` []
-            wsStale.isLoadingDocuments `shouldBe` True
+            wsStale.list.documentSummaries `shouldBe` []
+            wsStale.list.isLoadingDocuments `shouldBe` True
             wsFresh <- expectWorkspace afterFresh
-            wsFresh.documentSummaries `shouldBe` [toDocumentSummary docNew]
-            wsFresh.isLoadingDocuments `shouldBe` False
+            wsFresh.list.documentSummaries `shouldBe` [toDocumentSummary docNew]
+            wsFresh.list.isLoadingDocuments `shouldBe` False
 
         it "applies CodeMirror editor events and ignores body changes on read-only trashed documents" $ do
             doc <- mkSampleDocument "doc-evt" "編集対象"
@@ -702,11 +720,11 @@ spec = do
             (activeDraftOrEmpty afterBody).body `shouldBe` DocumentBody "新しい本文"
             activeEditorStatsOrEmpty afterBody `shouldBe` stats
             wsSearchOpen <- expectWorkspace afterSearchOpen
-            wsSearchOpen.searchPanel.isOpen `shouldBe` True
-            wsSearchOpen.searchPanel.showReplace `shouldBe` True
+            wsSearchOpen.editor.searchPanel.isOpen `shouldBe` True
+            wsSearchOpen.editor.searchPanel.showReplace `shouldBe` True
             wsSearchStat <- expectWorkspace afterSearchStat
-            wsSearchStat.searchPanel.matchCount `shouldBe` 4
-            wsSearchStat.searchPanel.activeMatch `shouldBe` 2
+            wsSearchStat.editor.searchPanel.matchCount `shouldBe` 4
+            wsSearchStat.editor.searchPanel.activeMatch `shouldBe` 2
             canEditorUndo afterHist `shouldBe` True
             canEditorRedo afterHist `shouldBe` False
             (activeDraftOrEmpty trashedAfterBody).body `shouldBe` doc.body
@@ -724,11 +742,11 @@ spec = do
                 s2 = applyFoldersResult (Left (ClientNetworkError "offline"))
                     (applyTagsResult (Left (ClientNetworkError "offline")) s1)
             ws1 <- expectWorkspace s1
-            ws1.availableTags `shouldBe` [tagA]
-            ws1.availableFolders `shouldBe` [folderA]
+            ws1.organize.availableTags `shouldBe` [tagA]
+            ws1.organize.availableFolders `shouldBe` [folderA]
             ws2 <- expectWorkspace s2
-            ws2.availableTags `shouldBe` [tagA]
-            ws2.availableFolders `shouldBe` [folderA]
+            ws2.organize.availableTags `shouldBe` [tagA]
+            ws2.organize.availableFolders `shouldBe` [folderA]
 
         it "transitions connection status and document list across API results" $ do
             doc <- mkSampleDocument "doc-new" "新しいメモ"
@@ -756,10 +774,10 @@ spec = do
                 sErr :: ClientState
                 sErr = applyHealthResult jaMessages (Left (ClientNetworkError "timeout")) s3
             s1.device.connectionStatus `shouldBe` ConnOnline
-            wsField (.totalDocuments) s2 `shouldBe` Just 0
+            wsField (.list.totalDocuments) s2 `shouldBe` Just 0
             ws3 <- expectWorkspace s3
-            ws3.totalDocuments `shouldBe` 1
-            length ws3.documentSummaries `shouldBe` 1
+            ws3.list.totalDocuments `shouldBe` 1
+            length ws3.list.documentSummaries `shouldBe` 1
             selectedDocumentMaybe s3 `shouldBe` Just doc
             case sErr.device.connectionStatus of
                 ConnError msg -> msg `shouldSatisfy` Txt.isInfixOf jaMessages.errNetworkPrefix
@@ -770,8 +788,10 @@ spec = do
             let base :: ClientState
                 base = withWs
                     (\ ws -> ws
-                        { isLoadingDocuments = True
-                        , isCreatingDocument = True
+                        { list = ws.list
+                            { isLoadingDocuments = True
+                            , isCreatingDocument = True
+                            }
                         })
                     authBase
 
@@ -791,12 +811,12 @@ spec = do
                 afterCreateErr :: ClientState
                 afterCreateErr = applyDocumentCreated jaMessages (Left (ClientApiError 409 (mkApiError ErrConflict "conflict" Nothing))) afterListErr
 
-            wsField (.isLoadingDocuments) afterListOk `shouldBe` Just False
+            wsField (.list.isLoadingDocuments) afterListOk `shouldBe` Just False
             afterListOk.device.lastError `shouldBe` afterHealthErr.device.lastError
             afterDismiss.device.lastError `shouldBe` Nothing
-            wsField (.isLoadingDocuments) afterListErr `shouldBe` Just False
+            wsField (.list.isLoadingDocuments) afterListErr `shouldBe` Just False
             afterListErr.device.lastError `shouldSatisfy` (/= Nothing)
-            wsField (.isCreatingDocument) afterCreateErr `shouldBe` Just False
+            wsField (.list.isCreatingDocument) afterCreateErr `shouldBe` Just False
             afterCreateErr.device.lastError `shouldBe` Just jaMessages.errConflictMessage
 
 
@@ -809,7 +829,7 @@ spec = do
             let dirtyState :: ClientState
                 dirtyState = mapActiveEditor (\ ed -> ed { bodyDirty = True })
                     $ withEditorDocAndDraft docA (withDraftBody (DocumentBody "未保存編集") (draftFromDocument docA))
-                    $ withWs (\ ws -> ws { mobilePane = PaneEditor }) authBase
+                    $ withWs (\ ws -> ws { editor = ws.editor { mobilePane = PaneEditor } }) authBase
             -- Requesting another doc while dirty prompts confirmation without firing HTTP requests
             (sGuard, acts1) <- runUpdateStep env (DocumentsAct (RequestOpenDocument docB.id)) dirtyState
             pendingNavigationMaybe sGuard `shouldBe` Just (NavOpenDocument docB.id)
@@ -825,7 +845,7 @@ spec = do
             (sRetGuard, _) <- runUpdateStep env (DocumentsAct ReturnToList) sCancel
             pendingNavigationMaybe sRetGuard `shouldBe` Just NavReturnToList
             (sDiscarded, _) <- runUpdateStep env (DocumentsAct ConfirmDiscardNavigation) sRetGuard
-            wsField (.mobilePane) sDiscarded `shouldBe` Just PaneList
+            wsField (.editor.mobilePane) sDiscarded `shouldBe` Just PaneList
             activeDraftOrEmpty sDiscarded `shouldBe` draftFromDocument docA
             cmdsAfterDiscard <- readIORef cmdRef
             case reverse cmdsAfterDiscard of
@@ -836,7 +856,7 @@ spec = do
             writeIORef cmdRef []
             (sTrashTab, _) <- runUpdateStep env (DocumentsAct (RequestStatusFilter StatusTrashed)) sDiscarded
             selectedDocumentMaybe sTrashTab `shouldBe` Nothing
-            wsField (.filterState.status) sTrashTab `shouldBe` Just StatusTrashed
+            wsField (.list.filterState.status) sTrashTab `shouldBe` Just StatusTrashed
             cmdsTrash <- readIORef cmdRef
             cmdsTrash `shouldSatisfy` elem CmdResetEditor
 
@@ -859,7 +879,7 @@ spec = do
                 badDraftState = withEditorDocAndDraft doc (withDraftTitle "bad\ntitle" (draftFromDocument doc)) authBase
             (sValErr, actsErr) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) badDraftState
             actsErr `shouldBe` []
-            wsField (.activeSave) sValErr `shouldBe` Just Nothing
+            wsField (.editor.activeSave) sValErr `shouldBe` Just Nothing
             sValErr.device.lastError `shouldSatisfy` maybe False (Txt.isInfixOf jaMessages.valTitleControlChar)
             readIORef reqRef >>= (`shouldBe` [])
 
@@ -868,23 +888,23 @@ spec = do
                 goodDirty = setActiveDraft (withDraftBody (DocumentBody "更新内容") (draftFromDocument doc)) badDraftState
             (sSaving, _) <- runUpdateStep env (DocumentsAct SaveCurrentDocument) goodDirty
             wsSaving <- expectWorkspace sSaving
-            wsSaving.activeSave `shouldSatisfy` (/= Nothing)
+            wsSaving.editor.activeSave `shouldSatisfy` (/= Nothing)
             writeIORef reqRef []
             (sBlockedTrash, _) <- runUpdateStep env (DocumentsAct (SoftDeleteDocument doc.id)) sSaving
-            wsField (.mutatingDocumentId) sBlockedTrash `shouldBe` Just Nothing
+            wsField (.editor.mutatingDocumentId) sBlockedTrash `shouldBe` Just Nothing
             readIORef reqRef >>= (`shouldBe` [])
 
             -- Creating a document from Trash tab issues POST first and only fetches list after DocumentCreated
             let trashState :: ClientState
                 trashState = withWs
-                    (\ ws -> ws { filterState = withFilterStatus StatusTrashed defaultFilterState })
+                    (\ ws -> ws { list = ws.list { filterState = withFilterStatus StatusTrashed defaultFilterState } })
                     authBase
             writeIORef reqRef []
             (sCreating, createActs) <- runUpdateStep env (DocumentsAct RequestCreateDocument) trashState
             wsCreating <- expectWorkspace sCreating
-            wsCreating.pendingListReloadAfterCreate `shouldBe` True
+            wsCreating.list.pendingListReloadAfterCreate `shouldBe` True
             -- Filter stays on StatusTrashed until POST succeeds so failure does not desync tab and list
-            wsCreating.filterState.status `shouldBe` StatusTrashed
+            wsCreating.list.filterState.status `shouldBe` StatusTrashed
             reqsBeforeCreated <- readIORef reqRef
             map (.method) reqsBeforeCreated `shouldBe` [MethodPost]
 
@@ -894,8 +914,8 @@ spec = do
                 (act : _) -> runUpdateStep env act sCreating
                 []        -> expectationFailure "Expected DocumentCreated action" >> pure (sCreating, [])
             wsCreated <- expectWorkspace sCreated
-            wsCreated.pendingListReloadAfterCreate `shouldBe` False
-            wsCreated.filterState.status `shouldBe` StatusActive
+            wsCreated.list.pendingListReloadAfterCreate `shouldBe` False
+            wsCreated.list.filterState.status `shouldBe` StatusActive
             reqsAfterCreated <- readIORef reqRef
             any (\ r -> r.method == MethodGet && r.url == "/api/documents") reqsAfterCreated `shouldBe` True
             cmdsAfterCreated <- readIORef cmdRef
@@ -910,22 +930,24 @@ spec = do
                 base = withEditorDocAndDraft doc (withDraftBody (DocumentBody "abc   \n") (draftFromDocument doc))
                     $ withWs
                         (\ ws -> ws
-                            { openingDocumentId = Just otherId
-                            , editorViewMode    = ModePreview
+                            { editor = ws.editor
+                                { openingDocumentId = Just otherId
+                                , editorViewMode    = ModePreview
+                                }
                             })
                         authBase
             -- Selecting already-selected doc cancels stale openingDocumentId
             (sSame, _) <- runUpdateStep env (DocumentsAct (RequestOpenDocument doc.id)) base
             wsSame <- expectWorkspace sSame
-            wsSame.openingDocumentId `shouldBe` Nothing
-            wsSame.mobilePane `shouldBe` PaneEditor
+            wsSame.editor.openingDocumentId `shouldBe` Nothing
+            wsSame.editor.mobilePane `shouldBe` PaneEditor
 
             -- Switching format to PlainText preserves current ModePreview (M67 Phase 1) and syncs editor
             writeIORef cmdRef []
             (sPlain, _) <- runUpdateStep env (DocumentsAct (UpdateDraftFormat FormatPlainText)) sSame
             wsPlain <- expectWorkspace sPlain
-            wsPlain.editorViewMode `shouldBe` ModePreview
-            wsPlain.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            wsPlain.editor.editorViewMode `shouldBe` ModePreview
+            wsPlain.editor.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
             cmdsFmt <- readIORef cmdRef
             length cmdsFmt `shouldBe` 1
 
@@ -936,7 +958,7 @@ spec = do
             (sSearch2, _) <- runUpdateStep env (EditorAct (UpdateSearchQuery "abc")) sSearch1
             (sSearch3, _) <- runUpdateStep env (EditorAct FindNextMatch) sSearch2
             (sSearch4, _) <- runUpdateStep env (EditorAct CloseSearchPanel) sSearch3
-            wsField (.searchPanel.isOpen) sSearch4 `shouldBe` Just False
+            wsField (.editor.searchPanel.isOpen) sSearch4 `shouldBe` Just False
             cmdsSearch <- readIORef cmdRef
             cmdsSearch `shouldSatisfy` elem CmdFindNext
             cmdsSearch `shouldSatisfy` elem CmdClearSearch
@@ -976,23 +998,23 @@ spec = do
             authBase <- mkAuthenticatedState
             let sTitleAsc :: ClientState
                 sTitleAsc = withWs
-                    (\ ws -> ws { filterState = defaultFilterState { sortOrder = SortTitleAsc } })
+                    (\ ws -> ws { list = ws.list { filterState = defaultFilterState { sortOrder = SortTitleAsc } } })
                     (applyDocumentsResult jaMessages (mkReqSeq 0) (Right page1Resp) authBase)
-            wsField (.documentsNextCursor) sTitleAsc `shouldBe` Just (Just cur1)
+            wsField (.list.documentsNextCursor) sTitleAsc `shouldBe` Just (Just cur1)
 
             -- Creating a new document under SortTitleAsc preserves documentsNextCursor without drift
             let sAfterCreate :: ClientState
                 sAfterCreate = applyDocumentCreated jaMessages (Right docNew) sTitleAsc
             wsAfterCreate <- expectWorkspace sAfterCreate
-            wsAfterCreate.documentsNextCursor `shouldBe` Just cur1
-            wsAfterCreate.totalDocuments `shouldBe` 3
-            map (.id) wsAfterCreate.documentSummaries `shouldBe` [doc1.id, docNew.id]
+            wsAfterCreate.list.documentsNextCursor `shouldBe` Just cur1
+            wsAfterCreate.list.totalDocuments `shouldBe` 3
+            map (.id) wsAfterCreate.list.documentSummaries `shouldBe` [doc1.id, docNew.id]
 
             -- Soft-deleting a document also keeps documentsNextCursor intact (no offset drift)
             let sAfterSoftDel :: ClientState
                 sAfterSoftDel = applyDocumentSoftDeleted jaMessages docNew.id (Right (withDocDeletedAt (Just sampleUtcTime) docNew)) sAfterCreate
-            wsField (.documentsNextCursor) sAfterSoftDel `shouldBe` Just (Just cur1)
-            wsField (.totalDocuments) sAfterSoftDel `shouldBe` Just 2
+            wsField (.list.documentsNextCursor) sAfterSoftDel `shouldBe` Just (Just cur1)
+            wsField (.list.totalDocuments) sAfterSoftDel `shouldBe` Just 2
 
             -- LoadMoreDocuments requests cursor=cur_p2_1 (no offset=), appends doc2 without skipping, and clears nextCursor on final page
             let htmlHasMore :: Text
@@ -1002,8 +1024,8 @@ spec = do
             urls <- readIORef reqUrlsRef
             urls `shouldBe` ["/api/documents?sort=title_asc&cursor=cur_p2_1"]
             wsAfterMore <- expectWorkspace sAfterMore
-            map (.id) wsAfterMore.documentSummaries `shouldBe` [doc1.id, doc2.id, docNew.id]
-            wsAfterMore.documentsNextCursor `shouldBe` Nothing
+            map (.id) wsAfterMore.list.documentSummaries `shouldBe` [doc1.id, doc2.id, docNew.id]
+            wsAfterMore.list.documentsNextCursor `shouldBe` Nothing
             let htmlFinal :: Text
                 htmlFinal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfterMore (viewClient jaMessages sAfterMore)))
             htmlFinal `shouldNotSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
@@ -1011,13 +1033,13 @@ spec = do
             -- Creating a document when final page is already loaded keeps documentsNextCursor = Nothing
             let sAllLoaded :: ClientState
                 sAllLoaded = withWs
-                    (\ ws -> ws { filterState = defaultFilterState { sortOrder = SortTitleAsc } })
+                    (\ ws -> ws { list = ws.list { filterState = defaultFilterState { sortOrder = SortTitleAsc } } })
                     (applyDocumentsResult jaMessages (mkReqSeq 0) (Right (mkDocumentListResponse [s1] 1)) authBase)
                 sAllAfterCreate :: ClientState
                 sAllAfterCreate = applyDocumentCreated jaMessages (Right docNew) sAllLoaded
             wsAllAfterCreate <- expectWorkspace sAllAfterCreate
-            wsAllAfterCreate.documentsNextCursor `shouldBe` Nothing
-            wsAllAfterCreate.totalDocuments `shouldBe` 2
+            wsAllAfterCreate.list.documentsNextCursor `shouldBe` Nothing
+            wsAllAfterCreate.list.totalDocuments `shouldBe` 2
 
         it "preserves cursor position on no-op extension command and clamps selection in UTF-16 units for surrogate pairs" $ do
             authBase <- mkAuthenticatedState
@@ -1047,7 +1069,7 @@ spec = do
                             , selectionCount     = 1
                             }
                         })
-                    $ withWs (\ ws -> ws { extRuntime = ws.extRuntime { enabledExtensions = Set.singleton trimExtId } })
+                    $ withWs (\ ws -> ws { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.singleton trimExtId } } })
                     $ applyDocumentCreated jaMessages (Right docEmoji) authBase
             -- No-op TrimTrailingSpaces must keep cursorLine=2, cursorCol=4, selectionEnd=8 and avoid editor sync
             writeIORef cmdRef []
@@ -1082,7 +1104,7 @@ spec = do
                             , selectionCount     = 1
                             }
                         })
-                    $ withWs (\ ws -> ws { extRuntime = ws.extRuntime { enabledExtensions = Set.singleton trimExtId } })
+                    $ withWs (\ ws -> ws { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.singleton trimExtId } } })
                     $ applyDocumentCreated jaMessages (Right docEmojiTrail) authBase
             (sTrimmed, _) <- runActionQueue env0
                 [ExtensionAct (RunExtensionCommand trimExtId (CommandId "trim"))]
@@ -1099,7 +1121,7 @@ spec = do
                 sSelNoop :: ClientState
                 sSelNoop = mapActiveEditor
                     (\ ed -> ed { editorStats = ed.editorStats { selectionStart = 5, selectionEnd = 8 } })
-                    $ withWs (\ ws -> ws { extRuntime = ws.extRuntime { enabledExtensions = Set.singleton tfExtId } })
+                    $ withWs (\ ws -> ws { tools = ws.tools { extRuntime = ws.tools.extRuntime { enabledExtensions = Set.singleton tfExtId } } })
                         sAtCursor
             writeIORef cmdRef []
             (sSelAfter, _) <- runActionQueue env0
@@ -1138,10 +1160,12 @@ spec = do
                 sOffline = withDev (\ d -> d { networkStatus = NetworkOffline })
                     $ withWs
                         (\ ws -> ws
-                            { isServingOfflineCache = True
-                            , cachedDocLru          = lruCacheSingleton doc.id cached
-                            , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cached)
-                            , storedDrafts          = Map.singleton doc.id stored
+                            { drafts = ws.drafts { storedDrafts = Map.singleton doc.id stored }
+                            , cache  = ws.cache
+                                { isServingOfflineCache = True
+                                , cachedDocLru          = lruCacheSingleton doc.id cached
+                                , cachedDocSummaries    = Map.singleton doc.id (toCachedDocumentSummary cached)
+                                }
                             })
                         authBase
             (sOpened, _) <- runActionQueue env0 [DocumentsAct (RequestOpenDocument doc.id)] sOffline
@@ -1232,9 +1256,11 @@ spec = do
             let activeSt :: ClientState
                 activeSt = withWs
                     (\ ws -> ws
-                        { inspectorTab     = Just InspectorOrganize
-                        , availableFolders = [fWork]
-                        , availableTags    = [tMemo, tIdea]
+                        { organize = ws.organize
+                            { availableFolders = [fWork]
+                            , availableTags    = [tMemo, tIdea]
+                            }
+                        , ui       = ws.ui { inspectorTab = Just InspectorOrganize }
                         })
                     (applyDocumentCreated jaMessages (Right doc) authBase)
             -- Folder select -> dirty + draft meta persisted
@@ -1260,9 +1286,11 @@ spec = do
                 trashedSt :: ClientState
                 trashedSt = withWs
                     (\ ws -> ws
-                        { inspectorTab     = Just InspectorOrganize
-                        , availableFolders = [fWork]
-                        , availableTags    = [tMemo, tIdea]
+                        { organize = ws.organize
+                            { availableFolders = [fWork]
+                            , availableTags    = [tMemo, tIdea]
+                            }
+                        , ui       = ws.ui { inspectorTab = Just InspectorOrganize }
                         })
                     (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
             writeIORef savedDraftsRef []
@@ -1275,9 +1303,11 @@ spec = do
             let noDocSt :: ClientState
                 noDocSt = withWs
                     (\ ws -> ws
-                        { inspectorTab     = Just InspectorOrganize
-                        , availableFolders = [fWork]
-                        , availableTags    = [tMemo]
+                        { organize = ws.organize
+                            { availableFolders = [fWork]
+                            , availableTags    = [tMemo]
+                            }
+                        , ui       = ws.ui { inspectorTab = Just InspectorOrganize }
                         })
                     authBase
             (sNo1, _) <- runUpdateStep env (DocumentsAct (SelectDraftFolderSuggestion fWork)) noDocSt
@@ -1298,9 +1328,11 @@ spec = do
                     (withDraftTags "メモ" (withDraftFolder "work/notes" (draftFromDocument doc)))
                     $ withWs
                         (\ ws -> ws
-                            { inspectorTab     = Just InspectorOrganize
-                            , availableFolders = [fWork, fDiary]
-                            , availableTags    = [tMemo, tIdea]
+                            { organize = ws.organize
+                                { availableFolders = [fWork, fDiary]
+                                , availableTags    = [tMemo, tIdea]
+                                }
+                            , ui       = ws.ui { inspectorTab = Just InspectorOrganize }
                             })
                         (applyDocumentCreated jaMessages (Right doc) authBase)
                 activeHtml :: Text
@@ -1327,7 +1359,7 @@ spec = do
             activeHtml `shouldSatisfy` Txt.isInfixOf "#アイデア"
             -- Empty available lists omit suggestion groups
             let emptySt :: ClientState
-                emptySt = withWs (\ ws -> ws { availableFolders = [], availableTags = [] }) activeSt
+                emptySt = withWs (\ ws -> ws { organize = ws.organize { availableFolders = [], availableTags = [] } }) activeSt
                 emptyHtml :: Text
                 emptyHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () emptySt (viewClient jaMessages emptySt)))
             emptyHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-folder-suggestions")
@@ -1338,9 +1370,11 @@ spec = do
                 trashedSt :: ClientState
                 trashedSt = withWs
                     (\ ws -> ws
-                        { inspectorTab     = Just InspectorOrganize
-                        , availableFolders = [fWork]
-                        , availableTags    = [tMemo]
+                        { organize = ws.organize
+                            { availableFolders = [fWork]
+                            , availableTags    = [tMemo]
+                            }
+                        , ui       = ws.ui { inspectorTab = Just InspectorOrganize }
                         })
                     (applyDocumentCreated jaMessages (Right trashedDoc) authBase)
                 trashedHtml :: Text
@@ -1412,20 +1446,20 @@ spec = do
 
             -- ToggleListFilters expands and collapses on both narrow compact and desktop wide viewports
             (stExpanded, _) <- runUpdateStep env (DisplayAct ToggleListFilters) stAutoCompact
-            wsField (.listFiltersExpandedOverride) stExpanded `shouldBe` Just (Just True)
+            wsField (.organize.listFiltersExpandedOverride) stExpanded `shouldBe` Just (Just True)
             isListFiltersExpanded stExpanded `shouldBe` True
 
             (stCollapsed, _) <- runUpdateStep env (DisplayAct ToggleListFilters) stExpanded
-            wsField (.listFiltersExpandedOverride) stCollapsed `shouldBe` Just (Just False)
+            wsField (.organize.listFiltersExpandedOverride) stCollapsed `shouldBe` Just (Just False)
             isListFiltersExpanded stCollapsed `shouldBe` False
 
             (stWideExpanded, _) <- runUpdateStep env (DisplayAct ToggleListFilters) stAutoWide
-            wsField (.listFiltersExpandedOverride) stWideExpanded `shouldBe` Just (Just True)
+            wsField (.organize.listFiltersExpandedOverride) stWideExpanded `shouldBe` Just (Just True)
             isListFiltersExpanded stWideExpanded `shouldBe` True
 
             -- SetLayoutDensity resets session override cleanly back to default collapsed
             (stStandard, _) <- runUpdateStep env (DisplayAct (SetLayoutDensity DensityStandard)) stExpanded
-            wsField (.listFiltersExpandedOverride) stStandard `shouldBe` Just Nothing
+            wsField (.organize.listFiltersExpandedOverride) stStandard `shouldBe` Just Nothing
             isListFiltersExpanded stStandard `shouldBe` False
 
             -- Workspace resets clear listFiltersExpandedOverride (unauthenticated drops WorkspaceState completely)
@@ -1438,13 +1472,13 @@ spec = do
                 Nothing -> fail "Expected authenticated user profile"
             let stOffReset :: ClientState
                 stOffReset = resetWorkspaceForOfflineCached userProf Nothing stExpanded
-            wsField (.listFiltersExpandedOverride) stOffReset `shouldBe` Just Nothing
+            wsField (.organize.listFiltersExpandedOverride) stOffReset `shouldBe` Just Nothing
             authSess <- case currentAuthSession stBase of
                 Just s  -> pure s
                 Nothing -> fail "Expected authenticated session"
             let stAuthReset :: ClientState
                 stAuthReset = applyAuthSessionChecked jaMessages stExpanded.device.authSessionSeq (Right authSess) stExpanded
-            wsField (.listFiltersExpandedOverride) stAuthReset `shouldBe` Just Nothing
+            wsField (.organize.listFiltersExpandedOverride) stAuthReset `shouldBe` Just Nothing
 
         it "counts active detail filters (folder, tag, non-default sort) independently of searchInput" $ do
             fp  <- expectRight (mkFolderPath "work/notes")
@@ -1486,8 +1520,10 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries = [toDocumentSummary doc]
-                            , totalDocuments    = 1
+                            { list = ws.list
+                                { documentSummaries = [toDocumentSummary doc]
+                                , totalDocuments    = 1
+                                }
                             })
                         stBase
                 htmlCollapsed :: Text
@@ -1505,9 +1541,11 @@ spec = do
             let stFilteredCollapsed :: ClientState
                 stFilteredCollapsed = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { folderSelection = FolderSelectPath fp
                             , sortOrder       = SortTitleAsc
+                            }
                             }
                         })
                     stNarrowCompact
@@ -1521,7 +1559,7 @@ spec = do
             htmlFilteredCollapsed `shouldSatisfy` Txt.isInfixOf jaMessages.actionClearFilters
 
             let stExpanded :: ClientState
-                stExpanded = withWs (\ ws -> ws { listFiltersExpandedOverride = Just True }) stNarrowCompact
+                stExpanded = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just True } }) stNarrowCompact
                 htmlExpanded :: Text
                 htmlExpanded = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpanded (viewClient jaMessages stExpanded)))
 
@@ -1825,15 +1863,21 @@ spec = do
                     $ withEditorDocAndDraft docA (withDraftBody (DocumentBody "編集中ドラフト") (draftFromDocument docA))
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries    = [toDocumentSummary docBUpdated, toDocumentSummary docA]
-                            , totalDocuments       = 2
-                            , cachedDocLru         = lruCacheSingleton docA.id (CachedDocument uid docA sampleUtcTime)
-                            , cachedDocSummaries   = Map.fromList
+                            { list     = ws.list
+                                { documentSummaries = [toDocumentSummary docBUpdated, toDocumentSummary docA]
+                                , totalDocuments    = 2
+                                }
+                            , organize = ws.organize
+                                { folderCountsResponse = FolderListResponse [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)
+                                , availableFolders     = [fpWork]
+                                }
+                            , cache    = ws.cache
+                                { cachedDocLru       = lruCacheSingleton docA.id (CachedDocument uid docA sampleUtcTime)
+                                , cachedDocSummaries = Map.fromList
                                 [ (docA.id, toCachedDocumentSummary (CachedDocument uid docA sampleUtcTime))
                                 , (docBUpdated.id, toCachedDocumentSummary (CachedDocument uid docBUpdated sampleLaterUtcTime))
                                 ]
-                            , folderCountsResponse = FolderListResponse [FolderCountEntry fpWork (clampNonNegativeInt 1)] (clampNonNegativeInt 1) (clampNonNegativeInt 2)
-                            , availableFolders     = [fpWork]
+                                }
                             })
                         authBase
 
@@ -1843,7 +1887,7 @@ spec = do
             fmap (.revision) (selectedDocumentMaybe stPinned) `shouldBe` Just docA.revision
             (activeDraftOrEmpty stPinned).body `shouldBe` DocumentBody "編集中ドラフト"
             isActiveBodyDirty stPinned `shouldBe` True
-            wsField (map (.id) . (.documentSummaries)) stPinned `shouldBe` Just [docA.id, docBUpdated.id]
+            wsField (map (.id) . (.list.documentSummaries)) stPinned `shouldBe` Just [docA.id, docBUpdated.id]
             readIORef broadcastRef >>= (`shouldContain` [TabDocPinned uid docA.id True])
 
             -- 2. Cross-tab TabDocPinned updates pin state without touching dirty draft
@@ -1857,15 +1901,15 @@ spec = do
             (stOffPinned, _) <- runActionQueue env [DocumentsAct (TogglePinDocument docA.id)] stOfflinePin
             fmap (.isPinned) (selectedDocumentMaybe stOffPinned) `shouldBe` Just True
             wsOffPinned <- expectWorkspace stOffPinned
-            (Map.lookup docA.id wsOffPinned.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+            (Map.lookup docA.id wsOffPinned.sync.pendingSaves >>= (.isPinned)) `shouldBe` Just True
             (stOffSavedAfterPin, _) <- runActionQueue env [DocumentsAct SaveCurrentDocument] stOffPinned
             wsOffSavedAfterPin <- expectWorkspace stOffSavedAfterPin
-            (Map.lookup docA.id wsOffSavedAfterPin.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+            (Map.lookup docA.id wsOffSavedAfterPin.sync.pendingSaves >>= (.isPinned)) `shouldBe` Just True
 
             -- Offline pin for non-LRU doc loads from IndexedDB via OfflinePinSourceLoaded
             (stOffPinnedB, _) <- runActionQueue env [DocumentsAct (TogglePinDocument docBUpdated.id)] stOfflinePin
             wsOffPinnedB <- expectWorkspace stOffPinnedB
-            (Map.lookup docBUpdated.id wsOffPinnedB.pendingSaves >>= (.isPinned)) `shouldBe` Just True
+            (Map.lookup docBUpdated.id wsOffPinnedB.sync.pendingSaves >>= (.isPinned)) `shouldBe` Just True
 
             -- 4. DuplicateDocument guards dirty draft, then creates online duplicate (and offline local-* duplicate)
             (stDupGuarded, _) <- runActionQueue env [DocumentsAct (DuplicateDocument docA.id)] stPinned
@@ -1892,28 +1936,28 @@ spec = do
             writeIORef reqRef []
             (stRootFilter, _) <- runActionQueue env [DocumentsAct (SelectFilterFolder FolderSelectRoot)] stCleanA
             wsRootFilter <- expectWorkspace stRootFilter
-            wsRootFilter.filterState.folderSelection `shouldBe` FolderSelectRoot
-            selectedFolderPath wsRootFilter.filterState `shouldBe` Nothing
-            activeDetailFilterCount wsRootFilter.filterState `shouldBe` 1
+            wsRootFilter.list.filterState.folderSelection `shouldBe` FolderSelectRoot
+            selectedFolderPath wsRootFilter.list.filterState `shouldBe` Nothing
+            activeDetailFilterCount wsRootFilter.list.filterState `shouldBe` 1
             reqsRoot <- readIORef reqRef
             any (\ r -> r.method == MethodGet && Txt.isInfixOf "unfoldered=true" r.url) reqsRoot `shouldBe` True
 
             -- Switching to StatusTrashed reloads folders with ?status=trashed
             writeIORef reqRef []
             (stTrashedTab, _) <- runActionQueue env [DocumentsAct (RequestStatusFilter StatusTrashed)] stCleanA
-            wsField (.filterState.status) stTrashedTab `shouldBe` Just StatusTrashed
+            wsField (.list.filterState.status) stTrashedTab `shouldBe` Just StatusTrashed
             reqsTrash <- readIORef reqRef
             any (\ r -> r.method == MethodGet && r.url == "/api/folders?status=trashed") reqsTrash `shouldBe` True
 
             -- ToggleFolderTreeExpand toggles collapsedFolders
             (stCollapsed, _) <- runActionQueue env [DocumentsAct (ToggleFolderTreeExpand fpWork)] stCleanA
-            wsField (Set.member fpWork . (.collapsedFolders)) stCollapsed `shouldBe` Just True
+            wsField (Set.member fpWork . (.organize.collapsedFolders)) stCollapsed `shouldBe` Just True
 
             -- 6. Command Palette commands & Quick Switcher pinned prioritization
             let cmdsActive :: [QuickCommandCandidate ClientAction]
                 cmdsActive = buildPaletteCommands jaMessages stCleanA
                 cmdsNoDoc :: [QuickCommandCandidate ClientAction]
-                cmdsNoDoc = buildPaletteCommands jaMessages (withWs (\ ws -> ws { activeEditor = Nothing }) stCleanA)
+                cmdsNoDoc = buildPaletteCommands jaMessages (withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) stCleanA)
             any (\ c -> c.key == PalKeyApp AppCmdTogglePinDocument && not c.isDisabled) cmdsActive `shouldBe` True
             any (\ c -> c.key == PalKeyApp AppCmdDuplicateDocument && not c.isDisabled) cmdsActive `shouldBe` True
             any (\ c -> c.key == PalKeyApp AppCmdTogglePinDocument && c.isDisabled) cmdsNoDoc `shouldBe` True
@@ -1938,7 +1982,7 @@ spec = do
             let wrongStatusResp :: FolderListResponse
                 wrongStatusResp = FolderListResponse [] (clampNonNegativeInt 99) (clampNonNegativeInt 99)
             (stAfterStaleFolders, _) <- runActionQueue env [DocumentsAct (FoldersLoaded stCleanA.device.authSessionSeq StatusTrashed (Right wrongStatusResp))] stCleanA
-            wsField (.folderCountsResponse) stAfterStaleFolders `shouldBe` wsField (.folderCountsResponse) stCleanA
+            wsField (.organize.folderCountsResponse) stAfterStaleFolders `shouldBe` wsField (.organize.folderCountsResponse) stCleanA
 
             -- 7. 3-way merge MetaFieldPinned auto-choice (including missing/legacy baseMetadata), SelectAllMergeChoices, 409 retry, and view rendering
             revId1 <- expectRight (mkRevisionId "rev-m51-merge")
@@ -1995,7 +2039,7 @@ spec = do
 
             -- SelectAllMergeChoices ChooseTheirs / ChooseOurs updates MetaFieldPinned
             let stWithMerge :: ClientState
-                stWithMerge = withWs (\ ws -> ws { activeModal = Just (ModalConflictMerge (MergeReady mergeSess)) }) stCleanA
+                stWithMerge = withWs (\ ws -> ws { ui = ws.ui { activeModal = Just (ModalConflictMerge (MergeReady mergeSess)) } }) stCleanA
             (stAllTheirs, _) <- runActionQueue env [DraftCenterMergeAct (SelectAllMergeChoices ChooseTheirs)] stWithMerge
             case conflictMergeMaybe stAllTheirs of
                 Just (MergeReady msT) -> Map.lookup MetaFieldPinned msT.metadataChoices `shouldBe` Just MetaChooseTheirs
@@ -2024,7 +2068,7 @@ spec = do
 
             -- 8. View HTML renders folder tree when expanded (no double colon, accurate includeSubfolders=False count), pinned row styling + pin icon button (without redundant badge), sibling row quick actions, toolbar pin/dup, and merge MetaFieldPinned
             let stCleanAExpanded :: ClientState
-                stCleanAExpanded = withWs (\ ws -> ws { listFiltersExpandedOverride = Just True }) stCleanA
+                stCleanAExpanded = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just True } }) stCleanA
                 viewHtml :: Text
                 viewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCleanAExpanded (viewClient jaMessages stCleanAExpanded)))
             viewHtml `shouldSatisfy` Txt.isInfixOf "role=\"tree\""
@@ -2038,7 +2082,7 @@ spec = do
             viewHtml `shouldSatisfy` Txt.isInfixOf "tt-toolbar-dup-btn"
             viewHtml `shouldNotSatisfy` Txt.isInfixOf ": : "
             let stDirectOnly :: ClientState
-                stDirectOnly = withWs (\ ws -> ws { filterState = ws.filterState { includeSubfolders = False } }) stCleanAExpanded
+                stDirectOnly = withWs (\ ws -> ws { list = ws.list { filterState = ws.list.filterState { includeSubfolders = False } } }) stCleanAExpanded
                 directHtml :: Text
                 directHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDirectOnly (viewClient jaMessages stDirectOnly)))
             -- Synthetic parent folder "work" has directCount=0, subtreeCount=1; with includeSubfolders=False it displays 0
@@ -2072,9 +2116,9 @@ spec = do
                 stNonLruWithPending :: ClientState
                 stNonLruWithPending = withWs
                     (\ ws -> ws
-                        { activeEditor = Nothing
-                        , cachedDocLru = lruCacheEmpty
-                        , pendingSaves = Map.singleton docA.id localPinPs
+                        { editor = ws.editor { activeEditor = Nothing }
+                        , cache  = ws.cache { cachedDocLru = lruCacheEmpty }
+                        , sync   = ws.sync { pendingSaves = Map.singleton docA.id localPinPs }
                         })
                     stCleanA
             (_, _) <- runActionQueue envC3 [DocumentsAct (DocumentPinToggled stNonLruWithPending.device.authSessionSeq docA.id True (Right pinnedSummaryA))] stNonLruWithPending
@@ -2094,8 +2138,8 @@ spec = do
             (stPinRolledBack, _) <- runActionQueue envPinFail [DocumentsAct (TogglePinDocument docA.id)] stOfflinePin
             fmap (.isPinned) (selectedDocumentMaybe stPinRolledBack) `shouldBe` Just False
             wsPinRolledBack <- expectWorkspace stPinRolledBack
-            Map.member docA.id wsPinRolledBack.pendingSaves `shouldBe` False
-            map (.id) wsPinRolledBack.documentSummaries `shouldBe` [docBUpdated.id, docA.id]
+            Map.member docA.id wsPinRolledBack.sync.pendingSaves `shouldBe` False
+            map (.id) wsPinRolledBack.list.documentSummaries `shouldBe` [docBUpdated.id, docA.id]
             stPinRolledBack.device.lastError `shouldSatisfy` isJust
 
             -- (C2) ConfirmSaveAndNavigate with NavDuplicateDocument on dirty local-* promotes ID and duplicates without GET /api/documents/local-*
@@ -2124,8 +2168,10 @@ spec = do
                     $ withEditorDocAndDraft localDirtyDoc (withDraftBody (DocumentBody "ローカル保存済み本文") (draftFromDocument localDirtyDoc))
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries = [toDocumentSummary localDirtyDoc]
-                            , totalDocuments    = 1
+                            { list = ws.list
+                                { documentSummaries = [toDocumentSummary localDirtyDoc]
+                                , totalDocuments    = 1
+                                }
                             })
                         authBase
             (stLocalDupModal, _) <- runActionQueue envC2 [DocumentsAct (DuplicateDocument localDirtyId)] stLocalDirty
@@ -2141,8 +2187,10 @@ spec = do
                 stOffOverlay :: ClientState
                 stOffOverlay = withWs
                     (\ ws -> ws
-                        { cachedDocLru = lruCacheSingleton docBUpdated.id (CachedDocument uid docBUpdated sampleLaterUtcTime)
-                        , pendingSaves = Map.singleton docBUpdated.id editedPendingB
+                        { cache = ws.cache
+                            { cachedDocLru = lruCacheSingleton docBUpdated.id (CachedDocument uid docBUpdated sampleLaterUtcTime)
+                            }
+                        , sync  = ws.sync { pendingSaves = Map.singleton docBUpdated.id editedPendingB }
                         })
                     stCleanOffline
             (stDupOverlay, _) <- runActionQueue env [DocumentsAct (DuplicateDocument docBUpdated.id)] stOffOverlay
@@ -2164,8 +2212,10 @@ spec = do
                 stOnlyUnpinned :: ClientState
                 stOnlyUnpinned = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary docUnpinned]
-                        , totalDocuments    = 1
+                        { list = ws.list
+                            { documentSummaries = [toDocumentSummary docUnpinned]
+                            , totalDocuments    = 1
+                            }
                         })
                     stAuth
                 unpinnedHtml :: Text
@@ -2182,8 +2232,10 @@ spec = do
                 stOnlyPinned = withEditorDoc docPinned
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries = [toDocumentSummary docPinned]
-                            , totalDocuments    = 1
+                            { list = ws.list
+                                { documentSummaries = [toDocumentSummary docPinned]
+                                , totalDocuments    = 1
+                                }
                             })
                         stAuth
                 pinnedHtml :: Text
@@ -2205,9 +2257,11 @@ spec = do
             let stQuick :: ClientState
                 stQuick = withWs
                     (\ ws -> ws
-                        { activeModal  = Just ModalCommandPalette
-                        , quickPalette = ws.quickPalette
+                        { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                        , tools = ws.tools
+                            { quickPalette = ws.tools.quickPalette
                             { paletteMode = PaletteModeQuickSwitcher
+                            }
                             }
                         })
                     stOnlyPinned
@@ -2238,29 +2292,37 @@ spec = do
             let stOne :: ClientState
                 stOne = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary doc1]
-                        , totalDocuments    = 1
+                        { list = ws.list
+                            { documentSummaries = [toDocumentSummary doc1]
+                            , totalDocuments    = 1
+                            }
                         })
                     stAuth
                 stTwo :: ClientState
                 stTwo = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2]
-                        , totalDocuments    = 2
+                        { list = ws.list
+                            { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2]
+                            , totalDocuments    = 2
+                            }
                         })
                     stAuth
                 stThree :: ClientState
                 stThree = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3]
-                        , totalDocuments    = 3
+                        { list = ws.list
+                            { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3]
+                            , totalDocuments    = 3
+                            }
                         })
                     stAuth
                 stFour :: ClientState
                 stFour = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3, toDocumentSummary doc4]
-                        , totalDocuments    = 4
+                        { list = ws.list
+                            { documentSummaries = [toDocumentSummary doc1, toDocumentSummary doc2, toDocumentSummary doc3, toDocumentSummary doc4]
+                            , totalDocuments    = 4
+                            }
                         })
                     stAuth
 
@@ -2341,9 +2403,11 @@ spec = do
                 stTrash :: ClientState
                 stTrash = withWs
                     (\ ws -> ws
-                        { filterState       = withFilterStatus StatusTrashed ws.filterState
-                        , documentSummaries = [toDocumentSummary trashedDoc]
-                        , totalDocuments    = 1
+                        { list = ws.list
+                            { filterState       = withFilterStatus StatusTrashed ws.list.filterState
+                            , documentSummaries = [toDocumentSummary trashedDoc]
+                            , totalDocuments    = 1
+                            }
                         })
                     stAuth
                 trashHtml :: Text
@@ -2375,7 +2439,7 @@ spec = do
 
             -- If the target document disappears from documentSummaries, central invariant closes the orphaned menu
             let stTargetGone :: ClientState
-                stTargetGone = withWs (\ ws -> ws { documentSummaries = [toDocumentSummary doc1] }) stThreeLast
+                stTargetGone = withWs (\ ws -> ws { list = ws.list { documentSummaries = [toDocumentSummary doc1] } }) stThreeLast
             (stCleaned, _) <- runActionQueue env [DisplayAct DismissError] stTargetGone
             openDocRowMenuMaybe stCleaned `shouldBe` Nothing
 
@@ -2395,10 +2459,14 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries = [toDocumentSummary doc]
-                            , totalDocuments    = 1
-                            , availableTags     = [tg]
-                            , availableFolders  = [fp]
+                            { list     = ws.list
+                                { documentSummaries = [toDocumentSummary doc]
+                                , totalDocuments    = 1
+                                }
+                            , organize = ws.organize
+                                { availableTags    = [tg]
+                                , availableFolders = [fp]
+                                }
                             })
                         stAuth
                 desktopCollapsedHtml :: Text
@@ -2412,7 +2480,7 @@ spec = do
 
             -- Expanding on desktop renders tag + sort selects ONLY (no duplicate folder <select>) plus folder hierarchy tree
             let stDesktopExpanded :: ClientState
-                stDesktopExpanded = withWs (\ ws -> ws { listFiltersExpandedOverride = Just True }) stDesktopDefault
+                stDesktopExpanded = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just True } }) stDesktopDefault
                 desktopExpandedHtml :: Text
                 desktopExpandedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stDesktopExpanded (viewClient jaMessages stDesktopExpanded)))
             desktopExpandedHtml `shouldSatisfy` Txt.isInfixOf "aria-expanded=\"true\""
@@ -2426,10 +2494,12 @@ spec = do
             let stCollapsedFiltered :: ClientState
                 stCollapsedFiltered = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { folderSelection = FolderSelectPath fp
                             , tagSelection    = mkTagsFilter [tg]
                             , sortOrder       = SortTitleAsc
+                            }
                             }
                         })
                     stDesktopDefault
@@ -2451,8 +2521,10 @@ spec = do
             let stCollapsedRoot :: ClientState
                 stCollapsedRoot = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { folderSelection = FolderSelectRoot
+                            }
                             }
                         })
                     stDesktopDefault
@@ -2467,8 +2539,10 @@ spec = do
             let stCollapsedSortOnly :: ClientState
                 stCollapsedSortOnly = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { sortOrder = SortTitleAsc
+                            }
                             }
                         })
                     stDesktopDefault
@@ -2484,8 +2558,10 @@ spec = do
             let stCollapsedSearchOnly :: ClientState
                 stCollapsedSearchOnly = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { searchInput = "検索語"
+                            }
                             }
                         })
                     stDesktopDefault
@@ -2500,8 +2576,10 @@ spec = do
             let stCollapsedTagOnly :: ClientState
                 stCollapsedTagOnly = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState
+                        { list = ws.list
+                            { filterState = defaultFilterState
                             { tagSelection = mkTagsFilter [tg]
+                            }
                             }
                         })
                     stDesktopDefault
@@ -2515,7 +2593,7 @@ spec = do
 
             -- Expanded state does not duplicate summary chips while keeping includeSubfolders + clear button
             let stExpandedFiltered :: ClientState
-                stExpandedFiltered = withWs (\ ws -> ws { listFiltersExpandedOverride = Just True }) stCollapsedFiltered
+                stExpandedFiltered = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just True } }) stCollapsedFiltered
                 expandedFilteredHtml :: Text
                 expandedFilteredHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpandedFiltered (viewClient jaMessages stExpandedFiltered)))
             expandedFilteredHtml `shouldNotSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
@@ -2579,21 +2657,21 @@ spec = do
             -- 1. Non-empty input schedules ListSearchDebounceFired instead of firing HTTP immediately
             (s1, acts1) <- runUpdateStep env (DocumentsAct (UpdateListSearchInput "猫")) authBase
             ws1 <- expectWorkspace s1
-            ws1.filterState.searchInput `shouldBe` "猫"
-            acts1 `shouldBe` [DocumentsAct (ListSearchDebounceFired s1.device.authSessionSeq ws1.listSearchDebounceSeq)]
+            ws1.list.filterState.searchInput `shouldBe` "猫"
+            acts1 `shouldBe` [DocumentsAct (ListSearchDebounceFired s1.device.authSessionSeq ws1.list.listSearchDebounceSeq)]
             readIORef reqsRef `shouldReturn` []
 
             -- 2. Subsequent input bumps seq; stale seq does nothing
             (s2, acts2) <- runUpdateStep env (DocumentsAct (UpdateListSearchInput "猫 -犬")) s1
             ws2 <- expectWorkspace s2
-            ws2.listSearchDebounceSeq `shouldBe` nextReqSeq ws1.listSearchDebounceSeq
-            acts2 `shouldBe` [DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws2.listSearchDebounceSeq)]
-            (sAfterStale, staleActs) <- runUpdateStep env (DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws1.listSearchDebounceSeq)) s2
+            ws2.list.listSearchDebounceSeq `shouldBe` nextReqSeq ws1.list.listSearchDebounceSeq
+            acts2 `shouldBe` [DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws2.list.listSearchDebounceSeq)]
+            (sAfterStale, staleActs) <- runUpdateStep env (DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws1.list.listSearchDebounceSeq)) s2
             staleActs `shouldBe` []
             readIORef reqsRef `shouldReturn` []
 
             -- 3. Matching debounce seq fires list refresh with encoded query
-            (_, firedActs) <- runUpdateStep env (DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws2.listSearchDebounceSeq)) sAfterStale
+            (_, firedActs) <- runUpdateStep env (DocumentsAct (ListSearchDebounceFired s2.device.authSessionSeq ws2.list.listSearchDebounceSeq)) sAfterStale
             length firedActs `shouldSatisfy` (> 0)
             reqs1 <- readIORef reqsRef
             length reqs1 `shouldBe` 1
@@ -2603,9 +2681,9 @@ spec = do
             (s3, _) <- runUpdateStep env (DocumentsAct (UpdateListSearchInput "設定")) s2
             ws3 <- expectWorkspace s3
             let pendingSeq :: ReqSeq ListSearchDebounceTag
-                pendingSeq = ws3.listSearchDebounceSeq
+                pendingSeq = ws3.list.listSearchDebounceSeq
             (sSubmitted, _) <- runUpdateStep env (DocumentsAct SubmitListSearch) s3
-            wsField (.listSearchDebounceSeq) sSubmitted `shouldBe` Just (nextReqSeq pendingSeq)
+            wsField (.list.listSearchDebounceSeq) sSubmitted `shouldBe` Just (nextReqSeq pendingSeq)
             reqs2 <- readIORef reqsRef
             length reqs2 `shouldBe` 1
             (_, cancelledActs) <- runUpdateStep env (DocumentsAct (ListSearchDebounceFired sSubmitted.device.authSessionSeq pendingSeq)) sSubmitted
@@ -2616,7 +2694,7 @@ spec = do
             (s4, _) <- runUpdateStep env (DocumentsAct (UpdateListSearchInput "保留")) sSubmitted
             ws4 <- expectWorkspace s4
             let pendingPinSeq :: ReqSeq ListSearchDebounceTag
-                pendingPinSeq = ws4.listSearchDebounceSeq
+                pendingPinSeq = ws4.list.listSearchDebounceSeq
             (sPinned, _) <- runUpdateStep env (DocumentsAct ToggleFilterPinned) s4
             reqs3 <- readIORef reqsRef
             length reqs3 `shouldBe` 1
@@ -2634,51 +2712,51 @@ spec = do
 
             (s1, _) <- runUpdateStep env (DocumentsAct (SelectFilterTag (Just tA))) authBase
             ws1 <- expectWorkspace s1
-            filterSelectedTags ws1.filterState `shouldBe` [tA]
-            filterUntaggedOnly ws1.filterState `shouldBe` False
-            activeDetailFilterCount ws1.filterState `shouldBe` 1
+            filterSelectedTags ws1.list.filterState `shouldBe` [tA]
+            filterUntaggedOnly ws1.list.filterState `shouldBe` False
+            activeDetailFilterCount ws1.list.filterState `shouldBe` 1
 
             (s2, _) <- runUpdateStep env (DocumentsAct (AddFilterTag tB)) s1
             ws2 <- expectWorkspace s2
-            filterSelectedTags ws2.filterState `shouldBe` [tA, tB]
-            activeDetailFilterCount ws2.filterState `shouldBe` 1
+            filterSelectedTags ws2.list.filterState `shouldBe` [tA, tB]
+            activeDetailFilterCount ws2.list.filterState `shouldBe` 1
 
             (s3, _) <- runUpdateStep env (DocumentsAct (SetFilterTagMode TagModeOr)) s2
-            wsField (filterTagFilterMode . (.filterState)) s3 `shouldBe` Just TagModeOr
+            wsField (filterTagFilterMode . (.list.filterState)) s3 `shouldBe` Just TagModeOr
 
             (s4, _) <- runUpdateStep env (DocumentsAct (SelectFilterFormat (Just FormatPlainText))) s3
             (s5, _) <- runUpdateStep env (DocumentsAct ToggleFilterPinned) s4
             ws5 <- expectWorkspace s5
-            ws5.filterState.selectedFormat `shouldBe` Just FormatPlainText
-            ws5.filterState.onlyPinned `shouldBe` True
-            activeDetailFilterCount ws5.filterState `shouldBe` 3
-            hasActiveFilters ws5.filterState `shouldBe` True
+            ws5.list.filterState.selectedFormat `shouldBe` Just FormatPlainText
+            ws5.list.filterState.onlyPinned `shouldBe` True
+            activeDetailFilterCount ws5.list.filterState `shouldBe` 3
+            hasActiveFilters ws5.list.filterState `shouldBe` True
 
             -- ToggleFilterUntagged clears selectedTags (still 1 tag filter condition + format + pinned = 3)
             (s6, _) <- runUpdateStep env (DocumentsAct ToggleFilterUntagged) s5
             ws6 <- expectWorkspace s6
-            filterUntaggedOnly ws6.filterState `shouldBe` True
-            filterSelectedTags ws6.filterState `shouldBe` []
-            activeDetailFilterCount ws6.filterState `shouldBe` 3
+            filterUntaggedOnly ws6.list.filterState `shouldBe` True
+            filterSelectedTags ws6.list.filterState `shouldBe` []
+            activeDetailFilterCount ws6.list.filterState `shouldBe` 3
 
             -- Adding a tag clears untaggedOnly; removing last tag restores empty selectedTags
             (s7, _) <- runUpdateStep env (DocumentsAct (AddFilterTag tA)) s6
             ws7 <- expectWorkspace s7
-            filterUntaggedOnly ws7.filterState `shouldBe` False
-            filterSelectedTags ws7.filterState `shouldBe` [tA]
+            filterUntaggedOnly ws7.list.filterState `shouldBe` False
+            filterSelectedTags ws7.list.filterState `shouldBe` [tA]
             (s8, _) <- runUpdateStep env (DocumentsAct (RemoveFilterTag tA)) s7
-            wsField (filterSelectedTags . (.filterState)) s8 `shouldBe` Just []
+            wsField (filterSelectedTags . (.list.filterState)) s8 `shouldBe` Just []
 
             -- Enforces maxTagsPerDocument (50) cap so filterStateToTagFilter never silently collapses to TagFilterAll
             fiftyTags <- mapM (\ i -> expectRight (mkTag ("cap" <> Txt.pack (show (i :: Int))))) [1 .. maxTagsPerDocument]
             tag51 <- expectRight (mkTag "cap51")
             let sAtCap :: ClientState
-                sAtCap = withWs (\ ws -> ws { filterState = defaultFilterState { tagSelection = mkTagsFilter fiftyTags } }) authBase
+                sAtCap = withWs (\ ws -> ws { list = ws.list { filterState = defaultFilterState { tagSelection = mkTagsFilter fiftyTags } } }) authBase
             (sAfter51, _) <- runUpdateStep env (DocumentsAct (AddFilterTag tag51)) sAtCap
             wsAfter51 <- expectWorkspace sAfter51
-            length (filterSelectedTags wsAfter51.filterState) `shouldBe` maxTagsPerDocument
-            Set.fromList (filterSelectedTags wsAfter51.filterState) `shouldBe` Set.fromList fiftyTags
-            case filterStateToTagFilter wsAfter51.filterState of
+            length (filterSelectedTags wsAfter51.list.filterState) `shouldBe` maxTagsPerDocument
+            Set.fromList (filterSelectedTags wsAfter51.list.filterState) `shouldBe` Set.fromList fiftyTags
+            case filterStateToTagFilter wsAfter51.list.filterState of
                 TagFilterTags _ _ -> pure ()
                 other -> expectationFailure ("Expected TagFilterTags at cap, got: " <> show other)
 
@@ -2745,22 +2823,26 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { isServingOfflineCache = True
-                            , listRequestSeq        = mkReqSeq 5
-                            , cachedDocLru          = lruCacheSingleton d1.id (CachedDocument aliceUid d1 sampleUtcTime)
-                            , cachedDocSummaries    = Map.fromList
+                            { list  = ws.list
+                                { listRequestSeq    = mkReqSeq 5
+                                , documentSummaries = [toDocumentSummary d1, toDocumentSummary d3]
+                                , totalDocuments    = 2
+                                , filterState       = defaultFilterState { searchInput = "-secret-word" }
+                                }
+                            , cache = ws.cache
+                                { isServingOfflineCache = True
+                                , cachedDocLru          = lruCacheSingleton d1.id (CachedDocument aliceUid d1 sampleUtcTime)
+                                , cachedDocSummaries    = Map.fromList
                                 [ (d1.id, CachedDocumentSummary aliceUid (toDocumentSummary d1) sampleUtcTime)
                                 , (d3.id, CachedDocumentSummary aliceUid (toDocumentSummary d3) sampleUtcTime)
                                 ]
-                            , documentSummaries     = [toDocumentSummary d1, toDocumentSummary d3]
-                            , totalDocuments        = 2
-                            , filterState           = defaultFilterState { searchInput = "-secret-word" }
+                                }
                             })
                         authBase
             (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
             -- IDB body search only returns [d1.id] (d3 was excluded because its body has "secret-word")
             (sAfterBody, _) <- runUpdateStep env (OfflineSyncAct (OfflineBodySearchFinished sOff.device.authSessionSeq (mkReqSeq 5) (Right (OfflineBodySearchResult [d1.id] Map.empty)))) sOff
-            wsField (map (.id) . (.documentSummaries)) sAfterBody `shouldBe` Just [d1.id]
+            wsField (map (.id) . (.list.documentSummaries)) sAfterBody `shouldBe` Just [d1.id]
 
             -- Stale IDB body match must NOT resurrect a doc whose fresh in-memory cachedDocuments body is excluded
             let d1StaleExcluded :: Document
@@ -2768,13 +2850,15 @@ spec = do
                 sOffFreshMem :: ClientState
                 sOffFreshMem = withWs
                     (\ ws -> ws
-                        { cachedDocLru      = lruCacheSingleton d1.id (CachedDocument aliceUid d1StaleExcluded sampleUtcTime)
-                        , documentSummaries = []
-                        , totalDocuments    = 0
+                        { list  = ws.list
+                            { documentSummaries = []
+                            , totalDocuments    = 0
+                            }
+                        , cache = ws.cache { cachedDocLru = lruCacheSingleton d1.id (CachedDocument aliceUid d1StaleExcluded sampleUtcTime) }
                         })
                     sOff
             (sAfterStaleIdb, _) <- runUpdateStep env (OfflineSyncAct (OfflineBodySearchFinished sOffFreshMem.device.authSessionSeq (mkReqSeq 5) (Right (OfflineBodySearchResult [d1.id] Map.empty)))) sOffFreshMem
-            wsField (map (.id) . (.documentSummaries)) sAfterStaleIdb `shouldBe` Just []
+            wsField (map (.id) . (.list.documentSummaries)) sAfterStaleIdb `shouldBe` Just []
 
         it "renders M65 extended filter controls and collapsed summary chips while keeping .tt-filter-selects at 2 selects" $ do
             stBase <- mkAuthenticatedState
@@ -2788,12 +2872,16 @@ spec = do
                         })
                     $ withWs
                         (\ ws -> ws
-                            { listFiltersExpandedOverride = Just True
-                            , availableTags               = [tA, tB]
-                            , filterState                 = defaultFilterState
+                            { list     = ws.list
+                                { filterState = defaultFilterState
                                 { tagSelection   = mkTagFilterFromList [tA, tB] TagModeOr
                                 , selectedFormat = Just FormatPlainText
                                 , onlyPinned     = True
+                                }
+                                }
+                            , organize = ws.organize
+                                { listFiltersExpandedOverride = Just True
+                                , availableTags               = [tA, tB]
                                 }
                             })
                         stBase
@@ -2811,7 +2899,7 @@ spec = do
 
             -- Collapsed state shows summary chips for multi-tag, format, and pinned
             let stCollapsed :: ClientState
-                stCollapsed = withWs (\ ws -> ws { listFiltersExpandedOverride = Just False }) stExpanded
+                stCollapsed = withWs (\ ws -> ws { organize = ws.organize { listFiltersExpandedOverride = Just False } }) stExpanded
                 collapsedHtml :: Text
                 collapsedHtml = renderHtml stCollapsed
             collapsedHtml `shouldSatisfy` Txt.isInfixOf "tt-filter-summary-chips"
@@ -2848,7 +2936,7 @@ spec = do
 
             let stSearching :: ClientState
                 stSearching = applyDocumentsResult jaMessages (mkReqSeq 0) (Right listResp)
-                    (withWs (\ ws -> ws { filterState = defaultFilterState { searchInput = "探索語" } }) authBase)
+                    (withWs (\ ws -> ws { list = ws.list { filterState = defaultFilterState { searchInput = "探索語" } } }) authBase)
                 listHtml :: Text
                 listHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSearching (viewClient jaMessages stSearching)))
             listHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-search-hit"
@@ -2861,9 +2949,9 @@ spec = do
             (stJumpedEdit, _) <- runActionQueue env [DocumentsAct (RequestOpenSearchResult doc.id)] stSearching
             selectedDocId stJumpedEdit `shouldBe` Just doc.id
             wsJumpedEdit <- expectWorkspace stJumpedEdit
-            wsJumpedEdit.savedSearch.pendingSearchJump `shouldBe` Nothing
-            wsJumpedEdit.searchPanel.isOpen `shouldBe` True
-            wsJumpedEdit.searchPanel.query `shouldBe` "探索語"
+            wsJumpedEdit.organize.savedSearch.pendingSearchJump `shouldBe` Nothing
+            wsJumpedEdit.editor.searchPanel.isOpen `shouldBe` True
+            wsJumpedEdit.editor.searchPanel.query `shouldBe` "探索語"
             cmdsEdit <- readIORef cmdRef
             cmdsEdit `shouldContain`
                 [ CmdApplySearch EditorSearchParams
@@ -2881,16 +2969,18 @@ spec = do
             let stSameInPreview :: ClientState
                 stSameInPreview = withWs
                     (\ ws -> ws
-                        { editorViewMode = ModePreview
-                        , searchPanel    = emptySearchPanelState
+                        { editor = ws.editor
+                            { editorViewMode = ModePreview
+                            , searchPanel    = emptySearchPanelState
+                            }
                         })
                     stJumpedEdit
             (stJumpedPrev, _) <- runActionQueue env [DocumentsAct (RequestOpenSearchResult doc.id)] stSameInPreview
             wsJumpedPrev <- expectWorkspace stJumpedPrev
-            wsJumpedPrev.searchPanel.isOpen `shouldBe` True
-            wsJumpedPrev.searchPanel.query `shouldBe` "探索語"
-            wsJumpedPrev.searchPanel.matchCount `shouldBe` 2
-            wsJumpedPrev.searchPanel.activeMatch `shouldBe` 1
+            wsJumpedPrev.editor.searchPanel.isOpen `shouldBe` True
+            wsJumpedPrev.editor.searchPanel.query `shouldBe` "探索語"
+            wsJumpedPrev.editor.searchPanel.matchCount `shouldBe` 2
+            wsJumpedPrev.editor.searchPanel.activeMatch `shouldBe` 1
             cmdsPrev <- readIORef cmdRef
             cmdsPrev `shouldContain` [CmdScrollActivePreviewMatch]
 
@@ -2917,24 +3007,28 @@ spec = do
                         sOff = withDev (\ d -> d { networkStatus = NetworkOffline })
                             $ withWs
                                 (\ ws -> ws
-                                    { isServingOfflineCache = True
-                                    , listRequestSeq        = mkReqSeq 9
-                                    , cachedDocLru          = lruCacheSingleton d1Fresh.id (CachedDocument aliceUid d1Fresh sampleUtcTime)
-                                    , cachedDocSummaries    = Map.fromList
+                                    { list  = ws.list
+                                        { listRequestSeq = mkReqSeq 9
+                                        , filterState    = defaultFilterState { searchInput = "探索語" }
+                                        }
+                                    , cache = ws.cache
+                                        { isServingOfflineCache = True
+                                        , cachedDocLru          = lruCacheSingleton d1Fresh.id (CachedDocument aliceUid d1Fresh sampleUtcTime)
+                                        , cachedDocSummaries    = Map.fromList
                                         [ (d1Fresh.id, CachedDocumentSummary aliceUid (toDocumentSummary d1Fresh) sampleUtcTime)
                                         , (d2Base.id, CachedDocumentSummary aliceUid (toDocumentSummary d2Base) sampleUtcTime)
                                         ]
-                                    , filterState           = defaultFilterState { searchInput = "探索語" }
+                                        }
                                     })
                                 authBase
                     (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
                     (sAfter, _) <- runUpdateStep env (OfflineSyncAct (OfflineBodySearchFinished sOff.device.authSessionSeq (mkReqSeq 9) (Right parsedRes))) sOff
                     wsAfter <- expectWorkspace sAfter
                     -- d1Fresh uses fresh in-memory match (line 2, count 2), while evicted d2Base uses IDB snippet (line 7, count 4)
-                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d1Fresh.id wsAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 2)
-                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d1Fresh.id wsAfter.savedSearch.listSearchMatches) `shouldBe` Just 2
-                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id wsAfter.savedSearch.listSearchMatches) `shouldBe` Just (Just 7)
-                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id wsAfter.savedSearch.listSearchMatches) `shouldBe` Just 4
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d1Fresh.id wsAfter.organize.savedSearch.listSearchMatches) `shouldBe` Just (Just 2)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d1Fresh.id wsAfter.organize.savedSearch.listSearchMatches) `shouldBe` Just 2
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id wsAfter.organize.savedSearch.listSearchMatches) `shouldBe` Just (Just 7)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id wsAfter.organize.savedSearch.listSearchMatches) `shouldBe` Just 4
 
         it "manages Saved Searches CRUD, enforces 32-item limit, renders chips without inflating empty collapsed sidebar, and roundtrips IDB/M54 prefs" $ do
             authBase <- mkAuthenticatedState
@@ -2963,8 +3057,8 @@ spec = do
             let stFiltered :: ClientState
                 stFiltered = withWs
                     (\ ws -> ws
-                        { listFiltersExpandedOverride = Just True
-                        , filterState                 = defaultFilterState
+                        { list     = ws.list
+                            { filterState = defaultFilterState
                             { searchInput       = "第一章 -没"
                             , tagSelection      = mkTagsFilter [tNovel]
                             , folderSelection   = FolderSelectPath fpArc
@@ -2973,6 +3067,8 @@ spec = do
                             , onlyPinned        = True
                             , sortOrder         = SortTitleAsc
                             }
+                            }
+                        , organize = ws.organize { listFiltersExpandedOverride = Just True }
                         })
                     authBase
             (stEmptyErr, _) <- runActionQueue env
@@ -2981,7 +3077,7 @@ spec = do
                 , DocumentsAct SaveCurrentSearch
                 ]
                 stFiltered
-            wsField (.savedSearch.savedSearches) stEmptyErr `shouldBe` Just []
+            wsField (.organize.savedSearch.savedSearches) stEmptyErr `shouldBe` Just []
             fmap (.message) stEmptyErr.device.statusNotice `shouldBe` Just jaMessages.organizeUi.noticeSavedSearchNameEmpty
 
             (stSaved, _) <- runActionQueue env
@@ -2990,10 +3086,10 @@ spec = do
                 ]
                 stEmptyErr
             wsSaved <- expectWorkspace stSaved
-            wsSaved.savedSearch.isFormOpen `shouldBe` False
-            wsSaved.savedSearch.savedSearchNameInput `shouldBe` ""
-            length wsSaved.savedSearch.savedSearches `shouldBe` 1
-            savedEntry <- case wsSaved.savedSearch.savedSearches of
+            wsSaved.organize.savedSearch.isFormOpen `shouldBe` False
+            wsSaved.organize.savedSearch.savedSearchNameInput `shouldBe` ""
+            length wsSaved.organize.savedSearch.savedSearches `shouldBe` 1
+            savedEntry <- case wsSaved.organize.savedSearch.savedSearches of
                 [ss] -> pure ss
                 other -> do
                     expectationFailure ("Expected 1 saved search, got: " <> show other)
@@ -3012,18 +3108,18 @@ spec = do
             -- Clear filters, then 1-click ApplySavedSearch restores all conditions and triggers reload
             (stCleared, _) <- runActionQueue env [DocumentsAct ClearFilters] stSaved
             wsCleared <- expectWorkspace stCleared
-            wsCleared.filterState.searchInput `shouldBe` ""
-            wsCleared.filterState.onlyPinned `shouldBe` False
+            wsCleared.list.filterState.searchInput `shouldBe` ""
+            wsCleared.list.filterState.onlyPinned `shouldBe` False
             writeIORef reqRef []
             (stApplied, _) <- runActionQueue env [DocumentsAct (ApplySavedSearch savedEntry.id)] stCleared
             wsApplied <- expectWorkspace stApplied
-            wsApplied.filterState.searchInput `shouldBe` "第一章 -没"
-            filterSelectedTags wsApplied.filterState `shouldBe` [tNovel]
-            wsApplied.filterState.folderSelection `shouldBe` FolderSelectPath fpArc
-            wsApplied.filterState.includeSubfolders `shouldBe` False
-            wsApplied.filterState.selectedFormat `shouldBe` Just FormatMarkdown
-            wsApplied.filterState.onlyPinned `shouldBe` True
-            wsApplied.filterState.sortOrder `shouldBe` SortTitleAsc
+            wsApplied.list.filterState.searchInput `shouldBe` "第一章 -没"
+            filterSelectedTags wsApplied.list.filterState `shouldBe` [tNovel]
+            wsApplied.list.filterState.folderSelection `shouldBe` FolderSelectPath fpArc
+            wsApplied.list.filterState.includeSubfolders `shouldBe` False
+            wsApplied.list.filterState.selectedFormat `shouldBe` Just FormatMarkdown
+            wsApplied.list.filterState.onlyPinned `shouldBe` True
+            wsApplied.list.filterState.sortOrder `shouldBe` SortTitleAsc
             reqs <- readIORef reqRef
             any (\ r -> Txt.isPrefixOf "/api/documents?" r.url && Txt.isInfixOf "pinned=true" r.url) reqs `shouldBe` True
 
@@ -3045,15 +3141,17 @@ spec = do
                 stAtCap :: ClientState
                 stAtCap = withWs
                     (\ ws -> ws
-                        { savedSearch = ws.savedSearch
+                        { organize = ws.organize
+                            { savedSearch = ws.organize.savedSearch
                             { savedSearches        = fullSavedList
                             , isFormOpen           = True
                             , savedSearchNameInput = "33件目"
                             }
+                            }
                         })
                     stSaved
             (stCapRejected, _) <- runActionQueue env [DocumentsAct SaveCurrentSearch] stAtCap
-            wsField (length . (.savedSearch.savedSearches)) stCapRejected `shouldBe` Just Prefs.maxSavedSearchesCount
+            wsField (length . (.organize.savedSearch.savedSearches)) stCapRejected `shouldBe` Just Prefs.maxSavedSearchesCount
             fmap (.message) stCapRejected.device.statusNotice `shouldBe` Just jaMessages.organizeUi.noticeSavedSearchLimitReached
 
             -- IndexedDB UserExtensionPrefs JSON and M54 UserPreferencesPayload roundtrip
@@ -3072,7 +3170,7 @@ spec = do
 
             -- DeleteSavedSearch removes chip and persists
             (stDeleted, _) <- runActionQueue env [DocumentsAct (DeleteSavedSearch savedEntry.id)] stApplied
-            wsField (.savedSearch.savedSearches) stDeleted `shouldBe` Just []
+            wsField (.organize.savedSearch.savedSearches) stDeleted `shouldBe` Just []
             savedLog <- readIORef savedPrefsRef
             length savedLog `shouldSatisfy` (>= 2)
 
@@ -3120,13 +3218,13 @@ spec = do
             (env, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
             let stPrev0 :: ClientState
                 stPrev0 = withEditorDoc doc
-                    $ withWs (\ ws -> ws { editorViewMode = ModePreview }) authBase
+                    $ withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } }) authBase
             (stOpen, _) <- runActionQueue env [EditorAct (ToggleSearchPanel True), EditorAct (UpdateSearchQuery "alpha")] stPrev0
             wsOpen <- expectWorkspace stOpen
-            wsOpen.searchPanel.isOpen `shouldBe` True
-            wsOpen.searchPanel.showReplace `shouldBe` False
-            wsOpen.searchPanel.matchCount `shouldBe` 4
-            wsOpen.searchPanel.activeMatch `shouldBe` 1
+            wsOpen.editor.searchPanel.isOpen `shouldBe` True
+            wsOpen.editor.searchPanel.showReplace `shouldBe` False
+            wsOpen.editor.searchPanel.matchCount `shouldBe` 4
+            wsOpen.editor.searchPanel.activeMatch `shouldBe` 1
             let openHtml :: Text
                 openHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpen (viewClient jaMessages stOpen)))
             openHtml `shouldSatisfy` Txt.isInfixOf jaMessages.organizeUi.previewSearchRegexDisabled
@@ -3136,19 +3234,19 @@ spec = do
             writeIORef cmdRef []
             (stWrapped, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtPreviewFindStep False))] stOpen
             wsWrapped <- expectWorkspace stWrapped
-            wsWrapped.searchPanel.activeMatch `shouldBe` 4
-            wsWrapped.previewCache.previewRenderLimit `shouldSatisfy` (> defaultPreviewRenderLimit)
+            wsWrapped.editor.searchPanel.activeMatch `shouldBe` 4
+            wsWrapped.editor.previewCache.previewRenderLimit `shouldSatisfy` (> defaultPreviewRenderLimit)
             cmdsStep <- readIORef cmdRef
             cmdsStep `shouldContain` [CmdScrollActivePreviewMatch]
 
             -- Step forwards wraps from 4 -> 1
             (stFwd, _) <- runActionQueue env [EditorAct FindNextMatch] stWrapped
-            wsField (.searchPanel.activeMatch) stFwd `shouldBe` Just 1
+            wsField (.editor.searchPanel.activeMatch) stFwd `shouldBe` Just 1
 
             -- Switching ModePreview -> ModeEdit re-applies CodeMirror search cleanly
             writeIORef cmdRef []
             (stBackEdit, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModeEdit)] stFwd
-            wsField (.searchPanel.isOpen) stBackEdit `shouldBe` Just True
+            wsField (.editor.searchPanel.isOpen) stBackEdit `shouldBe` Just True
             cmdsBack <- readIORef cmdRef
             cmdsBack `shouldContain`
                 [ CmdApplySearch EditorSearchParams
@@ -3171,10 +3269,14 @@ spec = do
                 stLongSearch :: ClientState
                 stLongSearch = withWs
                     (\ ws -> ws
-                        { filterState = defaultFilterState { searchInput = dirtyQuery, tagSelection = mkTagsFilter [tA, tB] }
-                        , savedSearch = ws.savedSearch
+                        { list     = ws.list
+                            { filterState = defaultFilterState { searchInput = dirtyQuery, tagSelection = mkTagsFilter [tA, tB] }
+                            }
+                        , organize = ws.organize
+                            { savedSearch = ws.organize.savedSearch
                             { isFormOpen           = True
                             , savedSearchNameInput = "長大クエリ保存"
+                            }
                             }
                         })
                     authBase
@@ -3182,16 +3284,16 @@ spec = do
             (stSavedLong, _) <- runActionQueue envMock [DocumentsAct SaveCurrentSearch] stLongSearch
             wsSavedLong <- expectWorkspace stSavedLong
             wsLongSearch <- expectWorkspace stLongSearch
-            length wsSavedLong.savedSearch.savedSearches `shouldBe` 1
+            length wsSavedLong.organize.savedSearch.savedSearches `shouldBe` 1
             let srvPayloadLong :: Prefs.UserPreferencesPayload
-                srvPayloadLong = userExtensionPrefsToServerPayload (defaultUserExtensionPrefs { enabledIds = defaultUserExtensionPrefs.enabledIds, savedSearches = wsSavedLong.savedSearch.savedSearches })
+                srvPayloadLong = userExtensionPrefsToServerPayload (defaultUserExtensionPrefs { enabledIds = defaultUserExtensionPrefs.enabledIds, savedSearches = wsSavedLong.organize.savedSearch.savedSearches })
             isLeftEither (Prefs.validateUserPreferencesPayload srvPayloadLong) `shouldBe` False
 
             -- Minor #3: doesFilterMatchSavedSearch is tag-order independent & UpdateListSearchInput clears stale listSearchMatches
-            case wsSavedLong.savedSearch.savedSearches of
+            case wsSavedLong.organize.savedSearch.savedSearches of
                 [ssLong] ->
                     doesFilterMatchSavedSearch
-                        (wsLongSearch.filterState { searchInput = maybe "" toText ssLong.query, tagSelection = mkTagsFilter [tB, tA] })
+                        (wsLongSearch.list.filterState { searchInput = maybe "" toText ssLong.query, tagSelection = mkTagsFilter [tB, tA] })
                         ssLong
                         `shouldBe` True
                 other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
@@ -3201,30 +3303,30 @@ spec = do
                 docQ = withDocBody (DocumentBody "line1\nline2\n-draft phrase here\nhello world target") docQBase
                 stWithStaleMatch :: ClientState
                 stWithStaleMatch = withWs
-                    (\ ws -> ws { savedSearch = ws.savedSearch { listSearchMatches = Map.singleton docQ.id (SearchMatchInfo "old" onePositiveInt (Just onePositiveInt)) } })
+                    (\ ws -> ws { organize = ws.organize { savedSearch = ws.organize.savedSearch { listSearchMatches = Map.singleton docQ.id (SearchMatchInfo "old" onePositiveInt (Just onePositiveInt)) } } })
                     authBase
             (stAfterInput, _) <- runUpdateStep envMock (DocumentsAct (UpdateListSearchInput "new")) stWithStaleMatch
-            wsField (.savedSearch.listSearchMatches) stAfterInput `shouldBe` Just Map.empty
+            wsField (.organize.savedSearch.listSearchMatches) stAfterInput `shouldBe` Just Map.empty
 
             -- 2. Major #2: Failed document load clears pendingSearchJump so later plain open never triggers stale jump
             (envFailDoc, _, failCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 500 "{\"error\":\"internal_error\",\"message\":\"boom\"}")))
             let stBeforeFail :: ClientState
-                stBeforeFail = withWs (\ ws -> ws { filterState = defaultFilterState { searchInput = "\"hello world\"" } }) authBase
+                stBeforeFail = withWs (\ ws -> ws { list = ws.list { filterState = defaultFilterState { searchInput = "\"hello world\"" } } }) authBase
             (stAfterFail, _) <- runActionQueue envFailDoc [DocumentsAct (RequestOpenSearchResult docQ.id)] stBeforeFail
-            wsField (.savedSearch.pendingSearchJump) stAfterFail `shouldBe` Just Nothing
+            wsField (.organize.savedSearch.pendingSearchJump) stAfterFail `shouldBe` Just Nothing
 
             -- Quoted phrase and literal "-draft" term resolve body line without re-parsing when listSearchMatches lacks firstHitLine
             (envDocQ, _, docQCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict docQ))))
             (stQuoted, _) <- runActionQueue envDocQ [DocumentsAct (RequestOpenSearchResult docQ.id)] stBeforeFail
-            wsField (.searchPanel.query) stQuoted `shouldBe` Just "hello world"
+            wsField (.editor.searchPanel.query) stQuoted `shouldBe` Just "hello world"
             cmdsQuoted <- readIORef docQCmdRef
             cmdsQuoted `shouldContain` [CmdScrollToLine 4 False]
 
             writeIORef docQCmdRef []
             let stHyphenSearch :: ClientState
-                stHyphenSearch = withWs (\ ws -> ws { filterState = defaultFilterState { searchInput = "\"-draft\"" } }) authBase
+                stHyphenSearch = withWs (\ ws -> ws { list = ws.list { filterState = defaultFilterState { searchInput = "\"-draft\"" } } }) authBase
             (stHyphen, _) <- runActionQueue envDocQ [DocumentsAct (RequestOpenSearchResult docQ.id)] stHyphenSearch
-            wsField (.searchPanel.query) stHyphen `shouldBe` Just "-draft"
+            wsField (.editor.searchPanel.query) stHyphen `shouldBe` Just "-draft"
             cmdsHyphen <- readIORef docQCmdRef
             cmdsHyphen `shouldContain` [CmdScrollToLine 3 False]
 
@@ -3232,12 +3334,12 @@ spec = do
             writeIORef failCmdRef []
             let stStaleSameId :: ClientState
                 stStaleSameId = withWs
-                    (\ ws -> ws { savedSearch = ws.savedSearch { pendingSearchJump = Just (PendingSearchJump docQ.id "stale-term" (Just 2)) } })
+                    (\ ws -> ws { organize = ws.organize { savedSearch = ws.organize.savedSearch { pendingSearchJump = Just (PendingSearchJump docQ.id "stale-term" (Just 2)) } } })
                     authBase
             (stPlainOpen, _) <- runActionQueue envDocQ [DocumentsAct (RequestOpenDocument docQ.id)] stStaleSameId
             wsPlainOpen <- expectWorkspace stPlainOpen
-            wsPlainOpen.savedSearch.pendingSearchJump `shouldBe` Nothing
-            wsPlainOpen.searchPanel.isOpen `shouldBe` False
+            wsPlainOpen.organize.savedSearch.pendingSearchJump `shouldBe` Nothing
+            wsPlainOpen.editor.searchPanel.isOpen `shouldBe` False
 
             -- 3. Format switch Markdown (ModePreview) -> PlainText keeps ModePreview & re-evaluates preview search (M67 Phase 1)
             writeIORef cmdRef []
@@ -3245,14 +3347,16 @@ spec = do
                 stPrevSearch = withEditorDoc docQ
                     $ withWs
                         (\ ws -> ws
-                            { editorViewMode = ModePreview
-                            , searchPanel    = emptySearchPanelState { isOpen = True, query = "target", matchCount = 1, activeMatch = 1 }
+                            { editor = ws.editor
+                                { editorViewMode = ModePreview
+                                , searchPanel    = emptySearchPanelState { isOpen = True, query = "target", matchCount = 1, activeMatch = 1 }
+                                }
                             })
                         authBase
             (stPlainFmt, _) <- runActionQueue envMock [DocumentsAct (UpdateDraftFormat FormatPlainText)] stPrevSearch
             wsPlainFmt <- expectWorkspace stPlainFmt
-            wsPlainFmt.editorViewMode `shouldBe` ModePreview
-            wsPlainFmt.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
+            wsPlainFmt.editor.editorViewMode `shouldBe` ModePreview
+            wsPlainFmt.editor.previewCache.cachedPreviewFormat `shouldBe` FormatPlainText
             cmdsFmt <- readIORef cmdRef
             cmdsFmt `shouldContain` [CmdScrollActivePreviewMatch]
 
@@ -3260,7 +3364,7 @@ spec = do
             docOther <- mkSampleDocument "doc-m65p2-other" "別文書"
             (envOther, _, otherCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict docOther))))
             (stOpenedOther, _) <- runActionQueue envOther [DocumentsAct (RequestOpenDocument docOther.id)] stPrevSearch
-            wsField (.editorViewMode) stOpenedOther `shouldBe` Just ModeEdit
+            wsField (.editor.editorViewMode) stOpenedOther `shouldBe` Just ModeEdit
             cmdsOther <- readIORef otherCmdRef
             cmdsOther `shouldContain`
                 [ CmdApplySearch EditorSearchParams
@@ -3277,9 +3381,9 @@ spec = do
                 docQRefreshed = withDocBody (DocumentBody "target one\ntarget two\ntarget three") docQ
             wsPrevSearch <- expectWorkspace stPrevSearch
             (stRefreshed, _) <- runActionQueue envMock
-                [ DocumentsAct (SelectedDocumentRefreshed stPrevSearch.device.authSessionSeq wsPrevSearch.selectedRefreshSeq docQ.id (Right docQRefreshed)) ]
+                [ DocumentsAct (SelectedDocumentRefreshed stPrevSearch.device.authSessionSeq wsPrevSearch.editor.selectedRefreshSeq docQ.id (Right docQRefreshed)) ]
                 stPrevSearch
-            wsField (.searchPanel.matchCount) stRefreshed `shouldBe` Just 3
+            wsField (.editor.searchPanel.matchCount) stRefreshed `shouldBe` Just 3
 
 
     describe "M65 Phase 3: Quick Switcher full coverage, @ heading jump, : go-to-line, match highlight, and local MRU persistence" $ do
@@ -3374,14 +3478,16 @@ spec = do
             let filteredSt :: ClientState
                 filteredSt = withWs
                     (\ ws -> ws
-                        { documentSummaries = [sideSum]
-                        , filterState       = ws.filterState { searchInput = "公開" }
+                        { list = ws.list
+                            { documentSummaries = [sideSum]
+                            , filterState       = ws.list.filterState { searchInput = "公開" }
+                            }
                         })
                     baseSt
             -- Opening Quick Switcher fetches GET /api/documents?limit=200 (unfiltered by sidebar!)
             (stOpened, _) <- runActionQueue envMock [PaletteAct OpenQuickSwitcher] filteredSt
             isCommandPaletteOpen stOpened `shouldBe` True
-            wsField (.quickPalette.paletteMode) stOpened `shouldBe` Just PaletteModeQuickSwitcher
+            wsField (.tools.quickPalette.paletteMode) stOpened `shouldBe` Just PaletteModeQuickSwitcher
             reqs1 <- readIORef reqRef
             length reqs1 `shouldBe` 1
             let firstUrl :: Text
@@ -3409,9 +3515,9 @@ spec = do
                 staleResp = mkDocumentListResponse [sideSum] 1
             wsTyped <- expectWorkspace stTyped
             (stAfterStale, _) <- runActionQueue envMock
-                [ PaletteAct (QuickSwitcherDocsLoaded stTyped.device.authSessionSeq (mkReqSeq (wsTyped.quickPalette.quickSwitcherReqSeq.unWrap - 1)) "old" (Right staleResp)) ]
+                [ PaletteAct (QuickSwitcherDocsLoaded stTyped.device.authSessionSeq (mkReqSeq (wsTyped.tools.quickPalette.quickSwitcherReqSeq.unWrap - 1)) "old" (Right staleResp)) ]
                 stTyped
-            wsField (.quickPalette.quickSwitcherDocs) stAfterStale `shouldBe` Just wsTyped.quickPalette.quickSwitcherDocs
+            wsField (.tools.quickPalette.quickSwitcherDocs) stAfterStale `shouldBe` Just wsTyped.tools.quickPalette.quickSwitcherDocs
 
         it "supports @ heading jump, : go-to-line with clamping/preview expansion, and status bar click entry" $ do
             baseSt <- mkAuthenticatedState
@@ -3436,8 +3542,10 @@ spec = do
                     $ withEditorDoc docLong
                     $ withWs
                         (\ ws -> ws
-                            { editorViewMode = ModePreview
-                            , previewCache   = ws.previewCache { previewRenderLimit = defaultPreviewRenderLimit }
+                            { editor = ws.editor
+                                { editorViewMode = ModePreview
+                                , previewCache   = ws.editor.previewCache { previewRenderLimit = defaultPreviewRenderLimit }
+                                }
                             })
                         baseSt
 
@@ -3447,7 +3555,7 @@ spec = do
             Txt.isInfixOf "tt-status-cursor-btn" editorHtml `shouldBe` True
             (stGoToOpen, _) <- runActionQueue envMock [PaletteAct OpenGoToLinePalette] stDoc
             isCommandPaletteOpen stGoToOpen `shouldBe` True
-            wsField (.quickPalette.commandPaletteQuery) stGoToOpen `shouldBe` Just ":"
+            wsField (.tools.quickPalette.commandPaletteQuery) stGoToOpen `shouldBe` Just ":"
             cmdsOpen <- readIORef cmdRef
             (CmdFocusCommandPaletteInput `elem` cmdsOpen) `shouldBe` True
 
@@ -3460,7 +3568,7 @@ spec = do
             (stJumped, _) <- runActionQueue envMock [PaletteAct PaletteConfirmSelection] stGoToTyped
             isCommandPaletteOpen stJumped `shouldBe` False
             (activeEditorStatsOrEmpty stJumped).cursorLine `shouldBe` totalLines
-            wsField (.previewCache.previewRenderLimit) stJumped `shouldBe` Just maxBound
+            wsField (.editor.previewCache.previewRenderLimit) stJumped `shouldBe` Just maxBound
             cmdsJump <- readIORef cmdRef
             let isTargetScrollCmd :: EditorCommand -> Bool
                 isTargetScrollCmd (CmdScrollToLine ln _) = ln == totalLines
@@ -3479,7 +3587,7 @@ spec = do
             Txt.isInfixOf "H2" headHtml `shouldBe` True
             (stHeadJumped, _) <- runActionQueue envMock [PaletteAct PaletteConfirmSelection] stHeadOpen
             isCommandPaletteOpen stHeadJumped `shouldBe` False
-            wsField (.previewCache.previewRenderLimit) stHeadJumped `shouldBe` Just maxBound
+            wsField (.editor.previewCache.previewRenderLimit) stHeadJumped `shouldBe` Just maxBound
             cmdsHead <- readIORef cmdRef
             let isAnyScrollLineCmd :: EditorCommand -> Bool
                 isAnyScrollLineCmd CmdScrollToLine{} = True
@@ -3493,7 +3601,7 @@ spec = do
             -- 4. AppCmdGoToLine from Command Palette switches into ':' mode
             (stFromCmd, _) <- runActionQueue envMock [PaletteAct ToggleCommandPalette, PaletteAct (ExecutePaletteAppCommand AppCmdGoToLine)] stDoc
             isCommandPaletteOpen stFromCmd `shouldBe` True
-            wsField (.quickPalette.commandPaletteQuery) stFromCmd `shouldBe` Just ":"
+            wsField (.tools.quickPalette.commandPaletteQuery) stFromCmd `shouldBe` Just ":"
 
         it "persists device-local recentDocIds in dedicated user_local_state store without rewriting user_ext_prefs, marking prefsDirty, or pushing to M54 server prefs" $ do
             baseSt <- mkAuthenticatedState
@@ -3531,18 +3639,20 @@ spec = do
                 stReady :: ClientState
                 stReady = withWs
                     (\ ws -> ws
-                        { prefsSync = ws.prefsSync
+                        { tools   = ws.tools { quickPalette = (setRecentDocIds [doc1.id] ws.tools.quickPalette) { localRecentLoaded = True } }
+                        , account = ws.account
+                            { prefsSync = ws.account.prefsSync
                             { prefsLocalLoaded  = True
                             , prefsLocalLoading = False
                             , prefsDirty        = False
                             }
-                        , quickPalette = (setRecentDocIds [doc1.id] ws.quickPalette) { localRecentLoaded = True }
+                            }
                         })
                     baseSt
             (stAfterOpen, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument doc2.id)] stReady
             wsAfterOpen <- expectWorkspace stAfterOpen
-            wsAfterOpen.quickPalette.recentDocIds `shouldBe` [doc2.id, doc1.id]
-            wsAfterOpen.prefsSync.prefsDirty `shouldBe` False
+            wsAfterOpen.tools.quickPalette.recentDocIds `shouldBe` [doc2.id, doc1.id]
+            wsAfterOpen.account.prefsSync.prefsDirty `shouldBe` False
             readIORef savedPrefsRef `shouldReturn` []
             savedRecent <- readIORef savedRecentRef
             take 1 (map snd (reverse savedRecent)) `shouldBe` [[doc2.id, doc1.id]]
@@ -3554,20 +3664,22 @@ spec = do
             let stBoot :: ClientState
                 stBoot = withWs
                     (\ ws -> ws
-                        { prefsSync = ws.prefsSync
+                        { tools   = ws.tools { quickPalette = (setRecentDocIds [doc3.id] ws.tools.quickPalette) { localRecentLoaded = False } }
+                        , account = ws.account
+                            { prefsSync = ws.account.prefsSync
                             { prefsLocalLoaded  = False
                             , prefsLocalLoading = True
                             }
-                        , quickPalette = (setRecentDocIds [doc3.id] ws.quickPalette) { localRecentLoaded = False }
+                            }
                         })
                     baseSt
             (stReloaded, _) <- runActionQueue env
                 [ PrefsSyncAct (RecentDocIdsLoaded stBoot.device.authSessionSeq uidAlice (Right [doc2.id, doc1.id])) ]
                 stBoot
             wsReloaded <- expectWorkspace stReloaded
-            wsReloaded.quickPalette.recentDocIds `shouldBe` [doc3.id, doc2.id, doc1.id]
-            wsReloaded.quickPalette.localRecentLoaded `shouldBe` True
-            wsReloaded.prefsSync.prefsDirty `shouldBe` False
+            wsReloaded.tools.quickPalette.recentDocIds `shouldBe` [doc3.id, doc2.id, doc1.id]
+            wsReloaded.tools.quickPalette.localRecentLoaded `shouldBe` True
+            wsReloaded.account.prefsSync.prefsDirty `shouldBe` False
             readIORef savedPrefsRef `shouldReturn` []
             bootSaved <- readIORef savedRecentRef
             map snd bootSaved `shouldBe` [[doc3.id, doc2.id, doc1.id]]
@@ -3587,8 +3699,9 @@ spec = do
             let stInFlight :: ClientState
                 stInFlight = withWs
                     (\ ws -> ws
-                        { activeModal  = Just ModalCommandPalette
-                        , quickPalette = ws.quickPalette
+                        { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                        , tools = ws.tools
+                            { quickPalette = ws.tools.quickPalette
                             { paletteMode              = PaletteModeQuickSwitcher
                             , commandPaletteQuery      = "検索対象"
                             , quickSwitcherDocs        = [sumA, sumB]
@@ -3596,31 +3709,32 @@ spec = do
                             , quickSwitcherLoading     = True
                             , quickSwitcherReqSeq      = mkReqSeq 5
                             }
+                            }
                         })
                     baseSt
             (stCleared, _) <- runActionQueue envMock [PaletteAct (UpdateCommandPaletteQuery "")] stInFlight
             wsCleared <- expectWorkspace stCleared
-            wsCleared.quickPalette.quickSwitcherLoading `shouldBe` False
-            wsCleared.quickPalette.quickSwitcherReqSeq `shouldSatisfy` (> mkReqSeq 5)
+            wsCleared.tools.quickPalette.quickSwitcherLoading `shouldBe` False
+            wsCleared.tools.quickPalette.quickSwitcherReqSeq `shouldSatisfy` (> mkReqSeq 5)
             -- Late filtered response with reqSeq=5 is discarded; full list [sumA, sumB] stays intact
             (stAfterLate, _) <- runActionQueue envMock
                 [ PaletteAct (QuickSwitcherDocsLoaded stCleared.device.authSessionSeq (mkReqSeq 5) "検索対象" (Right (mkDocumentListResponse [sumB] 1))) ]
                 stCleared
-            wsField (map (.id) . (.quickPalette.quickSwitcherDocs)) stAfterLate `shouldBe` Just [sumA.id, sumB.id]
+            wsField (map (.id) . (.tools.quickPalette.quickSwitcherDocs)) stAfterLate `shouldBe` Just [sumA.id, sumB.id]
 
             -- 2. Closing palette clears quickSwitcherDocs; offline hides stale quickSwitcherDocs; TabDocDeleted removes deleted doc
             (stClosed, _) <- runActionQueue envMock [PaletteAct CloseCommandPalette] stAfterLate
             wsClosed <- expectWorkspace stClosed
-            wsClosed.quickPalette.quickSwitcherDocs `shouldBe` []
-            wsClosed.quickPalette.quickSwitcherSearchQuery `shouldBe` ""
+            wsClosed.tools.quickPalette.quickSwitcherDocs `shouldBe` []
+            wsClosed.tools.quickPalette.quickSwitcherSearchQuery `shouldBe` ""
             let stOfflineStale :: ClientState
                 stOfflineStale = withDev (\ d -> d { networkStatus = NetworkOffline })
-                    $ withWs (\ ws -> ws { documentSummaries = [] }) stAfterLate
+                    $ withWs (\ ws -> ws { list = ws.list { documentSummaries = [] } }) stAfterLate
             buildQuickDocCandidates jaMessages stOfflineStale `shouldBe` []
             (stAfterTabDel, _) <- runActionQueue envMock
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted uidAlice docB.id (TabSoftDelete (Just sampleUtcTime)))) ]
                 stAfterLate
-            wsField (map (.id) . (.quickPalette.quickSwitcherDocs)) stAfterTabDel `shouldBe` Just [sumA.id]
+            wsField (map (.id) . (.tools.quickPalette.quickSwitcherDocs)) stAfterTabDel `shouldBe` Just [sumA.id]
 
             -- 3. Confirming '@' heading via PaletteConfirmSelection from PaneList switches to PaneEditor and closes side panels
             docMd <- withDocBody (DocumentBody "# 第一章\n本文\n## 第二章\n続き") <$> mkSampleDocument "doc-qs-mob-head" "モバイル見出し"
@@ -3628,25 +3742,27 @@ spec = do
                 stMobHead = withEditorDoc docMd
                     $ withWs
                         (\ ws -> ws
-                            { mobilePane   = PaneList
-                            , activeModal  = Just ModalCommandPalette
-                            , quickPalette = ws.quickPalette
+                            { editor = ws.editor { mobilePane = PaneList }
+                            , ui     = ws.ui { activeModal = Just ModalCommandPalette }
+                            , tools  = ws.tools
+                                { quickPalette = ws.tools.quickPalette
                                 { paletteMode         = PaletteModeQuickSwitcher
                                 , commandPaletteQuery = "@第二章"
                                 , quickSwitcherDocs   = [sumA]
                                 , quickSwitcherReqSeq = mkReqSeq 3
                                 , quickSwitcherDebSeq = mkReqSeq 4
                                 }
+                                }
                             })
                         baseSt
             (stMobAfter, _) <- runActionQueue envMock [PaletteAct PaletteConfirmSelection] stMobHead
             isCommandPaletteOpen stMobAfter `shouldBe` False
             wsMobAfter <- expectWorkspace stMobAfter
-            wsMobAfter.mobilePane `shouldBe` PaneEditor
+            wsMobAfter.editor.mobilePane `shouldBe` PaneEditor
             settingsModalTabMaybe stMobAfter `shouldBe` Nothing
-            wsMobAfter.quickPalette.quickSwitcherDocs `shouldBe` []
-            wsMobAfter.quickPalette.quickSwitcherReqSeq `shouldSatisfy` (> mkReqSeq 3)
-            wsMobAfter.quickPalette.quickSwitcherDebSeq `shouldSatisfy` (> mkReqSeq 4)
+            wsMobAfter.tools.quickPalette.quickSwitcherDocs `shouldBe` []
+            wsMobAfter.tools.quickPalette.quickSwitcherReqSeq `shouldSatisfy` (> mkReqSeq 3)
+            wsMobAfter.tools.quickPalette.quickSwitcherDebSeq `shouldSatisfy` (> mkReqSeq 4)
 
 
     describe "M66 Phase 1: Batch operations, folder management, tag counts & management" $ do
@@ -3734,10 +3850,12 @@ spec = do
                 stInit = withEditorDoc doc1
                     $ withWs
                         (\ ws -> ws
-                            { documentSummaries = [sum1, sum2]
-                            , totalDocuments    = 2
-                            , cachedDocLru      = lruCacheSingleton doc1.id (CachedDocument uidAlice doc1 sampleUtcTime)
-                            , quickPalette      = setRecentDocIds [doc1.id, doc2.id] ws.quickPalette
+                            { list  = ws.list
+                                { documentSummaries = [sum1, sum2]
+                                , totalDocuments    = 2
+                                }
+                            , cache = ws.cache { cachedDocLru = lruCacheSingleton doc1.id (CachedDocument uidAlice doc1 sampleUtcTime) }
+                            , tools = ws.tools { quickPalette = setRecentDocIds [doc1.id, doc2.id] ws.tools.quickPalette }
                             })
                         baseSt
 
@@ -3748,8 +3866,8 @@ spec = do
                 ]
                 stInit
             wsBulk <- expectWorkspace stBulk
-            wsBulk.bulkOrganize.bulkSelectMode `shouldBe` True
-            wsBulk.bulkOrganize.selectedDocIds `shouldBe` Set.fromList [doc1.id, doc2.id]
+            wsBulk.organize.bulkOrganize.bulkSelectMode `shouldBe` True
+            wsBulk.organize.bulkOrganize.selectedDocIds `shouldBe` Set.fromList [doc1.id, doc2.id]
 
             let bulkHtml :: Text
                 bulkHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stBulk (viewClient jaMessages stBulk)))
@@ -3764,9 +3882,9 @@ spec = do
                 cappedSet = Set.fromList extraIds
 
                 stAtCap :: ClientState
-                stAtCap = withWs (\ ws -> ws { bulkOrganize = ws.bulkOrganize { selectedDocIds = cappedSet } }) stBulk
+                stAtCap = withWs (\ ws -> ws { organize = ws.organize { bulkOrganize = ws.organize.bulkOrganize { selectedDocIds = cappedSet } } }) stBulk
             (stOver, _) <- runActionQueue env [BulkOrganizeAct (BulkToggleDoc overflowId)] stAtCap
-            wsField (Set.size . (.bulkOrganize.selectedDocIds)) stOver `shouldBe` Just maxBatchDocumentIds
+            wsField (Set.size . (.organize.bulkOrganize.selectedDocIds)) stOver `shouldBe` Just maxBatchDocumentIds
             statusNoticeMessage stOver `shouldBe` Just jaMessages.organizeUi.bulkSelectLimitNotice
 
             -- 3. Batch add tags rejects empty input cleanly
@@ -3785,9 +3903,9 @@ spec = do
             any (\ r -> r.method == MethodPost && r.url == "/api/documents/batch") reqsSoft `shouldBe` True
             selectedDocumentMaybe stAfterSoft `shouldBe` Nothing
             wsAfterSoft <- expectWorkspace stAfterSoft
-            lruMember doc1.id wsAfterSoft.cachedDocLru `shouldBe` False
-            wsAfterSoft.quickPalette.recentDocIds `shouldBe` []
-            Set.null wsAfterSoft.bulkOrganize.selectedDocIds `shouldBe` True
+            lruMember doc1.id wsAfterSoft.cache.cachedDocLru `shouldBe` False
+            wsAfterSoft.tools.quickPalette.recentDocIds `shouldBe` []
+            Set.null wsAfterSoft.organize.bulkOrganize.selectedDocIds `shouldBe` True
 
             -- 5. Offline guard blocks batch mutation with clear error
             let stOffline :: ClientState
@@ -3799,12 +3917,16 @@ spec = do
             let stTrashBulk :: ClientState
                 stTrashBulk = withWs
                     (\ ws -> ws
-                        { filterState       = withFilterStatus StatusTrashed ws.filterState
-                        , documentSummaries = [trashSum1]
-                        , totalDocuments    = 1
-                        , bulkOrganize      = ws.bulkOrganize
+                        { list     = ws.list
+                            { filterState       = withFilterStatus StatusTrashed ws.list.filterState
+                            , documentSummaries = [trashSum1]
+                            , totalDocuments    = 1
+                            }
+                        , organize = ws.organize
+                            { bulkOrganize = ws.organize.bulkOrganize
                             { bulkSelectMode = True
                             , selectedDocIds = Set.singleton doc1.id
+                            }
                             }
                         })
                     baseSt
@@ -3819,9 +3941,11 @@ spec = do
             let stTrashOp :: ClientState
                 stTrashOp = withWs
                     (\ ws -> ws
-                        { bulkTrash = ws.bulkTrash
+                        { transfer = ws.transfer
+                            { bulkTrash = ws.transfer.bulkTrash
                             { isBulkTrashMutating = True
                             , bulkTrashSeq        = mkReqSeq 7
+                            }
                             }
                         })
                     stTrashBulk
@@ -3830,7 +3954,7 @@ spec = do
                 stTrashOp
             reqsTrash <- readIORef reqRef
             any (\ r -> r.method == MethodPost && r.url == "/api/documents/batch") reqsTrash `shouldBe` True
-            wsField (.bulkTrash.isBulkTrashMutating) stTrashDone `shouldBe` Just False
+            wsField (.transfer.bulkTrash.isBulkTrashMutating) stTrashDone `shouldBe` Just False
 
         it "supports creating documents in a folder, folder rename/delete with filter remap, and tag counts/management" $ do
             baseSt <- mkAuthenticatedState
@@ -3891,17 +4015,19 @@ spec = do
             let createBodies :: [Text]
                 createBodies = [ maybe "" TxtEnc.decodeUtf8Lenient r.body | r <- reqsCreate, r.method == MethodPost && r.url == "/api/documents" ]
             any (Txt.isInfixOf "novel/ch1") createBodies `shouldBe` True
-            wsField (.isCreatingDocument) stCreated `shouldBe` Just False
+            wsField (.list.isCreatingDocument) stCreated `shouldBe` Just False
 
             -- 2. Folder rename remaps descendant folderSelection & collapsedFolders
             let stFolderBase :: ClientState
                 stFolderBase = withWs
                     (\ ws -> ws
-                        { filterState                 = ws.filterState { folderSelection = FolderSelectPath fpSub }
-                        , collapsedFolders            = Set.singleton fpOld
-                        , availableFolders            = [fpOld, fpSub]
-                        , folderCountsResponse        = mkSimpleFolderListResponse [fpOld, fpSub]
-                        , listFiltersExpandedOverride = Just True
+                        { list     = ws.list { filterState = ws.list.filterState { folderSelection = FolderSelectPath fpSub } }
+                        , organize = ws.organize
+                            { collapsedFolders            = Set.singleton fpOld
+                            , availableFolders            = [fpOld, fpSub]
+                            , folderCountsResponse        = mkSimpleFolderListResponse [fpOld, fpSub]
+                            , listFiltersExpandedOverride = Just True
+                            }
                         })
                     baseSt
             (stRenamedFolder, _) <- runActionQueue env
@@ -3911,9 +4037,9 @@ spec = do
                 ]
                 stFolderBase
             wsRenamedFolder <- expectWorkspace stRenamedFolder
-            wsRenamedFolder.filterState.folderSelection `shouldBe` FolderSelectPath fpSubExpected
-            Set.member fpNew wsRenamedFolder.collapsedFolders `shouldBe` True
-            wsRenamedFolder.bulkOrganize.managingFolder `shouldBe` Nothing
+            wsRenamedFolder.list.filterState.folderSelection `shouldBe` FolderSelectPath fpSubExpected
+            Set.member fpNew wsRenamedFolder.organize.collapsedFolders `shouldBe` True
+            wsRenamedFolder.organize.bulkOrganize.managingFolder `shouldBe` Nothing
 
             -- 3. Folder delete (trash_documents) resets folderSelection to FolderSelectAll & clears selected doc inside folder
             let stDelFolderBase :: ClientState
@@ -3924,7 +4050,7 @@ spec = do
                 , BulkOrganizeAct BulkConfirmDeleteFolderTrash
                 ]
                 stDelFolderBase
-            wsField (.filterState.folderSelection) stDeletedFolder `shouldBe` Just FolderSelectAll
+            wsField (.list.filterState.folderSelection) stDeletedFolder `shouldBe` Just FolderSelectAll
             selectedDocumentMaybe stDeletedFolder `shouldBe` Nothing
 
             -- 4. Tag counts display & tag rename/merge remaps selectedTags deduplicated + slash-tag delete body
@@ -3933,11 +4059,11 @@ spec = do
                     (Right (TagListResponse [TagCountEntry tagOld (clampNonNegativeInt 2), TagCountEntry tagNew (clampNonNegativeInt 3)]))
                     (withWs
                         (\ ws -> ws
-                            { filterState                 = ws.filterState { tagSelection = mkTagsFilter [tagOld, tagNew] }
-                            , listFiltersExpandedOverride = Just True
+                            { list     = ws.list { filterState = ws.list.filterState { tagSelection = mkTagsFilter [tagOld, tagNew] } }
+                            , organize = ws.organize { listFiltersExpandedOverride = Just True }
                             })
                         baseSt)
-            wsField (Map.lookup tagOld . (.availableTagCounts)) stTagBase `shouldBe` Just (Just 2)
+            wsField (Map.lookup tagOld . (.organize.availableTagCounts)) stTagBase `shouldBe` Just (Just 2)
             let tagViewHtml :: Text
                 tagViewHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTagBase (viewClient jaMessages stTagBase)))
             tagViewHtml `shouldSatisfy` Txt.isInfixOf "#C/C++ (2)"
@@ -3950,7 +4076,7 @@ spec = do
                 , BulkOrganizeAct BulkSubmitRenameTag
                 ]
                 stTagBase
-            wsField (filterSelectedTags . (.filterState)) stRenamedTag `shouldBe` Just [tagNew]
+            wsField (filterSelectedTags . (.list.filterState)) stRenamedTag `shouldBe` Just [tagNew]
 
             writeIORef reqRef []
             (stDeletedTag, _) <- runActionQueue env
@@ -3960,12 +4086,12 @@ spec = do
                 , BulkOrganizeAct BulkConfirmDeleteTag
                 ]
                 stTagBase
-            wsField (filterSelectedTags . (.filterState)) stDeletedTag `shouldBe` Just [tagNew]
+            wsField (filterSelectedTags . (.list.filterState)) stDeletedTag `shouldBe` Just [tagNew]
             reqsTagDel <- readIORef reqRef
             any (\ r -> r.method == MethodPost && r.url == "/api/tags/delete" && (r.body >>= Aeson.decodeStrict') == Just (Aeson.object ["tag" Aeson..= tagOld])) reqsTagDel `shouldBe` True
 
             -- 5. Review regressions: unload guard, trashed cache invalidation on folder/tag rename, and bulk selection pruning on TabDocDeleted/Trash cleanup
-            shouldGuardUnload (withWs (\ ws -> ws { bulkOrganize = ws.bulkOrganize { isMutating = True } }) baseSt) `shouldBe` True
+            shouldGuardUnload (withWs (\ ws -> ws { organize = ws.organize { bulkOrganize = ws.organize.bulkOrganize { isMutating = True } } }) baseSt) `shouldBe` True
 
             trashedOtherBase <- mkSampleDocument "doc-m66-ft-trashed-other" "別ゴミ箱文書"
             let trashedDoc :: Document
@@ -3980,21 +4106,23 @@ spec = do
                 stTrashedCached = withEditorDoc trashedDoc
                     $ withWs
                         (\ ws -> ws
-                            { cachedDocLru       = lruCacheFromList
+                            { cache = ws.cache
+                                { cachedDocLru       = lruCacheFromList
                                 [ (trashedDoc.id, CachedDocument uidAlice trashedDoc sampleUtcTime)
                                 , (trashedOtherDoc.id, CachedDocument uidAlice trashedOtherDoc sampleUtcTime)
                                 ]
-                            , cachedDocSummaries = Map.fromList
+                                , cachedDocSummaries = Map.fromList
                                 [ (trashedDoc.id, CachedDocumentSummary uidAlice (toDocumentSummary trashedDoc) sampleUtcTime)
                                 , (trashedOtherDoc.id, CachedDocumentSummary uidAlice (toDocumentSummary trashedOtherDoc) sampleUtcTime)
                                 ]
+                                }
                             })
                         baseSt
             writeIORef reqRef []
             (stAfterTrashFolderRen, _) <- runActionQueue env
                 [ DocumentsAct (FolderMutationFinished baseSt.device.authSessionSeq (Just (fpOld, fpNew)) Nothing False (Right (FolderMutationResponse (clampNonNegativeInt 1)))) ]
                 stTrashedCached
-            wsField (Map.member trashedOtherDoc.id . (.cachedDocSummaries)) stAfterTrashFolderRen `shouldBe` Just False
+            wsField (Map.member trashedOtherDoc.id . (.cache.cachedDocSummaries)) stAfterTrashFolderRen `shouldBe` Just False
             reqsTrashRen <- readIORef reqRef
             length [ r | r <- reqsTrashRen, r.method == MethodGet, r.url == "/api/documents/" <> toText trashedDoc.id ] `shouldBe` 1
 
@@ -4002,7 +4130,7 @@ spec = do
             (stAfterTrashTagRen, _) <- runActionQueue env
                 [ DocumentsAct (TagMutationFinished baseSt.device.authSessionSeq tagOld (Just tagNew) (Right (TagMutationResponse (clampNonNegativeInt 1)))) ]
                 stTrashedCached
-            wsField (Map.member trashedOtherDoc.id . (.cachedDocSummaries)) stAfterTrashTagRen `shouldBe` Just False
+            wsField (Map.member trashedOtherDoc.id . (.cache.cachedDocSummaries)) stAfterTrashTagRen `shouldBe` Just False
             reqsTrashTag <- readIORef reqRef
             length [ r | r <- reqsTrashTag, r.method == MethodGet, r.url == "/api/documents/" <> toText trashedDoc.id ] `shouldBe` 1
 
@@ -4010,25 +4138,29 @@ spec = do
             let stSelectedForPurge :: ClientState
                 stSelectedForPurge = withWs
                     (\ ws -> ws
-                        { bulkOrganize = ws.bulkOrganize
+                        { organize = ws.organize
+                            { bulkOrganize = ws.organize.bulkOrganize
                             { bulkSelectMode = True
                             , selectedDocIds = Set.singleton docInFolder.id
                             }
-                        , activeConfirm            = Just DlgBulkPermanentDelete
-                        , failedOfflineWriteDocIds = Set.singleton docInFolder.id
-                        , syncSkippedDocIds        = Set.singleton docInFolder.id
+                            }
+                        , sync     = ws.sync
+                            { failedOfflineWriteDocIds = Set.singleton docInFolder.id
+                            , syncSkippedDocIds        = Set.singleton docInFolder.id
+                            }
+                        , ui       = ws.ui { activeConfirm = Just DlgBulkPermanentDelete }
                         })
                     baseSt
             (stAfterTabPrune, _) <- runActionQueue env
                 [ OfflineSyncAct (TabEventReceived (TabDocDeleted uidAlice docInFolder.id TabPermanentDelete)) ]
                 stSelectedForPurge
-            wsField (Set.null . (.bulkOrganize.selectedDocIds)) stAfterTabPrune `shouldBe` Just True
+            wsField (Set.null . (.organize.bulkOrganize.selectedDocIds)) stAfterTabPrune `shouldBe` Just True
             isConfirmBulkPermanentDeleteOpen stAfterTabPrune `shouldBe` False
 
             -- Offline hides open folder manage panel cleanly
             let stOfflineFolderPanel :: ClientState
                 stOfflineFolderPanel = withDev (\ d -> d { networkStatus = NetworkOffline })
-                    $ withWs (\ ws -> ws { bulkOrganize = ws.bulkOrganize { managingFolder = Just fpOld } })
+                    $ withWs (\ ws -> ws { organize = ws.organize { bulkOrganize = ws.organize.bulkOrganize { managingFolder = Just fpOld } } })
                         stFolderBase
                 offlineFolderHtml :: Text
                 offlineFolderHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineFolderPanel (viewClient jaMessages stOfflineFolderPanel)))
@@ -4037,35 +4169,37 @@ spec = do
             -- Status tab switch & single-doc mutations are blocked while bulkOrganize.isMutating == True
             let stBulkBusy :: ClientState
                 stBulkBusy = withWs
-                    (\ ws -> ws { bulkOrganize = ws.bulkOrganize { isMutating = True } })
+                    (\ ws -> ws { organize = ws.organize { bulkOrganize = ws.organize.bulkOrganize { isMutating = True } } })
                     baseSt
             (stAfterBlockedSwitch, _) <- runActionQueue env [DocumentsAct (RequestStatusFilter StatusTrashed)] stBulkBusy
             wsAfterBlockedSwitch <- expectWorkspace stAfterBlockedSwitch
-            wsAfterBlockedSwitch.filterState.status `shouldBe` StatusActive
-            wsAfterBlockedSwitch.bulkOrganize.isMutating `shouldBe` True
+            wsAfterBlockedSwitch.list.filterState.status `shouldBe` StatusActive
+            wsAfterBlockedSwitch.organize.bulkOrganize.isMutating `shouldBe` True
 
             -- Single-doc delete/restore and uncached folder-trash delete prune bulkOrganize.selectedDocIds
             let stSinglePrune :: ClientState
                 stSinglePrune = withWs
                     (\ ws -> ws
-                        { documentSummaries = [sumInFolder]
-                        , bulkOrganize      = ws.bulkOrganize
+                        { list     = ws.list { documentSummaries = [sumInFolder] }
+                        , organize = ws.organize
+                            { bulkOrganize = ws.organize.bulkOrganize
                             { bulkSelectMode = True
                             , selectedDocIds = Set.singleton docInFolder.id
                             }
-                        , activeConfirm     = Just DlgBulkPermanentDelete
+                            }
+                        , ui       = ws.ui { activeConfirm = Just DlgBulkPermanentDelete }
                         })
                     baseSt
             (stAfterSingleSoft, _) <- runActionQueue env
                 [ DocumentsAct (DocumentSoftDeleted baseSt.device.authSessionSeq docInFolder.id (Right (withDocDeletedAt (Just sampleUtcTime) docInFolder))) ]
                 stSinglePrune
-            wsField (Set.null . (.bulkOrganize.selectedDocIds)) stAfterSingleSoft `shouldBe` Just True
+            wsField (Set.null . (.organize.bulkOrganize.selectedDocIds)) stAfterSingleSoft `shouldBe` Just True
             isConfirmBulkPermanentDeleteOpen stAfterSingleSoft `shouldBe` False
 
             (stAfterUncachedFolderTrash, _) <- runActionQueue env
                 [ DocumentsAct (FolderMutationFinished baseSt.device.authSessionSeq Nothing (Just fpOld) True (Right (FolderMutationResponse (clampNonNegativeInt 1)))) ]
                 stSinglePrune
-            wsField (Set.null . (.bulkOrganize.selectedDocIds)) stAfterUncachedFolderTrash `shouldBe` Just True
+            wsField (Set.null . (.organize.bulkOrganize.selectedDocIds)) stAfterUncachedFolderTrash `shouldBe` Just True
             isConfirmBulkPermanentDeleteOpen stAfterUncachedFolderTrash `shouldBe` False
 
 
@@ -4137,7 +4271,7 @@ spec = do
                     (withDocBody (DocumentBody "# {{title}}\n- 日付: {{date}}") docCur)
                 st0 :: ClientState
                 st0 = withEditorDoc docWithMeta
-                    $ withWs (\ ws -> ws { prefsSync = ws.prefsSync { prefsLocalLoaded = True } }) authBase
+                    $ withWs (\ ws -> ws { account = ws.account { prefsSync = ws.account.prefsSync { prefsLocalLoaded = True } } }) authBase
             tid1 <- expectRight (mkTemplateId "tpl-srv-1")
             tname1 <- expectRight (mkTemplateName "議事録雛形")
             tname2 <- expectRight (mkTemplateName "議事録雛形v2")
@@ -4198,8 +4332,8 @@ spec = do
                 st0
             isTemplateModalOpen stCreated `shouldBe` True
             wsCreated <- expectWorkspace stCreated
-            map (.id) wsCreated.templates `shouldBe` [tid1]
-            wsCreated.prefsSync.prefsDirty `shouldBe` False
+            map (.id) wsCreated.tools.templates `shouldBe` [tid1]
+            wsCreated.account.prefsSync.prefsDirty `shouldBe` False
             readIORef savedPrefsRef `shouldReturn` []
             savedTpls1 <- readIORef savedTplsRef
             case reverse savedTpls1 of
@@ -4213,13 +4347,13 @@ spec = do
                 , TemplateAct TemplateSubmitForm
                 ]
                 stCreated
-            wsField (map (toText . (.name)) . (.templates)) stUpdated `shouldBe` Just ["議事録雛形v2"]
+            wsField (map (toText . (.name)) . (.tools.templates)) stUpdated `shouldBe` Just ["議事録雛形v2"]
             (stDeleted, _) <- runActionQueue env
                 [ TemplateAct (TemplateRequestDelete tid1)
                 , TemplateAct (TemplateConfirmDelete tid1)
                 ]
                 stUpdated
-            wsField (.templates) stDeleted `shouldBe` Just []
+            wsField (.tools.templates) stDeleted `shouldBe` Just []
 
             -- Offline blocks template creation with clear error
             let stOff :: ClientState
@@ -4229,7 +4363,7 @@ spec = do
                 , TemplateAct TemplateSubmitForm
                 ]
                 stOff
-            wsField (.templateModal.formError) stOffTried `shouldBe` Just (Just jaMessages.templateUi.errTemplateRequiresOnline)
+            wsField (.tools.templateModal.formError) stOffTried `shouldBe` Just (Just jaMessages.templateUi.errTemplateRequiresOnline)
 
         it "expands template variables online & offline, guards dirty navigation, and exposes Command Palette entries" $ do
             authBase <- mkAuthenticatedState
@@ -4302,9 +4436,11 @@ spec = do
                 stDirty = mapActiveEditor (\ ed -> ed { bodyDirty = True })
                     $ withWs
                         (\ ws -> ws
-                            { activeModal   = Just ModalTemplate
-                            , templateModal = ws.templateModal
+                            { ui    = ws.ui { activeModal = Just ModalTemplate }
+                            , tools = ws.tools
+                                { templateModal = ws.tools.templateModal
                                 { createTitleInput = "保留タイトル"
+                                }
                                 }
                             })
                         stReady
@@ -4323,15 +4459,15 @@ spec = do
                 stOfflinePal = withDev (\ d -> d { networkStatus = NetworkOffline })
                     $ withWs
                         (\ ws -> ws
-                            { activeModal   = Just ModalCommandPalette
-                            , templateModal = ws.templateModal { createTitleInput = "古い入力は無視される" }
+                            { ui    = ws.ui { activeModal = Just ModalCommandPalette }
+                            , tools = ws.tools { templateModal = ws.tools.templateModal { createTitleInput = "古い入力は無視される" } }
                             })
                         stReady
             (stOffCreated, _) <- runActionQueue baseEnv
                 [ TemplateAct (TemplateRequestCreateDoc tid1) ]
                 stOfflinePal
             isCommandPaletteOpen stOffCreated `shouldBe` False
-            wsField (elem (PalKeyTemplateCreate tid1) . (.quickPalette.recentCmdKeys)) stOffCreated `shouldBe` Just True
+            wsField (elem (PalKeyTemplateCreate tid1) . (.tools.quickPalette.recentCmdKeys)) stOffCreated `shouldBe` Just True
             case selectedDocumentMaybe stOffCreated of
                 Nothing -> expectationFailure "Expected local offline doc created from template"
                 Just localDoc -> do
@@ -4344,11 +4480,13 @@ spec = do
             let stViewModal :: ClientState
                 stViewModal = withWs
                     (\ ws -> ws
-                        { activeModal   = Just ModalTemplate
-                        , templateModal = ws.templateModal
+                        { ui    = ws.ui { activeModal = Just ModalTemplate }
+                        , tools = ws.tools
+                            { templateModal = ws.tools.templateModal
                             { previewId        = Just tid1
                             , previewNow       = Just sampleLaterUtcTime
                             , createTitleInput = "プレビュー題"
+                            }
                             }
                         })
                     stReady
@@ -4408,13 +4546,13 @@ spec = do
             let stTrash :: ClientState
                 stTrash = withWs
                     (\ ws -> ws
-                        { filterState   = withFilterStatus StatusTrashed defaultFilterState
-                        , activeConfirm = Just DlgEmptyTrash
+                        { list = ws.list { filterState = withFilterStatus StatusTrashed defaultFilterState }
+                        , ui   = ws.ui { activeConfirm = Just DlgEmptyTrash }
                         })
                     authBase
             (stAfter, _) <- runActionQueue env [DocumentsAct ConfirmEmptyTrash] stTrash
             wsAfter <- expectWorkspace stAfter
-            wsAfter.bulkTrash.isBulkTrashMutating `shouldBe` False
+            wsAfter.transfer.bulkTrash.isBulkTrashMutating `shouldBe` False
             urls <- readIORef reqUrlsRef
             let trashListUrls :: [Text]
                 trashListUrls = filter ("limit=100" `Txt.isInfixOf`) urls
@@ -4447,7 +4585,7 @@ spec = do
             (envLoop, _, _) <- mkMockClientEnv repeatingHandler
             (stLoopDone, _) <- runActionQueue envLoop [DocumentsAct ConfirmEmptyTrash] stTrash
             wsLoopDone <- expectWorkspace stLoopDone
-            wsLoopDone.bulkTrash.isBulkTrashMutating `shouldBe` False
+            wsLoopDone.transfer.bulkTrash.isBulkTrashMutating `shouldBe` False
             loopUrls <- filter ("limit=100" `Txt.isInfixOf`) <$> readIORef loopUrlsRef
             loopUrls `shouldBe`
                 [ "/api/documents?status=trashed&limit=100"

@@ -141,6 +141,12 @@ import           TamaTsuzura.Client.State
     , SecretText(..)
     , SessionState(..)
     , TagSuggestionItem(..)
+    , WsCacheState(..)
+    , WsDraftState(..)
+    , WsEditorState(..)
+    , WsListState(..)
+    , WsSyncState(..)
+    , WsToolsState(..)
     , WorkspaceState(..)
     , authModeUserId
     , defaultDiffLineLimit
@@ -713,7 +719,7 @@ isDraftDirty doc currentDraft
 
 -- | 現在選択中の文書に未保存変更があるかどうかを増分管理キャッシュから O(1) で返す。
 isCurrentDocumentDirty :: ClientState -> Bool
-isCurrentDocumentDirty = withWorkspaceOr False $ \ ws -> case ws.activeEditor of
+isCurrentDocumentDirty = withWorkspaceOr False $ \ ws -> case ws.editor.activeEditor of
     Nothing -> False
     Just ed -> ed.hasPendingEditorBody || ed.bodyDirty || ed.metaDirty
 
@@ -854,15 +860,15 @@ insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
 insertCachedDocWithLru cd = modifyWorkspace $ \ ws ->
     let baseProtected :: Set DocumentId
         baseProtected = maybe
-            (Map.keysSet ws.pendingSaves)
-            (\ ed -> Set.insert ed.selectedDoc.id (Map.keysSet ws.pendingSaves))
-            ws.activeEditor
+            (Map.keysSet ws.sync.pendingSaves)
+            (\ ed -> Set.insert ed.selectedDoc.id (Map.keysSet ws.sync.pendingSaves))
+            ws.editor.activeEditor
 
         protected :: Set DocumentId
         protected = maybe
             baseProtected
             (\ saveOp -> Set.insert saveOp.docId baseProtected)
-            ws.activeSave
+            ws.editor.activeSave
 
         nextLru :: LruCache DocumentId CachedDocument
         nextLru = lruInsertWithTieBreaker
@@ -870,16 +876,18 @@ insertCachedDocWithLru cd = modifyWorkspace $ \ ws ->
             (\ did item -> (item.cachedAt, did))
             cd.document.id
             cd
-            ws.cachedDocLru
+            ws.cache.cachedDocLru
     in  ws
+        { cache = ws.cache
             { cachedDocLru       = nextLru
-            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) ws.cachedDocSummaries
+            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) ws.cache.cachedDocSummaries
             }
+        }
 
 -- | メモリ上本文キャッシュにヒットした文書の LRU アクセス順位を最新へ更新する。
 touchCachedDoc :: DocumentId -> ClientState -> ClientState
 touchCachedDoc docId = modifyWorkspace $ \ ws -> ws
-    { cachedDocLru = lruTouch docId ws.cachedDocLru
+    { cache = ws.cache { cachedDocLru = lruTouch docId ws.cache.cachedDocLru }
     }
 
 -- | 軽量メタデータキャッシュとメモリ上本文キャッシュを統合し、現在のフィルタ・ソート順でオフライン一覧を構築する。
@@ -887,16 +895,16 @@ touchCachedDoc docId = modifyWorkspace $ \ ws -> ws
 filterOfflineSummariesForState :: UserId -> ClientState -> [DocumentSummary]
 filterOfflineSummariesForState uid = withWorkspaceOr [] $ \ ws ->
     let offlineFlt :: OfflineDocumentFilter
-        offlineFlt = filterStateToOfflineFilter ws.filterState
+        offlineFlt = filterStateToOfflineFilter ws.list.filterState
 
         bodyMatched :: [DocumentSummary]
         bodyMatched = filterCachedDocumentsByFilter
             uid
             offlineFlt
-            (lruElems ws.cachedDocLru)
+            (lruElems ws.cache.cachedDocLru)
 
         summaryOnly :: [CachedDocumentSummary]
-        summaryOnly = Map.elems (Map.difference ws.cachedDocSummaries ws.cachedDocLru.entries)
+        summaryOnly = Map.elems (Map.difference ws.cache.cachedDocSummaries ws.cache.cachedDocLru.entries)
 
         metaMatched :: [DocumentSummary]
         metaMatched = filterCachedSummariesByFilter
@@ -906,12 +914,12 @@ filterOfflineSummariesForState uid = withWorkspaceOr [] $ \ ws ->
 
         combined :: Map DocumentId DocumentSummary
         combined = Map.fromList [ (s.id, s) | s <- metaMatched <> bodyMatched ]
-    in  sortDocumentSummaries ws.filterState.sortOrder (Map.elems combined)
+    in  sortDocumentSummaries ws.list.filterState.sortOrder (Map.elems combined)
 
 -- | メモリ上キャッシュ済み文書群から現在の検索クエリに対するスニペット・一致件数マップを算出する。
 computeOfflineSearchMatchesForState :: UserId -> ClientState -> Map DocumentId SearchMatchInfo
 computeOfflineSearchMatchesForState uid = withWorkspaceOr Map.empty $ \ ws ->
-    computeOfflineSearchMatches uid (filterStateToOfflineFilter ws.filterState) (lruElems ws.cachedDocLru)
+    computeOfflineSearchMatches uid (filterStateToOfflineFilter ws.list.filterState) (lruElems ws.cache.cachedDocLru)
 
 -- | 所有者一致の未同期保存キューエントリを検索する。
 findOwnedPendingSave :: UserId -> DocumentId -> Map DocumentId PendingSyncSave -> Maybe PendingSyncSave
@@ -1166,14 +1174,14 @@ collectActiveLinkSummaryMap state = case state.session of
             fromQuick :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromQuick = Map.fromList
                 [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
-                | sm <- ws.quickPalette.quickSwitcherDocs
+                | sm <- ws.tools.quickPalette.quickSwitcherDocs
                 , not (isSummaryTrashed sm)
                 ]
 
             fromCached :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromCached = Map.fromList
                 [ (cs.summary.id, (toText cs.summary.title, cs.summary.folder, cs.summary.updatedAt))
-                | cs <- Map.elems ws.cachedDocSummaries
+                | cs <- Map.elems ws.cache.cachedDocSummaries
                 , cs.ownerId == uid
                 , not (isSummaryTrashed cs.summary)
                 ]
@@ -1181,12 +1189,12 @@ collectActiveLinkSummaryMap state = case state.session of
             fromList :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromList = Map.fromList
                 [ (sm.id, (toText sm.title, sm.folder, sm.updatedAt))
-                | sm <- ws.documentSummaries
+                | sm <- ws.list.documentSummaries
                 , not (isSummaryTrashed sm)
                 ]
 
             fromSelected :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
-            fromSelected = case ws.activeEditor of
+            fromSelected = case ws.editor.activeEditor of
                 Just ed | not (isTrashed ed.selectedDoc) ->
                     Map.singleton ed.selectedDoc.id (toText ed.selectedDoc.title, ed.selectedDoc.folder, ed.selectedDoc.updatedAt)
                 _ -> Map.empty
@@ -1194,7 +1202,7 @@ collectActiveLinkSummaryMap state = case state.session of
             fromPending :: Map DocumentId (Text, Maybe FolderPath, UTCTime)
             fromPending = Map.fromList
                 [ (ps.docId, (toText ps.title, ps.folder, ps.queuedAt))
-                | ps <- Map.elems ws.pendingSaves
+                | ps <- Map.elems ws.sync.pendingSaves
                 , ps.ownerId == uid
                 ]
         in  Map.unions [fromPending, fromSelected, fromList, fromCached, fromQuick]
@@ -1251,12 +1259,12 @@ computeOfflineBacklinksForState targetDoc state = case state.session of
             cachedOwned :: [Document]
             cachedOwned =
                 [ cd.document
-                | cd <- lruElems ws.cachedDocLru
+                | cd <- lruElems ws.cache.cachedDocLru
                 , cd.ownerId == uid
                 ]
 
             mergedDocs :: [Document]
-            mergedDocs = applyPendingSavesToBulkDocs uid ws.pendingSaves cachedOwned
+            mergedDocs = applyPendingSavesToBulkDocs uid ws.sync.pendingSaves cachedOwned
         in  computeOfflineBacklinks targetDoc.id targetDoc.title mergedDocs
     _ -> mkBacklinksResponse [] False
 
@@ -1270,23 +1278,23 @@ collectDraftCenterStoredDrafts state = case state.session of
             uid = authModeUserId mode
 
             mSelectedId :: Maybe DocumentId
-            mSelectedId = fmap (\ ed -> ed.selectedDoc.id) ws.activeEditor
+            mSelectedId = fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor
 
             baseMap :: Map DocumentId StoredDraft
             baseMap =
                 let withLive :: Map DocumentId StoredDraft
-                    withLive = case ws.activeEditor of
+                    withLive = case ws.editor.activeEditor of
                         Just ed | not (isTrashed ed.selectedDoc) && (ed.hasPendingEditorBody || ed.bodyDirty || ed.metaDirty) ->
                             let doc :: Document
                                 doc = ed.selectedDoc
 
                                 liveDraft :: StoredDraft
-                                liveDraft = case Map.lookup doc.id ws.storedDrafts of
+                                liveDraft = case Map.lookup doc.id ws.drafts.storedDrafts of
                                     Just prev -> toStoredDraft uid doc ed.draft prev.savedAt
                                     Nothing   -> toStoredDraft uid doc ed.draft doc.updatedAt
-                            in  Map.insert doc.id liveDraft ws.storedDrafts
-                        _ -> ws.storedDrafts
-                in  Map.difference withLive ws.orphanedDrafts
+                            in  Map.insert doc.id liveDraft ws.drafts.storedDrafts
+                        _ -> ws.drafts.storedDrafts
+                in  Map.difference withLive ws.drafts.orphanedDrafts
 
             ordered :: [(DocumentId, StoredDraft)]
             ordered = sortOn (\ (did, sd) -> (Down sd.savedAt, toText did)) (Map.toList baseMap)
@@ -1302,9 +1310,9 @@ countDraftCenterItems state = withWorkspaceOr 0 countWs state
     countWs :: WorkspaceState -> Int
     countWs ws =
         length (collectDraftCenterStoredDrafts state)
-            + Map.size ws.orphanedDrafts
-            + Map.size ws.pendingSaves
-            + Map.size ws.syncConflicts
+            + Map.size ws.drafts.orphanedDrafts
+            + Map.size ws.sync.pendingSaves
+            + Map.size ws.sync.syncConflicts
 
 -- | 3-way マージセッションの現在の選択状態からマージ結果全文と未解決競合件数を生成する (M68 Phase 2)。
 -- 未解決の競合ブロックが残っている場合は、事前差分確認用に競合マーカーで仮展開する。

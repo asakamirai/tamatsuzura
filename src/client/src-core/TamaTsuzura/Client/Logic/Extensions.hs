@@ -47,6 +47,8 @@ import           TamaTsuzura.Client.State
     , EditorDraft(..)
     , ExtensionRuntimeState(..)
     , NoticePersistence(..)
+    , WsEditorState(..)
+    , WsToolsState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , activeEditorStatsOrEmpty
@@ -173,7 +175,7 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
 
                 cmdParams :: Map Text Text
                 cmdParams = fromMaybe
-                    (maybe Map.empty (\ ws -> Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.extRuntime.extensionParams) (workspaceMaybe state))
+                    (maybe Map.empty (\ ws -> Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.tools.extRuntime.extensionParams) (workspaceMaybe state))
                     mOverrideParams
 
                 isDiagCmd :: Bool
@@ -280,14 +282,14 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
 runSaveHooksBeforeSave :: [Extension] -> ClientState -> (ClientState, Int)
 runSaveHooksBeforeSave exts initState = case workspaceMaybe initState of
     Nothing     -> (initState, 0)
-    Just initWs -> foldl' stepHook (initState, 0) initWs.extRuntime.saveHookCommands
+    Just initWs -> foldl' stepHook (initState, 0) initWs.tools.extRuntime.saveHookCommands
   where
     stepHook :: (ClientState, Int) -> (ExtensionId, CommandId) -> (ClientState, Int)
     stepHook (st, !changedCount) (extId, cmdId) = case workspaceMaybe st of
         Nothing -> (st, changedCount)
         Just ws
-            | not (Set.member extId ws.extRuntime.enabledExtensions) -> (st, changedCount)
-            | otherwise -> case ws.activeEditor of
+            | not (Set.member extId ws.tools.extRuntime.enabledExtensions) -> (st, changedCount)
+            | otherwise -> case ws.editor.activeEditor of
                 Nothing -> (st, changedCount)
                 Just ed -> case find (\ ext -> ext.metadata.extensionId == extId) exts of
                     Nothing -> (st, changedCount)
@@ -302,7 +304,7 @@ runSaveHooksBeforeSave exts initState = case workspaceMaybe initState of
                                         { body      = ed.draft.body
                                         , format    = ed.draft.format
                                         , selection = Nothing
-                                        , params    = Map.findWithDefault Map.empty (extId, cmdId) ws.extRuntime.extensionParams
+                                        , params    = Map.findWithDefault Map.empty (extId, cmdId) ws.tools.extRuntime.extensionParams
                                         , docMeta   = Just (buildExtensionDocumentMeta ed.draft)
                                         , locale    = resolveStateLocale st
                                         }
@@ -423,7 +425,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepPar
                 , errDetail = Just msgs.errExtensionNotEnabled
                 }
         Just ws
-            | not (Set.member targetExtId ws.extRuntime.enabledExtensions) ->
+            | not (Set.member targetExtId ws.tools.extRuntime.enabledExtensions) ->
                 MacroReplayExtResult
                     { replayId  = rid
                     , ok        = False
@@ -442,7 +444,7 @@ runExtensionCommandForMacroReplay msgs exts rid targetExtId targetCmdId mStepPar
                         }
                 Just ext ->
                     let baseParams :: Map Text Text
-                        baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.extRuntime.extensionParams
+                        baseParams = Map.findWithDefault Map.empty (targetExtId, targetCmdId) ws.tools.extRuntime.extensionParams
                         effectiveParams :: Map Text Text
                         effectiveParams = fromMaybe baseParams mStepParams
                         curDraft :: EditorDraft
