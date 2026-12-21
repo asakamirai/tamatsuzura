@@ -1768,3 +1768,36 @@
     - 残存する巨大関数（`viewListFilters`, `viewShortcutsHelpModal`, `viewRevisionHistoryPanel`, `updateClientCore`/`updateClient`, `extractNetProseLines` 等）を適正粒度へ分割し、`normalizeViewMode` 等の死蔵／no-op 互換ラッパと不要な `<> [x]` 結合を撤去する（`RF-XCT-02`）。
     - `scripts/check.sh`・実 CGI 検証・Live API テスト・全 Playwright E2E・`deliverable-review` を通過し、旧ルートエイリアス撤去トラッキングを [backlog.md](./backlog.md) へ記録、全関連ドキュメント（`docs/api/openapi.yaml`・`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/architecture.md`・`docs/project/features.md`・`docs/project/history/M80.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を同期更新して完了アーカイブする。
 - **完了条件**: 対象 4 項目すべてが実装され、新 API 契約＋過渡期エイリアス回帰・カンマ含有タグ検索・カーソルページネーション・横断命名／関数粒度統一・死蔵コード撤去が `scripts/check.sh`・OpenAPI 自動契約テスト・Live API・Playwright E2E・`deliverable-review` を全件パスすること。
+
+---
+
+## M81: Android PWA アプリ切替時の UX 改善観点の洗い出し
+- **目的**: Android 端末上の PWA スタンドアロン運用において、他アプリへの切替・バックグラウンド遷移に伴う OS メモリ回収（LMK / Chromium タブ破棄）やプロセス再起動にまつわる UX 課題を構造化し、既知の 2 観点（「文書デフォルトオープン時のさらなる起動高速化」「使用中メモリ使用量の節約」）に加えて、それ以外の有効な改善観点をバイアスなく網羅的に洗い出して文書化する。
+- **前提・制約**:
+  - 技術的実装難易度や現行制約による早計な枝刈りを避け、まず「Android PWA で他アプリと行き来する執筆者の体験」を軸に全フェーズ（バックグラウンド離脱前・バックグラウンド滞在中・破棄後の復帰開始〜描画〜編集再開・非破棄凍結復帰・状態連続性）を網羅する。
+  - M73（文書ダイレクト起動高速化・SWR・PWA 限定最終閲覧復元）および M75〜M80（全体リファクタリング）完了後の最新実装を前提とし、既に実装済みの領域と未着手・残存ギャップを正確に区別する。
+  - 各観点の実現可能性・具体的手法・メリット／デメリットの詳細技術評価および採否決定は後続の M82 で実施する（M81 は観点の網羅的抽出・分類・課題構造化までを責務とする）。
+- **作業項目**:
+  - Android Chrome（WebAPK / Chrome PWA）のアプリ切替・バックグラウンド凍結（Page Lifecycle `hidden` / `freeze` / `resume` / `discard`）・LMK プロセス破棄の挙動整理、および現行 TamaTsuzura クライアント実装（起動フロー・メモリ保持・状態永続化・UI 復元）の現状棚卸し。
+  - 既知の 2 観点（文書ダイレクト起動のさらなる高速化、使用中メモリ使用量の節約）の細分化と、それ以外の UX 改善観点（復帰までの体感待ち時間・視覚的連続性、編集コンテキスト・操作状態の完全復元、バックグラウンド遷移時のメモリ退避・データ保護、再認証・同期・通知ノイズ軽減、PWA 起動インフラ・OS 連携等）の網羅的洗い出し。
+  - 成果物 `docs/project/android-pwa-switching/README.md` および `docs/project/android-pwa-switching/perspectives.md` の作成、`deliverable-review` による網羅性・整合性レビューと指摘反映、および完了アーカイブ（`docs/project/history/M81.md`・`docs/project/history/README.md`・`docs/PROJECT.md` 同期）。
+- **完了条件**: `docs/project/android-pwa-switching/perspectives.md` に Android PWA アプリ切替にまつわる現状分析と網羅的な UX 改善観点一覧（ID・カテゴリ・対象フェーズ・ユーザー痛点・現行実装とのギャップ）が整備され、`deliverable-review` を通過して完了アーカイブされていること。
+
+---
+
+## M82: Android PWA アプリ切替 UX 改善の技術評価・採否決定および実装マイルストーン起票
+- **目的**: M81 で洗い出した全 UX 改善観点について、現行 TamaTsuzura（GHC Wasm + Miso + CodeMirror 6 + IndexedDB + Service Worker + CGI/Warp）および Android Chrome PWA の仕様・実測データに基づき実現可能性・具体的手法・メリット・デメリット・期待効果・リスクを詳細に調査・比較評価し、ユーザーとの合意のうえで実行する改善を選択して後続の実装マイルストーン（M83〜）を起票する。
+- **前提・制約**:
+  - 推測に頼らず、現行コードベース（Wasm バイナリサイズ・ビルド設定・RTS メモリ・JS/CSS バンドル・起動ウォーターフォール・メモリ常駐オブジェクト・ライフサイクル処理）の調査・実測ベースラインと Android Chrome / Web 標準仕様の根拠に基づいて評価する。
+  - CGI 最優先・厳格 CSP / Trusted Types・オフライン同期のデータ保護境界（M33）・PC 2 ペイン／通常ブラウザ複数タブ非干渉（M73）といった [REQUIREMENTS.md](../REQUIREMENTS.md) の根幹要件とのトレードオフを明示する。
+  - 採否決定（Phase 2）は必ずユーザーと合意のうえ確定し、見送り・先送りとした観点も判断理由と再検討トリガを含めてドキュメント（および必要に応じて [backlog.md](./backlog.md)）へ永続化する。
+- **作業項目**:
+  - **Phase 1（技術調査・ベースライン計測・評価カタログ作成・客観レビュー）**:
+    - 現行クライアントの起動クリティカルパス内訳（HTML/JS/CSS/Wasm ロード・Wasm コンパイル／初期化・GHC RTS ヒープ・Miso 初回描画・CodeMirror 6 マウント・IDB/API 待機）およびメモリ使用内訳（Wasm リニアメモリ・GHC RTS ヒープ・JS/CodeMirror ヒープ・DOM・キャッシュ構造）の実態調査・ベースライン計測を実施する。
+    - M81 の全観点について、実現可能性（可／条件付き可／不可・制約大）、具体的な実装手法案、期待効果、メリット、デメリット（複雑性・保守性・互換性・トレードオフ）、実装規模目安、依存関係を整理した `docs/project/android-pwa-switching/evaluation.md` および推奨採用セット・マイルストーン分割案（M83〜案）を作成する。
+    - `deliverable-review`（独立コンテキスト読み取り専用サブエージェント）で技術的妥当性・根拠の正確性・見落としの有無を検証し、指摘事項を反映する。
+  - **Phase 2（ユーザーとの採否決定・実装マイルストーン M83〜 起票・完了アーカイブ）**:
+    - `perspectives.md`・`evaluation.md` と推奨採用案・マイルストーン分割案をユーザーへ提示し、対話を通じて実行対象・見送り対象を決定する。
+    - 採否結果と判断理由を `docs/project/android-pwa-switching/evaluation.md`（および `README.md`）へ確定記録し、先送り・再検討対象を [backlog.md](./backlog.md) へ反映する。
+    - 採用項目について `add-milestone` スキルで実装マイルストーン（M83〜）を `docs/project/milestones.md`・[PROJECT.md](../PROJECT.md) へ起票し、`deliverable-review` による整合性検証を経て M82 を完了アーカイブ（`docs/project/history/M82.md`・`docs/project/history/README.md`）する。
+- **完了条件**: `docs/project/android-pwa-switching/evaluation.md` に M81 全観点の実現可能性・手法・メリット・デメリット・根拠・採否判断理由が網羅され、ユーザー合意のもとで実装マイルストーン（M83〜）が起票され、関連ドキュメントの整合性確認および `deliverable-review` を通過して M82 が完了アーカイブされていること。
