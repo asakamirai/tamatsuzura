@@ -70,10 +70,14 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import           TamaTsuzura.Client.EditorBridge    (sanitizeReadingSpeedCpm)
 import           TamaTsuzura.Client.Ffi
-    ( CacheRebuildOutcome(..)
+    ( BootTimingDiagnostics(..)
+    , CacheRebuildOutcome(..)
     , ClientBuildInfo(..)
+    , RuntimeDiagnostics(..)
     , ServiceWorkerStatus(..)
     , SwUpdateOutcome(..)
+    , formatDiagnosticsBytes
+    , formatDiagnosticsMs
     )
 import           TamaTsuzura.Client.I18n
     ( AccountStorageUiMessages(..)
@@ -1762,6 +1766,53 @@ viewAboutTabContent msgs state =
                             ("tt-version-rebuild-outcome tt-version-sw-outcome-error", vui.versionRebuildOutcomeFailedPrefix <> detail, "alert")
                     (cls, msgTxt, roleAttr) = outcomeStyle
                 in  H.p_ [ HP.class_ (ms cls), HP.role_ (ms roleAttr) ] [ text (ms msgTxt) ]
+
+        rtDiag :: RuntimeDiagnostics
+        rtDiag = vi.runtimeDiagnostics
+
+        rtBoot :: BootTimingDiagnostics
+        rtBoot = rtDiag.bootPhases
+
+        wasmStreamingLabel :: Maybe Text
+        wasmStreamingLabel = case rtBoot.wasmDirectResponse of
+            Just True  -> Just vui.versionValueDirectStream
+            Just False -> Just vui.versionValueFallbackStream
+            Nothing    -> Nothing
+
+        jsHeapDisplay :: Maybe Text
+        jsHeapDisplay = case (rtDiag.jsHeapUsedBytes, rtDiag.jsHeapTotalBytes) of
+            (Just usedB, Just totalB) ->
+                Just (formatDiagnosticsBytes usedB <> " / " <> formatDiagnosticsBytes totalB)
+            (Just usedB, Nothing) ->
+                Just (formatDiagnosticsBytes usedB)
+            _ -> Nothing
+
+        discardDisplay :: Text
+        discardDisplay =
+            (if rtDiag.wasDiscarded then vui.versionValueYes else vui.versionValueNo)
+                <> vui.versionDiscardCountPrefix
+                <> Txt.pack (show rtDiag.discardCount)
+                <> vui.versionDiscardCountSuffix
+
+        pwaModeDisplay :: Text
+        pwaModeDisplay =
+            if rtDiag.pwaStandalone then vui.versionValueStandalone else vui.versionValueBrowser
+
+        storagePersistedDisplay :: Maybe Text
+        storagePersistedDisplay = case rtDiag.storagePersisted of
+            Just True  -> Just vui.versionValuePersisted
+            Just False -> Just vui.versionValueNotPersisted
+            Nothing    -> Nothing
+
+        runtimeDiagCopyOutcomeView :: View () () ClientState ClientAction
+        runtimeDiagCopyOutcomeView = case vi.runtimeDiagCopyOutcome of
+            Nothing -> emptySlot
+            Just (Right ()) ->
+                H.p_ [ HP.class_ "tt-version-sw-outcome tt-version-sw-outcome-ok", HP.role_ "status" ]
+                    [ text (ms vui.versionDiagCopied) ]
+            Just (Left errTxt) ->
+                H.p_ [ HP.class_ "tt-version-sw-outcome tt-version-sw-outcome-error", HP.role_ "alert" ]
+                    [ text (ms (vui.versionDiagCopyFailedPrefix <> errTxt)) ]
     in  H.div_ [ HP.class_ "tt-version-modal tt-settings-about-tab" ]
             [ H.p_ [ HP.class_ "tt-modal-body tt-version-lead" ] [ text (ms vui.versionModalLead) ]
             , comparisonBanner
@@ -1807,6 +1858,34 @@ viewAboutTabContent msgs state =
                 , cacheRebuildConfirmView
                 , swOutcomeView
                 , cacheRebuildOutcomeView
+                ]
+            , H.section_ [ HP.class_ "tt-version-section tt-version-runtime-diag" ]
+                [ H.details_ [ HP.class_ "tt-version-details" ]
+                    [ H.summary_ [ HP.class_ "tt-version-details-summary" ]
+                        [ text (ms vui.versionSectionRuntimeDiag) ]
+                    , H.dl_ [ HP.class_ "tt-version-dl" ]
+                        [ renderField vui.versionFieldWasmStreaming    wasmStreamingLabel                                 False
+                        , renderField vui.versionFieldWasmCompile      (fmap formatDiagnosticsMs rtBoot.wasmInstantiateMs) False
+                        , renderField vui.versionFieldEditorBridgeLoad (fmap formatDiagnosticsMs rtBoot.editorBridgeLoadMs) False
+                        , renderField vui.versionFieldWasiInit         (fmap formatDiagnosticsMs rtBoot.wasiInitMs)        False
+                        , renderField vui.versionFieldHsStart          (fmap formatDiagnosticsMs rtBoot.hsStartAtMs)       False
+                        , renderField vui.versionFieldFirstEditorReady (fmap formatDiagnosticsMs rtBoot.firstEditorReadyMs) False
+                        , renderField vui.versionFieldWasmMemory       (fmap formatDiagnosticsBytes rtDiag.wasmLinearMemoryBytes) False
+                        , renderField vui.versionFieldJsHeap           jsHeapDisplay                             False
+                        , renderField vui.versionFieldPageDiscard      (Just discardDisplay)                     False
+                        , renderField vui.versionFieldPwaMode          (Just pwaModeDisplay)                     False
+                        , renderField vui.versionFieldStoragePersist   storagePersistedDisplay                   False
+                        ]
+                    , H.div_ [ HP.class_ "tt-version-diag-actions" ]
+                        [ H.button_
+                            [ HP.type_ "button"
+                            , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-version-diag-copy-btn"
+                            , HE.onClick (VersionInfoAct CopyRuntimeDiagnostics)
+                            ]
+                            [ text (ms vui.versionActionCopyDiag) ]
+                        ]
+                    , runtimeDiagCopyOutcomeView
+                    ]
                 ]
             , H.div_ [ HP.class_ "tt-modal-actions tt-version-footer-actions" ]
                 [ H.button_

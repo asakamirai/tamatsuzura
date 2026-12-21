@@ -1,7 +1,239 @@
-// Build metadata diagnostics, Service Worker status/update check, and scoped App Shell cache rebuild.
+// Build metadata diagnostics, Service Worker status/update check, scoped App Shell cache rebuild,
+// and lightweight Android PWA runtime performance / memory / discard telemetry (M83 P-PWA-05).
 
+import { wasPageDiscarded } from "./browser-env.js";
 import { SHELL_CACHE_PREFIX } from "./constants.js";
 import { getBridge, getConfigValue } from "./namespace.js";
+import { isPwaStandaloneMode } from "./pwa-restore.js";
+
+const SESSION_DISCARD_COUNT_PREFIX = "tamatsuzura_discard_count_v1::";
+const MAX_SAFE_INT32_DISCARD_COUNT = 0x7fffffff;
+
+function roundMetricMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.round(value * 10) / 10;
+}
+
+function toNonNegativeIntOrNull(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.round(value);
+}
+
+function getSessionStorageSafe(env) {
+  if (env && env.sessionStorage !== undefined) {
+    return env.sessionStorage;
+  }
+  try {
+    return typeof sessionStorage !== "undefined" ? sessionStorage : null;
+  } catch (_err) {
+    // Restricted WebViews / sandboxed frames can throw SecurityError merely reading sessionStorage
+    return null;
+  }
+}
+
+function nowPerfMs(perfObj = typeof performance !== "undefined" ? performance : null) {
+  try {
+    if (perfObj && typeof perfObj.now === "function") {
+      return perfObj.now();
+    }
+  } catch (_err) {
+    // Ignore restricted timer environments
+  }
+  return null;
+}
+
+function createEmptyRuntimeState() {
+  return {
+    marks: Object.create(null),
+    flags: Object.create(null),
+    wasmMemory: null,
+    discardTrackedKey: null,
+    discardCount: 0,
+  };
+}
+
+let runtimeDiagState = createEmptyRuntimeState();
+
+function resetRuntimeDiagnosticsForTest() {
+  runtimeDiagState = createEmptyRuntimeState();
+}
+
+function recordBootMark(name, valueMs = undefined) {
+  if (typeof name !== "string" || name.length === 0) {
+    return null;
+  }
+  const raw = valueMs !== undefined ? valueMs : nowPerfMs();
+  const rounded = roundMetricMs(raw);
+  if (rounded !== null) {
+    runtimeDiagState.marks[name] = rounded;
+  }
+  return rounded;
+}
+
+function recordBootMarkOnce(name, valueMs = undefined) {
+  if (typeof name !== "string" || name.length === 0) {
+    return null;
+  }
+  if (runtimeDiagState.marks[name] !== undefined) {
+    return runtimeDiagState.marks[name];
+  }
+  return recordBootMark(name, valueMs);
+}
+
+function setBootFlag(name, value) {
+  if (typeof name !== "string" || name.length === 0) {
+    return;
+  }
+  runtimeDiagState.flags[name] = value;
+}
+
+function setWasmMemory(memory) {
+  runtimeDiagState.wasmMemory = memory || null;
+}
+
+function recordFirstEditorReady(valueMs = undefined) {
+  return recordBootMarkOnce("firstEditorReady", valueMs);
+}
+
+function readDiscardCounterKey(basePath) {
+  return `${SESSION_DISCARD_COUNT_PREFIX}${normalizeAppBasePathname(basePath)}`;
+}
+
+function initDiscardTracking(env = {}) {
+  const doc = env.doc !== undefined ? env.doc : typeof document !== "undefined" ? document : null;
+  const storage = getSessionStorageSafe(env);
+  const derivedAppBase =
+    env.derivedAppBase !== undefined
+      ? env.derivedAppBase
+      : getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") || "/";
+  const key = readDiscardCounterKey(derivedAppBase);
+
+  let storedCount = 0;
+  if (storage && typeof storage.getItem === "function") {
+    try {
+      const parsed = Number.parseInt(storage.getItem(key) || "0", 10);
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        storedCount = Math.min(parsed, MAX_SAFE_INT32_DISCARD_COUNT);
+      }
+    } catch (_err) {
+      storedCount = 0;
+    }
+  }
+
+  const discarded = wasPageDiscarded(doc);
+  if (runtimeDiagState.discardTrackedKey !== key) {
+    runtimeDiagState.discardTrackedKey = key;
+    if (discarded) {
+      storedCount = Math.min(storedCount + 1, MAX_SAFE_INT32_DISCARD_COUNT);
+      if (storage && typeof storage.setItem === "function") {
+        try {
+          storage.setItem(key, String(storedCount));
+        } catch (_err) {
+          // Ignore storage quota or private-browsing write failures
+        }
+      }
+    }
+    runtimeDiagState.discardCount = storedCount;
+  } else if (storedCount > runtimeDiagState.discardCount) {
+    runtimeDiagState.discardCount = storedCount;
+  }
+  return { wasDiscarded: discarded, discardCount: runtimeDiagState.discardCount };
+}
+
+function computeDeltaMs(marks, startKey, endKey) {
+  const start = marks[startKey];
+  const end = marks[endKey];
+  if (typeof start !== "number" || typeof end !== "number" || end < start) {
+    return null;
+  }
+  return roundMetricMs(end - start);
+}
+
+async function readStoragePersistedSafe(nav) {
+  try {
+    if (nav && nav.storage && typeof nav.storage.persisted === "function") {
+      const persisted = await nav.storage.persisted();
+      return Boolean(persisted);
+    }
+  } catch (_err) {
+    // Ignore restricted storage API errors
+  }
+  return null;
+}
+
+async function readRuntimeDiagnosticsObject(env = {}) {
+  const doc = env.doc !== undefined ? env.doc : typeof document !== "undefined" ? document : null;
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const win = env.win !== undefined ? env.win : typeof window !== "undefined" ? window : null;
+  const perfObj =
+    env.performance !== undefined
+      ? env.performance
+      : typeof performance !== "undefined"
+        ? performance
+        : null;
+  const wasmMem = env.wasmMemory !== undefined ? env.wasmMemory : runtimeDiagState.wasmMemory;
+  const marks = env.marks !== undefined ? env.marks : runtimeDiagState.marks;
+  const flags = env.flags !== undefined ? env.flags : runtimeDiagState.flags;
+
+  const discardInfo = initDiscardTracking({
+    doc,
+    sessionStorage: env.sessionStorage,
+    derivedAppBase: env.derivedAppBase,
+  });
+
+  let wasmLinearMemoryBytes = null;
+  try {
+    if (wasmMem && wasmMem.buffer && typeof wasmMem.buffer.byteLength === "number") {
+      wasmLinearMemoryBytes = toNonNegativeIntOrNull(wasmMem.buffer.byteLength);
+    }
+  } catch (_err) {
+    wasmLinearMemoryBytes = null;
+  }
+
+  let jsHeapUsedBytes = null;
+  let jsHeapTotalBytes = null;
+  let jsHeapLimitBytes = null;
+  try {
+    const pm = perfObj && perfObj.memory ? perfObj.memory : null;
+    if (pm) {
+      jsHeapUsedBytes = toNonNegativeIntOrNull(pm.usedJSHeapSize);
+      jsHeapTotalBytes = toNonNegativeIntOrNull(pm.totalJSHeapSize);
+      jsHeapLimitBytes = toNonNegativeIntOrNull(pm.jsHeapSizeLimit);
+    }
+  } catch (_err) {
+    jsHeapUsedBytes = null;
+    jsHeapTotalBytes = null;
+    jsHeapLimitBytes = null;
+  }
+
+  const pwaStandalone =
+    env.pwaStandalone !== undefined ? Boolean(env.pwaStandalone) : isPwaStandaloneMode(win, nav);
+  const storagePersisted = await readStoragePersistedSafe(nav);
+
+  return {
+    wasmLinearMemoryBytes,
+    jsHeapUsedBytes,
+    jsHeapTotalBytes,
+    jsHeapLimitBytes,
+    wasDiscarded: discardInfo.wasDiscarded,
+    discardCount: discardInfo.discardCount,
+    pwaStandalone,
+    storagePersisted,
+    bootPhases: {
+      wasmInstantiateMs: computeDeltaMs(marks, "wasmInstStart", "wasmInstEnd"),
+      editorBridgeLoadMs: computeDeltaMs(marks, "editorBridgeStart", "editorBridgeEnd"),
+      wasiInitMs: computeDeltaMs(marks, "wasiInitStart", "wasiInitEnd"),
+      hsStartAtMs: roundMetricMs(marks.hsStart),
+      firstEditorReadyMs: roundMetricMs(marks.firstEditorReady),
+      wasmDirectResponse:
+        typeof flags.wasmDirectResponse === "boolean" ? flags.wasmDirectResponse : null,
+    },
+  };
+}
 
 function readMetaContent(doc, name) {
   if (!doc || typeof doc.querySelector !== "function") {
@@ -441,6 +673,28 @@ async function rebuildAppCacheAndReloadObject(env = {}) {
 }
 
 class TamaTsuzuraDiagnosticsBridge {
+  initDiscardTracking(derivedAppBase) {
+    return initDiscardTracking(
+      derivedAppBase !== undefined ? { derivedAppBase } : {}
+    );
+  }
+
+  recordBootMark(name, valueMs) {
+    return recordBootMark(name, valueMs);
+  }
+
+  setBootFlag(name, value) {
+    setBootFlag(name, value);
+  }
+
+  setWasmMemory(memory) {
+    setWasmMemory(memory);
+  }
+
+  recordFirstEditorReady(valueMs) {
+    return recordFirstEditorReady(valueMs);
+  }
+
   readClientBuildInfoJson() {
     try {
       return JSON.stringify(readClientBuildInfoObject());
@@ -453,6 +707,15 @@ class TamaTsuzuraDiagnosticsBridge {
     try {
       const status = await readServiceWorkerStatusObject();
       return JSON.stringify(status);
+    } catch (_err) {
+      return "{}";
+    }
+  }
+
+  async readRuntimeDiagnosticsJson() {
+    try {
+      const diag = await readRuntimeDiagnosticsObject();
+      return JSON.stringify(diag);
     } catch (_err) {
       return "{}";
     }
@@ -485,8 +748,15 @@ export {
   checkServiceWorkerUpdateObject,
   clearAppShellCacheAndServiceWorkers,
   flushPendingDraftsBestEffort,
+  initDiscardTracking,
   isOwnedShellCacheName,
   readClientBuildInfoObject,
+  readRuntimeDiagnosticsObject,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
+  recordBootMark,
+  recordFirstEditorReady,
+  resetRuntimeDiagnosticsForTest,
+  setBootFlag,
+  setWasmMemory,
 };

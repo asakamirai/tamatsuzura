@@ -359,8 +359,12 @@ data VersionInfoAction
       -- ^ 「バージョン情報」モーダルを閉じる
     | RefreshVersionInfo
       -- ^ 「バージョン情報」モーダル内でクライアント・SW・サーバ情報を再取得する
-    | VersionDiagnosticsLoaded !(ReqSeq VersionFetchTag) !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus
-      -- ^ クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
+    | VersionDiagnosticsLoaded !(ReqSeq VersionFetchTag) !Ffi.ClientBuildInfo !Ffi.ServiceWorkerStatus !Ffi.RuntimeDiagnostics
+      -- ^ クライアントメタデータ・Service Worker 稼働状態および実行時診断の取得完了 (取得世代, ビルド情報, SW 状態, 実行時診断)
+    | CopyRuntimeDiagnostics
+      -- ^ アプリ情報タブのパフォーマンス・メモリ診断テキストをクリップボードへコピーする (M83 P-PWA-05)
+    | RuntimeDiagnosticsCopied !(ReqSeq VersionFetchTag) !(Either Text ())
+      -- ^ 診断テキストコピーの完了通知 (取得世代, 成否)
     | ServerVersionLoadedResult !SessionSeq !(ReqSeq VersionFetchTag) !(Either ApiClientError SystemVersionInfo)
       -- ^ @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
     | TriggerSwUpdateCheck

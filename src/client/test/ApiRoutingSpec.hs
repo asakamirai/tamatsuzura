@@ -233,11 +233,13 @@ import           TamaTsuzura.Client.EditorBridge
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
-    ( CacheRebuildOutcome(..)
+    ( BootTimingDiagnostics(..)
+    , CacheRebuildOutcome(..)
     , CacheRebuildResult(..)
     , ClientBuildInfo(..)
     , FfiError(..)
     , RawFetchResult(..)
+    , RuntimeDiagnostics(..)
     , ServiceWorkerStatus(..)
     , SwUpdateCheckResult(..)
     , SwUpdateOutcome(..)
@@ -247,11 +249,15 @@ import           TamaTsuzura.Client.Ffi
     , decodeFfiEnvelope
     , decodeFfiEnvelopeWithLegacy
     , decodeFfiUnit
+    , decodeRuntimeDiagnosticsJson
     , decodeServiceWorkerStatusJson
     , decodeSwUpdateCheckResultJson
+    , emptyBootTimingDiagnostics
     , emptyClientBuildInfo
+    , emptyRuntimeDiagnostics
     , emptyServiceWorkerStatus
     , encodeFetchMetaJson
+    , formatRuntimeDiagnosticsReport
     )
 import           TamaTsuzura.Client.FileTransfer      (FilePickResult(..), FileTransferClient(..))
 import           TamaTsuzura.Client.Ids               (mkJsHandle)
@@ -1603,6 +1609,7 @@ spec = do
                     SystemDiagnosticsClient
                         { readClientBuildInfo      = pure sampleBuild
                         , readServiceWorkerStatus  = pure sampleSw
+                        , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateUpToDate, status = sampleSw }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-abc123def456"] }
                         }
@@ -1681,6 +1688,7 @@ spec = do
                     SystemDiagnosticsClient
                         { readClientBuildInfo      = pure cliBuild
                         , readServiceWorkerStatus  = pure swBefore
+                        , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swAfter }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-oldcache1234"] }
                         }
@@ -1762,6 +1770,7 @@ spec = do
                     SystemDiagnosticsClient
                         { readClientBuildInfo      = pure emptyClientBuildInfo
                         , readServiceWorkerStatus  = pure swInit
+                        , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swNewer }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildFailed "cache error", unregisteredCount = 0, deletedCaches = [] }
                         }
@@ -1792,7 +1801,7 @@ spec = do
             (sChecking, effCheck) <- runUpdateStep env (VersionInfoAct TriggerSwUpdateCheck) sRefreshed
             sChecked <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sChecking effCheck
             sChecked.device.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
-            (sAfterLateDiag, _) <- runUpdateStep env (VersionInfoAct (VersionDiagnosticsLoaded sChecked.device.versionInfo.fetchSeq emptyClientBuildInfo swInit)) sChecked
+            (sAfterLateDiag, _) <- runUpdateStep env (VersionInfoAct (VersionDiagnosticsLoaded sChecked.device.versionInfo.fetchSeq emptyClientBuildInfo swInit emptyRuntimeDiagnostics)) sChecked
             sAfterLateDiag.device.versionInfo.swStatus.hasWaitingUpdate `shouldBe` True
             foldM_ (\ acc act -> fst <$> runUpdateStep env act acc) sRefreshed effRef
 
@@ -1825,6 +1834,101 @@ spec = do
             let sAuthReset :: ClientState
                 sAuthReset = applyAuthSessionChecked jaMessages sOffModal.device.authSessionSeq (Right authSess) sOffModal
             settingsModalTabMaybe sAuthReset `shouldBe` Nothing
+
+        it "M83 P-PWA-05: decodes 64-bit runtime diagnostics, renders collapsible About diagnostics in JA/EN, and copies report with stale-seq protection" $ do
+            let validJson :: Text
+                validJson =
+                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
+                decoded :: RuntimeDiagnostics
+                decoded = decodeRuntimeDiagnosticsJson validJson
+            decoded.wasmLinearMemoryBytes `shouldBe` Just 18939904
+            decoded.jsHeapLimitBytes `shouldBe` Just 4294705152
+            decoded.wasDiscarded `shouldBe` True
+            decoded.discardCount `shouldBe` 3
+            decoded.pwaStandalone `shouldBe` True
+            decoded.storagePersisted `shouldBe` Just True
+            decoded.bootPhases `shouldBe` BootTimingDiagnostics
+                { wasmInstantiateMs  = Just 322.7
+                , editorBridgeLoadMs = Just 159.4
+                , wasiInitMs         = Just 27.7
+                , hsStartAtMs        = Just 455.2
+                , firstEditorReadyMs = Just 980.4
+                , wasmDirectResponse = Just True
+                }
+
+            -- Negative / malformed fields sanitize safely
+            let sanitized :: RuntimeDiagnostics
+                sanitized = decodeRuntimeDiagnosticsJson
+                    "{\"wasmLinearMemoryBytes\":-10,\"discardCount\":-2,\"bootPhases\":{\"wasmInstantiateMs\":-5.0}}"
+            sanitized.wasmLinearMemoryBytes `shouldBe` Nothing
+            sanitized.discardCount `shouldBe` 0
+            sanitized.bootPhases `shouldBe` emptyBootTimingDiagnostics
+            decodeRuntimeDiagnosticsJson "{bad" `shouldBe` emptyRuntimeDiagnostics
+
+            let sampleBuild :: ClientBuildInfo
+                sampleBuild = emptyClientBuildInfo { commit = Just "m83test", cacheVersion = Just "abc123def456" }
+                sampleSw :: ServiceWorkerStatus
+                sampleSw = emptyServiceWorkerStatus { supported = True, registered = True, hasController = True }
+                reportTxt :: Text
+                reportTxt = formatRuntimeDiagnosticsReport sampleBuild sampleSw decoded
+            reportTxt `shouldSatisfy` Txt.isInfixOf "commit: m83test"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "wasmDirectResponse: true"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "boot.firstEditorReadyMs: 980.4 ms"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "memory.wasmLinear: 18.06 MiB"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "wasDiscarded: true (sessionCount=3)"
+
+            copiedRef <- newIORef ([] :: [Text])
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "no network"))
+            let env :: ClientEnv
+                env =
+                    (withEnvDiagnostics
+                        noopSystemDiagnosticsClient
+                            { readClientBuildInfo     = pure sampleBuild
+                            , readServiceWorkerStatus = pure sampleSw
+                            , readRuntimeDiagnostics  = pure decoded
+                            }
+                        baseEnv
+                    )
+                        { fileTransfer = baseEnv.fileTransfer
+                            { copyText = \ txt -> do
+                                modifyIORef' copiedRef (<> [txt])
+                                pure (Right ())
+                            }
+                        }
+                unauthSt :: ClientState
+                unauthSt = ClientState
+                    { device  = (initialClientState bundledExtensions).device
+                    , session = SessionUnauthenticated emptyAuthFormState Nothing False
+                    }
+
+            (sOpen, effOpen) <- runUpdateStep env (VersionInfoAct OpenVersionInfoModal) unauthSt
+            sLoaded <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sOpen effOpen
+            sLoaded.device.versionInfo.runtimeDiagnostics `shouldBe` decoded
+
+            let jaHtml :: Text
+                jaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoaded (viewClient jaMessages sLoaded)))
+                enHtml :: Text
+                enHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sLoaded (viewClient enMessages sLoaded)))
+            jaHtml `shouldSatisfy` Txt.isInfixOf "tt-version-details"
+            jaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionSectionRuntimeDiag
+            jaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionValueDirectStream
+            jaHtml `shouldSatisfy` Txt.isInfixOf "18.06 MiB"
+            jaHtml `shouldSatisfy` Txt.isInfixOf "980.4 ms"
+            enHtml `shouldSatisfy` Txt.isInfixOf enMessages.versionUi.versionSectionRuntimeDiag
+            enHtml `shouldSatisfy` Txt.isInfixOf enMessages.versionUi.versionValueDirectStream
+
+            (sCopying, effCopy) <- runUpdateStep env (VersionInfoAct CopyRuntimeDiagnostics) sLoaded
+            sCopied <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sCopying effCopy
+            readIORef copiedRef >>= (`shouldBe` [reportTxt])
+            sCopied.device.versionInfo.runtimeDiagCopyOutcome `shouldBe` Just (Right ())
+
+            -- Closing modal clears copy outcome and increments fetchSeq so stale copy results are ignored
+            let staleSeq :: ReqSeq VersionFetchTag
+                staleSeq = sCopied.device.versionInfo.fetchSeq
+            (sClosed, _) <- runUpdateStep env (VersionInfoAct CloseVersionInfoModal) sCopied
+            sClosed.device.versionInfo.runtimeDiagCopyOutcome `shouldBe` Nothing
+            (sAfterStaleCopy, _) <- runUpdateStep env (VersionInfoAct (RuntimeDiagnosticsCopied staleSeq (Left "late err"))) sClosed
+            sAfterStaleCopy.device.versionInfo.runtimeDiagCopyOutcome `shouldBe` Nothing
 
         it "supports M55 Phase 3 cache rebuild confirmation, unsaved-change warning, offline guard, pending-body flush, and result decoding" $ do
             -- Pure JSON decoder coverage

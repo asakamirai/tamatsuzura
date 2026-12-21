@@ -3170,6 +3170,29 @@
 
 ---
 
+### MT-111: 直接 `Response` Wasm ストリーミング・Page Lifecycle 統合・実機パフォーマンス／メモリ／破棄診断（M83 Phase 1）
+
+**目的**: （1）`src/client/web/index.js` が合成 `Response` ラッパや `response.clone()` を介さず実 `Response` を `WebAssembly.instantiateStreaming` へ直接渡して起動できること、（2）設定モーダル「アプリ情報」タブ内の折りたたみ式 **パフォーマンス・メモリ診断**（`.tt-version-details`）で Wasm 読込経路・起動区間 ms・Wasm リニアメモリ・JS ヒープ参考値・ページ破棄復帰回数・PWA スタンドアロン・永続ストレージ状態を確認およびクリップボードコピーできること、（3）Android Chrome（PWA スタンドアロン）でのバックグラウンド破棄復帰（`document.wasDiscarded`）時に破棄復帰状態とセッション内回数が記録されることを確認する。
+
+**手順**:
+1. **直接 `Response` ストリーミングと診断 UI の表示・コピー（PC Chrome / Android Chrome）**:
+   - アプリを起動して任意の文書を開いた後、ヘッダの **設定** → **アプリ情報** タブを開く（未ログイン画面からはフッターの **バージョン情報** リンクから開いた場合も同様に確認する。未ログイン時はエディタ未マウントのため「初回編集可能到達」は `—` 表示となる）。
+   - 下部の折りたたみセクション **パフォーマンス・メモリ診断** をクリック／タップして展開する。
+   - 確認項目:
+     - 「Wasm 読込経路」が **直接 Response ストリーミング**（英語 UI では `Direct Response streaming`）になっていること。
+     - 「Wasm インスタンス化」「エディタ JS 読込」「WASI 初期化」「アプリ開始 (hs_start)」「初回編集可能到達」に数値（`ms`）が表示されること。
+     - 「Wasm リニアメモリ」に `MiB` 単位の現在値が表示され、Chromium 系では「JS ヒープ（参考値）」も `used / total` 形式で表示されること（Firefox / Safari では `—` として破綻なく表示されること）。
+     - **診断情報をコピー** ボタンを押下し、「診断情報をクリップボードへコピーしました。」が表示され、貼り付け先へ `TamaTsuzura Diagnostics` 形式の複数行レポートが出力されること。
+     - **再取得** ボタンを押下して数値が更新され、エラーやレイアウト崩れ（360px 狭幅・ライト／ダーク含む）がないこと。
+2. **Android Chrome（PWA スタンドアロン）での破棄復帰カウント確認**:
+   - Android 実機のホーム画面 PWA（または Chrome DevTools `chrome://discards` で対象タブを `Urgent Discard` してから再アクティブ化）でメモリ破棄復帰を発生させる。
+   - 復帰後に **設定** → **アプリ情報** → **パフォーマンス・メモリ診断** を開く。
+   - 確認項目: 「起動モード」が PWA 時は **PWA スタンドアロン** になり、「メモリ破棄からの復帰」が **はい（セッション内 1 回）**（同一セッションで再度破棄復帰すると 2 回へ増加）と表示されること。
+
+**再実施が必要になる変更**: `src/client/web/{index,browser-bridge,editor-entry}.js`、`src/client/web/bridge/{lifecycle,browser-env,offline-store,diagnostics}.js`、`src/client/web/styles/components/modals.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,State,State/UiHelpers,Action/SubActions,Action/Classify,Update/Display,Update/Core/Monad,Update/Core/WorkspaceSync,View/Settings,I18n/Settings,OfflineSync,OfflineSync/BrowserEnv,OfflineSync/Store}.hs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

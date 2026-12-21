@@ -474,6 +474,7 @@ openOrSwitchSettingsTab env targetTab = do
                 modifyDeviceM $ \ d -> d
                     { versionInfo = d.versionInfo
                         { serverState            = initialServerState
+                        , runtimeDiagCopyOutcome = Nothing
                         , isCheckingSw           = False
                         , swCheckOutcome         = Nothing
                         , confirmingCacheRebuild = False
@@ -482,7 +483,12 @@ openOrSwitchSettingsTab env targetTab = do
                         , fetchSeq               = nextFetchSeq
                         }
                     }
-                io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+                io
+                    ( (\ r1 r2 r3 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2 r3))
+                        <$> env.diagnostics.readClientBuildInfo
+                        <*> env.diagnostics.readServiceWorkerStatus
+                        <*> env.diagnostics.readRuntimeDiagnostics
+                    )
                 when shouldFetchServer $
                     withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult stNow.device.authSessionSeq nextFetchSeq) . fetchSystemVersion)
             _ -> pure ()

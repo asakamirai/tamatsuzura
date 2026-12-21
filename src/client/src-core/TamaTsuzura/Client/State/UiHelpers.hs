@@ -880,7 +880,8 @@ closeSettingsModalStateIfIdle s
         let nextDev :: DeviceState
             nextDev = s.device
                 { versionInfo = s.device.versionInfo
-                    { isCheckingSw           = False
+                    { runtimeDiagCopyOutcome = Nothing
+                    , isCheckingSw           = False
                     , confirmingCacheRebuild = False
                     , isRebuildingCache      = False
                     , fetchSeq               = nextReqSeq s.device.versionInfo.fetchSeq

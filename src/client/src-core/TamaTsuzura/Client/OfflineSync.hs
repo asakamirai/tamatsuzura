@@ -166,6 +166,8 @@ module TamaTsuzura.Client.OfflineSync
     , tabSyncEventsSub
     , tabVisibleSub
     , tabHiddenSub
+    , pageFreezeSub
+    , pageResumeSub
     , viewportNarrowSub
     , viewportCompactSub
     , coarsePointerSub
@@ -177,6 +179,8 @@ import           TamaTsuzura.Client.OfflineSync.BrowserEnv
     , coarsePointerSub
     , networkStatusSub
     , noopBrowserEnvPort
+    , pageFreezeSub
+    , pageResumeSub
     , tabHiddenSub
     , tabSyncEventsSub
     , tabVisibleSub

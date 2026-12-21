@@ -5053,6 +5053,7 @@ spec = do
                 customStore = noopOfflineStore
                     { isBrowserOnline          = pure False
                     , readBrowserLocale        = pure "en-US"
+                    , wasPageDiscarded         = pure True
                     , saveGuestDisplaySettings = \ _ -> modifyIORef' guestSaveRef (+ 1)
                     , acquireSyncLock          = \ _ -> pure False
                     , broadcastTabEvent        = \ ev -> modifyIORef' tabEventRef (<> [ev])
@@ -5065,6 +5066,7 @@ spec = do
                 tabPort = OS.offlineStoreTabSync customStore
             browserPort.isBrowserOnline `shouldReturn` False
             browserPort.readBrowserLocale `shouldReturn` "en-US"
+            browserPort.wasPageDiscarded `shouldReturn` True
             prefsPort.saveGuestDisplaySettings defaultDisplaySettings
             readIORef guestSaveRef `shouldReturn` 1
             tabPort.acquireSyncLock uid `shouldReturn` False

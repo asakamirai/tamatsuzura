@@ -21,6 +21,16 @@ function loadEditorBridgeModule() {
 // always load Wasm and register the Service Worker from the true app root.
 const APP_BASE_URL = new URL("./", import.meta.url);
 setConfigValue("derivedAppBase", APP_BASE_URL.pathname);
+{
+  const diag = getBridge("diagnostics");
+  if (diag && typeof diag.initDiscardTracking === "function") {
+    try {
+      diag.initDiscardTracking(APP_BASE_URL.pathname);
+    } catch (_err) {
+      // Non-fatal telemetry initialization
+    }
+  }
+}
 
 const DEFAULT_BOOT_TIMEOUT_MS = 60000;
 const FATAL_WASM_MESSAGE_PATTERN =
@@ -386,6 +396,39 @@ function makeBootTimeoutError() {
   return err;
 }
 
+function markBootTelemetry(name) {
+  const diag = getBridge("diagnostics");
+  if (diag && typeof diag.recordBootMark === "function") {
+    try {
+      diag.recordBootMark(name);
+    } catch (_err) {
+      // Telemetry is strictly best-effort and must never interfere with boot
+    }
+  }
+}
+
+function setBootTelemetryFlag(name, value) {
+  const diag = getBridge("diagnostics");
+  if (diag && typeof diag.setBootFlag === "function") {
+    try {
+      diag.setBootFlag(name, value);
+    } catch (_err) {
+      // Ignore telemetry failures
+    }
+  }
+}
+
+function attachWasmMemoryTelemetry(memory) {
+  const diag = getBridge("diagnostics");
+  if (diag && typeof diag.setWasmMemory === "function") {
+    try {
+      diag.setWasmMemory(memory);
+    } catch (_err) {
+      // Ignore telemetry failures
+    }
+  }
+}
+
 async function instantiateWasm(url, imports, options = {}) {
   const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
   const onProgress = typeof options.onProgress === "function" ? options.onProgress : updateBootProgressUi;
@@ -394,6 +437,13 @@ async function instantiateWasm(url, imports, options = {}) {
   let timedOut = false;
   let timeoutId = null;
   let activeReader = null;
+  let rejectTimeout = null;
+
+  const timeoutPromise = new Promise((_resolve, reject) => {
+    rejectTimeout = reject;
+  });
+  // Suppress spurious unhandledRejection if timeoutPromise rejects after normal completion or fallback handling.
+  timeoutPromise.catch(() => {});
 
   const clearBootTimer = () => {
     if (timeoutId !== null) {
@@ -404,11 +454,15 @@ async function instantiateWasm(url, imports, options = {}) {
 
   timeoutId = setTimeout(() => {
     timedOut = true;
+    const timeoutErr = makeBootTimeoutError();
     if (activeReader && typeof activeReader.cancel === "function") {
-      activeReader.cancel(makeBootTimeoutError()).catch(() => {});
+      activeReader.cancel(timeoutErr).catch(() => {});
     }
     if (controller) {
       controller.abort();
+    }
+    if (typeof rejectTimeout === "function") {
+      rejectTimeout(timeoutErr);
     }
   }, timeoutMs);
 
@@ -435,65 +489,34 @@ async function instantiateWasm(url, imports, options = {}) {
     const totalBytes = !isCompressed && Number.isFinite(rawLen) && rawLen > 0 ? rawLen : null;
     const hasReadableBody = Boolean(response.body && typeof response.body.getReader === "function");
 
-    onProgress({ phase: "downloading", loadedBytes: 0, totalBytes });
-
-    // Single-pass streaming compilation without response.clone() to keep peak memory low
-    // on iOS Safari / WebKit while reporting live download progress.
-    if (
+    // Pass the original fetch/Cache Storage Response directly into WebAssembly.instantiateStreaming
+    // without synthetic ReadableStream/Response wrapping or response.clone() (M83 P-BOOT-01).
+    // This eliminates ~100-150ms of JS chunk-copy overhead on mobile CPUs, keeps iOS WebKit peak
+    // memory low, and preserves the response provenance required for V8 Wasm code caching.
+    const canStreamDirectly =
       contentType === "application/wasm" &&
       typeof WebAssembly.instantiateStreaming === "function" &&
-      hasReadableBody &&
-      typeof ReadableStream === "function" &&
-      typeof Response === "function"
-    ) {
-      const reader = response.body.getReader();
-      activeReader = reader;
-      let loadedBytes = 0;
-      const trackedStream = new ReadableStream({
-        async pull(streamController) {
-          try {
-            while (true) {
-              const { done, value } = await reader.read();
-              if (timedOut) {
-                clearBootTimer();
-                streamController.error(makeBootTimeoutError());
-                return;
-              }
-              if (done) {
-                clearBootTimer();
-                activeReader = null;
-                onProgress({ phase: "initializing", loadedBytes, totalBytes });
-                streamController.close();
-                return;
-              }
-              if (value && value.byteLength) {
-                loadedBytes += value.byteLength;
-                onProgress({ phase: "downloading", loadedBytes, totalBytes });
-                streamController.enqueue(value);
-                return;
-              }
-            }
-          } catch (readErr) {
-            clearBootTimer();
-            activeReader = null;
-            streamController.error(timedOut ? makeBootTimeoutError() : readErr);
-          }
-        },
-        cancel(reason) {
-          clearBootTimer();
-          activeReader = null;
-          return reader.cancel(reason).catch(() => {});
-        },
-      });
-      const trackedResponse = new Response(trackedStream, {
-        status: 200,
-        headers: { "Content-Type": "application/wasm" },
-      });
-      return await WebAssembly.instantiateStreaming(trackedResponse, imports);
+      (typeof Response !== "function" || response instanceof Response);
+
+    if (canStreamDirectly) {
+      setBootTelemetryFlag("wasmDirectResponse", true);
+      onProgress({ phase: "downloading", loadedBytes: 0, totalBytes: null });
+      const streamPromise = WebAssembly.instantiateStreaming(response, imports);
+      streamPromise.catch(() => {});
+      const result = await Promise.race([streamPromise, timeoutPromise]);
+      if (timedOut) {
+        throw makeBootTimeoutError();
+      }
+      clearBootTimer();
+      onProgress({ phase: "initializing", loadedBytes: 0, totalBytes: null });
+      return result;
     }
 
-    // Fallback for non-application/wasm MIME or runtimes without instantiateStreaming,
-    // still avoiding response.clone().
+    setBootTelemetryFlag("wasmDirectResponse", false);
+    onProgress({ phase: "downloading", loadedBytes: 0, totalBytes });
+
+    // Fallback for non-application/wasm MIME, non-Response test mocks, or runtimes without
+    // instantiateStreaming, still avoiding response.clone().
     if (hasReadableBody) {
       const reader = response.body.getReader();
       activeReader = reader;
@@ -1034,12 +1057,24 @@ async function boot(options = {}) {
   const wasmUrl = new URL("./tamatsuzura-client.wasm", APP_BASE_URL).href;
   // Fetch/compile Wasm and dynamically import the CodeMirror editor bridge in parallel
   // so parsing/downloading editor-bridge never delays starting the Wasm fetch.
-  const [{ instance }] = await Promise.all([
-    instantiateWasmImpl(wasmUrl, importObject),
-    loadEditorBridgeImpl(),
-  ]);
+  markBootTelemetry("wasmInstStart");
+  const wasmTask = instantiateWasmImpl(wasmUrl, importObject).then((res) => {
+    markBootTelemetry("wasmInstEnd");
+    return res;
+  });
+  markBootTelemetry("editorBridgeStart");
+  const editorTask = loadEditorBridgeImpl().then((mod) => {
+    markBootTelemetry("editorBridgeEnd");
+    return mod;
+  });
+  const [{ instance }] = await Promise.all([wasmTask, editorTask]);
   Object.assign(wasmExports, instance.exports);
+  if (instance.exports && instance.exports.memory) {
+    attachWasmMemoryTelemetry(instance.exports.memory);
+  }
+  markBootTelemetry("wasiInitStart");
   wasi.initialize(instance);
+  markBootTelemetry("wasiInitEnd");
 
   updateBootProgressUi({ phase: "launching" });
 
@@ -1052,6 +1087,7 @@ async function boot(options = {}) {
   if (typeof instance.exports.hs_start !== "function") {
     throw new Error("Missing exported hs_start entry point in tamatsuzura-client.wasm");
   }
+  markBootTelemetry("hsStart");
   await instance.exports.hs_start();
 }
 

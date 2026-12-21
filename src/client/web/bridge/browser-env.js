@@ -106,3 +106,11 @@ export function readBrowserLocaleSafe() {
     return "ja";
   }
 }
+
+export function wasPageDiscarded(doc = typeof document !== "undefined" ? document : null) {
+  try {
+    return Boolean(doc && doc.wasDiscarded === true);
+  } catch (_err) {
+    return false;
+  }
+}

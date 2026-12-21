@@ -1059,6 +1059,14 @@ class TamaTsuzuraEditorManager {
       state,
       parent: container,
     });
+    const diagBridge = getBridge("diagnostics");
+    if (diagBridge && typeof diagBridge.recordFirstEditorReady === "function") {
+      try {
+        diagBridge.recordFirstEditorReady();
+      } catch (_err) {
+        // Non-fatal telemetry hook
+      }
+    }
     this.pendingCompositionSync = false;
     this.attachEditContextCompositionListener();
     this.attachScrollListeners();

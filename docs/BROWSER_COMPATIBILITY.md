@@ -47,7 +47,7 @@
 ### 2-6. 32-bit Wasm メモリ上限と大容量文書・一括エクスポート・起動時メモリ最適化
 - **現象**: iOS WebKit は単一タブあたりのメモリ制限がデスクトップブラウザより厳しく、Wasm 起動時のバッファ複製、数 MB クラスの文書を複数同時に扱う一括エクスポート、または複数タブでの同時起動時にタブが強制リロードされる場合があります。
 - **実装上の配慮・回避策**:
-  - M55 より `src/client/web/index.js` の Wasm 起動処理から `response.clone()` を撤廃し、単一パス `ReadableStream` ラッパ経由で `WebAssembly.instantiateStreaming` へ直接ストリーミング供給することで起動ピークメモリを削減しています（`.wasm.br`/`.wasm.gz` 圧縮配信時は不定進捗＋受信バイト表示へ自動切替し 100% 超過を防止）。また Safari 固有の `[wasm code]` スタックフレームや `WASI proc_exit(...)` を含む致命的ランタイム異常を検知した場合、ローカル IndexedDB ドラフト保護を明示した自己復旧オーバーレイから安全に再読み込み・キャッシュ消去できます。
+  - M55 より `src/client/web/index.js` の Wasm 起動処理から `response.clone()` を撤廃し、さらに M83（`P-BOOT-01`）では合成 `ReadableStream`／`Response` ラッパも廃して取得済み実 `Response` を `WebAssembly.instantiateStreaming` へ直接ストリーミング供給する方式へ刷新しました。これにより起動ピークメモリを低く保ったまま（iOS WebKit 対策維持）、Chromium / V8 の Wasm コードキャッシュ生成・再利用条件およびストリーミングコンパイル効率を最大化しています（直接ストリーミング時は不定進捗表示へ自動切替し、`application/wasm` 以外の MIME や非対応環境では `response.clone()` なしのフォールバック読込へ安全縮退）。また Safari 固有の `[wasm code]` スタックフレームや `WASI proc_exit(...)` を含む致命的ランタイム異常を検知した場合、ローカル IndexedDB ドラフト保護を明示した自己復旧オーバーレイから安全に再読み込み・キャッシュ消去できます。
   - 大容量文書を扱う際は不要なタブを閉じ、一括エクスポートでメモリ不足が生じる場合は文書単位のエクスポートを利用してください。
 
 ### 2-7. macOS / iPadOS およびブラウザ予約のキーボードショートカット

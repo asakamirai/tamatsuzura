@@ -48,8 +48,17 @@ module TamaTsuzura.Client.Ffi
     , CacheRebuildOutcome(..)
     , CacheRebuildResult(..)
     , decodeCacheRebuildResultJson
+    , BootTimingDiagnostics(..)
+    , emptyBootTimingDiagnostics
+    , RuntimeDiagnostics(..)
+    , emptyRuntimeDiagnostics
+    , decodeRuntimeDiagnosticsJson
+    , formatDiagnosticsMs
+    , formatDiagnosticsBytes
+    , formatRuntimeDiagnosticsReport
     , readClientBuildInfo
     , readServiceWorkerStatus
+    , readRuntimeDiagnostics
     , checkServiceWorkerUpdate
     , rebuildAppCache
     ) where
@@ -61,11 +70,13 @@ import qualified Data.Aeson.Key        as AesonKey
 import qualified Data.Aeson.Types      as AesonTypes
 import           Data.ByteString       (ByteString)
 import qualified Data.ByteString.Lazy  as LazyBS
+import           Data.Int              (Int64)
 import           Data.Maybe            (fromMaybe)
 import           Data.Text             (Text)
 import qualified Data.Text             as Txt
 import qualified Data.Text.Encoding    as TxtEnc
 import           Miso.Effect           (Sub)
+import           Numeric               (showFFloat)
 import           Text.Read             (readMaybe)
 #ifdef WASM
 import           Control.Exception     (evaluate)
@@ -343,6 +354,10 @@ foreign import javascript unsafe
 foreign import javascript safe
     "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.readServiceWorkerStatusJson === 'function') { return await d.readServiceWorkerStatusJson(); } } catch (_err) {} return '{}'; })()"
     jsReadServiceWorkerStatusJson :: IO JSVal
+
+foreign import javascript safe
+    "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.readRuntimeDiagnosticsJson === 'function') { return await d.readRuntimeDiagnosticsJson(); } } catch (_err) {} return '{}'; })()"
+    jsReadRuntimeDiagnosticsJson :: IO JSVal
 
 foreign import javascript safe
     "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.checkServiceWorkerUpdateJson === 'function') { return await d.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
@@ -751,6 +766,172 @@ readServiceWorkerStatus = do
 readServiceWorkerStatus = pure emptyServiceWorkerStatus
 #endif
 
+-- | 起動クリティカルパスの区間所要時間 (ミリ秒) および直接ストリーミング経路の診断値 (M83 P-PWA-05)。
+data BootTimingDiagnostics = BootTimingDiagnostics
+    { wasmInstantiateMs  :: !(Maybe Double)
+      -- ^ Wasm 取得・コンパイル・インスタンス化所要時間 (ms)
+    , editorBridgeLoadMs :: !(Maybe Double)
+      -- ^ @editor-bridge.js@ 動的インポート所要時間 (ms)
+    , wasiInitMs         :: !(Maybe Double)
+      -- ^ @wasi.initialize@ 所要時間 (ms)
+    , hsStartAtMs        :: !(Maybe Double)
+      -- ^ ナビゲーション開始から @hs_start()@ 到達までの経過時間 (ms)
+    , firstEditorReadyMs :: !(Maybe Double)
+      -- ^ ナビゲーション開始から初回 CodeMirror 6 マウント完了までの経過時間 (ms)
+    , wasmDirectResponse :: !(Maybe Bool)
+      -- ^ @WebAssembly.instantiateStreaming@ へ実 @Response@ を直接渡せたか ('Just True' で直接渡し)
+    } deriving (Eq)
+
+-- | 初期・未取得状態の 'BootTimingDiagnostics'。
+emptyBootTimingDiagnostics :: BootTimingDiagnostics
+emptyBootTimingDiagnostics = BootTimingDiagnostics
+    { wasmInstantiateMs  = Nothing
+    , editorBridgeLoadMs = Nothing
+    , wasiInitMs         = Nothing
+    , hsStartAtMs        = Nothing
+    , firstEditorReadyMs = Nothing
+    , wasmDirectResponse = Nothing
+    }
+
+-- | 実機 Android PWA の起動内訳・メモリ水位・ページ破棄復帰・ストレージ永続化状態の診断スナップショット (M83 P-PWA-05)。
+-- バイト数は 32-bit Wasm の 'Int' オーバーフロー (2 GiB 超の @jsHeapSizeLimit@) を防ぐため 'Int64' を使用する。
+data RuntimeDiagnostics = RuntimeDiagnostics
+    { wasmLinearMemoryBytes :: !(Maybe Int64)
+      -- ^ Wasm リニアメモリ現在サイズ (@instance.exports.memory.buffer.byteLength@、バイト)
+    , jsHeapUsedBytes       :: !(Maybe Int64)
+      -- ^ JS ヒープ使用量 (@performance.memory.usedJSHeapSize@、Chromium 補助参考値)
+    , jsHeapTotalBytes      :: !(Maybe Int64)
+      -- ^ JS ヒープ確保総量 (@performance.memory.totalJSHeapSize@、Chromium 補助参考値)
+    , jsHeapLimitBytes      :: !(Maybe Int64)
+      -- ^ JS ヒープ上限 (@performance.memory.jsHeapSizeLimit@、Chromium 補助参考値)
+    , wasDiscarded          :: !Bool
+      -- ^ 今回の起動が @document.wasDiscarded === true@ による破棄復帰か
+    , discardCount          :: !Int
+      -- ^ 同一 @sessionStorage@ セッション内で観測された破棄復帰回数
+    , pwaStandalone         :: !Bool
+      -- ^ PWA スタンドアロンモードで起動中か
+    , storagePersisted      :: !(Maybe Bool)
+      -- ^ @navigator.storage.persisted()@ の結果 ('Nothing' は非対応)
+    , bootPhases            :: !BootTimingDiagnostics
+      -- ^ 起動タイムラインの各区間計測値
+    } deriving (Eq)
+
+-- | 初期・未取得状態の 'RuntimeDiagnostics'。
+emptyRuntimeDiagnostics :: RuntimeDiagnostics
+emptyRuntimeDiagnostics = RuntimeDiagnostics
+    { wasmLinearMemoryBytes = Nothing
+    , jsHeapUsedBytes       = Nothing
+    , jsHeapTotalBytes      = Nothing
+    , jsHeapLimitBytes      = Nothing
+    , wasDiscarded          = False
+    , discardCount          = 0
+    , pwaStandalone         = False
+    , storagePersisted      = Nothing
+    , bootPhases            = emptyBootTimingDiagnostics
+    }
+
+instance FromJSON BootTimingDiagnostics where
+    parseJSON = Aeson.withObject "BootTimingDiagnostics" $ \ obj ->
+        BootTimingDiagnostics
+            <$> (sanitizeNonNegDouble =<< obj Aeson..:? "wasmInstantiateMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "editorBridgeLoadMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "wasiInitMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "hsStartAtMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "firstEditorReadyMs")
+            <*> obj Aeson..:? "wasmDirectResponse"
+      where
+        sanitizeNonNegDouble :: Maybe Double -> AesonTypes.Parser (Maybe Double)
+        sanitizeNonNegDouble Nothing  = pure Nothing
+        sanitizeNonNegDouble (Just v)
+            | isNaN v || isInfinite v || v < 0 = pure Nothing
+            | otherwise                        = pure (Just v)
+
+instance FromJSON RuntimeDiagnostics where
+    parseJSON = Aeson.withObject "RuntimeDiagnostics" $ \ obj ->
+        RuntimeDiagnostics
+            <$> (sanitizeNonNegInt64 =<< obj Aeson..:? "wasmLinearMemoryBytes")
+            <*> (sanitizeNonNegInt64 =<< obj Aeson..:? "jsHeapUsedBytes")
+            <*> (sanitizeNonNegInt64 =<< obj Aeson..:? "jsHeapTotalBytes")
+            <*> (sanitizeNonNegInt64 =<< obj Aeson..:? "jsHeapLimitBytes")
+            <*> obj Aeson..:? "wasDiscarded" Aeson..!= False
+            <*> (max 0 <$> obj Aeson..:? "discardCount" Aeson..!= 0)
+            <*> obj Aeson..:? "pwaStandalone" Aeson..!= False
+            <*> obj Aeson..:? "storagePersisted"
+            <*> obj Aeson..:? "bootPhases" Aeson..!= emptyBootTimingDiagnostics
+      where
+        sanitizeNonNegInt64 :: Maybe Int64 -> AesonTypes.Parser (Maybe Int64)
+        sanitizeNonNegInt64 Nothing  = pure Nothing
+        sanitizeNonNegInt64 (Just n)
+            | n < 0     = pure Nothing
+            | otherwise = pure (Just n)
+
+-- | JS 診断ブリッジが返した JSON 文字列から 'RuntimeDiagnostics' を純粋にデコードする。
+decodeRuntimeDiagnosticsJson :: Text -> RuntimeDiagnostics
+decodeRuntimeDiagnosticsJson rawJson =
+    fromMaybe emptyRuntimeDiagnostics (Aeson.decodeStrict' (TxtEnc.encodeUtf8 rawJson))
+
+-- | ブラウザの実行時パフォーマンス・メモリ・破棄診断スナップショットを取得する。
+readRuntimeDiagnostics :: IO RuntimeDiagnostics
+#ifdef WASM
+readRuntimeDiagnostics = do
+    rawVal  <- jsReadRuntimeDiagnosticsJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure (maybe emptyRuntimeDiagnostics decodeRuntimeDiagnosticsJson mRawTxt)
+#else
+readRuntimeDiagnostics = pure emptyRuntimeDiagnostics
+#endif
+
+-- | 診断用の所要時間 (ミリ秒) を小数第 1 位までのテキストへ整形する。
+formatDiagnosticsMs :: Double -> Text
+formatDiagnosticsMs v = Txt.pack (showFFloat (Just 1) v " ms")
+
+-- | 診断用のバイトサイズを 2 進接頭辞 (@MiB@ / @KiB@ / @B@) へ整形する。
+formatDiagnosticsBytes :: Int64 -> Text
+formatDiagnosticsBytes n
+    | n >= 1048576 =
+        let mib :: Double
+            mib = fromIntegral n / 1048576.0
+        in  Txt.pack (showFFloat (Just 2) mib " MiB")
+    | n >= 1024 =
+        let kib :: Double
+            kib = fromIntegral n / 1024.0
+        in  Txt.pack (showFFloat (Just 1) kib " KiB")
+    | otherwise = Txt.pack (show n) <> " B"
+
+-- | クリップボードコピーおよび実機比較向けに、ビルド・SW・実行時診断を整形テキストへ変換する。
+formatRuntimeDiagnosticsReport :: ClientBuildInfo -> ServiceWorkerStatus -> RuntimeDiagnostics -> Text
+formatRuntimeDiagnosticsReport buildInfo sw diag =
+    Txt.intercalate "\n"
+        [ "TamaTsuzura Diagnostics"
+        , "commit: " <> fromMaybe "-" buildInfo.commit
+        , "cacheVersion: " <> fromMaybe "-" buildInfo.cacheVersion
+        , "sw: supported=" <> fmtBool sw.supported
+            <> " registered=" <> fmtBool sw.registered
+            <> " controller=" <> fmtBool sw.hasController
+            <> " caches=" <> Txt.pack (show (length sw.cacheNames))
+        , "pwaStandalone: " <> fmtBool diag.pwaStandalone
+        , "wasDiscarded: " <> fmtBool diag.wasDiscarded
+            <> " (sessionCount=" <> Txt.pack (show diag.discardCount) <> ")"
+        , "storagePersisted: " <> maybe "unsupported" fmtBool diag.storagePersisted
+        , "wasmDirectResponse: " <> maybe "-" fmtBool bp.wasmDirectResponse
+        , "boot.wasmInstantiateMs: " <> maybe "-" formatDiagnosticsMs bp.wasmInstantiateMs
+        , "boot.editorBridgeLoadMs: " <> maybe "-" formatDiagnosticsMs bp.editorBridgeLoadMs
+        , "boot.wasiInitMs: " <> maybe "-" formatDiagnosticsMs bp.wasiInitMs
+        , "boot.hsStartAtMs: " <> maybe "-" formatDiagnosticsMs bp.hsStartAtMs
+        , "boot.firstEditorReadyMs: " <> maybe "-" formatDiagnosticsMs bp.firstEditorReadyMs
+        , "memory.wasmLinear: " <> maybe "-" formatDiagnosticsBytes diag.wasmLinearMemoryBytes
+        , "memory.jsHeapUsed: " <> maybe "-" formatDiagnosticsBytes diag.jsHeapUsedBytes
+        , "memory.jsHeapTotal: " <> maybe "-" formatDiagnosticsBytes diag.jsHeapTotalBytes
+        , "memory.jsHeapLimit: " <> maybe "-" formatDiagnosticsBytes diag.jsHeapLimitBytes
+        ]
+  where
+    bp :: BootTimingDiagnostics
+    bp = diag.bootPhases
+
+    fmtBool :: Bool -> Text
+    fmtBool True  = "true"
+    fmtBool False = "false"
+
 -- | アプリキャッシュ再構築（Service Worker 解除 + App Shell Cache 消去 + 再読み込み）の結果分類。
 data CacheRebuildOutcome
     = CacheRebuildReloaded
@@ -857,4 +1038,6 @@ deriving instance Show SwUpdateOutcome
 deriving instance Show SwUpdateCheckResult
 deriving instance Show CacheRebuildOutcome
 deriving instance Show CacheRebuildResult
+deriving instance Show BootTimingDiagnostics
+deriving instance Show RuntimeDiagnostics
 #endif

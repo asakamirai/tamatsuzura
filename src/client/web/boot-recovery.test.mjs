@@ -196,6 +196,10 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
   const storageGuardCalls = [];
   let flushCalls = 0;
   const consoleErrors = [];
+  const bootMarks = [];
+  const bootFlags = {};
+  let attachedWasmMemory = null;
+  const discardInitBases = [];
   const sandbox = {
     URL,
     Response,
@@ -238,6 +242,20 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
     ghcWasmJsffi: () => ({}),
     __tamatsuzura: {
       config: {},
+      diagnostics: {
+        initDiscardTracking: (base) => {
+          discardInitBases.push(base);
+        },
+        recordBootMark: (name) => {
+          bootMarks.push(name);
+        },
+        setBootFlag: (name, val) => {
+          bootFlags[name] = val;
+        },
+        setWasmMemory: (mem) => {
+          attachedWasmMemory = mem;
+        },
+      },
       storage: {
         setBeforeUnloadGuard: (v) => storageGuardCalls.push(v),
         flushPending: async () => {
@@ -283,7 +301,17 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
     `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, boot };`,
     sandbox
   );
-  return { ...sandbox.__exports, sandbox, storageGuardCalls, getFlushCalls: () => flushCalls, consoleErrors };
+  return {
+    ...sandbox.__exports,
+    sandbox,
+    storageGuardCalls,
+    getFlushCalls: () => flushCalls,
+    consoleErrors,
+    bootMarks,
+    bootFlags,
+    getAttachedWasmMemory: () => attachedWasmMemory,
+    discardInitBases,
+  };
 }
 
 describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), timeout, and crash self-recovery UI", () => {
@@ -341,10 +369,22 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
     assert.equal(formatBootBytes(2 * 1024 * 1024), "2.0 MB");
   });
 
-  it("instantiateWasm streams application/wasm with live progress, handles zero-length chunks, and never invokes response.clone()", async () => {
+  it("M83 P-BOOT-01: instantiateWasm passes real application/wasm Response directly to WebAssembly.instantiateStreaming without synthetic wrapping or response.clone()", async () => {
     const doc = createFakeDocument();
-    const { instantiateWasm } = loadIndexBootHelpers({ doc });
+    const { instantiateWasm, sandbox, bootFlags } = loadIndexBootHelpers({ doc });
     const progressEvents = [];
+
+    let streamedResponseArg = null;
+    const origInstantiateStreaming = WebAssembly.instantiateStreaming.bind(WebAssembly);
+    sandbox.WebAssembly = {
+      ...WebAssembly,
+      Instance: WebAssembly.Instance,
+      instantiate: WebAssembly.instantiate.bind(WebAssembly),
+      instantiateStreaming: (resp, imports) => {
+        streamedResponseArg = resp;
+        return origInstantiateStreaming(resp, imports);
+      },
+    };
 
     const chunkedStream = new ReadableStream({
       start(controller) {
@@ -354,39 +394,41 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
         controller.close();
       },
     });
-    const fakeResponse = {
-      ok: true,
+    const realResponse = new Response(chunkedStream, {
       status: 200,
-      headers: new Headers({
+      headers: {
         "Content-Type": "application/wasm",
         "Content-Length": String(MINIMAL_VALID_WASM.byteLength),
-      }),
-      body: chunkedStream,
-      clone() {
-        throw new Error("response.clone() must not be called");
       },
+    });
+    realResponse.clone = () => {
+      throw new Error("response.clone() must not be called");
     };
 
     const result = await instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
-      fetchImpl: async () => fakeResponse,
+      fetchImpl: async () => realResponse,
       onProgress: (evt) => progressEvents.push(evt),
       timeoutMs: 5000,
     });
     assert.ok(result.instance instanceof WebAssembly.Instance);
+    assert.equal(
+      streamedResponseArg,
+      realResponse,
+      "Original Response must be passed directly to instantiateStreaming for V8 code caching"
+    );
+    assert.equal(bootFlags.wasmDirectResponse, true);
     assert.deepEqual(
       progressEvents.map((e) => [e.phase, e.loadedBytes, e.totalBytes]),
       [
-        ["downloading", 0, 8],
-        ["downloading", 4, 8],
-        ["downloading", 8, 8],
-        ["initializing", 8, 8],
+        ["downloading", 0, null],
+        ["initializing", 0, null],
       ]
     );
   });
 
-  it("instantiateWasm switches to indeterminate progress when Content-Encoding is br/gzip so percentage never exceeds 100%", async () => {
+  it("instantiateWasm uses indeterminate progress on compressed direct Response and handles direct mid-stream timeout", async () => {
     const doc = createFakeDocument();
-    const { instantiateWasm, updateBootProgressUi } = loadIndexBootHelpers({ doc });
+    const { instantiateWasm, updateBootProgressUi, bootFlags } = loadIndexBootHelpers({ doc });
     const progressEvents = [];
 
     const stream = new ReadableStream({
@@ -395,29 +437,56 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
         controller.close();
       },
     });
-    // Content-Length (4) is smaller than decompressed Wasm (8) as happens with .wasm.br
-    const fakeResponse = {
-      ok: true,
+    const realCompressedResponse = new Response(stream, {
       status: 200,
-      headers: new Headers({
+      headers: {
         "Content-Type": "application/wasm",
         "Content-Encoding": "br",
         "Content-Length": "4",
-      }),
-      body: stream,
-    };
+      },
+    });
 
     await instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
-      fetchImpl: async () => fakeResponse,
+      fetchImpl: async () => realCompressedResponse,
       onProgress: (evt) => {
         progressEvents.push(evt);
         updateBootProgressUi(evt);
       },
       timeoutMs: 5000,
     });
+    assert.equal(bootFlags.wasmDirectResponse, true);
     assert.equal(progressEvents[0].totalBytes, null);
-    assert.equal(progressEvents[1].totalBytes, null);
     assert.equal(doc.getElementById("tt-boot-progress").hasAttribute("value"), false);
+
+    // Direct streaming stall must reject with BootTimeoutError and abort the fetch signal
+    let directSignal = null;
+    const stalledDirectStream = new ReadableStream({
+      start(controller) {
+        controller.enqueue(MINIMAL_VALID_WASM.slice(0, 4));
+      },
+      pull() {
+        return new Promise(() => {});
+      },
+    });
+    const stalledDirectResponse = new Response(stalledDirectStream, {
+      status: 200,
+      headers: { "Content-Type": "application/wasm" },
+    });
+    await assert.rejects(
+      () =>
+        instantiateWasm("https://example.com/tamatsuzura-client.wasm", {}, {
+          timeoutMs: 30,
+          fetchImpl: async (_url, init) => {
+            directSignal = init.signal;
+            return stalledDirectResponse;
+          },
+        }),
+      (err) => {
+        assert.equal(err.code, "BOOT_TIMEOUT");
+        return true;
+      }
+    );
+    assert.equal(directSignal.aborted, true);
   });
 
   it("instantiateWasm falls back cleanly when Content-Type is not application/wasm (still without response.clone())", async () => {
@@ -806,5 +875,37 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
       registerServiceWorkerImpl: () => {},
     });
     assert.equal(startedAfterErr, true);
+  });
+
+  it("M83 P-PWA-05: boot() records lightweight boot phase telemetry marks, initializes discard tracking with APP_BASE_URL, and attaches Wasm linear memory", async () => {
+    const doc = createFakeDocument({ withBootStatus: true });
+    const { boot, bootMarks, getAttachedWasmMemory, discardInitBases } = loadIndexBootHelpers({ doc });
+    const fakeMem = { buffer: { byteLength: 12 * 1024 * 1024 } };
+
+    assert.deepEqual(discardInitBases, ["/"]);
+
+    await boot({
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            memory: fakeMem,
+            hs_start: async () => {},
+          },
+        },
+      }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+
+    assert.equal(getAttachedWasmMemory(), fakeMem);
+    assert.deepEqual(bootMarks, [
+      "wasmInstStart",
+      "editorBridgeStart",
+      "wasmInstEnd",
+      "editorBridgeEnd",
+      "wasiInitStart",
+      "wasiInitEnd",
+      "hsStart",
+    ]);
   });
 });

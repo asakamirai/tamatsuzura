@@ -1,4 +1,4 @@
-// Unified browser lifecycle coordinator (pagehide / pageshow / beforeunload / visibilitychange / online / offline).
+// Unified browser lifecycle coordinator (pagehide / pageshow / beforeunload / visibilitychange / freeze / resume / online / offline).
 // Replaces scattered top-level window/document lifecycle listeners across editor-entry, draft-storage,
 // offline-store, and index.js with deterministic priority ordering.
 
@@ -10,6 +10,8 @@ const LIFECYCLE_EVENTS = [
   "beforeunload",
   "hidden",
   "visible",
+  "freeze",
+  "resume",
   "online",
   "offline",
 ];
@@ -26,6 +28,8 @@ class TamaTsuzuraLifecycleCoordinator {
     this._onBeforeUnload = (event) => this.dispatch("beforeunload", event);
     this._onOnline = (event) => this.dispatch("online", event);
     this._onOffline = (event) => this.dispatch("offline", event);
+    this._onFreeze = (event) => this.dispatch("freeze", event);
+    this._onResume = (event) => this.dispatch("resume", event);
     this._onVisibilityChange = (event) => {
       const doc = this._boundDocument || (typeof document !== "undefined" ? document : null);
       if (!doc) {
@@ -59,6 +63,8 @@ class TamaTsuzuraLifecycleCoordinator {
     }
     if (doc && typeof doc.addEventListener === "function") {
       doc.addEventListener("visibilitychange", this._onVisibilityChange);
+      doc.addEventListener("freeze", this._onFreeze);
+      doc.addEventListener("resume", this._onResume);
       this._boundDocument = doc;
     }
     this._attached = Boolean(this._boundWindow || this._boundDocument);
@@ -74,6 +80,8 @@ class TamaTsuzuraLifecycleCoordinator {
     }
     if (this._boundDocument && typeof this._boundDocument.removeEventListener === "function") {
       this._boundDocument.removeEventListener("visibilitychange", this._onVisibilityChange);
+      this._boundDocument.removeEventListener("freeze", this._onFreeze);
+      this._boundDocument.removeEventListener("resume", this._onResume);
     }
     this._boundWindow = null;
     this._boundDocument = null;
@@ -130,6 +138,14 @@ class TamaTsuzuraLifecycleCoordinator {
 
   onVisible(fn, priority = 50) {
     return this.subscribe("visible", fn, priority);
+  }
+
+  onFreeze(fn, priority = 50) {
+    return this.subscribe("freeze", fn, priority);
+  }
+
+  onResume(fn, priority = 50) {
+    return this.subscribe("resume", fn, priority);
   }
 
   onOnline(fn, priority = 50) {

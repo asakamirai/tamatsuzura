@@ -537,6 +537,8 @@ classifyVersionInfo act = case act of
     CloseVersionInfoModal       -> docTimestampEffects
     RefreshVersionInfo          -> docTimestampEffects
     VersionDiagnosticsLoaded{}  -> docTimestampEffects
+    CopyRuntimeDiagnostics      -> docTimestampEffects
+    RuntimeDiagnosticsCopied{}  -> docTimestampEffects
     ServerVersionLoadedResult{} -> workspaceLinkEffects
     TriggerSwUpdateCheck        -> docTimestampEffects
     SwUpdateCheckCompleted{}    -> docTimestampEffects

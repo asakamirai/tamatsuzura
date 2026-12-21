@@ -702,6 +702,8 @@ data SystemDiagnosticsClient = SystemDiagnosticsClient
       -- ^ HTML @\<meta\>@ タグからクライアントビルド・デプロイ情報を読み取る
     , readServiceWorkerStatus  :: !(IO Ffi.ServiceWorkerStatus)
       -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態を取得する
+    , readRuntimeDiagnostics   :: !(IO Ffi.RuntimeDiagnostics)
+      -- ^ 起動内訳・Wasm/JS メモリ水位・ページ破棄復帰・永続ストレージ診断を取得する (M83 P-PWA-05)
     , checkServiceWorkerUpdate :: !(IO Ffi.SwUpdateCheckResult)
       -- ^ 手動で @registration.update()@ を実行して更新有無を判定する
     , rebuildAppCache          :: !(IO Ffi.CacheRebuildResult)
@@ -713,6 +715,7 @@ noopSystemDiagnosticsClient :: SystemDiagnosticsClient
 noopSystemDiagnosticsClient = SystemDiagnosticsClient
     { readClientBuildInfo      = pure Ffi.emptyClientBuildInfo
     , readServiceWorkerStatus  = pure Ffi.emptyServiceWorkerStatus
+    , readRuntimeDiagnostics   = pure Ffi.emptyRuntimeDiagnostics
     , checkServiceWorkerUpdate =
         pure Ffi.SwUpdateCheckResult
             { outcome = Ffi.SwUpdateUnsupported
@@ -731,6 +734,7 @@ browserSystemDiagnosticsClient :: SystemDiagnosticsClient
 browserSystemDiagnosticsClient = SystemDiagnosticsClient
     { readClientBuildInfo      = Ffi.readClientBuildInfo
     , readServiceWorkerStatus  = Ffi.readServiceWorkerStatus
+    , readRuntimeDiagnostics   = Ffi.readRuntimeDiagnostics
     , checkServiceWorkerUpdate = Ffi.checkServiceWorkerUpdate
     , rebuildAppCache          = Ffi.rebuildAppCache
     }
@@ -1043,6 +1047,10 @@ data VersionInfoModalState = VersionInfoModalState
       -- ^ @GET /api/system/version@ の取得状態
     , swStatus               :: !Ffi.ServiceWorkerStatus
       -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態
+    , runtimeDiagnostics     :: !Ffi.RuntimeDiagnostics
+      -- ^ 起動内訳・Wasm/JS メモリ水位・破棄復帰・永続ストレージ診断 (M83 P-PWA-05)
+    , runtimeDiagCopyOutcome :: !(Maybe (Either Text ()))
+      -- ^ 診断テキストのクリップボードコピー結果 ('Just (Right ())' で成功)
     , isCheckingSw           :: !Bool
       -- ^ 手動 @registration.update()@ を実行中か
     , swCheckOutcome         :: !(Maybe Ffi.SwUpdateOutcome)
@@ -1063,6 +1071,8 @@ emptyVersionInfoModalState = VersionInfoModalState
     { clientBuildInfo        = Ffi.emptyClientBuildInfo
     , serverState            = ServerVersionIdle
     , swStatus               = Ffi.emptyServiceWorkerStatus
+    , runtimeDiagnostics     = Ffi.emptyRuntimeDiagnostics
+    , runtimeDiagCopyOutcome = Nothing
     , isCheckingSw           = False
     , swCheckOutcome         = Nothing
     , confirmingCacheRebuild = False

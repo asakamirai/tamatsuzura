@@ -24,6 +24,7 @@ import {
   subscribeCoarsePointer,
   subscribeViewportCompact,
   subscribeViewportNarrow,
+  wasPageDiscarded,
 } from "./browser-env.js";
 import { compositeDocKey, ownerDocKeyRange } from "./db.js";
 import {
@@ -77,6 +78,8 @@ class TamaTsuzuraOfflineStoreBridge {
     this.networkListeners = new Set();
     this.visibilityListeners = new Set();
     this.tabHiddenListeners = new Set();
+    this.pageFreezeListeners = new Set();
+    this.pageResumeListeners = new Set();
     this.pendingCursorTimers = new Map();
     this.pendingCursorRecords = new Map();
     this.ownerCursorClearGen = new Map();
@@ -101,6 +104,14 @@ class TamaTsuzuraOfflineStoreBridge {
       this.isPageUnloading = false;
       this.emitTabVisible();
     };
+    this._onLifecycleFreeze = () => {
+      this.emitPageFreeze();
+    };
+    this._onLifecycleResume = () => {
+      this.clearBeforeUnloadResetTimer();
+      this.isPageUnloading = false;
+      this.emitPageResume();
+    };
 
     const lifecycle =
       options && options.lifecycle ? options.lifecycle : getLifecycleCoordinator();
@@ -112,6 +123,8 @@ class TamaTsuzuraOfflineStoreBridge {
       lifecycle.onBeforeUnload(this.handleBeforeUnload, 30),
       lifecycle.onHidden(this._onLifecycleHidden, 30),
       lifecycle.onVisible(this._onLifecycleVisible, 30),
+      lifecycle.onFreeze(this._onLifecycleFreeze, 30),
+      lifecycle.onResume(this._onLifecycleResume, 30),
     ];
   }
 
@@ -157,6 +170,8 @@ class TamaTsuzuraOfflineStoreBridge {
     this.clearBeforeUnloadResetTimer();
     this.isPageUnloading = false;
     this.tabHiddenListeners.clear();
+    this.pageFreezeListeners.clear();
+    this.pageResumeListeners.clear();
     this.visibilityListeners.clear();
     this.networkListeners.clear();
   }
@@ -232,6 +247,26 @@ class TamaTsuzuraOfflineStoreBridge {
     }
   }
 
+  emitPageFreeze() {
+    for (const listener of this.pageFreezeListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error("[tamatsuzura] Page freeze listener failed:", err);
+      }
+    }
+  }
+
+  emitPageResume() {
+    for (const listener of this.pageResumeListeners) {
+      try {
+        listener();
+      } catch (err) {
+        console.error("[tamatsuzura] Page resume listener failed:", err);
+      }
+    }
+  }
+
   subscribeTabHidden(callback) {
     if (typeof callback !== "function") {
       return () => {};
@@ -240,6 +275,30 @@ class TamaTsuzuraOfflineStoreBridge {
     return () => {
       this.tabHiddenListeners.delete(callback);
     };
+  }
+
+  subscribePageFreeze(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    this.pageFreezeListeners.add(callback);
+    return () => {
+      this.pageFreezeListeners.delete(callback);
+    };
+  }
+
+  subscribePageResume(callback) {
+    if (typeof callback !== "function") {
+      return () => {};
+    }
+    this.pageResumeListeners.add(callback);
+    return () => {
+      this.pageResumeListeners.delete(callback);
+    };
+  }
+
+  wasPageDiscarded() {
+    return wasPageDiscarded();
   }
 
   emitTabVisible() {

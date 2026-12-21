@@ -67,6 +67,7 @@ import {
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  initDiscardTracking,
   invalidatePreviewBlockCache,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
@@ -86,11 +87,15 @@ import {
   readClientBuildInfoObject,
   readPwaLastOpenedDoc,
   readPwaLastOpenedDocRecordForPrefetch,
+  readRuntimeDiagnosticsObject,
   readServiceWorkerStatusObject,
   rebuildAppCacheAndReloadObject,
   reconstructCachedDocument,
+  recordBootMark,
+  recordFirstEditorReady,
   resetEffectiveDensityListenerForTest,
   resetLifecycleCoordinatorForTest,
+  resetRuntimeDiagnosticsForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
   resolveBootPrefetchTarget,
@@ -100,13 +105,16 @@ import {
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
+  setBootFlag,
   setBridge,
+  setWasmMemory,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
   startBootPrefetch,
   syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
   toCachedDocSummary,
+  wasPageDiscarded,
 } from "./browser-bridge.js";
 
 function serializeIdbKey(key) {
@@ -5323,6 +5331,243 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       resetLifecycleCoordinatorForTest();
       globalThis.window = prevWin;
       globalThis.document = prevDoc;
+    }
+  });
+
+  it("M83 P-SYNC-04: dispatches Page Lifecycle freeze/resume in priority order, exposes wasPageDiscarded, and bridges offline-store subscriptions", () => {
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const winListeners = new Map();
+    const docListeners = new Map();
+    globalThis.window = {
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = winListeners.get(type) || [];
+        winListeners.set(type, arr.filter((x) => x !== fn));
+      },
+    };
+    globalThis.document = {
+      visibilityState: "visible",
+      wasDiscarded: true,
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = docListeners.get(type) || [];
+        docListeners.set(type, arr.filter((x) => x !== fn));
+      },
+    };
+    resetLifecycleCoordinatorForTest();
+    try {
+      assert.equal(wasPageDiscarded({ wasDiscarded: true }), true);
+      assert.equal(wasPageDiscarded({ wasDiscarded: false }), false);
+      assert.equal(wasPageDiscarded({}), false);
+      assert.equal(wasPageDiscarded(null), false);
+
+      const coord = getLifecycleCoordinator();
+      assert.equal((docListeners.get("freeze") || []).length, 1);
+      assert.equal((docListeners.get("resume") || []).length, 1);
+
+      const events = [];
+      const uFreeze30 = coord.onFreeze(() => events.push("freeze:30"), 30);
+      const uFreeze10 = coord.onFreeze(() => events.push("freeze:10"), 10);
+      const uResume20 = coord.onResume(() => events.push("resume:20"), 20);
+
+      const offline = new TamaTsuzuraOfflineStoreBridge({ lifecycle: coord });
+      assert.equal(offline.wasPageDiscarded(), true);
+      const uOffFreeze = offline.subscribePageFreeze(() => events.push("offline:freeze"));
+      const uOffResume = offline.subscribePageResume(() => events.push("offline:resume"));
+
+      docListeners.get("freeze")[0]({ type: "freeze" });
+      assert.deepEqual(events, ["freeze:10", "freeze:30", "offline:freeze"]);
+
+      events.length = 0;
+      docListeners.get("resume")[0]({ type: "resume" });
+      assert.deepEqual(events, ["resume:20", "offline:resume"]);
+
+      uOffFreeze();
+      uOffResume();
+      uFreeze10();
+      uFreeze30();
+      uResume20();
+      offline.dispose();
+      coord.dispose();
+      assert.equal((docListeners.get("freeze") || []).length, 0);
+      assert.equal((docListeners.get("resume") || []).length, 0);
+    } finally {
+      resetLifecycleCoordinatorForTest();
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+    }
+  });
+
+  it("M83 P-PWA-05: collects runtime boot marks, Wasm/JS memory, sessionStorage discard counts, and storage persistence on demand", async () => {
+    resetRuntimeDiagnosticsForTest();
+    const sessionMap = new Map();
+    const fakeSessionStorage = {
+      getItem: (k) => (sessionMap.has(k) ? sessionMap.get(k) : null),
+      setItem: (k, v) => sessionMap.set(k, String(v)),
+    };
+
+    try {
+      // First load after discard increments counter once (idempotent on repeated init calls)
+      const first = initDiscardTracking({
+        doc: { wasDiscarded: true },
+        sessionStorage: fakeSessionStorage,
+        derivedAppBase: "/editor/",
+      });
+      assert.deepEqual(first, { wasDiscarded: true, discardCount: 1 });
+      const repeated = initDiscardTracking({
+        doc: { wasDiscarded: true },
+        sessionStorage: fakeSessionStorage,
+        derivedAppBase: "/editor/",
+      });
+      assert.deepEqual(repeated, { wasDiscarded: true, discardCount: 1 });
+
+      // Simulate a second discarded reload in the same sessionStorage
+      resetRuntimeDiagnosticsForTest();
+      recordBootMark("wasmInstStart", 100.12);
+      recordBootMark("wasmInstEnd", 422.87);
+      recordBootMark("editorBridgeStart", 101.0);
+      recordBootMark("editorBridgeEnd", 260.4);
+      recordBootMark("wasiInitStart", 423.0);
+      recordBootMark("wasiInitEnd", 450.7);
+      recordBootMark("hsStart", 455.2);
+      // First editor ready is write-once so subsequent document switches don't overwrite boot metric
+      recordFirstEditorReady(980.44);
+      recordFirstEditorReady(5432.1);
+      setBootFlag("wasmDirectResponse", true);
+      setWasmMemory({ buffer: { byteLength: 18 * 1024 * 1024 } });
+
+      const diag = await readRuntimeDiagnosticsObject({
+        doc: { wasDiscarded: true },
+        sessionStorage: fakeSessionStorage,
+        derivedAppBase: "/editor/",
+        pwaStandalone: true,
+        nav: { storage: { persisted: async () => true } },
+        performance: {
+          memory: {
+            usedJSHeapSize: 14 * 1024 * 1024,
+            totalJSHeapSize: 24 * 1024 * 1024,
+            jsHeapSizeLimit: 4 * 1024 * 1024 * 1024,
+          },
+        },
+      });
+      assert.equal(diag.wasmLinearMemoryBytes, 18 * 1024 * 1024);
+      assert.equal(diag.jsHeapUsedBytes, 14 * 1024 * 1024);
+      assert.equal(diag.jsHeapTotalBytes, 24 * 1024 * 1024);
+      assert.equal(diag.jsHeapLimitBytes, 4 * 1024 * 1024 * 1024);
+      assert.equal(diag.wasDiscarded, true);
+      assert.equal(diag.discardCount, 2);
+      assert.equal(diag.pwaStandalone, true);
+      assert.equal(diag.storagePersisted, true);
+      assert.deepEqual(diag.bootPhases, {
+        wasmInstantiateMs: 322.8,
+        editorBridgeLoadMs: 159.4,
+        wasiInitMs: 27.7,
+        hsStartAtMs: 455.2,
+        firstEditorReadyMs: 980.4,
+        wasmDirectResponse: true,
+      });
+
+      // Unsupported performance.memory & navigator.storage fall back cleanly to null
+      const fallbackDiag = await readRuntimeDiagnosticsObject({
+        doc: { wasDiscarded: false },
+        sessionStorage: fakeSessionStorage,
+        derivedAppBase: "/editor/",
+        pwaStandalone: false,
+        nav: {},
+        performance: {},
+        wasmMemory: null,
+        marks: {},
+        flags: {},
+      });
+      assert.equal(fallbackDiag.wasmLinearMemoryBytes, null);
+      assert.equal(fallbackDiag.jsHeapUsedBytes, null);
+      assert.equal(fallbackDiag.storagePersisted, null);
+      assert.equal(fallbackDiag.bootPhases.wasmDirectResponse, null);
+
+      const bridge = new TamaTsuzuraDiagnosticsBridge();
+      const parsed = JSON.parse(await bridge.readRuntimeDiagnosticsJson());
+      assert.equal(typeof parsed.wasDiscarded, "boolean");
+      assert.equal(typeof parsed.bootPhases, "object");
+
+      // Regression: null / non-number values must never be coerced to 0
+      resetRuntimeDiagnosticsForTest();
+      assert.equal(recordBootMark("wasmInstStart", null), null);
+      assert.equal(recordBootMark("wasmInstEnd", ""), null);
+      assert.equal(recordFirstEditorReady(null), null);
+      const nullMetricsDiag = await readRuntimeDiagnosticsObject({
+        doc: { wasDiscarded: false },
+        sessionStorage: null,
+        derivedAppBase: "/",
+        pwaStandalone: false,
+        nav: {},
+        performance: {
+          memory: {
+            usedJSHeapSize: null,
+            totalJSHeapSize: "",
+            jsHeapSizeLimit: undefined,
+          },
+        },
+        wasmMemory: { buffer: { byteLength: null } },
+      });
+      assert.equal(nullMetricsDiag.wasmLinearMemoryBytes, null);
+      assert.equal(nullMetricsDiag.jsHeapUsedBytes, null);
+      assert.equal(nullMetricsDiag.jsHeapTotalBytes, null);
+      assert.equal(nullMetricsDiag.jsHeapLimitBytes, null);
+      assert.equal(nullMetricsDiag.bootPhases.wasmInstantiateMs, null);
+      assert.equal(nullMetricsDiag.bootPhases.hsStartAtMs, null);
+      assert.equal(nullMetricsDiag.bootPhases.firstEditorReadyMs, null);
+
+      // Regression: throwing global sessionStorage getter (SecurityError) and >Int32 corrupted count must not wipe diagnostics
+      resetRuntimeDiagnosticsForTest();
+      const prevSessionDesc = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+      try {
+        Object.defineProperty(globalThis, "sessionStorage", {
+          configurable: true,
+          get() {
+            throw new DOMException("Storage access denied", "SecurityError");
+          },
+        });
+        recordBootMark("hsStart", 123.4);
+        const secDiag = await readRuntimeDiagnosticsObject({
+          doc: { wasDiscarded: true },
+          derivedAppBase: "/",
+          pwaStandalone: true,
+          nav: {},
+          performance: {},
+          wasmMemory: { buffer: { byteLength: 8 * 1024 * 1024 } },
+        });
+        assert.equal(secDiag.wasmLinearMemoryBytes, 8 * 1024 * 1024);
+        assert.equal(secDiag.wasDiscarded, true);
+        assert.equal(secDiag.discardCount, 1);
+        assert.equal(secDiag.bootPhases.hsStartAtMs, 123.4);
+      } finally {
+        if (prevSessionDesc) {
+          Object.defineProperty(globalThis, "sessionStorage", prevSessionDesc);
+        } else {
+          delete globalThis.sessionStorage;
+        }
+      }
+
+      resetRuntimeDiagnosticsForTest();
+      const overflowStorage = {
+        getItem: () => "999999999999",
+        setItem: () => {},
+      };
+      const clampedDiscard = initDiscardTracking({
+        doc: { wasDiscarded: true },
+        sessionStorage: overflowStorage,
+        derivedAppBase: "/",
+      });
+      assert.equal(clampedDiscard.discardCount, 0x7fffffff);
+    } finally {
+      resetRuntimeDiagnosticsForTest();
     }
   });
 

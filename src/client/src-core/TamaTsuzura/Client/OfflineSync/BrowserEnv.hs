@@ -15,6 +15,8 @@ module TamaTsuzura.Client.OfflineSync.BrowserEnv
     , tabSyncEventsSub
     , tabVisibleSub
     , tabHiddenSub
+    , pageFreezeSub
+    , pageResumeSub
     , viewportNarrowSub
     , viewportCompactSub
     , coarsePointerSub
@@ -61,6 +63,8 @@ data BrowserEnvPort = BrowserEnvPort
       -- ^ 現在のブラウザの優先言語設定 (@"ja"@ / @"en"@ 等) を読み取る (M70 Phase 3)
     , isPwaStandalone          :: !(IO Bool)
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
+    , wasPageDiscarded         :: !(IO Bool)
+      -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
     , loadPwaLastOpenedDoc     :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc     :: !(Text -> UserId -> DocumentId -> IO ())
@@ -83,6 +87,7 @@ noopBrowserEnvPort = BrowserEnvPort
     , isMacPlatform            = pure False
     , readBrowserLocale        = pure "ja"
     , isPwaStandalone          = pure False
+    , wasPageDiscarded         = pure False
     , loadPwaLastOpenedDoc     = \ _ _ -> pure Nothing
     , savePwaLastOpenedDoc     = \ _ _ _ -> pure ()
     , clearPwaLastOpenedDoc    = \ _ _ _ -> pure ()
@@ -97,6 +102,18 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribeTabHidden === 'function') { o.subscribeTabHidden($1); } })()"
     jsSubscribeTabHidden :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribePageFreeze === 'function') { o.subscribePageFreeze($1); } })()"
+    jsSubscribePageFreeze :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.subscribePageResume === 'function') { o.subscribePageResume($1); } })()"
+    jsSubscribePageResume :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.wasPageDiscarded === 'function') ? Boolean(o.wasPageDiscarded()) : (typeof document !== 'undefined' && document.wasDiscarded === true); })()"
+    jsWasPageDiscarded :: IO Bool
 
 foreign import javascript unsafe
     "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isOnline === 'function') ? o.isOnline() : true; })()"
@@ -185,6 +202,7 @@ browserBrowserEnvPort = BrowserEnvPort
     , isMacPlatform            = jsIsMacPlatform
     , readBrowserLocale        = readBrowserLocaleBrowser
     , isPwaStandalone          = jsIsPwaStandalone
+    , wasPageDiscarded         = jsWasPageDiscarded
     , loadPwaLastOpenedDoc     = loadPwaLastOpenedDocBrowser
     , savePwaLastOpenedDoc     = savePwaLastOpenedDocBrowser
     , clearPwaLastOpenedDoc    = clearPwaLastOpenedDocBrowser
@@ -281,6 +299,26 @@ tabHiddenSub action sink _getModel = do
     jsSubscribeTabHidden cb
 #else
 tabHiddenSub _action _sink _getModel = pure ()
+#endif
+
+-- | Page Lifecycle API の @freeze@ イベント（OS/ブラウザによる凍結直前）を購読する Miso Subscription (M83 P-SYNC-04)。
+pageFreezeSub :: action -> Sub model action
+#ifdef WASM
+pageFreezeSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribePageFreeze cb
+#else
+pageFreezeSub _action _sink _getModel = pure ()
+#endif
+
+-- | Page Lifecycle API の @resume@ イベント（凍結からの復帰）を購読する Miso Subscription (M83 P-SYNC-04)。
+pageResumeSub :: action -> Sub model action
+#ifdef WASM
+pageResumeSub action sink _getModel = do
+    cb <- asyncCallback1 (\ _ -> sink action)
+    jsSubscribePageResume cb
+#else
+pageResumeSub _action _sink _getModel = pure ()
 #endif
 
 -- | モバイル狭幅 (@max-width: 899px@) の変化を購読する Miso Subscription。

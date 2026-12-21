@@ -124,6 +124,56 @@ data VersionUiMessages = VersionUiMessages
       -- ^ キャッシュ再構築結果: オフラインのため中断
     , versionRebuildOutcomeFailedPrefix :: !Text
       -- ^ キャッシュ再構築結果: 失敗前置メッセージ
+    , versionSectionRuntimeDiag         :: !Text
+      -- ^ 折りたたみ可能なパフォーマンス・メモリ診断セクション見出し (M83 P-PWA-05)
+    , versionFieldWasmStreaming         :: !Text
+      -- ^ 項目ラベル: Wasm 読込経路
+    , versionValueDirectStream          :: !Text
+      -- ^ Wasm 読込経路: 直接ストリーミング (V8 コードキャッシュ対応)
+    , versionValueFallbackStream        :: !Text
+      -- ^ Wasm 読込経路: フォールバック
+    , versionFieldWasmCompile           :: !Text
+      -- ^ 項目ラベル: Wasm インスタンス化
+    , versionFieldEditorBridgeLoad      :: !Text
+      -- ^ 項目ラベル: エディタ JS 読込
+    , versionFieldWasiInit              :: !Text
+      -- ^ 項目ラベル: WASI 初期化
+    , versionFieldHsStart               :: !Text
+      -- ^ 項目ラベル: アプリ開始到達 (hs_start)
+    , versionFieldFirstEditorReady      :: !Text
+      -- ^ 項目ラベル: 初回編集可能到達
+    , versionFieldWasmMemory            :: !Text
+      -- ^ 項目ラベル: Wasm リニアメモリ
+    , versionFieldJsHeap                :: !Text
+      -- ^ 項目ラベル: JS ヒープ (参考値)
+    , versionFieldPageDiscard           :: !Text
+      -- ^ 項目ラベル: 破棄復帰状態
+    , versionFieldPwaMode               :: !Text
+      -- ^ 項目ラベル: 起動モード
+    , versionFieldStoragePersist        :: !Text
+      -- ^ 項目ラベル: 永続ストレージ
+    , versionValueYes                   :: !Text
+      -- ^ はい / 該当
+    , versionValueNo                    :: !Text
+      -- ^ いいえ / 非該当
+    , versionValuePersisted             :: !Text
+      -- ^ 永続ストレージ: 保護済み
+    , versionValueNotPersisted          :: !Text
+      -- ^ 永続ストレージ: 未永続
+    , versionValueStandalone            :: !Text
+      -- ^ 起動モード: PWA スタンドアロン
+    , versionValueBrowser               :: !Text
+      -- ^ 起動モード: 通常ブラウザ
+    , versionDiscardCountPrefix         :: !Text
+      -- ^ セッション内破棄復帰回数の前置テキスト
+    , versionDiscardCountSuffix         :: !Text
+      -- ^ セッション内破棄復帰回数の後置テキスト
+    , versionActionCopyDiag             :: !Text
+      -- ^ 診断テキストコピーボタンラベル
+    , versionDiagCopied                 :: !Text
+      -- ^ 診断テキストコピー成功メッセージ
+    , versionDiagCopyFailedPrefix       :: !Text
+      -- ^ 診断テキストコピー失敗前置メッセージ
     } deriving (Eq)
 
 -- | ユーザー設定マルチ端末同期 UI およびマクロ／ショートカット JSON 入出力 UI 用の独立文言レコード (M54)。
@@ -407,6 +457,31 @@ jaVersionUiMessages = VersionUiMessages
     , versionRebuildOutcomeReloading    = "キャッシュを消去しました。ページを再読み込みしています..."
     , versionRebuildOutcomeOffline      = "オフラインのためキャッシュを再構築できません。オンライン復帰後に実行してください。"
     , versionRebuildOutcomeFailedPrefix = "キャッシュの再構築に失敗しました: "
+    , versionSectionRuntimeDiag         = "パフォーマンス・メモリ診断"
+    , versionFieldWasmStreaming         = "Wasm 読込経路"
+    , versionValueDirectStream          = "直接 Response ストリーミング"
+    , versionValueFallbackStream        = "フォールバック読込"
+    , versionFieldWasmCompile           = "Wasm インスタンス化"
+    , versionFieldEditorBridgeLoad      = "エディタ JS 読込"
+    , versionFieldWasiInit              = "WASI 初期化"
+    , versionFieldHsStart               = "アプリ開始 (hs_start)"
+    , versionFieldFirstEditorReady      = "初回編集可能到達"
+    , versionFieldWasmMemory            = "Wasm リニアメモリ"
+    , versionFieldJsHeap                = "JS ヒープ（参考値）"
+    , versionFieldPageDiscard           = "メモリ破棄からの復帰"
+    , versionFieldPwaMode               = "起動モード"
+    , versionFieldStoragePersist        = "永続ストレージ"
+    , versionValueYes                   = "はい"
+    , versionValueNo                    = "いいえ"
+    , versionValuePersisted             = "保護済み (persisted)"
+    , versionValueNotPersisted          = "未永続"
+    , versionValueStandalone            = "PWA スタンドアロン"
+    , versionValueBrowser               = "通常ブラウザ"
+    , versionDiscardCountPrefix         = "（セッション内 "
+    , versionDiscardCountSuffix         = " 回）"
+    , versionActionCopyDiag             = "診断情報をコピー"
+    , versionDiagCopied                 = "診断情報をクリップボードへコピーしました。"
+    , versionDiagCopyFailedPrefix       = "診断情報のコピーに失敗しました: "
     }
 
 -- | 英語のバージョン情報・Service Worker UI 文言カタログ。
@@ -463,6 +538,31 @@ enVersionUiMessages = VersionUiMessages
     , versionRebuildOutcomeReloading    = "Cache cleared. Reloading page..."
     , versionRebuildOutcomeOffline      = "Offline: cannot rebuild cache. Try again when online."
     , versionRebuildOutcomeFailedPrefix = "Failed to rebuild cache: "
+    , versionSectionRuntimeDiag         = "Performance & Memory Diagnostics"
+    , versionFieldWasmStreaming         = "Wasm streaming"
+    , versionValueDirectStream          = "Direct Response streaming"
+    , versionValueFallbackStream        = "Fallback loader"
+    , versionFieldWasmCompile           = "Wasm instantiation"
+    , versionFieldEditorBridgeLoad      = "Editor JS load"
+    , versionFieldWasiInit              = "WASI init"
+    , versionFieldHsStart               = "App launch (hs_start)"
+    , versionFieldFirstEditorReady      = "First editor ready"
+    , versionFieldWasmMemory            = "Wasm linear memory"
+    , versionFieldJsHeap                = "JS heap (approx.)"
+    , versionFieldPageDiscard           = "Discarded recovery"
+    , versionFieldPwaMode               = "Launch mode"
+    , versionFieldStoragePersist        = "Persistent storage"
+    , versionValueYes                   = "Yes"
+    , versionValueNo                    = "No"
+    , versionValuePersisted             = "Persisted"
+    , versionValueNotPersisted          = "Not persisted"
+    , versionValueStandalone            = "PWA standalone"
+    , versionValueBrowser               = "Browser tab"
+    , versionDiscardCountPrefix         = " ("
+    , versionDiscardCountSuffix         = " in session)"
+    , versionActionCopyDiag             = "Copy diagnostics"
+    , versionDiagCopied                 = "Copied diagnostics to clipboard."
+    , versionDiagCopyFailedPrefix       = "Failed to copy diagnostics: "
     }
 
 -- | 日本語のマルチ端末設定同期・定義入出力 UI 文言カタログ。

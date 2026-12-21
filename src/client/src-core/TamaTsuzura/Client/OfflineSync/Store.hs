@@ -246,6 +246,8 @@ data OfflineStore = OfflineStore
       -- ^ ユーザー所有の保護対象ローカル件数 (ドラフト・未同期保存・競合) を軽量カウント集計する ('Nothing' のテストモック時は各リスト API からフォールバック)
     , isPwaStandalone                  :: !(IO Bool)
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
+    , wasPageDiscarded                 :: !(IO Bool)
+      -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
     , loadPwaLastOpenedDoc             :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc             :: !(Text -> UserId -> DocumentId -> IO ())
@@ -268,6 +270,7 @@ offlineStoreBrowserEnv store = BrowserEnvPort
     , isMacPlatform            = store.isMacPlatform
     , readBrowserLocale        = store.readBrowserLocale
     , isPwaStandalone          = store.isPwaStandalone
+    , wasPageDiscarded         = store.wasPageDiscarded
     , loadPwaLastOpenedDoc     = store.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc     = store.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc    = store.clearPwaLastOpenedDoc
@@ -350,6 +353,7 @@ noopOfflineStore = OfflineStore
     , loadDocumentLocalBootstrap       = Nothing
     , checkLocalProtectedData          = Nothing
     , isPwaStandalone                  = noopBrowserEnvPort.isPwaStandalone
+    , wasPageDiscarded                 = noopBrowserEnvPort.wasPageDiscarded
     , loadPwaLastOpenedDoc             = noopBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = noopBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = noopBrowserEnvPort.clearPwaLastOpenedDoc
@@ -599,6 +603,7 @@ browserOfflineStore = OfflineStore
     , loadDocumentLocalBootstrap       = Just loadDocumentLocalBootstrapBrowser
     , checkLocalProtectedData          = Just checkLocalProtectedDataBrowser
     , isPwaStandalone                  = browserBrowserEnvPort.isPwaStandalone
+    , wasPageDiscarded                 = browserBrowserEnvPort.wasPageDiscarded
     , loadPwaLastOpenedDoc             = browserBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = browserBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = browserBrowserEnvPort.clearPwaLastOpenedDoc

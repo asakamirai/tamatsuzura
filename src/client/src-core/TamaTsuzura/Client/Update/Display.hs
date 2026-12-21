@@ -71,6 +71,8 @@ module TamaTsuzura.Client.Update.Display
     , handleCloseVersionInfoModal
     , handleRefreshVersionInfo
     , handleVersionDiagnosticsLoaded
+    , handleCopyRuntimeDiagnostics
+    , handleRuntimeDiagnosticsCopied
     , handleServerVersionLoadedResult
     , handleTriggerSwUpdateCheck
     , handleSwUpdateCheckCompleted
@@ -919,6 +921,7 @@ handleRefreshVersionInfo env = do
         modifyDeviceM $ \ d -> d
             { versionInfo = d.versionInfo
                 { serverState            = nextServerState
+                , runtimeDiagCopyOutcome = Nothing
                 , isCheckingSw           = False
                 , swCheckOutcome         = Nothing
                 , confirmingCacheRebuild = False
@@ -927,17 +930,23 @@ handleRefreshVersionInfo env = do
                 , fetchSeq               = nextFetchSeq
                 }
             }
-        io ((\ r1 r2 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2)) <$> env.diagnostics.readClientBuildInfo <*> env.diagnostics.readServiceWorkerStatus)
+        io
+            ( (\ r1 r2 r3 -> VersionInfoAct (VersionDiagnosticsLoaded nextFetchSeq r1 r2 r3))
+                <$> env.diagnostics.readClientBuildInfo
+                <*> env.diagnostics.readServiceWorkerStatus
+                <*> env.diagnostics.readRuntimeDiagnostics
+            )
         when shouldFetchServer $
             withAuthedApi env (fmap (VersionInfoAct . ServerVersionLoadedResult st.device.authSessionSeq nextFetchSeq) . fetchSystemVersion)
 
--- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータおよび Service Worker 稼働状態の取得完了 (取得世代, ビルド情報, SW 状態)
+-- | 'VersionDiagnosticsLoaded' アクションを処理する: クライアントメタデータ・SW 稼働状態および実行時診断の取得完了
 handleVersionDiagnosticsLoaded ::
        ReqSeq VersionFetchTag
     -> Ffi.ClientBuildInfo
     -> Ffi.ServiceWorkerStatus
+    -> Ffi.RuntimeDiagnostics
     -> Effect () () ClientState ClientAction
-handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
+handleVersionDiagnosticsLoaded fSeq buildInfo swSt runtimeDiag =
     modify $ \ s ->
         if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
             then
@@ -949,12 +958,43 @@ handleVersionDiagnosticsLoaded fSeq buildInfo swSt =
                 in  modifyDevice
                         (\ d -> d
                             { versionInfo = d.versionInfo
-                                { clientBuildInfo = buildInfo
-                                , swStatus        = nextSwStatus
+                                { clientBuildInfo    = buildInfo
+                                , swStatus           = nextSwStatus
+                                , runtimeDiagnostics = runtimeDiag
                                 }
                             }
                         )
                         s
+            else s
+
+-- | 'CopyRuntimeDiagnostics' アクションを処理する: 整形済み診断テキストをクリップボードへコピーする (M83 P-PWA-05)。
+handleCopyRuntimeDiagnostics :: ClientEnv -> Effect () () ClientState ClientAction
+handleCopyRuntimeDiagnostics env = do
+    st <- get
+    when (isSettingsTabOpen SettingsTabAbout st) $ do
+        let vi :: VersionInfoModalState
+            vi = st.device.versionInfo
+
+            report :: Text
+            report = Ffi.formatRuntimeDiagnosticsReport vi.clientBuildInfo vi.swStatus vi.runtimeDiagnostics
+        io (VersionInfoAct . RuntimeDiagnosticsCopied vi.fetchSeq <$> env.fileTransfer.copyText report)
+
+-- | 'RuntimeDiagnosticsCopied' アクションを処理する: 診断テキストのコピー結果をタブ内状態へ反映する。
+handleRuntimeDiagnosticsCopied ::
+       ReqSeq VersionFetchTag
+    -> Either Text ()
+    -> Effect () () ClientState ClientAction
+handleRuntimeDiagnosticsCopied fSeq eRes =
+    modify $ \ s ->
+        if isSettingsTabOpen SettingsTabAbout s && s.device.versionInfo.fetchSeq == fSeq
+            then modifyDevice
+                (\ d -> d
+                    { versionInfo = d.versionInfo
+                        { runtimeDiagCopyOutcome = Just eRes
+                        }
+                    }
+                )
+                s
             else s
 
 -- | 'ServerVersionLoadedResult' アクションを処理する: @GET /api/system/version@ の結果受信 (認証セッション世代, 取得世代, 結果)
@@ -1563,8 +1603,12 @@ handleVersionInfoAction env action = case action of
         handleCloseVersionInfoModal
     RefreshVersionInfo ->
         handleRefreshVersionInfo env
-    VersionDiagnosticsLoaded a1 a2 a3 ->
-        handleVersionDiagnosticsLoaded a1 a2 a3
+    VersionDiagnosticsLoaded a1 a2 a3 a4 ->
+        handleVersionDiagnosticsLoaded a1 a2 a3 a4
+    CopyRuntimeDiagnostics ->
+        handleCopyRuntimeDiagnostics env
+    RuntimeDiagnosticsCopied a1 a2 ->
+        handleRuntimeDiagnosticsCopied a1 a2
     ServerVersionLoadedResult a1 a2 a3 ->
         handleServerVersionLoadedResult env a1 a2 a3
     TriggerSwUpdateCheck ->

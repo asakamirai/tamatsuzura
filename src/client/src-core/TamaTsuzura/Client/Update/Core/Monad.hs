@@ -269,7 +269,8 @@ abortAllTransferHandles env st = for_ (workspaceMaybe st) $ \ ws -> do
 -- | バージョン情報タブの表示状態と一時メッセージを閉鎖状態へリセットする。
 closeVersionInfoState :: VersionInfoModalState -> VersionInfoModalState
 closeVersionInfoState vi = vi
-    { isCheckingSw           = False
+    { runtimeDiagCopyOutcome = Nothing
+    , isCheckingSw           = False
     , confirmingCacheRebuild = False
     , isRebuildingCache      = False
     , fetchSeq               = nextReqSeq vi.fetchSeq

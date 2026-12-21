@@ -1327,6 +1327,39 @@
     margin-top: 2px;
   }
 
+  .tt-version-details {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .tt-version-details-summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 0.93rem;
+    list-style: disclosure-closed inside;
+    user-select: none;
+    border-radius: 4px;
+  }
+
+  .tt-version-details-summary:focus-visible {
+    outline: 2px solid var(--tt-focus-ring);
+    outline-offset: 2px;
+  }
+
+  .tt-version-details[open] > .tt-version-details-summary {
+    list-style: disclosure-open inside;
+    margin-bottom: 4px;
+  }
+
+  .tt-version-diag-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
   .tt-version-rebuild-confirm {
     margin-top: 4px;
     padding: 0.6rem 0.75rem;
@@ -3032,6 +3065,19 @@
   }
 
   :root[data-effective-density="compact"] .tt-version-sw-actions {
+    gap: 0.32rem;
+    margin-top: 0.12rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-version-details {
+    gap: 0.32rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-version-details-summary {
+    font-size: 0.82rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-version-diag-actions {
     gap: 0.32rem;
     margin-top: 0.12rem;
   }
