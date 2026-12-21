@@ -60,7 +60,7 @@ handleListTemplates ::
     -> Maybe Text
     -> Handler (Headers '[Header "ETag" Text] TemplateListResponse)
 handleListTemplates storageRunner sessionCtx mIfNoneMatch = do
-    res <- runStorage storageRunner (\ handle -> Storage.listUserTemplates handle sessionCtx.authenticated.user.id)
+    res <- runStorage storageRunner (\ handle -> Storage.listTemplates handle sessionCtx.authenticated.user.id)
     respondWithETag mIfNoneMatch (computeJsonETag res) res
 
 -- | @GET /api/templates/:id@ — 指定テンプレートを単体取得する (所有者分離・ETag / 304 対応、M80 RF-API-05)。
@@ -71,7 +71,7 @@ handleGetTemplate ::
     -> Maybe Text
     -> Handler (Headers '[Header "ETag" Text] DocumentTemplate)
 handleGetTemplate storageRunner tplId sessionCtx mIfNoneMatch = do
-    tpl <- runStorage storageRunner (\ handle -> Storage.getUserTemplate handle sessionCtx.authenticated.user.id tplId)
+    tpl <- runStorage storageRunner (\ handle -> Storage.getTemplate handle sessionCtx.authenticated.user.id tplId)
     respondWithETag mIfNoneMatch (computeJsonETag tpl) tpl
 
 -- | @POST /api/templates@ — 新規文書テンプレートを作成する。
@@ -82,7 +82,7 @@ handleCreateTemplate ::
     -> Handler DocumentTemplate
 handleCreateTemplate storageRunner csrfSession rawReq = do
     req <- validateRawOrThrow validateRawUpsertTemplateRequest rawReq
-    runStorage storageRunner (\ handle -> Storage.createUserTemplate handle csrfSession.authenticated.user.id req)
+    runStorage storageRunner (\ handle -> Storage.createTemplate handle csrfSession.authenticated.user.id req)
 
 -- | @PUT /api/templates/:id@ — 既存文書テンプレートを更新する。
 handleUpdateTemplate ::
@@ -93,7 +93,7 @@ handleUpdateTemplate ::
     -> Handler DocumentTemplate
 handleUpdateTemplate storageRunner tplId csrfSession rawReq = do
     req <- validateRawOrThrow validateRawUpsertTemplateRequest rawReq
-    runStorage storageRunner (\ handle -> Storage.updateUserTemplate handle csrfSession.authenticated.user.id tplId req)
+    runStorage storageRunner (\ handle -> Storage.updateTemplate handle csrfSession.authenticated.user.id tplId req)
 
 -- | @DELETE /api/templates/:id@ — 文書テンプレートを削除する。
 handleDeleteTemplate ::
@@ -102,5 +102,5 @@ handleDeleteTemplate ::
     -> CsrfVerifiedSession
     -> Handler NoContent
 handleDeleteTemplate storageRunner tplId csrfSession = do
-    runStorage storageRunner (\ handle -> Storage.deleteUserTemplate handle csrfSession.authenticated.user.id tplId)
+    runStorage storageRunner (\ handle -> Storage.deleteTemplate handle csrfSession.authenticated.user.id tplId)
     pure NoContent

@@ -32,6 +32,7 @@ export const GUEST_DISPLAY_SETTINGS_STORAGE_KEY = "tamatsuzura_guest_display_set
 
 // Cross-tab sync, PWA restore, and Service Worker cache keys
 export const SYNC_CHANNEL_NAME = "tamatsuzura-sync-v1";
+export const SYNC_WEB_LOCK_PREFIX = "tamatsuzura-sync-";
 export const SYNC_LOCK_STORAGE_PREFIX = "tamatsuzura_sync_lock_";
 export const SYNC_LOCK_LEASE_MS = 30000;
 export const SYNC_LOCK_HEARTBEAT_MS = Math.floor(SYNC_LOCK_LEASE_MS / 3);

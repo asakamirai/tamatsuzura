@@ -118,8 +118,8 @@ viewConfirmDialog msgs state mode ws dlg = case dlg of
                 (msgs.organizeUi.confirmBulkPermanentDelPrefix <> Txt.pack (show cnt) <> msgs.organizeUi.confirmBulkPermanentDelSuffix)
                 msgs.actionConfirmPermanentDel
                 msgs.actionCancel
-                (BulkOrganizeAct BulkActConfirmPermanentDelete)
-                (BulkOrganizeAct BulkActCancelPermanentDelete)
+                (BulkOrganizeAct BulkConfirmPermanentDelete)
+                (BulkOrganizeAct BulkCancelPermanentDelete)
                 "tt-btn tt-btn-danger"
     DlgRestoreRevision revNo ->
         viewConfirmModal

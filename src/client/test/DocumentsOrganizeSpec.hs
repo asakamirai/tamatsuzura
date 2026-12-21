@@ -190,7 +190,6 @@ import           TamaTsuzura.Client.OfflineSync
     , LayoutDensity(..)
     , NetworkStatus(..)
     , OfflineBodySearchResult(..)
-    , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , TabDeleteKind(..)
@@ -214,9 +213,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeUserLocalStateJson
     , enqueuePendingSave
     , filterCachedDocumentsByFilter
-    , filterCachedDocumentsWithFilter
     , filterCachedSummariesByFilter
-    , filterCachedSummariesWithFilter
     , isLocalDocumentId
     , mergeBaseMetadata
     , mkLocalDocumentId
@@ -227,16 +224,19 @@ import           TamaTsuzura.Client.OfflineSync
     , toCachedDocumentSummary
     , userExtensionPrefsToServerPayload
     )
+import qualified TamaTsuzura.Client.OfflineSync       as OfflineSync
 import qualified TamaTsuzura.Common.Preferences       as Prefs
 import           TamaTsuzura.Client.Markdown
     ( LocatedMarkdownBlock(..)
+    , MarkdownPreviewOptions(..)
     , OutlineHeading(..)
     , PreviewSearchResult(..)
     , PreviewSearchSpec(..)
+    , defaultMarkdownPreviewOptions
     , evaluatePreviewSearch
     , firstPreviewMatchForLine
     , parseMarkdownLocated
-    , renderLocatedMarkdownBlocksWithSearch
+    , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandId(..)
@@ -364,7 +364,9 @@ import           Test.Hspec
 import           Test.QuickCheck                      (elements, forAll, listOf, property)
 import           TestHelpers
     ( recordingTransport
+    , mkOfflineTestFilter
     , setDisplayDevice
+    , setWorkspaceTemplates
     , ActiveEditor(..)
     , ConfirmDialog(..)
     , ActiveModal(..)
@@ -1742,9 +1744,9 @@ spec = do
                 cachedDocs = [CachedDocument uid doc1 sampleUtcTime, CachedDocument uid docInFolder sampleUtcTime]
                 cachedSums :: [CachedDocumentSummary]
                 cachedSums = map toCachedDocumentSummary cachedDocs
-            map (.id) (filterCachedDocumentsWithFilter uid StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc cachedDocs)
+            map (.id) (filterCachedDocumentsByFilter uid (mkOfflineTestFilter StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc) cachedDocs)
                 `shouldBe` [doc1.id]
-            map (.id) (filterCachedSummariesWithFilter uid StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc cachedSums)
+            map (.id) (filterCachedSummariesByFilter uid (mkOfflineTestFilter StatusActive "" Nothing FolderFilterRoot SortUpdatedDesc) cachedSums)
                 `shouldBe` [doc1.id]
 
             -- PendingSyncSave & BaseMetadataSnapshot JSON backward compatibility + TabDocPinned roundtrip
@@ -2704,24 +2706,27 @@ spec = do
                 d3 = mkOfflineDoc d3Base "Alpha secret-word 本文" FormatPlainText emptyTagSet True
                 cachedDocs :: [CachedDocument]
                 cachedDocs = map (\ d -> CachedDocument uid d sampleUtcTime) [d1, d2, d3]
-                flt :: OfflineDocumentFilter
-                flt = OfflineDocumentFilter
-                    { offlineStatus       = StatusActive
-                    , offlineRawSearch    = "alpha -没"
-                    , offlineTagFilter    = TagFilterTags tsAB TagModeAnd
-                    , offlineFolderFilter = FolderFilterAll
-                    , offlineFormatFilter = Just FormatMarkdown
-                    , offlinePinnedOnly   = True
-                    , offlineSortOrder    = SortUpdatedDesc
+                flt :: OfflineSync.OfflineDocumentFilter
+                flt = OfflineSync.OfflineDocumentFilter
+                    { OfflineSync.status       = StatusActive
+                    , OfflineSync.rawSearch    = "alpha -没"
+                    , OfflineSync.tagFilter    = TagFilterTags tsAB TagModeAnd
+                    , OfflineSync.folderFilter = FolderFilterAll
+                    , OfflineSync.formatFilter = Just FormatMarkdown
+                    , OfflineSync.pinnedOnly   = True
+                    , OfflineSync.sortOrder    = SortUpdatedDesc
                     }
             map (.id) (filterCachedDocumentsByFilter uid flt cachedDocs) `shouldBe` [d1.id]
 
-            let fltUntagged :: OfflineDocumentFilter
-                fltUntagged = flt
-                    { offlineRawSearch    = ""
-                    , offlineTagFilter    = TagFilterUntagged
-                    , offlineFormatFilter = Just FormatPlainText
-                    , offlinePinnedOnly   = True
+            let fltUntagged :: OfflineSync.OfflineDocumentFilter
+                fltUntagged = OfflineSync.OfflineDocumentFilter
+                    { OfflineSync.status       = flt.status
+                    , OfflineSync.rawSearch    = ""
+                    , OfflineSync.tagFilter    = TagFilterUntagged
+                    , OfflineSync.folderFilter = flt.folderFilter
+                    , OfflineSync.formatFilter = Just FormatPlainText
+                    , OfflineSync.pinnedOnly   = True
+                    , OfflineSync.sortOrder    = flt.sortOrder
                     }
                 cachedSums :: [CachedDocumentSummary]
                 cachedSums = map (\ d -> CachedDocumentSummary uid (toDocumentSummary d) sampleUtcTime) [d1, d2, d3]
@@ -2898,9 +2903,9 @@ spec = do
             case decodeOfflineBodySearchJson rawIdbJson of
                 Left err -> expectationFailure ("Expected valid OfflineBodySearchResult JSON, got: " <> Txt.unpack err)
                 Right parsedRes -> do
-                    parsedRes.obsDocIds `shouldBe` [d1Base.id, d2Base.id]
-                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just (Just 7)
-                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id parsedRes.obsMatches) `shouldBe` Just 4
+                    parsedRes.docIds `shouldBe` [d1Base.id, d2Base.id]
+                    fmap (fmap positiveIntValue . (.firstHitLine)) (Map.lookup d2Base.id parsedRes.matches) `shouldBe` Just (Just 7)
+                    fmap (positiveIntValue . (.matchCount)) (Map.lookup d2Base.id parsedRes.matches) `shouldBe` Just 4
 
                     authBase <- mkAuthenticatedState
                     uid <- mkSampleUserId "user-alice"
@@ -2985,7 +2990,7 @@ spec = do
                 ]
                 stEmptyErr
             wsSaved <- expectWorkspace stSaved
-            wsSaved.savedSearch.savedSearchFormOpen `shouldBe` False
+            wsSaved.savedSearch.isFormOpen `shouldBe` False
             wsSaved.savedSearch.savedSearchNameInput `shouldBe` ""
             length wsSaved.savedSearch.savedSearches `shouldBe` 1
             savedEntry <- case wsSaved.savedSearch.savedSearches of
@@ -2993,14 +2998,14 @@ spec = do
                 other -> do
                     expectationFailure ("Expected 1 saved search, got: " <> show other)
                     fail "unreachable"
-            savedEntry.ssName `shouldBe` "執筆中ピン留め"
-            fmap toText savedEntry.ssQuery `shouldBe` Just "第一章 -没"
+            savedEntry.name `shouldBe` "執筆中ピン留め"
+            fmap toText savedEntry.query `shouldBe` Just "第一章 -没"
             Right tsNovel <- pure (mkTagSet [tNovel])
-            savedEntry.ssTagFilter `shouldBe` TagFilterTags tsNovel TagModeAnd
-            savedEntry.ssFolderFilter `shouldBe` FolderFilterPath fpArc False
-            savedEntry.ssFormat `shouldBe` Just FormatMarkdown
-            savedEntry.ssPinned `shouldBe` True
-            savedEntry.ssSort `shouldBe` Just SortTitleAsc
+            savedEntry.tagFilter `shouldBe` TagFilterTags tsNovel TagModeAnd
+            savedEntry.folderFilter `shouldBe` FolderFilterPath fpArc False
+            savedEntry.format `shouldBe` Just FormatMarkdown
+            savedEntry.pinned `shouldBe` True
+            savedEntry.sort `shouldBe` Just SortTitleAsc
             renderHtml stSaved `shouldSatisfy` Txt.isInfixOf "tt-saved-searches-strip"
             renderHtml stSaved `shouldSatisfy` Txt.isInfixOf "tt-saved-search-chip-active"
 
@@ -3010,7 +3015,7 @@ spec = do
             wsCleared.filterState.searchInput `shouldBe` ""
             wsCleared.filterState.onlyPinned `shouldBe` False
             writeIORef reqRef []
-            (stApplied, _) <- runActionQueue env [DocumentsAct (ApplySavedSearch savedEntry.ssId)] stCleared
+            (stApplied, _) <- runActionQueue env [DocumentsAct (ApplySavedSearch savedEntry.id)] stCleared
             wsApplied <- expectWorkspace stApplied
             wsApplied.filterState.searchInput `shouldBe` "第一章 -没"
             filterSelectedTags wsApplied.filterState `shouldBe` [tNovel]
@@ -3024,13 +3029,25 @@ spec = do
 
             -- 32-item cap guard
             let fullSavedList :: [Prefs.SavedSearch]
-                fullSavedList = [ savedEntry { Prefs.ssId = "ss-cap-" <> Txt.pack (show i) } | i <- [1 .. Prefs.maxSavedSearchesCount] ]
+                fullSavedList =
+                    [ Prefs.SavedSearch
+                        { Prefs.id           = "ss-cap-" <> Txt.pack (show i)
+                        , Prefs.name         = savedEntry.name
+                        , Prefs.query        = savedEntry.query
+                        , Prefs.tagFilter    = savedEntry.tagFilter
+                        , Prefs.folderFilter = savedEntry.folderFilter
+                        , Prefs.format       = savedEntry.format
+                        , Prefs.pinned       = savedEntry.pinned
+                        , Prefs.sort         = savedEntry.sort
+                        }
+                    | i <- [1 .. Prefs.maxSavedSearchesCount]
+                    ]
                 stAtCap :: ClientState
                 stAtCap = withWs
                     (\ ws -> ws
                         { savedSearch = ws.savedSearch
                             { savedSearches        = fullSavedList
-                            , savedSearchFormOpen  = True
+                            , isFormOpen           = True
                             , savedSearchNameInput = "33件目"
                             }
                         })
@@ -3054,7 +3071,7 @@ spec = do
             (serverPayloadToUserExtensionPrefs 2 srvPayload Map.empty).savedSearches `shouldBe` [savedEntry]
 
             -- DeleteSavedSearch removes chip and persists
-            (stDeleted, _) <- runActionQueue env [DocumentsAct (DeleteSavedSearch savedEntry.ssId)] stApplied
+            (stDeleted, _) <- runActionQueue env [DocumentsAct (DeleteSavedSearch savedEntry.id)] stApplied
             wsField (.savedSearch.savedSearches) stDeleted `shouldBe` Just []
             savedLog <- readIORef savedPrefsRef
             length savedLog `shouldSatisfy` (>= 2)
@@ -3094,7 +3111,7 @@ spec = do
             -- Rendered HTML wraps matches in <mark class="tt-preview-search-match"> with active class + data attribute
             let renderedPreview :: Text
                 renderedPreview = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithSearch Nothing False (Just (PreviewSearchSpec "cat" False True 2)) wordBlocks)))
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions { mpoSearchSpec = Just (PreviewSearchSpec "cat" False True 2) } wordBlocks)))
             renderedPreview `shouldSatisfy` Txt.isInfixOf "class=\"tt-preview-search-match\""
             renderedPreview `shouldSatisfy` Txt.isInfixOf "class=\"tt-preview-search-match tt-preview-search-match-active\""
             renderedPreview `shouldSatisfy` Txt.isInfixOf "data-preview-match-active=\"true\""
@@ -3156,7 +3173,7 @@ spec = do
                     (\ ws -> ws
                         { filterState = defaultFilterState { searchInput = dirtyQuery, tagSelection = mkTagsFilter [tA, tB] }
                         , savedSearch = ws.savedSearch
-                            { savedSearchFormOpen  = True
+                            { isFormOpen           = True
                             , savedSearchNameInput = "長大クエリ保存"
                             }
                         })
@@ -3174,7 +3191,7 @@ spec = do
             case wsSavedLong.savedSearch.savedSearches of
                 [ssLong] ->
                     doesFilterMatchSavedSearch
-                        (wsLongSearch.filterState { searchInput = maybe "" toText ssLong.ssQuery, tagSelection = mkTagsFilter [tB, tA] })
+                        (wsLongSearch.filterState { searchInput = maybe "" toText ssLong.query, tagSelection = mkTagsFilter [tB, tA] })
                         ssLong
                         `shouldBe` True
                 other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
@@ -3726,8 +3743,8 @@ spec = do
 
             -- 1. Toggle bulk select mode & select all visible
             (stBulk, _) <- runActionQueue env
-                [ BulkOrganizeAct BulkActToggleSelectMode
-                , BulkOrganizeAct BulkActSelectAllVisible
+                [ BulkOrganizeAct BulkToggleSelectMode
+                , BulkOrganizeAct BulkSelectAllVisible
                 ]
                 stInit
             wsBulk <- expectWorkspace stBulk
@@ -3740,7 +3757,7 @@ spec = do
             bulkHtml `shouldSatisfy` Txt.isInfixOf "tt-doc-select-checkbox"
             bulkHtml `shouldSatisfy` Txt.isInfixOf ("2" <> jaMessages.organizeUi.bulkSelectedCountSuffix)
 
-            -- 2. 200-doc cap enforced on BulkActToggleDoc
+            -- 2. 200-doc cap enforced on BulkToggleDoc
             extraIds <- mapM (\ i -> expectRight (mkDocumentId ("doc-m66-cap-" <> Txt.pack (show i)))) [1 .. maxBatchDocumentIds]
             overflowId <- expectRight (mkDocumentId "doc-m66-cap-overflow")
             let cappedSet :: Set.Set DocumentId
@@ -3748,22 +3765,22 @@ spec = do
 
                 stAtCap :: ClientState
                 stAtCap = withWs (\ ws -> ws { bulkOrganize = ws.bulkOrganize { selectedDocIds = cappedSet } }) stBulk
-            (stOver, _) <- runActionQueue env [BulkOrganizeAct (BulkActToggleDoc overflowId)] stAtCap
+            (stOver, _) <- runActionQueue env [BulkOrganizeAct (BulkToggleDoc overflowId)] stAtCap
             wsField (Set.size . (.bulkOrganize.selectedDocIds)) stOver `shouldBe` Just maxBatchDocumentIds
             statusNoticeMessage stOver `shouldBe` Just jaMessages.organizeUi.bulkSelectLimitNotice
 
             -- 3. Batch add tags rejects empty input cleanly
             (stEmptyTagErr, _) <- runActionQueue env
-                [ BulkOrganizeAct (BulkActSetPanel BulkPanelAddTags)
-                , BulkOrganizeAct (BulkActUpdateTagsInput "  ")
-                , BulkOrganizeAct BulkActSubmitAddTags
+                [ BulkOrganizeAct (BulkSetPanel BulkPanelAddTags)
+                , BulkOrganizeAct (BulkUpdateTagsInput "  ")
+                , BulkOrganizeAct BulkSubmitAddTags
                 ]
                 stBulk
             stEmptyTagErr.device.lastError `shouldBe` Just (formatValidationError jaMessages (QueryValError EmptyBatchTags))
 
             -- 4. Batch soft delete hits POST /api/documents/batch, clears selected doc/cache/MRU & selection
             writeIORef reqRef []
-            (stAfterSoft, _) <- runActionQueue env [BulkOrganizeAct BulkActSubmitSoftDelete] stBulk
+            (stAfterSoft, _) <- runActionQueue env [BulkOrganizeAct BulkSubmitSoftDelete] stBulk
             reqsSoft <- readIORef reqRef
             any (\ r -> r.method == MethodPost && r.url == "/api/documents/batch") reqsSoft `shouldBe` True
             selectedDocumentMaybe stAfterSoft `shouldBe` Nothing
@@ -3775,7 +3792,7 @@ spec = do
             -- 5. Offline guard blocks batch mutation with clear error
             let stOffline :: ClientState
                 stOffline = withDev (\ d -> d { networkStatus = NetworkOffline }) stBulk
-            (stOffErr, _) <- runActionQueue env [BulkOrganizeAct BulkActSubmitSoftDelete] stOffline
+            (stOffErr, _) <- runActionQueue env [BulkOrganizeAct BulkSubmitSoftDelete] stOffline
             stOffErr.device.lastError `shouldBe` Just jaMessages.organizeUi.errBulkRequiresOnline
 
             -- 6. Trash two-step permanent delete modal & confirmation
@@ -3791,7 +3808,7 @@ spec = do
                             }
                         })
                     baseSt
-            (stConfirmOpen, _) <- runActionQueue env [BulkOrganizeAct BulkActRequestPermanentDelete] stTrashBulk
+            (stConfirmOpen, _) <- runActionQueue env [BulkOrganizeAct BulkRequestPermanentDelete] stTrashBulk
             isConfirmBulkPermanentDeleteOpen stConfirmOpen `shouldBe` True
             let modalHtml :: Text
                 modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stConfirmOpen (viewClient jaMessages stConfirmOpen)))
@@ -3888,9 +3905,9 @@ spec = do
                         })
                     baseSt
             (stRenamedFolder, _) <- runActionQueue env
-                [ BulkOrganizeAct (BulkActOpenFolderManage fpOld)
-                , BulkOrganizeAct (BulkActUpdateFolderRenameInput (toText fpNew))
-                , BulkOrganizeAct BulkActSubmitRenameFolder
+                [ BulkOrganizeAct (BulkOpenFolderManage fpOld)
+                , BulkOrganizeAct (BulkUpdateFolderRenameInput (toText fpNew))
+                , BulkOrganizeAct BulkSubmitRenameFolder
                 ]
                 stFolderBase
             wsRenamedFolder <- expectWorkspace stRenamedFolder
@@ -3902,9 +3919,9 @@ spec = do
             let stDelFolderBase :: ClientState
                 stDelFolderBase = withEditorDoc docInFolder stFolderBase
             (stDeletedFolder, _) <- runActionQueue env
-                [ BulkOrganizeAct (BulkActOpenFolderManage fpOld)
-                , BulkOrganizeAct BulkActRequestDeleteFolderTrash
-                , BulkOrganizeAct BulkActConfirmDeleteFolderTrash
+                [ BulkOrganizeAct (BulkOpenFolderManage fpOld)
+                , BulkOrganizeAct BulkRequestDeleteFolderTrash
+                , BulkOrganizeAct BulkConfirmDeleteFolderTrash
                 ]
                 stDelFolderBase
             wsField (.filterState.folderSelection) stDeletedFolder `shouldBe` Just FolderSelectAll
@@ -3927,20 +3944,20 @@ spec = do
             tagViewHtml `shouldSatisfy` Txt.isInfixOf "tt-tag-manager-toggle-btn"
 
             (stRenamedTag, _) <- runActionQueue env
-                [ BulkOrganizeAct BulkActToggleTagManager
-                , BulkOrganizeAct (BulkActSelectManageTag tagOld)
-                , BulkOrganizeAct (BulkActUpdateTagRenameInput (toText tagNew))
-                , BulkOrganizeAct BulkActSubmitRenameTag
+                [ BulkOrganizeAct BulkToggleTagManager
+                , BulkOrganizeAct (BulkSelectManageTag tagOld)
+                , BulkOrganizeAct (BulkUpdateTagRenameInput (toText tagNew))
+                , BulkOrganizeAct BulkSubmitRenameTag
                 ]
                 stTagBase
             wsField (filterSelectedTags . (.filterState)) stRenamedTag `shouldBe` Just [tagNew]
 
             writeIORef reqRef []
             (stDeletedTag, _) <- runActionQueue env
-                [ BulkOrganizeAct BulkActToggleTagManager
-                , BulkOrganizeAct (BulkActSelectManageTag tagOld)
-                , BulkOrganizeAct BulkActRequestDeleteTag
-                , BulkOrganizeAct BulkActConfirmDeleteTag
+                [ BulkOrganizeAct BulkToggleTagManager
+                , BulkOrganizeAct (BulkSelectManageTag tagOld)
+                , BulkOrganizeAct BulkRequestDeleteTag
+                , BulkOrganizeAct BulkConfirmDeleteTag
                 ]
                 stTagBase
             wsField (filterSelectedTags . (.filterState)) stDeletedTag `shouldBe` Just [tagNew]
@@ -4064,24 +4081,24 @@ spec = do
             ttags <- expectRight (mkTagSetFromTexts ["日報", "work"])
             let upsertReq :: UpsertTemplateRequest
                 upsertReq = UpsertTemplateRequest
-                    { reqTplName          = tname
-                    , reqTplTitleTemplate = ttitle
-                    , reqTplBodyTemplate  = tbody
-                    , reqTplFormat        = FormatMarkdown
-                    , reqTplFolder        = Just tfolder
-                    , reqTplTags          = ttags
+                    { name          = tname
+                    , titleTemplate = ttitle
+                    , bodyTemplate  = tbody
+                    , format        = FormatMarkdown
+                    , folder        = Just tfolder
+                    , tags          = ttags
                     }
                 sampleTpl :: DocumentTemplate
                 sampleTpl = DocumentTemplate
-                    { tplId            = tid
-                    , tplName          = tname
-                    , tplTitleTemplate = ttitle
-                    , tplBodyTemplate  = tbody
-                    , tplFormat        = FormatMarkdown
-                    , tplFolder        = Just tfolder
-                    , tplTags          = ttags
-                    , tplCreatedAt     = sampleUtcTime
-                    , tplUpdatedAt     = sampleUtcTime
+                    { id            = tid
+                    , name          = tname
+                    , titleTemplate = ttitle
+                    , bodyTemplate  = tbody
+                    , format        = FormatMarkdown
+                    , folder        = Just tfolder
+                    , tags          = ttags
+                    , createdAt     = sampleUtcTime
+                    , updatedAt     = sampleUtcTime
                     }
             (buildListTemplatesRequest defaultApiBaseUrl).url `shouldBe` "/api/templates"
             (buildDeleteTemplateRequest defaultApiBaseUrl csrf tid).url `shouldBe` "/api/templates/tpl-pref-1"
@@ -4128,20 +4145,27 @@ spec = do
             tbody1 <- expectRight (mkTemplateBody "# {{title}}\n- 日付: {{date}}")
             let createdTpl :: DocumentTemplate
                 createdTpl = DocumentTemplate
-                    { tplId            = tid1
-                    , tplName          = tname1
-                    , tplTitleTemplate = ttitle1
-                    , tplBodyTemplate  = tbody1
-                    , tplFormat        = FormatMarkdown
-                    , tplFolder        = Just curFolder
-                    , tplTags          = curTags
-                    , tplCreatedAt     = sampleUtcTime
-                    , tplUpdatedAt     = sampleUtcTime
+                    { id            = tid1
+                    , name          = tname1
+                    , titleTemplate = ttitle1
+                    , bodyTemplate  = tbody1
+                    , format        = FormatMarkdown
+                    , folder        = Just curFolder
+                    , tags          = curTags
+                    , createdAt     = sampleUtcTime
+                    , updatedAt     = sampleUtcTime
                     }
                 updatedTpl :: DocumentTemplate
-                updatedTpl = createdTpl
-                    { tplName      = tname2
-                    , tplUpdatedAt = sampleLaterUtcTime
+                updatedTpl = DocumentTemplate
+                    { id            = createdTpl.id
+                    , name          = tname2
+                    , titleTemplate = createdTpl.titleTemplate
+                    , bodyTemplate  = createdTpl.bodyTemplate
+                    , format        = createdTpl.format
+                    , folder        = createdTpl.folder
+                    , tags          = createdTpl.tags
+                    , createdAt     = createdTpl.createdAt
+                    , updatedAt     = sampleLaterUtcTime
                     }
             savedPrefsRef <- newIORef ([] :: [UserExtensionPrefs])
             savedTplsRef <- newIORef ([] :: [[DocumentTemplate]])
@@ -4166,15 +4190,15 @@ spec = do
 
             -- Open modal -> fill from current doc -> create template
             (stCreated, _) <- runActionQueue env
-                [ TemplateAct TplActOpenModal
-                , TemplateAct TplActFillFromCurrentDoc
-                , TemplateAct (TplActUpdateName "議事録雛形")
-                , TemplateAct TplActSubmitForm
+                [ TemplateAct TemplateOpenModal
+                , TemplateAct TemplateFillFromCurrentDoc
+                , TemplateAct (TemplateUpdateName "議事録雛形")
+                , TemplateAct TemplateSubmitForm
                 ]
                 st0
             isTemplateModalOpen stCreated `shouldBe` True
             wsCreated <- expectWorkspace stCreated
-            map (.tplId) wsCreated.templates `shouldBe` [tid1]
+            map (.id) wsCreated.templates `shouldBe` [tid1]
             wsCreated.prefsSync.prefsDirty `shouldBe` False
             readIORef savedPrefsRef `shouldReturn` []
             savedTpls1 <- readIORef savedTplsRef
@@ -4184,15 +4208,15 @@ spec = do
 
             -- Edit -> Update -> 2-step Delete
             (stUpdated, _) <- runActionQueue env
-                [ TemplateAct (TplActStartEdit tid1)
-                , TemplateAct (TplActUpdateName "議事録雛形v2")
-                , TemplateAct TplActSubmitForm
+                [ TemplateAct (TemplateStartEdit tid1)
+                , TemplateAct (TemplateUpdateName "議事録雛形v2")
+                , TemplateAct TemplateSubmitForm
                 ]
                 stCreated
-            wsField (map (toText . (.tplName)) . (.templates)) stUpdated `shouldBe` Just ["議事録雛形v2"]
+            wsField (map (toText . (.name)) . (.templates)) stUpdated `shouldBe` Just ["議事録雛形v2"]
             (stDeleted, _) <- runActionQueue env
-                [ TemplateAct (TplActRequestDelete tid1)
-                , TemplateAct (TplActConfirmDelete tid1)
+                [ TemplateAct (TemplateRequestDelete tid1)
+                , TemplateAct (TemplateConfirmDelete tid1)
                 ]
                 stUpdated
             wsField (.templates) stDeleted `shouldBe` Just []
@@ -4201,11 +4225,11 @@ spec = do
             let stOff :: ClientState
                 stOff = withDev (\ d -> d { networkStatus = NetworkOffline }) stCreated
             (stOffTried, _) <- runActionQueue env
-                [ TemplateAct (TplActUpdateName "オフライン登録")
-                , TemplateAct TplActSubmitForm
+                [ TemplateAct (TemplateUpdateName "オフライン登録")
+                , TemplateAct TemplateSubmitForm
                 ]
                 stOff
-            wsField (.templateModal.tplFormError) stOffTried `shouldBe` Just (Just jaMessages.templateUi.errTemplateRequiresOnline)
+            wsField (.templateModal.formError) stOffTried `shouldBe` Just (Just jaMessages.templateUi.errTemplateRequiresOnline)
 
         it "expands template variables online & offline, guards dirty navigation, and exposes Command Palette entries" $ do
             authBase <- mkAuthenticatedState
@@ -4218,20 +4242,20 @@ spec = do
             ttags1 <- expectRight (mkTagSetFromTexts ["日報"])
             let dailyTpl :: DocumentTemplate
                 dailyTpl = DocumentTemplate
-                    { tplId            = tid1
-                    , tplName          = tname1
-                    , tplTitleTemplate = ttitle1
-                    , tplBodyTemplate  = tbody1
-                    , tplFormat        = FormatMarkdown
-                    , tplFolder        = Just tfolder1
-                    , tplTags          = ttags1
-                    , tplCreatedAt     = sampleUtcTime
-                    , tplUpdatedAt     = sampleUtcTime
+                    { id            = tid1
+                    , name          = tname1
+                    , titleTemplate = ttitle1
+                    , bodyTemplate  = tbody1
+                    , format        = FormatMarkdown
+                    , folder        = Just tfolder1
+                    , tags          = ttags1
+                    , createdAt     = sampleUtcTime
+                    , updatedAt     = sampleUtcTime
                     }
                 stReady :: ClientState
                 stReady = withEditorDoc existingDoc
                     $ withDev (\ d -> d { tzOffsetMinutes = 540 })
-                    $ withWs (\ ws -> ws { templates = [dailyTpl] }) authBase
+                    $ withWs (setWorkspaceTemplates [dailyTpl]) authBase
 
             -- 1. Command Palette includes both AppCmdOpenTemplateModal and per-template PalKeyTemplateCreate
             let palCmds :: [QuickCommandCandidate ClientAction]
@@ -4256,9 +4280,9 @@ spec = do
                     pure (Right (mkHttpResponse 200 (encodeStrict (TemplateListResponse [dailyTpl]))))
 
             (stOnlineCreated, _) <- runActionQueue baseEnv
-                [ TemplateAct TplActOpenModal
-                , TemplateAct (TplActUpdateCreateTitle "スプリント計画")
-                , TemplateAct (TplActRequestCreateDoc tid1)
+                [ TemplateAct TemplateOpenModal
+                , TemplateAct (TemplateUpdateCreateTitle "スプリント計画")
+                , TemplateAct (TemplateRequestCreateDoc tid1)
                 ]
                 stReady
             isTemplateModalOpen stOnlineCreated `shouldBe` False
@@ -4280,12 +4304,12 @@ spec = do
                         (\ ws -> ws
                             { activeModal   = Just ModalTemplate
                             , templateModal = ws.templateModal
-                                { tplCreateTitleInput = "保留タイトル"
+                                { createTitleInput = "保留タイトル"
                                 }
                             })
                         stReady
             (stPrompted, _) <- runActionQueue baseEnv
-                [ TemplateAct (TplActRequestCreateDoc tid1) ]
+                [ TemplateAct (TemplateRequestCreateDoc tid1) ]
                 stDirty
             pendingNavigationMaybe stPrompted `shouldBe` Just (NavCreateFromTemplate dailyTpl "保留タイトル")
             writeIORef postedCreateRef Nothing
@@ -4300,11 +4324,11 @@ spec = do
                     $ withWs
                         (\ ws -> ws
                             { activeModal   = Just ModalCommandPalette
-                            , templateModal = ws.templateModal { tplCreateTitleInput = "古い入力は無視される" }
+                            , templateModal = ws.templateModal { createTitleInput = "古い入力は無視される" }
                             })
                         stReady
             (stOffCreated, _) <- runActionQueue baseEnv
-                [ TemplateAct (TplActRequestCreateDoc tid1) ]
+                [ TemplateAct (TemplateRequestCreateDoc tid1) ]
                 stOfflinePal
             isCommandPaletteOpen stOffCreated `shouldBe` False
             wsField (elem (PalKeyTemplateCreate tid1) . (.quickPalette.recentCmdKeys)) stOffCreated `shouldBe` Just True
@@ -4322,9 +4346,9 @@ spec = do
                     (\ ws -> ws
                         { activeModal   = Just ModalTemplate
                         , templateModal = ws.templateModal
-                            { tplPreviewId        = Just tid1
-                            , tplPreviewNow       = Just sampleLaterUtcTime
-                            , tplCreateTitleInput = "プレビュー題"
+                            { previewId        = Just tid1
+                            , previewNow       = Just sampleLaterUtcTime
+                            , createTitleInput = "プレビュー題"
                             }
                         })
                     stReady

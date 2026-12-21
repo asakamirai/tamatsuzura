@@ -7,7 +7,7 @@
 module TamaTsuzura.Server.Storage.Document
     ( -- * 文書 CRUD (所有者分離)
       createDocument
-    , createDocumentWith
+    , createDocumentAt
     , createDocumentWithIdempotency
     , createDocumentWithIdempotencyStatus
     , getDocument
@@ -185,20 +185,20 @@ createDocumentWithIdempotencyStatus handle ownerId mClientReqId req = do
     now <- getCurrentTime
     case mkDocumentId (UUID.toText rawUuid) of
         Left err    -> pure (Left (StorageValidationError err))
-        Right docId -> createDocumentWithKeyStatus handle ownerId docId now mClientReqId req
+        Right docId -> createDocumentWithIdempotencyAt handle ownerId docId now mClientReqId req
 
 -- | 明示的に指定した所有者 'UserId'・'DocumentId'・作成日時を用いて文書を新規作成する。
-createDocumentWith ::
+createDocumentAt ::
        StorageHandle
     -> UserId
     -> DocumentId
     -> UTCTime
     -> CreateDocumentRequest
     -> IO (Either StorageError Document)
-createDocumentWith handle ownerId docId now req =
-    (fmap . fmap) fst (createDocumentWithKeyStatus handle ownerId docId now Nothing req)
+createDocumentAt handle ownerId docId now req =
+    (fmap . fmap) fst (createDocumentWithIdempotencyAt handle ownerId docId now Nothing req)
 
-createDocumentWithKeyStatus ::
+createDocumentWithIdempotencyAt ::
        StorageHandle
     -> UserId
     -> DocumentId
@@ -206,7 +206,7 @@ createDocumentWithKeyStatus ::
     -> Maybe Text
     -> CreateDocumentRequest
     -> IO (Either StorageError (Document, Bool))
-createDocumentWithKeyStatus handle ownerId docId now mClientReqId req =
+createDocumentWithIdempotencyAt handle ownerId docId now mClientReqId req =
     case validateCreateDocumentRequest req of
         Left err -> pure (Left (StorageValidationError err))
         Right validatedReq ->

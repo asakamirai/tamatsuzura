@@ -17,10 +17,10 @@ import           TamaTsuzura.Client.I18n.Documents
     , TemplateUiMessages
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( EditorToolsMessages
+    ( EditorToolsUiMessages
     , MacroUiMessages
     , ShortcutUiMessages
-    , WritingStatsMessages
+    , WritingStatsUiMessages
     )
 import           TamaTsuzura.Client.I18n.Revisions  (DiffUiMessages)
 import           TamaTsuzura.Client.I18n.Settings
@@ -1057,9 +1057,9 @@ data UiMessages = UiMessages
       -- ^ バージョン情報・Service Worker 稼働状態モーダル用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , macroUi                        :: !MacroUiMessages
       -- ^ キーボードマクロ録画・再生・スロット管理 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
-    , writingStatsUi                 :: !WritingStatsMessages
+    , writingStatsUi                 :: !WritingStatsUiMessages
       -- ^ 執筆統計ポップオーバー・選択文字数・目標進捗 UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
-    , editorToolsUi                  :: !EditorToolsMessages
+    , editorToolsUi                  :: !EditorToolsUiMessages
       -- ^ 不可視文字可視化・コード折りたたみ・アウトライン UI 用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)
     , paletteUi                      :: !PaletteUiMessages
       -- ^ 文書クイックスイッチャーおよび拡張コマンドパレット用分割文言 (UiMessages レコード幅肥大化を抑止するため分離)

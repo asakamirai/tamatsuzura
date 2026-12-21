@@ -1,10 +1,9 @@
-{-# LANGUAGE CPP                        #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NoFieldSelectors           #-}
-{-# LANGUAGE OverloadedRecordDot        #-}
-{-# LANGUAGE OverloadedStrings          #-}
-{-# LANGUAGE StandaloneDeriving         #-}
+{-# LANGUAGE CPP                   #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 module TamaTsuzura.Client.Api
     ( -- * ベース URL・アプリベースパス・HTTP トランスポート抽象
@@ -297,8 +296,12 @@ import           TamaTsuzura.Common.Validation (ValidationError)
 -- | REST API 接続先のベース URL (末尾スラッシュを正規化除去済み)。
 -- 既定値は空文字 (同一オリジンの相対パス @/api/...@) とし、CGI サブディレクトリ配置やテスト接続時は
 -- 任意のプレフィックス (例: @"/notes"@ や @"http://127.0.0.1:8080"@) を指定できる。
-newtype ApiBaseUrl = ApiBaseUrl Text
-    deriving (Eq, Ord, ToText)
+newtype ApiBaseUrl = ApiBaseUrl
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText ApiBaseUrl where
+    toText base = base.unWrap
 
 instance Show ApiBaseUrl where
     show = Txt.unpack . toText
@@ -315,8 +318,12 @@ mkApiBaseUrl raw = ApiBaseUrl (Txt.dropWhileEnd (== '/') (Txt.strip raw))
 -- 'ApiBaseUrl' はクロスオリジン URL (例: @"http://127.0.0.1:8080"@) を許容するのに対し、
 -- History API (@pushState@ / @replaceState@) は同一オリジンパスのみ受理するため型で厳密に分離する。
 -- 空文字 (オリジンルート) または先頭 @/@・末尾 @/@ なしの正規化済みパスのみを保持する。
-newtype AppBasePath = AppBasePath Text
-    deriving (Eq, Ord, ToText)
+newtype AppBasePath = AppBasePath
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText AppBasePath where
+    toText base = base.unWrap
 
 instance Show AppBasePath where
     show = Txt.unpack . toText

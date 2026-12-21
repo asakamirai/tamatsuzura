@@ -12,14 +12,7 @@ module TamaTsuzura.Client.Markdown.Render.Miso
     , firstPreviewMatchForLine
     , pretokenizeCodeBlocks
       -- * Miso プレビューレンダラ
-    , renderMarkdownBlocks
-    , renderMarkdownBlocksWithCodeCopy
-    , renderLocatedMarkdownBlocks
-    , renderLocatedMarkdownBlocksWithCodeCopy
-    , renderLocatedMarkdownBlocksWithOptions
-    , renderLocatedMarkdownBlocksWithSearch
     , renderLocatedMarkdownBlocksWithFullOptions
-    , renderMarkdownView
     ) where
 
 import qualified Data.Char                         as Char
@@ -58,7 +51,6 @@ import           TamaTsuzura.Client.Markdown.Ast
     , TableAlign(..)
     , TaskToggleConfig(..)
     , calloutKindSlug
-    , defaultMarkdownPreviewOptions
     , firstVisibleCharInList
     , footnoteRefAnchorId
     , inlinesPlainText
@@ -72,7 +64,6 @@ import           TamaTsuzura.Client.Markdown.Ast
     , taskItemClassName
     )
 import           TamaTsuzura.Client.Markdown.Outline (extractOutlineHeadings)
-import           TamaTsuzura.Client.Markdown.Parser  (parseMarkdown)
 import           TamaTsuzura.Common.DocLink          (extractInternalDocumentIdFromUrl)
 import           TamaTsuzura.Common.Markdown.Slug
     ( assignUniqueSlug
@@ -83,64 +74,6 @@ import           TamaTsuzura.Common.ToText           (ToText(..))
 -- | プレビュー内検索でハイライト・計上する一致件数の上限。
 maxPreviewSearchMatches :: Int
 maxPreviewSearchMatches = 1000
-
--- | パース済み Markdown ブロック AST を安全な Miso 'View' ツリーへレンダリングする。
--- 各見出しへ決定的な @id@ アンカー属性を付与し、TOC リンクと一致させる。
-renderMarkdownBlocks :: [MarkdownBlock] -> View context props model action
-renderMarkdownBlocks = renderMarkdownBlocksWithCodeCopy Nothing
-
--- | コードブロックの言語ラベルおよびワンクリックコピー設定を指定して Markdown ブロック AST を描画する。
-renderMarkdownBlocksWithCodeCopy ::
-       forall context props model action.
-       Maybe (CodeBlockCopyConfig action)
-    -> [MarkdownBlock]
-    -> View context props model action
-renderMarkdownBlocksWithCodeCopy mCopyCfg blocks =
-    let opts :: MarkdownPreviewOptions action
-        opts = defaultMarkdownPreviewOptions { mpoCodeCopy = mCopyCfg }
-
-        tocHeadings :: [OutlineHeading]
-        tocHeadings = extractOutlineHeadings (map (LocatedMarkdownBlock 1 1) blocks)
-    in  H.div_ [ HP.class_ "tt-md-preview" ] (fst3 (renderBlocks opts tocHeadings Nothing Set.empty 0 blocks))
-
--- | ソース行範囲付きブロック AST を安全な Miso 'View' ツリーへレンダリングする。
--- 各トップレベルブロックのルート要素へ @data-source-line@ / @data-source-line-end@ を付与する。
-renderLocatedMarkdownBlocks :: [LocatedMarkdownBlock] -> View context props model action
-renderLocatedMarkdownBlocks = renderLocatedMarkdownBlocksWithCodeCopy Nothing
-
--- | コードブロックコピー設定を指定し、ソース行範囲 (@data-source-line@ / @data-source-line-end@) 付きで
--- Markdown ブロック AST を描画する。M48 の分割ペイン双方向スクロール同期・クリックジャンプで利用する。
-renderLocatedMarkdownBlocksWithCodeCopy ::
-       Maybe (CodeBlockCopyConfig action)
-    -> [LocatedMarkdownBlock]
-    -> View context props model action
-renderLocatedMarkdownBlocksWithCodeCopy mCopyCfg =
-    renderLocatedMarkdownBlocksWithOptions mCopyCfg False
-
--- | コードブロックコピー設定および縦書き向け縦中横 (@\<span class="tt-md-tcy"\>@) 有効フラグを指定して、
--- ソース行範囲付き Markdown ブロック AST を描画する。
-renderLocatedMarkdownBlocksWithOptions ::
-       Maybe (CodeBlockCopyConfig action)
-    -> Bool
-    -> [LocatedMarkdownBlock]
-    -> View context props model action
-renderLocatedMarkdownBlocksWithOptions mCopyCfg useTcy =
-    renderLocatedMarkdownBlocksWithSearch mCopyCfg useTcy Nothing
-
--- | プレビュー内検索ハイライト ('PreviewSearchSpec') を伴ってソース行範囲付き Markdown ブロック AST を描画する。
--- @mSearch@ が 'Nothing' または空クエリ時は検索走査を行わず通常描画と同一経路で描画する。
-renderLocatedMarkdownBlocksWithSearch ::
-       Maybe (CodeBlockCopyConfig action)
-    -> Bool
-    -> Maybe PreviewSearchSpec
-    -> [LocatedMarkdownBlock]
-    -> View context props model action
-renderLocatedMarkdownBlocksWithSearch mCopyCfg useTcy mSearch =
-    renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions
-        { mpoCodeCopy   = mCopyCfg
-        , mpoUseTcy     = useTcy
-        , mpoSearchSpec = mSearch
-        }
 
 -- | すべてのプレビュー描画オプション ('MarkdownPreviewOptions') を指定して
 -- ソース行範囲付きブロック AST を描画する (M67 Phase 1)。
@@ -160,15 +93,11 @@ renderLocatedMarkdownBlocksWithFullOptions opts locatedBlocks =
             [ HP.class_ (if opts.mpoUseTcy then "tt-md-preview tt-md-preview-vertical" else "tt-md-preview") ]
             (fst3 (renderLocatedBlocks opts tocHeadings activeSearch Set.empty 0 0 locatedBlocks))
 
--- | Markdown テキストを直接安全な Miso 'View' へレンダリングする。
-renderMarkdownView :: Text -> View context props model action
-renderMarkdownView = renderMarkdownBlocks . parseMarkdown
-
 fst3 :: (a, b, c) -> a
 fst3 (x, _, _) = x
 
 -- | プレビュー内検索の一致総数・上限超過フラグ・アクティブ一致の所属ブロック番号を純粋に算出する。
--- 'renderLocatedMarkdownBlocksWithSearch' と完全に同一の AST 走査順を用いるため、
+-- 'renderLocatedMarkdownBlocksWithFullOptions' と完全に同一の AST 走査順を用いるため、
 -- カウンタ値と描画される @\<mark\>@ の 1 始まり連番が常に厳密一致する。
 evaluatePreviewSearch :: PreviewSearchSpec -> [LocatedMarkdownBlock] -> PreviewSearchResult
 evaluatePreviewSearch spec locatedBlocks

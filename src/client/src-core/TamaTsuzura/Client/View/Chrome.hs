@@ -70,7 +70,7 @@ import           TamaTsuzura.Client.DraftStorage (StoredDraft(..))
 import           TamaTsuzura.Client.Ids          (ReqSeq(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , StaticUiLabels(..)
     , UiMessages(..)
     , VersionUiMessages(..)
@@ -103,6 +103,7 @@ import           TamaTsuzura.Client.View.Common
     , viewErrorBanner
     , viewPasswordField
     , viewSettingsIcon
+    , viewStaticAdaptiveLabel
     , viewThemeIcon
     )
 import           TamaTsuzura.Common.Auth         (UserProfile)
@@ -272,13 +273,6 @@ viewAuthScreen msgs allowReg form =
                 }
             ]
 
--- | 事前エンコード済み 'MisoString' を使って通常／コンパクト併置ラベルを描画する。
-viewStaticAdaptiveLabel :: MisoString -> MisoString -> [View () () ClientState ClientAction]
-viewStaticAdaptiveLabel fullLbl compactLbl =
-    [ H.span_ [ HP.class_ "tt-label-full" ] [ text fullLbl ]
-    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text compactLbl ]
-    ]
-
 -- | アプリケーション上部ヘッダ（ブランド・接続/同期バッジ・新規作成・メニュー）を描画する。
 viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
@@ -346,10 +340,10 @@ viewHeader msgs state =
         let themeLabel :: Text
             themeStaticLabel :: MisoString
             (themeLabel, themeStaticLabel) = case state.device.displaySettings.synced.theme of
-                ThemeSystem       -> (msgs.displayThemeSystem,                   lbls.lblDisplayThemeSystem)
-                ThemeLight        -> (msgs.displayThemeLight,                    lbls.lblDisplayThemeLight)
-                ThemeDark         -> (msgs.displayThemeDark,                     lbls.lblDisplayThemeDark)
-                ThemeSepia        -> (msgs.editorToolsUi.displayThemeSepia,      lbls.lblDisplayThemeSepia)
+                ThemeSystem       -> (msgs.displayThemeSystem,                     lbls.lblDisplayThemeSystem)
+                ThemeLight        -> (msgs.displayThemeLight,                      lbls.lblDisplayThemeLight)
+                ThemeDark         -> (msgs.displayThemeDark,                       lbls.lblDisplayThemeDark)
+                ThemeSepia        -> (msgs.editorToolsUi.displayThemeSepia,        lbls.lblDisplayThemeSepia)
                 ThemeHighContrast -> (msgs.editorToolsUi.displayThemeHighContrast, lbls.lblDisplayThemeHighContrast)
 
             ariaLabel :: Text
@@ -551,7 +545,7 @@ viewHeaderMenuItems msgs state =
                       , HP.aria_ "label" lbls.lblActionOpenTemplateModalAria
                       , HP.title_ lbls.lblActionOpenTemplateModalAria
                       , HP.aria_ "expanded" (if isTemplateModalOpen state then "true" else "false")
-                      , HE.onClick (TemplateAct TplActOpenModal)
+                      , HE.onClick (TemplateAct TemplateOpenModal)
                       ] <> disabledAttr (ws.isLoggingOut || authModeIsSwrPending authMode)
                     )
                     [ text lbls.lblActionOpenTemplateModal ]

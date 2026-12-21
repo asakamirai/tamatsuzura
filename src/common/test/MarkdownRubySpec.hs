@@ -61,6 +61,7 @@ import           TamaTsuzura.Common.Text
     , stripInlineMarkdownForSlug
     , toHeadingAnchorId
     )
+import           TamaTsuzura.Common.ToText          (ToText(..))
 import           Test.Hspec
     ( Spec
     , describe
@@ -581,4 +582,14 @@ spec = do
                     info.snippet `shouldSatisfy` Txt.isSuffixOf "…"
             matchesSearchFields (parseSearchQueryText "work") "無題" "本文" (either (const Nothing) Just (mkFolderPath "work/notes")) emptyTagSet
                 `shouldBe` True
+
+        it "delegates Show to ToText for RubyStyle and BoutenConvertMode (RF-XCT-01)" $ do
+            map toText ([minBound .. maxBound] :: [RubyStyle])
+                `shouldBe` ["aozora_auto", "aozora_explicit", "half_pipe_aozora", "markdown_brace"]
+            map show ([minBound .. maxBound] :: [RubyStyle])
+                `shouldBe` ["aozora_auto", "aozora_explicit", "half_pipe_aozora", "markdown_brace"]
+            map toText ([minBound .. maxBound] :: [BoutenConvertMode])
+                `shouldBe` ["keep_kakuyomu", "ruby_dots", "aozora_note", "strip"]
+            map show ([minBound .. maxBound] :: [BoutenConvertMode])
+                `shouldBe` ["keep_kakuyomu", "ruby_dots", "aozora_note", "strip"]
 

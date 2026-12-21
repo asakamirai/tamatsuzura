@@ -74,7 +74,7 @@ import           Data.Set                  (Set)
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
-import           TamaTsuzura.Client.I18n   (EditorToolsMessages(..), MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
+import           TamaTsuzura.Client.I18n   (EditorToolsUiMessages(..), MacroUiMessages(..), ShortcutUiMessages(..), UiMessages(..))
 import           TamaTsuzura.Client.Macro  (MacroSlotId(..))
 import           TamaTsuzura.Common.Text   (ToText(..))
 import           TamaTsuzura.ExtensionApi  (CommandId(..), ExtensionId(..))
@@ -770,12 +770,12 @@ findResetConflicts platform customMap knownExtCmds target = case target of
         in  dedupPreserveOrder rawConflicts
   where
     dedupPreserveOrder :: [ShortcutTarget] -> [ShortcutTarget]
-    dedupPreserveOrder = snd . foldl' step (Set.empty, [])
+    dedupPreserveOrder = reverse . snd . foldl' step (Set.empty, [])
       where
         step :: (Set ShortcutTarget, [ShortcutTarget]) -> ShortcutTarget -> (Set ShortcutTarget, [ShortcutTarget])
         step (seen, acc) item
             | Set.member item seen = (seen, acc)
-            | otherwise            = (Set.insert item seen, acc <> [item])
+            | otherwise            = (Set.insert item seen, item : acc)
 
 -- | 指定操作のカスタマイズを解除し、既定値（拡張・マクロスロットの場合は未割当）へ戻す。
 -- 標準操作の既定キー復帰時に他操作と競合する場合は、競合元を自動的に整理して一意性不変条件を維持する。

@@ -1,9 +1,9 @@
-{-# LANGUAGE CPP                        #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NoFieldSelectors           #-}
-{-# LANGUAGE OverloadedStrings          #-}
-{-# LANGUAGE StandaloneDeriving         #-}
+{-# LANGUAGE CPP                   #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 -- | Markdown パーサ・アウトライン抽出・各レンダラで共有する AST 型、オプション型、
 -- 安全 URL 型および純粋テキスト／CSS 補助関数群。
@@ -71,8 +71,12 @@ import           TamaTsuzura.Common.ToText          (ToText(..))
 -- | XSS 対策として許可済みスキームまたは安全な相対パスのみを保持する検証済み URL 型。
 -- コンストラクタを非公開とすることで、'javascript:' や 'data:' 等の危険な URI が
 -- プレビュー DOM の @href@ / @src@ 属性へ到達することをコンパイル時に防止する。
-newtype SafeUrl = SafeUrl Text
-    deriving (Eq, Ord, ToText)
+newtype SafeUrl = SafeUrl
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText SafeUrl where
+    toText u = u.unWrap
 
 instance Show SafeUrl where
     show = Txt.unpack . toText

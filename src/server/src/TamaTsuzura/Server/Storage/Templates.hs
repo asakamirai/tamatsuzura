@@ -6,14 +6,14 @@
 
 module TamaTsuzura.Server.Storage.Templates
     ( -- * 文書テンプレート CRUD 永続化 (所有者分離・上限保護・使用量計上)
-      listUserTemplates
-    , listUserTemplatesInTx
-    , getUserTemplate
-    , createUserTemplate
-    , createUserTemplateWith
-    , updateUserTemplate
-    , updateUserTemplateAt
-    , deleteUserTemplate
+      listTemplates
+    , listTemplatesInTx
+    , getTemplate
+    , createTemplate
+    , createTemplateAt
+    , updateTemplate
+    , updateTemplateAt
+    , deleteTemplate
       -- * フォルダ／タグ一括整理時のテンプレート連動更新 (内部共有・M77 RF-DB-07)
     , cascadeRenameFolderInTemplatesInTx
     , cascadeClearFolderInTemplatesInTx
@@ -83,7 +83,7 @@ import           TamaTsuzura.Server.Storage.Usage
     )
 
 data TemplateDbRow = TemplateDbRow
-    { tplId         :: !Text
+    { id            :: !Text
     , name          :: !Text
     , titleTemplate :: !Text
     , bodyTemplate  :: !Text
@@ -127,7 +127,7 @@ instance FromRow ExistingTemplateUsageRow where
             <*> field
 
 data TemplateFolderRow = TemplateFolderRow
-    { tplId  :: !Text
+    { id     :: !Text
     , folder :: !Text
     }
 
@@ -135,7 +135,7 @@ instance FromRow TemplateFolderRow where
     fromRow = TemplateFolderRow <$> field <*> field
 
 data TemplateTagsRow = TemplateTagsRow
-    { tplId    :: !Text
+    { id       :: !Text
     , tagsJson :: !Text
     }
 
@@ -143,18 +143,18 @@ instance FromRow TemplateTagsRow where
     fromRow = TemplateTagsRow <$> field <*> field
 
 -- | 指定ユーザーが所有する文書テンプレート一覧を更新日時降順で取得する (書き込みロック非取得)。
-listUserTemplates ::
+listTemplates ::
        StorageHandle
     -> UserId
     -> IO (Either StorageError TemplateListResponse)
-listUserTemplates handle ownerId =
-    runReadTx handle (listUserTemplatesInTx ownerId)
+listTemplates handle ownerId =
+    runReadTx handle (listTemplatesInTx ownerId)
 
 -- | 読み取り専用トランザクション内で指定ユーザー所有の文書テンプレート一覧を取得する。
-listUserTemplatesInTx ::
+listTemplatesInTx ::
        UserId
     -> StorageTx 'ReadOnly TemplateListResponse
-listUserTemplatesInTx ownerId = do
+listTemplatesInTx ownerId = do
     rows <- txQuery
         "SELECT id, name, title_template, body_template, format, folder, tags_json, created_at, updated_at\
         \ FROM document_templates\
@@ -164,17 +164,17 @@ listUserTemplatesInTx ownerId = do
         :: StorageTx 'ReadOnly [TemplateDbRow]
     items <- txLiftEither (traverse decodeTemplateRow rows)
     pure TemplateListResponse
-        { tplItems = items
+        { templates = items
         }
 
 -- | 指定ユーザーが所有する単一の文書テンプレートを ID で取得する (厳格な所有者分離・書き込みロック非取得)。
 -- 未存在または他ユーザー所有の場合は 'TemplateNotFound' を返す。
-getUserTemplate ::
+getTemplate ::
        StorageHandle
     -> UserId
     -> TemplateId
     -> IO (Either StorageError DocumentTemplate)
-getUserTemplate handle ownerId tplId =
+getTemplate handle ownerId tplId =
     runReadTx handle $ do
         mRow <- txQueryOptional
             ("document_templates primary key: " <> toText tplId)
@@ -189,27 +189,27 @@ getUserTemplate handle ownerId tplId =
             Just row -> txLiftEither (decodeTemplateRow row)
 
 -- | 新しい UUIDv4 の 'TemplateId' と現在時刻で指定ユーザー所有のテンプレートを作成する。
-createUserTemplate ::
+createTemplate ::
        StorageHandle
     -> UserId
     -> UpsertTemplateRequest
     -> IO (Either StorageError DocumentTemplate)
-createUserTemplate handle ownerId req = do
+createTemplate handle ownerId req = do
     rawUuid <- UUID4.nextRandom
     now <- getCurrentTime
     case mkTemplateId (UUID.toText rawUuid) of
         Left err    -> pure (Left (StorageValidationError err))
-        Right tplId -> createUserTemplateWith handle ownerId tplId now req
+        Right tplId -> createTemplateAt handle ownerId tplId now req
 
 -- | 明示的な 'TemplateId' と作成日時を用いてテンプレートを作成する (決定論的テスト対応)。
-createUserTemplateWith ::
+createTemplateAt ::
        StorageHandle
     -> UserId
     -> TemplateId
     -> UTCTime
     -> UpsertTemplateRequest
     -> IO (Either StorageError DocumentTemplate)
-createUserTemplateWith handle ownerId tplId now rawReq =
+createTemplateAt handle ownerId tplId now rawReq =
     case validateUpsertTemplateRequest rawReq of
         Left err -> pure (Left (StorageValidationError err))
         Right req ->
@@ -237,16 +237,16 @@ createUserTemplateWith handle ownerId tplId now rawReq =
                     timestampUs = utcTimeToUnixMicros timestamp
 
                     tagsJsonText :: Text
-                    tagsJsonText = encodeTagsJson req.reqTplTags
+                    tagsJsonText = encodeTagsJson req.tags
 
                     mFolderTxt :: Maybe Text
-                    mFolderTxt = fmap toText req.reqTplFolder
+                    mFolderTxt = fmap toText req.folder
 
                     addedBytes :: Int64
                     addedBytes = templateContentBytes
-                        (toText req.reqTplName)
-                        (toText req.reqTplTitleTemplate)
-                        (toText req.reqTplBodyTemplate)
+                        (toText req.name)
+                        (toText req.titleTemplate)
+                        (toText req.bodyTemplate)
                         mFolderTxt
                         tagsJsonText
                 checkTemplateQuotaWithTrashPurge handle ownerId now addedBytes
@@ -256,12 +256,12 @@ createUserTemplateWith handle ownerId tplId now rawReq =
                     \ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                     ( ( toText tplId
                       , toText ownerId
-                      , toText req.reqTplName
-                      , toText req.reqTplTitleTemplate
-                      , toText req.reqTplBodyTemplate
+                      , toText req.name
+                      , toText req.titleTemplate
+                      , toText req.bodyTemplate
                       )
                     SQLite.:.
-                      ( toText req.reqTplFormat
+                      ( toText req.format
                       , mFolderTxt
                       , tagsJsonText
                       , timestampUs
@@ -270,37 +270,37 @@ createUserTemplateWith handle ownerId tplId now rawReq =
                     )
                 applyTemplateBytesDeltaInTx ownerId addedBytes
                 pure DocumentTemplate
-                    { tplId            = tplId
-                    , tplName          = req.reqTplName
-                    , tplTitleTemplate = req.reqTplTitleTemplate
-                    , tplBodyTemplate  = req.reqTplBodyTemplate
-                    , tplFormat        = req.reqTplFormat
-                    , tplFolder        = req.reqTplFolder
-                    , tplTags          = req.reqTplTags
-                    , tplCreatedAt     = timestamp
-                    , tplUpdatedAt     = timestamp
+                    { id            = tplId
+                    , name          = req.name
+                    , titleTemplate = req.titleTemplate
+                    , bodyTemplate  = req.bodyTemplate
+                    , format        = req.format
+                    , folder        = req.folder
+                    , tags          = req.tags
+                    , createdAt     = timestamp
+                    , updatedAt     = timestamp
                     }
 
 -- | 現在時刻で指定ユーザー所有のテンプレートを更新する。
-updateUserTemplate ::
+updateTemplate ::
        StorageHandle
     -> UserId
     -> TemplateId
     -> UpsertTemplateRequest
     -> IO (Either StorageError DocumentTemplate)
-updateUserTemplate handle ownerId tplId req = do
+updateTemplate handle ownerId tplId req = do
     now <- getCurrentTime
-    updateUserTemplateAt handle ownerId tplId now req
+    updateTemplateAt handle ownerId tplId now req
 
 -- | 明示的な更新日時を用いて指定ユーザー所有のテンプレートを更新する (決定論的テスト対応)。
-updateUserTemplateAt ::
+updateTemplateAt ::
        StorageHandle
     -> UserId
     -> TemplateId
     -> UTCTime
     -> UpsertTemplateRequest
     -> IO (Either StorageError DocumentTemplate)
-updateUserTemplateAt handle ownerId tplId now rawReq =
+updateTemplateAt handle ownerId tplId now rawReq =
     case validateUpsertTemplateRequest rawReq of
         Left err -> pure (Left (StorageValidationError err))
         Right req ->
@@ -322,10 +322,10 @@ updateUserTemplateAt handle ownerId tplId now rawReq =
                             updatedAtUs = utcTimeToUnixMicros updatedAt
 
                             tagsJsonText :: Text
-                            tagsJsonText = encodeTagsJson req.reqTplTags
+                            tagsJsonText = encodeTagsJson req.tags
 
                             mFolderTxt :: Maybe Text
-                            mFolderTxt = fmap toText req.reqTplFolder
+                            mFolderTxt = fmap toText req.folder
 
                             oldBytes :: Int64
                             oldBytes = templateContentBytes
@@ -337,9 +337,9 @@ updateUserTemplateAt handle ownerId tplId now rawReq =
 
                             newBytes :: Int64
                             newBytes = templateContentBytes
-                                (toText req.reqTplName)
-                                (toText req.reqTplTitleTemplate)
-                                (toText req.reqTplBodyTemplate)
+                                (toText req.name)
+                                (toText req.titleTemplate)
+                                (toText req.bodyTemplate)
                                 mFolderTxt
                                 tagsJsonText
 
@@ -356,10 +356,10 @@ updateUserTemplateAt handle ownerId tplId now rawReq =
                             \     tags_json = ?,\
                             \     updated_at = ?\
                             \ WHERE id = ? AND owner_id = ?"
-                            ( ( toText req.reqTplName
-                              , toText req.reqTplTitleTemplate
-                              , toText req.reqTplBodyTemplate
-                              , toText req.reqTplFormat
+                            ( ( toText req.name
+                              , toText req.titleTemplate
+                              , toText req.bodyTemplate
+                              , toText req.format
                               )
                             SQLite.:.
                               ( mFolderTxt
@@ -371,24 +371,24 @@ updateUserTemplateAt handle ownerId tplId now rawReq =
                             )
                         applyTemplateBytesDeltaInTx ownerId deltaBytes
                         pure DocumentTemplate
-                            { tplId            = tplId
-                            , tplName          = req.reqTplName
-                            , tplTitleTemplate = req.reqTplTitleTemplate
-                            , tplBodyTemplate  = req.reqTplBodyTemplate
-                            , tplFormat        = req.reqTplFormat
-                            , tplFolder        = req.reqTplFolder
-                            , tplTags          = req.reqTplTags
-                            , tplCreatedAt     = createdAt
-                            , tplUpdatedAt     = updatedAt
+                            { id            = tplId
+                            , name          = req.name
+                            , titleTemplate = req.titleTemplate
+                            , bodyTemplate  = req.bodyTemplate
+                            , format        = req.format
+                            , folder        = req.folder
+                            , tags          = req.tags
+                            , createdAt     = createdAt
+                            , updatedAt     = updatedAt
                             }
 
 -- | 指定ユーザー所有のテンプレートを削除し、@user_storage_usage.templates_bytes@ を減算する。
-deleteUserTemplate ::
+deleteTemplate ::
        StorageHandle
     -> UserId
     -> TemplateId
     -> IO (Either StorageError ())
-deleteUserTemplate handle ownerId tplId =
+deleteTemplate handle ownerId tplId =
     runImmediateTx handle $ do
         mExisting <- txQueryOptional
             ("document_templates primary key: " <> toText tplId)
@@ -442,7 +442,7 @@ cascadeRenameFolderInTemplatesInTx ownerId fromTxt toTxt = do
                 | otherwise             = toTxt <> Txt.drop (Txt.length fromTxt) row.folder
         in  case mkFolderPath nextPath of
                 Left vErr -> Left (StorageValidationError vErr)
-                Right _   -> Right (row.tplId, row.folder, nextPath)
+                Right _   -> Right (row.id, row.folder, nextPath)
 
     applyUpdate :: Int64 -> (Text, Text, Text) -> StorageTx 'ReadWrite Int64
     applyUpdate !accDelta (tid, oldFolder, newFolder) = do
@@ -532,7 +532,7 @@ cascadeTransformTemplateTagsInTx ownerId transformTags = do
                     nextJson = encodeTagsJson nextTagSet
                 txExecute
                     "UPDATE document_templates SET tags_json = ? WHERE id = ? AND owner_id = ?"
-                    (nextJson, row.tplId, toText ownerId)
+                    (nextJson, row.id, toText ownerId)
                 pure (accDelta + utf8ByteLen nextJson - utf8ByteLen row.tagsJson)
 
 checkTemplateQuotaWithTrashPurge ::
@@ -562,8 +562,8 @@ decodeTagsJson rawJson =
 
 decodeTemplateRow :: TemplateDbRow -> Either StorageError DocumentTemplate
 decodeTemplateRow row = do
-    tplId        <- mapValidationToCorrupted "id" (mkTemplateId row.tplId)
-    tplName      <- mapValidationToCorrupted "name" (mkTemplateName row.name)
+    tid          <- mapValidationToCorrupted "id" (mkTemplateId row.id)
+    tname        <- mapValidationToCorrupted "name" (mkTemplateName row.name)
     tplTitleTpl  <- mapValidationToCorrupted "title_template" (mkTemplateTitlePattern row.titleTemplate)
     tplBodyTpl   <- mapValidationToCorrupted "body_template" (mkTemplateBody row.bodyTemplate)
     tplFormat    <- mapValidationToCorrupted "format" (parseDocumentFormat row.format)
@@ -572,13 +572,13 @@ decodeTemplateRow row = do
     tplCreatedAt <- unixMicrosToUtcTime row.createdAt
     tplUpdatedAt <- unixMicrosToUtcTime row.updatedAt
     Right DocumentTemplate
-        { tplId            = tplId
-        , tplName          = tplName
-        , tplTitleTemplate = tplTitleTpl
-        , tplBodyTemplate  = tplBodyTpl
-        , tplFormat        = tplFormat
-        , tplFolder        = tplFolder
-        , tplTags          = tplTags
-        , tplCreatedAt     = tplCreatedAt
-        , tplUpdatedAt     = tplUpdatedAt
+        { id            = tid
+        , name          = tname
+        , titleTemplate = tplTitleTpl
+        , bodyTemplate  = tplBodyTpl
+        , format        = tplFormat
+        , folder        = tplFolder
+        , tags          = tplTags
+        , createdAt     = tplCreatedAt
+        , updatedAt     = tplUpdatedAt
         }

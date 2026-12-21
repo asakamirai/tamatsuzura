@@ -153,7 +153,7 @@ import           TamaTsuzura.Client.FolderTree
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
     , formatBackupParseError
@@ -3035,13 +3035,13 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm im
                     Left importErr ->
                         let msg :: Text
                             msg = formatFileImportError env.messages (withImportFileName imported.fileName importErr)
-                        in  (seqIdx + 1, accDocs, accFail + 1, accErrs <> [msg])
+                        in  (seqIdx + 1, accDocs, accFail + 1, msg : accErrs)
                     Right createReq ->
                         case mkLocalDocumentId now seqIdx of
                             Left _ ->
                                 let msg :: Text
                                     msg = prefixFileNameForError imported.fileName env.messages.errImportFailedPrefix
-                                in  (seqIdx + 1, accDocs, accFail + 1, accErrs <> [msg])
+                                in  (seqIdx + 1, accDocs, accFail + 1, msg : accErrs)
                             Right localId ->
                                 let localDoc :: Document
                                     localDoc = Document
@@ -3086,9 +3086,9 @@ runOfflineLocalImport env uid seqNo fromTrash targetFolder targetTags parseFm im
                                         }
                                 in  (seqIdx + 1, (localDoc, pendingItem, cachedRec) : accDocs, accFail, accErrs)
 
-            (_, createdTuplesRev, totalFails, allErrs) =
-                foldl' stepFile (startSeq + 1, [], length readErrors, readErrors) importedFiles
-        pure (BackupZipAct (OfflineImportCreated seqNo (reverse createdTuplesRev) totalFails (summarizeImportErrors allErrs)))
+            (_, createdTuplesRev, totalFails, allErrsRev) =
+                foldl' stepFile (startSeq + 1, [], length readErrors, reverse readErrors) importedFiles
+        pure (BackupZipAct (OfflineImportCreated seqNo (reverse createdTuplesRev) totalFails (summarizeImportErrors (reverse allErrsRev))))
 
 startBulkExportBodyFetch :: ClientEnv -> SessionSeq -> BulkExportOnlineJob -> [DocumentSummary] -> Effect () () ClientState ClientAction
 startBulkExportBodyFetch env seqNo job summaries =
@@ -3412,8 +3412,19 @@ buildZipListQuery ZipScopeCurrentFilter flt mCursor =
 filterPendingSavesForZipScope :: UserId -> ZipExportScope -> FilterState -> [PendingSyncSave] -> [PendingSyncSave]
 filterPendingSavesForZipScope _ ZipScopeAllActive _ pss = pss
 filterPendingSavesForZipScope uid ZipScopeCurrentFilter flt pss =
-    let offlineFlt :: OfflineDocumentFilter
-        offlineFlt = (filterStateToOfflineFilter flt) { offlineStatus = StatusActive }
+    let baseOffline :: OfflineDocumentFilter
+        baseOffline = filterStateToOfflineFilter flt
+
+        offlineFlt :: OfflineDocumentFilter
+        offlineFlt = OfflineDocumentFilter
+            { status       = StatusActive
+            , rawSearch    = baseOffline.rawSearch
+            , tagFilter    = baseOffline.tagFilter
+            , folderFilter = baseOffline.folderFilter
+            , formatFilter = baseOffline.formatFilter
+            , pinnedOnly   = baseOffline.pinnedOnly
+            , sortOrder    = baseOffline.sortOrder
+            }
 
         matchedIds :: Set DocumentId
         matchedIds = Set.fromList $ map (.id) $ filterCachedDocumentsByFilter
@@ -3480,11 +3491,22 @@ selectOfflineZipTargets uid effectiveScope mBodyMatchIds ws storedSummaries =
             ZipScopeAllActive ->
                 (Set.toList allCachedIdSet, rawLocalOnly)
             ZipScopeCurrentFilter ->
-                let offlineFlt :: OfflineDocumentFilter
-                    offlineFlt = (filterStateToOfflineFilter ws.filterState) { offlineStatus = StatusActive }
+                let baseOffline :: OfflineDocumentFilter
+                    baseOffline = filterStateToOfflineFilter ws.filterState
+
+                    offlineFlt :: OfflineDocumentFilter
+                    offlineFlt = OfflineDocumentFilter
+                        { status       = StatusActive
+                        , rawSearch    = baseOffline.rawSearch
+                        , tagFilter    = baseOffline.tagFilter
+                        , folderFilter = baseOffline.folderFilter
+                        , formatFilter = baseOffline.formatFilter
+                        , pinnedOnly   = baseOffline.pinnedOnly
+                        , sortOrder    = baseOffline.sortOrder
+                        }
 
                     offlineFltNoSearch :: OfflineDocumentFilter
-                    offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
+                    offlineFltNoSearch = offlineFlt { rawSearch = "" }
 
                     parsedSearch :: ParsedSearchQuery
                     parsedSearch = parseSearchQueryText ws.filterState.searchInput

@@ -60,7 +60,7 @@ import           TamaTsuzura.Common.Markdown.Syntax
     )
 
 -- | ソース行範囲付きブロック AST からトップレベル見出し一覧を抽出し、
--- プレビュー DOM (@renderMarkdownBlocks@) と完全に同一の重複連番付きアンカー ID を付与する。
+-- プレビュー DOM (@renderLocatedMarkdownBlocksWithFullOptions@) と完全に同一の重複連番付きアンカー ID を付与する。
 -- 引用ブロック ('MdBlockQuote') 内の見出しはアウトライン項目には含めないが、
 -- プレビュー DOM との ID 一致を保つため使用済みスラグ集合へ反映する。
 extractOutlineHeadings :: [LocatedMarkdownBlock] -> [OutlineHeading]

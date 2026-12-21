@@ -677,10 +677,10 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                                             _                             -> toStoredDraft uid curDoc ed.draft curDoc.updatedAt
 
                                                         wasRecording :: Bool
-                                                        wasRecording = ws.macroUiState.macroRecording
+                                                        wasRecording = ws.macroUiState.recording
 
                                                         wasReplaying :: Bool
-                                                        wasReplaying = isJust ws.macroUiState.macroActiveReplayId
+                                                        wasReplaying = isJust ws.macroUiState.activeReplayId
                                                     -- 未フラッシュ入力回収 → 孤立ドラフト即時永続化 → エディタリセットを単一 io_ で直列化し、
                                                     -- 非同期の CmdResetEditor による直前キー入力の破棄レースを確実に防ぐ。
                                                     io_ $ do
@@ -724,9 +724,9 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                                                     , storedDrafts       = Map.insert docId orphanDraft w.storedDrafts
                                                                     , orphanedDrafts     = Map.insert docId orphanDraft w.orphanedDrafts
                                                                     , macroUiState       = w.macroUiState
-                                                                        { macroRecording      = False
-                                                                        , macroStepCount      = 0
-                                                                        , macroActiveReplayId = Nothing
+                                                                        { recording      = False
+                                                                        , stepCount      = 0
+                                                                        , activeReplayId = Nothing
                                                                         }
                                                                     , mobilePane         = PaneList
                                                                     }

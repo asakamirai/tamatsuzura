@@ -142,16 +142,10 @@ module TamaTsuzura.Client.OfflineSync
     , buildConflictRecoveryRequest
     , computeSyncStatus
     , OfflineDocumentFilter(..)
-    , filterCachedDocuments
-    , filterCachedDocumentsSorted
-    , filterCachedDocumentsWithFilter
     , filterCachedDocumentsByFilter
     , computeOfflineSearchMatches
     , computeOfflineBacklinks
-    , filterCachedSummariesSorted
-    , filterCachedSummariesWithFilter
     , filterCachedSummariesByFilter
-    , collectCachedTagsAndFolders
     , collectCachedTagsByStatus
     , collectCachedTagCountsByStatus
     , sortDocumentSummaries
@@ -230,17 +224,11 @@ import           TamaTsuzura.Client.OfflineSync.PrefsStorage
 import           TamaTsuzura.Client.OfflineSync.Query
     ( OfflineDocumentFilter(..)
     , collectCachedTagCountsByStatus
-    , collectCachedTagsAndFolders
     , collectCachedTagsByStatus
     , computeOfflineBacklinks
     , computeOfflineSearchMatches
-    , filterCachedDocuments
     , filterCachedDocumentsByFilter
-    , filterCachedDocumentsSorted
-    , filterCachedDocumentsWithFilter
     , filterCachedSummariesByFilter
-    , filterCachedSummariesSorted
-    , filterCachedSummariesWithFilter
     , sortDocumentSummaries
     )
 import           TamaTsuzura.Client.OfflineSync.Settings

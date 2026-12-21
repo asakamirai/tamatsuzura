@@ -25,7 +25,7 @@ module TamaTsuzura.Server.Storage
     , recalculateStorageUsage
       -- * 文書 CRUD (re-export)
     , createDocument
-    , createDocumentWith
+    , createDocumentAt
     , createDocumentWithIdempotency
     , createDocumentWithIdempotencyStatus
     , getDocument
@@ -79,13 +79,13 @@ module TamaTsuzura.Server.Storage
     , upsertUserCursorPositions
     , upsertUserCursorPositionsAt
       -- * 文書テンプレート CRUD (re-export)
-    , listUserTemplates
-    , getUserTemplate
-    , createUserTemplate
-    , createUserTemplateWith
-    , updateUserTemplate
-    , updateUserTemplateAt
-    , deleteUserTemplate
+    , listTemplates
+    , getTemplate
+    , createTemplate
+    , createTemplateAt
+    , updateTemplate
+    , updateTemplateAt
+    , deleteTemplate
       -- * ワークスペース統合・一括取得 (re-export, M77 RF-API-04)
     , fetchWorkspaceBootstrap
     , fetchWorkspaceBootstrapAt
@@ -163,7 +163,7 @@ import           TamaTsuzura.Server.Storage.Connection
     )
 import           TamaTsuzura.Server.Storage.Document
     ( createDocument
-    , createDocumentWith
+    , createDocumentAt
     , createDocumentWithIdempotency
     , createDocumentWithIdempotencyStatus
     , getDocument
@@ -241,13 +241,13 @@ import           TamaTsuzura.Server.Storage.Revision
     , updateRevisionMetadata
     )
 import           TamaTsuzura.Server.Storage.Templates
-    ( createUserTemplate
-    , createUserTemplateWith
-    , deleteUserTemplate
-    , getUserTemplate
-    , listUserTemplates
-    , updateUserTemplate
-    , updateUserTemplateAt
+    ( createTemplate
+    , createTemplateAt
+    , deleteTemplate
+    , getTemplate
+    , listTemplates
+    , updateTemplate
+    , updateTemplateAt
     )
 import           TamaTsuzura.Server.Storage.Trash
     ( getUserStorageUsageSummary

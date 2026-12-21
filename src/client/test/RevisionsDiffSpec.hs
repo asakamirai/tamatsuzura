@@ -399,7 +399,7 @@ spec = do
                 sOpen = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor docAtRev2)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen  = True
+                        { isOpen         = True
                         , documentId     = Just doc1.id
                         , listRequestSeq = mkReqSeq 1
                         , isLoadingList  = True
@@ -419,7 +419,7 @@ spec = do
                     False
                     (Left (ClientNetworkError "closed"))
                     (withDev (\ d -> d { lastError = Just "keep-me" })
-                        (withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = False } }) sOpen))
+                        (withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isOpen = False } }) sOpen))
 
                 sListLoaded :: ClientState
                 sListLoaded = applyRevisionListLoaded jaMessages (mkReqSeq 1) doc1.id False (Right listRes) sOpen
@@ -471,7 +471,7 @@ spec = do
             wsRestored.restoringRevisionDoc `shouldBe` Nothing
             (activeDraftOrEmpty sRestored).body `shouldBe` DocumentBody "初版本文"
             statusNoticeMessage sRestored `shouldBe` Just jaMessages.noticeRevisionRestored
-            rhReset.isHistoryOpen `shouldBe` False
+            rhReset.isOpen `shouldBe` False
             rhReset.listRequestSeq `shouldBe` nextReqSeq wsDetailLoaded.revisionHistory.listRequestSeq
             rhReset.detailRequestSeq `shouldBe` nextReqSeq wsDetailLoaded.revisionHistory.detailRequestSeq
 
@@ -614,7 +614,7 @@ spec = do
             -- 1. Open history panel -> loads list and auto-fetches latest revision detail (r2)
             (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] s0
             ws1 <- expectWorkspace s1
-            ws1.revisionHistory.isHistoryOpen `shouldBe` True
+            ws1.revisionHistory.isOpen `shouldBe` True
             ws1.revisionHistory.totalRevisions `shouldBe` 2
             ws1.revisionHistory.selectedRevision `shouldBe` Just rev2
             ws1.revisionHistory.revisionDetail `shouldBe` Just detail2
@@ -695,7 +695,7 @@ spec = do
             -- 6. Close history panel
             (s4, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] sSaved
             ws4 <- expectWorkspace s4
-            ws4.revisionHistory.isHistoryOpen `shouldBe` False
+            ws4.revisionHistory.isOpen `shouldBe` False
 
         it "handles pagination (LoadMoreRevisions), 409 conflict, 401 expiry, and in-flight restore doc-switch race safely" $ do
             baseState <- mkAuthenticatedState
@@ -897,7 +897,7 @@ spec = do
                 st = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor trashedDoc)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen    = True
+                        { isOpen           = True
                         , documentId       = Just doc.id
                         , revisions        = [toRevisionSummary detail1]
                         , totalRevisions   = 1
@@ -963,7 +963,7 @@ spec = do
                 histState = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor doc)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen    = True
+                        { isOpen           = True
                         , documentId       = Just doc.id
                         , revisions        = [sum2, sum1]
                         , totalRevisions   = 2
@@ -1144,7 +1144,7 @@ spec = do
                 histOpen = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor doc)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen     = True
+                        { isOpen            = True
                         , documentId        = Just doc.id
                         , revisions         = [sum2, sum1]
                         , totalRevisions    = 2
@@ -1734,7 +1734,7 @@ spec = do
                 stHistory = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor doc)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen    = True
+                        { isOpen           = True
                         , documentId       = Just doc.id
                         , revisions        = [sum2, sum1]
                         , totalRevisions   = 2
@@ -1971,7 +1971,7 @@ spec = do
                 stCmp = withWs (\ ws -> ws
                     { activeEditor    = Just (mkCleanActiveEditor doc1)
                     , revisionHistory = emptyRevisionHistoryState
-                        { isHistoryOpen     = True
+                        { isOpen            = True
                         , documentId        = Just doc1.id
                         , revisions         = [sum2, sum1]
                         , totalRevisions    = 2
@@ -2441,7 +2441,7 @@ spec = do
             (stForkedDiscard, _) <- runActionQueue envFull [DocumentsAct ConfirmDiscardNavigation] stForkGuarded
             wsForkedDiscard <- expectWorkspace stForkedDiscard
             selectedDocId stForkedDiscard `shouldBe` Just forkedDoc.id
-            wsForkedDiscard.revisionHistory.isHistoryOpen `shouldBe` False
+            wsForkedDiscard.revisionHistory.isOpen `shouldBe` False
             statusNoticeMessage stForkedDiscard `shouldBe` Just jaMessages.diffUi.noticeRevisionForked
 
             -- ConfirmSaveAndNavigate saves dirty doc first (PUT), then forks (POST)

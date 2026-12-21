@@ -15,6 +15,7 @@ import           Data.Maybe                (isNothing)
 import qualified Data.Set                  as Set
 import           Data.Text                 (Text)
 import qualified Data.Text                 as Txt
+import qualified Data.Text.Encoding        as TxtEnc
 import           Data.Time.Calendar        (fromGregorian)
 import           Data.Time.Clock           (UTCTime(..), secondsToDiffTime)
 import           TamaTsuzura.Common.Api
@@ -93,15 +94,21 @@ import           TamaTsuzura.Common.Api.Raw
     , RawDeleteTagRequest
     , RawDocumentBatchRequest
     , RawRegisterRequest
+    , RawSavedSearch(..)
     , RawUpdateDocumentRequest
+    , RawUpdateUserPreferencesRequest(..)
     , RawUpsertDocumentShareRequest
+    , RawUpsertTemplateRequest(..)
+    , RawUserPreferencesPayload(..)
     , validateRawBatchFetchDocumentsRequest
     , validateRawCreateDocumentRequest
     , validateRawDeleteTagRequest
     , validateRawDocumentBatchRequest
     , validateRawRegisterRequest
     , validateRawUpdateDocumentRequest
+    , validateRawUpdateUserPreferencesRequest
     , validateRawUpsertDocumentShareRequest
+    , validateRawUpsertTemplateRequest
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -153,6 +160,11 @@ import           TamaTsuzura.Common.Document
     , mkTagSet
     , revisionNumberValue
     )
+import           TamaTsuzura.Common.Preferences
+    ( SavedSearch(..)
+    , UpdateUserPreferencesRequest(..)
+    , UserPreferencesPayload(..)
+    )
 import           TamaTsuzura.Common.Quantity
     ( clampNonNegativeInt
     , clampNonNegativeInt64
@@ -162,8 +174,9 @@ import           TamaTsuzura.Common.Quantity
     , trashRetentionDaysValue
     , zeroNonNegativeInt
     )
-import           TamaTsuzura.Common.Search (SearchMatchInfo(..))
-import           TamaTsuzura.Common.Text   (ToText(..))
+import           TamaTsuzura.Common.Search   (SearchMatchInfo(..))
+import           TamaTsuzura.Common.Template (UpsertTemplateRequest(..))
+import           TamaTsuzura.Common.Text     (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( AuthValidationError(..)
     , DocumentValidationError(..)
@@ -1129,6 +1142,41 @@ spec = do
             case validateRawBatchFetchDocumentsRequest rawFetchEmpty of
                 Left f  -> (fieldValidationFailureToApiError f).field `shouldBe` Just "document_ids"
                 Right _ -> expectationFailure "Expected empty document_ids validation failure"
+            -- RawUpsertTemplateRequest & RawSavedSearch use unprefixed record fields while preserving JSON wire keys
+            rawTpl <- either fail pure (Aeson.eitherDecodeStrict (TxtEnc.encodeUtf8 "{\"name\":\"日報\",\"title_template\":\"{{date}}\",\"body_template\":\"本文\",\"format\":\"markdown\",\"folder\":\"daily\",\"tags\":[\"log\"]}") :: Either String RawUpsertTemplateRequest)
+            rawTpl.name `shouldBe` "日報"
+            rawTpl.titleTemplate `shouldBe` "{{date}}"
+            rawTpl.bodyTemplate `shouldBe` "本文"
+            rawTpl.format `shouldBe` "markdown"
+            rawTpl.folder `shouldBe` Just "daily"
+            rawTpl.tags `shouldBe` ["log"]
+            case validateRawUpsertTemplateRequest rawTpl of
+                Left f   -> expectationFailure ("Expected valid RawUpsertTemplateRequest, got: " <> show f)
+                Right ok -> toText ok.name `shouldBe` "日報"
+            rawPrefs <- either fail pure (Aeson.eitherDecodeStrict (TxtEnc.encodeUtf8 "{\"preferences\":{\"saved_searches\":[{\"id\":\"ss-1\",\"name\":\"検索\",\"query\":\"小説\",\"tags\":[\"t1\"],\"tag_mode\":\"or\",\"untagged\":false,\"folder\":\"novel\",\"unfoldered\":false,\"include_subfolders\":true,\"format\":\"markdown\",\"pinned\":true,\"sort\":\"title_asc\"}]}}") :: Either String RawUpdateUserPreferencesRequest)
+            case rawPrefs.preferences.savedSearches of
+                [rawSs] -> do
+                    rawSs.id `shouldBe` "ss-1"
+                    rawSs.name `shouldBe` "検索"
+                    rawSs.query `shouldBe` "小説"
+                    rawSs.tags `shouldBe` ["t1"]
+                    rawSs.tagMode `shouldBe` "or"
+                    rawSs.untagged `shouldBe` False
+                    rawSs.folder `shouldBe` Just "novel"
+                    rawSs.unfoldered `shouldBe` False
+                    rawSs.includeSub `shouldBe` True
+                    rawSs.format `shouldBe` Just "markdown"
+                    rawSs.pinned `shouldBe` True
+                    rawSs.sort `shouldBe` Just "title_asc"
+                other -> expectationFailure ("Expected 1 RawSavedSearch, got: " <> show other)
+            case validateRawUpdateUserPreferencesRequest rawPrefs of
+                Left f -> expectationFailure ("Expected valid RawUpdateUserPreferencesRequest, got: " <> show f)
+                Right (updReq, _, _) ->
+                    case updReq.preferences.savedSearches of
+                        [ss] -> do
+                            ss.id `shouldBe` "ss-1"
+                            ss.name `shouldBe` "検索"
+                        other -> expectationFailure ("Expected 1 validated SavedSearch, got: " <> show other)
 
         it "parses BootstrapSection include lists, roundtrips WorkspaceBootstrapResponse, and validates BatchFetchDocumentsRequest" $ do
             parseBootstrapIncludeParam "documents,tags,folders"

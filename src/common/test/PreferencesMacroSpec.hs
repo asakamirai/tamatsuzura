@@ -212,6 +212,7 @@ import           TamaTsuzura.Common.Template
     , mkTemplateName
     , mkTemplateTitlePattern
     )
+import           TamaTsuzura.Common.ToText  (ToText(..))
 import           TamaTsuzura.Common.Util
     ( dedupByPreserveOrder
     , dedupPreserveOrder
@@ -337,14 +338,14 @@ spec = do
                     }
                 sampleSaved :: SavedSearch
                 sampleSaved = SavedSearch
-                    { ssId           = "ss-novels"
-                    , ssName         = "執筆中の小説"
-                    , ssQuery        = sqM54
-                    , ssTagFilter    = TagFilterTags tsM54 TagModeAnd
-                    , ssFolderFilter = FolderFilterPath fpM54 True
-                    , ssFormat       = Just FormatMarkdown
-                    , ssPinned       = True
-                    , ssSort         = Just SortUpdatedDesc
+                    { id           = "ss-novels"
+                    , name         = "執筆中の小説"
+                    , query        = sqM54
+                    , tagFilter    = TagFilterTags tsM54 TagModeAnd
+                    , folderFilter = FolderFilterPath fpM54 True
+                    , format       = Just FormatMarkdown
+                    , pinned       = True
+                    , sort         = Just SortUpdatedDesc
                     }
                 payload :: UserPreferencesPayload
                 payload = UserPreferencesPayload
@@ -655,14 +656,14 @@ spec = do
                         q  <- elements queries
                         pin <- arbitrary
                         pure SavedSearch
-                            { ssId           = sid
-                            , ssName         = nm
-                            , ssQuery        = q
-                            , ssTagFilter    = TagFilterAll
-                            , ssFolderFilter = FolderFilterAll
-                            , ssFormat       = Nothing
-                            , ssPinned       = pin
-                            , ssSort         = Nothing
+                            { id           = sid
+                            , name         = nm
+                            , query        = q
+                            , tagFilter    = TagFilterAll
+                            , folderFilter = FolderFilterAll
+                            , format       = Nothing
+                            , pinned       = pin
+                            , sort         = Nothing
                             }) sids
 
                 genQuickBar :: Gen (Maybe [Text])
@@ -906,14 +907,14 @@ spec = do
                     }
                 savedSearch :: SavedSearch
                 savedSearch = SavedSearch
-                    { ssId           = "ss-1"
-                    , ssName         = "保存"
-                    , ssQuery        = sq
-                    , ssTagFilter    = TagFilterTags ts TagModeAnd
-                    , ssFolderFilter = FolderFilterPath fp True
-                    , ssFormat       = Just FormatMarkdown
-                    , ssPinned       = True
-                    , ssSort         = Just SortUpdatedDesc
+                    { id           = "ss-1"
+                    , name         = "保存"
+                    , query        = sq
+                    , tagFilter    = TagFilterTags ts TagModeAnd
+                    , folderFilter = FolderFilterPath fp True
+                    , format       = Just FormatMarkdown
+                    , pinned       = True
+                    , sort         = Just SortUpdatedDesc
                     }
                 prefsPayload :: UserPreferencesPayload
                 prefsPayload = UserPreferencesPayload
@@ -1283,3 +1284,20 @@ spec = do
                     isFolderPrefixOf parent child `shouldBe` True
                     isFolderPrefixOf parent sibling `shouldBe` False
                 other -> expectationFailure ("Expected valid folder paths, got: " <> show other)
+
+    describe "M80 Phase 3 (RF-XCT-01): Display enum Show/ToText parity" $ do
+        it "delegates Show to ToText for all 8 Display enums" $ do
+            let checkShowMatchesToText :: (Show a, ToText a) => [a] -> Expectation
+                checkShowMatchesToText =
+                    mapM_ (\ v -> show v `shouldBe` Txt.unpack (toText v))
+            checkShowMatchesToText ([minBound .. maxBound] :: [ThemeMode])
+            checkShowMatchesToText ([minBound .. maxBound] :: [EditorFontSize])
+            checkShowMatchesToText ([minBound .. maxBound] :: [EditorFontFamily])
+            checkShowMatchesToText ([minBound .. maxBound] :: [EditorLineHeight])
+            checkShowMatchesToText ([minBound .. maxBound] :: [EditorContentWidth])
+            checkShowMatchesToText ([minBound .. maxBound] :: [PreviewWritingDirection])
+            checkShowMatchesToText ([minBound .. maxBound] :: [UiLocale])
+            checkShowMatchesToText ([minBound .. maxBound] :: [ResolvedLocale])
+            show ThemeHighContrast `shouldBe` "high-contrast"
+            show FontXLarge `shouldBe` "xlarge"
+            show ResolvedLocaleJa `shouldBe` "ja"

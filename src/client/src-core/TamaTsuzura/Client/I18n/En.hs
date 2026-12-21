@@ -17,10 +17,10 @@ import           TamaTsuzura.Client.I18n.Documents
     , enTemplateUiMessages
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( enEditorToolsMessages
+    ( enEditorToolsUiMessages
     , enMacroUiMessages
     , enShortcutUiMessages
-    , enWritingStatsMessages
+    , enWritingStatsUiMessages
     )
 import           TamaTsuzura.Client.I18n.Ja         (jaMessages)
 import           TamaTsuzura.Client.I18n.Revisions  (enDiffUiMessages)
@@ -552,8 +552,8 @@ enMessages = UiMessages
     , shortcutUi                      = enShortcutUiMessages
     , versionUi                       = enVersionUiMessages
     , macroUi                         = enMacroUiMessages
-    , writingStatsUi                  = enWritingStatsMessages
-    , editorToolsUi                   = enEditorToolsMessages
+    , writingStatsUi                  = enWritingStatsUiMessages
+    , editorToolsUi                   = enEditorToolsUiMessages
     , paletteUi                       = enPaletteUiMessages
     , organizeUi                      = enOrganizeUiMessages
     , backupZipUi                     = enBackupZipUiMessages

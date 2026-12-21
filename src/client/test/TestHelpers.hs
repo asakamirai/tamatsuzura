@@ -129,6 +129,11 @@ module TestHelpers
     , wsField
     , setDisplayDevice
     , setRegistrationEnabled
+    , setSearchPanelOpen
+    , setRevisionHistoryOpen
+    , setWorkspaceTemplates
+    , renderMarkdownView
+    , mkOfflineTestFilter
     ) where
 
 import qualified Data.Aeson                           as Aeson
@@ -146,6 +151,7 @@ import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import           Data.Time.Calendar                   (fromGregorian)
 import           Data.Time.Clock                      (UTCTime(..), secondsToDiffTime)
+import           Miso                                 (View)
 import           Miso.DSL                             (jsNull)
 import           Miso.Effect                          (Schedule(..), mkComponentInfo, runEffect)
 import           TamaTsuzura.Client.Api
@@ -186,7 +192,9 @@ import           TamaTsuzura.Client.App
     , JsHandle(..)
     , LruCache(..)
     , PriorSessionAuth(..)
+    , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , setSearchPanelOpen
     , SessionResetCounters(..)
     , SessionState(..)
     , WorkspaceAuthMode(..)
@@ -275,15 +283,27 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeBulkExportHeaderWithOptions
     )
 import           TamaTsuzura.Client.I18n              (jaMessages)
+import           TamaTsuzura.Client.Markdown
+    ( defaultMarkdownPreviewOptions
+    , parseMarkdownLocated
+    , renderLocatedMarkdownBlocksWithFullOptions
+    )
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument
     , DeviceLayoutPrefs
     , DisplaySettings(..)
+    , OfflineDocumentFilter(..)
     , maxInMemoryCachedDocs
     , noopOfflineStore
     )
 import           TamaTsuzura.Client.Routing           (noopBrowserRouter)
-import           TamaTsuzura.Common.Api               (DocumentStatusFilter(..), TagFilter, defaultTagFilterMode)
+import           TamaTsuzura.Common.Api
+    ( DocumentSortOrder
+    , DocumentStatusFilter(..)
+    , FolderFilter
+    , TagFilter(..)
+    , defaultTagFilterMode
+    )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , CsrfToken
@@ -311,6 +331,7 @@ import           TamaTsuzura.Common.Document
     , mkTagSet
     , withDocumentSummary
     )
+import           TamaTsuzura.Common.Template          (DocumentTemplate)
 import           Test.Hspec                           (expectationFailure)
 
 -- | 受信した 'HttpRequest' を記録し固定結果を返すテスト用 'HttpTransport'。
@@ -787,3 +808,70 @@ withEditorDocAndDraft doc dr =
     let base :: ActiveEditor
         base = mkCleanActiveEditor doc
     in  modifyWorkspace (\ ws -> ws { activeEditor = Just base { draft = dr } })
+
+-- | 'RevisionHistoryState' の開閉フラグのみを安全に差し替える（'SearchPanelState.isOpen' との曖昧性回避）。
+setRevisionHistoryOpen :: Bool -> RevisionHistoryState -> RevisionHistoryState
+setRevisionHistoryOpen open rh = RevisionHistoryState
+    { isOpen              = open
+    , documentId          = rh.documentId
+    , listRequestSeq      = rh.listRequestSeq
+    , isLoadingList       = rh.isLoadingList
+    , isLoadingMore       = rh.isLoadingMore
+    , revisions           = rh.revisions
+    , totalRevisions      = rh.totalRevisions
+    , nextCursor          = rh.nextCursor
+    , namedOnly           = rh.namedOnly
+    , revSearchInput      = rh.revSearchInput
+    , appliedSearchQuery  = rh.appliedSearchQuery
+    , selectedRevision    = rh.selectedRevision
+    , detailRequestSeq    = rh.detailRequestSeq
+    , isLoadingDetail     = rh.isLoadingDetail
+    , revisionDetail      = rh.revisionDetail
+    , detailContextLines  = rh.detailContextLines
+    , activeTab           = rh.activeTab
+    , draftDiffContext    = rh.draftDiffContext
+    , draftDiffParsed     = rh.draftDiffParsed
+    , draftDiffAdded      = rh.draftDiffAdded
+    , draftDiffRemoved    = rh.draftDiffRemoved
+    , compareFromRev      = rh.compareFromRev
+    , compareToRev        = rh.compareToRev
+    , compareContextLines = rh.compareContextLines
+    , compareRequestSeq   = rh.compareRequestSeq
+    , isLoadingCompare    = rh.isLoadingCompare
+    , compareResult       = rh.compareResult
+    , editingMetaRev      = rh.editingMetaRev
+    , editNoteInput       = rh.editNoteInput
+    , editLabelInput      = rh.editLabelInput
+    , editMetaError       = rh.editMetaError
+    , isSavingMeta        = rh.isSavingMeta
+    , isForkingRev        = rh.isForkingRev
+    , bodyDisplayLimit    = rh.bodyDisplayLimit
+    , diffLineLimit       = rh.diffLineLimit
+    }
+
+-- | 'WorkspaceState' のテンプレート一覧のみを安全に差し替える（'TemplateListResponse.templates' との曖昧性回避）。
+setWorkspaceTemplates :: [DocumentTemplate] -> WorkspaceState -> WorkspaceState
+setWorkspaceTemplates nextTpls ws = ws { templates = nextTpls }
+
+-- | Markdown テキストを既定オプションで Miso 'View' へ描画するテストヘルパ。
+renderMarkdownView :: Text -> View context props model action
+renderMarkdownView =
+    renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions . parseMarkdownLocated
+
+-- | テスト用の 'OfflineDocumentFilter' を簡潔に構築するヘルパ。
+mkOfflineTestFilter ::
+       DocumentStatusFilter
+    -> Text
+    -> Maybe Tag
+    -> FolderFilter
+    -> DocumentSortOrder
+    -> OfflineDocumentFilter
+mkOfflineTestFilter stFilter query mTag folderFlt sortOrd = OfflineDocumentFilter
+    { status       = stFilter
+    , rawSearch    = query
+    , tagFilter    = maybe TagFilterAll (\ t -> mkTagsFilter [t]) mTag
+    , folderFilter = folderFlt
+    , formatFilter = Nothing
+    , pinnedOnly   = False
+    , sortOrder    = sortOrd
+    }

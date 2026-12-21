@@ -57,7 +57,7 @@ import           TamaTsuzura.Client.Action.SubActions
     , MacroAction(..)
     , RevisionDiffAction(..)
     , ShareAction(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , TemplateAction(..)
     , VersionInfoAction(..)
     )
@@ -629,12 +629,12 @@ classifyMacro act = case act of
     UpdateMacroRenameInput{}      -> noSideEffects
     ConfirmRenameMacroSlot        -> noSideEffects
     CancelRenameMacroSlot         -> noSideEffects
-    DeleteMacroSlotAct{}          -> noSideEffects
+    DeleteMacroSlot{}             -> noSideEffects
     RequestDeleteMacroSlot{}      -> noSideEffects
     CancelDeleteMacroSlot         -> noSideEffects
-    DuplicateMacroSlotAct{}       -> noSideEffects
-    DeleteMacroStepAct{}          -> noSideEffects
-    MoveMacroStepAct{}            -> noSideEffects
+    DuplicateMacroSlot{}          -> noSideEffects
+    DeleteMacroStep{}             -> noSideEffects
+    MoveMacroStep{}               -> noSideEffects
     CancelMacroReplay             -> noSideEffects
     ExportMacrosJson              -> noSideEffects
     MacrosJsonExported{}          -> noSideEffects
@@ -791,99 +791,99 @@ classifyDraftCenterMerge act = case act of
 -- | 'ShareAction' の効果を網羅分類する。
 classifyShare :: ShareAction -> ActionEffects
 classifyShare act = case act of
-    ShareActOpenModal                      -> docTimestampEffects { closeOverflowMenus = True }
-    ShareActCloseModal                     -> docTimestampEffects
-    ShareActOriginLoaded{}                 -> docTimestampEffects
-    ShareActStatusLoaded{}                 -> workspaceLinkEffects
-    ShareActSelectExpiry{}                 -> docTimestampEffects
-    ShareActInputPasscode{}                -> docTimestampEffects
-    ShareActTogglePasscodeVisibility       -> docTimestampEffects
-    ShareActToggleClearPasscode{}          -> docTimestampEffects
-    ShareActSubmit                         -> docTimestampEffects
-    ShareActRequestRotate                  -> docTimestampEffects
-    ShareActCancelRotate                   -> docTimestampEffects
-    ShareActConfirmRotate                  -> docTimestampEffects
-    ShareActSaved{}                        -> workspaceLinkEffects
-    ShareActRequestStop                    -> docTimestampEffects
-    ShareActCancelStop                     -> docTimestampEffects
-    ShareActConfirmStop                    -> docTimestampEffects
-    ShareActDeleted{}                      -> workspaceLinkEffects
-    ShareActCopyUrl                        -> docTimestampEffects
-    ShareActUrlCopied{}                    -> docTimestampEffects
-    ShareActPublicLoaded{}                 -> docTimestampEffects
-    ShareActPublicInputPasscode{}          -> docTimestampEffects
-    ShareActPublicTogglePasscodeVisibility -> docTimestampEffects
-    ShareActPublicSubmitUnlock             -> docTimestampEffects
-    ShareActPublicUnlocked{}               -> docTimestampEffects
-    ShareActPublicToggleWritingDirection   -> docTimestampEffects
-    ShareActPublicRetry                    -> docTimestampEffects
-    ShareActPublicExit                     -> workspaceLinkEffects
+    ShareOpenModal                      -> docTimestampEffects { closeOverflowMenus = True }
+    ShareCloseModal                     -> docTimestampEffects
+    ShareOriginLoaded{}                 -> docTimestampEffects
+    ShareStatusLoaded{}                 -> workspaceLinkEffects
+    ShareSelectExpiry{}                 -> docTimestampEffects
+    ShareInputPasscode{}                -> docTimestampEffects
+    ShareTogglePasscodeVisibility       -> docTimestampEffects
+    ShareToggleClearPasscode{}          -> docTimestampEffects
+    ShareSubmit                         -> docTimestampEffects
+    ShareRequestRotate                  -> docTimestampEffects
+    ShareCancelRotate                   -> docTimestampEffects
+    ShareConfirmRotate                  -> docTimestampEffects
+    ShareSaved{}                        -> workspaceLinkEffects
+    ShareRequestStop                    -> docTimestampEffects
+    ShareCancelStop                     -> docTimestampEffects
+    ShareConfirmStop                    -> docTimestampEffects
+    ShareDeleted{}                      -> workspaceLinkEffects
+    ShareCopyUrl                        -> docTimestampEffects
+    ShareUrlCopied{}                    -> docTimestampEffects
+    SharePublicLoaded{}                 -> docTimestampEffects
+    SharePublicInputPasscode{}          -> docTimestampEffects
+    SharePublicTogglePasscodeVisibility -> docTimestampEffects
+    SharePublicSubmitUnlock             -> docTimestampEffects
+    SharePublicUnlocked{}               -> docTimestampEffects
+    SharePublicToggleWritingDirection   -> docTimestampEffects
+    SharePublicRetry                    -> docTimestampEffects
+    SharePublicExit                     -> workspaceLinkEffects
 
 -- | 'TemplateAction' の効果を網羅分類する。
 classifyTemplate :: TemplateAction -> ActionEffects
 classifyTemplate act = case act of
-    TplActOpenModal             -> docTimestampEffects { closeOverflowMenus = True }
-    TplActCloseModal            -> docTimestampEffects
-    TplActReload                -> docTimestampEffects
-    TplActUpdateCreateTitle{}   -> docTimestampEffects
-    TplActTogglePreview{}       -> docTimestampEffects
-    TplActRequestCreateDoc{}    -> docTimestampEffects { flushPendingBody = True, closeOverflowMenus = True, mayChangeDocument = True }
-    TplActStartCreate           -> docTimestampEffects
-    TplActStartEdit{}           -> docTimestampEffects
-    TplActFillFromCurrentDoc    -> docTimestampEffects { flushPendingBody = True }
-    TplActUpdateName{}          -> docTimestampEffects
-    TplActUpdateTitlePattern{}  -> docTimestampEffects
-    TplActUpdateBodyPattern{}   -> docTimestampEffects
-    TplActUpdateFormat{}        -> docTimestampEffects
-    TplActUpdateFolder{}        -> docTimestampEffects
-    TplActUpdateTags{}          -> docTimestampEffects
-    TplActSubmitForm            -> docTimestampEffects
-    TplActRequestDelete{}       -> docTimestampEffects
-    TplActCancelDelete          -> docTimestampEffects
-    TplActConfirmDelete{}       -> docTimestampEffects
-    TemplatePreviewTimeLoaded{} -> docTimestampEffects
-    TemplatesLoaded{}           -> workspaceLinkEffects
-    TemplateSaved{}             -> workspaceLinkEffects
-    TemplateDeleted{}           -> workspaceLinkEffects
-    TemplateDocReadyToCreate{}  -> workspaceMutationEffects
+    TemplateOpenModal             -> docTimestampEffects { closeOverflowMenus = True }
+    TemplateCloseModal            -> docTimestampEffects
+    TemplateReload                -> docTimestampEffects
+    TemplateUpdateCreateTitle{}   -> docTimestampEffects
+    TemplateTogglePreview{}       -> docTimestampEffects
+    TemplateRequestCreateDoc{}    -> docTimestampEffects { flushPendingBody = True, closeOverflowMenus = True, mayChangeDocument = True }
+    TemplateStartCreate           -> docTimestampEffects
+    TemplateStartEdit{}           -> docTimestampEffects
+    TemplateFillFromCurrentDoc    -> docTimestampEffects { flushPendingBody = True }
+    TemplateUpdateName{}          -> docTimestampEffects
+    TemplateUpdateTitlePattern{}  -> docTimestampEffects
+    TemplateUpdateBodyPattern{}   -> docTimestampEffects
+    TemplateUpdateFormat{}        -> docTimestampEffects
+    TemplateUpdateFolder{}        -> docTimestampEffects
+    TemplateUpdateTags{}          -> docTimestampEffects
+    TemplateSubmitForm            -> docTimestampEffects
+    TemplateRequestDelete{}       -> docTimestampEffects
+    TemplateCancelDelete          -> docTimestampEffects
+    TemplateConfirmDelete{}       -> docTimestampEffects
+    TemplatePreviewTimeLoaded{}   -> docTimestampEffects
+    TemplatesLoaded{}             -> workspaceLinkEffects
+    TemplateSaved{}               -> workspaceLinkEffects
+    TemplateDeleted{}             -> workspaceLinkEffects
+    TemplateDocReadyToCreate{}    -> workspaceMutationEffects
 
 -- | 'BulkOrganizeAction' の効果を網羅分類する。
 classifyBulkOrganize :: BulkOrganizeAction -> ActionEffects
 classifyBulkOrganize act = case act of
-    BulkActToggleSelectMode          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActToggleDoc{}               -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSelectAllVisible          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActClearSelection            -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSetPanel{}                -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActUpdateFolderInput{}       -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActUpdateTagsInput{}         -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitMoveFolder          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitMoveToRoot          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitAddTags             -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitRemoveTags          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitSetPinned{}         -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitSoftDelete          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitRestore             -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActRequestPermanentDelete    -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActCancelPermanentDelete     -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActConfirmPermanentDelete    -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActOpenFolderManage{}        -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActCloseFolderManage         -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActUpdateFolderRenameInput{} -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitRenameFolder        -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitDeleteFolderRoot    -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActRequestDeleteFolderTrash  -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActConfirmDeleteFolderTrash  -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActToggleTagManager          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSelectManageTag{}         -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActCloseManageTag            -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActUpdateTagRenameInput{}    -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActSubmitRenameTag           -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActRequestDeleteTag          -> docTimestampEffects { closeOverflowMenus = True }
-    BulkActConfirmDeleteTag          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkToggleSelectMode          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkToggleDoc{}               -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSelectAllVisible          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkClearSelection            -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSetPanel{}                -> docTimestampEffects { closeOverflowMenus = True }
+    BulkUpdateFolderInput{}       -> docTimestampEffects { closeOverflowMenus = True }
+    BulkUpdateTagsInput{}         -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitMoveFolder          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitMoveToRoot          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitAddTags             -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitRemoveTags          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitSetPinned{}         -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitSoftDelete          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitRestore             -> docTimestampEffects { closeOverflowMenus = True }
+    BulkRequestPermanentDelete    -> docTimestampEffects { closeOverflowMenus = True }
+    BulkCancelPermanentDelete     -> docTimestampEffects { closeOverflowMenus = True }
+    BulkConfirmPermanentDelete    -> docTimestampEffects { closeOverflowMenus = True }
+    BulkOpenFolderManage{}        -> docTimestampEffects { closeOverflowMenus = True }
+    BulkCloseFolderManage         -> docTimestampEffects { closeOverflowMenus = True }
+    BulkUpdateFolderRenameInput{} -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitRenameFolder        -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitDeleteFolderRoot    -> docTimestampEffects { closeOverflowMenus = True }
+    BulkRequestDeleteFolderTrash  -> docTimestampEffects { closeOverflowMenus = True }
+    BulkConfirmDeleteFolderTrash  -> docTimestampEffects { closeOverflowMenus = True }
+    BulkToggleTagManager          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSelectManageTag{}         -> docTimestampEffects { closeOverflowMenus = True }
+    BulkCloseManageTag            -> docTimestampEffects { closeOverflowMenus = True }
+    BulkUpdateTagRenameInput{}    -> docTimestampEffects { closeOverflowMenus = True }
+    BulkSubmitRenameTag           -> docTimestampEffects { closeOverflowMenus = True }
+    BulkRequestDeleteTag          -> docTimestampEffects { closeOverflowMenus = True }
+    BulkConfirmDeleteTag          -> docTimestampEffects { closeOverflowMenus = True }
 
--- | 'ShortcutEditorOp' の効果を網羅分類する。
-classifyShortcutEditor :: ShortcutEditorOp -> ActionEffects
+-- | 'ShortcutEditorAction' の効果を網羅分類する。
+classifyShortcutEditor :: ShortcutEditorAction -> ActionEffects
 classifyShortcutEditor act = case act of
     OpToggleEditMode               -> docTimestampEffects { affectWritingStats = True }
     OpStartRecording{}             -> docTimestampEffects { affectWritingStats = True }

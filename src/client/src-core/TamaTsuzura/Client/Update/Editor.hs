@@ -106,12 +106,12 @@ module TamaTsuzura.Client.Update.Editor
     , handleUpdateMacroRenameInput
     , handleConfirmRenameMacroSlot
     , handleCancelRenameMacroSlot
-    , handleDeleteMacroSlotAct
+    , handleDeleteMacroSlot
     , handleRequestDeleteMacroSlot
     , handleCancelDeleteMacroSlot
-    , handleDuplicateMacroSlotAct
-    , handleDeleteMacroStepAct
-    , handleMoveMacroStepAct
+    , handleDuplicateMacroSlot
+    , handleDeleteMacroStep
+    , handleMoveMacroStep
     , handleCancelMacroReplay
     , handleExportMacrosJson
     , handleMacrosJsonExported
@@ -157,12 +157,12 @@ import           TamaTsuzura.Client.FileTransfer
     , ImportedFile(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , MacroUiMessages(..)
     , PrefsSyncUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     , formatExtensionError
     , formatExtensionSummary
     , formatLintFixAllNotice
@@ -360,6 +360,7 @@ import           TamaTsuzura.Client.State
     , QuickPaletteState(..)
     , RevisionHistoryState(..)
     , SearchPanelState(..)
+    , setSearchPanelOpen
     , SettingsTab(..)
     , ShortcutEditorState(..)
     , WorkspaceLoadState(..)
@@ -737,7 +738,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                 for_ (workspaceMaybe st) $ \ ws -> case ws.activeEditor of
                     Just ed
                         | isEditorPaneVisible st
-                            && not ws.revisionHistory.isHistoryOpen
+                            && not ws.revisionHistory.isOpen
                             && isNothing (settingsModalTabMaybe st) -> do
                         let doc :: Document
                             doc = ed.selectedDoc
@@ -820,28 +821,28 @@ handleEditorEventReceived dispatch env evt = case evt of
     EvtMacroRecordingStateChanged recId isRec cnt -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.macroUiState.macroActiveRecordId == Just recId) $
+            when (ws.macroUiState.activeRecordId == Just recId) $
                 modifyWorkspaceM $ \ w -> w
                     { macroUiState = w.macroUiState
-                        { macroRecording     = isRec
-                        , macroStepCount     = if isRec then max 0 cnt else 0
-                        , macroRecordingSlot = if isRec then w.macroUiState.macroRecordingSlot else Nothing
+                        { recording     = isRec
+                        , stepCount     = if isRec then max 0 cnt else 0
+                        , recordingSlot = if isRec then w.macroUiState.recordingSlot else Nothing
                         }
                     }
     EvtMacroRecorded recId slotId recordedSteps truncated -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.macroUiState.macroActiveRecordId == Just recId) $ do
+            when (ws.macroUiState.activeRecordId == Just recId) $ do
                 let ui :: MacroUiMessages
                     ui = env.messages.macroUi
                 if null recordedSteps
                     then modify $ setAutoDismissNotice ui.noticeRecordEmpty . modifyWorkspace
                         (\ w -> w
                             { macroUiState = w.macroUiState
-                                { macroRecording      = False
-                                , macroStepCount      = 0
-                                , macroActiveRecordId = Nothing
-                                , macroRecordingSlot  = Nothing
+                                { recording      = False
+                                , stepCount      = 0
+                                , activeRecordId = Nothing
+                                , recordingSlot  = Nothing
                                 }
                             }
                         )
@@ -855,10 +856,10 @@ handleEditorEventReceived dispatch env evt = case evt of
                                 { macroStore   = nextStore
                                 , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                                 , macroUiState = w.macroUiState
-                                    { macroRecording      = False
-                                    , macroStepCount      = 0
-                                    , macroActiveRecordId = Nothing
-                                    , macroRecordingSlot  = Nothing
+                                    { recording      = False
+                                    , stepCount      = 0
+                                    , activeRecordId = Nothing
+                                    , recordingSlot  = Nothing
                                     }
                                 }
                             )
@@ -867,7 +868,7 @@ handleEditorEventReceived dispatch env evt = case evt of
     EvtMacroReplayNeedExtension rid extId cmdId mStepParams bodyTx anc hd -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.macroUiState.macroActiveReplayId == Just rid) $ do
+            when (ws.macroUiState.activeReplayId == Just rid) $ do
                 let extRes :: MacroReplayExtResult
                     extRes = runExtensionCommandForMacroReplay
                         env.messages
@@ -884,7 +885,7 @@ handleEditorEventReceived dispatch env evt = case evt of
     EvtMacroReplayFinished payload -> do
         st <- get
         for_ (workspaceMaybe st) $ \ ws ->
-            when (ws.macroUiState.macroActiveReplayId == Just payload.replayId) $ do
+            when (ws.macroUiState.activeReplayId == Just payload.replayId) $ do
                 let mNotice :: Maybe (NoticePersistence, Text)
                     mNotice = formatMacroReplayFinishNotice env.messages payload
                 modify $ \ s ->
@@ -892,7 +893,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                         cleared = modifyWorkspace
                             (\ w -> w
                                 { macroUiState = w.macroUiState
-                                    { macroActiveReplayId = Nothing
+                                    { activeReplayId = Nothing
                                     }
                                 }
                             )
@@ -989,7 +990,7 @@ handleToggleSearchPanel env openReplace = do
             isPreview = ws.editorViewMode == ModePreview
         if ws.searchPanel.isOpen && (not openReplace || isPreview)
             then do
-                modifyWorkspaceM (\ w -> w { searchPanel = w.searchPanel { isOpen = False } })
+                modifyWorkspaceM (\ w -> w { searchPanel = setSearchPanelOpen False w.searchPanel })
                 unless isPreview (io_ (env.sendEditorCmd CmdClearSearch))
             else do
                 modify $ \ s ->
@@ -1020,7 +1021,7 @@ handleCloseSearchPanel :: ClientEnv -> Effect () () ClientState ClientAction
 handleCloseSearchPanel env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
-        modifyWorkspaceM (\ w -> w { searchPanel = w.searchPanel { isOpen = False } })
+        modifyWorkspaceM (\ w -> w { searchPanel = setSearchPanelOpen False w.searchPanel })
         unless (ws.editorViewMode == ModePreview) (io_ (env.sendEditorCmd CmdClearSearch))
 
 -- | 'UpdateSearchQuery' アクションを処理する: エディタ内検索語の入力変更
@@ -1497,7 +1498,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         AppCmdNewDocument ->
                             dispatch.runAction (DocumentsAct RequestCreateDocument)
                         AppCmdOpenTemplateModal ->
-                            dispatch.runAction (TemplateAct TplActOpenModal)
+                            dispatch.runAction (TemplateAct TemplateOpenModal)
                         AppCmdSaveDocument ->
                             dispatch.runAction (DocumentsAct SaveCurrentDocument)
                         AppCmdOpenDiffBeforeSave ->
@@ -1612,7 +1613,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                         AppCmdOpenAccountSettings ->
                             dispatch.runAction (AccountSettingsAct ToggleAccountSettings)
                         AppCmdOpenDocumentShare ->
-                            dispatch.runAction (ShareAct ShareActOpenModal)
+                            dispatch.runAction (ShareAct ShareOpenModal)
                         AppCmdOpenVersionInfo ->
                             dispatch.runAction (VersionInfoAct OpenVersionInfoModal)
 
@@ -2239,7 +2240,7 @@ executeExtensionCommandNow env extId cmdId mOverrideParams = do
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale res.diagnostics))
                             when shouldClearStaleDiags $
                                 io_ (env.sendEditorCmd (CmdSetDiagnostics env.messages.uiLocale []))
-                            when (ws.macroUiState.macroRecording && isNothing ws.macroUiState.macroActiveReplayId && not isDiagResult) $
+                            when (ws.macroUiState.recording && isNothing ws.macroUiState.activeReplayId && not isDiagResult) $
                                 let effectiveParams :: Map Text Text
                                     effectiveParams = fromMaybe (Map.findWithDefault Map.empty (extId, cmdId) ws.extRuntime.extensionParams) mOverrideParams
                                     mSnapParams :: Maybe (Map Text Text)
@@ -2273,7 +2274,7 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                 && isNothing ws.activeSave
                 && isNothing ws.mutatingDocumentId
                 && isNothing ws.restoringRevisionDoc
-                && not ws.revisionHistory.isHistoryOpen ->
+                && not ws.revisionHistory.isOpen ->
                 case toggleTaskListAtLine sourceLine (toText ed.draft.body) of
                     Nothing -> pure ()
                     Just nextBody -> do
@@ -2456,25 +2457,25 @@ handleToggleMacroRecording env = do
         modify $ \ s -> closeModalIf (== ModalCommandPalette) $ modifyWorkspace
             (\ w -> w { quickPalette = w.quickPalette { commandPaletteQuery = "" } })
             s
-        if ws.macroUiState.macroRecording
+        if ws.macroUiState.recording
             then do
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroRecording = False, macroStepCount = 0 } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { recording = False, stepCount = 0 } })
                 io_ (env.sendEditorCmd CmdMacroStopRecording)
-            else if not (isEditorEditableForMacro st) || isJust ws.macroUiState.macroActiveReplayId
+            else if not (isEditorEditableForMacro st) || isJust ws.macroUiState.activeReplayId
                 then modify (setAutoDismissNotice env.messages.macroUi.noticeCannotRecordReadOnly)
                 else do
                     let targetSlot :: MacroSlotId
                         targetSlot = ws.macroStore.activeSlotId
                         nextRecId :: Int
-                        nextRecId = ws.macroUiState.macroRecordSeq + 1
+                        nextRecId = ws.macroUiState.recordSeq + 1
                     modify $ setAutoDismissNotice env.messages.macroUi.noticeRecordStarted . modifyWorkspace
                         (\ w -> w
                             { macroUiState = w.macroUiState
-                                { macroRecording      = True
-                                , macroStepCount      = 0
-                                , macroRecordSeq      = nextRecId
-                                , macroActiveRecordId = Just nextRecId
-                                , macroRecordingSlot  = Just targetSlot
+                                { recording      = True
+                                , stepCount      = 0
+                                , recordSeq      = nextRecId
+                                , activeRecordId = Just nextRecId
+                                , recordingSlot  = Just targetSlot
                                 }
                             }
                         )
@@ -2486,8 +2487,8 @@ handleStopMacroRecording :: ClientEnv -> Effect () () ClientState ClientAction
 handleStopMacroRecording env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when ws.macroUiState.macroRecording $ do
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroRecording = False, macroStepCount = 0 } })
+        when ws.macroUiState.recording $ do
+            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { recording = False, stepCount = 0 } })
             io_ (env.sendEditorCmd CmdMacroStopRecording)
 
 -- | 'PlayActiveMacroOnce' アクションを処理する: 現在アクティブなマクロスロットを 1 回再生する
@@ -2506,8 +2507,8 @@ handlePlayMacroSlotOnce env targetSlotId = do
     modify $ \ s -> closeModalIf (== ModalMacroManager) $ modifyWorkspace
         (\ w -> w
             { macroUiState = w.macroUiState
-                { macroRenamingSlotId = Nothing
-                , macroManagerError   = Nothing
+                { renamingSlotId = Nothing
+                , managerError   = Nothing
                 }
             }
         )
@@ -2538,14 +2539,14 @@ handleOpenMacroRepeatModal env mSlotId = do
                         { commandPaletteQuery = ""
                         }
                     , macroUiState = w.macroUiState
-                        { macroRepeatSlotId        = slotToUse
-                        , macroRepeatCountInput    = Txt.pack (show w.macroStore.lastRepeatCount)
-                        , macroRepeatUntilEnd      = w.macroStore.lastRepeatUntilEnd
-                        , macroRepeatError         = Nothing
-                        , macroRenamingSlotId      = Nothing
-                        , macroRenameInput         = ""
-                        , macroConfirmDeleteSlotId = Nothing
-                        , macroManagerError        = Nothing
+                        { repeatSlotId        = slotToUse
+                        , repeatCountInput    = Txt.pack (show w.macroStore.lastRepeatCount)
+                        , repeatUntilEnd      = w.macroStore.lastRepeatUntilEnd
+                        , repeatError         = Nothing
+                        , renamingSlotId      = Nothing
+                        , renameInput         = ""
+                        , confirmDeleteSlotId = Nothing
+                        , managerError        = Nothing
                         }
                     }
                 when (shouldAutoFocusModalInput st) $
@@ -2558,11 +2559,11 @@ handleCloseMacroRepeatModal env = do
     modify $ \ s -> closeModalIf (== ModalMacroManager) $ modifyWorkspace
         (\ w -> w
             { macroUiState = w.macroUiState
-                { macroRepeatError         = Nothing
-                , macroRenamingSlotId      = Nothing
-                , macroRenameInput         = ""
-                , macroConfirmDeleteSlotId = Nothing
-                , macroManagerError        = Nothing
+                { repeatError         = Nothing
+                , renamingSlotId      = Nothing
+                , renameInput         = ""
+                , confirmDeleteSlotId = Nothing
+                , managerError        = Nothing
                 }
             }
         )
@@ -2575,8 +2576,8 @@ handleUpdateMacroRepeatSlot :: MacroSlotId -> Effect () () ClientState ClientAct
 handleUpdateMacroRepeatSlot sid =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroRepeatSlotId = sid
-            , macroRepeatError  = Nothing
+            { repeatSlotId = sid
+            , repeatError  = Nothing
             }
         }
 
@@ -2585,8 +2586,8 @@ handleUpdateMacroRepeatCountInput :: Text -> Effect () () ClientState ClientActi
 handleUpdateMacroRepeatCountInput raw =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroRepeatCountInput = raw
-            , macroRepeatError      = Nothing
+            { repeatCountInput = raw
+            , repeatError      = Nothing
             }
         }
 
@@ -2595,8 +2596,8 @@ handleToggleMacroRepeatUntilEnd :: Effect () () ClientState ClientAction
 handleToggleMacroRepeatUntilEnd =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroRepeatUntilEnd = not w.macroUiState.macroRepeatUntilEnd
-            , macroRepeatError    = Nothing
+            { repeatUntilEnd = not w.macroUiState.repeatUntilEnd
+            , repeatError    = Nothing
             }
         }
 
@@ -2608,12 +2609,12 @@ handleExecuteMacroRepeat env = do
         let ui :: MacroUiMessages
             ui = env.messages.macroUi
             targetSlotId :: MacroSlotId
-            targetSlotId = resolveEffectiveRepeatSlotId ws.macroUiState.macroRepeatSlotId ws.macroStore
+            targetSlotId = resolveEffectiveRepeatSlotId ws.macroUiState.repeatSlotId ws.macroStore
             mParsedCount :: Maybe Int
-            mParsedCount = case readMaybe (Txt.unpack (Txt.strip ws.macroUiState.macroRepeatCountInput)) of
+            mParsedCount = case readMaybe (Txt.unpack (Txt.strip ws.macroUiState.repeatCountInput)) of
                 Just n | n >= 1 && n <= maxMacroRepeatCount -> Just n
                 _                                           -> Nothing
-        if ws.macroUiState.macroRepeatUntilEnd
+        if ws.macroUiState.repeatUntilEnd
             then do
                 let savedCount :: Int
                     savedCount = fromMaybe ws.macroStore.lastRepeatCount mParsedCount
@@ -2622,8 +2623,8 @@ handleExecuteMacroRepeat env = do
                         { macroStore   = updateLastRepeatPrefs savedCount True w.macroStore
                         , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                         , macroUiState = w.macroUiState
-                            { macroRepeatSlotId = targetSlotId
-                            , macroRepeatError  = Nothing
+                            { repeatSlotId = targetSlotId
+                            , repeatError  = Nothing
                             }
                         }
                     )
@@ -2634,7 +2635,7 @@ handleExecuteMacroRepeat env = do
                 Nothing ->
                     modifyWorkspaceM $ \ w -> w
                         { macroUiState = w.macroUiState
-                            { macroRepeatError = Just ui.errInvalidRepeatCount
+                            { repeatError = Just ui.errInvalidRepeatCount
                             }
                         }
                 Just cnt -> do
@@ -2643,8 +2644,8 @@ handleExecuteMacroRepeat env = do
                             { macroStore   = updateLastRepeatPrefs cnt False w.macroStore
                             , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                             , macroUiState = w.macroUiState
-                                { macroRepeatSlotId = targetSlotId
-                                , macroRepeatError  = Nothing
+                                { repeatSlotId = targetSlotId
+                                , repeatError  = Nothing
                                 }
                             }
                         )
@@ -2672,14 +2673,14 @@ handleOpenMacroManagerModal = do
                         { commandPaletteQuery = ""
                         }
                     , macroUiState = w.macroUiState
-                        { macroRepeatSlotId        = slotToUse
-                        , macroRepeatCountInput    = Txt.pack (show w.macroStore.lastRepeatCount)
-                        , macroRepeatUntilEnd      = w.macroStore.lastRepeatUntilEnd
-                        , macroRepeatError         = Nothing
-                        , macroRenamingSlotId      = Nothing
-                        , macroRenameInput         = ""
-                        , macroConfirmDeleteSlotId = Nothing
-                        , macroManagerError        = Nothing
+                        { repeatSlotId        = slotToUse
+                        , repeatCountInput    = Txt.pack (show w.macroStore.lastRepeatCount)
+                        , repeatUntilEnd      = w.macroStore.lastRepeatUntilEnd
+                        , repeatError         = Nothing
+                        , renamingSlotId      = Nothing
+                        , renameInput         = ""
+                        , confirmDeleteSlotId = Nothing
+                        , managerError        = Nothing
                         }
                     }
 
@@ -2689,10 +2690,10 @@ handleCloseMacroManagerModal =
     modify $ \ s -> closeModalIf (== ModalMacroManager) $ modifyWorkspace
         (\ w -> w
             { macroUiState = w.macroUiState
-                { macroRenamingSlotId      = Nothing
-                , macroRenameInput         = ""
-                , macroConfirmDeleteSlotId = Nothing
-                , macroManagerError        = Nothing
+                { renamingSlotId      = Nothing
+                , renameInput         = ""
+                , confirmDeleteSlotId = Nothing
+                , managerError        = Nothing
                 }
             }
         )
@@ -2704,7 +2705,7 @@ handleSelectMacroSlot env sid = do
     modifyWorkspaceM $ \ w -> w
         { macroStore   = setActiveMacroSlot sid w.macroStore
         , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
-        , macroUiState = w.macroUiState { macroManagerError = Nothing }
+        , macroUiState = w.macroUiState { managerError = Nothing }
         }
     persistCurrentUserPrefs env
 
@@ -2713,8 +2714,8 @@ handleUpdateMacroNewSlotName :: Text -> Effect () () ClientState ClientAction
 handleUpdateMacroNewSlotName raw =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroNewSlotName  = raw
-            , macroManagerError = Nothing
+            { newSlotName  = raw
+            , managerError = Nothing
             }
         }
 
@@ -2727,21 +2728,21 @@ handleSaveActiveMacroAsNewSlot env = do
             ui = env.messages.macroUi
             activeSteps :: [MacroStep]
             activeSteps = maybe [] (.steps) (getActiveMacroSlot ws.macroStore)
-        case saveMacroAsNewSlot ws.macroUiState.macroNewSlotName activeSteps ws.macroStore of
+        case saveMacroAsNewSlot ws.macroUiState.newSlotName activeSteps ws.macroStore of
             Left "empty_steps" ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.noticeReplayEmpty } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.noticeReplayEmpty } })
             Left "slot_limit_reached" ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.errSlotLimitReached } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.errSlotLimitReached } })
             Left _ ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.errSlotNameRequired } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.errSlotNameRequired } })
             Right (_, nextStore) -> do
                 modify $ setAutoDismissNotice ui.noticeSlotSaved . modifyWorkspace
                     (\ w -> w
                         { macroStore   = nextStore
                         , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                         , macroUiState = w.macroUiState
-                            { macroNewSlotName  = ""
-                            , macroManagerError = Nothing
+                            { newSlotName  = ""
+                            , managerError = Nothing
                             }
                         }
                     )
@@ -2757,9 +2758,9 @@ handleStartRenameMacroSlot sid = do
             curName = maybe "" (.name) (findMacroSlot sid ws.macroStore)
         modifyWorkspaceM $ \ w -> w
             { macroUiState = w.macroUiState
-                { macroRenamingSlotId = Just sid
-                , macroRenameInput    = curName
-                , macroManagerError   = Nothing
+                { renamingSlotId = Just sid
+                , renameInput    = curName
+                , managerError   = Nothing
                 }
             }
 
@@ -2768,8 +2769,8 @@ handleUpdateMacroRenameInput :: Text -> Effect () () ClientState ClientAction
 handleUpdateMacroRenameInput raw =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroRenameInput  = raw
-            , macroManagerError = Nothing
+            { renameInput  = raw
+            , managerError = Nothing
             }
         }
 
@@ -2780,20 +2781,20 @@ handleConfirmRenameMacroSlot env = do
     for_ (workspaceMaybe st) $ \ ws -> do
         let ui :: MacroUiMessages
             ui = env.messages.macroUi
-        case ws.macroUiState.macroRenamingSlotId of
+        case ws.macroUiState.renamingSlotId of
             Nothing -> pure ()
             Just sid ->
-                if Txt.null (Txt.strip ws.macroUiState.macroRenameInput)
-                    then modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.errSlotNameRequired } })
+                if Txt.null (Txt.strip ws.macroUiState.renameInput)
+                    then modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.errSlotNameRequired } })
                     else do
                         modify $ setAutoDismissNotice ui.noticeSlotRenamed . modifyWorkspace
                             (\ w -> w
-                                { macroStore   = renameMacroSlot sid w.macroUiState.macroRenameInput w.macroStore
+                                { macroStore   = renameMacroSlot sid w.macroUiState.renameInput w.macroStore
                                 , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                                 , macroUiState = w.macroUiState
-                                    { macroRenamingSlotId = Nothing
-                                    , macroRenameInput    = ""
-                                    , macroManagerError   = Nothing
+                                    { renamingSlotId = Nothing
+                                    , renameInput    = ""
+                                    , managerError   = Nothing
                                     }
                                 }
                             )
@@ -2804,20 +2805,20 @@ handleCancelRenameMacroSlot :: Effect () () ClientState ClientAction
 handleCancelRenameMacroSlot =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroRenamingSlotId = Nothing
-            , macroRenameInput    = ""
-            , macroManagerError   = Nothing
+            { renamingSlotId = Nothing
+            , renameInput    = ""
+            , managerError   = Nothing
             }
         }
 
--- | 'DeleteMacroSlotAct' アクションを処理する: 指定マクロスロットを削除し、割り当て済み直接ショートカットも整理する
-handleDeleteMacroSlotAct :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
-handleDeleteMacroSlotAct env sid = do
+-- | 'DeleteMacroSlot' アクションを処理する: 指定マクロスロットを削除し、割り当て済み直接ショートカットも整理する
+handleDeleteMacroSlot :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
+handleDeleteMacroSlot env sid = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let deletingRecordingSlot :: Bool
             deletingRecordingSlot =
-                ws.macroUiState.macroRecording && ws.macroUiState.macroRecordingSlot == Just sid
+                ws.macroUiState.recording && ws.macroUiState.recordingSlot == Just sid
         when deletingRecordingSlot $
             io_ (env.sendEditorCmd CmdMacroCancelRecording)
         modify $ setAutoDismissNotice env.messages.macroUi.noticeSlotDeleted . modifyWorkspace
@@ -2825,21 +2826,21 @@ handleDeleteMacroSlotAct env sid = do
                 let nextStore :: MacroStore
                     nextStore = deleteMacroSlot sid w.macroStore
                     nextRepeatSlotId :: MacroSlotId
-                    nextRepeatSlotId = resolveEffectiveRepeatSlotId w.macroUiState.macroRepeatSlotId nextStore
+                    nextRepeatSlotId = resolveEffectiveRepeatSlotId w.macroUiState.repeatSlotId nextStore
                 in  w
                         { macroStore      = nextStore
                         , customShortcuts = Map.delete (TargetMacroSlot sid) w.customShortcuts
                         , quickPalette    = w.quickPalette { recentCmdKeys = removeMruItem (PalKeyMacroRunSlot sid) w.quickPalette.recentCmdKeys }
                         , prefsSync       = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                         , macroUiState    = w.macroUiState
-                            { macroRecording           = not deletingRecordingSlot && w.macroUiState.macroRecording
-                            , macroStepCount           = if deletingRecordingSlot then 0 else w.macroUiState.macroStepCount
-                            , macroActiveRecordId      = if deletingRecordingSlot then Nothing else w.macroUiState.macroActiveRecordId
-                            , macroRecordingSlot       = if deletingRecordingSlot then Nothing else w.macroUiState.macroRecordingSlot
-                            , macroRepeatSlotId        = nextRepeatSlotId
-                            , macroRenamingSlotId      = if w.macroUiState.macroRenamingSlotId == Just sid then Nothing else w.macroUiState.macroRenamingSlotId
-                            , macroConfirmDeleteSlotId = if w.macroUiState.macroConfirmDeleteSlotId == Just sid then Nothing else w.macroUiState.macroConfirmDeleteSlotId
-                            , macroManagerError        = Nothing
+                            { recording           = not deletingRecordingSlot && w.macroUiState.recording
+                            , stepCount           = if deletingRecordingSlot then 0 else w.macroUiState.stepCount
+                            , activeRecordId      = if deletingRecordingSlot then Nothing else w.macroUiState.activeRecordId
+                            , recordingSlot       = if deletingRecordingSlot then Nothing else w.macroUiState.recordingSlot
+                            , repeatSlotId        = nextRepeatSlotId
+                            , renamingSlotId      = if w.macroUiState.renamingSlotId == Just sid then Nothing else w.macroUiState.renamingSlotId
+                            , confirmDeleteSlotId = if w.macroUiState.confirmDeleteSlotId == Just sid then Nothing else w.macroUiState.confirmDeleteSlotId
+                            , managerError        = Nothing
                             }
                         }
             )
@@ -2851,10 +2852,10 @@ handleRequestDeleteMacroSlot :: MacroSlotId -> Effect () () ClientState ClientAc
 handleRequestDeleteMacroSlot sid =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroConfirmDeleteSlotId = Just sid
-            , macroRenamingSlotId      = Nothing
-            , macroRenameInput         = ""
-            , macroManagerError        = Nothing
+            { confirmDeleteSlotId = Just sid
+            , renamingSlotId      = Nothing
+            , renameInput         = ""
+            , managerError        = Nothing
             }
         }
 
@@ -2863,22 +2864,22 @@ handleCancelDeleteMacroSlot :: Effect () () ClientState ClientAction
 handleCancelDeleteMacroSlot =
     modifyWorkspaceM $ \ w -> w
         { macroUiState = w.macroUiState
-            { macroConfirmDeleteSlotId = Nothing
+            { confirmDeleteSlotId = Nothing
             }
         }
 
--- | 'DuplicateMacroSlotAct' アクションを処理する: 指定マクロスロットを別名複製する (M69 Phase 3)。
-handleDuplicateMacroSlotAct :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
-handleDuplicateMacroSlotAct env sid = do
+-- | 'DuplicateMacroSlot' アクションを処理する: 指定マクロスロットを別名複製する (M69 Phase 3)。
+handleDuplicateMacroSlot :: ClientEnv -> MacroSlotId -> Effect () () ClientState ClientAction
+handleDuplicateMacroSlot env sid = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let ui :: MacroUiMessages
             ui = env.messages.macroUi
         case duplicateMacroSlot sid ui.quickSlotDefaultName ui.managerDuplicateCopySuffix ws.macroStore of
             Left "empty_steps" ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.noticeReplayEmpty } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.noticeReplayEmpty } })
             Left "slot_limit_reached" ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just ui.errSlotLimitReached } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just ui.errSlotLimitReached } })
             Left _ ->
                 pure ()
             Right (_, nextStore) -> do
@@ -2887,17 +2888,17 @@ handleDuplicateMacroSlotAct env sid = do
                         { macroStore   = nextStore
                         , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                         , macroUiState = w.macroUiState
-                            { macroConfirmDeleteSlotId = Nothing
-                            , macroManagerError        = Nothing
+                            { confirmDeleteSlotId = Nothing
+                            , managerError        = Nothing
                             }
                         }
                     )
                 persistCurrentUserPrefs env
                 syncEditorShortcuts env
 
--- | 'DeleteMacroStepAct' アクションを処理する: 指定マクロスロットの指定ステップを削除する (M69 Phase 3)。
-handleDeleteMacroStepAct :: ClientEnv -> MacroSlotId -> Int -> Effect () () ClientState ClientAction
-handleDeleteMacroStepAct env sid idx = do
+-- | 'DeleteMacroStep' アクションを処理する: 指定マクロスロットの指定ステップを削除する (M69 Phase 3)。
+handleDeleteMacroStep :: ClientEnv -> MacroSlotId -> Int -> Effect () () ClientState ClientAction
+handleDeleteMacroStep env sid idx = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let nextStore :: MacroStore
@@ -2906,14 +2907,14 @@ handleDeleteMacroStepAct env sid idx = do
             modifyWorkspaceM $ \ w -> w
                 { macroStore   = nextStore
                 , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
-                , macroUiState = w.macroUiState { macroManagerError = Nothing }
+                , macroUiState = w.macroUiState { managerError = Nothing }
                 }
             persistCurrentUserPrefs env
             syncEditorShortcuts env
 
--- | 'MoveMacroStepAct' アクションを処理する: 指定マクロスロットの指定ステップを上下移動する (M69 Phase 3)。
-handleMoveMacroStepAct :: ClientEnv -> MacroSlotId -> Int -> Int -> Effect () () ClientState ClientAction
-handleMoveMacroStepAct env sid idx delta = do
+-- | 'MoveMacroStep' アクションを処理する: 指定マクロスロットの指定ステップを上下移動する (M69 Phase 3)。
+handleMoveMacroStep :: ClientEnv -> MacroSlotId -> Int -> Int -> Effect () () ClientState ClientAction
+handleMoveMacroStep env sid idx delta = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let nextStore :: MacroStore
@@ -2922,7 +2923,7 @@ handleMoveMacroStepAct env sid idx delta = do
             modifyWorkspaceM $ \ w -> w
                 { macroStore   = nextStore
                 , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
-                , macroUiState = w.macroUiState { macroManagerError = Nothing }
+                , macroUiState = w.macroUiState { managerError = Nothing }
                 }
             persistCurrentUserPrefs env
 
@@ -2931,11 +2932,11 @@ handleCancelMacroReplay :: ClientEnv -> Effect () () ClientState ClientAction
 handleCancelMacroReplay env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (isJust ws.macroUiState.macroActiveReplayId) $ do
+        when (isJust ws.macroUiState.activeReplayId) $ do
             modify $ setAutoDismissNotice env.messages.macroUi.noticeReplayCancelled . modifyWorkspace
                 (\ w -> w
                     { macroUiState = w.macroUiState
-                        { macroActiveReplayId = Nothing
+                        { activeReplayId = Nothing
                         }
                     }
                 )
@@ -2952,7 +2953,7 @@ handleExportMacrosJson env = do
 
                 storeSnapshot :: MacroStore
                 storeSnapshot = ws.macroStore
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Nothing } })
+            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Nothing } })
             io $ do
                 now <- env.getCurrentUtcTime
                 MacroAct . MacrosJsonExported seqNo <$> env.fileTransfer.exportFile (buildMacrosExportSpec now storeSnapshot)
@@ -2964,12 +2965,12 @@ handleMacrosJsonExported env seqNo res = do
     when (st.device.authSessionSeq == seqNo && isWorkspaceSession st) $ case res of
         Right () ->
             modify $ setAutoDismissNotice env.messages.prefsSyncUi.noticeMacrosExported
-                . modifyWorkspace (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Nothing } })
+                . modifyWorkspace (\ w -> w { macroUiState = w.macroUiState { managerError = Nothing } })
         Left errTxt ->
             when (isMacroManagerModalOpen st) $
                 modifyWorkspaceM $ \ w -> w
                     { macroUiState = w.macroUiState
-                        { macroManagerError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")")
+                        { managerError = Just (env.messages.errExportFailedPrefix <> " (" <> errTxt <> ")")
                         }
                     }
 
@@ -2978,7 +2979,7 @@ handleRequestImportMacrosJson :: ClientEnv -> Effect () () ClientState ClientAct
 handleRequestImportMacrosJson env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (isMacroManagerModalOpen st && not ws.isLoggingOut && not (isSwrPending st) && isNothing ws.macroUiState.macroActiveReplayId) $ do
+        when (isMacroManagerModalOpen st && not ws.isLoggingOut && not (isSwrPending st) && isNothing ws.macroUiState.activeReplayId) $ do
             let seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
             io (MacroAct . MacrosJsonFilePicked seqNo <$> env.fileTransfer.pickPrefsJsonFile)
@@ -2988,17 +2989,17 @@ handleMacrosJsonFilePicked :: ClientEnv -> SessionSeq -> FilePickResult -> Effec
 handleMacrosJsonFilePicked env seqNo pickRes = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
-        when (st.device.authSessionSeq == seqNo && isMacroManagerModalOpen st && not ws.isLoggingOut && not (isSwrPending st) && isNothing ws.macroUiState.macroActiveReplayId) $
+        when (st.device.authSessionSeq == seqNo && isMacroManagerModalOpen st && not ws.isLoggingOut && not (isSwrPending st) && isNothing ws.macroUiState.activeReplayId) $
             case pickRes of
                 FilePickCancelled -> pure ()
                 FilePickError importErr ->
                     let errMsg :: Text
                         errMsg = formatPrefsPickError env.messages importErr
-                    in  modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just errMsg } })
+                    in  modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just errMsg } })
                 FilePickSelectedMany [] (firstErr : _) ->
                     let errMsg :: Text
                         errMsg = formatPrefsPickError env.messages firstErr
-                    in  modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just errMsg } })
+                    in  modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just errMsg } })
                 FilePickSelectedMany [] [] -> pure ()
                 FilePickSession h _ -> io_ (env.fileTransfer.abortImportSession h)
                 FilePickSelected imported ->
@@ -3091,7 +3092,7 @@ startMacroReplayForSlot env targetSlotId playMode = do
                         modify (setAutoDismissNotice ui.noticeReplayEmpty)
                     | otherwise -> do
                         let nextRid :: Int
-                            nextRid = wsNow.macroUiState.macroReplaySeq + 1
+                            nextRid = wsNow.macroUiState.replaySeq + 1
                             req :: MacroReplayRequest
                             req = MacroReplayRequest
                                 { replayId = nextRid
@@ -3099,16 +3100,16 @@ startMacroReplayForSlot env targetSlotId playMode = do
                                 , steps    = slot.steps
                                 , playMode = playMode
                                 }
-                        when wsNow.macroUiState.macroRecording $
+                        when wsNow.macroUiState.recording $
                             io_ (env.sendEditorCmd CmdMacroCancelRecording)
                         modifyWorkspaceM $ \ w -> w
                             { macroUiState = w.macroUiState
-                                { macroRecording      = False
-                                , macroStepCount      = 0
-                                , macroActiveRecordId = Nothing
-                                , macroRecordingSlot  = Nothing
-                                , macroReplaySeq      = nextRid
-                                , macroActiveReplayId = Just nextRid
+                                { recording      = False
+                                , stepCount      = 0
+                                , activeRecordId = Nothing
+                                , recordingSlot  = Nothing
+                                , replaySeq      = nextRid
+                                , activeReplayId = Just nextRid
                                 }
                             }
                         io_ (env.sendEditorCmd (CmdMacroPlay req))
@@ -3121,15 +3122,15 @@ applyImportedMacrosFile env rawContent = do
             pUi = env.messages.prefsSyncUi
         case parseMacrosImportJson rawContent of
             Left err ->
-                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just (formatPrefsTransferError env.messages err) } })
+                modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just (formatPrefsTransferError env.messages err) } })
             Right res ->
                 let (mergedStore, droppedByLimit) = mergeImportedMacroStoreWithCount ws.macroStore res.importedStore
                     appliedSlots :: Int
                     appliedSlots = max 0 (res.importedSlotCount - droppedByLimit)
                 in  if appliedSlots <= 0
-                        then modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroManagerError = Just env.messages.macroUi.errSlotLimitReached } })
+                        then modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { managerError = Just env.messages.macroUi.errSlotLimitReached } })
                         else do
-                            when ws.macroUiState.macroRecording $
+                            when ws.macroUiState.recording $
                                 io_ (env.sendEditorCmd CmdMacroCancelRecording)
                             let totalSkippedSlots :: Int
                                 totalSkippedSlots = res.skippedSlotCount + droppedByLimit
@@ -3162,14 +3163,14 @@ applyImportedMacrosFile env rawContent = do
                                     { macroStore   = mergedStore
                                     , prefsSync    = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
                                     , macroUiState = w.macroUiState
-                                        { macroRecording           = False
-                                        , macroStepCount           = 0
-                                        , macroActiveRecordId      = Nothing
-                                        , macroRecordingSlot       = Nothing
-                                        , macroRenamingSlotId      = Nothing
-                                        , macroRenameInput         = ""
-                                        , macroConfirmDeleteSlotId = Nothing
-                                        , macroManagerError        = Nothing
+                                        { recording           = False
+                                        , stepCount           = 0
+                                        , activeRecordId      = Nothing
+                                        , recordingSlot       = Nothing
+                                        , renamingSlotId      = Nothing
+                                        , renameInput         = ""
+                                        , confirmDeleteSlotId = Nothing
+                                        , managerError        = Nothing
                                         }
                                     }
                                 )
@@ -3236,18 +3237,18 @@ handleMacroAction env action = case action of
         handleConfirmRenameMacroSlot env
     CancelRenameMacroSlot ->
         handleCancelRenameMacroSlot
-    DeleteMacroSlotAct a1 ->
-        handleDeleteMacroSlotAct env a1
+    DeleteMacroSlot a1 ->
+        handleDeleteMacroSlot env a1
     RequestDeleteMacroSlot a1 ->
         handleRequestDeleteMacroSlot a1
     CancelDeleteMacroSlot ->
         handleCancelDeleteMacroSlot
-    DuplicateMacroSlotAct a1 ->
-        handleDuplicateMacroSlotAct env a1
-    DeleteMacroStepAct a1 a2 ->
-        handleDeleteMacroStepAct env a1 a2
-    MoveMacroStepAct a1 a2 a3 ->
-        handleMoveMacroStepAct env a1 a2 a3
+    DuplicateMacroSlot a1 ->
+        handleDuplicateMacroSlot env a1
+    DeleteMacroStep a1 a2 ->
+        handleDeleteMacroStep env a1 a2
+    MoveMacroStep a1 a2 a3 ->
+        handleMoveMacroStep env a1 a2 a3
     CancelMacroReplay ->
         handleCancelMacroReplay env
     ExportMacrosJson ->

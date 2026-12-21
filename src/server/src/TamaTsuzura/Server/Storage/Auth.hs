@@ -29,7 +29,7 @@ module TamaTsuzura.Server.Storage.Auth
     , normalizeSessionIp
       -- * ユーザー永続化操作
     , createUser
-    , createUserWith
+    , createUserAt
     , getUserById
     , getUserByUsername
     , listUsers
@@ -40,8 +40,8 @@ module TamaTsuzura.Server.Storage.Auth
     , deleteUserById
       -- * セッション永続化操作 (CGI 完全互換 SQLite バックエンド)
     , createSession
-    , createSessionWith
-    , createSessionWithLimit
+    , createSessionAt
+    , createSessionWithLimitAt
     , registerUserWithSessionWithMeta
     , rotateLoginSessionWithMeta
     , logoutSession
@@ -515,10 +515,10 @@ createUser handle uname mDisplayName pwHash = do
     now <- getCurrentTime
     case mkUserId (UUID.toText rawUuid) of
         Left err  -> pure (Left (StorageValidationError err))
-        Right uid -> createUserWith handle uid now uname mDisplayName pwHash
+        Right uid -> createUserAt handle uid now uname mDisplayName pwHash
 
 -- | 明示的に指定した 'UserId' と作成日時を用いてユーザーを新規作成する。
-createUserWith ::
+createUserAt ::
        StorageHandle
     -> UserId
     -> UTCTime
@@ -526,7 +526,7 @@ createUserWith ::
     -> Maybe DisplayName
     -> PasswordHash
     -> IO (Either StorageError StoredUser)
-createUserWith handle uid now uname mDisplayName pwHash =
+createUserAt handle uid now uname mDisplayName pwHash =
     runImmediateTx handle (insertUserInTx uid now uname mDisplayName pwHash)
 
 -- | ユーザー ID でユーザーを検索する。
@@ -719,11 +719,11 @@ createSession handle uid ttl = do
 
                 expiresAtVal :: UTCTime
                 expiresAtVal = addUTCTime (sessionTtlDiffTime ttl) now
-            eStored <- createSessionWith handle tokenHashVal uid csrf now expiresAtVal
+            eStored <- createSessionAt handle tokenHashVal uid csrf now expiresAtVal
             pure (fmap (rawToken,) eStored)
 
 -- | 明示的なトークンハッシュ・CSRF トークン・作成/失効日時を指定して既定セッション上限でセッションを永続化する。
-createSessionWith ::
+createSessionAt ::
        StorageHandle
     -> SessionTokenHash
     -> UserId
@@ -731,11 +731,11 @@ createSessionWith ::
     -> UTCTime
     -> UTCTime
     -> IO (Either StorageError StoredSession)
-createSessionWith handle =
-    createSessionWithLimit handle defaultMaxSessionsPerUser
+createSessionAt handle =
+    createSessionWithLimitAt handle defaultMaxSessionsPerUser
 
 -- | 明示的な最大アクティブセッション数上限付きでセッションを永続化する。
-createSessionWithLimit ::
+createSessionWithLimitAt ::
        StorageHandle
     -> MaxSessionsPerUser
     -> SessionTokenHash
@@ -744,7 +744,7 @@ createSessionWithLimit ::
     -> UTCTime
     -> UTCTime
     -> IO (Either StorageError StoredSession)
-createSessionWithLimit handle maxSessions tokenHashVal uid csrf now expiresAtRaw =
+createSessionWithLimitAt handle maxSessions tokenHashVal uid csrf now expiresAtRaw =
     let created :: UTCTime
         created = truncateToMicros now
 

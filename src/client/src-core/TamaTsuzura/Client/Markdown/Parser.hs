@@ -146,7 +146,7 @@ parsePlainTextLocated input = go 1 (splitNormalizedLines input)
     joinPlainLines :: [Text] -> [MarkdownInline]
     joinPlainLines []       = []
     joinPlainLines [single] = parsePlainTextInlines single
-    joinPlainLines (x : xs) = parsePlainTextInlines x <> [InlineHardBreak] <> joinPlainLines xs
+    joinPlainLines (x : xs) = parsePlainTextInlines x <> (InlineHardBreak : joinPlainLines xs)
 
 -- | 指定した 1 始まりソース行番号の Markdown タスクリストチェックボックス (@[ ]@ / @[x]@ / @[X]@) を
 -- トグルした新しい本文を返す (M67 Phase 1)。対象行がタスクリスト項目でない場合は 'Nothing' を返す。
@@ -1256,7 +1256,7 @@ collectListContinuationLines initHasClose itemIndent = go initHasClose []
 appendListContinuations :: InlineParseEnv -> [MarkdownInline] -> [Text] -> [MarkdownInline]
 appendListContinuations _ baseInlines [] = baseInlines
 appendListContinuations pEnv baseInlines contLines =
-    baseInlines <> [InlineSoftBreak] <> parseParagraphInlinesWithEnv pEnv contLines
+    baseInlines <> (InlineSoftBreak : parseParagraphInlinesWithEnv pEnv contLines)
 
 -- | 親項目より 2 スペース以上深くインデントされた後続リスト・コードブロック・複数段落を
 -- 子ブロックとして再帰収集する。
@@ -1508,7 +1508,7 @@ parseParagraphInlinesWithEnv pEnv rawLines = case rawLines of
 
             breakNode :: MarkdownInline
             breakNode = if hasHardBreak then InlineHardBreak else InlineSoftBreak
-        in  parseInlinesWithEnv pEnv True (stripAsciiHorizontalStart cleanedLine) <> [breakNode] <> parseParagraphInlinesWithEnv pEnv ls
+        in  parseInlinesWithEnv pEnv True (stripAsciiHorizontalStart cleanedLine) <> (breakNode : parseParagraphInlinesWithEnv pEnv ls)
   where
     stripAsciiHorizontalStart :: Text -> Text
     stripAsciiHorizontalStart = Txt.dropWhile (\ ch -> ch == ' ' || ch == '\t')

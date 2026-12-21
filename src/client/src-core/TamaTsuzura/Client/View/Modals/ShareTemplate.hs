@@ -86,7 +86,7 @@ viewTemplateModal msgs state ws =
         isOffline = state.device.networkStatus == NetworkOffline || isNothing (currentAuthSession state)
 
         isMutatingTpl :: Bool
-        isMutatingTpl = tm.tplSaving || isJust tm.tplDeletingId
+        isMutatingTpl = tm.saving || isJust tm.deletingId
 
         isDocBusy :: Bool
         isDocBusy =
@@ -108,16 +108,16 @@ viewTemplateModal msgs state ws =
         renderPreview :: DocumentTemplate -> View () () ClientState ClientAction
         renderPreview tpl =
             let rawTitlePat :: Text
-                rawTitlePat = toText tpl.tplTitleTemplate
+                rawTitlePat = toText tpl.titleTemplate
 
                 rawBodyPat :: Text
-                rawBodyPat = toText tpl.tplBodyTemplate
+                rawBodyPat = toText tpl.bodyTemplate
 
                 trimmedCustom :: Text
-                trimmedCustom = Txt.strip tm.tplCreateTitleInput
+                trimmedCustom = Txt.strip tm.createTitleInput
 
                 expandText :: Text -> Text -> Text
-                expandText titleVar src = case tm.tplPreviewNow of
+                expandText titleVar src = case tm.previewNow of
                     Just now -> expandTemplateVariables state.device.tzOffsetMinutes now titleVar src
                     Nothing  -> src
 
@@ -147,25 +147,25 @@ viewTemplateModal msgs state ws =
         renderTemplateCard :: DocumentTemplate -> View () () ClientState ClientAction
         renderTemplateCard tpl =
             let isPreviewOpen :: Bool
-                isPreviewOpen = tm.tplPreviewId == Just tpl.tplId
+                isPreviewOpen = tm.previewId == Just tpl.id
 
                 isEditing :: Bool
-                isEditing = tm.tplEditingId == Just tpl.tplId
+                isEditing = tm.editingId == Just tpl.id
 
                 isConfirmingDel :: Bool
-                isConfirmingDel = tm.tplConfirmDeleteId == Just tpl.tplId
+                isConfirmingDel = tm.confirmDeleteId == Just tpl.id
 
                 isDeletingThis :: Bool
-                isDeletingThis = tm.tplDeletingId == Just tpl.tplId
+                isDeletingThis = tm.deletingId == Just tpl.id
 
                 folderBadge :: Text
-                folderBadge = maybe tui.badgeNoFolder toText tpl.tplFolder
+                folderBadge = maybe tui.badgeNoFolder toText tpl.folder
 
                 tagLabels :: [Text]
-                tagLabels = map toText (tagSetToList tpl.tplTags)
+                tagLabels = map toText (tagSetToList tpl.tags)
 
                 titlePatTxt :: Text
-                titlePatTxt = toText tpl.tplTitleTemplate
+                titlePatTxt = toText tpl.titleTemplate
 
                 cardCls :: Text
                 cardCls =
@@ -175,8 +175,8 @@ viewTemplateModal msgs state ws =
             in  H.li_ [ HP.class_ (ms cardCls) ]
                     ( [ H.div_ [ HP.class_ "tt-template-card-head" ]
                             [ H.div_ [ HP.class_ "tt-template-card-info" ]
-                                ( [ H.span_ [ HP.class_ "tt-template-card-name" ] [ text (ms (toText tpl.tplName)) ]
-                                  , H.span_ [ HP.class_ "tt-template-badge" ] [ text (ms (formatDocumentFormat msgs tpl.tplFormat)) ]
+                                ( [ H.span_ [ HP.class_ "tt-template-card-name" ] [ text (ms (toText tpl.name)) ]
+                                  , H.span_ [ HP.class_ "tt-template-badge" ] [ text (ms (formatDocumentFormat msgs tpl.format)) ]
                                   , H.span_ [ HP.class_ "tt-template-badge" ] [ text (ms folderBadge) ]
                                   ]
                                     <> [ H.span_ [ HP.class_ "tt-template-badge tt-template-tag-badge" ] [ text (ms ("#" <> tg)) ]
@@ -191,7 +191,7 @@ viewTemplateModal msgs state ws =
                             ( [ H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-template-use-btn"
-                                      , HE.onClick (TemplateAct (TplActRequestCreateDoc tpl.tplId))
+                                      , HE.onClick (TemplateAct (TemplateRequestCreateDoc tpl.id))
                                       ] <> disabledAttr isDocBusy
                                     )
                                     [ text (ms tui.actionCreateDoc) ]
@@ -199,13 +199,13 @@ viewTemplateModal msgs state ws =
                                     [ HP.type_ "button"
                                     , HP.class_ (if isPreviewOpen then "tt-btn tt-btn-secondary tt-btn-xs tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-xs")
                                     , HP.aria_ "expanded" (if isPreviewOpen then "true" else "false")
-                                    , HE.onClick (TemplateAct (TplActTogglePreview tpl.tplId))
+                                    , HE.onClick (TemplateAct (TemplateTogglePreview tpl.id))
                                     ]
                                     [ text (ms tui.actionTogglePreview) ]
                               , H.button_
                                     ( [ HP.type_ "button"
                                       , HP.class_ (if isEditing then "tt-btn tt-btn-secondary tt-btn-xs tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-xs")
-                                      , HE.onClick (TemplateAct (TplActStartEdit tpl.tplId))
+                                      , HE.onClick (TemplateAct (TemplateStartEdit tpl.id))
                                       ] <> disabledAttr (isOffline || isMutatingTpl)
                                     )
                                     [ text (ms tui.actionEditTemplate) ]
@@ -215,14 +215,14 @@ viewTemplateModal msgs state ws =
                                         [ H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-template-confirm-del-btn"
-                                              , HE.onClick (TemplateAct (TplActConfirmDelete tpl.tplId))
+                                              , HE.onClick (TemplateAct (TemplateConfirmDelete tpl.id))
                                               ] <> disabledAttr (isOffline || isMutatingTpl)
                                             )
                                             [ text (ms tui.actionConfirmDeleteTemplate) ]
                                         , H.button_
                                             [ HP.type_ "button"
                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                                            , HE.onClick (TemplateAct TplActCancelDelete)
+                                            , HE.onClick (TemplateAct TemplateCancelDelete)
                                             ]
                                             [ text (ms msgs.actionCancel) ]
                                         ]
@@ -230,7 +230,7 @@ viewTemplateModal msgs state ws =
                                         [ H.button_
                                             ( [ HP.type_ "button"
                                               , HP.class_ "tt-btn tt-btn-danger tt-btn-xs tt-template-del-btn"
-                                              , HE.onClick (TemplateAct (TplActRequestDelete tpl.tplId))
+                                              , HE.onClick (TemplateAct (TemplateRequestDelete tpl.id))
                                               ] <> disabledAttr (isOffline || isMutatingTpl || isDeletingThis)
                                             )
                                             [ text (ms tui.actionDeleteTemplate) ]
@@ -242,16 +242,16 @@ viewTemplateModal msgs state ws =
 
         formHeading :: Text
         formHeading =
-            if isJust tm.tplEditingId
+            if isJust tm.editingId
                 then tui.formHeadingEdit
                 else tui.formHeadingCreate
 
         submitLabel :: Text
         submitLabel
-            | tm.tplSaving           = tui.actionSavingTemplate
-            | isJust tm.tplEditingId = tui.actionSaveUpdate
+            | tm.saving           = tui.actionSavingTemplate
+            | isJust tm.editingId = tui.actionSaveUpdate
             | otherwise              = tui.actionSaveCreate
-    in  modalShell "" tui.modalTitle (Just (TemplateAct TplActCloseModal)) "tt-template-modal"
+    in  modalShell "" tui.modalTitle (Just (TemplateAct TemplateCloseModal)) "tt-template-modal"
             [ H.div_ [ HP.class_ "tt-modal-header-row" ]
                 [ H.div_ [ HP.class_ "tt-template-modal-title-wrap" ]
                     [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms tui.modalTitle) ]
@@ -261,7 +261,7 @@ viewTemplateModal msgs state ws =
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
                       , textProp "data-modal-close" "true"
-                      , HE.onClick (TemplateAct TplActCloseModal)
+                      , HE.onClick (TemplateAct TemplateCloseModal)
                       ] <> disabledAttr isMutatingTpl
                     )
                     [ text (ms msgs.shortcutsModalClose) ]
@@ -277,14 +277,14 @@ viewTemplateModal msgs state ws =
                     , H.input_
                         [ HP.type_ "text"
                         , HP.class_ "tt-input tt-template-create-title-input"
-                        , HP.value_ (ms tm.tplCreateTitleInput)
+                        , HP.value_ (ms tm.createTitleInput)
                         , HP.placeholder_ (ms tui.createTitlePlaceholder)
-                        , HE.onInput (TemplateAct . TplActUpdateCreateTitle . toTextFromMiso)
+                        , HE.onInput (TemplateAct . TemplateUpdateCreateTitle . toTextFromMiso)
                         ]
                     ]
                 , H.p_ [ HP.class_ "tt-template-var-hint" ] [ text (ms tui.variableHint) ]
                 ]
-            , if tm.tplLoading && null ws.templates
+            , if tm.loading && null ws.templates
                 then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.loadingLabel) ]
                 else if null ws.templates
                     then H.p_ [ HP.class_ "tt-template-empty" ] [ text (ms tui.emptyListHint) ]
@@ -295,12 +295,12 @@ viewTemplateModal msgs state ws =
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-template-fill-current-btn"
-                          , HE.onClick (TemplateAct TplActFillFromCurrentDoc)
+                          , HE.onClick (TemplateAct TemplateFillFromCurrentDoc)
                           ] <> disabledAttr (isNothing ws.activeEditor || isOffline || isMutatingTpl)
                         )
                         [ text (ms tui.actionFillFromCurrentDoc) ]
                     ]
-                , case tm.tplFormError of
+                , case tm.formError of
                     Nothing  -> emptySlot
                     Just err -> H.div_ [ HP.class_ "tt-banner tt-banner-error tt-template-form-error", HP.role_ "alert" ]
                         [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms err) ] ]
@@ -310,9 +310,9 @@ viewTemplateModal msgs state ws =
                         , H.input_
                             ( [ HP.type_ "text"
                               , HP.class_ "tt-input tt-template-name-input"
-                              , HP.value_ (ms tm.tplNameInput)
+                              , HP.value_ (ms tm.nameInput)
                               , HP.placeholder_ (ms tui.placeholderName)
-                              , HE.onInput (TemplateAct . TplActUpdateName . toTextFromMiso)
+                              , HE.onInput (TemplateAct . TemplateUpdateName . toTextFromMiso)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                         ]
@@ -321,9 +321,9 @@ viewTemplateModal msgs state ws =
                         , H.input_
                             ( [ HP.type_ "text"
                               , HP.class_ "tt-input tt-template-title-input"
-                              , HP.value_ (ms tm.tplTitleInput)
+                              , HP.value_ (ms tm.titleInput)
                               , HP.placeholder_ (ms tui.placeholderTitlePattern)
-                              , HE.onInput (TemplateAct . TplActUpdateTitlePattern . toTextFromMiso)
+                              , HE.onInput (TemplateAct . TemplateUpdateTitlePattern . toTextFromMiso)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                         ]
@@ -331,8 +331,8 @@ viewTemplateModal msgs state ws =
                         [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms tui.labelFormat) ]
                         , H.select_
                             ( [ HP.class_ "tt-select tt-template-format-select"
-                              , HP.value_ (ms (toText tm.tplFormatInput))
-                              , HE.onChange (\ raw -> TemplateAct (TplActUpdateFormat (if fromMisoString raw == ("plain_text" :: Text) then FormatPlainText else FormatMarkdown)))
+                              , HP.value_ (ms (toText tm.formatInput))
+                              , HE.onChange (\ raw -> TemplateAct (TemplateUpdateFormat (if fromMisoString raw == ("plain_text" :: Text) then FormatPlainText else FormatMarkdown)))
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                             [ H.option_ [ HP.value_ "markdown" ] [ text (ms (formatDocumentFormat msgs FormatMarkdown)) ]
@@ -344,9 +344,9 @@ viewTemplateModal msgs state ws =
                         , H.input_
                             ( [ HP.type_ "text"
                               , HP.class_ "tt-input tt-template-folder-input"
-                              , HP.value_ (ms tm.tplFolderInput)
+                              , HP.value_ (ms tm.folderInput)
                               , HP.placeholder_ (ms tui.placeholderFolder)
-                              , HE.onInput (TemplateAct . TplActUpdateFolder . toTextFromMiso)
+                              , HE.onInput (TemplateAct . TemplateUpdateFolder . toTextFromMiso)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                         ]
@@ -355,9 +355,9 @@ viewTemplateModal msgs state ws =
                         , H.input_
                             ( [ HP.type_ "text"
                               , HP.class_ "tt-input tt-template-tags-input"
-                              , HP.value_ (ms tm.tplTagsInput)
+                              , HP.value_ (ms tm.tagsInput)
                               , HP.placeholder_ (ms tui.placeholderTags)
-                              , HE.onInput (TemplateAct . TplActUpdateTags . toTextFromMiso)
+                              , HE.onInput (TemplateAct . TemplateUpdateTags . toTextFromMiso)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                         ]
@@ -366,9 +366,9 @@ viewTemplateModal msgs state ws =
                         , H.textarea_
                             ( [ HP.class_ "tt-input tt-template-body-input"
                               , HP.rows_ "5"
-                              , HP.value_ (ms tm.tplBodyInput)
+                              , HP.value_ (ms tm.bodyInput)
                               , HP.placeholder_ (ms tui.placeholderBodyPattern)
-                              , HE.onInput (TemplateAct . TplActUpdateBodyPattern . toTextFromMiso)
+                              , HE.onInput (TemplateAct . TemplateUpdateBodyPattern . toTextFromMiso)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                         ]
@@ -377,7 +377,7 @@ viewTemplateModal msgs state ws =
                     ( [ H.button_
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-primary tt-template-submit-btn"
-                              , HE.onClick (TemplateAct TplActSubmitForm)
+                              , HE.onClick (TemplateAct TemplateSubmitForm)
                               ] <> disabledAttr (isOffline || isMutatingTpl)
                             )
                             [ text (ms submitLabel) ]
@@ -385,11 +385,11 @@ viewTemplateModal msgs state ws =
                         <> [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-secondary"
-                                  , HE.onClick (TemplateAct TplActStartCreate)
+                                  , HE.onClick (TemplateAct TemplateStartCreate)
                                   ] <> disabledAttr isMutatingTpl
                                 )
                                 [ text (ms tui.actionCancelEdit) ]
-                           | isJust tm.tplEditingId
+                           | isJust tm.editingId
                            ]
                     )
                 ]
@@ -406,13 +406,13 @@ viewDocumentShareModal msgs state sm =
         sUi = msgs.shareUi
 
         docLabel :: Text
-        docLabel = if Txt.null sm.shareDocTitle then msgs.untitledDocument else sm.shareDocTitle
+        docLabel = if Txt.null sm.docTitle then msgs.untitledDocument else sm.docTitle
 
         mShareInfo :: Maybe DocumentShareInfo
-        mShareInfo = sm.shareStatus >>= (.share)
+        mShareInfo = sm.status >>= (.share)
 
         isActiveShared :: Bool
-        isActiveShared = maybe False (.shared) sm.shareStatus
+        isActiveShared = maybe False (.shared) sm.status
 
         isExpiredShare :: Bool
         isExpiredShare = maybe False (.isExpired) mShareInfo
@@ -444,7 +444,7 @@ viewDocumentShareModal msgs state sm =
         renderExpiryBtn :: (ShareExpiryPreset, Text) -> View () () ClientState ClientAction
         renderExpiryBtn (preset, lbl) =
             let isSelected :: Bool
-                isSelected = sm.shareExpiryPreset == preset
+                isSelected = sm.expiryPreset == preset
 
                 btnCls :: Text
                 btnCls =
@@ -455,8 +455,8 @@ viewDocumentShareModal msgs state sm =
                     ( [ HP.type_ "button"
                       , HP.class_ (ms btnCls)
                       , HP.aria_ "pressed" (if isSelected then "true" else "false")
-                      , HE.onClick (ShareAct (ShareActSelectExpiry preset))
-                      ] <> disabledAttr sm.shareSubmitting
+                      , HE.onClick (ShareAct (ShareSelectExpiry preset))
+                      ] <> disabledAttr sm.submitting
                     )
                     [ text (ms lbl) ]
 
@@ -465,7 +465,7 @@ viewDocumentShareModal msgs state sm =
             Nothing -> []
             Just info ->
                 let fullUrl :: Text
-                    fullUrl = buildShareAbsoluteUrl sm.shareOriginUrl state.device.routing.appBasePath info.token
+                    fullUrl = buildShareAbsoluteUrl sm.originUrl state.device.routing.appBasePath info.token
 
                     expirySummary :: Text
                     expirySummary = case info.expiresAt of
@@ -486,9 +486,9 @@ viewDocumentShareModal msgs state sm =
                             , H.button_
                                 [ HP.type_ "button"
                                 , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-share-copy-btn"
-                                , HE.onClick (ShareAct ShareActCopyUrl)
+                                , HE.onClick (ShareAct ShareCopyUrl)
                                 ]
-                                [ text (ms (if sm.shareCopiedNotice then sUi.actionCopiedUrl else sUi.actionCopyUrl)) ]
+                                [ text (ms (if sm.copiedNotice then sUi.actionCopiedUrl else sUi.actionCopyUrl)) ]
                             , H.a_
                                 [ HP.href_ (ms fullUrl)
                                 , HP.target_ "_blank"
@@ -509,55 +509,55 @@ viewDocumentShareModal msgs state sm =
                     [ H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-share-rotate-btn"
-                          , HE.onClick (ShareAct ShareActRequestRotate)
-                          ] <> disabledAttr (sm.shareSubmitting || sm.shareConfirmRotate)
+                          , HE.onClick (ShareAct ShareRequestRotate)
+                          ] <> disabledAttr (sm.submitting || sm.confirmRotate)
                         )
                         [ text (ms sUi.actionRotateLink) ]
                     , H.button_
                         ( [ HP.type_ "button"
                           , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact tt-share-stop-btn"
-                          , HE.onClick (ShareAct ShareActRequestStop)
-                          ] <> disabledAttr (sm.shareSubmitting || sm.shareConfirmStop)
+                          , HE.onClick (ShareAct ShareRequestStop)
+                          ] <> disabledAttr (sm.submitting || sm.confirmStop)
                         )
                         [ text (ms sUi.actionStopSharing) ]
                     ]
-                , if sm.shareConfirmRotate
+                , if sm.confirmRotate
                     then H.div_ [ HP.class_ "tt-share-confirm-box", HP.role_ "alert" ]
                         [ H.p_ [ HP.class_ "tt-share-confirm-prompt" ] [ text (ms sUi.rotateConfirmPrompt) ]
                         , H.div_ [ HP.class_ "tt-modal-actions" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-share-rotate-confirm-btn"
-                                  , HE.onClick (ShareAct ShareActConfirmRotate)
-                                  ] <> disabledAttr sm.shareSubmitting
+                                  , HE.onClick (ShareAct ShareConfirmRotate)
+                                  ] <> disabledAttr sm.submitting
                                 )
-                                [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else sUi.actionRotateLinkConfirm)) ]
+                                [ text (ms (if sm.submitting then sUi.actionSavingShare else sUi.actionRotateLinkConfirm)) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact"
-                                  , HE.onClick (ShareAct ShareActCancelRotate)
-                                  ] <> disabledAttr sm.shareSubmitting
+                                  , HE.onClick (ShareAct ShareCancelRotate)
+                                  ] <> disabledAttr sm.submitting
                                 )
                                 [ text (ms msgs.actionCancel) ]
                             ]
                         ]
                     else emptySlot
-                , if sm.shareConfirmStop
+                , if sm.confirmStop
                     then H.div_ [ HP.class_ "tt-share-confirm-box tt-share-confirm-danger", HP.role_ "alert" ]
                         [ H.p_ [ HP.class_ "tt-share-confirm-prompt" ] [ text (ms sUi.stopConfirmPrompt) ]
                         , H.div_ [ HP.class_ "tt-modal-actions" ]
                             [ H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-share-stop-confirm-btn"
-                                  , HE.onClick (ShareAct ShareActConfirmStop)
-                                  ] <> disabledAttr sm.shareSubmitting
+                                  , HE.onClick (ShareAct ShareConfirmStop)
+                                  ] <> disabledAttr sm.submitting
                                 )
-                                [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else sUi.actionStopSharingConfirm)) ]
+                                [ text (ms (if sm.submitting then sUi.actionSavingShare else sUi.actionStopSharingConfirm)) ]
                             , H.button_
                                 ( [ HP.type_ "button"
                                   , HP.class_ "tt-btn tt-btn-ghost tt-btn-compact"
-                                  , HE.onClick (ShareAct ShareActCancelStop)
-                                  ] <> disabledAttr sm.shareSubmitting
+                                  , HE.onClick (ShareAct ShareCancelStop)
+                                  ] <> disabledAttr sm.submitting
                                 )
                                 [ text (ms msgs.actionCancel) ]
                             ]
@@ -567,7 +567,7 @@ viewDocumentShareModal msgs state sm =
 
         modalContent :: [View () () ClientState ClientAction]
         modalContent
-            | sm.shareLoading =
+            | sm.loading =
                 [ H.p_ [ HP.class_ "tt-share-loading", HP.role_ "status" ] [ text (ms sUi.loadingStatus) ] ]
             | otherwise =
                 [ H.div_ [ HP.class_ "tt-share-status-row" ]
@@ -581,7 +581,7 @@ viewDocumentShareModal msgs state sm =
                     <> shareLinkSection
                     <> [ H.form_
                             [ HP.class_ "tt-share-form"
-                            , HE.onSubmit (ShareAct ShareActSubmit)
+                            , HE.onSubmit (ShareAct ShareSubmit)
                             ]
                             ( [ H.div_ [ HP.class_ "tt-field" ]
                                     [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms sUi.expiryLabel) ]
@@ -596,22 +596,22 @@ viewDocumentShareModal msgs state sm =
                                     { fieldId      = "tt-share-passcode-input"
                                     , fieldName    = "share-passcode"
                                     , labelText    = sUi.passcodeLabel
-                                    , fieldValue   = sm.sharePasscodeInput
+                                    , fieldValue   = sm.passcodeInput
                                     , placeholder  = Just (if hasExistingPasscode then sUi.passcodePlaceholderReplace else sUi.passcodePlaceholderNew)
                                     , autoComplete = "new-password"
-                                    , isVisible    = sm.shareShowPasscode
-                                    , isDisabled   = sm.shareSubmitting || sm.shareClearPasscode
-                                    , onInputAct   = ShareAct . ShareActInputPasscode
-                                    , onToggleAct  = ShareAct ShareActTogglePasscodeVisibility
+                                    , isVisible    = sm.showPasscode
+                                    , isDisabled   = sm.submitting || sm.clearPasscode
+                                    , onInputAct   = ShareAct . ShareInputPasscode
+                                    , onToggleAct  = ShareAct ShareTogglePasscodeVisibility
                                     }
                               , H.p_ [ HP.class_ "tt-share-hint" ] [ text (ms sUi.passcodeHint) ]
                               ]
                                 <> [ H.label_ [ HP.class_ "tt-share-clear-passcode" ]
                                         [ H.input_
                                             ( [ HP.type_ "checkbox"
-                                              , HP.checked_ sm.shareClearPasscode
-                                              , HE.onChecked (\ (Checked c) -> ShareAct (ShareActToggleClearPasscode c))
-                                              ] <> disabledAttr sm.shareSubmitting
+                                              , HP.checked_ sm.clearPasscode
+                                              , HE.onChecked (\ (Checked c) -> ShareAct (ShareToggleClearPasscode c))
+                                              ] <> disabledAttr sm.submitting
                                             )
                                         , H.span_ [] [ text (ms sUi.clearPasscodeLabel) ]
                                         ]
@@ -621,19 +621,19 @@ viewDocumentShareModal msgs state sm =
                                         [ H.button_
                                             ( [ HP.type_ "submit"
                                               , HP.class_ "tt-btn tt-btn-primary tt-share-submit-btn"
-                                              ] <> disabledAttr sm.shareSubmitting
+                                              ] <> disabledAttr sm.submitting
                                             )
-                                            [ text (ms (if sm.shareSubmitting then sUi.actionSavingShare else if isJust mShareInfo then sUi.actionUpdateShare else sUi.actionCreateShare)) ]
+                                            [ text (ms (if sm.submitting then sUi.actionSavingShare else if isJust mShareInfo then sUi.actionUpdateShare else sUi.actionCreateShare)) ]
                                         ]
                                    ]
                             )
                        ]
                     <> manageActionsSection
-    in  modalShell "" sUi.modalTitle (Just (ShareAct ShareActCloseModal)) "tt-share-modal"
+    in  modalShell "" sUi.modalTitle (Just (ShareAct ShareCloseModal)) "tt-share-modal"
             ( [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms sUi.modalTitle) ]
               , H.p_ [ HP.class_ "tt-share-doc-name" ] [ text (ms docLabel) ]
               , H.p_ [ HP.class_ "tt-modal-body tt-share-lead" ] [ text (ms sUi.modalLead) ]
-              , case sm.shareModalError of
+              , case sm.modalError of
                     Nothing -> emptySlot
                     Just errTxt ->
                         H.div_ [ HP.class_ "tt-banner tt-banner-error tt-share-modal-error", HP.role_ "alert" ]
@@ -645,8 +645,8 @@ viewDocumentShareModal msgs state sm =
                             ( [ HP.type_ "button"
                               , HP.class_ "tt-btn tt-btn-secondary tt-share-close-btn"
                               , textProp "data-modal-close" "true"
-                              , HE.onClick (ShareAct ShareActCloseModal)
-                              ] <> disabledAttr sm.shareSubmitting
+                              , HE.onClick (ShareAct ShareCloseModal)
+                              ] <> disabledAttr sm.submitting
                             )
                             [ text (ms msgs.actionCloseHistory) ]
                         ]

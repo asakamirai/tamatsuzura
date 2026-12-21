@@ -64,7 +64,7 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatDocumentFormat
     , formatValidationError
@@ -165,13 +165,704 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
             ]
         , H.div_ [ HP.class_ "tt-history-body" ]
             [ H.div_ [ HP.class_ "tt-history-list-col" ]
-                [ viewHistoryFilterBar
-                , viewRevisionList
+                [ viewHistoryFilterBar msgs state ws
+                , viewRevisionList msgs state ws doc
                 ]
             , H.div_ [ HP.class_ "tt-history-detail-col" ]
-                [ viewRevisionDetailCol
+                [ viewRevisionDetailCol msgs state ws doc readOnly
                 ]
             ]
+        ]
+  where
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isRestoring :: Bool
+    isRestoring = isJust ws.restoringRevisionDoc
+
+    loadedCount :: Int
+    loadedCount = length rh.revisions
+
+    hasMoreRevisions :: Bool
+    hasMoreRevisions = isJust rh.nextCursor
+
+    countLabel :: Text
+    countLabel
+        | hasMoreRevisions && loadedCount > 0 =
+            Txt.pack (show loadedCount) <> " / " <> Txt.pack (show rh.totalRevisions) <> msgs.documentsCountUnit
+        | otherwise =
+            Txt.pack (show rh.totalRevisions) <> msgs.documentsCountUnit
+
+isHistoryOnlineAuthed :: ClientState -> Bool
+isHistoryOnlineAuthed state =
+    isJust (currentAuthSession state) && state.device.networkStatus == NetworkOnline
+
+hasActiveHistoryFilter :: RevisionHistoryState -> Bool
+hasActiveHistoryFilter rh =
+    rh.namedOnly || not (Txt.null (Txt.strip rh.appliedSearchQuery))
+
+standardDiffContextChoices :: DiffUiMessages -> [(Int, Text)]
+standardDiffContextChoices dUi =
+    [ (0,  dUi.diffContextOptZero)
+    , (3,  dUi.diffContextOptThree)
+    , (5,  dUi.diffContextOptFive)
+    , (10, dUi.diffContextOptTen)
+    , (20, dUi.diffContextOptTwenty)
+    , (50, dUi.diffContextOptFifty)
+    ]
+
+viewLineStatsPills :: Int -> Int -> View () () ClientState ClientAction
+viewLineStatsPills addedCnt removedCnt
+    | addedCnt == 0 && removedCnt == 0 = H.span_ [ HP.class_ "tt-slot-empty" ] []
+    | otherwise =
+        H.span_ [ HP.class_ "tt-rev-line-stats" ]
+            [ H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
+                [ text (ms ("+" <> Txt.pack (show addedCnt))) ]
+            , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
+                [ text (ms ("-" <> Txt.pack (show removedCnt))) ]
+            ]
+
+viewHistoryFilterBar ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> View () () ClientState ClientAction
+viewHistoryFilterBar msgs state ws =
+    H.div_ [ HP.class_ "tt-history-filter-bar" ]
+        [ H.form_
+            [ HP.class_ "tt-history-search-form"
+            , HE.onSubmit (RevisionDiffAct SubmitRevisionSearch)
+            ]
+            [ H.input_
+                [ HP.type_ "search"
+                , HP.class_ "tt-input tt-history-search-input"
+                , HP.value_ (ms rh.revSearchInput)
+                , HP.placeholder_ (ms dUi.historySearchPlaceholder)
+                , HP.aria_ "label" (ms dUi.historySearchAria)
+                , HE.onInput (RevisionDiffAct . SetRevisionSearchInput . toTextFromMiso)
+                ]
+            , H.button_
+                ( [ HP.type_ "submit"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-history-search-btn"
+                  ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
+                )
+                [ text (ms dUi.historySearchSubmit) ]
+            , if hasActiveHistoryFilter rh || not (Txt.null (Txt.strip rh.revSearchInput))
+                then
+                    H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-history-clear-btn"
+                          , HE.onClick (RevisionDiffAct ClearRevisionSearch)
+                          ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
+                        )
+                        [ text (ms dUi.historySearchClear) ]
+                else H.span_ [ HP.class_ "tt-slot-empty" ] []
+            ]
+        , H.div_ [ HP.class_ "tt-history-filter-toggles" ]
+            [ H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (if rh.namedOnly then "tt-btn tt-btn-primary tt-btn-xs tt-history-named-only-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-history-named-only-btn")
+                  , HP.aria_ "pressed" (if rh.namedOnly then "true" else "false")
+                  , HE.onClick (RevisionDiffAct ToggleRevisionNamedOnly)
+                  ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
+                )
+                [ text (ms dUi.historyNamedOnlyLabel) ]
+            ]
+        ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isOnlineAuthed :: Bool
+    isOnlineAuthed = isHistoryOnlineAuthed state
+
+viewRevisionList ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> View () () ClientState ClientAction
+viewRevisionList msgs state ws doc
+    | rh.isLoadingList && null rh.revisions =
+        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyLoadingList) ]
+    | null rh.revisions =
+        H.p_ [ HP.class_ "tt-empty" ]
+            [ text (ms (if hasActiveHistoryFilter rh then dUi.historyFilteredEmpty else msgs.historyEmpty)) ]
+    | otherwise =
+        H.div_ []
+            ( H.ul_ [ HP.class_ "tt-rev-list" ]
+                (map (viewRevisionSummaryRow msgs state ws doc) rh.revisions)
+            : [ H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-auth-submit"
+                      , HE.onClick (RevisionDiffAct LoadMoreRevisions)
+                      ] <> disabledAttr (rh.isLoadingList || rh.isLoadingMore || isRestoring)
+                    )
+                    [ text (ms (if rh.isLoadingMore then msgs.historyLoadingList else msgs.actionLoadMoreHistory)) ]
+              | hasMoreRevisions
+              ]
+            )
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isRestoring :: Bool
+    isRestoring = isJust ws.restoringRevisionDoc
+
+    hasMoreRevisions :: Bool
+    hasMoreRevisions = isJust rh.nextCursor
+
+viewRevisionSummaryRow ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> RevisionSummary
+    -> View () () ClientState ClientAction
+viewRevisionSummaryRow msgs state ws doc summary =
+    H.li_
+        [ HP.class_ (ms itemClass)
+        , MP.key_ ("rev:" <> Txt.unpack (toText summary.revision))
+        ]
+        [ H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-rev-select-btn"
+            , HE.onClick (RevisionDiffAct (SelectRevision summary.revision))
+            ]
+            [ H.div_ [ HP.class_ "tt-rev-row-top" ]
+                [ H.span_ [ HP.class_ "tt-rev-num" ]
+                    [ text (ms ("r" <> toText summary.revision)) ]
+                , if isCurrent
+                    then H.span_ [ HP.class_ "tt-rev-current-badge" ]
+                        [ text (ms msgs.historyCurrentBadge) ]
+                    else emptySlot
+                , viewLineStatsPills (nonNegativeIntValue summary.addedLines) (nonNegativeIntValue summary.removedLines)
+                , H.span_ [ HP.class_ "tt-rev-time" ]
+                    [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes summary.createdAt)) ]
+                ]
+            , H.div_ [ HP.class_ "tt-rev-title" ]
+                [ text (ms (displayTitle msgs summary.title)) ]
+            , case summary.snapshotLabel of
+                Just lbl ->
+                    H.div_ [ HP.class_ "tt-rev-label-row" ]
+                        [ H.span_ [ HP.class_ "tt-rev-label-badge" ]
+                            [ text (ms (toText lbl)) ]
+                        ]
+                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+            , case summary.note of
+                Just noteVal ->
+                    H.p_ [ HP.class_ "tt-rev-note-preview" ]
+                        [ text (ms (toText noteVal)) ]
+                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+            ]
+        ]
+  where
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isSelected :: Bool
+    isSelected = rh.selectedRevision == Just summary.revision
+
+    isCurrent :: Bool
+    isCurrent = summary.revision == doc.revision
+
+    itemClass :: Text
+    itemClass =
+        if isSelected
+            then "tt-rev-item tt-rev-item-active"
+            else "tt-rev-item"
+
+viewRevisionDetailCol ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> Bool
+    -> View () () ClientState ClientAction
+viewRevisionDetailCol msgs state ws doc readOnly
+    | isRestoring || rh.isLoadingDetail || (rh.isLoadingList && isNothing rh.revisionDetail) =
+        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyLoadingDetail) ]
+    | otherwise = case rh.revisionDetail of
+        Nothing ->
+            H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historySelectPrompt) ]
+        Just detail ->
+            let isCurrentRev :: Bool
+                isCurrentRev = detail.revision == doc.revision
+
+                isEditingThis :: Bool
+                isEditingThis = rh.editingMetaRev == Just detail.revision
+            in  H.div_ [ HP.class_ "tt-rev-detail" ]
+                    [ H.div_ [ HP.class_ "tt-rev-detail-head" ]
+                        [ H.div_ [ HP.class_ "tt-rev-detail-meta" ]
+                            [ H.span_ [ HP.class_ "tt-rev-num" ]
+                                [ text (ms ("r" <> toText detail.revision)) ]
+                            , H.span_ [ HP.class_ "tt-doc-format" ]
+                                [ text (ms (formatDocumentFormat msgs detail.format)) ]
+                            , viewLineStatsPills (nonNegativeIntValue detail.addedLines) (nonNegativeIntValue detail.removedLines)
+                            , H.span_ [ HP.class_ "tt-rev-time" ]
+                                [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes detail.createdAt)) ]
+                            ]
+                        , H.div_ [ HP.class_ "tt-rev-detail-title" ]
+                            [ text (ms (displayTitle msgs detail.title)) ]
+                        , viewRevisionDetailAnnotations detail
+                        , if isEditingThis
+                            then viewRevisionMetaEditorForm msgs state ws
+                            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        , viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis
+                        ]
+                    , H.div_
+                        [ HP.class_ "tt-segmented tt-rev-tabs"
+                        , HP.role_ "tablist"
+                        , HP.aria_ "label" (ms msgs.editorToolsUi.tablistRevisionDetailAria)
+                        ]
+                        [ viewRevisionDetailTabButton rh.activeTab RevTabBody      msgs.historyTabBody
+                        , viewRevisionDetailTabButton rh.activeTab RevTabDiff      msgs.historyTabDiff
+                        , viewRevisionDetailTabButton rh.activeTab RevTabCompare   msgs.historyTabCompare
+                        , viewRevisionDetailTabButton rh.activeTab RevTabDraftDiff dUi.historyTabDraftDiff
+                        ]
+                    , H.div_ [ HP.class_ "tt-rev-content" ]
+                        -- Miso 1.15 の VDOM diff でタブ間 <select> ノードが再利用されるのを防ぐため、
+                        -- 各タブに固定スロットを割り当て非表示側は <span> 空スロットへ置換する。
+                        [ if rh.activeTab == RevTabBody
+                            then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
+                                [ viewRevisionBodyPre msgs rh.bodyDisplayLimit (toText detail.body) ]
+                            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        , if rh.activeTab == RevTabDiff
+                            then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
+                                [ viewCachedUnifiedDiff msgs state DiffSlotRevDetail (mkRevDetailDiffKey state detail) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just (viewDetailContextSelector msgs rh)) detail.diff ]
+                            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        , if rh.activeTab == RevTabCompare
+                            then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
+                                [ viewRevisionCompareTab msgs state ws ]
+                            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        , if rh.activeTab == RevTabDraftDiff
+                            then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
+                                [ viewRevisionDraftDiffTab msgs state ws detail ]
+                            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+                        ]
+                    ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isRestoring :: Bool
+    isRestoring = isJust ws.restoringRevisionDoc
+
+viewRevisionDetailTabButton ::
+       RevisionDetailTab
+    -> RevisionDetailTab
+    -> Text
+    -> View () () ClientState ClientAction
+viewRevisionDetailTabButton activeTab tab labelText =
+    H.button_
+        [ HP.type_ "button"
+        , HP.class_ (ms btnClass)
+        , HP.role_ "tab"
+        , HP.aria_ "selected" (if isActive then "true" else "false")
+        , textProp "tabindex" (if isActive then "0" else "-1")
+        , HE.onClick (RevisionDiffAct (SetRevisionDetailTab tab))
+        ]
+        [ text (ms labelText) ]
+  where
+    isActive :: Bool
+    isActive = activeTab == tab
+
+    btnClass :: Text
+    btnClass = if isActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
+
+viewRevisionDetailAnnotations :: RevisionDetail -> View () () ClientState ClientAction
+viewRevisionDetailAnnotations detail
+    | isNothing detail.snapshotLabel && isNothing detail.note =
+        H.span_ [ HP.class_ "tt-slot-empty" ] []
+    | otherwise =
+        H.div_ [ HP.class_ "tt-rev-detail-annotations" ]
+            [ case detail.snapshotLabel of
+                Just lbl ->
+                    H.div_ [ HP.class_ "tt-rev-annotation-row" ]
+                        [ H.span_ [ HP.class_ "tt-rev-label-badge" ]
+                            [ text (ms (toText lbl)) ]
+                        ]
+                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+            , case detail.note of
+                Just noteVal ->
+                    H.p_ [ HP.class_ "tt-rev-detail-note" ]
+                        [ text (ms (toText noteVal)) ]
+                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+            ]
+
+viewRevisionMetaEditorForm ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> View () () ClientState ClientAction
+viewRevisionMetaEditorForm msgs state ws =
+    H.form_
+        [ HP.class_ "tt-rev-meta-editor"
+        , HE.onSubmit (RevisionDiffAct SaveRevisionMeta)
+        ]
+        [ H.div_ [ HP.class_ "tt-rev-meta-fields" ]
+            [ H.label_ [ HP.class_ "tt-field" ]
+                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.historySnapshotLabel) ]
+                , H.input_
+                    [ HP.type_ "text"
+                    , HP.class_ "tt-input tt-rev-edit-label-input"
+                    , HP.value_ (ms rh.editLabelInput)
+                    , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
+                    , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
+                    , HE.onInput (RevisionDiffAct . SetEditRevisionLabelInput . toTextFromMiso)
+                    ]
+                ]
+            , H.label_ [ HP.class_ "tt-field" ]
+                [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.historyNoteLabel) ]
+                , H.input_
+                    [ HP.type_ "text"
+                    , HP.class_ "tt-input tt-rev-edit-note-input"
+                    , HP.value_ (ms rh.editNoteInput)
+                    , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
+                    , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
+                    , HE.onInput (RevisionDiffAct . SetEditRevisionNoteInput . toTextFromMiso)
+                    ]
+                ]
+            ]
+        , case rh.editMetaError of
+            Just errMsg ->
+                H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
+                    [ text (ms errMsg) ]
+            Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
+        , H.div_ [ HP.class_ "tt-rev-meta-editor-actions" ]
+            [ H.button_
+                ( [ HP.type_ "submit"
+                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-rev-meta-save-btn"
+                  ] <> disabledAttr (rh.isSavingMeta || not isOnlineAuthed)
+                )
+                [ text (ms (if rh.isSavingMeta then dUi.historyEditMetaSaving else dUi.historyEditMetaSave)) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
+                  , HE.onClick (RevisionDiffAct CancelEditRevisionMeta)
+                  ] <> disabledAttr rh.isSavingMeta
+                )
+                [ text (ms msgs.actionCancel) ]
+            ]
+        ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    isOnlineAuthed :: Bool
+    isOnlineAuthed = isHistoryOnlineAuthed state
+
+viewDetailContextSelector ::
+       UiMessages
+    -> RevisionHistoryState
+    -> View () () ClientState ClientAction
+viewDetailContextSelector msgs rh =
+    H.label_ [ HP.class_ "tt-diff-context-group tt-rev-detail-context-group" ]
+        [ H.span_ [] [ text (ms dUi.diffContextLabel) ]
+        , H.select_
+            [ HP.class_ "tt-select tt-diff-context-select tt-rev-detail-context-select"
+            , HP.value_ (ms (Txt.pack (show rh.detailContextLines)))
+            , HP.aria_ "label" (ms dUi.diffContextLabel)
+            , HE.onChange (onDetailContextChange . toTextFromMiso)
+            ]
+            [ H.option_
+                [ HP.value_ (ms (Txt.pack (show val)))
+                , HP.selected_ (rh.detailContextLines == val)
+                ]
+                [ text (ms lbl) ]
+            | (val, lbl) <- standardDiffContextChoices dUi
+            ]
+        ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    onDetailContextChange :: Text -> ClientAction
+    onDetailContextChange rawTxt =
+        RevisionDiffAct (SetRevisionDetailContextLines (fromMaybe rh.detailContextLines (readMaybe (Txt.unpack rawTxt))))
+
+viewRevisionDraftDiffTab ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> RevisionDetail
+    -> View () () ClientState ClientAction
+viewRevisionDraftDiffTab msgs state ws detail =
+    H.div_ [ HP.class_ "tt-draft-diff-tab" ]
+        [ H.div_ [ HP.class_ "tt-draft-diff-meta" ]
+            [ H.span_ [ HP.class_ "tt-rev-num" ]
+                [ text (ms ("r" <> toText detail.revision <> " → " <> dUi.historyDraftDiffTargetLabel)) ]
+            , H.span_ [ HP.class_ "tt-rev-hint" ]
+                [ text (ms dUi.historyDraftDiffHeading) ]
+            , viewLineStatsPills rh.draftDiffAdded rh.draftDiffRemoved
+            , if titleChanged
+                then H.span_ [ HP.class_ "tt-doc-draft-badge" ]
+                    [ text (ms msgs.historyCompareTitleChanged) ]
+                else emptySlot
+            , if fmtChanged
+                then H.span_ [ HP.class_ "tt-doc-sync-badge" ]
+                    [ text (ms msgs.historyCompareFmtChanged) ]
+                else emptySlot
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-diff-refresh-btn"
+                , HE.onClick (RevisionDiffAct RefreshRevisionDraftDiff)
+                ]
+                [ text (ms dUi.historyDraftDiffRefresh) ]
+            ]
+        , if bodyUnchanged && not titleChanged && not fmtChanged
+            then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffUnchanged) ]
+            else if bodyUnchanged
+                then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffBodyUnchanged) ]
+                else viewCachedParsedDiff msgs state DiffSlotRevDraft (mkRevDraftDiffKey state) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just draftContextSelector) rh.draftDiffParsed
+        ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    curDraft :: EditorDraft
+    curDraft = activeDraftOrEmpty state
+
+    titleChanged :: Bool
+    titleChanged = mkDocumentTitle curDraft.titleInput /= Right detail.title
+
+    fmtChanged :: Bool
+    fmtChanged = curDraft.format /= detail.format
+
+    bodyUnchanged :: Bool
+    bodyUnchanged = null rh.draftDiffParsed.hunks
+
+    contextValueText :: DiffBeforeSaveContext -> Text
+    contextValueText (SaveDiffContextLines n) = Txt.pack (show n)
+    contextValueText SaveDiffContextFull      = "full"
+
+    parseContextValue :: Text -> DiffBeforeSaveContext
+    parseContextValue "full" = SaveDiffContextFull
+    parseContextValue rawTxt =
+        maybe rh.draftDiffContext SaveDiffContextLines (readMaybe (Txt.unpack rawTxt))
+
+    curCtxVal :: Text
+    curCtxVal = contextValueText rh.draftDiffContext
+
+    draftContextOptions :: [(Text, Text)]
+    draftContextOptions =
+        [ ("0",    dUi.diffContextOptZero)
+        , ("3",    dUi.diffContextOptThree)
+        , ("5",    dUi.diffContextOptFive)
+        , ("10",   dUi.diffContextOptTen)
+        , ("20",   dUi.diffContextOptTwenty)
+        , ("full", dUi.diffContextOptFull)
+        ]
+
+    draftContextSelector :: View () () ClientState ClientAction
+    draftContextSelector =
+        H.label_ [ HP.class_ "tt-diff-context-group" ]
+            [ H.span_ [] [ text (ms dUi.diffContextLabel) ]
+            , H.select_
+                [ HP.class_ "tt-select tt-diff-context-select tt-draft-diff-context-select"
+                , HP.value_ (ms curCtxVal)
+                , HP.aria_ "label" (ms dUi.diffContextLabel)
+                , HE.onChange (RevisionDiffAct . SetRevisionDraftDiffContext . parseContextValue . toTextFromMiso)
+                ]
+                [ H.option_
+                    [ HP.value_ (ms val)
+                    , HP.selected_ (curCtxVal == val)
+                    ]
+                    [ text (ms lbl) ]
+                | (val, lbl) <- draftContextOptions
+                ]
+            ]
+
+viewRevisionCompareTab ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> View () () ClientState ClientAction
+viewRevisionCompareTab msgs state ws =
+    H.div_ [ HP.class_ "tt-compare-tab" ]
+        [ H.div_ [ HP.class_ "tt-compare-bar" ]
+            [ H.label_ [ HP.class_ "tt-compare-select-group" ]
+                [ H.span_ [] [ text (ms msgs.historyCompareFromLabel) ]
+                , H.select_
+                    [ HP.class_ "tt-select"
+                    , HP.value_ (ms (maybe "" toText rh.compareFromRev))
+                    , HP.aria_ "label" (ms msgs.historyCompareFromLabel)
+                    , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareFromRevision) . toTextFromMiso)
+                    ]
+                    (map (revOption rh.compareFromRev) rh.revisions)
+                ]
+            , H.label_ [ HP.class_ "tt-compare-select-group" ]
+                [ H.span_ [] [ text (ms msgs.historyCompareToLabel) ]
+                , H.select_
+                    [ HP.class_ "tt-select"
+                    , HP.value_ (ms (maybe "" toText rh.compareToRev))
+                    , HP.aria_ "label" (ms msgs.historyCompareToLabel)
+                    , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareToRevision) . toTextFromMiso)
+                    ]
+                    (map (revOption rh.compareToRev) rh.revisions)
+                ]
+            , H.label_ [ HP.class_ "tt-compare-select-group tt-diff-context-group" ]
+                [ H.span_ [] [ text (ms msgs.diffUi.diffContextLabel) ]
+                , H.select_
+                    [ HP.class_ "tt-select tt-diff-context-select"
+                    , HP.value_ (ms (Txt.pack (show rh.compareContextLines)))
+                    , HP.aria_ "label" (ms msgs.diffUi.diffContextLabel)
+                    , HE.onChange (onCompareContextChange . toTextFromMiso)
+                    ]
+                    (map (contextOption rh.compareContextLines) (standardDiffContextChoices msgs.diffUi))
+                ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
+                  , HE.onClick (RevisionDiffAct CompareRevisions)
+                  ] <> disabledAttr (rh.isLoadingCompare || isNothing rh.compareFromRev || isNothing rh.compareToRev)
+                )
+                [ text (ms msgs.actionRunCompare) ]
+            ]
+        , viewRevisionCompareResult msgs state rh
+        ]
+  where
+    rh :: RevisionHistoryState
+    rh = ws.revisionHistory
+
+    revOption :: Maybe RevisionNumber -> RevisionSummary -> View () () ClientState ClientAction
+    revOption mSelectedRev summary =
+        H.option_
+            [ HP.value_ (ms (toText summary.revision))
+            , HP.selected_ (mSelectedRev == Just summary.revision)
+            ]
+            [ text (ms ("r" <> toText summary.revision <> " — " <> displayTitle msgs summary.title)) ]
+
+    onCompareRevChange :: (RevisionNumber -> ClientAction) -> Text -> ClientAction
+    onCompareRevChange mkAct rawTxt =
+        maybe
+            (RevisionDiffAct (SetRevisionDetailTab rh.activeTab))
+            mkAct
+            (readMaybe (Txt.unpack rawTxt) >>= either (const Nothing) Just . mkRevisionNumber)
+
+    contextOption :: Int -> (Int, Text) -> View () () ClientState ClientAction
+    contextOption curCtx (val, labelTxt) =
+        H.option_
+            [ HP.value_ (ms (Txt.pack (show val)))
+            , HP.selected_ (curCtx == val)
+            ]
+            [ text (ms labelTxt) ]
+
+    onCompareContextChange :: Text -> ClientAction
+    onCompareContextChange rawTxt =
+        RevisionDiffAct (SetCompareContextLines (fromMaybe rh.compareContextLines (readMaybe (Txt.unpack rawTxt))))
+
+viewRevisionCompareResult ::
+       UiMessages
+    -> ClientState
+    -> RevisionHistoryState
+    -> View () () ClientState ClientAction
+viewRevisionCompareResult msgs state rh
+    | rh.isLoadingCompare =
+        H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyCompareLoading) ]
+    | otherwise = case rh.compareResult of
+        Nothing ->
+            H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyComparePrompt) ]
+        Just cmp ->
+            H.div_ []
+                [ H.div_ [ HP.class_ "tt-compare-meta" ]
+                    ( [ H.span_ [ HP.class_ "tt-rev-num" ]
+                            [ text (ms ("r" <> toText cmp.fromRevision.revision <> " → r" <> toText cmp.toRevision.revision)) ]
+                      ]
+                        <> [ H.span_ [ HP.class_ "tt-doc-draft-badge" ]
+                                [ text (ms msgs.historyCompareTitleChanged) ]
+                           | cmp.titleChanged
+                           ]
+                        <> [ H.span_ [ HP.class_ "tt-doc-sync-badge" ]
+                                [ text (ms msgs.historyCompareFmtChanged) ]
+                           | cmp.formatChanged
+                           ]
+                    )
+                , viewCachedUnifiedDiff msgs state DiffSlotRevCompare (mkRevCompareDiffKey state cmp) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) Nothing cmp.bodyDiff
+                ]
+
+viewDetailActionBar ::
+       UiMessages
+    -> ClientState
+    -> WorkspaceState
+    -> Bool
+    -> RevisionDetail
+    -> Bool
+    -> Bool
+    -> View () () ClientState ClientAction
+viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis =
+    H.div_ [ HP.class_ "tt-rev-restore-bar tt-rev-actions-bar" ]
+        [ if not readOnly && not isCurrentRev
+            then
+                H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-rev-restore-btn"
+                      , HE.onClick (RevisionDiffAct (RequestRestoreRevision detail.revision))
+                      ] <> disabledAttr (isRestoring || isSaving || isMutating || not isOnlineAuthed)
+                    )
+                    [ text (ms restoreLabel) ]
+            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+        , if not readOnly && not isEditingThis
+            then
+                H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-edit-meta-btn"
+                      , HE.onClick (RevisionDiffAct (StartEditRevisionMeta detail.revision))
+                      ] <> disabledAttr (isRestoring || rh.isSavingMeta || not isOnlineAuthed)
+                    )
+                    [ text (ms dUi.historyEditMetaAction) ]
+            else H.span_ [ HP.class_ "tt-slot-empty" ] []
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-fork-btn"
+              , HE.onClick (RevisionDiffAct (ForkFromRevision detail.revision))
+              ] <> disabledAttr
+                    ( isRestoring
+                        || isSaving
+                        || isMutating
+                        || rh.isForkingRev
+                        || ws.isCreatingDocument
+                        || ws.isImportingDocument
+                        || isJust ws.duplicatingDocId
+                        || ws.bulkOrganize.isMutating
+                        || ws.bulkTrash.isBulkTrashMutating
+                        || ws.isLoggingOut
+                        || not isOnlineAuthed
+                    )
+            )
+            [ text (ms (if rh.isForkingRev then dUi.historyActionForking else dUi.historyActionFork)) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-copy-btn"
+            , HE.onClick (RevisionDiffAct CopyRevisionBody)
+            ]
+            [ text (ms dUi.historyActionCopyBody) ]
+        , H.button_
+            [ HP.type_ "button"
+            , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-export-btn"
+            , HE.onClick (RevisionDiffAct ExportRevisionBody)
+            ]
+            [ text (ms dUi.historyActionExportBody) ]
+        , if readOnly
+            then H.p_ [ HP.class_ "tt-rev-hint" ] [ text (ms msgs.historyTrashedRestoreHint) ]
+            else if isCurrentRev
+                then H.p_ [ HP.class_ "tt-rev-hint" ] [ text (ms msgs.historyCurrentVersionHint) ]
+                else H.span_ [ HP.class_ "tt-slot-empty" ] []
         ]
   where
     dUi :: DiffUiMessages
@@ -190,598 +881,13 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
     isMutating = isJust ws.mutatingDocumentId
 
     isOnlineAuthed :: Bool
-    isOnlineAuthed = isJust (currentAuthSession state) && state.device.networkStatus == NetworkOnline
+    isOnlineAuthed = isHistoryOnlineAuthed state
 
-    hasActiveHistoryFilter :: Bool
-    hasActiveHistoryFilter = rh.namedOnly || not (Txt.null (Txt.strip rh.appliedSearchQuery))
-
-    loadedCount :: Int
-    loadedCount = length rh.revisions
-
-    hasMoreRevisions :: Bool
-    hasMoreRevisions = isJust rh.nextCursor
-
-    countLabel :: Text
-    countLabel
-        | hasMoreRevisions && loadedCount > 0 =
-            Txt.pack (show loadedCount) <> " / " <> Txt.pack (show rh.totalRevisions) <> msgs.documentsCountUnit
-        | otherwise =
-            Txt.pack (show rh.totalRevisions) <> msgs.documentsCountUnit
-
-    viewHistoryFilterBar :: View () () ClientState ClientAction
-    viewHistoryFilterBar =
-        H.div_ [ HP.class_ "tt-history-filter-bar" ]
-            [ H.form_
-                [ HP.class_ "tt-history-search-form"
-                , HE.onSubmit (RevisionDiffAct SubmitRevisionSearch)
-                ]
-                [ H.input_
-                    [ HP.type_ "search"
-                    , HP.class_ "tt-input tt-history-search-input"
-                    , HP.value_ (ms rh.revSearchInput)
-                    , HP.placeholder_ (ms dUi.historySearchPlaceholder)
-                    , HP.aria_ "label" (ms dUi.historySearchAria)
-                    , HE.onInput (RevisionDiffAct . SetRevisionSearchInput . toTextFromMiso)
-                    ]
-                , H.button_
-                    ( [ HP.type_ "submit"
-                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-history-search-btn"
-                      ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
-                    )
-                    [ text (ms dUi.historySearchSubmit) ]
-                , if hasActiveHistoryFilter || not (Txt.null (Txt.strip rh.revSearchInput))
-                    then
-                        H.button_
-                            ( [ HP.type_ "button"
-                              , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-history-clear-btn"
-                              , HE.onClick (RevisionDiffAct ClearRevisionSearch)
-                              ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
-                            )
-                            [ text (ms dUi.historySearchClear) ]
-                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                ]
-            , H.div_ [ HP.class_ "tt-history-filter-toggles" ]
-                [ H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ (if rh.namedOnly then "tt-btn tt-btn-primary tt-btn-xs tt-history-named-only-btn" else "tt-btn tt-btn-secondary tt-btn-xs tt-history-named-only-btn")
-                      , HP.aria_ "pressed" (if rh.namedOnly then "true" else "false")
-                      , HE.onClick (RevisionDiffAct ToggleRevisionNamedOnly)
-                      ] <> disabledAttr (rh.isLoadingList || not isOnlineAuthed)
-                    )
-                    [ text (ms dUi.historyNamedOnlyLabel) ]
-                ]
-            ]
-
-    viewRevisionList :: View () () ClientState ClientAction
-    viewRevisionList
-        | rh.isLoadingList && null rh.revisions =
-            H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyLoadingList) ]
-        | null rh.revisions =
-            H.p_ [ HP.class_ "tt-empty" ]
-                [ text (ms (if hasActiveHistoryFilter then dUi.historyFilteredEmpty else msgs.historyEmpty)) ]
-        | otherwise =
-            H.div_ []
-                ( H.ul_ [ HP.class_ "tt-rev-list" ]
-                    (map viewRevisionSummaryRow rh.revisions)
-                : [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-auth-submit"
-                          , HE.onClick (RevisionDiffAct LoadMoreRevisions)
-                          ] <> disabledAttr (rh.isLoadingList || rh.isLoadingMore || isRestoring)
-                        )
-                        [ text (ms (if rh.isLoadingMore then msgs.historyLoadingList else msgs.actionLoadMoreHistory)) ]
-                  | hasMoreRevisions
-                  ]
-                )
-
-    viewLineStatsPills :: Int -> Int -> View () () ClientState ClientAction
-    viewLineStatsPills addedCnt removedCnt
-        | addedCnt == 0 && removedCnt == 0 = H.span_ [ HP.class_ "tt-slot-empty" ] []
-        | otherwise =
-            H.span_ [ HP.class_ "tt-rev-line-stats" ]
-                [ H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-add" ]
-                    [ text (ms ("+" <> Txt.pack (show addedCnt))) ]
-                , H.span_ [ HP.class_ "tt-diff-stat-pill tt-diff-stat-del" ]
-                    [ text (ms ("-" <> Txt.pack (show removedCnt))) ]
-                ]
-
-    viewRevisionSummaryRow :: RevisionSummary -> View () () ClientState ClientAction
-    viewRevisionSummaryRow summary =
-        let isSelected :: Bool
-            isSelected = rh.selectedRevision == Just summary.revision
-
-            isCurrent :: Bool
-            isCurrent = summary.revision == doc.revision
-
-            itemClass :: Text
-            itemClass =
-                if isSelected
-                    then "tt-rev-item tt-rev-item-active"
-                    else "tt-rev-item"
-        in  H.li_
-                [ HP.class_ (ms itemClass)
-                , MP.key_ ("rev:" <> Txt.unpack (toText summary.revision))
-                ]
-                [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ "tt-rev-select-btn"
-                    , HE.onClick (RevisionDiffAct (SelectRevision summary.revision))
-                    ]
-                    [ H.div_ [ HP.class_ "tt-rev-row-top" ]
-                        [ H.span_ [ HP.class_ "tt-rev-num" ]
-                            [ text (ms ("r" <> toText summary.revision)) ]
-                        , if isCurrent
-                            then H.span_ [ HP.class_ "tt-rev-current-badge" ]
-                                [ text (ms msgs.historyCurrentBadge) ]
-                            else emptySlot
-                        , viewLineStatsPills (nonNegativeIntValue summary.addedLines) (nonNegativeIntValue summary.removedLines)
-                        , H.span_ [ HP.class_ "tt-rev-time" ]
-                            [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes summary.createdAt)) ]
-                        ]
-                    , H.div_ [ HP.class_ "tt-rev-title" ]
-                        [ text (ms (displayTitle msgs summary.title)) ]
-                    , case summary.snapshotLabel of
-                        Just lbl ->
-                            H.div_ [ HP.class_ "tt-rev-label-row" ]
-                                [ H.span_ [ HP.class_ "tt-rev-label-badge" ]
-                                    [ text (ms (toText lbl)) ]
-                                ]
-                        Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                    , case summary.note of
-                        Just noteVal ->
-                            H.p_ [ HP.class_ "tt-rev-note-preview" ]
-                                [ text (ms (toText noteVal)) ]
-                        Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                    ]
-                ]
-
-    viewRevisionDetailCol :: View () () ClientState ClientAction
-    viewRevisionDetailCol
-        | isRestoring || rh.isLoadingDetail || (rh.isLoadingList && isNothing rh.revisionDetail) =
-            H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyLoadingDetail) ]
-        | otherwise = case rh.revisionDetail of
-            Nothing ->
-                H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historySelectPrompt) ]
-            Just detail ->
-                let isCurrentRev :: Bool
-                    isCurrentRev = detail.revision == doc.revision
-
-                    restoreLabel :: Text
-                    restoreLabel =
-                        if isRestoring
-                            then msgs.actionRestoringRevision
-                            else msgs.actionRestoreRevision
-
-                    isEditingThis :: Bool
-                    isEditingThis = rh.editingMetaRev == Just detail.revision
-                in  H.div_ [ HP.class_ "tt-rev-detail" ]
-                        [ H.div_ [ HP.class_ "tt-rev-detail-head" ]
-                            [ H.div_ [ HP.class_ "tt-rev-detail-meta" ]
-                                [ H.span_ [ HP.class_ "tt-rev-num" ]
-                                    [ text (ms ("r" <> toText detail.revision)) ]
-                                , H.span_ [ HP.class_ "tt-doc-format" ]
-                                    [ text (ms (formatDocumentFormat msgs detail.format)) ]
-                                , viewLineStatsPills (nonNegativeIntValue detail.addedLines) (nonNegativeIntValue detail.removedLines)
-                                , H.span_ [ HP.class_ "tt-rev-time" ]
-                                    [ text (ms (formatLocalTimestamp state.device.tzOffsetMinutes detail.createdAt)) ]
-                                ]
-                            , H.div_ [ HP.class_ "tt-rev-detail-title" ]
-                                [ text (ms (displayTitle msgs detail.title)) ]
-                            , viewRevisionDetailAnnotations detail
-                            , if isEditingThis
-                                then viewRevisionMetaEditorForm
-                                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                            , viewDetailActionBar detail isCurrentRev restoreLabel isEditingThis
-                            ]
-                        , H.div_
-                            [ HP.class_ "tt-segmented tt-rev-tabs"
-                            , HP.role_ "tablist"
-                            , HP.aria_ "label" (ms msgs.editorToolsUi.tablistRevisionDetailAria)
-                            ]
-                            [ detailTabButton RevTabBody      msgs.historyTabBody
-                            , detailTabButton RevTabDiff      msgs.historyTabDiff
-                            , detailTabButton RevTabCompare   msgs.historyTabCompare
-                            , detailTabButton RevTabDraftDiff dUi.historyTabDraftDiff
-                            ]
-                        , H.div_ [ HP.class_ "tt-rev-content" ]
-                            -- Miso 1.15 の VDOM diff でタブ間 <select> ノードが再利用されるのを防ぐため、
-                            -- 各タブに固定スロットを割り当て非表示側は <span> 空スロットへ置換する。
-                            [ if rh.activeTab == RevTabBody
-                                then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewRevisionBodyPre msgs rh.bodyDisplayLimit (toText detail.body) ]
-                                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                            , if rh.activeTab == RevTabDiff
-                                then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewCachedUnifiedDiff msgs state DiffSlotRevDetail (mkRevDetailDiffKey state detail) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just viewDetailContextSelector) detail.diff ]
-                                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                            , if rh.activeTab == RevTabCompare
-                                then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewRevisionCompareTab ]
-                                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                            , if rh.activeTab == RevTabDraftDiff
-                                then H.div_ [ HP.class_ "tt-rev-tab-pane" ]
-                                    [ viewRevisionDraftDiffTab detail ]
-                                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                            ]
-                        ]
-
-    viewRevisionDetailAnnotations :: RevisionDetail -> View () () ClientState ClientAction
-    viewRevisionDetailAnnotations detail
-        | isNothing detail.snapshotLabel && isNothing detail.note =
-            H.span_ [ HP.class_ "tt-slot-empty" ] []
-        | otherwise =
-            H.div_ [ HP.class_ "tt-rev-detail-annotations" ]
-                [ case detail.snapshotLabel of
-                    Just lbl ->
-                        H.div_ [ HP.class_ "tt-rev-annotation-row" ]
-                            [ H.span_ [ HP.class_ "tt-rev-label-badge" ]
-                                [ text (ms (toText lbl)) ]
-                            ]
-                    Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                , case detail.note of
-                    Just noteVal ->
-                        H.p_ [ HP.class_ "tt-rev-detail-note" ]
-                            [ text (ms (toText noteVal)) ]
-                    Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-                ]
-
-    viewRevisionMetaEditorForm :: View () () ClientState ClientAction
-    viewRevisionMetaEditorForm =
-        H.form_
-            [ HP.class_ "tt-rev-meta-editor"
-            , HE.onSubmit (RevisionDiffAct SaveRevisionMeta)
-            ]
-            [ H.div_ [ HP.class_ "tt-rev-meta-fields" ]
-                [ H.label_ [ HP.class_ "tt-field" ]
-                    [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.historySnapshotLabel) ]
-                    , H.input_
-                        [ HP.type_ "text"
-                        , HP.class_ "tt-input tt-rev-edit-label-input"
-                        , HP.value_ (ms rh.editLabelInput)
-                        , HP.placeholder_ (ms dUi.saveDiffLabelPlaceholder)
-                        , textProp "maxlength" (ms (Txt.pack (show maxSnapshotLabelLength)))
-                        , HE.onInput (RevisionDiffAct . SetEditRevisionLabelInput . toTextFromMiso)
-                        ]
-                    ]
-                , H.label_ [ HP.class_ "tt-field" ]
-                    [ H.span_ [ HP.class_ "tt-field-label" ] [ text (ms dUi.historyNoteLabel) ]
-                    , H.input_
-                        [ HP.type_ "text"
-                        , HP.class_ "tt-input tt-rev-edit-note-input"
-                        , HP.value_ (ms rh.editNoteInput)
-                        , HP.placeholder_ (ms dUi.saveDiffNotePlaceholder)
-                        , textProp "maxlength" (ms (Txt.pack (show maxRevisionNoteLength)))
-                        , HE.onInput (RevisionDiffAct . SetEditRevisionNoteInput . toTextFromMiso)
-                        ]
-                    ]
-                ]
-            , case rh.editMetaError of
-                Just errMsg ->
-                    H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ]
-                        [ text (ms errMsg) ]
-                Nothing -> H.span_ [ HP.class_ "tt-slot-empty" ] []
-            , H.div_ [ HP.class_ "tt-rev-meta-editor-actions" ]
-                [ H.button_
-                    ( [ HP.type_ "submit"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs tt-rev-meta-save-btn"
-                      ] <> disabledAttr (rh.isSavingMeta || not isOnlineAuthed)
-                    )
-                    [ text (ms (if rh.isSavingMeta then dUi.historyEditMetaSaving else dUi.historyEditMetaSave)) ]
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
-                      , HE.onClick (RevisionDiffAct CancelEditRevisionMeta)
-                      ] <> disabledAttr rh.isSavingMeta
-                    )
-                    [ text (ms msgs.actionCancel) ]
-                ]
-            ]
-
-    viewDetailContextSelector :: View () () ClientState ClientAction
-    viewDetailContextSelector =
-        H.label_ [ HP.class_ "tt-diff-context-group tt-rev-detail-context-group" ]
-            [ H.span_ [] [ text (ms dUi.diffContextLabel) ]
-            , H.select_
-                [ HP.class_ "tt-select tt-diff-context-select tt-rev-detail-context-select"
-                , HP.value_ (ms (Txt.pack (show rh.detailContextLines)))
-                , HP.aria_ "label" (ms dUi.diffContextLabel)
-                , HE.onChange (onDetailContextChange . toTextFromMiso)
-                ]
-                [ H.option_
-                    [ HP.value_ (ms (Txt.pack (show val)))
-                    , HP.selected_ (rh.detailContextLines == val)
-                    ]
-                    [ text (ms lbl) ]
-                | (val, lbl) <- standardContextChoices
-                ]
-            ]
-      where
-        onDetailContextChange :: Text -> ClientAction
-        onDetailContextChange rawTxt =
-            RevisionDiffAct (SetRevisionDetailContextLines (fromMaybe rh.detailContextLines (readMaybe (Txt.unpack rawTxt))))
-
-    standardContextChoices :: [(Int, Text)]
-    standardContextChoices =
-        [ (0,  dUi.diffContextOptZero)
-        , (3,  dUi.diffContextOptThree)
-        , (5,  dUi.diffContextOptFive)
-        , (10, dUi.diffContextOptTen)
-        , (20, dUi.diffContextOptTwenty)
-        , (50, dUi.diffContextOptFifty)
-        ]
-
-    viewRevisionDraftDiffTab :: RevisionDetail -> View () () ClientState ClientAction
-    viewRevisionDraftDiffTab detail =
-        let curDraft :: EditorDraft
-            curDraft = activeDraftOrEmpty state
-
-            titleChanged :: Bool
-            titleChanged = mkDocumentTitle curDraft.titleInput /= Right detail.title
-
-            fmtChanged :: Bool
-            fmtChanged = curDraft.format /= detail.format
-
-            bodyUnchanged :: Bool
-            bodyUnchanged = null rh.draftDiffParsed.hunks
-
-            contextValueText :: DiffBeforeSaveContext -> Text
-            contextValueText (SaveDiffContextLines n) = Txt.pack (show n)
-            contextValueText SaveDiffContextFull      = "full"
-
-            parseContextValue :: Text -> DiffBeforeSaveContext
-            parseContextValue "full" = SaveDiffContextFull
-            parseContextValue rawTxt =
-                maybe rh.draftDiffContext SaveDiffContextLines (readMaybe (Txt.unpack rawTxt))
-
-            curCtxVal :: Text
-            curCtxVal = contextValueText rh.draftDiffContext
-
-            draftContextOptions :: [(Text, Text)]
-            draftContextOptions =
-                [ ("0",    dUi.diffContextOptZero)
-                , ("3",    dUi.diffContextOptThree)
-                , ("5",    dUi.diffContextOptFive)
-                , ("10",   dUi.diffContextOptTen)
-                , ("20",   dUi.diffContextOptTwenty)
-                , ("full", dUi.diffContextOptFull)
-                ]
-
-            draftContextSelector :: View () () ClientState ClientAction
-            draftContextSelector =
-                H.label_ [ HP.class_ "tt-diff-context-group" ]
-                    [ H.span_ [] [ text (ms dUi.diffContextLabel) ]
-                    , H.select_
-                        [ HP.class_ "tt-select tt-diff-context-select tt-draft-diff-context-select"
-                        , HP.value_ (ms curCtxVal)
-                        , HP.aria_ "label" (ms dUi.diffContextLabel)
-                        , HE.onChange (RevisionDiffAct . SetRevisionDraftDiffContext . parseContextValue . toTextFromMiso)
-                        ]
-                        [ H.option_
-                            [ HP.value_ (ms val)
-                            , HP.selected_ (curCtxVal == val)
-                            ]
-                            [ text (ms lbl) ]
-                        | (val, lbl) <- draftContextOptions
-                        ]
-                    ]
-        in  H.div_ [ HP.class_ "tt-draft-diff-tab" ]
-                [ H.div_ [ HP.class_ "tt-draft-diff-meta" ]
-                    [ H.span_ [ HP.class_ "tt-rev-num" ]
-                        [ text (ms ("r" <> toText detail.revision <> " → " <> dUi.historyDraftDiffTargetLabel)) ]
-                    , H.span_ [ HP.class_ "tt-rev-hint" ]
-                        [ text (ms dUi.historyDraftDiffHeading) ]
-                    , viewLineStatsPills rh.draftDiffAdded rh.draftDiffRemoved
-                    , if titleChanged
-                        then H.span_ [ HP.class_ "tt-doc-draft-badge" ]
-                            [ text (ms msgs.historyCompareTitleChanged) ]
-                        else emptySlot
-                    , if fmtChanged
-                        then H.span_ [ HP.class_ "tt-doc-sync-badge" ]
-                            [ text (ms msgs.historyCompareFmtChanged) ]
-                        else emptySlot
-                    , H.button_
-                        [ HP.type_ "button"
-                        , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-draft-diff-refresh-btn"
-                        , HE.onClick (RevisionDiffAct RefreshRevisionDraftDiff)
-                        ]
-                        [ text (ms dUi.historyDraftDiffRefresh) ]
-                    ]
-                , if bodyUnchanged && not titleChanged && not fmtChanged
-                    then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffUnchanged) ]
-                    else if bodyUnchanged
-                        then H.p_ [ HP.class_ "tt-empty" ] [ text (ms dUi.historyDraftDiffBodyUnchanged) ]
-                        else viewCachedParsedDiff msgs state DiffSlotRevDraft (mkRevDraftDiffKey state) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) (Just draftContextSelector) rh.draftDiffParsed
-                ]
-
-    viewRevisionCompareTab :: View () () ClientState ClientAction
-    viewRevisionCompareTab =
-        H.div_ [ HP.class_ "tt-compare-tab" ]
-            [ H.div_ [ HP.class_ "tt-compare-bar" ]
-                [ H.label_ [ HP.class_ "tt-compare-select-group" ]
-                    [ H.span_ [] [ text (ms msgs.historyCompareFromLabel) ]
-                    , H.select_
-                        [ HP.class_ "tt-select"
-                        , HP.value_ (ms (maybe "" toText rh.compareFromRev))
-                        , HP.aria_ "label" (ms msgs.historyCompareFromLabel)
-                        , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareFromRevision) . toTextFromMiso)
-                        ]
-                        (map (revOption rh.compareFromRev) rh.revisions)
-                    ]
-                , H.label_ [ HP.class_ "tt-compare-select-group" ]
-                    [ H.span_ [] [ text (ms msgs.historyCompareToLabel) ]
-                    , H.select_
-                        [ HP.class_ "tt-select"
-                        , HP.value_ (ms (maybe "" toText rh.compareToRev))
-                        , HP.aria_ "label" (ms msgs.historyCompareToLabel)
-                        , HE.onChange (onCompareRevChange (RevisionDiffAct . SetCompareToRevision) . toTextFromMiso)
-                        ]
-                        (map (revOption rh.compareToRev) rh.revisions)
-                    ]
-                , H.label_ [ HP.class_ "tt-compare-select-group tt-diff-context-group" ]
-                    [ H.span_ [] [ text (ms msgs.diffUi.diffContextLabel) ]
-                    , H.select_
-                        [ HP.class_ "tt-select tt-diff-context-select"
-                        , HP.value_ (ms (Txt.pack (show rh.compareContextLines)))
-                        , HP.aria_ "label" (ms msgs.diffUi.diffContextLabel)
-                        , HE.onChange (onCompareContextChange . toTextFromMiso)
-                        ]
-                        (map (contextOption rh.compareContextLines) compareContextChoices)
-                    ]
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-xs"
-                      , HE.onClick (RevisionDiffAct CompareRevisions)
-                      ] <> disabledAttr (rh.isLoadingCompare || isNothing rh.compareFromRev || isNothing rh.compareToRev)
-                    )
-                    [ text (ms msgs.actionRunCompare) ]
-                ]
-            , viewCompareResultBody
-            ]
-      where
-        revOption :: Maybe RevisionNumber -> RevisionSummary -> View () () ClientState ClientAction
-        revOption mSelectedRev summary =
-            H.option_
-                [ HP.value_ (ms (toText summary.revision))
-                , HP.selected_ (mSelectedRev == Just summary.revision)
-                ]
-                [ text (ms ("r" <> toText summary.revision <> " — " <> displayTitle msgs summary.title)) ]
-
-        onCompareRevChange :: (RevisionNumber -> ClientAction) -> Text -> ClientAction
-        onCompareRevChange mkAct rawTxt =
-            maybe
-                (RevisionDiffAct (SetRevisionDetailTab rh.activeTab))
-                mkAct
-                (readMaybe (Txt.unpack rawTxt) >>= either (const Nothing) Just . mkRevisionNumber)
-
-        compareContextChoices :: [(Int, Text)]
-        compareContextChoices =
-            [ (0,  msgs.diffUi.diffContextOptZero)
-            , (3,  msgs.diffUi.diffContextOptThree)
-            , (5,  msgs.diffUi.diffContextOptFive)
-            , (10, msgs.diffUi.diffContextOptTen)
-            , (20, msgs.diffUi.diffContextOptTwenty)
-            , (50, msgs.diffUi.diffContextOptFifty)
-            ]
-
-        contextOption :: Int -> (Int, Text) -> View () () ClientState ClientAction
-        contextOption curCtx (val, labelTxt) =
-            H.option_
-                [ HP.value_ (ms (Txt.pack (show val)))
-                , HP.selected_ (curCtx == val)
-                ]
-                [ text (ms labelTxt) ]
-
-        onCompareContextChange :: Text -> ClientAction
-        onCompareContextChange rawTxt =
-            RevisionDiffAct (SetCompareContextLines (fromMaybe rh.compareContextLines (readMaybe (Txt.unpack rawTxt))))
-
-        viewCompareResultBody :: View () () ClientState ClientAction
-        viewCompareResultBody
-            | rh.isLoadingCompare =
-                H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyCompareLoading) ]
-            | otherwise = case rh.compareResult of
-                Nothing ->
-                    H.p_ [ HP.class_ "tt-empty" ] [ text (ms msgs.historyComparePrompt) ]
-                Just cmp ->
-                    H.div_ []
-                        [ H.div_ [ HP.class_ "tt-compare-meta" ]
-                            ( [ H.span_ [ HP.class_ "tt-rev-num" ]
-                                    [ text (ms ("r" <> toText cmp.fromRevision.revision <> " → r" <> toText cmp.toRevision.revision)) ]
-                              ]
-                                <> [ H.span_ [ HP.class_ "tt-doc-draft-badge" ]
-                                        [ text (ms msgs.historyCompareTitleChanged) ]
-                                   | cmp.titleChanged
-                                   ]
-                                <> [ H.span_ [ HP.class_ "tt-doc-sync-badge" ]
-                                        [ text (ms msgs.historyCompareFmtChanged) ]
-                                   | cmp.formatChanged
-                                   ]
-                            )
-                        , viewCachedUnifiedDiff msgs state DiffSlotRevCompare (mkRevCompareDiffKey state cmp) rh.diffLineLimit (RevisionDiffAct . ExpandRevisionDiff) Nothing cmp.bodyDiff
-                        ]
-
-    viewDetailActionBar ::
-           RevisionDetail
-        -> Bool
-        -> Text
-        -> Bool
-        -> View () () ClientState ClientAction
-    viewDetailActionBar detail isCurrentRev restoreLabel isEditingThis =
-        H.div_ [ HP.class_ "tt-rev-restore-bar tt-rev-actions-bar" ]
-            [ if not readOnly && not isCurrentRev
-                then
-                    H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-rev-restore-btn"
-                          , HE.onClick (RevisionDiffAct (RequestRestoreRevision detail.revision))
-                          ] <> disabledAttr (isRestoring || isSaving || isMutating || not isOnlineAuthed)
-                        )
-                        [ text (ms restoreLabel) ]
-                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-            , if not readOnly && not isEditingThis
-                then
-                    H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-edit-meta-btn"
-                          , HE.onClick (RevisionDiffAct (StartEditRevisionMeta detail.revision))
-                          ] <> disabledAttr (isRestoring || rh.isSavingMeta || not isOnlineAuthed)
-                        )
-                        [ text (ms dUi.historyEditMetaAction) ]
-                else H.span_ [ HP.class_ "tt-slot-empty" ] []
-            , H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-fork-btn"
-                  , HE.onClick (RevisionDiffAct (ForkFromRevision detail.revision))
-                  ] <> disabledAttr
-                        ( isRestoring
-                            || isSaving
-                            || isMutating
-                            || rh.isForkingRev
-                            || ws.isCreatingDocument
-                            || ws.isImportingDocument
-                            || isJust ws.duplicatingDocId
-                            || ws.bulkOrganize.isMutating
-                            || ws.bulkTrash.isBulkTrashMutating
-                            || ws.isLoggingOut
-                            || not isOnlineAuthed
-                        )
-                )
-                [ text (ms (if rh.isForkingRev then dUi.historyActionForking else dUi.historyActionFork)) ]
-            , H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-copy-btn"
-                , HE.onClick (RevisionDiffAct CopyRevisionBody)
-                ]
-                [ text (ms dUi.historyActionCopyBody) ]
-            , H.button_
-                [ HP.type_ "button"
-                , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-export-btn"
-                , HE.onClick (RevisionDiffAct ExportRevisionBody)
-                ]
-                [ text (ms dUi.historyActionExportBody) ]
-            , if readOnly
-                then H.p_ [ HP.class_ "tt-rev-hint" ] [ text (ms msgs.historyTrashedRestoreHint) ]
-                else if isCurrentRev
-                    then H.p_ [ HP.class_ "tt-rev-hint" ] [ text (ms msgs.historyCurrentVersionHint) ]
-                    else H.span_ [ HP.class_ "tt-slot-empty" ] []
-            ]
-
-    detailTabButton :: RevisionDetailTab -> Text -> View () () ClientState ClientAction
-    detailTabButton tab labelText =
-        let isActive :: Bool
-            isActive = rh.activeTab == tab
-
-            btnClass :: Text
-            btnClass = if isActive then "tt-seg-btn tt-seg-btn-active" else "tt-seg-btn"
-        in  H.button_
-                [ HP.type_ "button"
-                , HP.class_ (ms btnClass)
-                , HP.role_ "tab"
-                , HP.aria_ "selected" (if isActive then "true" else "false")
-                , textProp "tabindex" (if isActive then "0" else "-1")
-                , HE.onClick (RevisionDiffAct (SetRevisionDetailTab tab))
-                ]
-                [ text (ms labelText) ]
+    restoreLabel :: Text
+    restoreLabel =
+        if isRestoring
+            then msgs.actionRestoringRevision
+            else msgs.actionRestoreRevision
 
 viewRevisionBodyPre :: UiMessages -> Int -> Text -> View () () ClientState ClientAction
 viewRevisionBodyPre msgs charLimit rawBody =

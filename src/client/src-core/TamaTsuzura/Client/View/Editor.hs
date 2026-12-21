@@ -102,13 +102,13 @@ import           TamaTsuzura.Client.EditorBridge
     , sanitizeReadingSpeedCpm
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
     , PaletteUiMessages(..)
     , StaticUiLabels(..)
     , UiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     , formatManuscriptPages
     , formatParen
     , formatReadingTime
@@ -158,6 +158,7 @@ import           TamaTsuzura.Client.View.Common
     , toTextFromMiso
     , viewFolderSuggestionChips
     , viewPinIcon
+    , viewStaticAdaptiveLabel
     )
 import           TamaTsuzura.Client.View.Diff    (viewRevisionHistoryPanel)
 import           TamaTsuzura.Common.DocLink      (BacklinkItem(..))
@@ -177,13 +178,6 @@ import           TamaTsuzura.ExtensionApi
     , ExtensionMetadata(..)
     , isMarkdownOnlyScope
     )
-
--- | 事前エンコード済み 'MisoString' を使って通常／コンパクト併置ラベルを描画する。
-viewStaticAdaptiveLabel :: MisoString -> MisoString -> [View () () ClientState ClientAction]
-viewStaticAdaptiveLabel fullLbl compactLbl =
-    [ H.span_ [ HP.class_ "tt-label-full" ] [ text fullLbl ]
-    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text compactLbl ]
-    ]
 
 -- | エディタペイン（ツールバー・検索・履歴・共通インスペクタ・CodeMirror/プレビュー・ステータスバー）を描画する。
 viewEditorPane :: UiMessages -> ClientState -> View () () ClientState ClientAction
@@ -229,7 +223,7 @@ canShowMarkdownHelper state ws readOnly =
     not readOnly
         && (activeDraftOrEmpty state).format == FormatMarkdown
         && ws.editorViewMode /= ModePreview
-        && not ws.revisionHistory.isHistoryOpen
+        && not ws.revisionHistory.isOpen
 
 -- | 下部固定ドックをソフトキーボード展開時の 1 行アクセサリバーへ集約できる編集コンテキストか判定する。
 canUseKeyboardAccessoryBar :: ClientState -> WorkspaceState -> Bool -> Bool
@@ -237,7 +231,7 @@ canUseKeyboardAccessoryBar state ws readOnly =
     isMobileBottomToolbarActive state
         && not readOnly
         && ws.editorViewMode /= ModePreview
-        && not ws.revisionHistory.isHistoryOpen
+        && not ws.revisionHistory.isOpen
 
 -- | アクティブ文書エディタを単一 DOM ツリーで描画する (M78 RF-UI-04)。
 -- モバイル下部配置モード（右手・左手）と通常上部配置を CSS の @order@ / @flex-direction@ だけで切り替え、
@@ -275,7 +269,7 @@ viewActiveEditor msgs lbls state ws doc =
 
     baseShellClass :: Text
     baseShellClass
-        | ws.revisionHistory.isHistoryOpen = "tt-editor-shell tt-history-open"
+        | ws.revisionHistory.isOpen = "tt-editor-shell tt-history-open"
         | otherwise                        = "tt-editor-shell"
 
     bottomSideClass :: Text
@@ -312,7 +306,7 @@ viewActiveEditor msgs lbls state ws doc =
 
     historyPanelSlot :: View () () ClientState ClientAction
     historyPanelSlot
-        | ws.revisionHistory.isHistoryOpen = viewRevisionHistoryPanel msgs state doc readOnly
+        | ws.revisionHistory.isOpen = viewRevisionHistoryPanel msgs state doc readOnly
         | otherwise                        = emptySlot
 
     kbAccessoryButtons :: [View () () ClientState ClientAction]
@@ -412,24 +406,27 @@ viewEditorToolbar msgs lbls state ws doc =
     H.div_ [ HP.class_ (ms toolbarClass) ]
         [ backToListButton
         , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-thumb" ]
-            ( mdHelperToggleButton
-                <> [ H.div_ [ HP.class_ "tt-undo-redo-pair" ]
-                        [ undoButton
-                        , redoButton
-                        ]
-                   , viewSaveOrTrashPrimaryActions
+            ( viewMdHelperToggleButton lbls state ws readOnly
+                <> [ viewUndoRedoPair msgs lbls state ws readOnly
+                   , viewSaveOrTrashPrimaryActions msgs lbls state ws doc
                    ]
             )
         , H.div_ [ HP.class_ "tt-toolbar-group tt-toolbar-group-nav" ]
-            ( viewModeButtons
-                <> [ searchButton
-                   , inspectorToggleButton
-                   , zenToggleButton
-                   , toolbarOverflowWrap
-                   ]
+            ( viewEditorModeButtons msgs lbls state ws
+                <> viewToolbarDesktopNavButtons msgs lbls state ws
+                <> [ viewEditorToolbarOverflow msgs lbls state ws doc ]
             )
         ]
   where
+    readOnly :: Bool
+    readOnly = isTrashed doc
+
+    toolbarClass :: Text
+    toolbarClass =
+        if readOnly
+            then "tt-editor-toolbar tt-editor-toolbar-readonly"
+            else "tt-editor-toolbar"
+
     backToListButton :: View () () ClientState ClientAction
     backToListButton =
         H.button_
@@ -441,9 +438,73 @@ viewEditorToolbar msgs lbls state ws doc =
             ]
             (viewStaticAdaptiveLabel lbls.lblActionBackToList lbls.lblActionBackToListCompact)
 
-    undoButton :: View () () ClientState ClientAction
-    undoButton =
-        H.button_
+isToolbarDocBusy :: WorkspaceState -> Document -> Bool
+isToolbarDocBusy ws doc =
+    isJust ws.mutatingDocumentId
+        || ws.bulkTrash.isBulkTrashMutating
+        || ws.bulkOrganize.isMutating
+        || isJust ws.activeSave
+        || ws.syncingDocId == Just doc.id
+
+isToolbarOfflineAuth :: ClientState -> Bool
+isToolbarOfflineAuth state =
+    isNothing (currentAuthSession state) || state.device.networkStatus == NetworkOffline
+
+editorSearchBtnClass :: WorkspaceState -> Text
+editorSearchBtnClass ws =
+    if ws.searchPanel.isOpen
+        then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
+        else "tt-btn tt-btn-secondary tt-btn-compact"
+
+editorZenBtnClass :: WorkspaceState -> Text
+editorZenBtnClass ws =
+    if ws.zenModeActive
+        then "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn tt-btn-active"
+        else "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn"
+
+viewMdHelperToggleButton ::
+       StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewMdHelperToggleButton lbls state ws readOnly
+    | canShowMarkdownHelper state ws readOnly =
+        let isExpanded :: Bool
+            isExpanded = not state.device.displaySettings.device.mdHelperCollapsed
+
+            ariaLabelText :: MisoString
+            ariaLabelText =
+                if isExpanded then lbls.lblActionHideMdHelper else lbls.lblActionShowMdHelper
+
+            btnClass :: Text
+            btnClass =
+                if isExpanded
+                    then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn tt-btn-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn"
+        in  [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms btnClass)
+                , HP.aria_ "label" ariaLabelText
+                , HP.title_ ariaLabelText
+                , HP.aria_ "expanded" (if isExpanded then "true" else "false")
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick (DisplayAct ToggleMdHelperBar)
+                ]
+                (viewStaticAdaptiveLabel lbls.lblActionToggleMdHelper lbls.lblActionToggleMdHelperCompact)
+            ]
+    | otherwise = []
+
+viewUndoRedoPair ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Bool
+    -> View () () ClientState ClientAction
+viewUndoRedoPair msgs lbls state ws readOnly =
+    H.div_ [ HP.class_ "tt-undo-redo-pair" ]
+        [ H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" lbls.lblActionUndo
@@ -453,10 +514,7 @@ viewEditorToolbar msgs lbls state ws doc =
               ] <> disabledAttr (readOnly || not (canEditorUndo state))
             )
             (viewStaticAdaptiveLabel lbls.lblActionUndo lbls.lblActionUndoCompact)
-
-    redoButton :: View () () ClientState ClientAction
-    redoButton =
-        H.button_
+        , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-undo-redo-btn"
               , HP.aria_ "label" lbls.lblActionRedo
@@ -466,397 +524,193 @@ viewEditorToolbar msgs lbls state ws doc =
               ] <> disabledAttr (readOnly || not (canEditorRedo state))
             )
             (viewStaticAdaptiveLabel lbls.lblActionRedo lbls.lblActionRedoCompact)
+        ]
 
-    searchButton :: View () () ClientState ClientAction
-    searchButton =
-        H.button_
-            [ HP.type_ "button"
-            , HP.class_ (ms (searchBtnClass <> " tt-desktop-only tt-toolbar-search-btn"))
-            , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.actionSearchToggle ScFind))
-            , HP.aria_ "pressed" (if ws.searchPanel.isOpen then "true" else "false")
-            , HE.onClick (EditorAct (ToggleSearchPanel False))
-            ]
-            [ text lbls.lblActionSearchToggle ]
-
+viewToolbarDesktopNavButtons ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> [View () () ClientState ClientAction]
+viewToolbarDesktopNavButtons msgs lbls state ws =
+    [ H.button_
+        [ HP.type_ "button"
+        , HP.class_ (ms (editorSearchBtnClass ws <> " tt-desktop-only tt-toolbar-search-btn"))
+        , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.actionSearchToggle ScFind))
+        , HP.aria_ "pressed" (if ws.searchPanel.isOpen then "true" else "false")
+        , HE.onClick (EditorAct (ToggleSearchPanel False))
+        ]
+        [ text lbls.lblActionSearchToggle ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms inspectorBtnClass)
+          , HP.aria_ "expanded" (if inspectorOpen then "true" else "false")
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.inspectorToggleLabel ScToggleOutline))
+          , textProp "data-keep-editor-focus" "true"
+          , HE.onClick (DisplayAct ToggleInspector)
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        ( H.span_ [] [ text lbls.lblInspectorToggle ]
+        : [ H.span_ [ HP.class_ "tt-inspector-diag-badge" ] [ text (ms (Txt.pack (show diagCount))) ]
+          | diagCount > 0
+          ]
+        )
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms (editorZenBtnClass ws <> " tt-desktop-only"))
+          , HP.aria_ "pressed" (if ws.zenModeActive then "true" else "false")
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
+          , textProp "data-keep-editor-focus" "true"
+          , HE.onClick (DisplayAct ToggleZenMode)
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        [ text lbls.lblActionToggleZenMode ]
+    ]
+  where
     diagCount :: Int
     diagCount = length ws.extRuntime.lintDiagnostics
 
     inspectorOpen :: Bool
-    inspectorOpen = isJust ws.inspectorTab && not ws.revisionHistory.isHistoryOpen
+    inspectorOpen = isJust ws.inspectorTab && not ws.revisionHistory.isOpen
 
-    inspectorToggleButton :: View () () ClientState ClientAction
-    inspectorToggleButton =
-        let btnClass :: Text
-            btnClass =
-                if inspectorOpen
-                    then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-inspector-toggle-btn tt-btn-active"
-                    else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-inspector-toggle-btn"
-        in  H.button_
-                ( [ HP.type_ "button"
-                  , HP.class_ (ms btnClass)
-                  , HP.aria_ "expanded" (if inspectorOpen then "true" else "false")
-                  , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.inspectorToggleLabel ScToggleOutline))
-                  , textProp "data-keep-editor-focus" "true"
-                  , HE.onClick (DisplayAct ToggleInspector)
-                  ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-                )
-                ( H.span_ [] [ text lbls.lblInspectorToggle ]
-                : [ H.span_ [ HP.class_ "tt-inspector-diag-badge" ] [ text (ms (Txt.pack (show diagCount))) ]
-                  | diagCount > 0
-                  ]
-                )
+    inspectorBtnClass :: Text
+    inspectorBtnClass =
+        if inspectorOpen
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-inspector-toggle-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-inspector-toggle-btn"
 
-    zenToggleButton :: View () () ClientState ClientAction
-    zenToggleButton =
-        H.button_
-            ( [ HP.type_ "button"
-              , HP.class_ (ms (zenBtnClass <> " tt-desktop-only"))
-              , HP.aria_ "pressed" (if ws.zenModeActive then "true" else "false")
-              , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
-              , textProp "data-keep-editor-focus" "true"
-              , HE.onClick (DisplayAct ToggleZenMode)
-              ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-            )
-            [ text lbls.lblActionToggleZenMode ]
+overflowGroupHeading :: MisoString -> View () () ClientState ClientAction
+overflowGroupHeading labelTxt =
+    H.div_ [ HP.class_ "tt-overflow-group-heading", HP.role_ "presentation" ]
+        [ text labelTxt ]
 
-    toolbarOverflowWrap :: View () () ClientState ClientAction
-    toolbarOverflowWrap =
-        H.div_ [ HP.class_ "tt-overflow-wrap tt-toolbar-more-wrap" ]
-            ( [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ (ms toolbarMenuBtnClass)
-                    , HP.aria_ "label" lbls.lblActionToolbarMore
-                    , HP.title_ lbls.lblActionToolbarMore
-                    , HP.aria_ "expanded" (if isMenuOpen MenuEditorToolbar state then "true" else "false")
-                    , HE.onClick (DisplayAct ToggleToolbarMenu)
-                    ]
-                    (viewStaticAdaptiveLabel lbls.lblActionToolbarMore lbls.lblActionToolbarMoreCompact)
-              ]
-                <> [ H.div_
-                        [ HP.class_ "tt-overflow-backdrop"
-                        , HE.onClick (DisplayAct CloseOverflowMenus)
-                        ]
-                        []
-                   | isMenuOpen MenuEditorToolbar state
-                   ]
-                <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
-                        ( [ overflowGroupHeading lbls.lblOverflowCatViewNav
-                          , H.button_
-                                [ HP.type_ "button"
-                                , HP.class_ (ms (searchBtnClass <> " tt-mobile-only"))
-                                , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.actionSearchToggle ScFind))
-                                , HE.onClick (EditorAct (ToggleSearchPanel False))
-                                ]
-                                [ text lbls.lblActionSearchToggle ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms outlineBtnClass)
-                                  , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOutline state then "true" else "false")
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleOutline ScToggleOutline))
-                                  , textProp "data-keep-editor-focus" "true"
-                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorOutline))
-                                  ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-                                )
-                                [ text lbls.lblInspectorTabOutline ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms metaBtnClass)
-                                  , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOrganize state then "true" else "false")
-                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorOrganize))
-                                  ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-                                )
-                                [ text lbls.lblInspectorTabOrganize ]
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms lintBtnClass)
-                                  , HP.aria_ "expanded" (if isInspectorTabOpen InspectorDiagnostics state then "true" else "false")
-                                  , HE.onClick (DisplayAct (OpenInspectorTab InspectorDiagnostics))
-                                  ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-                                )
-                                ( H.span_ [] [ text lbls.lblInspectorTabDiagnostics ]
-                                : [ H.span_ [ HP.class_ "tt-inspector-diag-badge" ] [ text (ms (Txt.pack (show diagCount))) ]
-                                  | diagCount > 0
-                                  ]
-                                )
-                          , H.button_
-                                ( [ HP.type_ "button"
-                                  , HP.class_ (ms (zenBtnClass <> " tt-mobile-only"))
-                                  , HP.aria_ "pressed" (if ws.zenModeActive then "true" else "false")
-                                  , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
-                                  , textProp "data-keep-editor-focus" "true"
-                                  , HE.onClick (DisplayAct ToggleZenMode)
-                                  ] <> disabledAttr ws.revisionHistory.isHistoryOpen
-                                )
-                                [ text lbls.lblActionToggleZenMode ]
-                          ]
-                            <> ( if (activeDraftOrEmpty state).format == FormatMarkdown
-                                     && ws.editorViewMode /= ModePreview
-                                     && not ws.revisionHistory.isHistoryOpen
-                                     && isNothing (settingsModalTabMaybe state)
-                                     then
-                                         [ H.button_
-                                             [ HP.type_ "button"
-                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-fold-all-btn"
-                                             , HP.title_ lbls.lblActionFoldAllTitle
-                                             , textProp "data-keep-editor-focus" "true"
-                                             , HE.onClick (EditorAct FoldAllEditor)
-                                             ]
-                                             [ text lbls.lblActionFoldAll ]
-                                         , H.button_
-                                             [ HP.type_ "button"
-                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-unfold-all-btn"
-                                             , HP.title_ lbls.lblActionUnfoldAllTitle
-                                             , textProp "data-keep-editor-focus" "true"
-                                             , HE.onClick (EditorAct UnfoldAllEditor)
-                                             ]
-                                             [ text lbls.lblActionUnfoldAll ]
-                                         ]
-                                     else []
-                               )
-                            <> ( if not readOnly
-                                     && (activeDraftOrEmpty state).format == FormatPlainText
-                                     && ws.editorViewMode /= ModePreview
-                                     && not ws.revisionHistory.isHistoryOpen
-                                     then
-                                         [ H.button_
-                                             [ HP.type_ "button"
-                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                             , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.mdHelperRuby ScRuby))
-                                             , HE.onClick (EditorAct (ApplyRubySnippet "｜" "《" "》"))
-                                             ]
-                                             [ text lbls.lblMdHelperRuby ]
-                                         , H.button_
-                                             [ HP.type_ "button"
-                                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                             , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.mdHelperBouten ScBouten))
-                                             , HE.onClick (EditorAct (ToggleInlineFormat InlineFmtBouten))
-                                             ]
-                                             [ text lbls.lblMdHelperBouten ]
-                                         ]
-                                     else []
-                               )
-                            <> [ overflowDivider
-                               , overflowGroupHeading lbls.lblOverflowCatEditTools
-                               , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ (if isDiffModalOpen state then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
-                                      , HP.title_ lbls.lblActionOpenDiffBeforeSaveTitle
-                                      , HE.onClick (RevisionDiffAct OpenDiffBeforeSaveModal)
-                                      ] <> disabledAttr (readOnly || isBusy || isSwrLocked || not isDirty)
-                                    )
-                                    [ text lbls.lblActionOpenDiffBeforeSave ]
-                               , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ (ms historyBtnClass)
-                                      , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
-                                      ] <> disabledAttr (isLocalDocumentId doc.id || isOfflineAuth || isSwrLocked)
-                                    )
-                                    [ text lbls.lblActionHistoryToggle ]
-                               , overflowDivider
-                               , overflowGroupHeading lbls.lblOverflowCatMacros
-                               , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ (if ws.macroUiState.macroRecording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
-                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts (if ws.macroUiState.macroRecording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))
-                                      , HE.onClick (MacroAct ToggleMacroRecording)
-                                      ] <> disabledAttr (not ws.macroUiState.macroRecording && (readOnly || isBusy || ws.editorViewMode == ModePreview))
-                                    )
-                                    [ text (if ws.macroUiState.macroRecording then lbls.lblActionStopRecord else lbls.lblActionStartRecord) ]
-                               , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                      , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.macroUi.actionPlayOnce ScMacroPlayOnce))
-                                      , HE.onClick (MacroAct PlayActiveMacroOnce)
-                                      ] <> disabledAttr (readOnly || isBusy || ws.editorViewMode == ModePreview || maybe True (null . (.steps)) (getActiveMacroSlot ws.macroStore))
-                                    )
-                                    [ text lbls.lblActionPlayOnce ]
-                               , H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-macro-manager-btn"
-                                    , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionMacroManagerUnified ScMacroManager))
-                                    , HE.onClick (MacroAct OpenMacroManagerModal)
-                                    ]
-                                    [ text lbls.lblActionMacroManagerUnified ]
-                               , overflowDivider
-                               , overflowGroupHeading lbls.lblOverflowCatExportPrint
-                               , H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-export-btn"
-                                    , HE.onClick (ExportModalAct OpenExportModal)
-                                    ]
-                                    [ text lbls.lblActionExportUnified ]
-                               , H.button_
-                                    [ HP.type_ "button"
-                                    , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
-                                    , HE.onClick (EditorAct PrintCurrentDocument)
-                                    ]
-                                    [ text lbls.lblActionPrintDocument ]
-                               , H.button_
-                                    ( [ HP.type_ "button"
-                                      , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-share-btn"
-                                      , HE.onClick (ShareAct ShareActOpenModal)
-                                      ] <> disabledAttr (readOnly || isBusy || isOfflineAuth || isSwrLocked || isLocalDocumentId doc.id)
-                                    )
-                                    [ text lbls.lblActionOpenShareModal ]
-                               ]
-                            <> ( if not readOnly
-                                    then
-                                        let pinBtnClass :: Text
-                                            pinBtnClass =
-                                                if doc.isPinned
-                                                    then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active tt-toolbar-pin-btn"
-                                                    else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-pin-btn"
+overflowDivider :: View () () ClientState ClientAction
+overflowDivider =
+    H.div_ [ HP.class_ "tt-overflow-divider", HP.aria_ "hidden" "true" ] []
 
-                                            pinBtnLabel :: MisoString
-                                            pinBtnLabel =
-                                                if doc.isPinned
-                                                    then lbls.lblActionUnpinDocument
-                                                    else lbls.lblActionPinDocument
-
-                                            pinDisabled :: Bool
-                                            pinDisabled =
-                                                isBusy
-                                                    || isSwrLocked
-                                                    || Set.member doc.id ws.pinningDocIds
-                                                    || ws.bulkTrash.isBulkTrashMutating
-
-                                            dupDisabled :: Bool
-                                            dupDisabled =
-                                                isBusy
-                                                    || isSwrLocked
-                                                    || ws.isCreatingDocument
-                                                    || ws.isImportingDocument
-                                                    || isJust ws.duplicatingDocId
-                                                    || ws.bulkTrash.isBulkTrashMutating
-
-                                            dupBtnLabel :: MisoString
-                                            dupBtnLabel =
-                                                if ws.duplicatingDocId == Just doc.id
-                                                    then lbls.lblActionDuplicating
-                                                    else lbls.lblActionDuplicateDocument
-                                        in  [ overflowDivider
-                                            , overflowGroupHeading lbls.lblOverflowCatDocActions
-                                            , H.button_
-                                                ( [ HP.type_ "button"
-                                                  , HP.class_ (ms pinBtnClass)
-                                                  , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
-                                                  , HE.onClick (DocumentsAct (TogglePinDocument doc.id))
-                                                  ] <> disabledAttr pinDisabled
-                                                )
-                                                [ viewPinIcon doc.isPinned
-                                                , H.span_ [] [ text pinBtnLabel ]
-                                                ]
-                                            , H.button_
-                                                ( [ HP.type_ "button"
-                                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"
-                                                  , HE.onClick (DocumentsAct (DuplicateDocument doc.id))
-                                                  ] <> disabledAttr dupDisabled
-                                                )
-                                                [ text dupBtnLabel ]
-                                            , H.button_
-                                                ( [ HP.type_ "button"
-                                                  , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
-                                                  , HE.onClick (if isLocalDocumentId doc.id then DocumentsAct (RequestPermanentDelete doc.id) else DocumentsAct (SoftDeleteDocument doc.id))
-                                                  ] <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
-                                                )
-                                                [ text (if isLocalDocumentId doc.id then lbls.lblActionDeleteLocalDoc else lbls.lblActionMoveToTrash) ]
-                                            ]
-                                    else []
-                               )
-                        )
-                   ]
-            )
-      where
-        overflowGroupHeading :: MisoString -> View () () ClientState ClientAction
-        overflowGroupHeading labelTxt =
-            H.div_ [ HP.class_ "tt-overflow-group-heading", HP.role_ "presentation" ]
-                [ text labelTxt ]
-
-        overflowDivider :: View () () ClientState ClientAction
-        overflowDivider =
-            H.div_ [ HP.class_ "tt-overflow-divider", HP.aria_ "hidden" "true" ] []
-
-    toolbarClass :: Text
-    toolbarClass =
-        if readOnly
-            then "tt-editor-toolbar tt-editor-toolbar-readonly"
-            else "tt-editor-toolbar"
-
-    toolbarMenuBtnClass :: Text
-    toolbarMenuBtnClass =
-        if isMenuOpen MenuEditorToolbar state
-            then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-toolbar-more-btn tt-btn-active"
-            else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-toolbar-more-btn"
-
-    mdHelperToggleButton :: [View () () ClientState ClientAction]
-    mdHelperToggleButton
-        | canShowMarkdownHelper state ws readOnly =
-            let isExpanded :: Bool
-                isExpanded = not state.device.displaySettings.device.mdHelperCollapsed
-
-                ariaLabelText :: MisoString
-                ariaLabelText =
-                    if isExpanded then lbls.lblActionHideMdHelper else lbls.lblActionShowMdHelper
-
-                btnClass :: Text
-                btnClass =
-                    if isExpanded
-                        then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn tt-btn-active"
-                        else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-md-helper-toggle-btn"
-            in  [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ (ms btnClass)
-                    , HP.aria_ "label" ariaLabelText
-                    , HP.title_ ariaLabelText
-                    , HP.aria_ "expanded" (if isExpanded then "true" else "false")
-                    , textProp "data-keep-editor-focus" "true"
-                    , HE.onClick (DisplayAct ToggleMdHelperBar)
-                    ]
-                    (viewStaticAdaptiveLabel lbls.lblActionToggleMdHelper lbls.lblActionToggleMdHelperCompact)
+viewEditorToolbarOverflow ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> View () () ClientState ClientAction
+viewEditorToolbarOverflow msgs lbls state ws doc =
+    H.div_ [ HP.class_ "tt-overflow-wrap tt-toolbar-more-wrap" ]
+        ( [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms toolbarMenuBtnClass)
+                , HP.aria_ "label" lbls.lblActionToolbarMore
+                , HP.title_ lbls.lblActionToolbarMore
+                , HP.aria_ "expanded" (if menuOpen then "true" else "false")
+                , HE.onClick (DisplayAct ToggleToolbarMenu)
                 ]
-        | otherwise = []
-
-    toolbarMenuPanelClass :: Text
-    toolbarMenuPanelClass =
-        if isMenuOpen MenuEditorToolbar state
-            then "tt-overflow-panel tt-overflow-open tt-toolbar-overflow-panel"
-            else "tt-overflow-panel tt-toolbar-overflow-panel"
-
+                (viewStaticAdaptiveLabel lbls.lblActionToolbarMore lbls.lblActionToolbarMoreCompact)
+          ]
+            <> [ H.div_
+                    [ HP.class_ "tt-overflow-backdrop"
+                    , HE.onClick (DisplayAct CloseOverflowMenus)
+                    ]
+                    []
+               | menuOpen
+               ]
+            <> [ H.div_ [ HP.class_ (ms toolbarMenuPanelClass) ]
+                    ( viewOverflowViewNavItems msgs lbls state ws
+                        <> viewOverflowFormatSnippetItems msgs lbls state ws readOnly
+                        <> viewOverflowEditToolsItems lbls state ws doc
+                        <> viewOverflowMacroItems msgs lbls state ws readOnly isBusy
+                        <> viewOverflowExportShareItems lbls state ws doc
+                        <> viewOverflowDocActionItems lbls state ws doc
+                    )
+               ]
+        )
+  where
     readOnly :: Bool
     readOnly = isTrashed doc
 
-    isDirty :: Bool
-    isDirty = isCurrentDocumentDirty state
-
-    isSaving :: Bool
-    isSaving = isJust ws.activeSave || ws.syncingDocId == Just doc.id
-
     isBusy :: Bool
-    isBusy = isJust ws.mutatingDocumentId || ws.bulkTrash.isBulkTrashMutating || ws.bulkOrganize.isMutating || isSaving
+    isBusy = isToolbarDocBusy ws doc
 
-    isOfflineAuth :: Bool
-    isOfflineAuth = isNothing (currentAuthSession state) || state.device.networkStatus == NetworkOffline
+    menuOpen :: Bool
+    menuOpen = isMenuOpen MenuEditorToolbar state
 
-    isSwrLocked :: Bool
-    isSwrLocked = isSwrPending state
+    toolbarMenuBtnClass :: Text
+    toolbarMenuBtnClass =
+        if menuOpen
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-toolbar-more-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-compact-icon-btn tt-toolbar-more-btn"
 
-    searchBtnClass :: Text
-    searchBtnClass =
-        if ws.searchPanel.isOpen
-            then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
-            else "tt-btn tt-btn-secondary tt-btn-compact"
+    toolbarMenuPanelClass :: Text
+    toolbarMenuPanelClass =
+        if menuOpen
+            then "tt-overflow-panel tt-overflow-open tt-toolbar-overflow-panel"
+            else "tt-overflow-panel tt-toolbar-overflow-panel"
+
+viewOverflowViewNavItems ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> [View () () ClientState ClientAction]
+viewOverflowViewNavItems msgs lbls state ws =
+    [ overflowGroupHeading lbls.lblOverflowCatViewNav
+    , H.button_
+        [ HP.type_ "button"
+        , HP.class_ (ms (editorSearchBtnClass ws <> " tt-mobile-only"))
+        , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.actionSearchToggle ScFind))
+        , HE.onClick (EditorAct (ToggleSearchPanel False))
+        ]
+        [ text lbls.lblActionSearchToggle ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms outlineBtnClass)
+          , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOutline state then "true" else "false")
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleOutline ScToggleOutline))
+          , textProp "data-keep-editor-focus" "true"
+          , HE.onClick (DisplayAct (OpenInspectorTab InspectorOutline))
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        [ text lbls.lblInspectorTabOutline ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms metaBtnClass)
+          , HP.aria_ "expanded" (if isInspectorTabOpen InspectorOrganize state then "true" else "false")
+          , HE.onClick (DisplayAct (OpenInspectorTab InspectorOrganize))
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        [ text lbls.lblInspectorTabOrganize ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms lintBtnClass)
+          , HP.aria_ "expanded" (if isInspectorTabOpen InspectorDiagnostics state then "true" else "false")
+          , HE.onClick (DisplayAct (OpenInspectorTab InspectorDiagnostics))
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        ( H.span_ [] [ text lbls.lblInspectorTabDiagnostics ]
+        : [ H.span_ [ HP.class_ "tt-inspector-diag-badge" ] [ text (ms (Txt.pack (show diagCount))) ]
+          | diagCount > 0
+          ]
+        )
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms (editorZenBtnClass ws <> " tt-mobile-only"))
+          , HP.aria_ "pressed" (if ws.zenModeActive then "true" else "false")
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionToggleZenModeTitle ScToggleZenMode))
+          , textProp "data-keep-editor-focus" "true"
+          , HE.onClick (DisplayAct ToggleZenMode)
+          ] <> disabledAttr ws.revisionHistory.isOpen
+        )
+        [ text lbls.lblActionToggleZenMode ]
+    ]
+  where
+    diagCount :: Int
+    diagCount = length ws.extRuntime.lintDiagnostics
 
     outlineBtnClass :: Text
     outlineBtnClass =
         if isInspectorTabOpen InspectorOutline state
             then "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact tt-outline-toggle-btn"
-
-    zenBtnClass :: Text
-    zenBtnClass =
-        if ws.zenModeActive
-            then "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn tt-btn-active"
-            else "tt-btn tt-btn-secondary tt-btn-compact tt-zen-toggle-btn"
 
     metaBtnClass :: Text
     metaBtnClass =
@@ -870,152 +724,414 @@ viewEditorToolbar msgs lbls state ws doc =
             then "tt-btn tt-btn-secondary tt-btn-compact tt-lint-toggle-btn tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact tt-lint-toggle-btn"
 
+viewOverflowFormatSnippetItems ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewOverflowFormatSnippetItems msgs lbls state ws readOnly =
+    markdownFoldItems <> plainTextSnippetItems
+  where
+    curFormat :: DocumentFormat
+    curFormat = (activeDraftOrEmpty state).format
+
+    markdownFoldItems :: [View () () ClientState ClientAction]
+    markdownFoldItems
+        | curFormat == FormatMarkdown
+            && ws.editorViewMode /= ModePreview
+            && not ws.revisionHistory.isOpen
+            && isNothing (settingsModalTabMaybe state) =
+            [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-fold-all-btn"
+                , HP.title_ lbls.lblActionFoldAllTitle
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick (EditorAct FoldAllEditor)
+                ]
+                [ text lbls.lblActionFoldAll ]
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-unfold-all-btn"
+                , HP.title_ lbls.lblActionUnfoldAllTitle
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick (EditorAct UnfoldAllEditor)
+                ]
+                [ text lbls.lblActionUnfoldAll ]
+            ]
+        | otherwise = []
+
+    plainTextSnippetItems :: [View () () ClientState ClientAction]
+    plainTextSnippetItems
+        | not readOnly
+            && curFormat == FormatPlainText
+            && ws.editorViewMode /= ModePreview
+            && not ws.revisionHistory.isOpen =
+            [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.mdHelperRuby ScRuby))
+                , HE.onClick (EditorAct (ApplyRubySnippet "｜" "《" "》"))
+                ]
+                [ text lbls.lblMdHelperRuby ]
+            , H.button_
+                [ HP.type_ "button"
+                , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+                , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.mdHelperBouten ScBouten))
+                , HE.onClick (EditorAct (ToggleInlineFormat InlineFmtBouten))
+                ]
+                [ text lbls.lblMdHelperBouten ]
+            ]
+        | otherwise = []
+
+viewOverflowEditToolsItems ::
+       StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> [View () () ClientState ClientAction]
+viewOverflowEditToolsItems lbls state ws doc =
+    [ overflowDivider
+    , overflowGroupHeading lbls.lblOverflowCatEditTools
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (if isDiffModalOpen state then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
+          , HP.title_ lbls.lblActionOpenDiffBeforeSaveTitle
+          , HE.onClick (RevisionDiffAct OpenDiffBeforeSaveModal)
+          ] <> disabledAttr (isTrashed doc || isToolbarDocBusy ws doc || isSwrLocked || not (isCurrentDocumentDirty state))
+        )
+        [ text lbls.lblActionOpenDiffBeforeSave ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (ms historyBtnClass)
+          , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
+          ] <> disabledAttr (isLocalDocumentId doc.id || isToolbarOfflineAuth state || isSwrLocked)
+        )
+        [ text lbls.lblActionHistoryToggle ]
+    ]
+  where
+    isSwrLocked :: Bool
+    isSwrLocked = isSwrPending state
+
     historyBtnClass :: Text
     historyBtnClass =
-        if ws.revisionHistory.isHistoryOpen
+        if ws.revisionHistory.isOpen
             then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active"
             else "tt-btn tt-btn-secondary tt-btn-compact"
 
-    viewSaveOrTrashPrimaryActions :: View () () ClientState ClientAction
-    viewSaveOrTrashPrimaryActions
-        | readOnly =
-            H.div_ [ HP.class_ "tt-toolbar-inline" ]
-                [ H.span_
-                    [ HP.class_ "tt-state-pill tt-state-readonly"
-                    , HP.role_ "status"
-                    , HP.aria_ "label" lbls.lblStateReadOnly
-                    , HP.title_ lbls.lblStateReadOnly
-                    ]
-                    [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text lbls.lblStateReadOnly ] ]
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-toolbar-action-btn"
-                      , HP.aria_ "label" lbls.lblActionRestore
-                      , HP.title_ lbls.lblActionRestore
-                      , HE.onClick (DocumentsAct (RestoreDocument doc.id))
-                      ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
-                    )
-                    (viewStaticAdaptiveLabel lbls.lblActionRestore lbls.lblActionRestoreCompact)
-                , H.button_
-                    ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-toolbar-action-btn"
-                      , HP.aria_ "label" lbls.lblActionPermanentDelete
-                      , HP.title_ lbls.lblActionPermanentDelete
-                      , HE.onClick (DocumentsAct (RequestPermanentDelete doc.id))
-                      ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
-                    )
-                    (viewStaticAdaptiveLabel lbls.lblActionPermanentDelete lbls.lblActionPermanentDeleteCompact)
-                ]
-        | otherwise =
-            let saveLabelText :: Text
-                saveLabelText = if isSaving then msgs.actionSaving else msgs.actionSave
-
-                saveLabel :: MisoString
-                saveLabel = if isSaving then lbls.lblActionSaving else lbls.lblActionSave
-
-                isJustSaved :: Bool
-                isJustSaved = not isDirty && case state.device.statusNotice of
-                    Just n  -> n.message == msgs.noticeSaved || n.message == msgs.noticeMergeSaved
-                    Nothing -> False
-
-                stateClass :: Text
-                stateClass
-                    | isDirty     = "tt-state-pill tt-state-unsaved"
-                    | isJustSaved = "tt-state-pill tt-state-saved tt-state-saved-recent"
-                    | otherwise   = "tt-state-pill tt-state-saved"
-
-                stateLabel :: MisoString
-                stateLabel =
-                    if isDirty
-                        then lbls.lblStateUnsaved
-                        else lbls.lblStateSaved
-            in  H.div_ [ HP.class_ "tt-toolbar-inline" ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
-                          , HP.aria_ "label" saveLabel
-                          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts saveLabelText ScSave))
-                          , textProp "data-keep-editor-focus" "true"
-                          , HE.onClick (DocumentsAct SaveCurrentDocument)
-                          ] <> disabledAttr (isSaving || not isDirty)
-                        )
-                        [ text saveLabel ]
-                    , H.span_
-                        [ HP.class_ (ms stateClass)
-                        , HP.role_ "status"
-                        , HP.aria_ "label" stateLabel
-                        , HP.title_ stateLabel
-                        ]
-                        [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text stateLabel ] ]
-                    ]
-
-    viewModeButtons :: [View () () ClientState ClientAction]
-    viewModeButtons =
-        [ H.div_
-            [ HP.class_ "tt-mode-switch"
-            , HP.role_ "tablist"
-            , HP.aria_ "label" lbls.lblTablistEditorModeAria
-            ]
-            [ modeBtn ModeEdit    msgs.modeEditLabel    lbls.lblModeEdit    Nothing                         ""
-            , modeBtn ModeSplit   msgs.modeSplitLabel   lbls.lblModeSplit   Nothing                         " tt-desktop-only"
-            , modeBtn ModePreview msgs.modePreviewLabel lbls.lblModePreview (Just lbls.lblModePreviewCompact) ""
-            ]
+viewOverflowMacroItems ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Bool
+    -> Bool
+    -> [View () () ClientState ClientAction]
+viewOverflowMacroItems msgs lbls state ws readOnly isBusy =
+    [ overflowDivider
+    , overflowGroupHeading lbls.lblOverflowCatMacros
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ (if ws.macroUiState.recording then "tt-btn tt-btn-danger-ghost tt-btn-compact" else "tt-btn tt-btn-secondary tt-btn-compact")
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts (if ws.macroUiState.recording then msgs.macroUi.actionStopRecord else msgs.macroUi.actionStartRecord) ScMacroToggleRecord))
+          , HE.onClick (MacroAct ToggleMacroRecording)
+          ] <> disabledAttr (not ws.macroUiState.recording && (readOnly || isBusy || ws.editorViewMode == ModePreview))
+        )
+        [ text (if ws.macroUiState.recording then lbls.lblActionStopRecord else lbls.lblActionStartRecord) ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+          , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.macroUi.actionPlayOnce ScMacroPlayOnce))
+          , HE.onClick (MacroAct PlayActiveMacroOnce)
+          ] <> disabledAttr (readOnly || isBusy || ws.editorViewMode == ModePreview || maybe True (null . (.steps)) (getActiveMacroSlot ws.macroStore))
+        )
+        [ text lbls.lblActionPlayOnce ]
+    , H.button_
+        [ HP.type_ "button"
+        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-macro-manager-btn"
+        , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts msgs.editorToolsUi.actionMacroManagerUnified ScMacroManager))
+        , HE.onClick (MacroAct OpenMacroManagerModal)
         ]
-            <> [ H.button_
-                    [ HP.type_ "button"
-                    , HP.class_ (ms verticalToggleClass)
-                    , HP.aria_ "label" lbls.lblActionVerticalPreviewAria
-                    , HP.title_ lbls.lblActionVerticalPreviewAria
-                    , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
-                    , textProp "data-keep-editor-focus" "true"
-                    , HE.onClick (DisplayAct (SetPreviewWritingDirection nextWritingDir))
-                    ]
-                    (viewStaticAdaptiveLabel lbls.lblActionVerticalPreview lbls.lblActionVerticalPreviewCompact)
-               | ws.editorViewMode /= ModeEdit
-               ]
-            <> [ H.button_
+        [ text lbls.lblActionMacroManagerUnified ]
+    ]
+
+viewOverflowExportShareItems ::
+       StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> [View () () ClientState ClientAction]
+viewOverflowExportShareItems lbls state ws doc =
+    [ overflowDivider
+    , overflowGroupHeading lbls.lblOverflowCatExportPrint
+    , H.button_
+        [ HP.type_ "button"
+        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-export-btn"
+        , HE.onClick (ExportModalAct OpenExportModal)
+        ]
+        [ text lbls.lblActionExportUnified ]
+    , H.button_
+        [ HP.type_ "button"
+        , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact"
+        , HE.onClick (EditorAct PrintCurrentDocument)
+        ]
+        [ text lbls.lblActionPrintDocument ]
+    , H.button_
+        ( [ HP.type_ "button"
+          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-share-btn"
+          , HE.onClick (ShareAct ShareOpenModal)
+          ] <> disabledAttr (isTrashed doc || isToolbarDocBusy ws doc || isToolbarOfflineAuth state || isSwrPending state || isLocalDocumentId doc.id)
+        )
+        [ text lbls.lblActionOpenShareModal ]
+    ]
+
+viewOverflowDocActionItems ::
+       StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> [View () () ClientState ClientAction]
+viewOverflowDocActionItems lbls state ws doc
+    | isTrashed doc = []
+    | otherwise =
+        [ overflowDivider
+        , overflowGroupHeading lbls.lblOverflowCatDocActions
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ (ms pinBtnClass)
+              , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
+              , HE.onClick (DocumentsAct (TogglePinDocument doc.id))
+              ] <> disabledAttr pinDisabled
+            )
+            [ viewPinIcon doc.isPinned
+            , H.span_ [] [ text pinBtnLabel ]
+            ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"
+              , HE.onClick (DocumentsAct (DuplicateDocument doc.id))
+              ] <> disabledAttr dupDisabled
+            )
+            [ text dupBtnLabel ]
+        , H.button_
+            ( [ HP.type_ "button"
+              , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
+              , HE.onClick (if isLocalDocumentId doc.id then DocumentsAct (RequestPermanentDelete doc.id) else DocumentsAct (SoftDeleteDocument doc.id))
+              ] <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
+            )
+            [ text (if isLocalDocumentId doc.id then lbls.lblActionDeleteLocalDoc else lbls.lblActionMoveToTrash) ]
+        ]
+  where
+    isBusy :: Bool
+    isBusy = isToolbarDocBusy ws doc
+
+    isOfflineAuth :: Bool
+    isOfflineAuth = isToolbarOfflineAuth state
+
+    isSwrLocked :: Bool
+    isSwrLocked = isSwrPending state
+
+    pinBtnClass :: Text
+    pinBtnClass =
+        if doc.isPinned
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-btn-active tt-toolbar-pin-btn"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-pin-btn"
+
+    pinBtnLabel :: MisoString
+    pinBtnLabel =
+        if doc.isPinned
+            then lbls.lblActionUnpinDocument
+            else lbls.lblActionPinDocument
+
+    pinDisabled :: Bool
+    pinDisabled =
+        isBusy
+            || isSwrLocked
+            || Set.member doc.id ws.pinningDocIds
+            || ws.bulkTrash.isBulkTrashMutating
+
+    dupDisabled :: Bool
+    dupDisabled =
+        isBusy
+            || isSwrLocked
+            || ws.isCreatingDocument
+            || ws.isImportingDocument
+            || isJust ws.duplicatingDocId
+            || ws.bulkTrash.isBulkTrashMutating
+
+    dupBtnLabel :: MisoString
+    dupBtnLabel =
+        if ws.duplicatingDocId == Just doc.id
+            then lbls.lblActionDuplicating
+            else lbls.lblActionDuplicateDocument
+
+viewSaveOrTrashPrimaryActions ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> Document
+    -> View () () ClientState ClientAction
+viewSaveOrTrashPrimaryActions msgs lbls state ws doc
+    | isTrashed doc =
+        H.div_ [ HP.class_ "tt-toolbar-inline" ]
+            [ H.span_
+                [ HP.class_ "tt-state-pill tt-state-readonly"
+                , HP.role_ "status"
+                , HP.aria_ "label" lbls.lblStateReadOnly
+                , HP.title_ lbls.lblStateReadOnly
+                ]
+                [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text lbls.lblStateReadOnly ] ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-toolbar-action-btn"
+                  , HP.aria_ "label" lbls.lblActionRestore
+                  , HP.title_ lbls.lblActionRestore
+                  , HE.onClick (DocumentsAct (RestoreDocument doc.id))
+                  ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
+                )
+                (viewStaticAdaptiveLabel lbls.lblActionRestore lbls.lblActionRestoreCompact)
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-toolbar-action-btn"
+                  , HP.aria_ "label" lbls.lblActionPermanentDelete
+                  , HP.title_ lbls.lblActionPermanentDelete
+                  , HE.onClick (DocumentsAct (RequestPermanentDelete doc.id))
+                  ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
+                )
+                (viewStaticAdaptiveLabel lbls.lblActionPermanentDelete lbls.lblActionPermanentDeleteCompact)
+            ]
+    | otherwise =
+        let saveLabelText :: Text
+            saveLabelText = if isSaving then msgs.actionSaving else msgs.actionSave
+
+            saveLabel :: MisoString
+            saveLabel = if isSaving then lbls.lblActionSaving else lbls.lblActionSave
+
+            isJustSaved :: Bool
+            isJustSaved = not isDirty && case state.device.statusNotice of
+                Just n  -> n.message == msgs.noticeSaved || n.message == msgs.noticeMergeSaved
+                Nothing -> False
+
+            stateClass :: Text
+            stateClass
+                | isDirty     = "tt-state-pill tt-state-unsaved"
+                | isJustSaved = "tt-state-pill tt-state-saved tt-state-saved-recent"
+                | otherwise   = "tt-state-pill tt-state-saved"
+
+            stateLabel :: MisoString
+            stateLabel =
+                if isDirty
+                    then lbls.lblStateUnsaved
+                    else lbls.lblStateSaved
+        in  H.div_ [ HP.class_ "tt-toolbar-inline" ]
+                [ H.button_
                     ( [ HP.type_ "button"
-                      , HP.class_ (ms scrollSyncToggleClass)
-                      , HP.aria_ "label" scrollSyncLabel
-                      , HP.title_ scrollSyncLabel
-                      , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
+                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
+                      , HP.aria_ "label" saveLabel
+                      , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.customShortcuts saveLabelText ScSave))
                       , textProp "data-keep-editor-focus" "true"
-                      , HE.onClick (DisplayAct (SetScrollSyncEnabled (not state.device.displaySettings.synced.scrollSyncEnabled)))
-                      ] <> disabledAttr isVerticalPreview
+                      , HE.onClick (DocumentsAct SaveCurrentDocument)
+                      ] <> disabledAttr (isSaving || not isDirty)
                     )
-                    [ text lbls.lblActionScrollSyncShort ]
-               | ws.editorViewMode == ModeSplit
-               ]
-      where
-        isVerticalPreview :: Bool
-        isVerticalPreview =
-            state.device.displaySettings.synced.previewWritingDirection == WritingVertical
+                    [ text saveLabel ]
+                , H.span_
+                    [ HP.class_ (ms stateClass)
+                    , HP.role_ "status"
+                    , HP.aria_ "label" stateLabel
+                    , HP.title_ stateLabel
+                    ]
+                    [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text stateLabel ] ]
+                ]
+  where
+    isDirty :: Bool
+    isDirty = isCurrentDocumentDirty state
 
-        nextWritingDir :: PreviewWritingDirection
-        nextWritingDir =
-            if isVerticalPreview then WritingHorizontal else WritingVertical
+    isSaving :: Bool
+    isSaving = isJust ws.activeSave || ws.syncingDocId == Just doc.id
 
-        verticalToggleClass :: Text
-        verticalToggleClass =
-            if isVerticalPreview
-                then "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn tt-btn-active"
-                else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn"
+    isBusy :: Bool
+    isBusy = isToolbarDocBusy ws doc
 
-        syncEffectivelyActive :: Bool
-        syncEffectivelyActive =
-            state.device.displaySettings.synced.scrollSyncEnabled && not isVerticalPreview
+    isOfflineAuth :: Bool
+    isOfflineAuth = isToolbarOfflineAuth state
 
-        scrollSyncLabel :: MisoString
-        scrollSyncLabel =
-            if isVerticalPreview
-                then lbls.lblActionScrollSyncPausedVertical
-                else lbls.lblActionScrollSyncAria
+    isSwrLocked :: Bool
+    isSwrLocked = isSwrPending state
 
-        scrollSyncToggleClass :: Text
-        scrollSyncToggleClass =
-            if syncEffectivelyActive
-                then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn tt-btn-active"
-                else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn"
+viewEditorModeButtons ::
+       UiMessages
+    -> StaticUiLabels
+    -> ClientState
+    -> WorkspaceState
+    -> [View () () ClientState ClientAction]
+viewEditorModeButtons msgs lbls state ws =
+    [ H.div_
+        [ HP.class_ "tt-mode-switch"
+        , HP.role_ "tablist"
+        , HP.aria_ "label" lbls.lblTablistEditorModeAria
+        ]
+        [ modeBtn ModeEdit    msgs.modeEditLabel    lbls.lblModeEdit    Nothing                           ""
+        , modeBtn ModeSplit   msgs.modeSplitLabel   lbls.lblModeSplit   Nothing                           " tt-desktop-only"
+        , modeBtn ModePreview msgs.modePreviewLabel lbls.lblModePreview (Just lbls.lblModePreviewCompact) ""
+        ]
+    ]
+        <> [ H.button_
+                [ HP.type_ "button"
+                , HP.class_ (ms verticalToggleClass)
+                , HP.aria_ "label" lbls.lblActionVerticalPreviewAria
+                , HP.title_ lbls.lblActionVerticalPreviewAria
+                , HP.aria_ "pressed" (if isVerticalPreview then "true" else "false")
+                , textProp "data-keep-editor-focus" "true"
+                , HE.onClick (DisplayAct (SetPreviewWritingDirection nextWritingDir))
+                ]
+                (viewStaticAdaptiveLabel lbls.lblActionVerticalPreview lbls.lblActionVerticalPreviewCompact)
+           | ws.editorViewMode /= ModeEdit
+           ]
+        <> [ H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms scrollSyncToggleClass)
+                  , HP.aria_ "label" scrollSyncLabel
+                  , HP.title_ scrollSyncLabel
+                  , HP.aria_ "pressed" (if syncEffectivelyActive then "true" else "false")
+                  , textProp "data-keep-editor-focus" "true"
+                  , HE.onClick (DisplayAct (SetScrollSyncEnabled (not state.device.displaySettings.synced.scrollSyncEnabled)))
+                  ] <> disabledAttr isVerticalPreview
+                )
+                [ text lbls.lblActionScrollSyncShort ]
+           | ws.editorViewMode == ModeSplit
+           ]
+  where
+    isVerticalPreview :: Bool
+    isVerticalPreview =
+        state.device.displaySettings.synced.previewWritingDirection == WritingVertical
+
+    nextWritingDir :: PreviewWritingDirection
+    nextWritingDir =
+        if isVerticalPreview then WritingHorizontal else WritingVertical
+
+    verticalToggleClass :: Text
+    verticalToggleClass =
+        if isVerticalPreview
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-action-btn tt-vertical-preview-btn"
+
+    syncEffectivelyActive :: Bool
+    syncEffectivelyActive =
+        state.device.displaySettings.synced.scrollSyncEnabled && not isVerticalPreview
+
+    scrollSyncLabel :: MisoString
+    scrollSyncLabel =
+        if isVerticalPreview
+            then lbls.lblActionScrollSyncPausedVertical
+            else lbls.lblActionScrollSyncAria
+
+    scrollSyncToggleClass :: Text
+    scrollSyncToggleClass =
+        if syncEffectivelyActive
+            then "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn tt-btn-active"
+            else "tt-btn tt-btn-secondary tt-btn-compact tt-desktop-only tt-scroll-sync-btn"
 
     modeBtn :: EditorViewMode -> Text -> MisoString -> Maybe MisoString -> Text -> View () () ClientState ClientAction
     modeBtn mode labelText staticLabel mCompactLabel extraClass =
@@ -1142,7 +1258,7 @@ viewMetadataPanel msgs state ws readOnly =
 
     viewBacklinksSection :: UiMessages -> BacklinksState -> View () () ClientState ClientAction
     viewBacklinksSection m bl =
-        let toolsUi :: EditorToolsMessages
+        let toolsUi :: EditorToolsUiMessages
             toolsUi = m.editorToolsUi
 
             mData :: Maybe BacklinksData
@@ -1409,7 +1525,7 @@ viewLintDiagnosticsPanel msgs ws readOnly =
                 (zipWith viewDiagnosticRow [0 :: Int ..] ws.extRuntime.lintDiagnostics)
         ]
   where
-    eUi :: EditorToolsMessages
+    eUi :: EditorToolsUiMessages
     eUi = msgs.editorToolsUi
 
     isBusy :: Bool
@@ -1547,7 +1663,7 @@ viewEditorWorkspace msgs lbls state ws readOnly =
   where
     activeInspector :: Maybe InspectorTab
     activeInspector
-        | ws.revisionHistory.isHistoryOpen = Nothing
+        | ws.revisionHistory.isOpen = Nothing
         | otherwise                        = ws.inspectorTab
 
     inspectorDrawerSlot :: View () () ClientState ClientAction
@@ -1671,7 +1787,7 @@ viewEditorWorkspace msgs lbls state ws readOnly =
                                 && isNothing ws.activeSave
                                 && isNothing ws.mutatingDocumentId
                                 && isNothing ws.restoringRevisionDoc
-                                && not ws.revisionHistory.isHistoryOpen
+                                && not ws.revisionHistory.isOpen
                         taskToggleCfg :: TaskToggleConfig ClientAction
                         taskToggleCfg = TaskToggleConfig
                             { toggleTaskAriaLabel = \ isDone ->
@@ -1848,7 +1964,7 @@ viewOutlineTabContent msgs state ws
                     ]
             ]
   where
-    toolsUi :: EditorToolsMessages
+    toolsUi :: EditorToolsUiMessages
     toolsUi = msgs.editorToolsUi
 
     rawBody :: Text
@@ -1990,7 +2106,7 @@ viewEditorStatusBar msgs lbls state ws readOnly =
     stats :: EditorStats
     stats = activeEditorStatsOrEmpty state
 
-    statsUi :: WritingStatsMessages
+    statsUi :: WritingStatsUiMessages
     statsUi = msgs.writingStatsUi
 
     showInt :: Int -> Text
@@ -2076,12 +2192,12 @@ viewEditorStatusBar msgs lbls state ws readOnly =
 
     macroRecordingIndicator :: [View () () ClientState ClientAction]
     macroRecordingIndicator
-        | not ws.macroUiState.macroRecording = []
+        | not ws.macroUiState.recording = []
         | otherwise =
             let ui :: MacroUiMessages
                 ui = msgs.macroUi
                 stepTxt :: Text
-                stepTxt = formatRecStepsCount msgs ws.macroUiState.macroStepCount
+                stepTxt = formatRecStepsCount msgs ws.macroUiState.stepCount
             in  [ H.span_ [ HP.class_ "tt-macro-rec-indicator", HP.role_ "status" ]
                     [ H.span_ [ HP.class_ "tt-macro-rec-dot", HP.aria_ "hidden" "true" ] []
                     , H.strong_ [ HP.class_ "tt-macro-rec-label" ] [ text lbls.lblRecIndicatorLabel ]
@@ -2099,7 +2215,7 @@ viewEditorStatusBar msgs lbls state ws readOnly =
 
     macroReplayingIndicator :: [View () () ClientState ClientAction]
     macroReplayingIndicator
-        | isNothing ws.macroUiState.macroActiveReplayId = []
+        | isNothing ws.macroUiState.activeReplayId = []
         | otherwise =
             [ H.span_ [ HP.class_ "tt-macro-replaying-pill", HP.role_ "status" ]
                 [ H.strong_ [ HP.class_ "tt-macro-replaying-label" ] [ text lbls.lblReplayingIndicatorLabel ]
@@ -2236,7 +2352,7 @@ viewWritingStatsPopover msgs state ws
                 ]
             ]
   where
-    ui :: WritingStatsMessages
+    ui :: WritingStatsUiMessages
     ui = msgs.writingStatsUi
 
     stats :: EditorStats

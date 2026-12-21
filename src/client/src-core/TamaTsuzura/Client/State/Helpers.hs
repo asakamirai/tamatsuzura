@@ -72,7 +72,6 @@ module TamaTsuzura.Client.State.Helpers
     , toggleSearchWholeWord
     , toggleSearchRegexMode
     , setSearchStatus
-    , normalizeViewMode
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
     , buildDocLinkCandidatesForState
@@ -204,7 +203,6 @@ import TamaTsuzura.Client.State.DocHelpers
     , mergeDraftAfterSave
     , mergeLoadedDocViewModes
     , mkCleanActiveEditor
-    , normalizeViewMode
     , overlayPendingSaveOnDocument
     , parseDisplayNameInput
     , parseFolderInput

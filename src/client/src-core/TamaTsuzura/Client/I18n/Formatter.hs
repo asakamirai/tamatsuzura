@@ -81,9 +81,9 @@ import           TamaTsuzura.Client.I18n.Documents
     , TemplateUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , MacroUiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.En         (enMessages)
 import           TamaTsuzura.Client.I18n.Ja         (jaMessages)
@@ -122,7 +122,7 @@ data LocaleFormatter = LocaleFormatter
       -- ^ 公開共有パスコード設定・解除同時指定エラーの補足説明
     , fmtMacroStep                   :: !(MacroStep -> Text)
       -- ^ キーボードマクロ 1 ステップの可読ラベル整形
-    , fmtApiErrorReason              :: !(UiMessages -> ApiErrorReason -> Text)
+    , fmtApiErrorReason              :: !(ApiErrorReason -> Text)
       -- ^ 機械判読可能な詳細エラー理由 ('ApiErrorReason') の整形
     , fmtExportSiteWarning           :: !(ExportSiteWarningKind -> Text)
       -- ^ 外部投稿サイト向け形式変換互換警告の整形
@@ -271,12 +271,12 @@ enLocaleFormatter = LocaleFormatter
     , fmtOtherSessionsRevokedNotice = formatOtherSessionsRevokedNoticeEn
     }
 
-formatApiErrorReasonJa :: UiMessages -> ApiErrorReason -> Text
-formatApiErrorReasonJa msgs reason = case reason of
+formatApiErrorReasonJa :: ApiErrorReason -> Text
+formatApiErrorReasonJa reason = case reason of
     ReasonRevisionConflict ->
-        msgs.errConflictMessage
+        jaMessages.errConflictMessage
     ReasonUpdatedAtConflict ->
-        msgs.errConflictMessage
+        jaMessages.errConflictMessage
     ReasonDocumentInTrash ->
         "ゴミ箱にある文書は変更できません。先にゴミ箱から復元してください。"
     ReasonDocumentNotTrashed ->
@@ -286,13 +286,13 @@ formatApiErrorReasonJa msgs reason = case reason of
     ReasonPreferencesVersionConflict ->
         "別端末で設定が更新されました。最新設定を再読込してから再度お試しください。"
     ReasonUsernameAlreadyExists ->
-        msgs.errUsernameAlreadyExists
+        jaMessages.errUsernameAlreadyExists
     ReasonUserIdAlreadyExists ->
         "同じユーザー ID のアカウントがすでに存在します。"
     ReasonCannotRevokeCurrentSession ->
         "現在ログイン中のセッションは個別解除できません。ログアウトを使用してください。"
     ReasonPayloadTooLarge ->
-        msgs.errPayloadTooLarge
+        jaMessages.errPayloadTooLarge
     ReasonQuotaDocumentsExceeded ->
         "文書数の上限に達しました。不要な文書を削除し、ゴミ箱を空にしてから再度お試しください。"
     ReasonQuotaRevisionsExceeded ->
@@ -310,18 +310,18 @@ formatApiErrorReasonJa msgs reason = case reason of
     ReasonOriginMismatch ->
         "送信元オリジンの検証により操作が拒否されました。画面を再読込して再度お試しください。"
     ReasonRegistrationClosed ->
-        msgs.errRegistrationDisabled
+        jaMessages.errRegistrationDisabled
     ReasonNotAcceptable ->
         "要求されたレスポンス形式には対応していません。"
     ReasonUnsupportedMediaType ->
         "送信されたデータ形式はサーバでサポートされていません。"
 
-formatApiErrorReasonEn :: UiMessages -> ApiErrorReason -> Text
-formatApiErrorReasonEn msgs reason = case reason of
+formatApiErrorReasonEn :: ApiErrorReason -> Text
+formatApiErrorReasonEn reason = case reason of
     ReasonRevisionConflict ->
-        msgs.errConflictMessage
+        enMessages.errConflictMessage
     ReasonUpdatedAtConflict ->
-        msgs.errConflictMessage
+        enMessages.errConflictMessage
     ReasonDocumentInTrash ->
         "This document is in the trash. Restore it before making changes."
     ReasonDocumentNotTrashed ->
@@ -331,13 +331,13 @@ formatApiErrorReasonEn msgs reason = case reason of
     ReasonPreferencesVersionConflict ->
         "Settings were updated on another device. Reload and try again."
     ReasonUsernameAlreadyExists ->
-        msgs.errUsernameAlreadyExists
+        enMessages.errUsernameAlreadyExists
     ReasonUserIdAlreadyExists ->
         "An account with the same user ID already exists."
     ReasonCannotRevokeCurrentSession ->
         "You cannot revoke the current session here. Use Logout instead."
     ReasonPayloadTooLarge ->
-        msgs.errPayloadTooLarge
+        enMessages.errPayloadTooLarge
     ReasonQuotaDocumentsExceeded ->
         "Document count quota exceeded. Delete unused documents and empty the trash to free space."
     ReasonQuotaRevisionsExceeded ->
@@ -355,7 +355,7 @@ formatApiErrorReasonEn msgs reason = case reason of
     ReasonOriginMismatch ->
         "Request origin was rejected by server security policy. Reload the page and try again."
     ReasonRegistrationClosed ->
-        msgs.errRegistrationDisabled
+        enMessages.errRegistrationDisabled
     ReasonNotAcceptable ->
         "Server could not produce a response in the requested format."
     ReasonUnsupportedMediaType ->
@@ -533,7 +533,7 @@ formatGoToLineConfirmEn targetLine mClampedTo =
 
 formatManuscriptPagesJa :: Text -> Int -> Text
 formatManuscriptPagesJa pagesTxt lineCount =
-    let sUi :: WritingStatsMessages
+    let sUi :: WritingStatsUiMessages
         sUi = jaMessages.writingStatsUi
     in  pagesTxt <> sUi.statsManuscriptPageUnit <> sUi.statsManuscriptLinesPrefix <> Txt.pack (show lineCount) <> sUi.statsManuscriptLinesSuffix
 
@@ -793,7 +793,7 @@ formatValidationError msgs err = case err of
 
 -- | 機械判読可能な詳細エラー理由 ('ApiErrorReason') をロケールに応じたユーザー向けメッセージへ整形する (M77 RF-API-02)。
 formatApiErrorReason :: UiMessages -> ApiErrorReason -> Text
-formatApiErrorReason msgs = (localeFormatterFor msgs).fmtApiErrorReason msgs
+formatApiErrorReason msgs = (localeFormatterFor msgs).fmtApiErrorReason
 
 -- | 'ApiClientError' をユーザー向けの分かりやすい表示文言へ整形する。
 formatApiClientError :: UiMessages -> ApiClientError -> Text

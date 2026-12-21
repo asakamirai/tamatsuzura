@@ -52,7 +52,7 @@ import           TamaTsuzura.Client.App
     , PendingNavigation(..)
     , PrefsSyncStatus(..)
     , SettingsTab(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , MacroUiState(..)
     , applyDocumentCreated
     , applyDocumentLoaded
@@ -209,7 +209,7 @@ import           TamaTsuzura.Client.OfflineSync
     , encodeTabSyncEventJson
     , enqueuePendingSave
     , extractSyncedDisplaySettings
-    , filterCachedDocuments
+    , filterCachedDocumentsByFilter
     , isLocalDocumentId
     , isPermanentSyncError
     , mergeLoadedPendingSaves
@@ -269,7 +269,9 @@ import           TamaTsuzura.Common.Api
     , mkApiError
     , CreateDocumentRequest(..)
     , DocumentListResponse(..)
+    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , UpdateDocumentRequest(..)
     , emptyFolderListResponse
     , emptyTagListResponse
@@ -337,6 +339,7 @@ import           Test.QuickCheck
     )
 import           TestHelpers
     ( encodeStrict
+    , mkOfflineTestFilter
     , setDisplayDevice
     , ActiveEditor(..)
     , ActiveMenu(..)
@@ -1013,11 +1016,11 @@ spec = do
                     [ CachedDocument aliceId docAFull sampleLaterUtcTime
                     , CachedDocument bobId docB sampleUtcTime
                     ]
-            map (.id) (filterCachedDocuments aliceId StatusActive "検索対象" (Just tagImp) (Just workFp) True cachedItems)
+            map (.id) (filterCachedDocumentsByFilter aliceId (mkOfflineTestFilter StatusActive "検索対象" (Just tagImp) (FolderFilterPath workFp True) SortUpdatedDesc) cachedItems)
                 `shouldBe` [docA.id]
-            filterCachedDocuments aliceId StatusActive "" Nothing (Just workFp) False cachedItems
+            filterCachedDocumentsByFilter aliceId (mkOfflineTestFilter StatusActive "" Nothing (FolderFilterPath workFp False) SortUpdatedDesc) cachedItems
                 `shouldBe` []
-            map (.id) (filterCachedDocuments bobId StatusActive "" Nothing Nothing True cachedItems)
+            map (.id) (filterCachedDocumentsByFilter bobId (mkOfflineTestFilter StatusActive "" Nothing FolderFilterAll SortUpdatedDesc) cachedItems)
                 `shouldBe` [docB.id]
 
         it "queues saves while offline, serves cached docs offline, and auto-syncs on reconnect" $ do
@@ -3916,7 +3919,7 @@ spec = do
             -- 1) Macro export writes JSON spec and displays notice
             (stAfterMacroExp, _) <- runActionQueue env [MacroAct ExportMacrosJson] stAuth
             wsAfterMacroExp <- expectWorkspace stAfterMacroExp
-            wsAfterMacroExp.macroUiState.macroManagerError `shouldBe` Nothing
+            wsAfterMacroExp.macroUiState.managerError `shouldBe` Nothing
             statusNoticeMessage stAfterMacroExp `shouldBe` Just jaMessages.prefsSyncUi.noticeMacrosExported
             macroExports <- readIORef exportsRef
             length macroExports `shouldBe` 1
@@ -3937,13 +3940,13 @@ spec = do
             writeIORef savedPrefsRef []
             let stRecording :: ClientState
                 stRecording = withWs
-                    (\ ws -> ws { macroUiState = ws.macroUiState { macroRecording = True, macroStepCount = 2 } })
+                    (\ ws -> ws { macroUiState = ws.macroUiState { recording = True, stepCount = 2 } })
                     stAfterMacroExp
             wsRecording <- expectWorkspace stRecording
             (stAfterMacroImp, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stRecording
             wsAfterMacroImp <- expectWorkspace stAfterMacroImp
-            wsAfterMacroImp.macroUiState.macroRecording `shouldBe` False
-            wsAfterMacroImp.macroUiState.macroManagerError `shouldBe` Nothing
+            wsAfterMacroImp.macroUiState.recording `shouldBe` False
+            wsAfterMacroImp.macroUiState.managerError `shouldBe` Nothing
             map (.slotId) wsAfterMacroImp.macroStore.slots `shouldBe` [MacroSlotId "slot-1", MacroSlotId "slot-2"]
             wsAfterMacroImp.prefsSync.userPrefsMutationSeq `shouldSatisfy` (> wsRecording.prefsSync.userPrefsMutationSeq)
             cmdsAfterMacroImp <- readIORef cmdRef
@@ -3953,18 +3956,18 @@ spec = do
             putsAfterMacroImp <- filter (\ r -> r.method == MethodPut && r.url == "/api/me/preferences") <$> readIORef reqRef
             length putsAfterMacroImp `shouldBe` 1
 
-            -- 3) Invalid macro import sets macroManagerError without mutating macroStore;
+            -- 3) Invalid macro import sets managerError without mutating macroStore;
             --    JS 256 KiB ImportFileTooLarge maps cleanly; 32-slot full store surfaces errSlotLimitReached
             writeIORef pickResultRef (FilePickSelected (ImportedFile "bad.json" "{invalid"))
             (stBadMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stAfterMacroImp
             wsBadMacro <- expectWorkspace stBadMacro
-            wsBadMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferInvalidJson
+            wsBadMacro.macroUiState.managerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferInvalidJson
             wsBadMacro.macroStore `shouldBe` wsAfterMacroImp.macroStore
 
             writeIORef pickResultRef (FilePickError (ImportFileTooLarge 300000 maxPrefsTransferFileBytes))
             (stTooBigMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stAfterMacroImp
             wsTooBigMacro <- expectWorkspace stTooBigMacro
-            wsTooBigMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferFileTooLarge
+            wsTooBigMacro.macroUiState.managerError `shouldBe` Just jaMessages.prefsSyncUi.errTransferFileTooLarge
 
             let stFullMacros :: ClientState
                 stFullMacros = withWs
@@ -3985,7 +3988,7 @@ spec = do
             writeIORef pickResultRef (FilePickSelected (ImportedFile "macros.json" macroFileJson))
             (stLimitMacro, _) <- runActionQueue env [MacroAct RequestImportMacrosJson] stFullMacros
             wsLimitMacro <- expectWorkspace stLimitMacro
-            wsLimitMacro.macroUiState.macroManagerError `shouldBe` Just jaMessages.macroUi.errSlotLimitReached
+            wsLimitMacro.macroUiState.managerError `shouldBe` Just jaMessages.macroUi.errSlotLimitReached
             wsLimitMacro.macroStore `shouldBe` wsFullMacros.macroStore
 
             -- Stale authSessionSeq, closed modal, and active replay ignore MacrosJsonFilePicked
@@ -4005,10 +4008,10 @@ spec = do
                 stClosedMacroModal
             wsClosedMacroRes <- expectWorkspace stClosedMacroRes
             wsClosedMacroRes.macroStore `shouldBe` wsClosedMacroModal.macroStore
-            wsClosedMacroRes.macroUiState.macroManagerError `shouldBe` Nothing
+            wsClosedMacroRes.macroUiState.managerError `shouldBe` Nothing
 
             let stReplayingMacro :: ClientState
-                stReplayingMacro = withWs (\ ws -> ws { macroUiState = ws.macroUiState { macroActiveReplayId = Just 7 } }) stAuth
+                stReplayingMacro = withWs (\ ws -> ws { macroUiState = ws.macroUiState { activeReplayId = Just 7 } }) stAuth
             wsReplayingMacro <- expectWorkspace stReplayingMacro
             (stReplayRes, _) <- runActionQueue env
                 [MacroAct (MacrosJsonFilePicked (mkSessionSeq 1) (FilePickSelected (ImportedFile "macros.json" macroFileJson)))]
@@ -5002,9 +5005,9 @@ spec = do
                 stWithDoc = withEditorDoc doc authBase
 
             -- 1. Share modal reads origin via ClientEnv.readLocationOrigin
-            (stShare, _) <- runActionQueue diEnv [ShareAct ShareActOpenModal] stWithDoc
+            (stShare, _) <- runActionQueue diEnv [ShareAct ShareOpenModal] stWithDoc
             wsShare <- expectWorkspace stShare
-            wsShare.shareModal.shareOriginUrl `shouldBe` "https://notes.example.test"
+            wsShare.shareModal.originUrl `shouldBe` "https://notes.example.test"
 
             -- 2. Merge conflict jump scrolls via ClientEnv.scrollElementIntoViewById
             let mergeOut :: MergeOutcome

@@ -37,24 +37,14 @@ module TamaTsuzura.Client.Markdown
     , inlinesPlainText
     , normalizeAnchorHref
     , pretokenizeCodeBlocks
-    , renderMarkdownBlocks
-    , renderMarkdownBlocksWithCodeCopy
-    , renderLocatedMarkdownBlocks
-    , renderLocatedMarkdownBlocksWithCodeCopy
-    , renderLocatedMarkdownBlocksWithOptions
-    , renderLocatedMarkdownBlocksWithSearch
     , renderLocatedMarkdownBlocksWithFullOptions
-    , renderMarkdownView
       -- * スタンドアロン HTML / 小説サイト向け AST シリアライザ
     , HtmlBoutenStyle(..)
     , HtmlWritingDirection(..)
     , splitTateChuYoko
     , escapeHtmlText
-    , renderStandaloneHtmlDocument
-    , renderStandaloneHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
     , renderHtmlBodyFragmentWithOptions
-    , renderPlainTextAsHtmlDocument
     , renderPlainTextAsHtmlDocumentWithLayout
     , renderPlainTextAsHtmlBodyFragmentWithOptions
     , renderBlocksAsNovelPlainText
@@ -104,10 +94,7 @@ import TamaTsuzura.Client.Markdown.Render.Html
     ( escapeHtmlText
     , renderHtmlBodyFragmentWithOptions
     , renderPlainTextAsHtmlBodyFragmentWithOptions
-    , renderPlainTextAsHtmlDocument
     , renderPlainTextAsHtmlDocumentWithLayout
-    , renderStandaloneHtmlDocument
-    , renderStandaloneHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
     )
 import TamaTsuzura.Client.Markdown.Render.Miso
@@ -115,14 +102,7 @@ import TamaTsuzura.Client.Markdown.Render.Miso
     , firstPreviewMatchForLine
     , maxPreviewSearchMatches
     , pretokenizeCodeBlocks
-    , renderLocatedMarkdownBlocks
-    , renderLocatedMarkdownBlocksWithCodeCopy
     , renderLocatedMarkdownBlocksWithFullOptions
-    , renderLocatedMarkdownBlocksWithOptions
-    , renderLocatedMarkdownBlocksWithSearch
-    , renderMarkdownBlocks
-    , renderMarkdownBlocksWithCodeCopy
-    , renderMarkdownView
     )
 import TamaTsuzura.Client.Markdown.Render.Novel
     ( renderBlocksAsNovelPlainText

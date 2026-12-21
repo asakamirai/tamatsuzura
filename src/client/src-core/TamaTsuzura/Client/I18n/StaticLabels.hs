@@ -27,9 +27,9 @@ import           TamaTsuzura.Client.I18n.Documents
     , TemplateUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , MacroUiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.En         (enMessages)
 import           TamaTsuzura.Client.I18n.Ja         (jaMessages)

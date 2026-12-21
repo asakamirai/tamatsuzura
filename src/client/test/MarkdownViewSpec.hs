@@ -194,7 +194,7 @@ import           TamaTsuzura.Client.FileTransfer
     )
 import           TamaTsuzura.Client.FolderTree        (FolderSelection(..))
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
     , formatDocumentFormat
@@ -229,8 +229,8 @@ import           TamaTsuzura.Client.OfflineSync
     , defaultUserExtensionPrefs
     , encodeDisplaySettingsJson
     , encodeUserExtensionPrefsJson
-    , filterCachedDocuments
-    , filterCachedSummariesSorted
+    , filterCachedDocumentsByFilter
+    , filterCachedSummariesByFilter
     , noopOfflineStore
     , toCachedDocumentSummary
     )
@@ -261,13 +261,8 @@ import           TamaTsuzura.Client.Markdown
     , parsePlainTextLocated
     , pretokenizeCodeBlocks
     , renderLocatedMarkdownBlocksWithFullOptions
-    , renderLocatedMarkdownBlocksWithOptions
     , renderBlocksAsNovelPlainText
-    , renderMarkdownBlocksWithCodeCopy
-    , renderMarkdownView
     , renderPlainTextAsHtmlDocumentWithLayout
-    , renderStandaloneHtmlDocument
-    , renderStandaloneHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
     , splitTateChuYoko
     , toggleTaskListAtLine
@@ -301,6 +296,7 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , healthOk
     , mkDocumentListResponse
     , mkListCursor
@@ -364,7 +360,10 @@ import           Test.Hspec
 import           Test.QuickCheck                      (elements, forAll, listOf, property)
 import           TestHelpers
     ( encodeStrict
+    , mkOfflineTestFilter
+    , renderMarkdownView
     , setDisplayDevice
+    , setRevisionHistoryOpen
     , ActiveEditor(..)
     , ConfirmDialog(..)
     , ActiveModal(..)
@@ -496,7 +495,8 @@ spec = do
             case parseMarkdown "| L | C | R |\n| :--- | :---: | ---: |\n| 1 | 2 | 3 |" of
                 [MdTable [AlignLeft, AlignCenter, AlignRight] _ _] -> pure ()
                 other -> expectationFailure ("Unexpected table AST: " <> show other)
-            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し1\">見出し1</h1>"
+            renderedHtml `shouldSatisfy` Txt.isInfixOf "<h1 id=\"tt-md-h-見出し1\""
+            renderedHtml `shouldSatisfy` Txt.isInfixOf ">見出し1</h1>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<strong>太字</strong>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<em>斜体</em>"
             renderedHtml `shouldSatisfy` Txt.isInfixOf "<del>取消</del>"
@@ -943,7 +943,7 @@ spec = do
                 previewState :: ClientState
                 previewState = withWs (\ ws -> ws { editorViewMode = ModePreview }) s2
                 historyOpenState :: ClientState
-                historyOpenState = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = True } }) s2
+                historyOpenState = withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) s2
             mapM_
                 ( \ blockedSt -> do
                     writeIORef cmdRef []
@@ -1476,7 +1476,7 @@ spec = do
                 previewBottomHtml = renderHtml (withWs (\ ws -> ws { editorViewMode = ModePreview }) bottomRightSt)
                 historyBottomHtml :: Text
                 historyBottomHtml = renderHtml $ withWs (\ ws -> ws
-                    { revisionHistory = emptyRevisionHistoryState { isHistoryOpen = True }
+                    { revisionHistory = setRevisionHistoryOpen True emptyRevisionHistoryState
                     }) bottomRightSt
             mapM_
                 (\ html -> do
@@ -2597,14 +2597,15 @@ spec = do
                 copyHtml = TxtEnc.decodeUtf8Lenient
                     ( LazyBS.toStrict
                         ( toHtmlWith () () ()
-                            ( renderMarkdownBlocksWithCodeCopy
-                                ( Just CodeBlockCopyConfig
-                                    { copyLabel     = jaMessages.actionCopyCode
-                                    , copyAriaLabel = jaMessages.actionCopyCodeAria
-                                    , onCopy        = EditorAct . CopyPreviewCode
+                            ( renderLocatedMarkdownBlocksWithFullOptions
+                                defaultMarkdownPreviewOptions
+                                    { mpoCodeCopy = Just CodeBlockCopyConfig
+                                        { copyLabel     = jaMessages.actionCopyCode
+                                        , copyAriaLabel = jaMessages.actionCopyCodeAria
+                                        , onCopy        = EditorAct . CopyPreviewCode
+                                        }
                                     }
-                                )
-                                (parseMarkdown srcMd)
+                                (parseMarkdownLocated srcMd)
                             )
                         )
                     )
@@ -2616,7 +2617,7 @@ spec = do
             copyHtml `shouldSatisfy` Txt.isInfixOf "tt-md-code-header-nolang"
 
             let standalone :: Text
-                standalone = renderStandaloneHtmlDocument "Test" HtmlBoutenCss (parseMarkdown srcMd)
+                standalone = renderStandaloneHtmlDocumentWithOptions "Test" HtmlBoutenCss HtmlWritingHorizontal False (parseMarkdown srcMd)
             standalone `shouldSatisfy` Txt.isInfixOf "href=\"#tt-md-h-my-heading\""
             standalone `shouldSatisfy` Txt.isInfixOf "@media print"
             standalone `shouldSatisfy` Txt.isInfixOf "blockquote { color: #1f2937;"
@@ -2721,7 +2722,7 @@ spec = do
                 bigPreviewHtml = renderStateHtml previewSt
             bigPreviewHtml `shouldSatisfy` Txt.isInfixOf "data-preview-expand-all=\"true\""
 
-        it "matches folder and tag metadata in filterCachedDocumentsSorted and filterCachedSummariesSorted" $ do
+        it "matches folder and tag metadata in filterCachedDocumentsByFilter and filterCachedSummariesByFilter" $ do
             uid <- mkSampleUserId "user-offline-search"
             fp <- expectRight (mkFolderPath "Novel/Arc-One")
             tagJp <- expectRight (mkTag "設定資料")
@@ -2740,17 +2741,17 @@ spec = do
                 cached = CachedDocument uid docMeta sampleUtcTime
                 cachedSummary :: CachedDocumentSummary
                 cachedSummary = toCachedDocumentSummary cached
-            map (.id) (filterCachedDocuments uid StatusActive "arc-one" Nothing Nothing True [cached])
+            map (.id) (filterCachedDocumentsByFilter uid (mkOfflineTestFilter StatusActive "arc-one" Nothing FolderFilterAll SortUpdatedDesc) [cached])
                 `shouldBe` [docMeta.id]
-            map (.id) (filterCachedDocuments uid StatusActive "drafttag" Nothing Nothing True [cached])
+            map (.id) (filterCachedDocumentsByFilter uid (mkOfflineTestFilter StatusActive "drafttag" Nothing FolderFilterAll SortUpdatedDesc) [cached])
                 `shouldBe` [docMeta.id]
-            map (.id) (filterCachedDocuments uid StatusActive "設定資料" Nothing Nothing True [cached])
+            map (.id) (filterCachedDocumentsByFilter uid (mkOfflineTestFilter StatusActive "設定資料" Nothing FolderFilterAll SortUpdatedDesc) [cached])
                 `shouldBe` [docMeta.id]
-            map (.id) (filterCachedSummariesSorted uid StatusActive "arc-one" Nothing Nothing True SortUpdatedDesc [cachedSummary])
+            map (.id) (filterCachedSummariesByFilter uid (mkOfflineTestFilter StatusActive "arc-one" Nothing FolderFilterAll SortUpdatedDesc) [cachedSummary])
                 `shouldBe` [docMeta.id]
-            map (.id) (filterCachedSummariesSorted uid StatusActive "設定資料" Nothing Nothing True SortUpdatedDesc [cachedSummary])
+            map (.id) (filterCachedSummariesByFilter uid (mkOfflineTestFilter StatusActive "設定資料" Nothing FolderFilterAll SortUpdatedDesc) [cachedSummary])
                 `shouldBe` [docMeta.id]
-            filterCachedSummariesSorted uid StatusActive "nonexistent" Nothing Nothing True SortUpdatedDesc [cachedSummary]
+            filterCachedSummariesByFilter uid (mkOfflineTestFilter StatusActive "nonexistent" Nothing FolderFilterAll SortUpdatedDesc) [cachedSummary]
                 `shouldBe` []
 
 
@@ -2840,10 +2841,10 @@ spec = do
                 located = parseMarkdownLocated md
                 horizHtml :: Text
                 horizHtml = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing False located)))
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions located)))
                 vertHtml :: Text
                 vertHtml = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing True located)))
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions { mpoUseTcy = True } located)))
 
             horizHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-preview-vertical"
             horizHtml `shouldNotSatisfy` Txt.isInfixOf "tt-md-tcy"
@@ -2863,9 +2864,9 @@ spec = do
             let md :: Text
                 md = "# 第一章\n\n｜銀河《ぎんが》の12隻が《《発進》》!!\n\n| 列A | 列B |\n| --- | --- |\n| 12 | OK |\n\n```hs\nx = 99\n```"
                 vertMdHtml :: Text
-                vertMdHtml = renderStandaloneHtmlDocumentWithLayout "銀河紀行" HtmlBoutenCss HtmlWritingVertical (parseMarkdown md)
+                vertMdHtml = renderStandaloneHtmlDocumentWithOptions "銀河紀行" HtmlBoutenCss HtmlWritingVertical False (parseMarkdown md)
                 horizMdHtml :: Text
-                horizMdHtml = renderStandaloneHtmlDocumentWithLayout "銀河紀行" HtmlBoutenCss HtmlWritingHorizontal (parseMarkdown md)
+                horizMdHtml = renderStandaloneHtmlDocumentWithOptions "銀河紀行" HtmlBoutenCss HtmlWritingHorizontal False (parseMarkdown md)
                 vertPlainHtml :: Text
                 vertPlainHtml = renderPlainTextAsHtmlDocumentWithLayout "覚え書き" HtmlBoutenCss HtmlWritingVertical "12月24日のメモ!?"
 
@@ -2910,7 +2911,7 @@ spec = do
 
             -- XSS escaping around TCY tokens in vertical standalone HTML (Markdown & PlainText)
             let xssVertMd :: Text
-                xssVertMd = renderStandaloneHtmlDocumentWithLayout "<script>12</script>" HtmlBoutenCss HtmlWritingVertical (parseMarkdown "<script>12</script> & 34")
+                xssVertMd = renderStandaloneHtmlDocumentWithOptions "<script>12</script>" HtmlBoutenCss HtmlWritingVertical False (parseMarkdown "<script>12</script> & 34")
                 xssVertPlain :: Text
                 xssVertPlain = renderPlainTextAsHtmlDocumentWithLayout "XSS" HtmlBoutenCss HtmlWritingVertical "<script>12</script> & 34"
             xssVertMd `shouldNotSatisfy` Txt.isInfixOf "<script>12"
@@ -2921,9 +2922,9 @@ spec = do
 
             -- Bouten styles (RubyDots / Strip) & FormatPlainText vertical HTML via FileTransfer.buildConvertedExportSpec
             let dotsVert :: Text
-                dotsVert = renderStandaloneHtmlDocumentWithLayout "傍点" HtmlBoutenRubyDots HtmlWritingVertical (parseMarkdown "《《重要12》》")
+                dotsVert = renderStandaloneHtmlDocumentWithOptions "傍点" HtmlBoutenRubyDots HtmlWritingVertical False (parseMarkdown "《《重要12》》")
                 stripVert :: Text
-                stripVert = renderStandaloneHtmlDocumentWithLayout "傍点除去" HtmlBoutenStrip HtmlWritingVertical (parseMarkdown "《《重要12》》")
+                stripVert = renderStandaloneHtmlDocumentWithOptions "傍点除去" HtmlBoutenStrip HtmlWritingVertical False (parseMarkdown "《《重要12》》")
             dotsVert `shouldSatisfy` Txt.isInfixOf "<rt>・</rt>"
             dotsVert `shouldNotSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">"
             stripVert `shouldSatisfy` Txt.isInfixOf "重要<span class=\"tt-md-tcy\">12</span>"
@@ -3108,12 +3109,16 @@ spec = do
                 Txt.isInfixOf "<li>通常項目</li>"
             -- Ordered task items also receive state classes and attributes
             previewHtml `shouldSatisfy`
-                Txt.isInfixOf ("<ol class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">番号付き完了タスク</span></li>")
+                Txt.isInfixOf "<ol class=\"tt-md-list\""
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">番号付き完了タスク</span></li>")
             previewHtml `shouldSatisfy`
                 Txt.isInfixOf ("<li class=\"tt-md-task-item tt-md-task-item-unchecked\">" <> uncheckedInputTag <> "<span class=\"tt-md-task-text\">番号付き未完了タスク</span></li></ol>")
             -- Quoted tasks also carry state classes
             previewHtml `shouldSatisfy`
-                Txt.isInfixOf ("<blockquote class=\"tt-md-quote\"><ul class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">引用内完了</span></li>")
+                Txt.isInfixOf "<blockquote class=\"tt-md-quote\""
+            previewHtml `shouldSatisfy`
+                Txt.isInfixOf ("<ul class=\"tt-md-list\"><li class=\"tt-md-task-item tt-md-task-item-checked\">" <> checkedInputTag <> "<span class=\"tt-md-task-text\">引用内完了</span></li>")
             previewHtml `shouldSatisfy`
                 Txt.isInfixOf (uncheckedInputTag <> "<span class=\"tt-md-task-text\">引用内未完了</span>")
             -- Vertical Miso preview with tate-chu-yoko preserves task wrapper and TCY inside .tt-md-task-text
@@ -3121,7 +3126,7 @@ spec = do
                 verticalPreviewHtml = TxtEnc.decodeUtf8Lenient
                     ( LazyBS.toStrict
                         ( toHtmlWith () () ()
-                            (renderLocatedMarkdownBlocksWithOptions Nothing True (parseMarkdownLocated "- [x] 12章の校正\n- [ ] 34頁の確認"))
+                            (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions { mpoUseTcy = True } (parseMarkdownLocated "- [x] 12章の校正\n- [ ] 34頁の確認"))
                         )
                     )
             verticalPreviewHtml `shouldSatisfy`
@@ -3147,9 +3152,9 @@ spec = do
                 blocks :: [MarkdownBlock]
                 blocks = parseMarkdown taskMd
                 horizHtml :: Text
-                horizHtml = renderStandaloneHtmlDocumentWithLayout "タスク確認" HtmlBoutenCss HtmlWritingHorizontal blocks
+                horizHtml = renderStandaloneHtmlDocumentWithOptions "タスク確認" HtmlBoutenCss HtmlWritingHorizontal False blocks
                 vertHtml :: Text
-                vertHtml = renderStandaloneHtmlDocumentWithLayout "縦タスク確認" HtmlBoutenCss HtmlWritingVertical blocks
+                vertHtml = renderStandaloneHtmlDocumentWithOptions "縦タスク確認" HtmlBoutenCss HtmlWritingVertical False blocks
             -- Markup structure and CSS in both horizontal and vertical exports
             horizHtml `shouldSatisfy`
                 Txt.isInfixOf "<li class=\"tt-md-task-item tt-md-task-item-checked\"><input type=\"checkbox\" class=\"tt-md-task-box tt-md-task-box-checked\" checked disabled><span class=\"tt-md-task-text\">親タスク完了 <code>code</code></span><p>親タスク2段落目</p>"
@@ -3584,7 +3589,7 @@ spec = do
                     ]
                 htmlOut :: Text
                 htmlOut = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithOptions Nothing True (parseMarkdownLocated md))))
+                    (LazyBS.toStrict (toHtmlWith () () () (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions { mpoUseTcy = True } (parseMarkdownLocated md))))
             htmlOut `shouldSatisfy` Txt.isInfixOf "<p data-source-line=\"1\" data-source-line-end=\"1\" >通常の地の文段落です。</p>"
             htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"3\" data-source-line-end=\"3\" >「会話文は字下げしない」</p>"
             htmlOut `shouldSatisfy` Txt.isInfixOf "<p class=\"tt-md-p-noindent\" data-source-line=\"5\" data-source-line-end=\"5\" >　すでに全角空白で字下げ済みの段落。</p>"
@@ -4319,20 +4324,20 @@ spec = do
                     }
                 pubView0 :: PublicShareViewState
                 pubView0 = (initialPublicShareViewState (mkReqSeq 1) WritingHorizontal tok32)
-                    { pubSharePhase = PublicShareReady pubDoc
+                    { phase = PublicShareReady pubDoc
                     }
                 stPub :: ClientState
                 stPub = syncPublicShareCache stBase
                     { session = SessionPublicShare pubView0 PriorBooting Nothing
                     }
-            case publicShareViewMaybe stPub >>= (.pubShareRenderCache) of
-                Nothing -> expectationFailure "Expected pubShareRenderCache to be populated"
+            case publicShareViewMaybe stPub >>= (.renderCache) of
+                Nothing -> expectationFailure "Expected PublicShareViewState.renderCache to be populated"
                 Just psCache -> do
                     map (.title) psCache.psrcHeadings `shouldBe` ["第一章"]
                     Map.size psCache.psrcCodeTokens `shouldBe` 2
-            (stPubVert, _) <- runActionQueue env [ShareAct ShareActPublicToggleWritingDirection] stPub
-            (publicShareViewMaybe stPubVert >>= (.pubShareRenderCache))
-                `shouldBe` (publicShareViewMaybe stPub >>= (.pubShareRenderCache))
+            (stPubVert, _) <- runActionQueue env [ShareAct SharePublicToggleWritingDirection] stPub
+            (publicShareViewMaybe stPubVert >>= (.renderCache))
+                `shouldBe` (publicShareViewMaybe stPub >>= (.renderCache))
 
             -- 6. Merge preview + Diff render cache (SaveDiff & MergePreview slots)
             let stDirty :: ClientState
@@ -4527,7 +4532,7 @@ spec = do
                 stHistory :: ClientState
                 stHistory = withWs (\ ws -> ws
                     { revisionHistory = ws.revisionHistory
-                        { isHistoryOpen  = True
+                        { isOpen         = True
                         , documentId     = Just docMd.id
                         , revisions      = [revSum2, revSum1]
                         , totalRevisions = 2
@@ -4658,7 +4663,7 @@ spec = do
                 stBusyAbout
             wsAfterBusyOps <- expectWorkspace stAfterBusyOps
             settingsModalTabMaybe stAfterBusyOps `shouldBe` Just SettingsTabAbout
-            wsAfterBusyOps.revisionHistory.isHistoryOpen `shouldBe` False
+            wsAfterBusyOps.revisionHistory.isOpen `shouldBe` False
             wsAfterBusyOps.zenModeActive `shouldBe` False
             isExportModalOpen stAfterBusyOps `shouldBe` False
             isCommandPaletteOpen stAfterBusyOps `shouldBe` False
@@ -4678,7 +4683,20 @@ spec = do
             wsAccReclick.accountSettings.sessionsFetchSeq `shouldBe` mkReqSeq 7
 
             let stAboutActive :: ClientState
-                stAboutActive = withDev (\ d -> d { versionInfo = d.versionInfo { fetchSeq = mkReqSeq 9 } }) $
+                stAboutActive = withDev
+                    (\ d -> d
+                        { versionInfo = VersionInfoModalState
+                            { clientBuildInfo        = d.versionInfo.clientBuildInfo
+                            , serverState            = d.versionInfo.serverState
+                            , swStatus               = d.versionInfo.swStatus
+                            , isCheckingSw           = d.versionInfo.isCheckingSw
+                            , swCheckOutcome         = d.versionInfo.swCheckOutcome
+                            , confirmingCacheRebuild = d.versionInfo.confirmingCacheRebuild
+                            , isRebuildingCache      = d.versionInfo.isRebuildingCache
+                            , cacheRebuildOutcome    = d.versionInfo.cacheRebuildOutcome
+                            , fetchSeq               = mkReqSeq 9
+                            }
+                        }) $
                     withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabAbout) }) stDocBase
             (stAboutReclick, _) <- runActionQueue env [DisplayAct (SwitchSettingsTab SettingsTabAbout)] stAboutActive
             stAboutReclick.device.versionInfo.fetchSeq `shouldBe` mkReqSeq 9

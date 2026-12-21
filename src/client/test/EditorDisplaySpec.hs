@@ -154,7 +154,7 @@ import           TamaTsuzura.Client.FolderTree        (FolderSelection(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , LocaleFormatter(..)
     , MacroUiMessages(..)
     , OrganizeUiMessages(..)
@@ -166,7 +166,7 @@ import           TamaTsuzura.Client.I18n
     , TemplateUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     , enStaticLabels
     , formatApiErrorReason
     , formatBackupEntryIssue
@@ -283,16 +283,16 @@ import           TamaTsuzura.Client.Markdown
     , LocatedMarkdownBlock(..)
     , MarkdownBlock(..)
     , MarkdownInline(..)
+    , MarkdownPreviewOptions(..)
     , OutlineHeading(..)
     , activeOutlineHeadingIndex
+    , defaultMarkdownPreviewOptions
     , extractOutlineHeadings
     , extractOutlineHeadingsFast
     , hasHeadingAnchorInBlocks
     , parseMarkdown
     , parseMarkdownLocated
-    , renderLocatedMarkdownBlocks
-    , renderLocatedMarkdownBlocksWithCodeCopy
-    , renderMarkdownView
+    , renderLocatedMarkdownBlocksWithFullOptions
     )
 import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..), PaletteMode(..))
 import           TamaTsuzura.Client.Shortcuts
@@ -393,7 +393,10 @@ import           Test.QuickCheck
     )
 import           TestHelpers
     ( encodeStrict
+    , renderMarkdownView
     , setDisplayDevice
+    , setRevisionHistoryOpen
+    , setSearchPanelOpen
     , ActiveEditor(..)
     , ActiveMenu(..)
     , ActiveModal(..)
@@ -689,8 +692,8 @@ spec = do
             shouldAutoFocusEditorOnOpen (mapActiveEditor (\ ed -> ed { selectedDoc = withDocDeletedAt (Just sampleUtcTime) shortBodyDoc }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { editorViewMode = ModePreview }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = True } }) baseState) `shouldBe` False
-            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { searchPanel = ws.searchPanel { isOpen = True } }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) baseState) `shouldBe` False
+            shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { searchPanel = setSearchPanelOpen True ws.searchPanel }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just ModalCommandPalette }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just ModalExport }) baseState) `shouldBe` False
             shouldAutoFocusEditorOnOpen (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabAccount) }) baseState) `shouldBe` False
@@ -1796,7 +1799,7 @@ spec = do
             readIORef cmdsRef `shouldReturn` []
 
             let stHistoryOpen :: ClientState
-                stHistoryOpen = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = True } }) stMdClosed
+                stHistoryOpen = withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) stMdClosed
                 stExtOpen :: ClientState
                 stExtOpen = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) stMdClosed
                 stNarrowList :: ClientState
@@ -2099,7 +2102,7 @@ spec = do
             let stPlain :: ClientState
                 stPlain = applyDocumentCreated jaMessages (Right plainDoc) authBase
                 stHistory :: ClientState
-                stHistory = withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = True } }) stMd
+                stHistory = withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) stMd
                 stExt :: ClientState
                 stExt = withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) stMd
                 stNarrowList :: ClientState
@@ -2338,7 +2341,7 @@ spec = do
             decodeEditorEventJson "{\"type\":\"splitRatioChanged\",\"ratio\":62}"
                 `shouldBe` Right (EvtSplitRatioChanged 62)
 
-            -- 2. renderLocatedMarkdownBlocks / renderLocatedMarkdownBlocksWithCodeCopy attach accurate source-line attrs
+            -- 2. renderLocatedMarkdownBlocksWithFullOptions attaches accurate source-line attrs with/without code copy
             let sampleDoc :: Text
                 sampleDoc = Txt.unlines
                     [ "# 見出し1"
@@ -2376,10 +2379,10 @@ spec = do
                     }
                 renderedNoCopy :: Text
                 renderedNoCopy = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocks locatedBlocks)))
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions locatedBlocks)))
                 renderedWithCopy :: Text
                 renderedWithCopy = TxtEnc.decodeUtf8Lenient
-                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocksWithCodeCopy (Just copyCfg) locatedBlocks)))
+                    (LazyBS.toStrict (toHtmlWith () () (initialClientState bundledExtensions) (renderLocatedMarkdownBlocksWithFullOptions defaultMarkdownPreviewOptions { mpoCodeCopy = Just copyCfg } locatedBlocks)))
 
             -- Heading (line 1..1), paragraph (3..4), code block (6..8), quote (10..11),
             -- unordered list with nested child (13..15), ordered list (17..18), table (20..22), thematic break (24..24)
@@ -2611,7 +2614,7 @@ spec = do
             readIORef savedVmRef `shouldReturn` []
 
             let stARestoredWithSearch :: ClientState
-                stARestoredWithSearch = withWs (\ ws -> ws { searchPanel = ws.searchPanel { isOpen = True } }) stARestored
+                stARestoredWithSearch = withWs (\ ws -> ws { searchPanel = setSearchPanelOpen True ws.searchPanel }) stARestored
             writeIORef cmdRef []
             (stBRestored, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id)] stARestoredWithSearch
             wsBRestored <- expectWorkspace stBRestored
@@ -2792,7 +2795,7 @@ spec = do
                         { docViewModesLoading = True
                         , activeEditor        = Just (mkCleanActiveEditor docA)
                         , editorViewMode      = ModeEdit
-                        , searchPanel         = emptySearchPanelState { isOpen = True }
+                        , searchPanel         = setSearchPanelOpen True emptySearchPanelState
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             writeIORef cmdRef []
@@ -3089,7 +3092,7 @@ spec = do
                     (\ ws -> ws
                         { activeEditor = Nothing
                         , docViewModes = Map.singleton docB.id ModePreview
-                        , searchPanel  = emptySearchPanelState { isOpen = True }
+                        , searchPanel  = setSearchPanelOpen True emptySearchPanelState
                         })
                     (mkAuthenticatedStateFor sessionAlice)
             writeIORef cmdRef []
@@ -3755,7 +3758,7 @@ spec = do
                     (\ ws -> ws
                         { activeEditor    = Just (mkCleanActiveEditor doc)
                         , revisionHistory = emptyRevisionHistoryState
-                            { isHistoryOpen    = True
+                            { isOpen           = True
                             , documentId       = Just doc.id
                             , revisions        = [toRevisionSummary revDetail]
                             , totalRevisions   = 1

@@ -141,7 +141,7 @@ import           TamaTsuzura.Client.FolderTree
     , toggleCollapsedFolder
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , OrganizeUiMessages(..)
     , TemplateUiMessages(..)
     , UiMessages(..)
@@ -397,7 +397,6 @@ import           TamaTsuzura.Client.State.Helpers
     , setDraftTags
     , setFilterStatus
     , setFilterIncludeSubfolders
-    , normalizeViewMode
     , syncPreviewSearchStatus
     , clearSelectedDocumentState
     , resolveWikiLinkTitleInState
@@ -730,10 +729,10 @@ handleToggleSavedSearchForm :: Effect () () ClientState ClientAction
 handleToggleSavedSearchForm =
     modifyWorkspaceM $ \ w ->
         let nextOpen :: Bool
-            nextOpen = not w.savedSearch.savedSearchFormOpen
+            nextOpen = not w.savedSearch.isFormOpen
         in  w
                 { savedSearch = w.savedSearch
-                    { savedSearchFormOpen  = nextOpen
+                    { isFormOpen           = nextOpen
                     , savedSearchNameInput = if nextOpen then w.savedSearch.savedSearchNameInput else ""
                     }
                 }
@@ -762,7 +761,7 @@ handleSaveCurrentSearch env = do
                         clippedName = Txt.take maxSavedSearchNameLength rawName
 
                         existingIds :: Set Text
-                        existingIds = Set.fromList (map (.ssId) ws.savedSearch.savedSearches)
+                        existingIds = Set.fromList (map (.id) ws.savedSearch.savedSearches)
 
                         draftEntry :: SavedSearch
                         draftEntry = filterStateToSavedSearch "" clippedName ws.filterState
@@ -771,12 +770,21 @@ handleSaveCurrentSearch env = do
                         newId = generateUniqueSavedSearchId existingIds draftEntry
 
                         savedEntry :: SavedSearch
-                        savedEntry = draftEntry { ssId = newId }
+                        savedEntry = SavedSearch
+                            { id           = newId
+                            , name         = draftEntry.name
+                            , query        = draftEntry.query
+                            , tagFilter    = draftEntry.tagFilter
+                            , folderFilter = draftEntry.folderFilter
+                            , format       = draftEntry.format
+                            , pinned       = draftEntry.pinned
+                            , sort         = draftEntry.sort
+                            }
                     modify $ setAutoDismissNotice oUi.noticeSavedSearchSaved . modifyWorkspace
                         (\ w -> w
                             { savedSearch = w.savedSearch
                                 { savedSearches        = w.savedSearch.savedSearches <> [savedEntry]
-                                , savedSearchFormOpen  = False
+                                , isFormOpen           = False
                                 , savedSearchNameInput = ""
                                 }
                             , prefsSync   = w.prefsSync { userPrefsMutationSeq = nextReqSeq w.prefsSync.userPrefsMutationSeq }
@@ -786,28 +794,28 @@ handleSaveCurrentSearch env = do
   where
     generateUniqueSavedSearchId :: Set Text -> SavedSearch -> Text
     generateUniqueSavedSearchId existing ss =
-        let (tagsTxt, tagModeTxt, untaggedFlag) = case ss.ssTagFilter of
+        let (tagsTxt, tagModeTxt, untaggedFlag) = case ss.tagFilter of
                 TagFilterAll       -> ("", toText TagModeAnd, "0")
                 TagFilterUntagged  -> ("", toText TagModeAnd, "1")
                 TagFilterTags ts m -> (Txt.intercalate "," (map toText (tagSetToList ts)), toText m, "0")
 
-            (folderTxt, unfolderedFlag) = case ss.ssFolderFilter of
+            (folderTxt, unfolderedFlag) = case ss.folderFilter of
                 FolderFilterAll       -> ("", "0")
                 FolderFilterRoot      -> ("", "1")
                 FolderFilterPath fp _ -> (toText fp, "0")
 
             seed :: Text
             seed = Txt.intercalate "|"
-                [ ss.ssName
-                , maybe "" toText ss.ssQuery
+                [ ss.name
+                , maybe "" toText ss.query
                 , tagsTxt
                 , tagModeTxt
                 , untaggedFlag
                 , folderTxt
                 , unfolderedFlag
-                , maybe "" toText ss.ssFormat
-                , if ss.ssPinned then "1" else "0"
-                , maybe "" toText ss.ssSort
+                , maybe "" toText ss.format
+                , if ss.pinned then "1" else "0"
+                , maybe "" toText ss.sort
                 ]
 
             fnvHash :: Word64
@@ -830,7 +838,7 @@ handleSaveCurrentSearch env = do
 handleApplySavedSearch :: ClientEnv -> Text -> Effect () () ClientState ClientAction
 handleApplySavedSearch env targetId = do
     st <- get
-    for_ (workspaceMaybe st >>= \ ws -> find (\ ss -> ss.ssId == targetId) ws.savedSearch.savedSearches) $ \ ss -> do
+    for_ (workspaceMaybe st >>= \ ws -> find (\ ss -> ss.id == targetId) ws.savedSearch.savedSearches) $ \ ss -> do
         modifyWorkspaceWithDeviceM $ \ d w ->
             ( d { lastError = Nothing }
             , w { filterState = applySavedSearchToFilterState ss w.filterState }
@@ -843,7 +851,7 @@ handleDeleteSavedSearch env targetId = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let nextSaved :: [SavedSearch]
-            nextSaved = filter (\ ss -> ss.ssId /= targetId) ws.savedSearch.savedSearches
+            nextSaved = filter (\ ss -> ss.id /= targetId) ws.savedSearch.savedSearches
         when (length nextSaved /= length ws.savedSearch.savedSearches) $ do
             modify $ setAutoDismissNotice env.messages.organizeUi.noticeSavedSearchDeleted . modifyWorkspace
                 (\ w -> w
@@ -1188,9 +1196,9 @@ handleRequestOpenSearchResult env docId = do
                     let mHitLine :: Maybe Int
                         mHitLine = fmap positiveIntValue (Map.lookup docId ws.savedSearch.listSearchMatches >>= (.firstHitLine))
                     in  Just PendingSearchJump
-                            { psjDocId      = docId
-                            , psjSearchTerm = searchTermRaw firstTerm
-                            , psjTargetLine = mHitLine
+                            { docId      = docId
+                            , searchTerm = searchTermRaw firstTerm
+                            , targetLine = mHitLine
                             }
         requestOpenDocumentWithJump env mJump docId
         stAfter <- get
@@ -1459,7 +1467,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
 
                                                                             nextHistory :: RevisionHistoryState
                                                                             nextHistory =
-                                                                                if w.revisionHistory.isHistoryOpen
+                                                                                if w.revisionHistory.isOpen
                                                                                     then w.revisionHistory
                                                                                     else resetRevisionHistory w.revisionHistory
                                                                         in  ( d
@@ -1474,8 +1482,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                                 , draftSyncState          = DraftSyncSaved sd.savedAt
                                                                                 , restoredDraftDocId      = Just doc.id
                                                                                 , staleDraftPrompt        = Nothing
-                                                                                , editorViewMode          = normalizeViewMode restoredDraft.format w.editorViewMode
-                                                                                , splitFallbackSuppressed = w.splitFallbackSuppressed
                                                                                 , revisionHistory         = nextHistory
                                                                                 }
                                                                             )
@@ -1504,7 +1510,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
 
                                                                         nextHistory :: RevisionHistoryState
                                                                         nextHistory =
-                                                                            if w.revisionHistory.isHistoryOpen
+                                                                            if w.revisionHistory.isOpen
                                                                                 then w.revisionHistory
                                                                                 else resetRevisionHistory w.revisionHistory
 
@@ -1544,8 +1550,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             , totalDocuments          = nextTotal
                                                                             , storedDrafts            = nextStoredDrafts
                                                                             , staleDraftPrompt        = nextStalePrompt
-                                                                            , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
-                                                                            , splitFallbackSuppressed = w.splitFallbackSuppressed
                                                                             , revisionHistory         = nextHistory
                                                                             }
                                                                         )
@@ -1562,7 +1566,7 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                     when (bodyChanged || editorConfigChanged) $
                                                         syncEditorFromCurrentState env bodyChanged
                                             stAfter <- get
-                                            when (docChanged && withWorkspaceOr False (\ w -> w.revisionHistory.isHistoryOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
+                                            when (docChanged && withWorkspaceOr False (\ w -> w.revisionHistory.isOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
                                                 loadRevisionListForDocument env doc.id False
                             Left err
                                 | isNotFoundError err && not isBusyOrDirty -> do
@@ -1726,7 +1730,7 @@ handleDocumentCreated env seqNo eDoc =
                 mPendingFolder = wsBefore.bulkOrganize.pendingCreateFolder
 
                 mPendingTplReq :: Maybe CreateDocumentRequest
-                mPendingTplReq = wsBefore.templateModal.tplPendingCreateReq
+                mPendingTplReq = wsBefore.templateModal.pendingCreateReq
             case eDoc of
                 Left err | isNetworkError err -> do
                     modifyWorkspaceWithDeviceM $ \ d w ->
@@ -1750,7 +1754,7 @@ handleDocumentCreated env seqNo eDoc =
                                 (\ w -> w
                                     { pendingListReloadAfterCreate = False
                                     , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
-                                    , templateModal                = w.templateModal { tplPendingCreateReq = Nothing }
+                                    , templateModal                = w.templateModal { pendingCreateReq = Nothing }
                                     }
                                 )
                                 (applyDocumentCreated env.messages eDoc s)
@@ -1788,7 +1792,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
 
                 createdNotice :: Text
                 createdNotice =
-                    if isJust wsBefore.templateModal.tplPendingCreateReq
+                    if isJust wsBefore.templateModal.pendingCreateReq
                         then env.messages.templateUi.noticeDocCreatedOfflineTpl
                         else env.messages.noticeCreatedOffline
 
@@ -1811,7 +1815,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                                 , w
                                     { pendingListReloadAfterCreate = False
                                     , bulkOrganize                 = w.bulkOrganize { pendingCreateFolder = Nothing }
-                                    , templateModal                = w.templateModal { tplPendingCreateReq = Nothing }
+                                    , templateModal                = w.templateModal { pendingCreateReq = Nothing }
                                     , filterState                  = if fromTrash then defaultFilterState else w.filterState
                                     , pendingSaves                 = enqueuePendingSave pendingItem w.pendingSaves
                                     , pendingOfflineWrites         = w.pendingOfflineWrites + 1
@@ -2115,11 +2119,8 @@ handleSetEditorViewMode env mode = do
             isSplitBlockedOnNarrow :: Bool
             isSplitBlockedOnNarrow = isNarrow && mode == ModeSplit
 
-            requestedMode :: EditorViewMode
-            requestedMode = if isSplitBlockedOnNarrow then ModeEdit else mode
-
             nextMode :: EditorViewMode
-            nextMode = normalizeViewMode (activeDraftOrEmpty stBefore).format requestedMode
+            nextMode = if isSplitBlockedOnNarrow then ModeEdit else mode
 
             enteredPreviewWithSearch :: Bool
             enteredPreviewWithSearch = nextMode == ModePreview && wsBefore.searchPanel.isOpen
@@ -2142,7 +2143,7 @@ handleSetEditorViewMode env mode = do
                             Just docId | shouldPersist -> Set.insert docId w.viewModeTouchedDocIds
                             _                          -> w.viewModeTouchedDocIds
                         , searchPanel             = if enteredPreviewWithSearch then w.searchPanel { showReplace = False } else w.searchPanel
-                        , macroUiState            = if nextMode == ModePreview then w.macroUiState { macroRepeatError = Nothing } else w.macroUiState
+                        , macroUiState            = if nextMode == ModePreview then w.macroUiState { repeatError = Nothing } else w.macroUiState
                         }
                     )
                     st
@@ -2455,7 +2456,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                         for_ (currentUserId stAfter) (\ uid -> io_ (env.draftStorage.deleteStoredDraft uid doc.id))
                                 for_ (currentUserId stAfter) $ \ uid ->
                                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
-                                when (withWorkspaceOr False (\ w -> w.revisionHistory.isHistoryOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
+                                when (withWorkspaceOr False (\ w -> w.revisionHistory.isOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
                                     loadRevisionListForDocument env doc.id False
                                 when (withWorkspaceOr False (\ w -> w.inspectorTab == Just InspectorOrganize) stAfter && selectedDocId stAfter == Just doc.id) $
                                     requestDocumentBacklinks env doc
@@ -3247,7 +3248,7 @@ handleBulkOrganizeAction env op = do
             org :: OrganizeUiMessages
             org = env.messages.organizeUi
         case op of
-            BulkActToggleSelectMode ->
+            BulkToggleSelectMode ->
                 when (not (isSwrPending st) && not bo.isMutating && not ws.bulkTrash.isBulkTrashMutating) $
                     if bo.bulkSelectMode
                         then modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspace
@@ -3272,7 +3273,7 @@ handleBulkOrganizeAction env op = do
                                     }
                                 }
                             )
-            BulkActToggleDoc docId ->
+            BulkToggleDoc docId ->
                 when (bo.bulkSelectMode && not bo.isMutating) $
                     if Set.member docId bo.selectedDocIds
                         then modifyWorkspaceM $ \ w -> w
@@ -3283,7 +3284,7 @@ handleBulkOrganizeAction env op = do
                             else modifyWorkspaceM $ \ w -> w
                                 { bulkOrganize = w.bulkOrganize { selectedDocIds = Set.insert docId w.bulkOrganize.selectedDocIds }
                                 }
-            BulkActSelectAllVisible ->
+            BulkSelectAllVisible ->
                 when (bo.bulkSelectMode && not bo.isMutating) $ do
                     let visibleIds :: [DocumentId]
                         visibleIds = map (.id) ws.documentSummaries
@@ -3308,7 +3309,7 @@ handleBulkOrganizeAction env op = do
                         in  if wasCapped
                                 then setAutoDismissNotice org.bulkSelectLimitNotice updated
                                 else updated
-            BulkActClearSelection ->
+            BulkClearSelection ->
                 unless bo.isMutating $
                     modify $ clearConfirmIf (== DlgBulkPermanentDelete) . modifyWorkspace
                         (\ w -> w
@@ -3318,7 +3319,7 @@ handleBulkOrganizeAction env op = do
                                 }
                             }
                         )
-            BulkActSetPanel nextPanel ->
+            BulkSetPanel nextPanel ->
                 when (bo.bulkSelectMode && not bo.isMutating) $
                     modifyWorkspaceWithDeviceM $ \ d w ->
                         ( d { lastError = Nothing }
@@ -3328,20 +3329,20 @@ handleBulkOrganizeAction env op = do
                                 }
                             }
                         )
-            BulkActUpdateFolderInput txt ->
+            BulkUpdateFolderInput txt ->
                 modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { bulkFolderInput = txt } })
-            BulkActUpdateTagsInput txt ->
+            BulkUpdateTagsInput txt ->
                 modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { bulkTagsInput = txt } })
-            BulkActSubmitMoveFolder ->
+            BulkSubmitMoveFolder ->
                 unless (isBulkMutationBlocked st) $
                     case parseFolderInput bo.bulkFolderInput of
                         Left vErr ->
                             modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
                         Right mFolder ->
                             submitBatchAction env (BatchSetFolder mFolder)
-            BulkActSubmitMoveToRoot ->
+            BulkSubmitMoveToRoot ->
                 submitBatchAction env (BatchSetFolder Nothing)
-            BulkActSubmitAddTags ->
+            BulkSubmitAddTags ->
                 unless (isBulkMutationBlocked st) $
                     case parseTagsInput bo.bulkTagsInput of
                         Left vErr ->
@@ -3351,7 +3352,7 @@ handleBulkOrganizeAction env op = do
                                 modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages (QueryValError EmptyBatchTags)) })
                             | otherwise ->
                                 submitBatchAction env (BatchAddTags tagSet)
-            BulkActSubmitRemoveTags ->
+            BulkSubmitRemoveTags ->
                 unless (isBulkMutationBlocked st) $
                     case parseTagsInput bo.bulkTagsInput of
                         Left vErr ->
@@ -3361,23 +3362,23 @@ handleBulkOrganizeAction env op = do
                                 modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages (QueryValError EmptyBatchTags)) })
                             | otherwise ->
                                 submitBatchAction env (BatchRemoveTags tagSet)
-            BulkActSubmitSetPinned pinned ->
+            BulkSubmitSetPinned pinned ->
                 submitBatchAction env (BatchSetPinned pinned)
-            BulkActSubmitSoftDelete ->
+            BulkSubmitSoftDelete ->
                 submitBatchAction env BatchSoftDelete
-            BulkActSubmitRestore ->
+            BulkSubmitRestore ->
                 submitBatchAction env BatchRestore
-            BulkActRequestPermanentDelete ->
+            BulkRequestPermanentDelete ->
                 when (bo.bulkSelectMode && not bo.isMutating && not (isSwrPending st) && not (Set.null bo.selectedDocIds) && ws.filterState.status == StatusTrashed) $
                     if st.device.networkStatus /= NetworkOnline || isNothing (authModeSession mode)
                         then modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
                         else modifyWorkspaceWithDeviceM (\ d w -> (d { lastError = Nothing }, w { activeConfirm = Just DlgBulkPermanentDelete }))
-            BulkActCancelPermanentDelete ->
+            BulkCancelPermanentDelete ->
                 modify (clearConfirmIf (== DlgBulkPermanentDelete))
-            BulkActConfirmPermanentDelete -> do
+            BulkConfirmPermanentDelete -> do
                 modify (clearConfirmIf (== DlgBulkPermanentDelete))
                 submitBatchAction env BatchPermanentDelete
-            BulkActOpenFolderManage fp ->
+            BulkOpenFolderManage fp ->
                 unless (bo.isMutating || isSwrPending st) $
                     if st.device.networkStatus /= NetworkOnline || isNothing (authModeSession mode)
                         then modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
@@ -3399,7 +3400,7 @@ handleBulkOrganizeAction env op = do
                                         }
                                     }
                                 )
-            BulkActCloseFolderManage ->
+            BulkCloseFolderManage ->
                 modifyWorkspaceM $ \ w -> w
                     { bulkOrganize = w.bulkOrganize
                         { managingFolder           = Nothing
@@ -3407,14 +3408,14 @@ handleBulkOrganizeAction env op = do
                         , confirmingFolderTrashDel = False
                         }
                     }
-            BulkActUpdateFolderRenameInput txt ->
+            BulkUpdateFolderRenameInput txt ->
                 modifyWorkspaceM $ \ w -> w
                     { bulkOrganize = w.bulkOrganize
                         { folderRenameInput        = txt
                         , confirmingFolderTrashDel = False
                         }
                     }
-            BulkActSubmitRenameFolder ->
+            BulkSubmitRenameFolder ->
                 for_ bo.managingFolder $ \ fromFp ->
                     if isBulkMutationBlocked st
                         then pure ()
@@ -3435,7 +3436,7 @@ handleBulkOrganizeAction env op = do
                                                 withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.device.authSessionSeq (Just (fromFp, toFp)) Nothing False <$> renameFolder api session.csrfToken validReq)
                             _ ->
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
-            BulkActSubmitDeleteFolderRoot ->
+            BulkSubmitDeleteFolderRoot ->
                 for_ bo.managingFolder $ \ targetFp ->
                     if isBulkMutationBlocked st
                         then pure ()
@@ -3453,10 +3454,10 @@ handleBulkOrganizeAction env op = do
                                 withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.device.authSessionSeq Nothing (Just targetFp) False <$> deleteFolder api session.csrfToken req)
                             _ ->
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
-            BulkActRequestDeleteFolderTrash ->
+            BulkRequestDeleteFolderTrash ->
                 when (isJust bo.managingFolder && not bo.isMutating) $
                     modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { confirmingFolderTrashDel = True } })
-            BulkActConfirmDeleteFolderTrash ->
+            BulkConfirmDeleteFolderTrash ->
                 for_ bo.managingFolder $ \ targetFp ->
                     if isBulkMutationBlocked st
                         then pure ()
@@ -3474,12 +3475,12 @@ handleBulkOrganizeAction env op = do
                                 withAuthedApi env (\ api -> DocumentsAct . FolderMutationFinished st.device.authSessionSeq Nothing (Just targetFp) True <$> deleteFolder api session.csrfToken req)
                             _ ->
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
-            BulkActToggleTagManager ->
-                unless (bo.isMutating || (not bo.tagManagerOpen && isSwrPending st)) $
-                    if bo.tagManagerOpen
+            BulkToggleTagManager ->
+                unless (bo.isMutating || (not bo.isTagManagerOpen && isSwrPending st)) $
+                    if bo.isTagManagerOpen
                         then modifyWorkspaceM $ \ w -> w
                             { bulkOrganize = w.bulkOrganize
-                                { tagManagerOpen      = False
+                                { isTagManagerOpen    = False
                                 , managingTag         = Nothing
                                 , tagRenameInput      = ""
                                 , confirmingTagDelete = False
@@ -3491,14 +3492,14 @@ handleBulkOrganizeAction env op = do
                                 ( d { lastError = Nothing }
                                 , w
                                     { bulkOrganize = w.bulkOrganize
-                                        { tagManagerOpen      = True
+                                        { isTagManagerOpen    = True
                                         , managingTag         = Nothing
                                         , tagRenameInput      = ""
                                         , confirmingTagDelete = False
                                         }
                                     }
                                 )
-            BulkActSelectManageTag tg ->
+            BulkSelectManageTag tg ->
                 unless bo.isMutating $
                     if bo.managingTag == Just tg
                         then modifyWorkspaceM $ \ w -> w
@@ -3518,7 +3519,7 @@ handleBulkOrganizeAction env op = do
                                     }
                                 }
                             )
-            BulkActCloseManageTag ->
+            BulkCloseManageTag ->
                 modifyWorkspaceM $ \ w -> w
                     { bulkOrganize = w.bulkOrganize
                         { managingTag         = Nothing
@@ -3526,14 +3527,14 @@ handleBulkOrganizeAction env op = do
                         , confirmingTagDelete = False
                         }
                     }
-            BulkActUpdateTagRenameInput txt ->
+            BulkUpdateTagRenameInput txt ->
                 modifyWorkspaceM $ \ w -> w
                     { bulkOrganize = w.bulkOrganize
                         { tagRenameInput      = txt
                         , confirmingTagDelete = False
                         }
                     }
-            BulkActSubmitRenameTag ->
+            BulkSubmitRenameTag ->
                 for_ bo.managingTag $ \ fromTag ->
                     if isBulkMutationBlocked st
                         then pure ()
@@ -3554,10 +3555,10 @@ handleBulkOrganizeAction env op = do
                                                 withAuthedApi env (\ api -> DocumentsAct . TagMutationFinished st.device.authSessionSeq fromTag (Just toTag) <$> renameTag api session.csrfToken validReq)
                             _ ->
                                 modifyDeviceM (\ d -> d { lastError = Just org.errBulkRequiresOnline })
-            BulkActRequestDeleteTag ->
+            BulkRequestDeleteTag ->
                 when (isJust bo.managingTag && not bo.isMutating) $
                     modifyWorkspaceM (\ w -> w { bulkOrganize = w.bulkOrganize { confirmingTagDelete = True } })
-            BulkActConfirmDeleteTag ->
+            BulkConfirmDeleteTag ->
                 for_ bo.managingTag $ \ targetTag ->
                     if isBulkMutationBlocked st
                         then pure ()

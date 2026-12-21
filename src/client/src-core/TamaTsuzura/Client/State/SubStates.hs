@@ -14,7 +14,6 @@ module TamaTsuzura.Client.State.SubStates
       defaultPreviewRenderLimit
     , PreviewCacheState(..)
     , emptyPreviewCacheState
-    , resetPreviewCacheState
     , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
@@ -23,10 +22,8 @@ module TamaTsuzura.Client.State.SubStates
     , emptyBridgeSyncState
     , BulkExportState(..)
     , emptyBulkExportState
-    , resetBulkExportState
     , BulkTrashState(..)
     , emptyBulkTrashState
-    , resetBulkTrashState
     , BulkExportOnlineStage(..)
     , BulkExportOnlineJob(..)
     , BulkExportOfflineStage(..)
@@ -42,17 +39,14 @@ module TamaTsuzura.Client.State.SubStates
     , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
-    , resetDraftCenterState
       -- * 執筆統計・設定同期・ルーティング
     , WritingStatsState(..)
     , emptyWritingStatsState
-    , resetWritingStatsState
     , setWritingGoals
     , PrefsSyncStatus(..)
     , maxPrefsConflictRetries
     , PrefsSyncState(..)
     , emptyPrefsSyncState
-    , resetPrefsSyncState
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
@@ -68,14 +62,12 @@ module TamaTsuzura.Client.State.SubStates
     , setSavedSearches
     , QuickPaletteState(..)
     , emptyQuickPaletteState
-    , resetQuickPaletteState
     , setRecentDocIds
     , ExtensionParamPromptState(..)
     , ExtensionCatalogEntry(..)
     , defaultEnabledExtensions
     , ExtensionRuntimeState(..)
     , initialExtensionRuntimeState
-    , resetExtensionRuntimeState
     , setEnabledExtensions
     , setExtensionParams
     , setPinnedQuickCommands
@@ -215,12 +207,6 @@ emptyPreviewCacheState = PreviewCacheState
     , previewRenderLimit      = defaultPreviewRenderLimit
     }
 
--- | 世代番号を進めて古い遅延プレビュータイマーを無効化しつつキャッシュを初期化する。
-resetPreviewCacheState :: PreviewCacheState -> PreviewCacheState
-resetPreviewCacheState pc = emptyPreviewCacheState
-    { previewDebounceSeq = nextReqSeq pc.previewDebounceSeq
-    }
-
 -- | ライブアウトラインの見出しとセクション配下文字数を対で保持する単一エントリ (M79 RF-CLH-04)。
 -- 従来の並列リスト (@cachedOutlineHeadings@ / @cachedOutlineCharCounts@) の長さ不一致を型で排除する。
 data OutlineEntry = OutlineEntry
@@ -302,12 +288,6 @@ emptyBulkExportState = BulkExportState
     , bulkBatchFetchUnsupported = False
     }
 
--- | 進行中の一括エクスポート世代番号を進めて安全初期化する。
-resetBulkExportState :: BulkExportState -> BulkExportState
-resetBulkExportState be = emptyBulkExportState
-    { bulkExportSeq = nextReqSeq be.bulkExportSeq
-    }
-
 -- | ゴミ箱一括操作（一括復元／一括完全削除）の進行状態。
 data BulkTrashState = BulkTrashState
     { isBulkTrashMutating :: !Bool
@@ -324,12 +304,6 @@ emptyBulkTrashState = BulkTrashState
     { isBulkTrashMutating = False
     , bulkTrashSeq        = initialReqSeq
     , bulkTrashProgress   = Nothing
-    }
-
--- | 進行中のゴミ箱一括操作世代番号を進めて安全初期化する。
-resetBulkTrashState :: BulkTrashState -> BulkTrashState
-resetBulkTrashState bt = emptyBulkTrashState
-    { bulkTrashSeq = nextReqSeq bt.bulkTrashSeq
     }
 
 -- | オンライン JSON 一括エクスポートの進行フェーズ (M79 RF-CLH-05)。
@@ -525,12 +499,6 @@ emptyDraftCenterState = DraftCenterState
     , idleAutoSaveSeq         = initialReqSeq
     }
 
--- | ドラフトセンター開閉・確認フラグを閉じ、アイドル自動保存世代番号を進める。
-resetDraftCenterState :: DraftCenterState -> DraftCenterState
-resetDraftCenterState dc = emptyDraftCenterState
-    { idleAutoSaveSeq = nextReqSeq dc.idleAutoSaveSeq
-    }
-
 -- | 執筆統計ポップオーバー・文書別目標文字数・遅延メモ化キャッシュ状態。
 data WritingStatsState = WritingStatsState
     { writingGoals             :: !(Map DocumentId Int)
@@ -562,12 +530,6 @@ emptyWritingStatsState = WritingStatsState
     , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
     , cachedWritingStats       = emptyWritingStats
     , writingStatsDebounceSeq  = initialReqSeq
-    }
-
--- | 認証切替・ログアウト時にデバウンス世代番号を進めて執筆統計状態を安全初期化する。
-resetWritingStatsState :: WritingStatsState -> WritingStatsState
-resetWritingStatsState ws = emptyWritingStatsState
-    { writingStatsDebounceSeq = nextReqSeq ws.writingStatsDebounceSeq
     }
 
 -- | 文書別目標文字数マップのみを型安全に差し替える（同名フィールド曖昧性回避用）。
@@ -644,12 +606,6 @@ emptyPrefsSyncState = PrefsSyncState
     , prefsNeedPullAfterPush         = False
     , prefsConflictRetries           = 0
     , prefsSyncStatus                = PrefsSyncIdle
-    }
-
--- | 認証切替・ログアウト時に更新世代番号を進めて設定同期状態を安全初期化する。
-resetPrefsSyncState :: PrefsSyncState -> PrefsSyncState
-resetPrefsSyncState ps = emptyPrefsSyncState
-    { userPrefsMutationSeq = nextReqSeq ps.userPrefsMutationSeq
     }
 
 -- | URL ディープリンク・History API 同期・アプリベースパスのルーティング状態。
@@ -791,11 +747,11 @@ resetWorkspaceLoadForSession wl = initialWorkspaceLoadState
 
 -- | 検索結果クリックで文書を開いた際にエディタ内検索連携＆先頭ヒット行ジャンプを適用する保留コンテキスト。
 data PendingSearchJump = PendingSearchJump
-    { psjDocId      :: !DocumentId
+    { docId      :: !DocumentId
       -- ^ 対象文書 ID
-    , psjSearchTerm :: !Text
+    , searchTerm :: !Text
       -- ^ エディタ内検索へ自動投入する先頭肯定語
-    , psjTargetLine :: !(Maybe Int)
+    , targetLine :: !(Maybe Int)
       -- ^ 本文内の先頭一致行番号 (1 始まり、未確定時は文書オープン後に本文から再算出)
     } deriving (Eq)
 
@@ -807,7 +763,7 @@ data SavedSearchState = SavedSearchState
       -- ^ 検索結果クリック経由で文書を開いた際のエディタ内検索自動連携・先頭一致行ジャンプ保留状態
     , savedSearches        :: ![SavedSearch]
       -- ^ 保存済み検索（スマートビュー）一覧 (M54 同期＋IndexedDB 永続化対象)
-    , savedSearchFormOpen  :: !Bool
+    , isFormOpen           :: !Bool
       -- ^ サイドバー詳細フィルタ内の保存済み検索作成入力欄が開いているか
     , savedSearchNameInput :: !Text
       -- ^ 保存済み検索の名前入力欄の現在値
@@ -819,7 +775,7 @@ emptySavedSearchState = SavedSearchState
     { listSearchMatches    = Map.empty
     , pendingSearchJump    = Nothing
     , savedSearches        = []
-    , savedSearchFormOpen  = False
+    , isFormOpen           = False
     , savedSearchNameInput = ""
     }
 
@@ -868,13 +824,6 @@ emptyQuickPaletteState = QuickPaletteState
     , quickSwitcherLoading     = False
     , quickSwitcherReqSeq      = initialReqSeq
     , quickSwitcherDebSeq      = initialReqSeq
-    }
-
--- | 認証切替・ログアウト時に世代番号を進めてパレット／クイックスイッチャー状態を安全初期化する。
-resetQuickPaletteState :: QuickPaletteState -> QuickPaletteState
-resetQuickPaletteState qp = emptyQuickPaletteState
-    { quickSwitcherReqSeq = nextReqSeq qp.quickSwitcherReqSeq
-    , quickSwitcherDebSeq = nextReqSeq qp.quickSwitcherDebSeq
     }
 
 -- | 最近開いた文書 ID MRU リストのみを型安全に差し替える（同名フィールド曖昧性回避用）。
@@ -937,10 +886,6 @@ initialExtensionRuntimeState catalog = ExtensionRuntimeState
     , lintDiagnostics     = []
     , lastLintCommand     = Nothing
     }
-
--- | 拡張カタログを用いて 'ExtensionRuntimeState' を初期化する。
-resetExtensionRuntimeState :: [ExtensionCatalogEntry] -> ExtensionRuntimeState -> ExtensionRuntimeState
-resetExtensionRuntimeState catalog _ = initialExtensionRuntimeState catalog
 
 -- | 有効化済み拡張 ID 集合のみを型安全に差し替える（同名フィールド曖昧性回避用）。
 setEnabledExtensions :: Set ExtensionId -> ExtensionRuntimeState -> ExtensionRuntimeState

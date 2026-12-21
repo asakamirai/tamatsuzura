@@ -41,6 +41,7 @@ import           TamaTsuzura.Common.Ruby.Parser
     , maxRubyBaseLength
     , maxRubyReadingLength
     )
+import           TamaTsuzura.Common.ToText      (ToText(..))
 
 -- | ルビ統一・出力時のターゲット記法スタイル。
 data RubyStyle
@@ -52,7 +53,16 @@ data RubyStyle
       -- ^ 半角パイプ青空 (@|親《ルビ》@)
     | RubyMarkdownBrace
       -- ^ Markdown 拡張 (@{親|ルビ}@)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText RubyStyle where
+    toText RubyAozoraAuto     = "aozora_auto"
+    toText RubyAozoraExplicit = "aozora_explicit"
+    toText RubyHalfPipeAozora = "half_pipe_aozora"
+    toText RubyMarkdownBrace  = "markdown_brace"
+
+instance Show RubyStyle where
+    show = Txt.unpack . toText
 
 -- | 傍点 (@《《強調》》@) の変換先モード。
 data BoutenConvertMode
@@ -64,7 +74,16 @@ data BoutenConvertMode
       -- ^ 青空文庫注記 (@強調［＃「強調」に傍点］@) へ変換
     | BoutenStrip
       -- ^ 傍点記号を除去し本文のみ残す
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText BoutenConvertMode where
+    toText BoutenKeepKakuyomu = "keep_kakuyomu"
+    toText BoutenToRubyDots   = "ruby_dots"
+    toText BoutenToAozoraNote = "aozora_note"
+    toText BoutenStrip        = "strip"
+
+instance Show BoutenConvertMode where
+    show = Txt.unpack . toText
 
 -- | ルビ・傍点テキスト変換のオプション設定。
 data RubyConvertOptions = RubyConvertOptions

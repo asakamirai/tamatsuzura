@@ -1274,7 +1274,7 @@ handleCachedTemplatesLoaded env authSeq uid eTemplates = do
         SessionWorkspace mode wsBefore
             | stBefore.device.authSessionSeq == authSeq && authModeUserId mode == uid -> case eTemplates of
                 Right loadedTpls ->
-                    if wsBefore.templateModal.tplServerLoaded
+                    if wsBefore.templateModal.serverLoaded
                         then when (wsBefore.templates /= loadedTpls) (persistCachedTemplates env)
                         else modifyWorkspaceM (\ w -> w { templates = loadedTpls })
                 Left _ -> pure ()

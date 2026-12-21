@@ -44,7 +44,7 @@ import           TamaTsuzura.Client.FileTransfer
     , encodeHtmlWritingDirectionText
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatExportSiteWarning
     , localizeText
@@ -299,7 +299,7 @@ viewExtensionParamPromptModal msgs state pr =
     case lookupCmd of
         Nothing -> emptySlot
         Just cmd ->
-            let eUi :: EditorToolsMessages
+            let eUi :: EditorToolsUiMessages
                 eUi = msgs.editorToolsUi
 
                 cmdLbl :: Text

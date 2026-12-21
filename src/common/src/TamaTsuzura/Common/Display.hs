@@ -48,7 +48,7 @@ data ThemeMode
       -- ^ 常にセピア（和紙調）テーマで表示する (M70 Phase 2)
     | ThemeHighContrast
       -- ^ 常にハイコントラストテーマで表示する (M70 Phase 2)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText ThemeMode where
     toText ThemeSystem       = "system"
@@ -56,6 +56,9 @@ instance ToText ThemeMode where
     toText ThemeDark         = "dark"
     toText ThemeSepia        = "sepia"
     toText ThemeHighContrast = "high-contrast"
+
+instance Show ThemeMode where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'ThemeMode' を解釈する。
 parseThemeMode :: Text -> Maybe ThemeMode
@@ -85,13 +88,16 @@ data EditorFontSize
       -- ^ 大サイズ (18px)
     | FontXLarge
       -- ^ 特大サイズ XL (20px) (M70 Phase 2)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText EditorFontSize where
     toText FontSmall  = "small"
     toText FontMedium = "medium"
     toText FontLarge  = "large"
     toText FontXLarge = "xlarge"
+
+instance Show EditorFontSize where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'EditorFontSize' を解釈する。
 parseEditorFontSize :: Text -> Maybe EditorFontSize
@@ -118,12 +124,15 @@ data EditorFontFamily
       -- ^ ゴシック体 (メモ・一般文書向け)
     | FontFamilySerif
       -- ^ 明朝体 (小説・日本語長文執筆向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText EditorFontFamily where
     toText FontFamilyMono  = "mono"
     toText FontFamilySans  = "sans"
     toText FontFamilySerif = "serif"
+
+instance Show EditorFontFamily where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'EditorFontFamily' を解釈する。
 parseEditorFontFamily :: Text -> Maybe EditorFontFamily
@@ -149,12 +158,15 @@ data EditorLineHeight
       -- ^ 標準 (1.7、既定)
     | LineHeightRelaxed
       -- ^ 広め (2.0)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText EditorLineHeight where
     toText LineHeightTight   = "tight"
     toText LineHeightNormal  = "normal"
     toText LineHeightRelaxed = "relaxed"
+
+instance Show EditorLineHeight where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'EditorLineHeight' を解釈する。
 parseEditorLineHeight :: Text -> Maybe EditorLineHeight
@@ -178,11 +190,14 @@ data EditorContentWidth
       -- ^ ペイン全幅表示 (既定)
     | ContentWidthReadable
       -- ^ 中央寄せ読書幅 (最大 46rem)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText EditorContentWidth where
     toText ContentWidthFull     = "full"
     toText ContentWidthReadable = "readable"
+
+instance Show EditorContentWidth where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'EditorContentWidth' を解釈する。
 parseEditorContentWidth :: Text -> Maybe EditorContentWidth
@@ -205,11 +220,14 @@ data PreviewWritingDirection
       -- ^ 横書き (既定)
     | WritingVertical
       -- ^ 縦書き (@writing-mode: vertical-rl@・小説・日本語文芸向け)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText PreviewWritingDirection where
     toText WritingHorizontal = "horizontal"
     toText WritingVertical   = "vertical"
+
+instance Show PreviewWritingDirection where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'PreviewWritingDirection' を解釈する。
 parsePreviewWritingDirection :: Text -> Maybe PreviewWritingDirection
@@ -234,12 +252,15 @@ data UiLocale
       -- ^ 日本語 UI 固定
     | LocaleEn
       -- ^ 英語 UI 固定
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText UiLocale where
     toText LocaleAuto = "auto"
     toText LocaleJa   = "ja"
     toText LocaleEn   = "en"
+
+instance Show UiLocale where
+    show = Txt.unpack . toText
 
 -- | 文字列表現から 'UiLocale' を解釈する。
 parseUiLocale :: Text -> Maybe UiLocale
@@ -264,11 +285,14 @@ data ResolvedLocale
       -- ^ 日本語（既定・フォールバック先）
     | ResolvedLocaleEn
       -- ^ 英語
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
 
 instance ToText ResolvedLocale where
     toText ResolvedLocaleJa = "ja"
     toText ResolvedLocaleEn = "en"
+
+instance Show ResolvedLocale where
+    show = Txt.unpack . toText
 
 -- | 厳密なロケールコード (@"ja"@ / @"en"@) から 'ResolvedLocale' を解釈する。
 parseResolvedLocale :: Text -> Maybe ResolvedLocale

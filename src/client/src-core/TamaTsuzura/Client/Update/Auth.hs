@@ -498,7 +498,7 @@ handleBrowserPopState env rawPath = do
                 _ ->
                     enterInvalidPublicShareRoute env
             ParsedRoute (RouteShared tok) -> case st.session of
-                SessionPublicShare pv _ _ | pv.pubShareToken == Just tok ->
+                SessionPublicShare pv _ _ | pv.token == Just tok ->
                     pure ()
                 SessionWorkspace{} | isCurrentDocumentDirty st -> do
                     syncBrowserUrl env HistoryReplace (currentAppRoute st)

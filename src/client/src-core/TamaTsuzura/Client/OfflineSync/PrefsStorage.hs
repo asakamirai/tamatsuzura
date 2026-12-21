@@ -321,13 +321,13 @@ sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
     go _    []          = []
     go seen (ss : rest) =
         let cleanId :: Text
-            cleanId = Txt.strip (Txt.take maxSavedSearchIdLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssId)))
+            cleanId = Txt.strip (Txt.take maxSavedSearchIdLength (Txt.strip (Txt.filter (not . Char.isControl) ss.id)))
 
             cleanName :: Text
-            cleanName = Txt.take maxSavedSearchNameLength (Txt.strip (Txt.filter (not . Char.isControl) ss.ssName))
+            cleanName = Txt.take maxSavedSearchNameLength (Txt.strip (Txt.filter (not . Char.isControl) ss.name))
 
             normTagFilter :: TagFilter
-            normTagFilter = case ss.ssTagFilter of
+            normTagFilter = case ss.tagFilter of
                 TagFilterTags ts _ | tagSetSize ts == 0 -> TagFilterAll
                 other                                   -> other
         in  if Txt.null cleanId || Txt.null cleanName || Set.member cleanId seen
@@ -335,14 +335,14 @@ sanitizeSavedSearches = take maxSavedSearchesCount . go Set.empty
                 else
                     let normalized :: SavedSearch
                         normalized = SavedSearch
-                            { ssId           = cleanId
-                            , ssName         = cleanName
-                            , ssQuery        = ss.ssQuery
-                            , ssTagFilter    = normTagFilter
-                            , ssFolderFilter = ss.ssFolderFilter
-                            , ssFormat       = ss.ssFormat
-                            , ssPinned       = ss.ssPinned
-                            , ssSort         = ss.ssSort
+                            { id           = cleanId
+                            , name         = cleanName
+                            , query        = ss.query
+                            , tagFilter    = normTagFilter
+                            , folderFilter = ss.folderFilter
+                            , format       = ss.format
+                            , pinned       = ss.pinned
+                            , sort         = ss.sort
                             }
                     in  normalized : go (Set.insert cleanId seen) rest
 

@@ -35,6 +35,7 @@ import           TamaTsuzura.Common.Diff
     )
 import           TamaTsuzura.Common.InlineDiff
     ( ConflictInlineView(..)
+    , DiffDisplayMode(..)
     , DiffSideCell(..)
     , InlineDiffResult(..)
     , InlineSegment(..)
@@ -73,6 +74,7 @@ import           TamaTsuzura.Common.Quantity
     , nextConflictIndex
     , zeroConflictIndex
     )
+import           TamaTsuzura.Common.ToText (ToText(..))
 import           Test.Hspec
     ( Spec
     , describe
@@ -1113,4 +1115,12 @@ spec = do
                             && all isCoalesced view.theirsLines
                             && Txt.concat (concatMap (map (.text)) view.oursLines) == a
                             && Txt.concat (concatMap (map (.text)) view.theirsLines) == b
+
+        it "delegates Show to ToText for DiffLineKind, InlineSegmentKind, and DiffDisplayMode (RF-XCT-01)" $ do
+            map toText ([minBound .. maxBound] :: [DiffLineKind]) `shouldBe` ["context", "removed", "added"]
+            map show ([minBound .. maxBound] :: [DiffLineKind]) `shouldBe` ["context", "removed", "added"]
+            map toText ([minBound .. maxBound] :: [InlineSegmentKind]) `shouldBe` ["equal", "changed"]
+            map show ([minBound .. maxBound] :: [InlineSegmentKind]) `shouldBe` ["equal", "changed"]
+            map toText ([minBound .. maxBound] :: [DiffDisplayMode]) `shouldBe` ["unified", "side_by_side"]
+            map show ([minBound .. maxBound] :: [DiffDisplayMode]) `shouldBe` ["unified", "side_by_side"]
 

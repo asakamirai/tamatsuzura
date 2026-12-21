@@ -41,7 +41,7 @@ import           TamaTsuzura.Client.App
     , RevisionHistoryState(..)
     , SearchPanelState(..)
     , SettingsTab(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , ShortcutEditorState(..)
     , MacroUiState(..)
     , ExtensionCatalogEntry(..)
@@ -117,7 +117,7 @@ import           TamaTsuzura.Client.FileTransfer
     , resolveEffectiveBoutenMode
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , PaletteUiMessages(..)
     , ShortcutUiMessages(..)
     , UiMessages(..)
@@ -192,10 +192,11 @@ import           TamaTsuzura.Client.Macro
     )
 import           TamaTsuzura.Client.Markdown
     ( HtmlBoutenStyle(..)
+    , HtmlWritingDirection(..)
     , escapeHtmlText
     , parseMarkdown
     , renderBlocksAsNovelPlainText
-    , renderStandaloneHtmlDocument
+    , renderStandaloneHtmlDocumentWithOptions
     )
 import           TamaTsuzura.Client.QuickPalette
     ( AppCommandCategory(..)
@@ -203,11 +204,9 @@ import           TamaTsuzura.Client.QuickPalette
     , MacroBasicCommand(..)
     , PaletteCommandKey(..)
     , PaletteMode(..)
-    , PaletteUiState(..)
     , QuickCommandCandidate(..)
     , QuickDocCandidate(..)
     , clampActiveIndex
-    , initialPaletteUiState
     , matchFuzzyToken
     , maxRecentCommands
     , maxRecentDocuments
@@ -318,6 +317,7 @@ import           Test.QuickCheck                      (elements, forAll, listOf,
 import           TestHelpers
     ( encodeStrict
     , setDisplayDevice
+    , setRevisionHistoryOpen
     , ActiveEditor(..)
     , ActiveMenu(..)
     , ConfirmDialog(..)
@@ -377,13 +377,13 @@ spec = do
             (env, _, _, _, _, _) <- mkFullMockClientEnv (\ _ -> pure (Left "no-http")) (pure (Right [])) (pure FilePickCancelled)
             let s0 :: ClientState
                 s0 = withWs (\ ws -> ws
-                    { revisionHistory = emptyRevisionHistoryState { isHistoryOpen = True, documentId = Just doc.id }
+                    { revisionHistory = emptyRevisionHistoryState { isOpen = True, documentId = Just doc.id }
                     })
                     (withEditorDocAndDraft doc (withDraftBody (DocumentBody "#見出し\n* 項目\nＴａｍａ　１２３\n") (draftFromDocument doc)) baseState)
             -- Opening extensions tab in unified Settings modal closes revision history panel
             (sOpen, _) <- runActionQueue env [ExtensionAct ToggleExtensionsPanel] s0
             settingsModalTabMaybe sOpen `shouldBe` Just SettingsTabExtensions
-            wsField (.revisionHistory.isHistoryOpen) sOpen `shouldBe` Just False
+            wsField (.revisionHistory.isOpen) sOpen `shouldBe` Just False
 
             -- Disabled opt-in extension (text-transform) is rejected before execution
             (sRejected, _) <- runActionQueue env [ExtensionAct (RunExtensionCommand (ExtensionId "text-transform") (CommandId "normalize-fullwidth-alnum"))] sOpen
@@ -468,7 +468,7 @@ spec = do
 
             -- Reverse mutual exclusion: opening revision history closes settings/extensions modal
             (sRevOpen, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory] sOpen
-            wsField (.revisionHistory.isHistoryOpen) sRevOpen `shouldBe` Just True
+            wsField (.revisionHistory.isOpen) sRevOpen `shouldBe` Just True
             settingsModalTabMaybe sRevOpen `shouldBe` Nothing
 
             -- Unknown extension ID does not pollute enabledExtensions
@@ -684,8 +684,8 @@ spec = do
             plainHtmlSpec.content `shouldSatisfy` Txt.isInfixOf "<ruby class=\"tt-md-ruby\">漢字<rp>（</rp><rt>かんじ</rt><rp>）</rp></ruby><br>"
             plainHtmlSpec.content `shouldSatisfy` Txt.isInfixOf "<span class=\"tt-md-bouten\">傍点</span> &amp; &lt;b&gt;"
 
-            -- Direct renderStandaloneHtmlDocument sanity check
-            renderStandaloneHtmlDocument "" HtmlBoutenCss (parseMarkdown "{漢|かん}")
+            -- Direct renderStandaloneHtmlDocumentWithOptions sanity check
+            renderStandaloneHtmlDocumentWithOptions "" HtmlBoutenCss HtmlWritingHorizontal False (parseMarkdown "{漢|かん}")
                 `shouldSatisfy` Txt.isInfixOf "<title>Untitled</title>"
 
         it "converts external novel-site exports across presets, bouten overrides, and AST-based Markdown stripping" $ do
@@ -984,7 +984,7 @@ spec = do
             wsField (.editorViewMode) sp1 `shouldBe` Just ModeSplit
             (sp2, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) sp1
             wsField (.editorViewMode) sp2 `shouldBe` Just ModePreview
-            (sh1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { revisionHistory = ws.revisionHistory { isHistoryOpen = True } }) baseSt)
+            (sh1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { revisionHistory = setRevisionHistoryOpen True ws.revisionHistory }) baseSt)
             wsField (.editorViewMode) sh1 `shouldBe` Just ModeEdit
             (se1, _) <- runUpdateStep env (EditorAct (EditorEventReceived (EvtBuiltinShortcut ScTogglePreview))) (withWs (\ ws -> ws { activeModal = Just (ModalSettings SettingsTabExtensions) }) baseSt)
             wsField (.editorViewMode) se1 `shouldBe` Just ModeEdit
@@ -2117,9 +2117,9 @@ spec = do
             -- 1. ToggleMacroRecording starts recording on active quickSlotId with monotonic recordId
             (stRec1, _) <- runActionQueue env [MacroAct ToggleMacroRecording] stEditing
             wsRec1 <- expectWorkspace stRec1
-            wsRec1.macroUiState.macroRecording `shouldBe` True
-            wsRec1.macroUiState.macroActiveRecordId `shouldBe` Just 1
-            wsRec1.macroUiState.macroRecordingSlot `shouldBe` Just quickSlotId
+            wsRec1.macroUiState.recording `shouldBe` True
+            wsRec1.macroUiState.activeRecordId `shouldBe` Just 1
+            wsRec1.macroUiState.recordingSlot `shouldBe` Just quickSlotId
             cmdsStart <- readIORef cmdRef
             elem (CmdMacroStartRecording 1 quickSlotId) cmdsStart `shouldBe` True
 
@@ -2138,7 +2138,7 @@ spec = do
             (stPrev, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode ModePreview)] stRecExt
             wsPrev <- expectWorkspace stPrev
             wsPrev.editorViewMode `shouldBe` ModePreview
-            wsPrev.macroUiState.macroRecording `shouldBe` False
+            wsPrev.macroUiState.recording `shouldBe` False
             cmdsPrev <- readIORef cmdRef
             elem CmdMacroStopRecording cmdsPrev `shouldBe` True
 
@@ -2159,8 +2159,8 @@ spec = do
                 [ EditorAct (EditorEventReceived (EvtMacroRecorded 1 quickSlotId recordedSteps False)) ]
                 stRecExt
             wsSaved <- expectWorkspace stSaved
-            wsSaved.macroUiState.macroRecording `shouldBe` False
-            wsSaved.macroUiState.macroActiveRecordId `shouldBe` Nothing
+            wsSaved.macroUiState.recording `shouldBe` False
+            wsSaved.macroUiState.activeRecordId `shouldBe` Nothing
             fmap (.steps) (getActiveMacroSlot wsSaved.macroStore) `shouldBe` Just recordedSteps
             savedPrefs <- readIORef savedPrefsRef
             length savedPrefs `shouldBe` 1
@@ -2173,7 +2173,7 @@ spec = do
             -- 5. Cooperative replay: PlayActiveMacroOnce -> EvtMacroReplayNeedExtension -> CmdMacroReplayExtResult -> EvtMacroReplayFinished
             writeIORef cmdRef []
             (stPlaying, _) <- runActionQueue env [MacroAct PlayActiveMacroOnce] stSaved
-            wsField (.macroUiState.macroActiveReplayId) stPlaying `shouldBe` Just (Just 1)
+            wsField (.macroUiState.activeReplayId) stPlaying `shouldBe` Just (Just 1)
             cmdsPlay <- readIORef cmdRef
             elem (CmdMacroPlay (MacroReplayRequest 1 quickSlotId recordedSteps (MacroPlayCount 1))) cmdsPlay
                 `shouldBe` True
@@ -2212,7 +2212,7 @@ spec = do
             (stFinished, _) <- runActionQueue env
                 [ EditorAct (EditorEventReceived (EvtMacroReplayFinished (MacroReplayFinishedPayload 1 quickSlotId 3 MacroStopReachedEnd True))) ]
                 stNeedExt
-            wsField (.macroUiState.macroActiveReplayId) stFinished `shouldBe` Just Nothing
+            wsField (.macroUiState.activeReplayId) stFinished `shouldBe` Just Nothing
             statusNoticeMessage stFinished `shouldBe` Just "マクロを 3 回再生し、文書末尾まで完了しました。"
 
             -- Switching documents while recording emits CmdMacroStopRecording (preserving steps)
@@ -2247,21 +2247,21 @@ spec = do
                 stSlotOps
             wsRenamedDel <- expectWorkspace stRenamedDel
             fmap (.name) (findMacroSlot namedId wsRenamedDel.macroStore) `shouldBe` Just "リネーム後"
-            (stDeleted, _) <- runActionQueue env [MacroAct (DeleteMacroSlotAct namedId)] stRenamedDel
+            (stDeleted, _) <- runActionQueue env [MacroAct (DeleteMacroSlot namedId)] stRenamedDel
             wsDeleted <- expectWorkspace stDeleted
             wsDeleted.macroStore.activeSlotId `shouldBe` quickSlotId
             findMacroSlot namedId wsDeleted.macroStore `shouldBe` Nothing
 
-            -- C2 regression: DocumentSoftDeleted stops recording BEFORE CmdResetEditor and never sticks macroRecording=True
+            -- C2 regression: DocumentSoftDeleted stops recording BEFORE CmdResetEditor and never sticks recording=True
             (stRecDel, _) <- runActionQueue env [MacroAct ToggleMacroRecording] stFinished
             wsRecDel <- expectWorkspace stRecDel
             let activeRecIdForDel :: Maybe Int
-                activeRecIdForDel = wsRecDel.macroUiState.macroActiveRecordId
+                activeRecIdForDel = wsRecDel.macroUiState.activeRecordId
             writeIORef cmdRef []
             (stSoftDeleted, _) <- runActionQueue env
                 [ DocumentsAct (DocumentSoftDeleted (mkSessionSeq 1) doc1.id (Right (withDocDeletedAt (Just sampleUtcTime) doc1))) ]
                 stRecDel
-            wsField (.macroUiState.macroRecording) stSoftDeleted `shouldBe` Just False
+            wsField (.macroUiState.recording) stSoftDeleted `shouldBe` Just False
             cmdsAfterDel <- readIORef cmdRef
             case break (== CmdMacroStopRecording) cmdsAfterDel of
                 (_, CmdMacroStopRecording : restCmds) ->
@@ -2287,7 +2287,7 @@ spec = do
             (stReturnedList, _) <- runActionQueue env [DocumentsAct ReturnToList] stNarrowRec
             wsReturnedList <- expectWorkspace stReturnedList
             wsReturnedList.mobilePane `shouldBe` PaneList
-            wsReturnedList.macroUiState.macroRecording `shouldBe` False
+            wsReturnedList.macroUiState.recording `shouldBe` False
             cmdsReturn <- readIORef cmdRef
             elem CmdMacroStopRecording cmdsReturn `shouldBe` True
 
@@ -2402,21 +2402,21 @@ spec = do
                 stNamedOnly :: ClientState
                 stNamedOnly = withWs (\ ws -> ws { macroStore = storeNamedOnly }) stBase
             (stRepeatFallback, _) <- runActionQueue baseEnv [MacroAct (OpenMacroRepeatModal Nothing)] stNamedOnly
-            wsField (.macroUiState.macroRepeatSlotId) stRepeatFallback `shouldBe` Just namedId
+            wsField (.macroUiState.repeatSlotId) stRepeatFallback `shouldBe` Just namedId
             let htmlFallback :: Text
                 htmlFallback = renderStateHtml stRepeatFallback
             htmlFallback `shouldSatisfy` Txt.isInfixOf "見出し整形"
             htmlFallback `shouldSatisfy` (not . Txt.isInfixOf "再生できるマクロ操作が記録されていません。")
 
             -- 5b. Deleting the currently selected repeat slot inside the unified Macro Manager modal
-            -- updates macroRepeatSlotId to the surviving slot and ExecuteMacroRepeat replays it cleanly (M78 RF-UI-02)
+            -- updates repeatSlotId to the surviving slot and ExecuteMacroRepeat replays it cleanly (M78 RF-UI-02)
             (stDelSelectedRepeat, _) <- runActionQueue baseEnv
                 [ MacroAct (OpenMacroRepeatModal (Just namedId))
-                , MacroAct (DeleteMacroSlotAct namedId)
+                , MacroAct (DeleteMacroSlot namedId)
                 ]
                 stBase
             isMacroManagerModalOpen stDelSelectedRepeat `shouldBe` True
-            wsField (.macroUiState.macroRepeatSlotId) stDelSelectedRepeat `shouldBe` Just quickSlotId
+            wsField (.macroUiState.repeatSlotId) stDelSelectedRepeat `shouldBe` Just quickSlotId
             (stExecFallbackRepeat, _) <- runActionQueue baseEnv
                 [ MacroAct (UpdateMacroRepeatCountInput "2")
                 , MacroAct ExecuteMacroRepeat
@@ -2424,8 +2424,8 @@ spec = do
                 stDelSelectedRepeat
             wsExecFallbackRepeat <- expectWorkspace stExecFallbackRepeat
             isMacroManagerModalOpen stExecFallbackRepeat `shouldBe` False
-            wsExecFallbackRepeat.macroUiState.macroRepeatSlotId `shouldBe` quickSlotId
-            wsExecFallbackRepeat.macroUiState.macroActiveReplayId `shouldSatisfy` isJust
+            wsExecFallbackRepeat.macroUiState.repeatSlotId `shouldBe` quickSlotId
+            wsExecFallbackRepeat.macroUiState.activeReplayId `shouldSatisfy` isJust
             stExecFallbackRepeat.device.lastError `shouldBe` Nothing
 
             -- 6. Empty store shows empty notices and disables repeat run / save-as-new buttons
@@ -2448,7 +2448,7 @@ spec = do
             (stTrashedRepeat, _) <- runActionQueue baseEnv [MacroAct (OpenMacroRepeatModal Nothing)] stTrashed
             isMacroManagerModalOpen stTrashedRepeat `shouldBe` False
             (stLeftDoc, _) <- runActionQueue baseEnv [DocumentsAct (SetEditorViewMode ModePreview)] stRepeatOpen
-            wsField (.macroUiState.macroRepeatError) stLeftDoc `shouldBe` Just Nothing
+            wsField (.macroUiState.repeatError) stLeftDoc `shouldBe` Just Nothing
 
 
     describe "M50 Phase 1: Quick switcher & command palette data model, fuzzy/MRU ranking, and ScQuickSwitcher shortcut" $ do
@@ -2640,7 +2640,6 @@ spec = do
             map (.isRecent) rankedCmds `shouldBe` [True, False, True]
             map (.action) (rankQuickCommandCandidates "pdf 印刷" [] [cmdNew, cmdPrint, cmdSaveDisabled]) `shouldBe` ["print"]
             scoreMultiFieldQuery ["missing"] [(3, "label")] `shouldBe` Nothing
-            initialPaletteUiState.paletteMode `shouldBe` PaletteModeCommands
             maxRecentCommands `shouldBe` 32
 
         it "integrates ScQuickSwitcher (Mod+Alt+K) into the 37-shortcut catalog without hijacking Mod+P print or conflicting with any existing binding" $ do
@@ -2938,7 +2937,7 @@ spec = do
             fmap (.key) (take 1 rankedAfterSlot) `shouldBe` [PalKeyMacroRunSlot namedSlot.slotId]
 
             -- Deleting a macro slot prunes its MRU entry from recentCmdKeys
-            (stAfterSlotDelete, _) <- runActionQueue env [MacroAct (DeleteMacroSlotAct namedSlot.slotId)] stSlotRun
+            (stAfterSlotDelete, _) <- runActionQueue env [MacroAct (DeleteMacroSlot namedSlot.slotId)] stSlotRun
             wsAfterSlotDelete <- expectWorkspace stAfterSlotDelete
             wsAfterSlotDelete.quickPalette.recentCmdKeys `shouldNotSatisfy` elem (PalKeyMacroRunSlot namedSlot.slotId)
 
@@ -3013,7 +3012,7 @@ spec = do
             let stPreviewNoMacro :: ClientState
                 stPreviewNoMacro = withWs (\ ws -> ws
                     { editorViewMode  = ModePreview
-                    , revisionHistory = ws.revisionHistory { isHistoryOpen = True }
+                    , revisionHistory = setRevisionHistoryOpen True ws.revisionHistory
                     , mobilePane      = PaneList
                     , activeModal     = Just ModalCommandPalette
                     }) stReady
@@ -3706,25 +3705,25 @@ spec = do
             Txt.isInfixOf "F9" htmlMgr `shouldBe` True
 
             -- Step reorder & delete actions mutate store
-            (stMoved, _) <- runActionQueue env [MacroAct (MoveMacroStepAct namedSlotId 0 1)] st0
+            (stMoved, _) <- runActionQueue env [MacroAct (MoveMacroStep namedSlotId 0 1)] st0
             wsMoved <- expectWorkspace stMoved
             fmap (take 2 . (.steps)) (findMacroSlot namedSlotId wsMoved.macroStore)
                 `shouldBe` Just [MacroInsertText "s2", MacroInsertText "s1"]
-            (stStepDel, _) <- runActionQueue env [MacroAct (DeleteMacroStepAct namedSlotId 0)] stMoved
+            (stStepDel, _) <- runActionQueue env [MacroAct (DeleteMacroStep namedSlotId 0)] stMoved
             wsStepDel <- expectWorkspace stStepDel
             fmap (length . (.steps)) (findMacroSlot namedSlotId wsStepDel.macroStore) `shouldBe` Just 9
 
             -- Slot duplicate creates a new slot
-            (stDup, _) <- runActionQueue env [MacroAct (DuplicateMacroSlotAct namedSlotId)] stStepDel
+            (stDup, _) <- runActionQueue env [MacroAct (DuplicateMacroSlot namedSlotId)] stStepDel
             wsField (length . (.macroStore.slots)) stDup `shouldBe` Just 2
 
             -- 2-step delete confirm: Request -> shows banner -> Cancel clears -> Request -> Delete removes slot AND TargetMacroSlot shortcut
             (stAskDel, _) <- runActionQueue env [MacroAct (RequestDeleteMacroSlot namedSlotId)] stDup
-            wsField (.macroUiState.macroConfirmDeleteSlotId) stAskDel `shouldBe` Just (Just namedSlotId)
+            wsField (.macroUiState.confirmDeleteSlotId) stAskDel `shouldBe` Just (Just namedSlotId)
             Txt.isInfixOf "tt-macro-delete-confirm" (renderHtml stAskDel) `shouldBe` True
             (stCancelDel, _) <- runActionQueue env [MacroAct CancelDeleteMacroSlot] stAskDel
-            wsField (.macroUiState.macroConfirmDeleteSlotId) stCancelDel `shouldBe` Just Nothing
-            (stDeleted, _) <- runActionQueue env [MacroAct (RequestDeleteMacroSlot namedSlotId), MacroAct (DeleteMacroSlotAct namedSlotId)] stCancelDel
+            wsField (.macroUiState.confirmDeleteSlotId) stCancelDel `shouldBe` Just Nothing
+            (stDeleted, _) <- runActionQueue env [MacroAct (RequestDeleteMacroSlot namedSlotId), MacroAct (DeleteMacroSlot namedSlotId)] stCancelDel
             wsDeleted <- expectWorkspace stDeleted
             findMacroSlot namedSlotId wsDeleted.macroStore `shouldBe` Nothing
             Map.lookup (TargetMacroSlot namedSlotId) wsDeleted.customShortcuts `shouldBe` Nothing
@@ -3732,14 +3731,14 @@ spec = do
             -- Direct macro slot shortcut triggers CmdMacroPlay for that slot
             writeIORef cmdRef []
             (stSlotPlay, _) <- runActionQueue env [EditorAct (EditorEventReceived (EvtMacroPlaySlotShortcut namedSlotId))] st0
-            wsField (.macroUiState.macroActiveReplayId) stSlotPlay `shouldBe` Just (Just 1)
+            wsField (.macroUiState.activeReplayId) stSlotPlay `shouldBe` Just (Just 1)
             cmdsSlotPlay <- readIORef cmdRef
             any (\case CmdMacroPlay req -> req.slotId == namedSlotId; _ -> False) cmdsSlotPlay `shouldBe` True
             -- Status bar shows replaying pill & CancelMacroReplay sends CmdMacroCancelReplay
             Txt.isInfixOf "tt-macro-replaying-pill" (renderHtml stSlotPlay) `shouldBe` True
             writeIORef cmdRef []
             (stCancelled, _) <- runActionQueue env [MacroAct CancelMacroReplay] stSlotPlay
-            wsField (.macroUiState.macroActiveReplayId) stCancelled `shouldBe` Just Nothing
+            wsField (.macroUiState.activeReplayId) stCancelled `shouldBe` Just Nothing
             cmdsCancel <- readIORef cmdRef
             elem CmdMacroCancelReplay cmdsCancel `shouldBe` True
 
@@ -3748,7 +3747,7 @@ spec = do
             let stRecording :: ClientState
                 stRecording = withWs (\ ws -> ws
                     { activeModal  = Nothing
-                    , macroUiState = emptyMacroUiState { macroRecording = True, macroActiveRecordId = Just 1 }
+                    , macroUiState = emptyMacroUiState { recording = True, activeRecordId = Just 1 }
                     }) st0
             (stRecExt, _) <- runActionQueue env
                 [ ExtensionAct (RunExtensionCommand (ExtensionId "text-transform") (CommandId "prefix-suffix-lines"))
@@ -3764,7 +3763,7 @@ spec = do
             let stChangedLiveParams :: ClientState
                 stChangedLiveParams = withWs (\ ws -> ws
                     { extRuntime   = ws.extRuntime { extensionParams = Map.singleton (ExtensionId "text-transform", CommandId "prefix-suffix-lines") (Map.fromList [("prefix", "("), ("suffix", ")"), ("skip_blank", "true")]) }
-                    , macroUiState = emptyMacroUiState { macroActiveReplayId = Just 5 }
+                    , macroUiState = emptyMacroUiState { activeReplayId = Just 5 }
                     }) stRecExt
             writeIORef cmdRef []
             (_, _) <- runActionQueue env

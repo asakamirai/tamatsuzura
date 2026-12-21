@@ -221,7 +221,7 @@ isShowingDocumentUrl st = withWorkspaceOr False (\ ws -> isJust ws.activeEditor 
 -- | 現在のクライアント状態から対応する 'AppRoute' を導出する。
 currentAppRoute :: ClientState -> AppRoute
 currentAppRoute st = case st.session of
-    SessionPublicShare pv _ _ -> maybe RouteHome RouteShared pv.pubShareToken
+    SessionPublicShare pv _ _ -> maybe RouteHome RouteShared pv.token
     SessionWorkspace _ ws -> case ws.activeEditor of
         Just ed | ws.mobilePane == PaneEditor || not st.device.isNarrowViewport -> RouteDocument ed.selectedDoc.id
         _                                                                       -> RouteHome
@@ -337,11 +337,11 @@ resetEditorForDocumentLeave :: ClientEnv -> Effect () () ClientState ClientActio
 resetEditorForDocumentLeave env = do
     stNow <- get
     for_ (workspaceMaybe stNow) $ \ ws -> do
-        when ws.macroUiState.macroRecording $ do
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroRecording = False, macroStepCount = 0 } })
+        when ws.macroUiState.recording $ do
+            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { recording = False, stepCount = 0 } })
             io_ (env.sendEditorCmd CmdMacroStopRecording)
-        when (isJust ws.macroUiState.macroActiveReplayId) $ do
-            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { macroActiveReplayId = Nothing } })
+        when (isJust ws.macroUiState.activeReplayId) $ do
+            modifyWorkspaceM (\ w -> w { macroUiState = w.macroUiState { activeReplayId = Nothing } })
             io_ (env.sendEditorCmd CmdMacroCancelReplay)
     io_ (env.sendEditorCmd CmdResetEditor)
 
@@ -493,15 +493,15 @@ applyPendingSearchJumpIfMatched env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws ->
         case (ws.savedSearch.pendingSearchJump, ws.activeEditor) of
-            (Just psj, Just ed) | psj.psjDocId == ed.selectedDoc.id -> do
+            (Just psj, Just ed) | psj.docId == ed.selectedDoc.id -> do
                 let doc :: Document
                     doc = ed.selectedDoc
 
                     resolvedLine :: Maybe Int
-                    resolvedLine = case psj.psjTargetLine of
+                    resolvedLine = case psj.targetLine of
                         Just ln | ln >= 1 -> Just ln
                         _ -> do
-                            term <- mkSearchTerm psj.psjSearchTerm
+                            term <- mkSearchTerm psj.searchTerm
                             let pq :: ParsedSearchQuery
                                 pq = ParsedSearchQuery
                                     { includeTerms = [term]
@@ -517,7 +517,7 @@ applyPendingSearchJumpIfMatched env = do
                                 , searchPanel = w.searchPanel
                                     { isOpen        = True
                                     , showReplace   = False
-                                    , query         = psj.psjSearchTerm
+                                    , query         = psj.searchTerm
                                     , caseSensitive = False
                                     , wholeWord     = False
                                     , useRegex      = False
@@ -535,7 +535,7 @@ applyPendingSearchJumpIfMatched env = do
                         then io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
                         else do
                             io_ $ env.sendEditorCmd $ CmdApplySearch EditorSearchParams
-                                { query         = psj.psjSearchTerm
+                                { query         = psj.searchTerm
                                 , replacement   = wsAfter.searchPanel.replacement
                                 , caseSensitive = False
                                 , wholeWord     = False

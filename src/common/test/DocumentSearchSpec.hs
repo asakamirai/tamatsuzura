@@ -123,6 +123,7 @@ import           TamaTsuzura.Common.Template
     , mkTemplateId
     , mkTemplateName
     , mkTemplateTitlePattern
+    , validateUpsertTemplateRequest
     )
 import           TamaTsuzura.Common.Text     (ToText(..))
 import           TamaTsuzura.Common.Validation
@@ -670,14 +671,14 @@ spec = do
             Right fpCh1   <- pure (mkFolderPath "novel/ch1")
             let mkSS :: Text -> Text -> SavedSearch
                 mkSS sid nm = SavedSearch
-                    { ssId           = sid
-                    , ssName         = nm
-                    , ssQuery        = sqNovel
-                    , ssTagFilter    = TagFilterTags tsTag1 TagModeOr
-                    , ssFolderFilter = FolderFilterPath fpCh1 True
-                    , ssFormat       = Just FormatMarkdown
-                    , ssPinned       = True
-                    , ssSort         = Just SortTitleAsc
+                    { id           = sid
+                    , name         = nm
+                    , query        = sqNovel
+                    , tagFilter    = TagFilterTags tsTag1 TagModeOr
+                    , folderFilter = FolderFilterPath fpCh1 True
+                    , format       = Just FormatMarkdown
+                    , pinned       = True
+                    , sort         = Just SortTitleAsc
                     }
             -- Normalization trims name and keeps validated SearchQuery / TagFilter / FolderFilter
             case validateUserPreferencesPayload (emptyUserPreferencesPayload { savedSearches = [mkSS "ss-1" "  お気に入り  "] }) of
@@ -685,10 +686,10 @@ spec = do
                 Right (norm, _, _) ->
                     case norm.savedSearches of
                         [ss] -> do
-                            ss.ssId `shouldBe` "ss-1"
-                            ss.ssName `shouldBe` "お気に入り"
-                            fmap toText ss.ssQuery `shouldBe` Just "小説"
-                            ss.ssTagFilter `shouldBe` TagFilterTags tsTag1 TagModeOr
+                            ss.id `shouldBe` "ss-1"
+                            ss.name `shouldBe` "お気に入り"
+                            fmap toText ss.query `shouldBe` Just "小説"
+                            ss.tagFilter `shouldBe` TagFilterTags tsTag1 TagModeOr
                         other -> expectationFailure ("Expected 1 saved search, got: " <> show other)
 
             -- Reject whitespace in ID, empty name, duplicate IDs, > maxSavedSearchesCount;
@@ -706,8 +707,8 @@ spec = do
             case (Aeson.decode "{\"id\":\"ss-norm\",\"name\":\"Norm\",\"tags\":[\"tag1\"],\"untagged\":true,\"folder\":\"novel/ch1\",\"unfoldered\":true}" :: Maybe SavedSearch) of
                 Nothing -> expectationFailure "Expected contradictory untagged/unfoldered SavedSearch JSON to normalize"
                 Just ss -> do
-                    ss.ssFolderFilter `shouldBe` FolderFilterRoot
-                    ss.ssTagFilter `shouldBe` TagFilterUntagged
+                    ss.folderFilter `shouldBe` FolderFilterRoot
+                    ss.tagFilter `shouldBe` TagFilterUntagged
 
             -- 3-way merge: concurrent add + delete preserves both edits
             let ssCommon = mkSS "ss-common" "共通"
@@ -718,7 +719,7 @@ spec = do
                 srvP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssAddSrv] }
                 locP  = emptyUserPreferencesPayload { savedSearches = [ssCommon, ssDelSrv, ssAddLoc] }
                 merged = mergeUserPreferencesPayload (Just baseP) srvP locP
-            map (.ssId) merged.savedSearches `shouldBe` ["ss-common", "ss-add-loc", "ss-add-srv"]
+            map (.id) merged.savedSearches `shouldBe` ["ss-common", "ss-add-loc", "ss-add-srv"]
 
         it "validates, omits when Nothing, and 3-way merges quick_bar_commands (M69 Phase 1)" $ do
             -- Omitted when Nothing for JSON backward compatibility
@@ -789,12 +790,41 @@ spec = do
             let nowUtc :: UTCTime
                 nowUtc = UTCTime (fromGregorian 2026 12 13) (secondsToDiffTime (15 * 3600 + 30 * 60))
                 tpl :: DocumentTemplate
-                tpl = DocumentTemplate tid tn tt tb FormatMarkdown (Just fp) ts nowUtc nowUtc
+                tpl = DocumentTemplate
+                    { id            = tid
+                    , name          = tn
+                    , titleTemplate = tt
+                    , bodyTemplate  = tb
+                    , format        = FormatMarkdown
+                    , folder        = Just fp
+                    , tags          = ts
+                    , createdAt     = nowUtc
+                    , updatedAt     = nowUtc
+                    }
                 req :: UpsertTemplateRequest
-                req = UpsertTemplateRequest tn tt tb FormatMarkdown (Just fp) ts
+                req = UpsertTemplateRequest
+                    { name          = tn
+                    , titleTemplate = tt
+                    , bodyTemplate  = tb
+                    , format        = FormatMarkdown
+                    , folder        = Just fp
+                    , tags          = ts
+                    }
                 listRes :: TemplateListResponse
-                listRes = TemplateListResponse [tpl]
+                listRes = TemplateListResponse { templates = [tpl] }
             toText tn `shouldBe` "議事録テンプレート"
+            tpl.id `shouldBe` tid
+            tpl.name `shouldBe` tn
+            tpl.titleTemplate `shouldBe` tt
+            tpl.bodyTemplate `shouldBe` tb
+            tpl.format `shouldBe` FormatMarkdown
+            tpl.folder `shouldBe` Just fp
+            tpl.tags `shouldBe` ts
+            tpl.createdAt `shouldBe` nowUtc
+            tpl.updatedAt `shouldBe` nowUtc
+            req.name `shouldBe` tn
+            validateUpsertTemplateRequest req `shouldBe` Right req
+            listRes.templates `shouldBe` [tpl]
             Aeson.decode (Aeson.encode tpl) `shouldBe` Just tpl
             Aeson.decode (Aeson.encode req) `shouldBe` Just req
             Aeson.decode (Aeson.encode listRes) `shouldBe` Just listRes

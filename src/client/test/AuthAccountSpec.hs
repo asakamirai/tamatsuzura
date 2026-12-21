@@ -202,7 +202,7 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeTabSyncEventJson
     , defaultMaxOfflineAuthTtlSeconds
     , encodeTabSyncEventJson
-    , filterCachedSummariesSorted
+    , filterCachedSummariesByFilter
     , isCachedAuthProfileExpired
     , isLocalDocumentId
     , isMergeableConflict
@@ -210,7 +210,7 @@ import           TamaTsuzura.Client.OfflineSync
     , noopOfflineStore
     , toCachedDocumentSummary
     )
-import           TamaTsuzura.Client.Markdown          (parseMarkdownLocated, renderMarkdownView)
+import           TamaTsuzura.Client.Markdown          (parseMarkdownLocated)
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , RouteParseResult(..)
@@ -226,6 +226,7 @@ import           TamaTsuzura.Common.Api
     , CreateDocumentRequest(..)
     , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
+    , FolderFilter(..)
     , HealthStatus(..)
     , UpdateDocumentRequest(..)
     , WorkspaceBootstrapResponse(..)
@@ -318,6 +319,8 @@ import           Test.Hspec
     )
 import           TestHelpers
     ( encodeStrict
+    , mkOfflineTestFilter
+    , renderMarkdownView
     , setRegistrationEnabled
     , ActiveEditor(..)
     , ActiveMenu(..)
@@ -1200,7 +1203,7 @@ spec = do
                     ]
             decodeCachedDocumentSummaryListJson sumJson `shouldBe` Right [cs1]
             decodeCachedDocumentSummaryListJson "{\"ok\":false,\"error\":\"idb err\"}" `shouldBe` Left "idb err"
-            map (.id) (filterCachedSummariesSorted uid StatusActive "LRU" Nothing Nothing True SortUpdatedDesc [cs1, toCachedDocumentSummary c2, CachedDocumentSummary bobUid (toDocumentSummary doc3) t3])
+            map (.id) (filterCachedSummariesByFilter uid (mkOfflineTestFilter StatusActive "LRU" Nothing FolderFilterAll SortUpdatedDesc) [cs1, toCachedDocumentSummary c2, CachedDocumentSummary bobUid (toDocumentSummary doc3) t3])
                 `shouldBe` [doc1.id, doc2.id]
             let itemJson :: Text
                 itemJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
@@ -2455,7 +2458,7 @@ spec = do
             readIORef reqRef >>= (`shouldBe` [])
             (sNoHist, _) <- runActionQueue env0 [RevisionDiffAct ToggleRevisionHistory] sAuthOffline
             wsNoHist <- expectWorkspace sNoHist
-            wsNoHist.revisionHistory.isHistoryOpen `shouldBe` False
+            wsNoHist.revisionHistory.isOpen `shouldBe` False
             writeIORef reqRef []
             (_, _) <- runActionQueue env0 [DocumentsAct (SoftDeleteDocument doc1Tagged.id)] sAuthOffline
             readIORef reqRef >>= (`shouldBe` [])
@@ -4247,7 +4250,14 @@ spec = do
                     , updatedAt   = sampleLaterUtcTime
                     }
                 share2 :: DocumentShareInfo
-                share2 = share1 { token = tok2 }
+                share2 = DocumentShareInfo
+                    { token       = tok2
+                    , expiresAt   = share1.expiresAt
+                    , hasPasscode = share1.hasPasscode
+                    , isExpired   = share1.isExpired
+                    , createdAt   = share1.createdAt
+                    , updatedAt   = share1.updatedAt
+                    }
                 statusNone :: DocumentShareStatusResponse
                 statusNone = ShareNotShared
                 status1 :: DocumentShareStatusResponse
@@ -4283,48 +4293,48 @@ spec = do
                 stDoc = applyDocumentCreated jaMessages (Right doc) authBase
 
             -- Offline and trashed guards prevent opening share modal
-            (stOfflineErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] (withDev (\ d -> d { networkStatus = NetworkOffline }) stDoc)
+            (stOfflineErr, _) <- runActionQueue env [ShareAct ShareOpenModal] (withDev (\ d -> d { networkStatus = NetworkOffline }) stDoc)
             isShareModalOpen stOfflineErr `shouldBe` False
             stOfflineErr.device.lastError `shouldBe` Just jaMessages.shareUi.errShareRequiresOnline
             let trashedDoc :: Document
                 trashedDoc = withDocDeletedAt (Just sampleLaterUtcTime) doc
                 stTrashed :: ClientState
                 stTrashed = applyDocumentCreated jaMessages (Right trashedDoc) authBase
-            (stTrashedErr, _) <- runActionQueue env [ShareAct ShareActOpenModal] stTrashed
+            (stTrashedErr, _) <- runActionQueue env [ShareAct ShareOpenModal] stTrashed
             isShareModalOpen stTrashedErr `shouldBe` False
             stTrashedErr.device.lastError `shouldBe` Just jaMessages.shareUi.errShareTrashedDocument
 
             -- Open share modal online -> loads unshared status
-            (stOpen, _) <- runActionQueue env [ShareAct ShareActOpenModal] stDoc
+            (stOpen, _) <- runActionQueue env [ShareAct ShareOpenModal] stDoc
             wsOpen <- expectWorkspace stOpen
             isShareModalOpen stOpen `shouldBe` True
-            wsOpen.shareModal.shareLoading `shouldBe` False
-            wsOpen.shareModal.shareStatus `shouldBe` Just statusNone
+            wsOpen.shareModal.loading `shouldBe` False
+            wsOpen.shareModal.status `shouldBe` Just statusNone
 
             -- Short passcode rejected inline without HTTP request; Show redacts passcode input and ShareAction
             writeIORef reqRef []
             (stShortPc, _) <- runActionQueue env
-                [ ShareAct (ShareActInputPasscode "abc")
-                , ShareAct ShareActSubmit
+                [ ShareAct (ShareInputPasscode "abc")
+                , ShareAct ShareSubmit
                 ]
                 stOpen
             wsShortPc <- expectWorkspace stShortPc
-            wsShortPc.shareModal.shareModalError `shouldSatisfy` isJust
+            wsShortPc.shareModal.modalError `shouldSatisfy` isJust
             readIORef reqRef >>= (`shouldBe` [])
             Txt.pack (show wsShortPc.shareModal) `shouldSatisfy` (not . Txt.isInfixOf "abc")
-            Txt.pack (show (ShareAct (ShareActInputPasscode "secret-share-pw")))
+            Txt.pack (show (ShareAct (ShareInputPasscode "secret-share-pw")))
                 `shouldSatisfy` (not . Txt.isInfixOf "secret-share-pw")
 
             -- Valid passcode + 7d expiry creates share, clears passcode input, renders JA & EN modal views
             (stCreated, _) <- runActionQueue env
-                [ ShareAct (ShareActSelectExpiry ShareExpiry7d)
-                , ShareAct (ShareActInputPasscode "share-secret-2026")
-                , ShareAct ShareActSubmit
+                [ ShareAct (ShareSelectExpiry ShareExpiry7d)
+                , ShareAct (ShareInputPasscode "share-secret-2026")
+                , ShareAct ShareSubmit
                 ]
                 stShortPc
             wsCreated <- expectWorkspace stCreated
-            wsCreated.shareModal.shareStatus `shouldBe` Just status1
-            wsCreated.shareModal.sharePasscodeInput `shouldBe` ""
+            wsCreated.shareModal.status `shouldBe` Just status1
+            wsCreated.shareModal.passcodeInput `shouldBe` ""
             statusNoticeMessage stCreated `shouldBe` Just jaMessages.shareUi.noticeShareCreated
             let modalJa :: Text
                 modalJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stCreated (viewClient jaMessages stCreated)))
@@ -4337,24 +4347,24 @@ spec = do
             modalEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.statusActive
 
             -- Copy URL calls clipboard with formatted route
-            (stCopied, _) <- runActionQueue env [ShareAct ShareActCopyUrl] stCreated
+            (stCopied, _) <- runActionQueue env [ShareAct ShareCopyUrl] stCreated
             wsCopied <- expectWorkspace stCopied
-            wsCopied.shareModal.shareCopiedNotice `shouldBe` True
+            wsCopied.shareModal.copiedNotice `shouldBe` True
             readIORef copiedRef >>= (`shouldBe` ["/shared/" <> toText tok1])
 
             -- Rotate & stop confirmations are mutually exclusive; rotate updates token; stop clears share
-            (stRotPrompt, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActRequestRotate] stCopied
+            (stRotPrompt, _) <- runActionQueue env [ShareAct ShareRequestStop, ShareAct ShareRequestRotate] stCopied
             wsRotPrompt <- expectWorkspace stRotPrompt
-            wsRotPrompt.shareModal.shareConfirmRotate `shouldBe` True
-            wsRotPrompt.shareModal.shareConfirmStop `shouldBe` False
-            (stRotated, _) <- runActionQueue env [ShareAct ShareActConfirmRotate] stRotPrompt
+            wsRotPrompt.shareModal.confirmRotate `shouldBe` True
+            wsRotPrompt.shareModal.confirmStop `shouldBe` False
+            (stRotated, _) <- runActionQueue env [ShareAct ShareConfirmRotate] stRotPrompt
             wsRotated <- expectWorkspace stRotated
-            fmap (.token) (wsRotated.shareModal.shareStatus >>= (.share)) `shouldBe` Just tok2
+            fmap (.token) (wsRotated.shareModal.status >>= (.share)) `shouldBe` Just tok2
             statusNoticeMessage stRotated `shouldBe` Just jaMessages.shareUi.noticeShareRotated
 
-            (stStopped, _) <- runActionQueue env [ShareAct ShareActRequestStop, ShareAct ShareActConfirmStop] stRotated
+            (stStopped, _) <- runActionQueue env [ShareAct ShareRequestStop, ShareAct ShareConfirmStop] stRotated
             wsStopped <- expectWorkspace stStopped
-            wsStopped.shareModal.shareStatus `shouldBe` Just statusNone
+            wsStopped.shareModal.status `shouldBe` Just statusNone
             statusNoticeMessage stStopped `shouldBe` Just jaMessages.shareUi.noticeShareStopped
 
         it "boots directly into unauthenticated read-only public viewer on /shared/<token>, unlocks passcode, toggles writing direction, and exits cleanly" $ do
@@ -4404,8 +4414,8 @@ spec = do
             case publicShareViewMaybe stBoot of
                 Nothing -> expectationFailure "Expected SessionPublicShare after /shared/<token>"
                 Just pv -> do
-                    pv.pubShareToken `shouldBe` Just tok
-                    case pv.pubSharePhase of
+                    pv.token `shouldBe` Just tok
+                    case pv.phase of
                         PublicSharePasscodeLocked _ -> pure ()
                         other -> expectationFailure ("Expected PublicSharePasscodeLocked, got: " <> show other)
                     publicShareDocumentMaybe pv `shouldBe` Nothing
@@ -4431,13 +4441,13 @@ spec = do
 
             -- 2. Wrong passcode returns 401 -> inline error, input cleared, Show redacts passcode
             (stWrongPc, _) <- runActionQueue baseEnv
-                [ ShareAct (ShareActPublicInputPasscode "wrong-pc")
-                , ShareAct ShareActPublicTogglePasscodeVisibility
+                [ ShareAct (SharePublicInputPasscode "wrong-pc")
+                , ShareAct SharePublicTogglePasscodeVisibility
                 ]
                 stAfterOfflineEvt
             Txt.pack (show (publicShareViewMaybe stWrongPc)) `shouldSatisfy` (not . Txt.isInfixOf "wrong-pc")
-            (stWrongResp, _) <- runActionQueue baseEnv [ShareAct ShareActPublicSubmitUnlock] stWrongPc
-            case fmap (.pubSharePhase) (publicShareViewMaybe stWrongResp) of
+            (stWrongResp, _) <- runActionQueue baseEnv [ShareAct SharePublicSubmitUnlock] stWrongPc
+            case fmap (.phase) (publicShareViewMaybe stWrongResp) of
                 Just (PublicSharePasscodeLocked gate) -> do
                     gate.unlockError `shouldBe` Just jaMessages.shareUi.publicInvalidPasscode
                     gate.passcodeInput `shouldBe` ""
@@ -4445,11 +4455,11 @@ spec = do
 
             -- 3. Correct passcode unlocks read-only view, updates browser title, toggles vertical writing
             (stUnlocked, _) <- runActionQueue baseEnv
-                [ ShareAct (ShareActPublicInputPasscode "open-2026")
-                , ShareAct ShareActPublicSubmitUnlock
+                [ ShareAct (SharePublicInputPasscode "open-2026")
+                , ShareAct SharePublicSubmitUnlock
                 ]
                 stWrongResp
-            fmap (.pubSharePhase) (publicShareViewMaybe stUnlocked) `shouldBe` Just (PublicShareReady pubDoc)
+            fmap (.phase) (publicShareViewMaybe stUnlocked) `shouldBe` Just (PublicShareReady pubDoc)
             (publicShareViewMaybe stUnlocked >>= publicShareDocumentMaybe) `shouldBe` Just pubDoc
             computeBrowserTitle jaMessages stUnlocked `shouldBe` "公開小説の冒頭 - TamaTsuzura"
             let docHtml :: Text
@@ -4460,8 +4470,8 @@ spec = do
             docHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-editor-pane")
             docHtml `shouldSatisfy` (not . Txt.isInfixOf "<textarea")
 
-            (stVert, _) <- runActionQueue baseEnv [ShareAct ShareActPublicToggleWritingDirection] stUnlocked
-            fmap (.pubShareWritingDirection) (publicShareViewMaybe stVert) `shouldBe` Just WritingVertical
+            (stVert, _) <- runActionQueue baseEnv [ShareAct SharePublicToggleWritingDirection] stUnlocked
+            fmap (.writingDirection) (publicShareViewMaybe stVert) `shouldBe` Just WritingVertical
             let vertHtml :: Text
                 vertHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stVert (viewClient jaMessages stVert)))
             vertHtml `shouldSatisfy` Txt.isInfixOf "tt-public-share-article-vertical"
@@ -4496,7 +4506,7 @@ spec = do
             -- 4. Invalid /shared/<short> renders not-found view (JA & EN) without API call
             writeIORef reqRef []
             (stNotFound, _) <- runActionQueue baseEnv [LifecycleAct (InitialRouteLoaded "/shared/bad")] stInit
-            fmap (.pubSharePhase) (publicShareViewMaybe stNotFound) `shouldBe` Just PublicShareNotFound
+            fmap (.phase) (publicShareViewMaybe stNotFound) `shouldBe` Just PublicShareNotFound
             readIORef reqRef >>= (`shouldBe` [])
             let nfJa :: Text
                 nfJa = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stNotFound (viewClient jaMessages stNotFound)))
@@ -4506,7 +4516,7 @@ spec = do
             nfEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicNotFoundTitle
 
             -- 5. Exit public share view returns to normal app auth flow
-            (stExited, _) <- runActionQueue baseEnv [ShareAct ShareActPublicExit] stVert
+            (stExited, _) <- runActionQueue baseEnv [ShareAct SharePublicExit] stVert
             publicShareViewMaybe stExited `shouldBe` Nothing
             case stExited.session of
                 SessionUnauthenticated{} -> pure ()

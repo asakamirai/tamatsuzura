@@ -82,8 +82,12 @@ import           TamaTsuzura.Common.Validation
 -- | ユーザーアカウントを一意に識別する ID。
 -- URL パスや外部キーとして安全に扱える ASCII 英数字・ハイフン・アンダースコア (1〜64 文字) のみを許可し、
 -- 不正な識別子文字列の混入を防ぐためコンストラクタを非公開とする。
-newtype UserId = UserId Text
-    deriving (Eq, Ord, ToText)
+newtype UserId = UserId
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText UserId where
+    toText uid = uid.unWrap
 
 instance Show UserId where
     show = Txt.unpack . toText
@@ -111,8 +115,12 @@ mkUserId raw
 -- | アクティブセッション管理 UI・API で各セッションを安全に識別するための公開用セッション ID。
 -- 秘密値であるセッショントークンおよびその SHA-256 ダイジェスト (@token_hash@) とは独立した
 -- URL セーフな ASCII 英数字・ハイフン・アンダースコア (1〜'maxSessionIdLength' 文字) のみを許可する。
-newtype SessionId = SessionId Text
-    deriving (Eq, Ord, ToText)
+newtype SessionId = SessionId
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText SessionId where
+    toText sid = sid.unWrap
 
 instance Show SessionId where
     show = Txt.unpack . toText
@@ -141,8 +149,12 @@ mkSessionId raw
 -- モバイル入力時の意図しない先頭大文字化や前後空白を吸収しつつ、大文字・小文字を区別しない
 -- 一意性を型と DB の双方で保証するため、構築時に前後空白除去＋ASCII 小文字正規化を行う。
 -- 書式は ASCII 英数字で始まる 3〜32 文字の ASCII 小文字英数字・@_@・@-@ のみを許可する。
-newtype Username = Username Text
-    deriving (Eq, Ord, ToText)
+newtype Username = Username
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText Username where
+    toText uname = uname.unWrap
 
 instance Show Username where
     show = Txt.unpack . toText
@@ -194,8 +206,12 @@ mkUsername raw
 -- | UI 表示用の任意のアカウント表示名 (日本語・絵文字等の UTF-8 文字を許容)。
 -- 未設定状態は @Maybe DisplayName@ の 'Nothing' で表現するため、本型自体は常に
 -- 前後空白除去後に空でなく制御文字を含まない 1〜'maxDisplayNameLength' 文字であることを保証する。
-newtype DisplayName = DisplayName Text
-    deriving (Eq, Ord, ToText)
+newtype DisplayName = DisplayName
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText DisplayName where
+    toText dname = dname.unWrap
 
 instance Show DisplayName where
     show = Txt.unpack . toText

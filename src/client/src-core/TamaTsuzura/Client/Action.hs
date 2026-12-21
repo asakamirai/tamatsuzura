@@ -22,7 +22,7 @@ module TamaTsuzura.Client.Action
     , docTimestampEffects
     , workspaceMutationEffects
     , workspaceLinkEffects
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , BulkOrganizeAction(..)
     , TemplateAction(..)
     , ShareAction(..)
@@ -112,7 +112,7 @@ import           TamaTsuzura.Client.Action.SubActions
     , MacroAction(..)
     , RevisionDiffAction(..)
     , ShareAction(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , TemplateAction(..)
     , VersionInfoAction(..)
     )
@@ -126,7 +126,7 @@ import           TamaTsuzura.Client.EditorBridge
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
     , DiffUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , MacroUiMessages(..)
     , PaletteUiMessages(..)
     , ResolvedLocale(..)
@@ -256,7 +256,7 @@ data ClientAction
       -- ^ ネットワーク状態・IndexedDB オフラインキャッシュ・未同期保存キュー・クロスタブ同期・競合・ドラフト操作
     | PrefsSyncAct !PrefsSyncAction
       -- ^ ユーザー設定・テンプレートキャッシュ・最近開いた文書・カーソル位置の同期操作
-    | ShortcutEditorAct !ShortcutEditorOp
+    | ShortcutEditorAct !ShortcutEditorAction
       -- ^ ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット・JSON 入出力操作
     | BulkOrganizeAct !BulkOrganizeAction
       -- ^ 複数選択一括操作・フォルダ管理・タグ管理操作 (M66)
@@ -303,7 +303,7 @@ cannotRunMacroInPalette = withWorkspaceOr True $ \ ws ->
             || readOnly
             || isBusy
             || ws.editorViewMode == ModePreview
-            || ws.revisionHistory.isHistoryOpen
+            || ws.revisionHistory.isOpen
 
 -- | 指定したアプリ標準コマンドが現在のクライアント状態で実行不可か判定する。
 -- 'buildPaletteCommands' の表示制御と 'ExecutePaletteAppCommand' の実行ガードの単一ソースとして共有する。
@@ -342,7 +342,7 @@ isAppCommandDisabled state appCmdId = case state.session of
             isSyncingSelected :: Bool
             isSyncingSelected = maybe False (\ did -> ws.syncingDocId == Just did) mSelectedDocId
             sidePanelOpen :: Bool
-            sidePanelOpen = ws.revisionHistory.isHistoryOpen
+            sidePanelOpen = ws.revisionHistory.isOpen
         in  case appCmdId of
                 AppCmdOpenQuickSwitcher     -> hasBlockingModalOpen state
                 AppCmdNewDocument           -> isCreatingOrImporting || swrPending
@@ -424,7 +424,7 @@ isExtensionCommandDisabled state extId cmdId = withWorkspaceOr True checkWs stat
                             state.device.extensionCatalog
             in  readOnly
                     || isBusy
-                    || ws.revisionHistory.isHistoryOpen
+                    || ws.revisionHistory.isOpen
                     || isJust (settingsModalTabMaybe state)
                     || not cmdEligible
 
@@ -439,7 +439,7 @@ isMacroBasicCommandDisabled state macroCmd = withWorkspaceOr True checkWs state
             activeEmpty :: Bool
             activeEmpty = maybe True (null . (.steps)) (getActiveMacroSlot ws.macroStore)
         in  case macroCmd of
-                MacroBasicToggleRecord -> not ws.macroUiState.macroRecording && cannotRun
+                MacroBasicToggleRecord -> not ws.macroUiState.recording && cannotRun
                 MacroBasicPlayActive   -> cannotRun || activeEmpty
                 MacroBasicPlayRepeat   -> cannotRun
                 MacroBasicOpenManager  -> False
@@ -467,7 +467,7 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
             mUi = msgs.macroUi
 
             isRecording :: Bool
-            isRecording = ws.macroUiState.macroRecording
+            isRecording = ws.macroUiState.recording
 
             mkApp ::
                    AppCommandId
@@ -670,25 +670,25 @@ buildPaletteCommands msgs state = case workspaceMaybe state of
                             || ws.bulkOrganize.isMutating
                             || ws.bulkTrash.isBulkTrashMutating
                 in  [ QuickCommandCandidate
-                        { key          = PalKeyTemplateCreate tpl.tplId
+                        { key          = PalKeyTemplateCreate tpl.id
                         , category     = PalCatDocument
                         , categoryName = pUi.catDocument
-                        , label        = msgs.templateUi.cmdCreateFromTemplatePrefix <> toText tpl.tplName
+                        , label        = msgs.templateUi.cmdCreateFromTemplatePrefix <> toText tpl.name
                         , description  =
                             let ttlPat :: Text
-                                ttlPat = toText tpl.tplTitleTemplate
+                                ttlPat = toText tpl.titleTemplate
                             in  if Txt.null ttlPat
                                     then msgs.templateUi.modalLead
                                     else ttlPat
                         , keywords     =
                             [ "template", "new", "create", "テンプレート", "雛形"
-                            , toText tpl.tplName
-                            , toText tpl.tplTitleTemplate
-                            ] <> maybe [] (\ fp -> [toText fp]) tpl.tplFolder
+                            , toText tpl.name
+                            , toText tpl.titleTemplate
+                            ] <> maybe [] (\ fp -> [toText fp]) tpl.folder
                         , shortcutId   = Nothing
                         , isDisabled   = isTemplateCreateDisabled
                         , isRecent     = False
-                        , action       = TemplateAct (TplActRequestCreateDoc tpl.tplId)
+                        , action       = TemplateAct (TemplateRequestCreateDoc tpl.id)
                         }
                     | tpl <- ws.templates
                     ]
@@ -745,7 +745,7 @@ paletteCommandKeyToAction key = case key of
     PalKeyMacroPlayRepeat     -> PaletteAct (ExecutePaletteMacroBasic MacroBasicPlayRepeat)
     PalKeyMacroOpenManager    -> PaletteAct (ExecutePaletteMacroBasic MacroBasicOpenManager)
     PalKeyMacroRunSlot slotId -> PaletteAct (ExecutePaletteMacroSlot slotId)
-    PalKeyTemplateCreate tid  -> TemplateAct (TplActRequestCreateDoc tid)
+    PalKeyTemplateCreate tid  -> TemplateAct (TemplateRequestCreateDoc tid)
 
 -- | パレットを開いたまま実行しても候補一覧（文書・コマンド・見出し）に影響しない高頻度アクションかを判定する。
 -- 上下キー移動 ('PaletteMoveSelection') や通知タイマー等で候補再生成・再ソートを抑止する (RF-CLH-07)。
@@ -968,11 +968,11 @@ resolveEscapeModalAction st = case st.session of
                 ModalExport ->
                     Just (ExportModalAct CloseExportModal)
                 ModalTemplate
-                    | ws.templateModal.tplSaving || isJust ws.templateModal.tplDeletingId -> Nothing
-                    | otherwise -> Just (TemplateAct TplActCloseModal)
+                    | ws.templateModal.saving || isJust ws.templateModal.deletingId -> Nothing
+                    | otherwise -> Just (TemplateAct TemplateCloseModal)
                 ModalShare
-                    | ws.shareModal.shareSubmitting -> Nothing
-                    | otherwise -> Just (ShareAct ShareActCloseModal)
+                    | ws.shareModal.submitting -> Nothing
+                    | otherwise -> Just (ShareAct ShareCloseModal)
                 ModalDraftCenter ->
                     Just (DraftCenterMergeAct CloseDraftCenter)
                 ModalExtensionParamPrompt _ ->
@@ -992,7 +992,7 @@ resolveEscapeModalAction st = case st.session of
         DlgPermanentDelete _   -> DocumentsAct CancelPermanentDelete
         DlgRestoreRevision _   -> RevisionDiffAct CancelRestoreRevision
         DlgEmptyTrash          -> DocumentsAct CancelEmptyTrash
-        DlgBulkPermanentDelete -> BulkOrganizeAct BulkActCancelPermanentDelete
+        DlgBulkPermanentDelete -> BulkOrganizeAct BulkCancelPermanentDelete
 
 -- | いずれかの確認ダイアログまたはモーダルが画面上に表示中かを判定する（ビジー抑止中を含む）。
 hasAnyConfirmOrModalOpen :: ClientState -> Bool
@@ -1107,7 +1107,7 @@ buildUiKeyContext st =
             , hasMergeModal         = isJust (resolveMergeShortcutAction MergeShortcutNext st)
             , hasVisibleEditorShell = withWorkspaceOr False (isJust . (.activeEditor)) st && isEditorPaneVisible st
             , isPreviewOnlyMode     = withWorkspaceOr False (\ ws -> isJust ws.activeEditor && ws.editorViewMode == ModePreview) st && isEditorPaneVisible st
-            , hasSidePanelOpen      = withWorkspaceOr False (.revisionHistory.isHistoryOpen) st
+            , hasSidePanelOpen      = withWorkspaceOr False (.revisionHistory.isOpen) st
             , hasSearchPanel        = isSearchPanelVisible st
             , hasActiveMenu         = isJust (activeMenuFocusTarget st)
             , hasDismissibleModal   = isJust (resolveEscapeModalAction st)

@@ -375,13 +375,13 @@ enterPublicShareRoute env token = do
     abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     let nextSeq :: ReqSeq PublicShareFetchTag
-        nextSeq = nextReqSeq (maybe st.device.resetCounters.rcPublicShareFetchSeq (.pubShareFetchSeq) (publicShareViewMaybe st))
+        nextSeq = nextReqSeq (maybe st.device.resetCounters.rcPublicShareFetchSeq (.fetchSeq) (publicShareViewMaybe st))
 
         nextCounters :: SessionResetCounters
         nextCounters = (advanceResetCountersFrom st) { rcPublicShareFetchSeq = nextSeq }
 
         initDir :: PreviewWritingDirection
-        initDir = maybe st.device.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) (publicShareViewMaybe st)
+        initDir = maybe st.device.displaySettings.synced.previewWritingDirection (.writingDirection) (publicShareViewMaybe st)
 
         prior :: PriorSessionAuth
         prior = toPriorSessionAuth st.session
@@ -406,7 +406,7 @@ enterPublicShareRoute env token = do
                     }
                 , session = SessionPublicShare (initialPublicShareViewState nextSeq initDir token) prior Nothing
                 }
-    io (ShareAct . ShareActPublicLoaded nextSeq token <$> fetchPublicSharedDocument env.apiClient token)
+    io (ShareAct . SharePublicLoaded nextSeq token <$> fetchPublicSharedDocument env.apiClient token)
 
 -- | 不正な @/shared/...@ ルートへ遷移し、未存在／無効リンク画面を表示する (M71 Phase 3)。
 enterInvalidPublicShareRoute :: ClientEnv -> Effect () () ClientState ClientAction
@@ -415,13 +415,13 @@ enterInvalidPublicShareRoute env = do
     abortAllTransferHandles env st
     releaseSyncLockIfHeld env
     let nextSeq :: ReqSeq PublicShareFetchTag
-        nextSeq = nextReqSeq (maybe st.device.resetCounters.rcPublicShareFetchSeq (.pubShareFetchSeq) (publicShareViewMaybe st))
+        nextSeq = nextReqSeq (maybe st.device.resetCounters.rcPublicShareFetchSeq (.fetchSeq) (publicShareViewMaybe st))
 
         nextCounters :: SessionResetCounters
         nextCounters = (advanceResetCountersFrom st) { rcPublicShareFetchSeq = nextSeq }
 
         initDir :: PreviewWritingDirection
-        initDir = maybe st.device.displaySettings.synced.previewWritingDirection (.pubShareWritingDirection) (publicShareViewMaybe st)
+        initDir = maybe st.device.displaySettings.synced.previewWritingDirection (.writingDirection) (publicShareViewMaybe st)
 
         prior :: PriorSessionAuth
         prior = toPriorSessionAuth st.session

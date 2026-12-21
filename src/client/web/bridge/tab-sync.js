@@ -6,6 +6,7 @@ import {
   SYNC_LOCK_HEARTBEAT_MS,
   SYNC_LOCK_LEASE_MS,
   SYNC_LOCK_STORAGE_PREFIX,
+  SYNC_WEB_LOCK_PREFIX,
 } from "./constants.js";
 
 function generateTabId() {
@@ -85,7 +86,7 @@ class TabSyncCoordinator {
   }
 
   async acquireSyncLock(ownerId) {
-    const key = "tamatsuzura-sync-" + String(ownerId || "default");
+    const key = SYNC_WEB_LOCK_PREFIX + String(ownerId || "default");
     if (this.syncLockKey === key && this.syncLockRelease) {
       return true;
     }

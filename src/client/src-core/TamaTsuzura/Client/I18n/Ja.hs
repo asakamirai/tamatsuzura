@@ -16,10 +16,10 @@ import           TamaTsuzura.Client.I18n.Documents
     , jaTemplateUiMessages
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( jaEditorToolsMessages
+    ( jaEditorToolsUiMessages
     , jaMacroUiMessages
     , jaShortcutUiMessages
-    , jaWritingStatsMessages
+    , jaWritingStatsUiMessages
     )
 import           TamaTsuzura.Client.I18n.Revisions  (jaDiffUiMessages)
 import           TamaTsuzura.Client.I18n.Settings
@@ -544,8 +544,8 @@ jaMessages = UiMessages
     , shortcutUi                     = jaShortcutUiMessages
     , versionUi                      = jaVersionUiMessages
     , macroUi                        = jaMacroUiMessages
-    , writingStatsUi                 = jaWritingStatsMessages
-    , editorToolsUi                  = jaEditorToolsMessages
+    , writingStatsUi                 = jaWritingStatsUiMessages
+    , editorToolsUi                  = jaEditorToolsUiMessages
     , paletteUi                      = jaPaletteUiMessages
     , organizeUi                     = jaOrganizeUiMessages
     , backupZipUi                    = jaBackupZipUiMessages

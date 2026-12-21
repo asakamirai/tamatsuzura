@@ -1,9 +1,8 @@
-{-# LANGUAGE DataKinds                  #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NoFieldSelectors           #-}
-{-# LANGUAGE OverloadedRecordDot        #-}
-{-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE DataKinds             #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Common.Revision
     ( -- * リビジョン識別子・値型
@@ -76,8 +75,12 @@ import           TamaTsuzura.Common.Validation
 -- | リビジョンを一意に識別する ID。
 -- URL パスや外部キーとして安全に扱える ASCII 英数字・ハイフン・アンダースコア (1〜64 文字) のみを許可し、
 -- 不正な識別子文字列の混入を防ぐためコンストラクタを非公開とする。
-newtype RevisionId = RevisionId Text
-    deriving (Eq, Ord, ToText)
+newtype RevisionId = RevisionId
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText RevisionId where
+    toText rid = rid.unWrap
 
 instance Show RevisionId where
     show = Txt.unpack . toText
@@ -104,8 +107,12 @@ mkRevisionId raw
 
 -- | リビジョンへ付与する任意の短いメモ文字列 (前後空白除去後 1〜'maxRevisionNoteLength' 文字、制御文字禁止)。
 -- 未設定は @Maybe RevisionNote@ の 'Nothing' で表現する。
-newtype RevisionNote = RevisionNote Text
-    deriving (Eq, Ord, ToText)
+newtype RevisionNote = RevisionNote
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText RevisionNote where
+    toText revNote = revNote.unWrap
 
 instance Show RevisionNote where
     show = Txt.unpack . toText
@@ -142,8 +149,12 @@ mkOptionalRevisionNote raw
 
 -- | 名前付きスナップショット用の任意ラベル (前後空白除去後 1〜'maxSnapshotLabelLength' 文字、制御文字禁止)。
 -- 未設定は @Maybe SnapshotLabel@ の 'Nothing' で表現する。
-newtype SnapshotLabel = SnapshotLabel Text
-    deriving (Eq, Ord, ToText)
+newtype SnapshotLabel = SnapshotLabel
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText SnapshotLabel where
+    toText lbl = lbl.unWrap
 
 instance Show SnapshotLabel where
     show = Txt.unpack . toText
@@ -180,8 +191,12 @@ mkOptionalSnapshotLabel raw
 
 -- | リビジョン内容 (タイトル・フォーマット・本文) の SHA-256 ダイジェスト (64 文字の小文字 16 進表現)。
 -- 同一内容での不要なリビジョン重複生成の抑止および改ざん・再構成検証に用いる。
-newtype ContentHash = ContentHash Text
-    deriving (Eq, Ord, ToText)
+newtype ContentHash = ContentHash
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText ContentHash where
+    toText cHash = cHash.unWrap
 
 instance Show ContentHash where
     show = Txt.unpack . toText

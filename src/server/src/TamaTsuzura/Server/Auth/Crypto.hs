@@ -365,11 +365,12 @@ sessionTokenRawText (SessionToken raw) = raw
 
 -- | SQLite の @sessions.token_hash@ 列に保存する SHA-256 ハッシュ済みセッショントークン (小文字 16 進 64 文字)。
 -- DB ファイル漏洩時に生セッショントークンを復元・悪用できないよう、DB には本型のみを保存する。
-newtype SessionTokenHash = SessionTokenHash Text
-    deriving (Eq, Ord)
+newtype SessionTokenHash = SessionTokenHash
+    { unWrap :: Text
+    } deriving (Eq, Ord)
 
 instance ToText SessionTokenHash where
-    toText (SessionTokenHash raw) = raw
+    toText h = h.unWrap
 
 instance Show SessionTokenHash where
     show = Txt.unpack . toText

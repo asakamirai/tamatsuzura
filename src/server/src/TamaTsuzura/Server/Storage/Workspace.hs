@@ -51,7 +51,7 @@ import           TamaTsuzura.Server.Storage.Preferences
     ( getUserPreferencesInTx
     , listUserCursorPositionsInTx
     )
-import           TamaTsuzura.Server.Storage.Templates     (listUserTemplatesInTx)
+import           TamaTsuzura.Server.Storage.Templates     (listTemplatesInTx)
 import           TamaTsuzura.Server.Storage.Trash
     ( purgeExpiredTrashForUserAt
     , readStorageUsageSummaryInTx
@@ -128,7 +128,7 @@ fetchWorkspaceBootstrapAt handle ownerId now sections statusFilter limitVal = do
                     else pure Nothing
             mTemplates <-
                 if Set.member BootstrapTemplates sections
-                    then Just <$> listUserTemplatesInTx ownerId
+                    then Just <$> listTemplatesInTx ownerId
                     else pure Nothing
             mPrefs <-
                 if Set.member BootstrapPreferences sections

@@ -14,6 +14,7 @@ module TamaTsuzura.Client.View.Common
     , segmentedControlWithAttrs
     , viewPasswordField
     , viewAdaptiveLabel
+    , viewStaticAdaptiveLabel
     , viewPinIcon
     , viewMoreIcon
     , viewDuplicateIcon
@@ -298,6 +299,13 @@ viewAdaptiveLabel :: Text -> Text -> [View () () ClientState ClientAction]
 viewAdaptiveLabel fullTxt compactTxt =
     [ H.span_ [ HP.class_ "tt-label-full" ] [ text (ms fullTxt) ]
     , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text (ms compactTxt) ]
+    ]
+
+-- | 事前エンコード済み 'MisoString' を使って通常／コンパクト併置ラベルを描画する。
+viewStaticAdaptiveLabel :: MisoString -> MisoString -> [View () () ClientState ClientAction]
+viewStaticAdaptiveLabel fullLbl compactLbl =
+    [ H.span_ [ HP.class_ "tt-label-full" ] [ text fullLbl ]
+    , H.span_ [ HP.class_ "tt-label-compact", HP.aria_ "hidden" "true" ] [ text compactLbl ]
     ]
 
 -- | インライン SVG のピン留め（画鋲）アイコンを描画する。

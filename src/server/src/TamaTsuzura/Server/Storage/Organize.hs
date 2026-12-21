@@ -56,7 +56,9 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth              (UserId)
 import           TamaTsuzura.Common.Document
     ( DocumentId
+    , FolderPath
     , Tag
+    , TagSet
     , mkDocumentId
     , mkFolderPath
     , mkTag
@@ -188,225 +190,283 @@ batchMutateDocumentsAt handle ownerId now rawReq =
                     , skippedIds  = skipped
                     }
                 else do
-                    executeBatchAction eligibleIds totalBytes req.action
+                    executeBatchActionInTx ownerId now eligibleIds totalBytes req.action
                     pure DocumentBatchResponse
                         { affectedIds = eligibleIds
                         , skippedIds  = skipped
                         }
+
+maxBatchSqlChunk :: Int
+maxBatchSqlChunk = 400
+
+chunkBatchList :: Int -> [a] -> [[a]]
+chunkBatchList _ [] = []
+chunkBatchList size xs =
+    let (hd, tl) = splitAt size xs
+    in  hd : chunkBatchList size tl
+
+placeholdersFor :: [a] -> Text
+placeholdersFor xs = Txt.intercalate ", " (replicate (length xs) "?")
+
+fetchOwnedRowsInChunks :: UserId -> [DocumentId] -> StorageTx 'ReadWrite [OwnedDocStatusRow]
+fetchOwnedRowsInChunks uid docIds =
+    concat <$> mapM fetchOneChunk (chunkBatchList maxBatchSqlChunk docIds)
   where
-    maxBatchSqlChunk :: Int
-    maxBatchSqlChunk = 400
+    fetchOneChunk :: [DocumentId] -> StorageTx 'ReadWrite [OwnedDocStatusRow]
+    fetchOneChunk chunk =
+        let sql :: SQLite.Query
+            sql = SQLite.Query
+                ( "SELECT id, deleted_at, storage_bytes\
+                  \ FROM documents\
+                  \ WHERE owner_id = ? AND id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
 
-    chunkBatchList :: Int -> [a] -> [[a]]
-    chunkBatchList _ [] = []
-    chunkBatchList size xs =
-        let (hd, tl) = splitAt size xs
-        in  hd : chunkBatchList size tl
+            params :: [SQLite.SQLData]
+            params = SQLite.SQLText (toText uid) : map (SQLite.SQLText . toText) chunk
+        in  txQuery sql params
 
-    placeholdersFor :: [a] -> Text
-    placeholdersFor xs = Txt.intercalate ", " (replicate (length xs) "?")
+insertOwnedRow ::
+       Map DocumentId (Maybe Int64, Int64)
+    -> OwnedDocStatusRow
+    -> Either StorageError (Map DocumentId (Maybe Int64, Int64))
+insertOwnedRow acc row = do
+    did <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
+    Right (Map.insert did (row.deletedAt, row.storageBytes) acc)
 
-    fetchOwnedRowsInChunks :: UserId -> [DocumentId] -> StorageTx 'ReadWrite [OwnedDocStatusRow]
-    fetchOwnedRowsInChunks uid docIds =
-        concat <$> mapM fetchOneChunk (chunkBatchList maxBatchSqlChunk docIds)
-      where
-        fetchOneChunk :: [DocumentId] -> StorageTx 'ReadWrite [OwnedDocStatusRow]
-        fetchOneChunk chunk =
-            let sql :: SQLite.Query
-                sql = SQLite.Query
-                    ( "SELECT id, deleted_at, storage_bytes\
-                      \ FROM documents\
-                      \ WHERE owner_id = ? AND id IN ("
-                        <> placeholdersFor chunk
-                        <> ")"
+executeBatchActionInTx ::
+       UserId
+    -> UTCTime
+    -> [DocumentId]
+    -> Int64
+    -> DocumentBatchAction
+    -> StorageTx 'ReadWrite ()
+executeBatchActionInTx ownerId now eligibleIds totalBytes batchAct = case batchAct of
+    BatchSetFolder mFolder    -> executeBatchSetFolderInTx ownerId eligibleIds mFolder
+    BatchAddTags addTagSet    -> executeBatchAddTagsInTx ownerId eligibleIds addTagSet
+    BatchRemoveTags remTagSet -> executeBatchRemoveTagsInTx ownerId eligibleIds remTagSet
+    BatchSetPinned pinned     -> executeBatchSetPinnedInTx ownerId eligibleIds pinned
+    BatchSoftDelete           -> executeBatchSoftDeleteInTx ownerId now eligibleIds totalBytes
+    BatchRestore              -> executeBatchRestoreInTx ownerId eligibleIds totalBytes
+    BatchPermanentDelete      -> executeBatchPermanentDeleteInTx ownerId eligibleIds totalBytes
+
+executeBatchSetFolderInTx ::
+       UserId
+    -> [DocumentId]
+    -> Maybe FolderPath
+    -> StorageTx 'ReadWrite ()
+executeBatchSetFolderInTx ownerId eligibleIds mFolder = do
+    let folderParam :: SQLite.SQLData
+        folderParam = maybe SQLite.SQLNull (SQLite.SQLText . toText) mFolder
+    forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
+        txExecute
+            ( SQLite.Query
+                ( "UPDATE documents SET folder = ?\
+                  \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
+            )
+            (folderParam : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
+
+fetchExistingDocTagsInTx ::
+       UserId
+    -> [DocumentId]
+    -> StorageTx 'ReadWrite (Map Text (Set Text))
+fetchExistingDocTagsInTx ownerId eligibleIds =
+    foldM fetchTagsChunk Map.empty (chunkBatchList maxBatchSqlChunk eligibleIds)
+  where
+    fetchTagsChunk :: Map Text (Set Text) -> [DocumentId] -> StorageTx 'ReadWrite (Map Text (Set Text))
+    fetchTagsChunk acc chunk = do
+        rows <- txQuery
+            ( SQLite.Query
+                ( "SELECT document_id, tag FROM document_tags WHERE owner_id = ? AND document_id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
+            )
+            (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
+            :: StorageTx 'ReadWrite [DocTagRow]
+        pure $ foldl'
+            (\ m row -> Map.insertWith Set.union row.docId (Set.singleton row.tag) m)
+            acc
+            rows
+
+executeBatchAddTagsInTx ::
+       UserId
+    -> [DocumentId]
+    -> TagSet
+    -> StorageTx 'ReadWrite ()
+executeBatchAddTagsInTx ownerId eligibleIds addTagSet = do
+    let addTagTexts :: [Text]
+        addTagTexts = map toText (tagSetToList addTagSet)
+
+        addTagTextSet :: Set Text
+        addTagTextSet = Set.fromList addTagTexts
+    existingMap <- fetchExistingDocTagsInTx ownerId eligibleIds
+    txLiftEither (checkTagCapacity addTagTextSet existingMap eligibleIds)
+    unless (null addTagTexts) $ do
+        let tagValuesSql :: Text
+            tagValuesSql = Txt.intercalate ", " (replicate (length addTagTexts) "(?)")
+
+            tagParams :: [SQLite.SQLData]
+            tagParams = map SQLite.SQLText addTagTexts
+
+            docChunkSize :: Int
+            docChunkSize = max 1 (maxBatchSqlChunk - length addTagTexts - 1)
+        forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk -> do
+            let docValuesSql :: Text
+                docValuesSql = Txt.intercalate ", " (replicate (length docChunk) "(?)")
+
+                insertSql :: SQLite.Query
+                insertSql = SQLite.Query
+                    ( "WITH target_docs(id) AS (VALUES "
+                        <> docValuesSql
+                        <> "), new_tags(tag) AS (VALUES "
+                        <> tagValuesSql
+                        <> ") INSERT OR IGNORE INTO document_tags (document_id, owner_id, tag)\
+                        \ SELECT target_docs.id, ?, new_tags.tag\
+                        \ FROM target_docs CROSS JOIN new_tags"
                     )
 
                 params :: [SQLite.SQLData]
-                params = SQLite.SQLText (toText uid) : map (SQLite.SQLText . toText) chunk
-            in  txQuery sql params
+                params =
+                    map (SQLite.SQLText . toText) docChunk
+                        <> tagParams
+                        <> [SQLite.SQLText (toText ownerId)]
+            txExecute insertSql params
+  where
+    checkTagCapacity :: Set Text -> Map Text (Set Text) -> [DocumentId] -> Either StorageError ()
+    checkTagCapacity _ _ [] = Right ()
+    checkTagCapacity addSet existing (did : rest) =
+        let existingSet :: Set Text
+            existingSet = Map.findWithDefault Set.empty (toText did) existing
 
-    insertOwnedRow ::
-           Map DocumentId (Maybe Int64, Int64)
-        -> OwnedDocStatusRow
-        -> Either StorageError (Map DocumentId (Maybe Int64, Int64))
-    insertOwnedRow acc row = do
-        did <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
-        Right (Map.insert did (row.deletedAt, row.storageBytes) acc)
+            mergedSize :: Int
+            mergedSize = Set.size (Set.union addSet existingSet)
+        in  if mergedSize > maxTagsPerDocument
+                then Left (StorageValidationError (DocumentValError (TooManyTags mergedSize maxTagsPerDocument)))
+                else checkTagCapacity addSet existing rest
 
-    executeBatchAction :: [DocumentId] -> Int64 -> DocumentBatchAction -> StorageTx 'ReadWrite ()
-    executeBatchAction eligibleIds totalBytes batchAct = case batchAct of
-        BatchSetFolder mFolder -> do
-            let folderParam :: SQLite.SQLData
-                folderParam = maybe SQLite.SQLNull (SQLite.SQLText . toText) mFolder
-            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
-                txExecute
-                    ( SQLite.Query
-                        ( "UPDATE documents SET folder = ?\
-                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
-                            <> placeholdersFor chunk
-                            <> ")"
-                        )
+executeBatchRemoveTagsInTx ::
+       UserId
+    -> [DocumentId]
+    -> TagSet
+    -> StorageTx 'ReadWrite ()
+executeBatchRemoveTagsInTx ownerId eligibleIds remTagSet = do
+    let remTagTexts :: [Text]
+        remTagTexts = map toText (tagSetToList remTagSet)
+    unless (null remTagTexts) $ do
+        let tagPlaceholders :: Text
+            tagPlaceholders = placeholdersFor remTagTexts
+
+            tagParams :: [SQLite.SQLData]
+            tagParams = map SQLite.SQLText remTagTexts
+
+            docChunkSize :: Int
+            docChunkSize = max 1 (maxBatchSqlChunk - length remTagTexts - 1)
+        forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk ->
+            txExecute
+                ( SQLite.Query
+                    ( "DELETE FROM document_tags WHERE owner_id = ? AND document_id IN ("
+                        <> placeholdersFor docChunk
+                        <> ") AND tag IN ("
+                        <> tagPlaceholders
+                        <> ")"
                     )
-                    (folderParam : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
-        BatchAddTags addTagSet -> do
-            let addTagTexts :: [Text]
-                addTagTexts = map toText (tagSetToList addTagSet)
+                )
+                (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) docChunk <> tagParams)
 
-                addTagTextSet :: Set Text
-                addTagTextSet = Set.fromList addTagTexts
+executeBatchSetPinnedInTx ::
+       UserId
+    -> [DocumentId]
+    -> Bool
+    -> StorageTx 'ReadWrite ()
+executeBatchSetPinnedInTx ownerId eligibleIds pinned = do
+    let pinnedVal :: SQLite.SQLData
+        pinnedVal = SQLite.SQLInteger (if pinned then 1 else 0)
+    forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
+        txExecute
+            ( SQLite.Query
+                ( "UPDATE documents SET is_pinned = ?\
+                  \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
+            )
+            (pinnedVal : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
 
-                fetchExistingTagsByDoc :: StorageTx 'ReadWrite (Map Text (Set Text))
-                fetchExistingTagsByDoc =
-                    foldM fetchTagsChunk Map.empty (chunkBatchList maxBatchSqlChunk eligibleIds)
+executeBatchSoftDeleteInTx ::
+       UserId
+    -> UTCTime
+    -> [DocumentId]
+    -> Int64
+    -> StorageTx 'ReadWrite ()
+executeBatchSoftDeleteInTx ownerId now eligibleIds totalBytes = do
+    let deletedAtUs :: Int64
+        deletedAtUs = utcTimeToUnixMicros (truncateToMicros now)
+    forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk -> do
+        let idPlaceholders :: Text
+            idPlaceholders = placeholdersFor chunk
 
-                fetchTagsChunk :: Map Text (Set Text) -> [DocumentId] -> StorageTx 'ReadWrite (Map Text (Set Text))
-                fetchTagsChunk acc chunk = do
-                    rows <- txQuery
-                        ( SQLite.Query
-                            ( "SELECT document_id, tag FROM document_tags WHERE owner_id = ? AND document_id IN ("
-                                <> placeholdersFor chunk
-                                <> ")"
-                            )
-                        )
-                        (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
-                        :: StorageTx 'ReadWrite [DocTagRow]
-                    pure $ foldl'
-                        (\ m row -> Map.insertWith Set.union row.docId (Set.singleton row.tag) m)
-                        acc
-                        rows
+            idParams :: [SQLite.SQLData]
+            idParams = map (SQLite.SQLText . toText) chunk
+        txExecute
+            ( SQLite.Query
+                ( "UPDATE documents SET deleted_at = ?, is_pinned = 0\
+                  \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
+                    <> idPlaceholders
+                    <> ")"
+                )
+            )
+            (SQLite.SQLInteger deletedAtUs : SQLite.SQLText (toText ownerId) : idParams)
+        txExecute
+            ( SQLite.Query
+                ( "DELETE FROM document_shares\
+                  \ WHERE owner_id = ? AND document_id IN ("
+                    <> idPlaceholders
+                    <> ")"
+                )
+            )
+            (SQLite.SQLText (toText ownerId) : idParams)
+    adjustUserStorageUsageInTx ownerId (negate totalBytes) totalBytes 0
 
-                checkCapacity :: Map Text (Set Text) -> [DocumentId] -> Either StorageError ()
-                checkCapacity _ [] = Right ()
-                checkCapacity existingMap (did : rest) =
-                    let existingSet :: Set Text
-                        existingSet = Map.findWithDefault Set.empty (toText did) existingMap
+executeBatchRestoreInTx ::
+       UserId
+    -> [DocumentId]
+    -> Int64
+    -> StorageTx 'ReadWrite ()
+executeBatchRestoreInTx ownerId eligibleIds totalBytes = do
+    forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
+        txExecute
+            ( SQLite.Query
+                ( "UPDATE documents SET deleted_at = NULL\
+                  \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
+            )
+            (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
+    adjustUserStorageUsageInTx ownerId totalBytes (negate totalBytes) 0
 
-                        mergedSize :: Int
-                        mergedSize = Set.size (Set.union addTagTextSet existingSet)
-                    in  if mergedSize > maxTagsPerDocument
-                            then Left (StorageValidationError (DocumentValError (TooManyTags mergedSize maxTagsPerDocument)))
-                            else checkCapacity existingMap rest
-
-            existingMap <- fetchExistingTagsByDoc
-            txLiftEither (checkCapacity existingMap eligibleIds)
-            unless (null addTagTexts) $ do
-                let tagValuesSql :: Text
-                    tagValuesSql = Txt.intercalate ", " (replicate (length addTagTexts) "(?)")
-
-                    tagParams :: [SQLite.SQLData]
-                    tagParams = map SQLite.SQLText addTagTexts
-
-                    docChunkSize :: Int
-                    docChunkSize = max 1 (maxBatchSqlChunk - length addTagTexts - 1)
-                forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk -> do
-                    let docValuesSql :: Text
-                        docValuesSql = Txt.intercalate ", " (replicate (length docChunk) "(?)")
-
-                        insertSql :: SQLite.Query
-                        insertSql = SQLite.Query
-                            ( "WITH target_docs(id) AS (VALUES "
-                                <> docValuesSql
-                                <> "), new_tags(tag) AS (VALUES "
-                                <> tagValuesSql
-                                <> ") INSERT OR IGNORE INTO document_tags (document_id, owner_id, tag)\
-                                \ SELECT target_docs.id, ?, new_tags.tag\
-                                \ FROM target_docs CROSS JOIN new_tags"
-                            )
-
-                        params :: [SQLite.SQLData]
-                        params =
-                            map (SQLite.SQLText . toText) docChunk
-                                <> tagParams
-                                <> [SQLite.SQLText (toText ownerId)]
-                    txExecute insertSql params
-        BatchRemoveTags remTagSet -> do
-            let remTagTexts :: [Text]
-                remTagTexts = map toText (tagSetToList remTagSet)
-            unless (null remTagTexts) $ do
-                let tagPlaceholders :: Text
-                    tagPlaceholders = placeholdersFor remTagTexts
-
-                    tagParams :: [SQLite.SQLData]
-                    tagParams = map SQLite.SQLText remTagTexts
-
-                    docChunkSize :: Int
-                    docChunkSize = max 1 (maxBatchSqlChunk - length remTagTexts - 1)
-                forM_ (chunkBatchList docChunkSize eligibleIds) $ \ docChunk ->
-                    txExecute
-                        ( SQLite.Query
-                            ( "DELETE FROM document_tags WHERE owner_id = ? AND document_id IN ("
-                                <> placeholdersFor docChunk
-                                <> ") AND tag IN ("
-                                <> tagPlaceholders
-                                <> ")"
-                            )
-                        )
-                        (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) docChunk <> tagParams)
-        BatchSetPinned pinned -> do
-            let pinnedVal :: SQLite.SQLData
-                pinnedVal = SQLite.SQLInteger (if pinned then 1 else 0)
-            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
-                txExecute
-                    ( SQLite.Query
-                        ( "UPDATE documents SET is_pinned = ?\
-                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
-                            <> placeholdersFor chunk
-                            <> ")"
-                        )
-                    )
-                    (pinnedVal : SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
-        BatchSoftDelete -> do
-            let deletedAtUs :: Int64
-                deletedAtUs = utcTimeToUnixMicros (truncateToMicros now)
-            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk -> do
-                let idPlaceholders :: Text
-                    idPlaceholders = placeholdersFor chunk
-
-                    idParams :: [SQLite.SQLData]
-                    idParams = map (SQLite.SQLText . toText) chunk
-                txExecute
-                    ( SQLite.Query
-                        ( "UPDATE documents SET deleted_at = ?, is_pinned = 0\
-                          \ WHERE owner_id = ? AND deleted_at IS NULL AND id IN ("
-                            <> idPlaceholders
-                            <> ")"
-                        )
-                    )
-                    (SQLite.SQLInteger deletedAtUs : SQLite.SQLText (toText ownerId) : idParams)
-                txExecute
-                    ( SQLite.Query
-                        ( "DELETE FROM document_shares\
-                          \ WHERE owner_id = ? AND document_id IN ("
-                            <> idPlaceholders
-                            <> ")"
-                        )
-                    )
-                    (SQLite.SQLText (toText ownerId) : idParams)
-            adjustUserStorageUsageInTx ownerId (negate totalBytes) totalBytes 0
-        BatchRestore -> do
-            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
-                txExecute
-                    ( SQLite.Query
-                        ( "UPDATE documents SET deleted_at = NULL\
-                          \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
-                            <> placeholdersFor chunk
-                            <> ")"
-                        )
-                    )
-                    (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
-            adjustUserStorageUsageInTx ownerId totalBytes (negate totalBytes) 0
-        BatchPermanentDelete -> do
-            forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
-                txExecute
-                    ( SQLite.Query
-                        ( "DELETE FROM documents\
-                          \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
-                            <> placeholdersFor chunk
-                            <> ")"
-                        )
-                    )
-                    (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
-            adjustUserStorageUsageInTx ownerId 0 (negate totalBytes) 0
+executeBatchPermanentDeleteInTx ::
+       UserId
+    -> [DocumentId]
+    -> Int64
+    -> StorageTx 'ReadWrite ()
+executeBatchPermanentDeleteInTx ownerId eligibleIds totalBytes = do
+    forM_ (chunkBatchList maxBatchSqlChunk eligibleIds) $ \ chunk ->
+        txExecute
+            ( SQLite.Query
+                ( "DELETE FROM documents\
+                  \ WHERE owner_id = ? AND deleted_at IS NOT NULL AND id IN ("
+                    <> placeholdersFor chunk
+                    <> ")"
+                )
+            )
+            (SQLite.SQLText (toText ownerId) : map (SQLite.SQLText . toText) chunk)
+    adjustUserStorageUsageInTx ownerId 0 (negate totalBytes) 0
 
 -- | 指定ユーザー所有のフォルダおよびその配下の子孫フォルダを単一トランザクションで一括リネームする。
 renameFolder ::

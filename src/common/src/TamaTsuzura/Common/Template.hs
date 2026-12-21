@@ -199,49 +199,49 @@ mkTemplateBody = validateTemplateBody . TemplateBody
 
 -- | ユーザーが登録・再利用する文書テンプレート (M66 Phase 3)。
 data DocumentTemplate = DocumentTemplate
-    { tplId            :: !TemplateId
+    { id            :: !TemplateId
       -- ^ テンプレートの一意識別子 (UUIDv4)
-    , tplName          :: !TemplateName
+    , name          :: !TemplateName
       -- ^ 一覧・パレット表示名
-    , tplTitleTemplate :: !TemplateTitlePattern
+    , titleTemplate :: !TemplateTitlePattern
       -- ^ 新規作成時のタイトル雛形 (@{{date}}@ 等対応)
-    , tplBodyTemplate  :: !TemplateBody
+    , bodyTemplate  :: !TemplateBody
       -- ^ 新規作成時の本文雛形 (@{{date}}@ / @{{datetime}}@ / @{{title}}@ 等対応)
-    , tplFormat        :: !DocumentFormat
+    , format        :: !DocumentFormat
       -- ^ 記法フォーマット (Markdown / プレーンテキスト)
-    , tplFolder        :: !(Maybe FolderPath)
+    , folder        :: !(Maybe FolderPath)
       -- ^ 既定フォルダ ('Nothing' で現在の絞り込みフォルダまたはルート)
-    , tplTags          :: !TagSet
+    , tags          :: !TagSet
       -- ^ 既定タグ集合
-    , tplCreatedAt     :: !UTCTime
+    , createdAt     :: !UTCTime
       -- ^ 作成日時 (UTC)
-    , tplUpdatedAt     :: !UTCTime
+    , updatedAt     :: !UTCTime
       -- ^ 更新日時 (UTC)
     } deriving (Eq, Show)
 
 instance ToJSON DocumentTemplate where
     toJSON tpl = Aeson.object
-        [ "id"             .= tpl.tplId
-        , "name"           .= tpl.tplName
-        , "title_template" .= tpl.tplTitleTemplate
-        , "body_template"  .= tpl.tplBodyTemplate
-        , "format"         .= tpl.tplFormat
-        , "folder"         .= tpl.tplFolder
-        , "tags"           .= tpl.tplTags
-        , "created_at"     .= tpl.tplCreatedAt
-        , "updated_at"     .= tpl.tplUpdatedAt
+        [ "id"             .= tpl.id
+        , "name"           .= tpl.name
+        , "title_template" .= tpl.titleTemplate
+        , "body_template"  .= tpl.bodyTemplate
+        , "format"         .= tpl.format
+        , "folder"         .= tpl.folder
+        , "tags"           .= tpl.tags
+        , "created_at"     .= tpl.createdAt
+        , "updated_at"     .= tpl.updatedAt
         ]
 
     toEncoding tpl = Aeson.pairs
-        (  "id"             .= tpl.tplId
-        <> "name"           .= tpl.tplName
-        <> "title_template" .= tpl.tplTitleTemplate
-        <> "body_template"  .= tpl.tplBodyTemplate
-        <> "format"         .= tpl.tplFormat
-        <> "folder"         .= tpl.tplFolder
-        <> "tags"           .= tpl.tplTags
-        <> "created_at"     .= tpl.tplCreatedAt
-        <> "updated_at"     .= tpl.tplUpdatedAt
+        (  "id"             .= tpl.id
+        <> "name"           .= tpl.name
+        <> "title_template" .= tpl.titleTemplate
+        <> "body_template"  .= tpl.bodyTemplate
+        <> "format"         .= tpl.format
+        <> "folder"         .= tpl.folder
+        <> "tags"           .= tpl.tags
+        <> "created_at"     .= tpl.createdAt
+        <> "updated_at"     .= tpl.updatedAt
         )
 
 instance FromJSON DocumentTemplate where
@@ -259,37 +259,37 @@ instance FromJSON DocumentTemplate where
 
 -- | @POST /api/templates@ および @PUT /api/templates/{id}@ 用の登録・更新リクエスト DTO。
 data UpsertTemplateRequest = UpsertTemplateRequest
-    { reqTplName          :: !TemplateName
+    { name          :: !TemplateName
       -- ^ テンプレート名
-    , reqTplTitleTemplate :: !TemplateTitlePattern
+    , titleTemplate :: !TemplateTitlePattern
       -- ^ タイトル雛形 (省略時は空)
-    , reqTplBodyTemplate  :: !TemplateBody
+    , bodyTemplate  :: !TemplateBody
       -- ^ 本文雛形 (省略時は空)
-    , reqTplFormat        :: !DocumentFormat
+    , format        :: !DocumentFormat
       -- ^ 記法フォーマット (省略時は Markdown)
-    , reqTplFolder        :: !(Maybe FolderPath)
+    , folder        :: !(Maybe FolderPath)
       -- ^ 既定フォルダ (省略時は未指定)
-    , reqTplTags          :: !TagSet
+    , tags          :: !TagSet
       -- ^ 既定タグ集合 (省略時は空集合)
     } deriving (Eq, Show)
 
 instance ToJSON UpsertTemplateRequest where
     toJSON req = Aeson.object
-        [ "name"           .= req.reqTplName
-        , "title_template" .= req.reqTplTitleTemplate
-        , "body_template"  .= req.reqTplBodyTemplate
-        , "format"         .= req.reqTplFormat
-        , "folder"         .= req.reqTplFolder
-        , "tags"           .= req.reqTplTags
+        [ "name"           .= req.name
+        , "title_template" .= req.titleTemplate
+        , "body_template"  .= req.bodyTemplate
+        , "format"         .= req.format
+        , "folder"         .= req.folder
+        , "tags"           .= req.tags
         ]
 
     toEncoding req = Aeson.pairs
-        (  "name"           .= req.reqTplName
-        <> "title_template" .= req.reqTplTitleTemplate
-        <> "body_template"  .= req.reqTplBodyTemplate
-        <> "format"         .= req.reqTplFormat
-        <> "folder"         .= req.reqTplFolder
-        <> "tags"           .= req.reqTplTags
+        (  "name"           .= req.name
+        <> "title_template" .= req.titleTemplate
+        <> "body_template"  .= req.bodyTemplate
+        <> "format"         .= req.format
+        <> "folder"         .= req.folder
+        <> "tags"           .= req.tags
         )
 
 instance FromJSON UpsertTemplateRequest where
@@ -305,24 +305,29 @@ instance FromJSON UpsertTemplateRequest where
 -- | 'UpsertTemplateRequest' のドメイン制約 (本文バイト上限等) を検証する。
 validateUpsertTemplateRequest :: UpsertTemplateRequest -> Either ValidationError UpsertTemplateRequest
 validateUpsertTemplateRequest req = do
-    validBody <- validateTemplateBody req.reqTplBodyTemplate
-    Right req
-        { reqTplBodyTemplate = validBody
+    validBody <- validateTemplateBody req.bodyTemplate
+    Right UpsertTemplateRequest
+        { name          = req.name
+        , titleTemplate = req.titleTemplate
+        , bodyTemplate  = validBody
+        , format        = req.format
+        , folder        = req.folder
+        , tags          = req.tags
         }
 
 -- | @GET /api/templates@ のレスポンス DTO。
 newtype TemplateListResponse = TemplateListResponse
-    { tplItems :: [DocumentTemplate]
+    { templates :: [DocumentTemplate]
       -- ^ 所有ユーザーが登録しているテンプレート一覧 (更新日時降順)
     } deriving (Eq, Show)
 
 instance ToJSON TemplateListResponse where
     toJSON res = Aeson.object
-        [ "templates" .= res.tplItems
+        [ "templates" .= res.templates
         ]
 
     toEncoding res = Aeson.pairs
-        ("templates" .= res.tplItems)
+        ("templates" .= res.templates)
 
 instance FromJSON TemplateListResponse where
     parseJSON = Aeson.withObject "TemplateListResponse" $ \ obj ->
@@ -447,7 +452,7 @@ applyTemplateToCreateRequest tzOffsetMins now userTitleInput fallbackFolder fall
         trimmedUserTitle = Txt.strip userTitleInput
 
         rawTitlePattern :: Text
-        rawTitlePattern = toText tpl.tplTitleTemplate
+        rawTitlePattern = toText tpl.titleTemplate
 
         expandedTitleText :: Text
         expandedTitleText
@@ -465,21 +470,21 @@ applyTemplateToCreateRequest tzOffsetMins now userTitleInput fallbackFolder fall
                 else trimmedUserTitle
 
         expandedBodyText :: Text
-        expandedBodyText = expandTemplateVariables tzOffsetMins now bodyTitleVar (toText tpl.tplBodyTemplate)
+        expandedBodyText = expandTemplateVariables tzOffsetMins now bodyTitleVar (toText tpl.bodyTemplate)
 
         resolvedFolder :: Maybe FolderPath
-        resolvedFolder = tpl.tplFolder <|> fallbackFolder
+        resolvedFolder = tpl.folder <|> fallbackFolder
 
         resolvedTags :: TagSet
         resolvedTags =
-            if null (tagSetToList tpl.tplTags)
+            if null (tagSetToList tpl.tags)
                 then fallbackTags
-                else tpl.tplTags
+                else tpl.tags
     validBody <- validateDocumentBody (DocumentBody expandedBodyText)
     Right CreateDocumentRequest
         { title         = clampedTitle
         , body          = validBody
-        , format        = tpl.tplFormat
+        , format        = tpl.format
         , folder        = resolvedFolder
         , tags          = resolvedTags
         , isPinned      = False

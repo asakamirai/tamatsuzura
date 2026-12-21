@@ -112,7 +112,6 @@ import           TamaTsuzura.Client.App
     , SettingsTab(..)
     , WorkspaceLoadState(..)
     , SwrBootPayload(..)
-    , defaultEnabledExtensions
     , isBackupRestoreQuotaError
     , isSwrAuthUnconfirmed
     , isSwrPending
@@ -151,20 +150,10 @@ import           TamaTsuzura.Client.App
     , DraftCenterState(..)
     , WritingStatsState(..)
     , PrefsSyncState(..)
-    , QuickPaletteState(..)
-    , ExtensionRuntimeState(..)
     , RevisionDetailTab(..)
     , ShareAction(..)
     , TemplateAction(..)
-    , resetPreviewCacheState
-    , resetBulkExportState
-    , resetBulkTrashState
-    , resetDraftCenterState
-    , resetWritingStatsState
-    , resetPrefsSyncState
-    , resetQuickPaletteState
     , resetRoutingTransientState
-    , resetExtensionRuntimeState
     , VersionInfoAction(..)
     , ExportModalAction(..)
     , AccountSettingsAction(..)
@@ -191,7 +180,7 @@ import           TamaTsuzura.Client.App
     , OfflineSyncAction(..)
     , PaletteAction(..)
     , PrefsSyncAction(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , NoticeTimerClient(..)
     , PriorSessionAuth(..)
     , ExtensionParamPromptState(..)
@@ -2294,8 +2283,8 @@ spec = do
                     , AccountSettingsAct (InputDeleteAccountPassword "s3cr3t")
                     , RevisionDiffAct OpenDiffBeforeSaveModal
                     , DraftCenterMergeAct OpenDraftCenter
-                    , ShareAct ShareActOpenModal
-                    , ShareAct ShareActCloseModal
+                    , ShareAct ShareOpenModal
+                    , ShareAct ShareCloseModal
                     ]
             mapM_
                 (\ act -> do
@@ -2323,10 +2312,10 @@ spec = do
                     , AccountSettingsAct (LocalCacheCleared (mkSessionSeq 1) (Right ()))
                     , RevisionDiffAct (RevisionListLoaded (mkSessionSeq 1) (mkReqSeq 1) sampleDocId False (Left err401))
                     , DraftCenterMergeAct (ConflictMergeLoaded (mkSessionSeq 1) (mkReqSeq 1) sampleDocId (Left err401) (Left err401))
-                    , ShareAct (ShareActStatusLoaded (mkSessionSeq 1) (mkReqSeq 1) sampleDocId (Left err401))
-                    , ShareAct (ShareActSaved (mkSessionSeq 1) (mkReqSeq 1) sampleDocId False (Left err401))
-                    , ShareAct (ShareActDeleted (mkSessionSeq 1) (mkReqSeq 1) sampleDocId (Left err401))
-                    , ShareAct ShareActPublicExit
+                    , ShareAct (ShareStatusLoaded (mkSessionSeq 1) (mkReqSeq 1) sampleDocId (Left err401))
+                    , ShareAct (ShareSaved (mkSessionSeq 1) (mkReqSeq 1) sampleDocId False (Left err401))
+                    , ShareAct (ShareDeleted (mkSessionSeq 1) (mkReqSeq 1) sampleDocId (Left err401))
+                    , ShareAct SharePublicExit
                     ]
             mapM_
                 (\ act -> do
@@ -2346,16 +2335,16 @@ spec = do
             requiresPendingBodyFlush (RevisionDiffAct (SetRevisionDetailTab RevTabBody)) `shouldBe` False
             requiresPendingBodyFlush (RevisionDiffAct (SetRevisionDetailTab RevTabDiff)) `shouldBe` False
             requiresPendingBodyFlush (RevisionDiffAct (SetRevisionDetailTab RevTabCompare)) `shouldBe` False
-            requiresPendingBodyFlush (TemplateAct TplActFillFromCurrentDoc) `shouldBe` True
-            requiresPendingBodyFlush (TemplateAct TplActOpenModal) `shouldBe` False
+            requiresPendingBodyFlush (TemplateAct TemplateFillFromCurrentDoc) `shouldBe` True
+            requiresPendingBodyFlush (TemplateAct TemplateOpenModal) `shouldBe` False
             shouldCloseOverflowMenus (AccountSettingsAct ToggleAccountSettings) `shouldBe` True
             shouldCloseOverflowMenus (AccountSettingsAct RefreshStorageUsage) `shouldBe` False
             shouldCloseOverflowMenus (MacroAct OpenMacroManagerModal) `shouldBe` True
             shouldCloseOverflowMenus (MacroAct CloseMacroManagerModal) `shouldBe` False
-            shouldCloseOverflowMenus (ShareAct ShareActOpenModal) `shouldBe` True
-            shouldCloseOverflowMenus (ShareAct ShareActCloseModal) `shouldBe` False
-            shouldCloseOverflowMenus (TemplateAct TplActOpenModal) `shouldBe` True
-            shouldCloseOverflowMenus (TemplateAct TplActCloseModal) `shouldBe` False
+            shouldCloseOverflowMenus (ShareAct ShareOpenModal) `shouldBe` True
+            shouldCloseOverflowMenus (ShareAct ShareCloseModal) `shouldBe` False
+            shouldCloseOverflowMenus (TemplateAct TemplateOpenModal) `shouldBe` True
+            shouldCloseOverflowMenus (TemplateAct TemplateCloseModal) `shouldBe` False
 
             -- Password inputs in AccountSettingsAction are redacted in Show output
             let shownPw :: String
@@ -2389,8 +2378,8 @@ spec = do
                                 , cachedPreviewSource = "plain body"
                                 }
                             , macroUiState = ws.macroUiState
-                                { macroRecordSeq = 3
-                                , macroReplaySeq = 5
+                                { recordSeq = 3
+                                , replaySeq = 5
                                 }
                             })
                         st0
@@ -2399,17 +2388,7 @@ spec = do
                 stReset = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stDirty
                 rtReset :: RoutingState
                 rtReset = resetRoutingTransientState stDirty.device.routing
-            -- Direct sub-state reset helpers advance generation counters and clear transient fields
-            (resetPreviewCacheState wsDirty.previewCache).cachedPreviewFormat `shouldBe` FormatMarkdown
-            (resetBulkExportState wsDirty.bulkExport).bulkExportSeq `shouldBe` nextReqSeq wsDirty.bulkExport.bulkExportSeq
-            (resetBulkTrashState wsDirty.bulkTrash).bulkTrashSeq `shouldBe` nextReqSeq wsDirty.bulkTrash.bulkTrashSeq
-            (resetDraftCenterState wsDirty.draftCenter).idleAutoSaveSeq `shouldBe` nextReqSeq wsDirty.draftCenter.idleAutoSaveSeq
-            (resetWritingStatsState wsDirty.writingStats).writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
-            (resetPrefsSyncState wsDirty.prefsSync).userPrefsMutationSeq `shouldBe` nextReqSeq wsDirty.prefsSync.userPrefsMutationSeq
-            (resetQuickPaletteState wsDirty.quickPalette).quickSwitcherReqSeq `shouldBe` nextReqSeq wsDirty.quickPalette.quickSwitcherReqSeq
-            (resetQuickPaletteState wsDirty.quickPalette).quickSwitcherDebSeq `shouldBe` nextReqSeq wsDirty.quickPalette.quickSwitcherDebSeq
-            (resetExtensionRuntimeState stDirty.device.extensionCatalog wsDirty.extRuntime).enabledExtensions
-                `shouldBe` defaultEnabledExtensions stDirty.device.extensionCatalog
+            -- Routing transient reset preserves pending deep link while clearing transient navigation state
             rtReset.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
             rtReset.openingHistoryMode `shouldBe` Nothing
             rtReset.openingFromDeepLink `shouldBe` False
@@ -2420,8 +2399,8 @@ spec = do
             stReset.device.authSessionSeq `shouldBe` nextSessionSeq stDirty.device.authSessionSeq
             stReset.device.resetCounters.rcPreviewDebounceSeq `shouldBe` nextReqSeq wsDirty.previewCache.previewDebounceSeq
             stReset.device.resetCounters.rcWritingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
-            stReset.device.resetCounters.rcMacroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
-            stReset.device.resetCounters.rcMacroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+            stReset.device.resetCounters.rcMacroRecordSeq `shouldBe` (wsDirty.macroUiState.recordSeq + 1)
+            stReset.device.resetCounters.rcMacroReplaySeq `shouldBe` (wsDirty.macroUiState.replaySeq + 1)
             stReset.device.routing.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
             stReset.device.routing.openingHistoryMode `shouldBe` Nothing
             stReset.device.routing.openingFromDeepLink `shouldBe` False
@@ -2438,8 +2417,8 @@ spec = do
             wsFresh.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
             wsFresh.previewCache.cachedPreviewSource `shouldBe` ""
             wsFresh.writingStats.writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
-            wsFresh.macroUiState.macroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
-            wsFresh.macroUiState.macroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+            wsFresh.macroUiState.recordSeq `shouldBe` (wsDirty.macroUiState.recordSeq + 1)
+            wsFresh.macroUiState.replaySeq `shouldBe` (wsDirty.macroUiState.replaySeq + 1)
 
             let stReauthed :: ClientState
                 stReauthed = applyAuthSessionChecked jaMessages stReset.device.authSessionSeq (Right session) stReset
@@ -2450,8 +2429,8 @@ spec = do
             wsReauthed.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
             wsReauthed.previewCache.cachedPreviewSource `shouldBe` ""
             wsReauthed.writingStats.writingStatsDebounceSeq `shouldBe` nextReqSeq wsDirty.writingStats.writingStatsDebounceSeq
-            wsReauthed.macroUiState.macroRecordSeq `shouldBe` (wsDirty.macroUiState.macroRecordSeq + 1)
-            wsReauthed.macroUiState.macroReplaySeq `shouldBe` (wsDirty.macroUiState.macroReplaySeq + 1)
+            wsReauthed.macroUiState.recordSeq `shouldBe` (wsDirty.macroUiState.recordSeq + 1)
+            wsReauthed.macroUiState.replaySeq `shouldBe` (wsDirty.macroUiState.replaySeq + 1)
             stReauthed.device.routing.pendingDeepLinkDocId `shouldBe` Just deepLinkDocId
             stReauthed.device.extensionCatalog `shouldBe` stDirty.device.extensionCatalog
 
@@ -3333,11 +3312,11 @@ spec = do
                 , DocumentsAct (SoftDeleteDocument docBase.id)
                 , DocumentsAct RequestCreateDocument
                 , AuthAct RequestLogout
-                , TemplateAct TplActOpenModal
+                , TemplateAct TemplateOpenModal
                 , BackupZipAct OpenBackupZipModal
                 , RevisionDiffAct OpenDiffBeforeSaveModal
                 , DraftCenterMergeAct OpenDraftCenter
-                , ShareAct ShareActOpenModal
+                , ShareAct ShareOpenModal
                 , OfflineSyncAct (NetworkStatusChanged NetworkOnline)
                 , AuthAct RefreshAll
                 , OfflineSyncAct TriggerSyncQueue
@@ -3411,16 +3390,16 @@ spec = do
                 , DocumentsAct RequestRestoreAllTrash
                 , DocumentsAct RequestEmptyTrash
                 , DocumentsAct ConfirmEmptyTrash
-                , BulkOrganizeAct BulkActSubmitSoftDelete
-                , BulkOrganizeAct (BulkActOpenFolderManage folderForGuard)
-                , BulkOrganizeAct BulkActToggleTagManager
+                , BulkOrganizeAct BulkSubmitSoftDelete
+                , BulkOrganizeAct (BulkOpenFolderManage folderForGuard)
+                , BulkOrganizeAct BulkToggleTagManager
                 , PaletteAct (ExecutePaletteAppCommand AppCmdOpenAccountSettings)
                 , AccountSettingsAct ToggleAccountSettings
                 , AccountSettingsAct SubmitAccountProfile
                 , AccountSettingsAct ConfirmRevokeAllSessions
                 , AccountSettingsAct ConfirmDeleteAccount
                 , RevisionDiffAct OpenDiffBeforeSaveModal
-                , TemplateAct TplActOpenModal
+                , TemplateAct TemplateOpenModal
                 , DocumentsAct SaveCurrentDocument
                 ]
                 stPromotedWithSelection
@@ -3433,7 +3412,7 @@ spec = do
             wsBlockedPostPromo.bulkTrash.isBulkTrashMutating `shouldBe` False
             wsBlockedPostPromo.bulkOrganize.isMutating `shouldBe` False
             wsBlockedPostPromo.bulkOrganize.managingFolder `shouldBe` Nothing
-            wsBlockedPostPromo.bulkOrganize.tagManagerOpen `shouldBe` False
+            wsBlockedPostPromo.bulkOrganize.isTagManagerOpen `shouldBe` False
             -- Only the single background revalidation GET was issued; zero mutating PUT/POST/DELETE requests
             readIORef reqRef1 >>= (\ reqs -> map (\ r -> (r.method, r.url)) reqs `shouldBe` [(MethodGet, "/api/documents/doc-swr-1")])
             -- Running revalidation fires GET /api/documents/doc-swr-1, persists PWA doc, then flushes queued swrPendingSave via PUT
@@ -3852,7 +3831,7 @@ spec = do
                     (\ ws -> ws
                         { isLoadingDocuments = True
                         , listRequestSeq     = mkReqSeq 2
-                        , templateModal      = ws.templateModal { tplLoading = True, tplRequestSeq = mkReqSeq 3 }
+                        , templateModal      = ws.templateModal { loading = True, requestSeq = mkReqSeq 3 }
                         })
                     authBase
             (stAfter, _) <- runActionQueue env
@@ -3870,7 +3849,7 @@ spec = do
             wsAfter <- expectWorkspace stAfter
             wsAfter.isLoadingDocuments `shouldBe` False
             map (.id) wsAfter.documentSummaries `shouldBe` [docA.id]
-            wsAfter.templateModal.tplLoading `shouldBe` False
+            wsAfter.templateModal.loading `shouldBe` False
             calledUrls <- readIORef calledUrlsRef
             any (Txt.isInfixOf "/api/templates") calledUrls `shouldBe` True
             any (Txt.isInfixOf "/api/documents") calledUrls `shouldBe` False
@@ -3935,7 +3914,7 @@ spec = do
                     , OfflineSyncAct TriggerSyncQueue
                     , PrefsSyncAct TriggerSyncPreferencesNow
                     , ShortcutEditorAct OpToggleEditMode
-                    , TemplateAct TplActOpenModal
+                    , TemplateAct TemplateOpenModal
                     , BackupZipAct RequestImportDocument
                     , PendingBodySynced (DocumentsAct SaveCurrentDocument) Nothing
                     , PendingBodySynced (DisplayAct DismissNotice) Nothing
@@ -3997,10 +3976,10 @@ spec = do
                 env = baseEnv
                     { readLocationOrigin = modifyIORef' originCallsRef (+ 1) >> pure "https://di-test.example.test"
                     }
-            (stAfter, _) <- runActionQueue env [ShareAct ShareActOpenModal] authBase
+            (stAfter, _) <- runActionQueue env [ShareAct ShareOpenModal] authBase
             wsAfter <- expectWorkspace stAfter
             readIORef originCallsRef `shouldReturn` 1
-            wsAfter.shareModal.shareOriginUrl `shouldBe` "https://di-test.example.test"
+            wsAfter.shareModal.originUrl `shouldBe` "https://di-test.example.test"
 
     describe "M79 Phase 2 (RF-CLH-02 / RF-CLH-03 / RF-CLH-04 / RF-WEB-03): Primitives, Escape priority, Merge shortcuts, and diffed UiKeyContext" $ do
         it "enforces LruCache capacity/touch/protection, AsyncData transitions, SecretText redaction, and SyncLockState predicates" $ do
@@ -4076,7 +4055,7 @@ spec = do
                 stBusyWithToast = setStickyNotice "通知" $ withWs
                     (\ ws -> ws
                         { activeModal   = Just ModalShare
-                        , shareModal    = ws.shareModal { shareSubmitting = True }
+                        , shareModal    = ws.shareModal { submitting = True }
                         , activeMenu    = Just MenuWritingStats
                         , zenModeActive = True
                         })
@@ -4384,22 +4363,22 @@ spec = do
             wsAfterCloseTry <- expectWorkspace stAfterCloseTry
             wsAfterCloseTry.activeModal `shouldBe` Just ModalBackupZip
 
-            -- M-5: Stale ShareActOriginLoaded / ShareActUrlCopied from an old SessionSeq are ignored
+            -- M-5: Stale ShareOriginLoaded / ShareUrlCopied from an old SessionSeq are ignored
             let stShareOpen = withWs
                     (\ ws -> ws
                         { activeModal = Just ModalShare
                         , shareModal  = ws.shareModal
-                            { shareFetchSeq  = mkReqSeq 5
-                            , shareOriginUrl = "https://current.example.test"
+                            { fetchSeq  = mkReqSeq 5
+                            , originUrl = "https://current.example.test"
                             }
                         })
                     stBase
                 staleSeq = mkSessionSeq 9999
-            (stAfterStaleOrigin, _) <- runUpdateStep env (ShareAct (ShareActOriginLoaded staleSeq (mkReqSeq 5) "https://stale.example.test")) stShareOpen
+            (stAfterStaleOrigin, _) <- runUpdateStep env (ShareAct (ShareOriginLoaded staleSeq (mkReqSeq 5) "https://stale.example.test")) stShareOpen
             wsAfterStaleOrigin <- expectWorkspace stAfterStaleOrigin
-            wsAfterStaleOrigin.shareModal.shareOriginUrl `shouldBe` "https://current.example.test"
+            wsAfterStaleOrigin.shareModal.originUrl `shouldBe` "https://current.example.test"
 
-            (stAfterStaleCopy, _) <- runUpdateStep env (ShareAct (ShareActUrlCopied staleSeq (mkReqSeq 5) (Right ()))) stShareOpen
+            (stAfterStaleCopy, _) <- runUpdateStep env (ShareAct (ShareUrlCopied staleSeq (mkReqSeq 5) (Right ()))) stShareOpen
             stAfterStaleCopy.device.statusNotice `shouldBe` Nothing
 
             -- M-6: EvtEscapePressed dismissing auto-dismiss toast runs noticeTimer.cancelTimer exactly once (no double post-hook)
@@ -4477,15 +4456,15 @@ spec = do
             doc <- mkSampleDocument "doc-m80-idem" "冪等作成文書"
             let sampleTpl :: DocumentTemplate
                 sampleTpl = DocumentTemplate
-                    { tplId            = tplId
-                    , tplName          = tplName
-                    , tplTitleTemplate = emptyTemplateTitlePattern
-                    , tplBodyTemplate  = emptyTemplateBody
-                    , tplFormat        = FormatMarkdown
-                    , tplFolder        = Nothing
-                    , tplTags          = emptyTagSet
-                    , tplCreatedAt     = sampleUtcTime
-                    , tplUpdatedAt     = sampleUtcTime
+                    { id            = tplId
+                    , name          = tplName
+                    , titleTemplate = emptyTemplateTitlePattern
+                    , bodyTemplate  = emptyTemplateBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , createdAt     = sampleUtcTime
+                    , updatedAt     = sampleUtcTime
                     }
             cache <- newEtagCache
             seenReqsRef <- newIORef ([] :: [HttpRequest])

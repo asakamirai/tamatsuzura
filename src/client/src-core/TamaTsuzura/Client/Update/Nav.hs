@@ -55,7 +55,7 @@ import           TamaTsuzura.Client.FolderTree
     ( collectFolderListFromSummaries
     )
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatValidationError
     )
@@ -587,7 +587,7 @@ handlePostOpenIdleHydrationFired env seqNo = do
                     withAuthedApi env $ \ api -> do
                         now <- env.getCurrentUtcTime
                         let sections = Set.fromList [BootstrapPreferences, BootstrapCursors]
-                        LifecycleAct . WorkspaceBootstrapLoaded seqNo ws.listRequestSeq ws.templateModal.tplRequestSeq uid ws.filterState.status sections now
+                        LifecycleAct . WorkspaceBootstrapLoaded seqNo ws.listRequestSeq ws.templateModal.requestSeq uid ws.filterState.status sections now
                             <$> fetchWorkspaceBootstrap api sections Nothing Nothing
                 unless shouldPullPrefs $
                     withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
@@ -1105,7 +1105,7 @@ loadAuthenticatedWorkspace env = do
                 nextListSeq = nextReqSeq ws.listRequestSeq
 
                 nextTplSeq :: ReqSeq TemplatesFetchTag
-                nextTplSeq = nextReqSeq ws.templateModal.tplRequestSeq
+                nextTplSeq = nextReqSeq ws.templateModal.requestSeq
 
                 isOnline :: Bool
                 isOnline = st.device.networkStatus == NetworkOnline
@@ -1123,7 +1123,7 @@ loadAuthenticatedWorkspace env = do
                 , docViewModesLoading    = True
                 , templateModal          =
                     if isOnline
-                        then w.templateModal { tplLoading = True, tplRequestSeq = nextTplSeq }
+                        then w.templateModal { loading = True, requestSeq = nextTplSeq }
                         else w.templateModal
                 , prefsSync              = w.prefsSync
                     { prefsLocalLoading = True

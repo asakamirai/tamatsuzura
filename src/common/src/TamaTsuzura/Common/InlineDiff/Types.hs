@@ -2,6 +2,7 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 -- | インライン差分・Unified / Side-by-Side 表示行・3-way マージ競合強調の型定義と安全上限。
 module TamaTsuzura.Common.InlineDiff.Types
@@ -35,13 +36,14 @@ module TamaTsuzura.Common.InlineDiff.Types
     , singleIfNonEmpty
     ) where
 
-import           Data.Text               (Text)
-import qualified Data.Text               as Txt
-import           GHC.Records             (HasField(..))
+import           Data.Text                 (Text)
+import qualified Data.Text                 as Txt
+import           GHC.Records               (HasField(..))
 import           TamaTsuzura.Common.Diff
     ( DiffHunk
     , DiffLineKind(..)
     )
+import           TamaTsuzura.Common.ToText (ToText(..))
 
 -- | 単一行のインライン差分計算を許容する最大文字数。
 -- @Txt.compareLength@ で O(maxInlineLineChars) に境界判定することで、
@@ -80,7 +82,14 @@ data InlineSegmentKind
       -- ^ 旧・新テキスト間で共通の断片
     | InlineChanged
       -- ^ 削除または追加として強調表示する差分断片
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText InlineSegmentKind where
+    toText InlineEqual   = "equal"
+    toText InlineChanged = "changed"
+
+instance Show InlineSegmentKind where
+    show = Txt.unpack . toText
 
 -- | 行内の連続した同一種別テキスト断片。
 -- 不変条件: 空文字列は含まず、同一リスト内で隣接する要素は必ず異なる 'InlineSegmentKind' を持つ。
@@ -154,7 +163,14 @@ data DiffDisplayMode
       -- ^ 従来の単一カラム Unified 表示
     | DiffModeSideBySide
       -- ^ 広幅画面向けの左右並列 Side-by-Side 表示
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText DiffDisplayMode where
+    toText DiffModeUnified    = "unified"
+    toText DiffModeSideBySide = "side_by_side"
+
+instance Show DiffDisplayMode where
+    show = Txt.unpack . toText
 
 -- | Side-by-Side 表示における片側 1 セル分の行情報。
 -- 左右の削除／追加種別は親の 'SideBySideChangePair' で静的に確定するため冗長な 'DiffLineKind' を持たない。

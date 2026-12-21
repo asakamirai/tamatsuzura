@@ -6,14 +6,14 @@
 
 -- | エディタツール・執筆統計・ショートカット・キーボードマクロ UI の日英メッセージカタログ。
 module TamaTsuzura.Client.I18n.Editor
-    ( EditorToolsMessages(..)
-    , WritingStatsMessages(..)
+    ( EditorToolsUiMessages(..)
+    , WritingStatsUiMessages(..)
     , ShortcutUiMessages(..)
     , MacroUiMessages(..)
-    , jaEditorToolsMessages
-    , enEditorToolsMessages
-    , jaWritingStatsMessages
-    , enWritingStatsMessages
+    , jaEditorToolsUiMessages
+    , enEditorToolsUiMessages
+    , jaWritingStatsUiMessages
+    , enWritingStatsUiMessages
     , jaShortcutUiMessages
     , enShortcutUiMessages
     , jaMacroUiMessages
@@ -24,7 +24,7 @@ import           Data.Text (Text)
 
 -- | 不可視文字可視化・コード折りたたみ・ライブアウトライン UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
-data EditorToolsMessages = EditorToolsMessages
+data EditorToolsUiMessages = EditorToolsUiMessages
     { displayInvisiblesLabel         :: !Text
       -- ^ 表示設定バーの不可視文字グループラベル
     , displayInvisiblesOff           :: !Text
@@ -399,7 +399,7 @@ data EditorToolsMessages = EditorToolsMessages
 
 -- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
 -- 巨大な 'UiMessages' へ直接フィールドを増やすことによる GHC Wasm バイナリ肥大化を避けるため分離している。
-data WritingStatsMessages = WritingStatsMessages
+data WritingStatsUiMessages = WritingStatsUiMessages
     { statsSelectionPrefix       :: !Text
       -- ^ ステータスバーの選択文字数接頭辞
     , statsMultiCursorUnit       :: !Text
@@ -728,15 +728,15 @@ data MacroUiMessages = MacroUiMessages
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
-deriving instance Show EditorToolsMessages
-deriving instance Show WritingStatsMessages
+deriving instance Show EditorToolsUiMessages
+deriving instance Show WritingStatsUiMessages
 deriving instance Show ShortcutUiMessages
 deriving instance Show MacroUiMessages
 #endif
 
 -- | 日本語のエディタツール UI 文言カタログ。
-jaEditorToolsMessages :: EditorToolsMessages
-jaEditorToolsMessages = EditorToolsMessages
+jaEditorToolsUiMessages :: EditorToolsUiMessages
+jaEditorToolsUiMessages = EditorToolsUiMessages
     { displayInvisiblesLabel         = "不可視文字"
     , displayInvisiblesOff           = "非表示"
     , displayInvisiblesOn            = "表示"
@@ -925,8 +925,8 @@ jaEditorToolsMessages = EditorToolsMessages
     }
 
 -- | 英語のエディタツール UI 文言カタログ。
-enEditorToolsMessages :: EditorToolsMessages
-enEditorToolsMessages = EditorToolsMessages
+enEditorToolsUiMessages :: EditorToolsUiMessages
+enEditorToolsUiMessages = EditorToolsUiMessages
     { displayInvisiblesLabel          = "Invisibles"
     , displayInvisiblesOff            = "Hide"
     , displayInvisiblesOn             = "Show"
@@ -1115,8 +1115,8 @@ enEditorToolsMessages = EditorToolsMessages
     }
 
 -- | 日本語の執筆統計 UI 文言カタログ。
-jaWritingStatsMessages :: WritingStatsMessages
-jaWritingStatsMessages = WritingStatsMessages
+jaWritingStatsUiMessages :: WritingStatsUiMessages
+jaWritingStatsUiMessages = WritingStatsUiMessages
     { statsSelectionPrefix       = "選択"
     , statsMultiCursorUnit       = "箇所"
     , statsDetailButtonAria      = "執筆統計の詳細を表示"
@@ -1149,8 +1149,8 @@ jaWritingStatsMessages = WritingStatsMessages
     }
 
 -- | 英語の執筆統計 UI 文言カタログ。
-enWritingStatsMessages :: WritingStatsMessages
-enWritingStatsMessages = WritingStatsMessages
+enWritingStatsUiMessages :: WritingStatsUiMessages
+enWritingStatsUiMessages = WritingStatsUiMessages
     { statsSelectionPrefix           = "Sel"
     , statsMultiCursorUnit           = " cursors"
     , statsDetailButtonAria          = "Show writing statistics details"

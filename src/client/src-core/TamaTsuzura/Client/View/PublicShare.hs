@@ -20,7 +20,7 @@ import qualified Miso.Html.Property               as HP
 import           Miso.String                      (ms)
 import           TamaTsuzura.Client.Action        (ClientAction(..), DisplayAction(..), ShareAction(..))
 import           TamaTsuzura.Client.I18n
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , ShareUiMessages(..)
     , UiMessages(..)
     )
@@ -90,7 +90,7 @@ viewPublicShareHeader msgs state pv =
         sUi = msgs.shareUi
 
         isVertical :: Bool
-        isVertical = pv.pubShareWritingDirection == WritingVertical
+        isVertical = pv.writingDirection == WritingVertical
 
         writingBtnLabel :: Text
         writingBtnLabel =
@@ -115,7 +115,7 @@ viewPublicShareHeader msgs state pv =
                         , HP.aria_ "pressed" (if isVertical then "true" else "false")
                         , HP.aria_ "label" (ms sUi.publicActionToggleWritingAria)
                         , HP.title_ (ms sUi.publicActionToggleWritingAria)
-                        , HE.onClick (ShareAct ShareActPublicToggleWritingDirection)
+                        , HE.onClick (ShareAct SharePublicToggleWritingDirection)
                         ]
                         [ text (ms writingBtnLabel) ]
                   | Just _ <- [publicShareDocumentMaybe pv]
@@ -130,7 +130,7 @@ viewPublicShareHeader msgs state pv =
                        , H.button_
                             [ HP.type_ "button"
                             , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-public-open-app-btn"
-                            , HE.onClick (ShareAct ShareActPublicExit)
+                            , HE.onClick (ShareAct SharePublicExit)
                             ]
                             [ text (ms sUi.publicActionOpenApp) ]
                        ]
@@ -138,7 +138,7 @@ viewPublicShareHeader msgs state pv =
             ]
 
 viewPublicShareContent :: UiMessages -> ClientState -> PublicShareViewState -> View () () ClientState ClientAction
-viewPublicShareContent msgs state pv = case pv.pubSharePhase of
+viewPublicShareContent msgs state pv = case pv.phase of
     PublicShareLoading ->
         H.div_ [ HP.class_ "tt-public-share-card tt-public-share-loading", HP.role_ "status" ]
             [ H.p_ [] [ text (ms sUi.publicLoadingMessage) ] ]
@@ -150,7 +150,7 @@ viewPublicShareContent msgs state pv = case pv.pubSharePhase of
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary"
-                    , HE.onClick (ShareAct ShareActPublicExit)
+                    , HE.onClick (ShareAct SharePublicExit)
                     ]
                     [ text (ms sUi.publicActionOpenApp) ]
                 ]
@@ -163,13 +163,13 @@ viewPublicShareContent msgs state pv = case pv.pubSharePhase of
                 [ H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-primary"
-                    , HE.onClick (ShareAct ShareActPublicRetry)
+                    , HE.onClick (ShareAct SharePublicRetry)
                     ]
                     [ text (ms sUi.publicActionRetry) ]
                 , H.button_
                     [ HP.type_ "button"
                     , HP.class_ "tt-btn tt-btn-secondary"
-                    , HE.onClick (ShareAct ShareActPublicExit)
+                    , HE.onClick (ShareAct SharePublicExit)
                     ]
                     [ text (ms sUi.publicActionOpenApp) ]
                 ]
@@ -201,7 +201,7 @@ viewPasscodeGate msgs state gate =
                         [ H.span_ [ HP.class_ "tt-banner-text" ] [ text (ms errTxt) ] ]
             , H.form_
                 [ HP.class_ "tt-public-passcode-form"
-                , HE.onSubmit (ShareAct ShareActPublicSubmitUnlock)
+                , HE.onSubmit (ShareAct SharePublicSubmitUnlock)
                 ]
                 [ viewPasswordField msgs PasswordFieldConfig
                     { fieldId      = "tt-public-passcode-input"
@@ -212,8 +212,8 @@ viewPasscodeGate msgs state gate =
                     , autoComplete = "off"
                     , isVisible    = gate.showPasscode
                     , isDisabled   = gate.isUnlocking
-                    , onInputAct   = ShareAct . ShareActPublicInputPasscode
-                    , onToggleAct  = ShareAct ShareActPublicTogglePasscodeVisibility
+                    , onInputAct   = ShareAct . SharePublicInputPasscode
+                    , onToggleAct  = ShareAct SharePublicTogglePasscodeVisibility
                     }
                 , H.div_ [ HP.class_ "tt-modal-actions" ]
                     [ H.button_
@@ -243,7 +243,7 @@ viewPublicDocumentArticle msgs state pv doc =
         titleText = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
 
         isVertical :: Bool
-        isVertical = pv.pubShareWritingDirection == WritingVertical
+        isVertical = pv.writingDirection == WritingVertical
 
         (blocks, headings, codeTokens) = resolvePublicShareRender state pv doc
 

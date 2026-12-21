@@ -119,7 +119,7 @@ import           TamaTsuzura.Server.Storage
     , StorageHandle
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
-    , createDocumentWith
+    , createDocumentAt
     , defaultRevisionListFilter
     , defaultStorageConfig
     , getDocument
@@ -138,7 +138,7 @@ import           TamaTsuzura.Server.Storage
     , updateRevisionMetadata
     , withStorage
     )
-import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserWith)
+import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserAt)
 import           TamaTsuzura.Server.Storage.Cursor   (DocumentCursorKey(..), encodeDocumentCursor)
 import           TamaTsuzura.Server.Storage.Revision (computeRevisionContentHash)
 import           TamaTsuzura.Server.Storage.Time     (utcTimeToUnixMicros)
@@ -244,7 +244,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 body2 = DocumentBody "1行目\n2行目を改訂\n3行目\n4行目を追加\n"
 
             -- r1: 新規作成
-            d1 <- mustRight =<< createDocumentWith storage ownerId docId ts1 CreateDocumentRequest
+            d1 <- mustRight =<< createDocumentAt storage ownerId docId ts1 CreateDocumentRequest
                 { title    = t1Title
                 , body     = body1
                 , format   = FormatMarkdown
@@ -387,7 +387,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 ts4 :: UTCTime
                 ts4 = utcAt 2026 11 21 11 30 0
 
-            _ <- mustRight =<< createDocumentWith storage ownerId docId ts1 CreateDocumentRequest
+            _ <- mustRight =<< createDocumentAt storage ownerId docId ts1 CreateDocumentRequest
                 { title    = title1
                 , body     = DocumentBody "v1 line 1\nv1 line 2\n"
                 , format   = FormatMarkdown
@@ -469,7 +469,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- 複数リビジョンチェーンを持つ文書の完全削除で外部キー制約違反が起きず全行消える
             _ <- mustRight =<< withStorage cfg (\ h -> do
-                _ <- mustRight =<< createDocumentWith h ownerId docCascade ts1 CreateDocumentRequest
+                _ <- mustRight =<< createDocumentAt h ownerId docCascade ts1 CreateDocumentRequest
                     { title    = emptyDocumentTitle
                     , body     = DocumentBody "line 1\n"
                     , format   = FormatMarkdown
@@ -518,7 +518,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- 改ざん検知テスト: diff が破損していると CorruptedData を返す
             _ <- mustRight =<< withStorage cfg (\ h -> do
-                _ <- mustRight =<< createDocumentWith h ownerId docTamper ts1 CreateDocumentRequest
+                _ <- mustRight =<< createDocumentAt h ownerId docTamper ts1 CreateDocumentRequest
                     { title    = emptyDocumentTitle
                     , body     = DocumentBody "original\n"
                     , format   = FormatMarkdown
@@ -581,7 +581,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 zeroHash :: Text
                 zeroHash = Txt.replicate 64 "a"
 
-            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h aliceId docAlice ts CreateDocumentRequest
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h aliceId docAlice ts CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody ""
                 , format   = FormatMarkdown
@@ -591,7 +591,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 , revisionNote = Nothing
                 , snapshotLabel = Nothing
                 })
-            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h bobId docBob ts CreateDocumentRequest
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h bobId docBob ts CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody ""
                 , format   = FormatMarkdown
@@ -664,7 +664,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 ts3 :: UTCTime
                 ts3 = utcAt 2026 11 21 14 10 0
 
-            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId ts1 CreateDocumentRequest
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentAt h ownerId docId ts1 CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody "v1\n"
                 , format   = FormatMarkdown
@@ -756,7 +756,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 baseCfg = defaultStorageConfig dbPath
             ownerId <- mustRight =<< withStorage baseCfg (\ h -> Right <$> seedUser h "user-cp" "cp_user")
             docId <- mustRight (mkDocumentId "doc-checkpoint")
-            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 0 0 0) CreateDocumentRequest
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentAt h ownerId docId (utcAt 2026 11 22 0 0 0) CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody "rev-1\n"
                 , format   = FormatMarkdown
@@ -830,7 +830,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 clampBody1 = Txt.unlines (clampLines <> ["mid-v1"] <> clampLines)
                 clampBody2 :: Text
                 clampBody2 = Txt.unlines (clampLines <> ["mid-v2"] <> clampLines)
-            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docClampId (utcAt 2026 11 22 0 5 0) CreateDocumentRequest
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentAt h ownerId docClampId (utcAt 2026 11 22 0 5 0) CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody clampBody1
                 , format   = FormatMarkdown
@@ -877,7 +877,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
                 bodyA = Txt.unlines (map (\ i -> "alpha-line-" <> Txt.pack (show i) <> "-" <> Txt.replicate 50 "A") [1 .. 1100 :: Int])
                 bodyB :: Text
                 bodyB = Txt.unlines (map (\ i -> "beta-line-" <> Txt.pack (show i) <> "-" <> Txt.replicate 50 "B") [1 .. 1100 :: Int])
-            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docId (utcAt 2026 11 22 1 0 0) CreateDocumentRequest
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentAt h ownerId docId (utcAt 2026 11 22 1 0 0) CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody bodyA
                 , format   = FormatMarkdown
@@ -912,7 +912,7 @@ revisionStorageSpec = describe "Revision history SQLite storage" $ do
 
             -- Simulate legacy DB with huge chained diffs > 32 MiB and verify RewindMemoryLimitExceeded guard triggers
             docLegacy <- mustRight (mkDocumentId "doc-m32-rewind-cap")
-            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentWith h ownerId docLegacy (utcAt 2026 11 22 2 0 0) CreateDocumentRequest
+            _ <- mustRight =<< withStorage baseCfg (\ h -> createDocumentAt h ownerId docLegacy (utcAt 2026 11 22 2 0 0) CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = DocumentBody "v1\n"
                 , format   = FormatMarkdown
@@ -1442,7 +1442,7 @@ m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, 
                     body2 = Txt.unlines (map (\ i -> if i == 10 then "line-10-edited" else "line-" <> Txt.pack (show i)) [1 :: Int .. 20] <> ["line-21"])
                     body3 :: Text
                     body3 = Txt.unlines (map (\ i -> if i == 10 then "line-10-final" else "line-" <> Txt.pack (show i)) [1 :: Int .. 19])
-                _ <- mustRight =<< createDocumentWith storage alice docId (utcAt 2026 12 14 1 0 0) CreateDocumentRequest
+                _ <- mustRight =<< createDocumentAt storage alice docId (utcAt 2026 12 14 1 0 0) CreateDocumentRequest
                     { title         = t1
                     , body          = DocumentBody body1
                     , format        = FormatMarkdown
@@ -1698,7 +1698,7 @@ m80RevisionCursorPaginationSpec = describe "M80 Phase 2 (RF-API-06): Revision li
             note5 <- mustRight (mkRevisionNote "milestone beta")
             note7 <- mustRight (mkRevisionNote "milestone gamma")
 
-            _ <- mustRight =<< createDocumentWith storage alice doc1 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
+            _ <- mustRight =<< createDocumentAt storage alice doc1 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
                 { title         = t1
                 , body          = DocumentBody "v1\n"
                 , format        = FormatMarkdown
@@ -1708,7 +1708,7 @@ m80RevisionCursorPaginationSpec = describe "M80 Phase 2 (RF-API-06): Revision li
                 , revisionNote  = Nothing
                 , snapshotLabel = Just lbl1
                 }
-            _ <- mustRight =<< createDocumentWith storage alice doc2 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
+            _ <- mustRight =<< createDocumentAt storage alice doc2 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
                 { title         = t1
                 , body          = DocumentBody "other\n"
                 , format        = FormatMarkdown
@@ -1949,7 +1949,7 @@ seedUser storage rawUid rawUname = do
     uname <- mustRight (mkUsername rawUname)
     pw <- mustRight (mkPassword "valid-password")
     pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
-    stored <- mustRight =<< createUserWith storage uid (utcAt 2026 11 20 0 0 0) uname Nothing pwHash
+    stored <- mustRight =<< createUserAt storage uid (utcAt 2026 11 20 0 0 0) uname Nothing pwHash
     pure stored.profile.id
 
 registerTestUser :: Text -> WaiTest.Session SessionHeaders

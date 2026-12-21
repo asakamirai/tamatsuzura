@@ -66,7 +66,6 @@ module TamaTsuzura.Client.State.DocHelpers
     , toggleSearchWholeWord
     , toggleSearchRegexMode
     , setSearchStatus
-    , normalizeViewMode
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
       -- * Wiki リンク・バックリンク・ドラフトセンター・3-way マージ・軽量比較
@@ -1128,10 +1127,6 @@ setSearchStatus st sp = SearchPanelState
     , matchCapped   = st.matchCapped
     , regexError    = st.regexError
     }
-
--- | 文書フォーマットに応じて表示モードを正規化する (M67 Phase 1 より両形式で全モード有効)。
-normalizeViewMode :: DocumentFormat -> EditorViewMode -> EditorViewMode
-normalizeViewMode _ mode = mode
 
 -- | 文書オープン時に適用する表示モードと、狭幅による 'ModeSplit' 一時フォールバック有無を決定する。
 -- @rememberDocViewMode@ が有効な場合は Markdown / プレーンテキスト双方で当該文書の端末ローカル記憶値を復元し、

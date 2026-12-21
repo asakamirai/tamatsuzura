@@ -112,7 +112,7 @@ import           TamaTsuzura.Client.FileTransfer
 import           TamaTsuzura.Client.FolderTree   (FolderSelection(..))
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatBackupEntryIssue
     , formatBackupParseError

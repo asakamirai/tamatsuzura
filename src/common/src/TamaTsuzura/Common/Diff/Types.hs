@@ -53,7 +53,15 @@ data DiffLineKind
       -- ^ 旧テキストから削除された行 (先頭 @'-'@)
     | AddedLine
       -- ^ 新テキストへ追加された行 (先頭 @'+'@)
-    deriving (Eq, Ord, Enum, Bounded, Show)
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToText DiffLineKind where
+    toText ContextLine = "context"
+    toText RemovedLine = "removed"
+    toText AddedLine   = "added"
+
+instance Show DiffLineKind where
+    show = Txt.unpack . toText
 
 -- | unified diff の 1 行分の表現。
 -- 末尾改行 (@\n@) の有無を明示的に保持することで、末尾改行のないファイルや

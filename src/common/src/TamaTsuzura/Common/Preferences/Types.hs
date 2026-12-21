@@ -164,21 +164,21 @@ instance FromJSON SyncedDisplaySettings where
 -- @untagged=true@ とタグ指定の矛盾や @unfoldered=true@ とフォルダ指定の矛盾を型レベルで排除する。
 -- M54 の 'UserPreferencesPayload' 経由でマルチ端末同期および IndexedDB 永続化の対象となる。
 data SavedSearch = SavedSearch
-    { ssId           :: !Text
+    { id           :: !Text
       -- ^ 一意な識別子 (1..64 文字、制御文字不可。3-way マージキー)
-    , ssName         :: !Text
+    , name         :: !Text
       -- ^ ユーザー表示名 (1..64 文字、制御文字不可)
-    , ssQuery        :: !(Maybe SearchQuery)
+    , query        :: !(Maybe SearchQuery)
       -- ^ 検証済み検索クエリ ('Nothing' はクエリ指定なし、JSON では空文字 @""@ として表現)
-    , ssTagFilter    :: !TagFilter
+    , tagFilter    :: !TagFilter
       -- ^ タグ絞り込み条件 (なし / タグなし / 指定タグ AND・OR)
-    , ssFolderFilter :: !FolderFilter
+    , folderFilter :: !FolderFilter
       -- ^ フォルダ絞り込み条件 (なし / ルート直下 / 指定フォルダ＋サブフォルダ有無)
-    , ssFormat       :: !(Maybe DocumentFormat)
+    , format       :: !(Maybe DocumentFormat)
       -- ^ 文書フォーマット絞り込み ('Nothing' で全形式)
-    , ssPinned       :: !Bool
+    , pinned       :: !Bool
       -- ^ ピン留め文書のみへ絞り込むか
-    , ssSort         :: !(Maybe DocumentSortOrder)
+    , sort         :: !(Maybe DocumentSortOrder)
       -- ^ 並び順 ('Nothing' は現在の並び順または既定を維持)
     } deriving (Eq, Show)
 
@@ -194,39 +194,39 @@ savedSearchFolderWire (FolderFilterPath fp incSub) = (Just fp, False, incSub)
 
 instance ToJSON SavedSearch where
     toJSON ss =
-        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.ssTagFilter
-            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.ssFolderFilter
+        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.tagFilter
+            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.folderFilter
         in  Aeson.object
-                [ "id"                 Aeson..= ss.ssId
-                , "name"               Aeson..= ss.ssName
-                , "query"              Aeson..= maybe "" toText ss.ssQuery
+                [ "id"                 Aeson..= ss.id
+                , "name"               Aeson..= ss.name
+                , "query"              Aeson..= maybe "" toText ss.query
                 , "tags"               Aeson..= ts
                 , "tag_mode"           Aeson..= tagMode
                 , "untagged"           Aeson..= untaggedFlag
                 , "folder"             Aeson..= mFolder
                 , "unfoldered"         Aeson..= unfolderedFlag
                 , "include_subfolders" Aeson..= incS
-                , "format"             Aeson..= ss.ssFormat
-                , "pinned"             Aeson..= ss.ssPinned
-                , "sort"               Aeson..= ss.ssSort
+                , "format"             Aeson..= ss.format
+                , "pinned"             Aeson..= ss.pinned
+                , "sort"               Aeson..= ss.sort
                 ]
 
     toEncoding ss =
-        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.ssTagFilter
-            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.ssFolderFilter
+        let (ts, tagMode, untaggedFlag)     = savedSearchTagWire ss.tagFilter
+            (mFolder, unfolderedFlag, incS) = savedSearchFolderWire ss.folderFilter
         in  Aeson.pairs
-                (  "id"                 Aeson..= ss.ssId
-                <> "name"               Aeson..= ss.ssName
-                <> "query"              Aeson..= maybe "" toText ss.ssQuery
+                (  "id"                 Aeson..= ss.id
+                <> "name"               Aeson..= ss.name
+                <> "query"              Aeson..= maybe "" toText ss.query
                 <> "tags"               Aeson..= ts
                 <> "tag_mode"           Aeson..= tagMode
                 <> "untagged"           Aeson..= untaggedFlag
                 <> "folder"             Aeson..= mFolder
                 <> "unfoldered"         Aeson..= unfolderedFlag
                 <> "include_subfolders" Aeson..= incS
-                <> "format"             Aeson..= ss.ssFormat
-                <> "pinned"             Aeson..= ss.ssPinned
-                <> "sort"               Aeson..= ss.ssSort
+                <> "format"             Aeson..= ss.format
+                <> "pinned"             Aeson..= ss.pinned
+                <> "sort"               Aeson..= ss.sort
                 )
 
 instance FromJSON SavedSearch where
@@ -247,14 +247,14 @@ instance FromJSON SavedSearch where
         pinnedFlag     <- obj Aeson..:! "pinned"             Aeson..!= False
         mSort          <- obj Aeson..:? "sort"
         pure SavedSearch
-            { ssId           = sid
-            , ssName         = sname
-            , ssQuery        = parsedQuery
-            , ssTagFilter    = tagFlt
-            , ssFolderFilter = folderFlt
-            , ssFormat       = mFmt
-            , ssPinned       = pinnedFlag
-            , ssSort         = mSort
+            { id           = sid
+            , name         = sname
+            , query        = parsedQuery
+            , tagFilter    = tagFlt
+            , folderFilter = folderFlt
+            , format       = mFmt
+            , pinned       = pinnedFlag
+            , sort         = mSort
             }
       where
         parseSavedTagFilter :: Bool -> TagFilterMode -> [Text] -> AesonTypes.Parser TagFilter

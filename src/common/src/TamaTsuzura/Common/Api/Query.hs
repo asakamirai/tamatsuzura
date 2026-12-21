@@ -255,8 +255,12 @@ parseDocumentSortOrder raw            = Left (QueryValError (InvalidDocumentSort
 
 -- | 文書一覧検索クエリ (@q@ パラメータ)。
 -- 空白除去後に空でなく、制御文字を含まない 1〜'maxSearchQueryLength' 文字であることを保証する。
-newtype SearchQuery = SearchQuery Text
-    deriving (Eq, Ord, ToText)
+newtype SearchQuery = SearchQuery
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText SearchQuery where
+    toText sq = sq.unWrap
 
 instance Show SearchQuery where
     show = Txt.unpack . toText

@@ -875,9 +875,9 @@ decodePendingSyncSaveListJson = decodeStoreListJson "pending_saves"
 
 -- | IndexedDB カーソル全文検索のデコード済み結果 (一致文書 ID 一覧＋本文スニペット・一致件数・先頭ヒット行)。
 data OfflineBodySearchResult = OfflineBodySearchResult
-    { obsDocIds  :: ![DocumentId]
+    { docIds  :: ![DocumentId]
       -- ^ 一致した文書 ID 一覧
-    , obsMatches :: !(Map DocumentId SearchMatchInfo)
+    , matches :: !(Map DocumentId SearchMatchInfo)
       -- ^ 肯定語一致文書ごとの本文スニペット・一致件数・先頭ヒット行マップ
     } deriving (Eq)
 
@@ -914,7 +914,7 @@ instance FromJSON OfflineBodySearchPayload where
 
 -- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON をデコードする。
 decodeDocumentIdListJson :: Text -> Either Text [DocumentId]
-decodeDocumentIdListJson = fmap (.obsDocIds) . decodeOfflineBodySearchJson
+decodeDocumentIdListJson = fmap (.docIds) . decodeOfflineBodySearchJson
 
 -- | JSFFI の @searchCachedDocumentIds(ownerId, query)@ 応答 JSON から一致文書 ID とスニペットマップをデコードする。
 -- 統一エンベロープ (@{ ok: true, data: { items, snippets } }@) および旧形式の双方を安全に許容する。
@@ -939,8 +939,8 @@ decodeOfflineBodySearchJson rawJson =
                         , Just info <- [AesonTypes.parseMaybe parseJSON val]
                         ]
                 in  Right OfflineBodySearchResult
-                        { obsDocIds  = docIds
-                        , obsMatches = parsedSnips
+                        { docIds  = docIds
+                        , matches = parsedSnips
                         }
             | otherwise ->
                 Left (fromMaybe "Failed to search cached_docs" payload.errMsg)

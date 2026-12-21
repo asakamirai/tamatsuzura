@@ -873,10 +873,10 @@ syncPublicShareCache state = case state.session of
     SessionPublicShare pv prior mTab -> case publicShareDocumentMaybe pv of
         Just doc ->
             let isFresh :: Bool
-                isFresh = case pv.pubShareRenderCache of
+                isFresh = case pv.renderCache of
                     Just cached ->
-                        cached.psrcToken == pv.pubShareToken
-                            && cached.psrcFetchSeq == pv.pubShareFetchSeq
+                        cached.psrcToken == pv.token
+                            && cached.psrcFetchSeq == pv.fetchSeq
                             && cached.psrcUpdatedAt == doc.updatedAt
                             && cached.psrcFormat == doc.format
                     Nothing -> False
@@ -886,19 +886,19 @@ syncPublicShareCache state = case state.session of
                         let (blocks, headings, codeTokens) = parsePublicShareDocument doc
                             nextCache :: PublicShareRenderCache
                             nextCache = PublicShareRenderCache
-                                { psrcToken      = pv.pubShareToken
-                                , psrcFetchSeq   = pv.pubShareFetchSeq
+                                { psrcToken      = pv.token
+                                , psrcFetchSeq   = pv.fetchSeq
                                 , psrcUpdatedAt  = doc.updatedAt
                                 , psrcFormat     = doc.format
                                 , psrcBlocks     = blocks
                                 , psrcHeadings   = headings
                                 , psrcCodeTokens = codeTokens
                                 }
-                        in  state { session = SessionPublicShare pv { pubShareRenderCache = Just nextCache } prior mTab }
+                        in  state { session = SessionPublicShare pv { renderCache = Just nextCache } prior mTab }
         Nothing ->
-            if isNothing pv.pubShareRenderCache
+            if isNothing pv.renderCache
                 then state
-                else state { session = SessionPublicShare pv { pubShareRenderCache = Nothing } prior mTab }
+                else state { session = SessionPublicShare pv { renderCache = Nothing } prior mTab }
     _ -> state
 
 -- | 公開共有文書のパース済み AST・見出し一覧・コードハイライトトークンをキャッシュ優先で解決する。
@@ -907,10 +907,10 @@ resolvePublicShareRender ::
     -> PublicShareViewState
     -> PublicSharedDocument
     -> ([LocatedMarkdownBlock], [OutlineHeading], Map (Maybe Text, Text) [(CodeTokenKind, Text)])
-resolvePublicShareRender _ pv doc = case pv.pubShareRenderCache of
+resolvePublicShareRender _ pv doc = case pv.renderCache of
     Just cached
-        | cached.psrcToken == pv.pubShareToken
-            && cached.psrcFetchSeq == pv.pubShareFetchSeq
+        | cached.psrcToken == pv.token
+            && cached.psrcFetchSeq == pv.fetchSeq
             && cached.psrcUpdatedAt == doc.updatedAt
             && cached.psrcFormat == doc.format ->
             (cached.psrcBlocks, cached.psrcHeadings, cached.psrcCodeTokens)
@@ -946,7 +946,7 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
                     (Map.insert slot (DiffRenderCache key computed) acc, True)
 
             s1 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-            s1 = case (rh.isHistoryOpen && rh.activeTab == RevTabDiff, rh.revisionDetail) of
+            s1 = case (rh.isOpen && rh.activeTab == RevTabDiff, rh.revisionDetail) of
                 (True, Just detail) ->
                     let key :: DiffRenderKey
                         key = mkRevDetailDiffKey state detail
@@ -954,7 +954,7 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
                 _ -> (Map.empty, False)
 
             s2 :: (Map DiffRenderSlot DiffRenderCache, Bool)
-            s2 = case (rh.isHistoryOpen && rh.activeTab == RevTabCompare, rh.compareResult) of
+            s2 = case (rh.isOpen && rh.activeTab == RevTabCompare, rh.compareResult) of
                 (True, Just cmp) ->
                     let key :: DiffRenderKey
                         key = mkRevCompareDiffKey state cmp
@@ -963,7 +963,7 @@ syncDiffRenderCache msgs state = modifyWorkspace syncWs state
 
             s3 :: (Map DiffRenderSlot DiffRenderCache, Bool)
             s3
-                | rh.isHistoryOpen && rh.activeTab == RevTabDraftDiff && isJust rh.revisionDetail =
+                | rh.isOpen && rh.activeTab == RevTabDraftDiff && isJust rh.revisionDetail =
                     let key :: DiffRenderKey
                         key = mkRevDraftDiffKey state
                     in  reuseOrCompute DiffSlotRevDraft key (computeParsedDiffRendered effMode rh.diffLineLimit rh.draftDiffParsed) s2

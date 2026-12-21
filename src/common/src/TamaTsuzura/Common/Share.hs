@@ -1,10 +1,9 @@
-{-# LANGUAGE DataKinds                  #-}
-{-# LANGUAGE DeriveFunctor              #-}
-{-# LANGUAGE DuplicateRecordFields      #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE NoFieldSelectors           #-}
-{-# LANGUAGE OverloadedRecordDot        #-}
-{-# LANGUAGE OverloadedStrings          #-}
+{-# LANGUAGE DataKinds             #-}
+{-# LANGUAGE DeriveFunctor         #-}
+{-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 module TamaTsuzura.Common.Share
     ( -- * 共有リンク識別子・パスコード値型
@@ -61,8 +60,12 @@ import           TamaTsuzura.Common.Validation
 -- | 読み取り専用公開リンクを識別する高エントロピートークン。
 -- 推測攻撃を困難にするため 'minShareTokenLength'〜'maxShareTokenLength' 文字の
 -- URL セーフな ASCII 英数字・ハイフン・アンダースコア (@[A-Za-z0-9_-]@) のみを許可する。
-newtype ShareToken = ShareToken Text
-    deriving (Eq, Ord, ToText)
+newtype ShareToken = ShareToken
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText ShareToken where
+    toText tok = tok.unWrap
 
 instance Show ShareToken where
     show = Txt.unpack . toText

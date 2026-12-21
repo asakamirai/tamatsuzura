@@ -52,7 +52,6 @@ import           TamaTsuzura.Common.Api
     , emptyFolderListResponse
     , emptySystemVersionInfo
     , emptyTagListResponse
-    , emptyWorkspaceBootstrapResponse
     , healthOk
     , mkApiError
     , mkApiErrorWithReason
@@ -367,15 +366,15 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
 
             sampleTpl :: DocumentTemplate
             sampleTpl = DocumentTemplate
-                { tplId            = tplId
-                , tplName          = tplName
-                , tplTitleTemplate = tplPat
-                , tplBodyTemplate  = tplBody
-                , tplFormat        = FormatMarkdown
-                , tplFolder        = Just folder
-                , tplTags          = emptyTagSet
-                , tplCreatedAt     = sampleTime
-                , tplUpdatedAt     = sampleTime
+                { id            = tplId
+                , name          = tplName
+                , titleTemplate = tplPat
+                , bodyTemplate  = tplBody
+                , format        = FormatMarkdown
+                , folder        = Just folder
+                , tags          = emptyTagSet
+                , createdAt     = sampleTime
+                , updatedAt     = sampleTime
                 }
 
             revSummary :: RevisionSummary
@@ -421,7 +420,7 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
                 }
 
             bootstrapResp :: WorkspaceBootstrapResponse
-            bootstrapResp = emptyWorkspaceBootstrapResponse
+            bootstrapResp = WorkspaceBootstrapResponse
                 { documents    = Just (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty Nothing)
                 , tags         = Just emptyTagListResponse
                 , folders      = Just emptyFolderListResponse

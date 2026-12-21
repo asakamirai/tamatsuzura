@@ -305,7 +305,7 @@ validateUserPreferencesPayload raw = do
         | otherwise = do
             validated <- traverse validateSavedSearchEntry items
             let ids :: [Text]
-                ids = map (.ssId) validated
+                ids = map (.id) validated
             if Set.size (Set.fromList ids) /= length ids
                 then Left (prefValidationErr "saved_searches" "saved_searches contains duplicate id values")
                 else Right validated
@@ -313,26 +313,26 @@ validateUserPreferencesPayload raw = do
     validateSavedSearchEntry :: SavedSearch -> Either ValidationError SavedSearch
     validateSavedSearchEntry ss = do
         let cleanId :: Text
-            cleanId = Txt.strip ss.ssId
+            cleanId = Txt.strip ss.id
             cleanName :: Text
-            cleanName = Txt.strip ss.ssName
+            cleanName = Txt.strip ss.name
             normTagFilter :: TagFilter
-            normTagFilter = case ss.ssTagFilter of
+            normTagFilter = case ss.tagFilter of
                 TagFilterTags ts _ | tagSetSize ts == 0 -> TagFilterAll
                 other                                   -> other
-        when (Txt.null cleanId || cleanId /= ss.ssId || Txt.length cleanId > maxSavedSearchIdLength || Txt.any Char.isControl cleanId) $
+        when (Txt.null cleanId || cleanId /= ss.id || Txt.length cleanId > maxSavedSearchIdLength || Txt.any Char.isControl cleanId) $
             Left (prefValidationErr "saved_searches" "Saved search id must be 1..64 non-control characters")
-        when (Txt.null cleanName || Txt.length cleanName > maxSavedSearchNameLength || Txt.any Char.isControl ss.ssName) $
+        when (Txt.null cleanName || Txt.length cleanName > maxSavedSearchNameLength || Txt.any Char.isControl ss.name) $
             Left (prefValidationErr "saved_searches" "Saved search name must be 1..64 non-control characters")
         Right SavedSearch
-            { ssId           = cleanId
-            , ssName         = cleanName
-            , ssQuery        = ss.ssQuery
-            , ssTagFilter    = normTagFilter
-            , ssFolderFilter = ss.ssFolderFilter
-            , ssFormat       = ss.ssFormat
-            , ssPinned       = ss.ssPinned
-            , ssSort         = ss.ssSort
+            { id           = cleanId
+            , name         = cleanName
+            , query        = ss.query
+            , tagFilter    = normTagFilter
+            , folderFilter = ss.folderFilter
+            , format       = ss.format
+            , pinned       = ss.pinned
+            , sort         = ss.sort
             }
 
 -- | @PUT /api/auth/preferences@ リクエスト全体を 'ValidationError' で検証し、
@@ -586,16 +586,16 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
         | srv == base = take maxSavedSearchesCount loc
         | otherwise =
             let baseMap :: Map Text SavedSearch
-                baseMap = Map.fromList [ (ss.ssId, ss) | ss <- base ]
+                baseMap = Map.fromList [ (ss.id, ss) | ss <- base ]
 
                 srvMap :: Map Text SavedSearch
-                srvMap = Map.fromList [ (ss.ssId, ss) | ss <- srv ]
+                srvMap = Map.fromList [ (ss.id, ss) | ss <- srv ]
 
                 locMap :: Map Text SavedSearch
-                locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
+                locMap = Map.fromList [ (ss.id, ss) | ss <- loc ]
 
                 orderedIds :: [Text]
-                orderedIds = dedupPreserveOrder (map (.ssId) loc <> map (.ssId) srv)
+                orderedIds = dedupPreserveOrder (map (.id) loc <> map (.id) srv)
 
                 pickId :: Text -> Maybe SavedSearch
                 pickId sid =
@@ -613,13 +613,13 @@ mergeUserPreferencesPayload mBase serverP localP = UserPreferencesPayload
             in  take maxSavedSearchesCount (mapMaybe pickId orderedIds)
     mergeSavedSearches Nothing srv loc =
         let srvMap :: Map Text SavedSearch
-            srvMap = Map.fromList [ (ss.ssId, ss) | ss <- srv ]
+            srvMap = Map.fromList [ (ss.id, ss) | ss <- srv ]
 
             locMap :: Map Text SavedSearch
-            locMap = Map.fromList [ (ss.ssId, ss) | ss <- loc ]
+            locMap = Map.fromList [ (ss.id, ss) | ss <- loc ]
 
             orderedIds :: [Text]
-            orderedIds = dedupPreserveOrder (map (.ssId) loc <> map (.ssId) srv)
+            orderedIds = dedupPreserveOrder (map (.id) loc <> map (.id) srv)
         in  take maxSavedSearchesCount (mapMaybe (\ sid -> Map.lookup sid locMap <|> Map.lookup sid srvMap) orderedIds)
 
 prefValidationErr :: Text -> Text -> ValidationError

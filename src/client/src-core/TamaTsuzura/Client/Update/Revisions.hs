@@ -228,7 +228,7 @@ handleToggleRevisionHistory env = do
             Just ed
                 | isLocalDocumentId ed.selectedDoc.id -> pure ()
                 | otherwise ->
-                    if ws.revisionHistory.isHistoryOpen
+                    if ws.revisionHistory.isOpen
                         then modifyWorkspaceM $ \ w -> w
                             { revisionHistory = resetRevisionHistory w.revisionHistory
                             }
@@ -239,8 +239,8 @@ handleToggleRevisionHistory env = do
                                 , w
                                     { inspectorTab    = Nothing
                                     , revisionHistory = (resetRevisionHistory w.revisionHistory)
-                                        { isHistoryOpen = True
-                                        , documentId    = Just ed.selectedDoc.id
+                                        { isOpen     = True
+                                        , documentId = Just ed.selectedDoc.id
                                         }
                                     }
                                 )
@@ -254,7 +254,7 @@ handleRefreshRevisionHistory env = do
     case st.session of
         SessionWorkspace mode ws -> case ws.activeEditor of
             Just ed
-                | ws.revisionHistory.isHistoryOpen
+                | ws.revisionHistory.isOpen
                     && st.device.networkStatus == NetworkOnline
                     && isJust (authModeSession mode) -> do
                     modifyWorkspaceM $ \ w -> w
@@ -274,7 +274,7 @@ handleLoadMoreRevisions :: ClientEnv -> Effect () () ClientState ClientAction
 handleLoadMoreRevisions env =
     withWorkspaceM $ \ ws -> case ws.activeEditor of
         Just ed
-            | ws.revisionHistory.isHistoryOpen
+            | ws.revisionHistory.isOpen
                 && not ws.revisionHistory.isLoadingList
                 && not ws.revisionHistory.isLoadingMore
                 && isJust ws.revisionHistory.nextCursor ->
@@ -299,7 +299,7 @@ handleRevisionListLoaded env seqNo reqSeq docId isAppend eList =
         stAfter <- get
         case (eList, workspaceMaybe stAfter) of
             (Right _, Just wsAfter)
-                | wsAfter.revisionHistory.isHistoryOpen
+                | wsAfter.revisionHistory.isOpen
                     && wsAfter.revisionHistory.documentId == Just docId ->
                     case wsAfter.revisionHistory.selectedRevision of
                         Just revNo
@@ -313,7 +313,7 @@ handleRevisionListLoaded env seqNo reqSeq docId isAppend eList =
 handleSelectRevision :: ClientEnv -> RevisionNumber -> Effect () () ClientState ClientAction
 handleSelectRevision env revNo =
     withWorkspaceM $ \ ws -> case ws.activeEditor of
-        Just ed | ws.revisionHistory.isHistoryOpen -> do
+        Just ed | ws.revisionHistory.isOpen -> do
             modify $ \ s -> clearConfirmIf isConfirmRestoreRevision $ modifyWorkspace
                 (\ w -> w
                     { revisionHistory = w.revisionHistory
@@ -432,7 +432,7 @@ handleSetCompareContextLines env rawCtx =
                 SessionWorkspace mode ws ->
                     case (ws.activeEditor, ws.revisionHistory.compareFromRev, ws.revisionHistory.compareToRev) of
                         (Just ed, Just fromRev, Just toRev)
-                            | ws.revisionHistory.isHistoryOpen
+                            | ws.revisionHistory.isOpen
                                 && (isJust ws.revisionHistory.compareResult || ws.revisionHistory.isLoadingCompare)
                                 && st.device.networkStatus == NetworkOnline
                                 && isJust (authModeSession mode) ->
@@ -619,7 +619,7 @@ handleToggleRevisionNamedOnly env = do
     case st.session of
         SessionWorkspace mode ws -> case ws.activeEditor of
             Just ed
-                | ws.revisionHistory.isHistoryOpen
+                | ws.revisionHistory.isOpen
                     && st.device.networkStatus == NetworkOnline
                     && isJust (authModeSession mode) -> do
                     modifyWorkspaceWithDeviceM $ \ d w ->
@@ -650,7 +650,7 @@ handleSubmitRevisionSearch env = do
     case st.session of
         SessionWorkspace mode ws -> case ws.activeEditor of
             Just ed
-                | ws.revisionHistory.isHistoryOpen
+                | ws.revisionHistory.isOpen
                     && st.device.networkStatus == NetworkOnline
                     && isJust (authModeSession mode) ->
                     let raw :: Text
@@ -682,7 +682,7 @@ handleClearRevisionSearch env = do
     case st.session of
         SessionWorkspace mode ws -> case ws.activeEditor of
             Just ed
-                | ws.revisionHistory.isHistoryOpen
+                | ws.revisionHistory.isOpen
                     && st.device.networkStatus == NetworkOnline
                     && isJust (authModeSession mode) -> do
                     modifyWorkspaceWithDeviceM $ \ d w ->
@@ -719,7 +719,7 @@ handleSetRevisionDetailContextLines env rawCtx =
                 SessionWorkspace mode ws ->
                     case (ws.activeEditor, ws.revisionHistory.selectedRevision) of
                         (Just ed, Just revNo)
-                            | ws.revisionHistory.isHistoryOpen
+                            | ws.revisionHistory.isOpen
                                 && st.device.networkStatus == NetworkOnline
                                 && isJust (authModeSession mode) ->
                                 loadRevisionDetailForDocument env ed.selectedDoc.id revNo
@@ -842,7 +842,7 @@ handleSaveRevisionMeta env = do
         SessionWorkspace mode ws ->
             case (authModeSession mode, ws.activeEditor, ws.revisionHistory.editingMetaRev) of
                 (Just session, Just ed, Just targetRev)
-                    | ws.revisionHistory.isHistoryOpen
+                    | ws.revisionHistory.isOpen
                         && not (isTrashed ed.selectedDoc)
                         && not ws.revisionHistory.isSavingMeta
                         && not (authModeIsSwrPending mode)
@@ -908,7 +908,7 @@ handleForkFromRevision env revNo = do
                         || authModeIsSwrPending mode
             in  case (authModeSession mode, ws.activeEditor, ws.revisionHistory.revisionDetail) of
                     (Just _, Just ed, Just detail)
-                        | ws.revisionHistory.isHistoryOpen
+                        | ws.revisionHistory.isOpen
                             && detail.revision == revNo
                             && not isBusy
                             && st.device.networkStatus == NetworkOnline ->
@@ -967,7 +967,7 @@ handleCopyRevisionBody :: ClientEnv -> Effect () () ClientState ClientAction
 handleCopyRevisionBody env = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> case ws.revisionHistory.revisionDetail of
-        Just detail | ws.revisionHistory.isHistoryOpen ->
+        Just detail | ws.revisionHistory.isOpen ->
             io (RevisionDiffAct . RevisionBodyCopied st.device.authSessionSeq <$> env.fileTransfer.copyText (toText detail.body))
         _ -> pure ()
 
@@ -986,7 +986,7 @@ handleRevisionBodyCopied env seqNo eCopied = do
 handleExportRevisionBody :: ClientEnv -> Effect () () ClientState ClientAction
 handleExportRevisionBody env =
     withWorkspaceM $ \ ws -> case ws.revisionHistory.revisionDetail of
-        Just detail | ws.revisionHistory.isHistoryOpen ->
+        Just detail | ws.revisionHistory.isOpen ->
             let rawTitle :: Text
                 rawTitle = Txt.strip (toText detail.title)
 
@@ -1005,7 +1005,7 @@ handleExportRevisionBody env =
 handleCompareRevisions :: ClientEnv -> Effect () () ClientState ClientAction
 handleCompareRevisions env =
     withWorkspaceM $ \ ws -> case (ws.activeEditor, ws.revisionHistory.compareFromRev, ws.revisionHistory.compareToRev) of
-        (Just ed, Just fromRev, Just toRev) | ws.revisionHistory.isHistoryOpen ->
+        (Just ed, Just fromRev, Just toRev) | ws.revisionHistory.isOpen ->
             loadRevisionCompare env ed.selectedDoc.id fromRev toRev
         _ -> pure ()
 
@@ -1100,7 +1100,7 @@ handleRevisionRestored env seqNo docId eDoc =
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
                         when (selectedDocId stAfter == Just doc.id) $ do
                             syncEditorFromCurrentState env True
-                            when (wsAfter.revisionHistory.isHistoryOpen && wsAfter.revisionHistory.documentId == Just doc.id) $
+                            when (wsAfter.revisionHistory.isOpen && wsAfter.revisionHistory.documentId == Just doc.id) $
                                 loadRevisionListForDocument env doc.id False
                             when (wsAfter.inspectorTab == Just InspectorOrganize) $
                                 requestDocumentBacklinks env doc

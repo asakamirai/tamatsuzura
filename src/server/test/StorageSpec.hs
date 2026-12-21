@@ -171,22 +171,22 @@ import           TamaTsuzura.Server.Storage
     , checkDatabaseIntegrity
     , checkStorageHealth
     , createDocument
-    , createDocumentWith
+    , createDocumentAt
     , createDocumentWithIdempotency
     , createDocumentWithIdempotencyStatus
-    , createUserTemplateWith
+    , createTemplateAt
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
     , defaultUserStorageQuotas
     , deleteFolderAt
     , deleteTag
-    , deleteUserTemplate
+    , deleteTemplate
     , getDocument
+    , getTemplate
     , getUserPreferences
     , getUserStorageUsage
     , getUserStorageUsageSummaryAt
-    , getUserTemplate
     , inMemoryStorageConfig
     , inspectStoragePragmas
     , isInternalStorageError
@@ -196,8 +196,8 @@ import           TamaTsuzura.Server.Storage
     , listFolders
     , listTags
     , listTagsWithStatus
+    , listTemplates
     , listUserCursorPositions
-    , listUserTemplates
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
@@ -219,7 +219,7 @@ import           TamaTsuzura.Server.Storage
     , updateDocument
     , updateDocumentAt
     , updateRevisionMetadata
-    , updateUserTemplateAt
+    , updateTemplateAt
     , updateUserTrashRetentionAt
     , updateUserTrashRetentionResultAt
     , upsertUserCursorPositionsAt
@@ -227,7 +227,7 @@ import           TamaTsuzura.Server.Storage
     , withRequestStorage
     , withStorage
     )
-import           TamaTsuzura.Server.Storage.Auth       (StoredUser(..), createUserWith, deleteUserById)
+import           TamaTsuzura.Server.Storage.Auth       (StoredUser(..), createUserAt, deleteUserById)
 import           TamaTsuzura.Server.Storage.Connection (synchronousPragmaForJournalMode)
 import           TamaTsuzura.Server.Storage.Cursor
     ( DocumentCursorKey(..)
@@ -497,7 +497,7 @@ schemaAndConcurrencySpec = describe "SQLite schema initialization, WAL, and busy
                     , revisionNote = Nothing
                     , snapshotLabel = Nothing
                     }
-            created <- mustRight =<< withStorage cfg (\ h -> createDocumentWith h ownerId docId createdTime req)
+            created <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h ownerId docId createdTime req)
             fetched <- mustRight =<< withStorage cfg (\ h -> getDocument h ownerId docId)
             fetched `shouldBe` created
 
@@ -761,13 +761,13 @@ documentCrudSpec = describe "Document CRUD operations" $ do
                     , revisionNote = Nothing
                     , snapshotLabel = Nothing
                     }
-            created <- mustRight =<< createDocumentWith storage ownerId docId t1 req
+            created <- mustRight =<< createDocumentAt storage ownerId docId t1 req
             created.id `shouldBe` docId
             created.format `shouldBe` FormatPlainText
             created.folder `shouldBe` Just folder
             created.tags `shouldBe` tags
 
-            dupRes <- createDocumentWith storage ownerId docId t1 req
+            dupRes <- createDocumentAt storage ownerId docId t1 req
             dupRes `shouldBe` Left (DocumentIdAlreadyExists docId)
 
     it "rejects oversized document bodies (> 5 MiB) on create and update without modifying storage" $
@@ -846,7 +846,7 @@ documentCrudSpec = describe "Document CRUD operations" $ do
 
                 t2 :: UTCTime
                 t2 = utcAt 2026 11 20 11 30 0 500000
-            _ <- mustRight =<< createDocumentWith storage ownerId docId t1 CreateDocumentRequest
+            _ <- mustRight =<< createDocumentAt storage ownerId docId t1 CreateDocumentRequest
                 { title    = title1
                 , body     = DocumentBody "before"
                 , format   = FormatMarkdown
@@ -911,7 +911,7 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
 
                 tDelete2 :: UTCTime
                 tDelete2 = utcAt 2026 11 20 14 0 0 0
-            created <- mustRight =<< createDocumentWith storage ownerId docId tCreate defaultCreateDocumentRequest
+            created <- mustRight =<< createDocumentAt storage ownerId docId tCreate defaultCreateDocumentRequest
 
             -- ゴミ箱移動
             trashed1 <- mustRight =<< softDeleteDocumentAt storage ownerId docId tDelete1
@@ -967,7 +967,7 @@ trashLifecycleSpec = describe "Trash, restore, and permanent delete lifecycle" $
                 tDelete :: UTCTime
                 tDelete = utcAt 2026 11 20 12 30 0 0
             _ <- mustRight =<< withStorage cfg (\ h ->
-                createDocumentWith h ownerId docId tCreate CreateDocumentRequest
+                createDocumentAt h ownerId docId tCreate CreateDocumentRequest
                     { title    = emptyDocumentTitle
                     , body     = DocumentBody "bye"
                     , format   = FormatMarkdown
@@ -1262,7 +1262,7 @@ m51PinAndFoldersSpec = describe "M51 pinning, pinned-first sorting, root filter,
 
             -- Direct creation with isPinned = True
             pinnedOnCreateId <- mustRight (mkDocumentId "doc-pinned-create")
-            pinnedCreated <- mustRight =<< createDocumentWith storage aliceId pinnedOnCreateId tCreate CreateDocumentRequest
+            pinnedCreated <- mustRight =<< createDocumentAt storage aliceId pinnedOnCreateId tCreate CreateDocumentRequest
                 { title    = emptyDocumentTitle
                 , body     = emptyDocumentBody
                 , format   = FormatMarkdown
@@ -1716,7 +1716,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             ownerId <- mustRight =<< withStorage cfg (\ h -> Right <$> seedUser h "user-corrupt" "corrupt_owner")
             docId <- mustRight (mkDocumentId "corrupt-doc")
             _ <- mustRight =<< withStorage cfg (\ h ->
-                createDocumentWith h ownerId docId (utcAt 2026 11 20 12 0 0 0) defaultCreateDocumentRequest)
+                createDocumentAt h ownerId docId (utcAt 2026 11 20 12 0 0 0) defaultCreateDocumentRequest)
             -- sqlite-simple の withConnection には OsPath 版がないため破損データ注入時のみ String へ変換する
             dbStr <- OS.decodeFS dbPath
             SQLite.withConnection dbStr $ \ conn -> do
@@ -1739,7 +1739,7 @@ corruptedDataSpec = describe "Corrupted stored data detection" $ do
             -- Out-of-range is_pinned (e.g. 2) is detected as CorruptedData across get/list/pin paths
             badPinId <- mustRight (mkDocumentId "corrupt-pin-doc")
             _ <- mustRight =<< withStorage cfg (\ h ->
-                createDocumentWith h ownerId badPinId (utcAt 2026 11 20 12 1 0 0) defaultCreateDocumentRequest)
+                createDocumentAt h ownerId badPinId (utcAt 2026 11 20 12 1 0 0) defaultCreateDocumentRequest)
             SQLite.withConnection dbStr $ \ conn -> do
                 SQLite.execute_ conn "PRAGMA ignore_check_constraints = ON"
                 SQLite.execute
@@ -2429,7 +2429,7 @@ m65SearchAndFiltersSpec = describe "M65 Phase 1: FTS5 trigram index, multi-term 
                     docId <- mustRight (mkDocumentId rawId)
                     title <- mustRight (mkDocumentTitle ("文書 " <> rawId))
                     tags <- mustRight (mkTagSetFromTexts rawTags)
-                    mustRight =<< createDocumentWith storage ownerId docId ts CreateDocumentRequest
+                    mustRight =<< createDocumentAt storage ownerId docId ts CreateDocumentRequest
                         { title    = title
                         , body     = DocumentBody ("本文 " <> rawId)
                         , format   = fmt
@@ -2515,16 +2515,16 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
             tplBody <- mustRight (mkTemplateBody "# {{title}}\n- 作業")
             tplFolder <- mustRight (mkFolderPath "work/daily")
             tplTags <- mustRight (mkTagSetFromTexts ["daily"])
-            _ <- mustRight =<< withStorage cfg (\ h -> createUserTemplateWith h alice tplId (utcAt 2026 12 13 9 0 0 0) UpsertTemplateRequest
-                { reqTplName          = tplName
-                , reqTplTitleTemplate = tplTitle
-                , reqTplBodyTemplate  = tplBody
-                , reqTplFormat        = FormatMarkdown
-                , reqTplFolder        = Just tplFolder
-                , reqTplTags          = tplTags
+            _ <- mustRight =<< withStorage cfg (\ h -> createTemplateAt h alice tplId (utcAt 2026 12 13 9 0 0 0) UpsertTemplateRequest
+                { name          = tplName
+                , titleTemplate = tplTitle
+                , bodyTemplate  = tplBody
+                , format        = FormatMarkdown
+                , folder        = Just tplFolder
+                , tags          = tplTags
                 })
-            listed <- mustRight =<< withStorage cfg (`listUserTemplates` alice)
-            map (.tplId) listed.tplItems `shouldBe` [tplId]
+            listed <- mustRight =<< withStorage cfg (`listTemplates` alice)
+            map (.id) listed.templates `shouldBe` [tplId]
 
             -- Deleting the owner cascades removal of document_templates rows
             () <- mustRight =<< withStorage cfg (`deleteUserById` alice)
@@ -2555,74 +2555,74 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
             folder1 <- mustRight (mkFolderPath "work/meetings")
             tags1 <- mustRight (mkTagSetFromTexts ["meeting", "work"])
 
-            created1 <- mustRight =<< createUserTemplateWith storage alice tid1 t1 UpsertTemplateRequest
-                { reqTplName          = name1
-                , reqTplTitleTemplate = title1
-                , reqTplBodyTemplate  = body1
-                , reqTplFormat        = FormatMarkdown
-                , reqTplFolder        = Just folder1
-                , reqTplTags          = tags1
+            created1 <- mustRight =<< createTemplateAt storage alice tid1 t1 UpsertTemplateRequest
+                { name          = name1
+                , titleTemplate = title1
+                , bodyTemplate  = body1
+                , format        = FormatMarkdown
+                , folder        = Just folder1
+                , tags          = tags1
                 }
-            created1.tplCreatedAt `shouldBe` t1
-            created1.tplUpdatedAt `shouldBe` t1
+            created1.createdAt `shouldBe` t1
+            created1.updatedAt `shouldBe` t1
 
-            _ <- mustRight =<< createUserTemplateWith storage alice tid2 t2 UpsertTemplateRequest
-                { reqTplName          = name2
-                , reqTplTitleTemplate = emptyTemplateTitlePattern
-                , reqTplBodyTemplate  = emptyTemplateBody
-                , reqTplFormat        = FormatPlainText
-                , reqTplFolder        = Nothing
-                , reqTplTags          = emptyTagSet
+            _ <- mustRight =<< createTemplateAt storage alice tid2 t2 UpsertTemplateRequest
+                { name          = name2
+                , titleTemplate = emptyTemplateTitlePattern
+                , bodyTemplate  = emptyTemplateBody
+                , format        = FormatPlainText
+                , folder        = Nothing
+                , tags          = emptyTagSet
                 }
-            listAlice1 <- mustRight =<< listUserTemplates storage alice
-            map (.tplId) listAlice1.tplItems `shouldBe` [tid2, tid1]
+            listAlice1 <- mustRight =<< listTemplates storage alice
+            map (.id) listAlice1.templates `shouldBe` [tid2, tid1]
 
             -- Bob sees no templates and gets TemplateNotFound on Alice's template update/delete
-            listBob <- mustRight =<< listUserTemplates storage bob
-            listBob.tplItems `shouldBe` []
-            eBobUpdate <- updateUserTemplateAt storage bob tid1 t3 UpsertTemplateRequest
-                { reqTplName          = name1Updated
-                , reqTplTitleTemplate = title1
-                , reqTplBodyTemplate  = body1
-                , reqTplFormat        = FormatMarkdown
-                , reqTplFolder        = Nothing
-                , reqTplTags          = emptyTagSet
+            listBob <- mustRight =<< listTemplates storage bob
+            listBob.templates `shouldBe` []
+            eBobUpdate <- updateTemplateAt storage bob tid1 t3 UpsertTemplateRequest
+                { name          = name1Updated
+                , titleTemplate = title1
+                , bodyTemplate  = body1
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
                 }
             eBobUpdate `shouldBe` Left (TemplateNotFound tid1)
-            eBobDelete <- deleteUserTemplate storage bob tid1
+            eBobDelete <- deleteTemplate storage bob tid1
             eBobDelete `shouldBe` Left (TemplateNotFound tid1)
 
             -- Alice updates tid1 -> moves to top (updated_at DESC), created_at preserved
-            updated1 <- mustRight =<< updateUserTemplateAt storage alice tid1 t3 UpsertTemplateRequest
-                { reqTplName          = name1Updated
-                , reqTplTitleTemplate = title1
-                , reqTplBodyTemplate  = body1
-                , reqTplFormat        = FormatPlainText
-                , reqTplFolder        = Nothing
-                , reqTplTags          = emptyTagSet
+            updated1 <- mustRight =<< updateTemplateAt storage alice tid1 t3 UpsertTemplateRequest
+                { name          = name1Updated
+                , titleTemplate = title1
+                , bodyTemplate  = body1
+                , format        = FormatPlainText
+                , folder        = Nothing
+                , tags          = emptyTagSet
                 }
-            updated1.tplCreatedAt `shouldBe` t1
-            updated1.tplUpdatedAt `shouldBe` t3
-            updated1.tplFormat `shouldBe` FormatPlainText
-            listAlice2 <- mustRight =<< listUserTemplates storage alice
-            map (.tplId) listAlice2.tplItems `shouldBe` [tid1, tid2]
+            updated1.createdAt `shouldBe` t1
+            updated1.updatedAt `shouldBe` t3
+            updated1.format `shouldBe` FormatPlainText
+            listAlice2 <- mustRight =<< listTemplates storage alice
+            map (.id) listAlice2.templates `shouldBe` [tid1, tid2]
 
             -- Delete tid2 succeeds; second delete returns TemplateNotFound
-            () <- mustRight =<< deleteUserTemplate storage alice tid2
-            deleteUserTemplate storage alice tid2 `shouldReturnEq` Left (TemplateNotFound tid2)
+            () <- mustRight =<< deleteTemplate storage alice tid2
+            deleteTemplate storage alice tid2 `shouldReturnEq` Left (TemplateNotFound tid2)
 
             -- Quota enforcement: up to maxTemplatesPerUser (100) for Bob; 101st fails with TemplateQuotaExceeded
             let mkBulk :: Int -> IO (Either StorageError DocumentTemplate)
                 mkBulk idx = do
                     tid <- mustRight (mkTemplateId ("bob-tpl-" <> Txt.pack (show idx)))
                     tname <- mustRight (mkTemplateName ("Template " <> Txt.pack (show idx)))
-                    createUserTemplateWith storage bob tid t1 UpsertTemplateRequest
-                        { reqTplName          = tname
-                        , reqTplTitleTemplate = emptyTemplateTitlePattern
-                        , reqTplBodyTemplate  = emptyTemplateBody
-                        , reqTplFormat        = FormatMarkdown
-                        , reqTplFolder        = Nothing
-                        , reqTplTags          = emptyTagSet
+                    createTemplateAt storage bob tid t1 UpsertTemplateRequest
+                        { name          = tname
+                        , titleTemplate = emptyTemplateTitlePattern
+                        , bodyTemplate  = emptyTemplateBody
+                        , format        = FormatMarkdown
+                        , folder        = Nothing
+                        , tags          = emptyTagSet
                         }
             mapM_ (\ idx -> do
                 _ <- mustRight =<< mkBulk idx
@@ -2634,7 +2634,7 @@ m66TemplatesSpec = describe "M66 Phase 3: Document templates CRUD, owner isolati
 
             -- Deleting one Bob template frees a slot
             bobTpl1 <- mustRight (mkTemplateId "bob-tpl-1")
-            () <- mustRight =<< deleteUserTemplate storage bob bobTpl1
+            () <- mustRight =<< deleteTemplate storage bob bobTpl1
             _ <- mustRight =<< mkBulk (maxTemplatesPerUser + 1)
 
             -- Oversized body (> 64 KiB) fails validation
@@ -2791,7 +2791,7 @@ m71StorageUsageAndTrashRetentionSpec = describe "M71 Phase 1 storage usage summa
                     listStillThere <- mustRight =<< listDocumentsAt h a tNow defaultDocumentListQuery { status = StatusTrashed }
                     map (.id) listStillThere.documents `shouldBe` [dRec.id]
 
-                    -- At Dec 5 00:00 (exactly 7 days after Nov 28 00:00), createDocumentWith hits doc limit 2,
+                    -- At Dec 5 00:00 (exactly 7 days after Nov 28 00:00), createDocumentAt hits doc limit 2,
                     -- lazily purges expired dRec inside the same transaction, and succeeds!
                     let tSevenDaysLater :: UTCTime
                         tSevenDaysLater = utcAt 2026 12 5 0 0 0 0
@@ -3281,7 +3281,7 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                 initLabel <- mustRight (mkSnapshotLabel "初稿")
                 fWork <- mustRight (mkFolderPath "work/drafts")
                 docTags <- mustRight (mkTagSetFromTexts ["alpha", "beta"])
-                doc1 <- mustRight =<< createDocumentWith h alice docId t0 CreateDocumentRequest
+                doc1 <- mustRight =<< createDocumentAt h alice docId t0 CreateDocumentRequest
                     { title         = docTitle
                     , body          = DocumentBody "参照: [[設定資料]] と [[登場人物]]"
                     , format        = FormatMarkdown
@@ -3339,21 +3339,21 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                 fSub <- mustRight (mkFolderPath "work/drafts/sub")
                 tTags1 <- mustRight (mkTagSetFromTexts ["alpha", "keep"])
                 tTags2 <- mustRight (mkTagSetFromTexts ["alpha", "gamma"])
-                _ <- mustRight =<< createUserTemplateWith h alice tpl1Id t0 UpsertTemplateRequest
-                    { reqTplName          = tplName1
-                    , reqTplTitleTemplate = tplTitlePat
-                    , reqTplBodyTemplate  = tplBody1
-                    , reqTplFormat        = FormatMarkdown
-                    , reqTplFolder        = Just fSub
-                    , reqTplTags          = tTags1
+                _ <- mustRight =<< createTemplateAt h alice tpl1Id t0 UpsertTemplateRequest
+                    { name          = tplName1
+                    , titleTemplate = tplTitlePat
+                    , bodyTemplate  = tplBody1
+                    , format        = FormatMarkdown
+                    , folder        = Just fSub
+                    , tags          = tTags1
                     }
-                _ <- mustRight =<< createUserTemplateWith h alice tpl2Id t1 UpsertTemplateRequest
-                    { reqTplName          = tplName2
-                    , reqTplTitleTemplate = emptyTemplateTitlePattern
-                    , reqTplBodyTemplate  = emptyTemplateBody
-                    , reqTplFormat        = FormatPlainText
-                    , reqTplFolder        = Just fWork
-                    , reqTplTags          = tTags2
+                _ <- mustRight =<< createTemplateAt h alice tpl2Id t1 UpsertTemplateRequest
+                    { name          = tplName2
+                    , titleTemplate = emptyTemplateTitlePattern
+                    , bodyTemplate  = emptyTemplateBody
+                    , format        = FormatPlainText
+                    , folder        = Just fWork
+                    , tags          = tTags2
                     }
                 uWithTpls <- assertZeroDrift h alice
                 uWithTpls.templatesBytes `shouldSatisfy` (> 0)
@@ -3366,9 +3366,9 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                 fFrom <- mustRight (mkFolderPath "work/drafts")
                 fTo <- mustRight (mkFolderPath "projects/novels")
                 _ <- mustRight =<< renameFolder h alice RenameFolderRequest { fromFolder = fFrom, toFolder = fTo }
-                tplsAfterRenF <- mustRight =<< listUserTemplates h alice
+                tplsAfterRenF <- mustRight =<< listTemplates h alice
                 let tplFolderMap :: Map.Map Text (Maybe Text)
-                    tplFolderMap = Map.fromList (map (\ t -> (toText t.tplId, fmap toText t.tplFolder)) tplsAfterRenF.tplItems)
+                    tplFolderMap = Map.fromList (map (\ t -> (toText t.id, fmap toText t.folder)) tplsAfterRenF.templates)
                 Map.lookup "m77-tpl-1" tplFolderMap `shouldBe` Just (Just "projects/novels/sub")
                 Map.lookup "m77-tpl-2" tplFolderMap `shouldBe` Just (Just "projects/novels")
                 _ <- assertZeroDrift h alice
@@ -3377,31 +3377,31 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                 tagAlpha <- mustRight (mkTag "alpha")
                 tagGamma <- mustRight (mkTag "gamma")
                 _ <- mustRight =<< renameTag h alice RenameTagRequest { fromTag = tagAlpha, toTag = tagGamma }
-                tplsAfterRenT <- mustRight =<< listUserTemplates h alice
+                tplsAfterRenT <- mustRight =<< listTemplates h alice
                 let tplTagMap :: Map.Map Text [Text]
-                    tplTagMap = Map.fromList (map (\ t -> (toText t.tplId, map toText (tagSetToList t.tplTags))) tplsAfterRenT.tplItems)
+                    tplTagMap = Map.fromList (map (\ t -> (toText t.id, map toText (tagSetToList t.tags))) tplsAfterRenT.templates)
                 Map.lookup "m77-tpl-1" tplTagMap `shouldBe` Just ["gamma", "keep"]
                 Map.lookup "m77-tpl-2" tplTagMap `shouldBe` Just ["gamma"]
                 _ <- assertZeroDrift h alice
 
                 -- 7. deleteTag removes tag from templates with 0 drift
                 _ <- mustRight =<< deleteTag h alice tagGamma
-                tplsAfterDelT <- mustRight =<< listUserTemplates h alice
+                tplsAfterDelT <- mustRight =<< listTemplates h alice
                 let tplTagMap2 :: Map.Map Text [Text]
-                    tplTagMap2 = Map.fromList (map (\ t -> (toText t.tplId, map toText (tagSetToList t.tplTags))) tplsAfterDelT.tplItems)
+                    tplTagMap2 = Map.fromList (map (\ t -> (toText t.id, map toText (tagSetToList t.tags))) tplsAfterDelT.templates)
                 Map.lookup "m77-tpl-1" tplTagMap2 `shouldBe` Just ["keep"]
                 Map.lookup "m77-tpl-2" tplTagMap2 `shouldBe` Just []
                 _ <- assertZeroDrift h alice
 
                 -- 8. deleteFolderAt clears template folder references to Nothing with 0 drift
                 _ <- mustRight =<< deleteFolderAt h alice t2 DeleteFolderRequest { folder = fTo, mode = FolderDeleteMoveToRoot }
-                tplsAfterDelF <- mustRight =<< listUserTemplates h alice
-                map (.tplFolder) tplsAfterDelF.tplItems `shouldBe` [Nothing, Nothing]
+                tplsAfterDelF <- mustRight =<< listTemplates h alice
+                map (.folder) tplsAfterDelF.templates `shouldBe` [Nothing, Nothing]
                 _ <- assertZeroDrift h alice
 
                 -- 9. Deleting both templates returns templates_bytes to 0
-                () <- mustRight =<< deleteUserTemplate h alice tpl1Id
-                () <- mustRight =<< deleteUserTemplate h alice tpl2Id
+                () <- mustRight =<< deleteTemplate h alice tpl1Id
+                () <- mustRight =<< deleteTemplate h alice tpl2Id
                 uAfterTplDel <- assertZeroDrift h alice
                 uAfterTplDel.templatesBytes `shouldBe` 0
 
@@ -3418,13 +3418,13 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                     uT <- seedUser ht "m77-tight-u" "m77_tight_u"
                     dT <- seedDoc ht uT "m77-tight-doc" t0 "Title" (Txt.replicate 900 "a") Nothing []
                     bigTplBody <- mustRight (mkTemplateBody (Txt.replicate 300 "b"))
-                    eTplOver <- createUserTemplateWith ht uT tpl1Id t0 UpsertTemplateRequest
-                        { reqTplName          = tplName1
-                        , reqTplTitleTemplate = emptyTemplateTitlePattern
-                        , reqTplBodyTemplate  = bigTplBody
-                        , reqTplFormat        = FormatMarkdown
-                        , reqTplFolder        = Nothing
-                        , reqTplTags          = emptyTagSet
+                    eTplOver <- createTemplateAt ht uT tpl1Id t0 UpsertTemplateRequest
+                        { name          = tplName1
+                        , titleTemplate = emptyTemplateTitlePattern
+                        , bodyTemplate  = bigTplBody
+                        , format        = FormatMarkdown
+                        , folder        = Nothing
+                        , tags          = emptyTagSet
                         }
                     eTplOver `shouldSatisfy` isUserQuotaExceeded
                     hugeNote <- mustRight (mkRevisionNote (Txt.replicate 300 "n"))
@@ -3437,7 +3437,7 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                     )
                 pure (Right ()))
 
-    it "supports M80 RF-API-05 storage operations: createDocumentWithIdempotencyStatus, getUserTemplate isolation, and updateUserTrashRetentionResultAt" $
+    it "supports M80 RF-API-05 storage operations: createDocumentWithIdempotencyStatus, getTemplate isolation, and updateUserTrashRetentionResultAt" $
         mustRight =<< withStorage inMemoryStorageConfig (\ h -> do
             alice <- seedUser h "m80-alice" "m80_alice"
             bob   <- seedUser h "m80-bob" "m80_bob"
@@ -3453,7 +3453,7 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
             bobCreated `shouldBe` True
             bobDoc.id `shouldSatisfy` (/= doc1.id)
 
-            -- 2. getUserTemplate returns owned template and enforces strict owner isolation
+            -- 2. getTemplate returns owned template and enforces strict owner isolation
             let t0 :: UTCTime
                 t0 = utcAt 2026 12 10 0 0 0 0
                 tNow :: UTCTime
@@ -3461,19 +3461,19 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
             tplId <- mustRight (mkTemplateId "m80-tpl-1")
             tplName <- mustRight (mkTemplateName "M80 テンプレ")
             tplBody <- mustRight (mkTemplateBody "# M80")
-            createdTpl <- mustRight =<< createUserTemplateWith h alice tplId t0 UpsertTemplateRequest
-                { reqTplName          = tplName
-                , reqTplTitleTemplate = emptyTemplateTitlePattern
-                , reqTplBodyTemplate  = tplBody
-                , reqTplFormat        = FormatMarkdown
-                , reqTplFolder        = Nothing
-                , reqTplTags          = emptyTagSet
+            createdTpl <- mustRight =<< createTemplateAt h alice tplId t0 UpsertTemplateRequest
+                { name          = tplName
+                , titleTemplate = emptyTemplateTitlePattern
+                , bodyTemplate  = tplBody
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
                 }
-            fetchedTpl <- mustRight =<< getUserTemplate h alice tplId
+            fetchedTpl <- mustRight =<< getTemplate h alice tplId
             fetchedTpl `shouldBe` createdTpl
-            getUserTemplate h bob tplId `shouldReturnEq` Left (TemplateNotFound tplId)
+            getTemplate h bob tplId `shouldReturnEq` Left (TemplateNotFound tplId)
             missingTplId <- mustRight (mkTemplateId "m80-tpl-missing")
-            getUserTemplate h alice missingTplId `shouldReturnEq` Left (TemplateNotFound missingTplId)
+            getTemplate h alice missingTplId `shouldReturnEq` Left (TemplateNotFound missingTplId)
 
             -- 3. updateUserTrashRetentionResultAt reports exact purged_count and updated retention
             oldDoc <- seedDoc h alice "m80-old-trash" t0 "Old Trash" "body" Nothing []
@@ -3779,7 +3779,7 @@ seedUser storage rawUid rawUname = do
     uname <- mustRight (mkUsername rawUname)
     pw <- mustRight (mkPassword "password-12345")
     pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
-    stored <- mustRight =<< createUserWith storage uid (utcAt 2026 11 20 7 0 0 0) uname Nothing pwHash
+    stored <- mustRight =<< createUserAt storage uid (utcAt 2026 11 20 7 0 0 0) uname Nothing pwHash
     pure stored.profile.id
 
 seedDoc ::
@@ -3797,7 +3797,7 @@ seedDoc storage ownerId rawId ts rawTitle rawBody mRawFolder rawTags = do
     title <- mustRight (mkDocumentTitle rawTitle)
     mFolder <- traverse (mustRight . mkFolderPath) mRawFolder
     tags <- mustRight (mkTagSetFromTexts rawTags)
-    mustRight =<< createDocumentWith storage ownerId docId ts CreateDocumentRequest
+    mustRight =<< createDocumentAt storage ownerId docId ts CreateDocumentRequest
         { title    = title
         , body     = DocumentBody rawBody
         , format   = FormatMarkdown

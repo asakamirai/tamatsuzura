@@ -514,7 +514,7 @@ openOrToggleInspectorTab env targetTab toggleIfSame = do
             canOpen =
                 isJust ws.activeEditor
                     && isEditorPaneVisible st
-                    && not ws.revisionHistory.isHistoryOpen
+                    && not ws.revisionHistory.isOpen
                     && not blockedByOtherModal
                     && settingsAllowsInspector
                     && (not toggleIfSame || targetTab /= InspectorOutline || (activeDraftOrEmpty st).format == FormatMarkdown)
@@ -697,7 +697,7 @@ ensureFullOfflineStoreLoaded env = do
             io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             when needPrefs $
                 io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-            when (needPrefs && not ws.templateModal.tplServerLoaded && null ws.templates) $
+            when (needPrefs && not ws.templateModal.serverLoaded && null ws.templates) $
                 io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
             unless ws.quickPalette.localRecentLoaded $
                 io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
@@ -743,7 +743,7 @@ ensureTemplatesLoaded env = do
                 && isJust (authModeSession mode)
                 && st.device.networkStatus == NetworkOnline
                 && not ws.workspaceLoad.templatesRequested
-                && not ws.templateModal.tplLoading) $
+                && not ws.templateModal.loading) $
             loadUserTemplatesFromServer env
 
 -- | サイドバー可視化時 (一覧画面遷移・PC サイドバー展開・Zen 解除・広幅リサイズ等) に
@@ -776,7 +776,7 @@ ensureSidebarWorkspaceLoaded env = do
                     nextListSeq = nextReqSeq ws.listRequestSeq
 
                     tplSeq :: ReqSeq TemplatesFetchTag
-                    tplSeq = ws.templateModal.tplRequestSeq
+                    tplSeq = ws.templateModal.requestSeq
 
                     sections :: Set BootstrapSection
                     sections = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
@@ -916,11 +916,11 @@ loadUserTemplatesFromServer env = do
                     authSeq = st.device.authSessionSeq
 
                     nextTplSeq :: ReqSeq TemplatesFetchTag
-                    nextTplSeq = nextReqSeq ws.templateModal.tplRequestSeq
+                    nextTplSeq = nextReqSeq ws.templateModal.requestSeq
                 modifyWorkspaceM $ \ w -> w
                     { templateModal = w.templateModal
-                        { tplLoading    = True
-                        , tplRequestSeq = nextTplSeq
+                        { loading    = True
+                        , requestSeq = nextTplSeq
                         }
                     , workspaceLoad = w.workspaceLoad { templatesRequested = True }
                     }

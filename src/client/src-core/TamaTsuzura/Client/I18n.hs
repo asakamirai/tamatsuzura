@@ -13,8 +13,8 @@ module TamaTsuzura.Client.I18n
     , ShortcutUiMessages(..)
     , VersionUiMessages(..)
     , MacroUiMessages(..)
-    , WritingStatsMessages(..)
-    , EditorToolsMessages(..)
+    , WritingStatsUiMessages(..)
+    , EditorToolsUiMessages(..)
     , PaletteUiMessages(..)
     , OrganizeUiMessages(..)
     , BackupZipUiMessages(..)
@@ -91,10 +91,10 @@ import           TamaTsuzura.Client.I18n.Documents
     , TemplateUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.Editor
-    ( EditorToolsMessages(..)
+    ( EditorToolsUiMessages(..)
     , MacroUiMessages(..)
     , ShortcutUiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.Formatter
     ( LocaleFormatter(..)
@@ -120,6 +120,7 @@ import           TamaTsuzura.Client.I18n.Formatter
     , formatLintFixAllNotice
     , formatListItems
     , formatLocalCacheSummary
+    , formatLoginApiError
     , formatMacroExtStepLabel
     , formatMacroRecordStoppedNotice
     , formatMacroReplayNotice
@@ -143,7 +144,6 @@ import           TamaTsuzura.Client.I18n.Formatter
     , formatTrashRetentionCustomLabel
     , formatTrashRetentionSavedNotice
     , formatValidationError
-    , formatLoginApiError
     , jaLocaleFormatter
     , localeFormatterFor
     , localizeText

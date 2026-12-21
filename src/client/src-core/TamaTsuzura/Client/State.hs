@@ -147,6 +147,7 @@ module TamaTsuzura.Client.State
     , DraftReconcileResult(..)
     , SearchPanelState(..)
     , emptySearchPanelState
+    , setSearchPanelOpen
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , emptyRevisionHistoryState
@@ -181,7 +182,6 @@ module TamaTsuzura.Client.State
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , initialBackupZipModalState
-    , resetBackupZipModalState
     , isBackupRestoreQuotaError
     , MultiImportState(..)
     , emptyMultiImportState
@@ -193,7 +193,6 @@ module TamaTsuzura.Client.State
     , emptyBulkOrganizeState
     , TemplateModalState(..)
     , emptyTemplateModalState
-    , resetTemplateModalState
     , BacklinksData(..)
     , BacklinksState(..)
     , emptyBacklinksState
@@ -211,7 +210,6 @@ module TamaTsuzura.Client.State
     , publicShareDocumentMaybe
     , PreviewCacheState(..)
     , emptyPreviewCacheState
-    , resetPreviewCacheState
     , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
@@ -256,10 +254,8 @@ module TamaTsuzura.Client.State
     , emptyBridgeSyncState
     , BulkExportState(..)
     , emptyBulkExportState
-    , resetBulkExportState
     , BulkTrashState(..)
     , emptyBulkTrashState
-    , resetBulkTrashState
     , BulkExportOnlineStage(..)
     , BulkExportOnlineJob(..)
     , BulkExportOfflineStage(..)
@@ -275,14 +271,11 @@ module TamaTsuzura.Client.State
     , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
-    , resetDraftCenterState
     , WritingStatsState(..)
     , emptyWritingStatsState
-    , resetWritingStatsState
     , setWritingGoals
     , PrefsSyncState(..)
     , emptyPrefsSyncState
-    , resetPrefsSyncState
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
@@ -296,11 +289,9 @@ module TamaTsuzura.Client.State
     , setSavedSearches
     , QuickPaletteState(..)
     , emptyQuickPaletteState
-    , resetQuickPaletteState
     , setRecentDocIds
     , ExtensionRuntimeState(..)
     , initialExtensionRuntimeState
-    , resetExtensionRuntimeState
     , setEnabledExtensions
     , setExtensionParams
     , setPinnedQuickCommands
@@ -320,7 +311,6 @@ module TamaTsuzura.Client.State
     , emptyDocTimestampsCache
     , ViewCacheState(..)
     , emptyViewCacheState
-    , resetViewCacheState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -504,16 +494,8 @@ import           TamaTsuzura.Client.State.SubStates
     , initialSessionResetCounters
     , initialWorkspaceLoadState
     , maxPrefsConflictRetries
-    , resetBulkExportState
-    , resetBulkTrashState
-    , resetDraftCenterState
-    , resetExtensionRuntimeState
-    , resetPrefsSyncState
-    , resetPreviewCacheState
-    , resetQuickPaletteState
     , resetRoutingTransientState
     , resetWorkspaceLoadForSession
-    , resetWritingStatsState
     , setEnabledExtensions
     , setExtensionParams
     , setPinnedQuickCommands
@@ -538,7 +520,6 @@ import           TamaTsuzura.Client.State.ViewCache
     , emptyDocTimestampsCache
     , emptyViewCacheState
     , formatLocalTimestamp
-    , resetViewCacheState
     )
 import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
@@ -1329,11 +1310,11 @@ advanceResetCountersFrom st =
             SessionWorkspace _ ws -> base
                 { rcPreviewDebounceSeq      = nextReqSeq ws.previewCache.previewDebounceSeq
                 , rcWritingStatsDebounceSeq = nextReqSeq ws.writingStats.writingStatsDebounceSeq
-                , rcMacroRecordSeq          = ws.macroUiState.macroRecordSeq + 1
-                , rcMacroReplaySeq          = ws.macroUiState.macroReplaySeq + 1
+                , rcMacroRecordSeq          = ws.macroUiState.recordSeq + 1
+                , rcMacroReplaySeq          = ws.macroUiState.replaySeq + 1
                 }
             SessionPublicShare pv _ _ -> base
-                { rcPublicShareFetchSeq = nextReqSeq pv.pubShareFetchSeq
+                { rcPublicShareFetchSeq = nextReqSeq pv.fetchSeq
                 }
             _ -> base
 
@@ -1458,13 +1439,13 @@ filterStateToTagFilter flt = flt.tagSelection
 -- | 'FilterState' からオフライン検索用の複合条件 ('OfflineDocumentFilter') を構築する。
 filterStateToOfflineFilter :: FilterState -> OfflineDocumentFilter
 filterStateToOfflineFilter flt = OfflineDocumentFilter
-    { offlineStatus       = flt.status
-    , offlineRawSearch    = flt.searchInput
-    , offlineTagFilter    = flt.tagSelection
-    , offlineFolderFilter = filterStateToFolderFilter flt
-    , offlineFormatFilter = flt.selectedFormat
-    , offlinePinnedOnly   = flt.onlyPinned
-    , offlineSortOrder    = flt.sortOrder
+    { status       = flt.status
+    , rawSearch    = flt.searchInput
+    , tagFilter    = flt.tagSelection
+    , folderFilter = filterStateToFolderFilter flt
+    , formatFilter = flt.selectedFormat
+    , pinnedOnly   = flt.onlyPinned
+    , sortOrder    = flt.sortOrder
     }
 
 -- | 'FilterState' から現在選択中の具体フォルダパスを取り出す (すべて・未分類時は 'Nothing')。
@@ -1495,27 +1476,27 @@ filterStateToSavedSearch sid sname flt =
             Right mq -> mq
             Left _   -> Nothing
     in  SavedSearch
-            { ssId           = Txt.take maxSavedSearchIdLength (sanitizeControl sid)
-            , ssName         = Txt.take maxSavedSearchNameLength (sanitizeControl sname)
-            , ssQuery        = parsedQuery
-            , ssTagFilter    = flt.tagSelection
-            , ssFolderFilter = folderFlt
-            , ssFormat       = flt.selectedFormat
-            , ssPinned       = flt.onlyPinned
-            , ssSort         = savedSort
+            { id           = Txt.take maxSavedSearchIdLength (sanitizeControl sid)
+            , name         = Txt.take maxSavedSearchNameLength (sanitizeControl sname)
+            , query        = parsedQuery
+            , tagFilter    = flt.tagSelection
+            , folderFilter = folderFlt
+            , format       = flt.selectedFormat
+            , pinned       = flt.onlyPinned
+            , sort         = savedSort
             }
 
 -- | 保存済み検索 ('SavedSearch') を現在の 'FilterState' へ適用する。
 -- タブ状態 ('status') は維持し、ゴミ箱以外では削除日時ソートを既定ソートへ丸める。
 applySavedSearchToFilterState :: SavedSearch -> FilterState -> FilterState
 applySavedSearchToFilterState ss curFlt =
-    let (parsedFolderSel, incSub) = case ss.ssFolderFilter of
+    let (parsedFolderSel, incSub) = case ss.folderFilter of
             FolderFilterAll             -> (FolderSelectAll, True)
             FolderFilterRoot            -> (FolderSelectRoot, True)
             FolderFilterPath fp inclSub -> (FolderSelectPath fp, inclSub)
 
         rawNextSort :: DocumentSortOrder
-        rawNextSort = fromMaybe defaultDocumentSortOrder ss.ssSort
+        rawNextSort = fromMaybe defaultDocumentSortOrder ss.sort
 
         nextSort :: DocumentSortOrder
         nextSort = case (curFlt.status, rawNextSort) of
@@ -1525,10 +1506,10 @@ applySavedSearchToFilterState ss curFlt =
             (_, ord)             -> ord
     in  FilterState
             { status            = curFlt.status
-            , searchInput       = maybe "" toText ss.ssQuery
-            , tagSelection      = ss.ssTagFilter
-            , selectedFormat    = ss.ssFormat
-            , onlyPinned        = ss.ssPinned
+            , searchInput       = maybe "" toText ss.query
+            , tagSelection      = ss.tagFilter
+            , selectedFormat    = ss.format
+            , onlyPinned        = ss.pinned
             , folderSelection   = parsedFolderSel
             , includeSubfolders = incSub
             , sortOrder         = nextSort
@@ -1664,6 +1645,22 @@ emptySearchPanelState = SearchPanelState
     , regexError    = Nothing
     }
 
+-- | 検索パネルの開閉フラグのみを型安全に差し替える（'RevisionHistoryState.isOpen' との同名フィールド曖昧性回避用）。
+setSearchPanelOpen :: Bool -> SearchPanelState -> SearchPanelState
+setSearchPanelOpen open sp = SearchPanelState
+    { isOpen        = open
+    , showReplace   = sp.showReplace
+    , query         = sp.query
+    , replacement   = sp.replacement
+    , caseSensitive = sp.caseSensitive
+    , wholeWord     = sp.wholeWord
+    , useRegex      = sp.useRegex
+    , matchCount    = sp.matchCount
+    , activeMatch   = sp.activeMatch
+    , matchCapped   = sp.matchCapped
+    , regexError    = sp.regexError
+    }
+
 -- | リビジョン詳細ビューの表示タブ。
 data RevisionDetailTab
     = RevTabBody
@@ -1680,7 +1677,7 @@ data RevisionDetailTab
 -- 文書切替やログアウト時に 'resetRevisionHistory' で世代番号を進めつつ初期化することで、
 -- 旧文書の遅延 API 応答による履歴混入を構造的に防ぐ。
 data RevisionHistoryState = RevisionHistoryState
-    { isHistoryOpen       :: !Bool
+    { isOpen              :: !Bool
       -- ^ 履歴パネルを開いているか
     , documentId          :: !(Maybe DocumentId)
       -- ^ 履歴を保持している対象文書 ID
@@ -1763,7 +1760,7 @@ defaultDiffLineLimit = 400
 -- | 閉じた状態の初期リビジョン履歴状態。
 emptyRevisionHistoryState :: RevisionHistoryState
 emptyRevisionHistoryState = RevisionHistoryState
-    { isHistoryOpen       = False
+    { isOpen              = False
     , documentId          = Nothing
     , listRequestSeq      = initialReqSeq
     , isLoadingList       = False
@@ -2082,59 +2079,59 @@ emptyShortcutEditorState = ShortcutEditorState
 -- | キーボードマクロの録画・協調リプレイ・回数指定モーダル・複数スロット管理モーダルの実行状態。
 -- 巨大な 'ClientState' への直接フィールド増加を抑え、認証切替時のリセット漏れを防ぐため分離している。
 data MacroUiState = MacroUiState
-    { macroRecording        :: !Bool
+    { recording           :: !Bool
       -- ^ 現在マクロ録画中か
-    , macroStepCount        :: !Int
+    , stepCount           :: !Int
       -- ^ 録画中の累積ステップ数
-    , macroRecordSeq        :: !Int
+    , recordSeq           :: !Int
       -- ^ 録画セッション世代番号 (認証切替を跨いで単調増加)
-    , macroActiveRecordId   :: !(Maybe Int)
+    , activeRecordId      :: !(Maybe Int)
       -- ^ 現在有効な録画セッション ID (停止要求後の EvtMacroRecorded 照合にも使用)
-    , macroRecordingSlot    :: !(Maybe MacroSlotId)
+    , recordingSlot       :: !(Maybe MacroSlotId)
       -- ^ 録画先スロット ID
-    , macroReplaySeq        :: !Int
+    , replaySeq           :: !Int
       -- ^ 協調リプレイ世代番号 (単調増加)
-    , macroActiveReplayId   :: !(Maybe Int)
+    , activeReplayId      :: !(Maybe Int)
       -- ^ 現在進行中のリプレイセッション ID
-    , macroRepeatSlotId     :: !MacroSlotId
+    , repeatSlotId        :: !MacroSlotId
       -- ^ マクロ管理モーダル内の繰り返し再生セクションで選択中のスロット ID
-    , macroRepeatCountInput :: !Text
+    , repeatCountInput    :: !Text
       -- ^ 回数入力欄の生文字列
-    , macroRepeatUntilEnd   :: !Bool
+    , repeatUntilEnd      :: !Bool
       -- ^ 「末尾 (最終行) まで繰り返す」チェック状態
-    , macroRepeatError      :: !(Maybe Text)
+    , repeatError         :: !(Maybe Text)
       -- ^ 繰り返し再生フォーム内のバリデーションエラー
-    , macroNewSlotName      :: !Text
+    , newSlotName         :: !Text
       -- ^ 新規名前付きスロット保存欄の入力値
-    , macroRenamingSlotId   :: !(Maybe MacroSlotId)
+    , renamingSlotId      :: !(Maybe MacroSlotId)
       -- ^ インライン名前変更中のスロット ID
-    , macroRenameInput         :: !Text
+    , renameInput         :: !Text
       -- ^ インライン名前変更欄の入力値
-    , macroConfirmDeleteSlotId :: !(Maybe MacroSlotId)
+    , confirmDeleteSlotId :: !(Maybe MacroSlotId)
       -- ^ 2 段階削除確認中のスロット ID (M69 Phase 3)
-    , macroManagerError        :: !(Maybe Text)
+    , managerError        :: !(Maybe Text)
       -- ^ マクロ管理モーダル内のエラーメッセージ
     } deriving (Eq)
 
 -- | キーボードマクロ実行・UI 状態の初期値。
 emptyMacroUiState :: MacroUiState
 emptyMacroUiState = MacroUiState
-    { macroRecording           = False
-    , macroStepCount           = 0
-    , macroRecordSeq           = 0
-    , macroActiveRecordId      = Nothing
-    , macroRecordingSlot       = Nothing
-    , macroReplaySeq           = 0
-    , macroActiveReplayId      = Nothing
-    , macroRepeatSlotId        = quickSlotId
-    , macroRepeatCountInput    = "1"
-    , macroRepeatUntilEnd      = False
-    , macroRepeatError         = Nothing
-    , macroNewSlotName         = ""
-    , macroRenamingSlotId      = Nothing
-    , macroRenameInput         = ""
-    , macroConfirmDeleteSlotId = Nothing
-    , macroManagerError        = Nothing
+    { recording           = False
+    , stepCount           = 0
+    , recordSeq           = 0
+    , activeRecordId      = Nothing
+    , recordingSlot       = Nothing
+    , replaySeq           = 0
+    , activeReplayId      = Nothing
+    , repeatSlotId        = quickSlotId
+    , repeatCountInput    = "1"
+    , repeatUntilEnd      = False
+    , repeatError         = Nothing
+    , newSlotName         = ""
+    , renamingSlotId      = Nothing
+    , renameInput         = ""
+    , confirmDeleteSlotId = Nothing
+    , managerError        = Nothing
     }
 
 -- | JSON バックアップ復元インポートの完了・中断・キャンセル時の実行結果サマリ (M52)。
@@ -2233,14 +2230,6 @@ initialBackupZipModalState = BackupZipModalState
     , backupIncludeTrashed     = False
     , backupIncludeRevisions   = False
     , zipBatchFetchUnsupported = False
-    }
-
--- | 認証状態切替・ログアウト時に進行中の世代番号をインクリメントして状態を安全初期化する。
-resetBackupZipModalState :: BackupZipModalState -> BackupZipModalState
-resetBackupZipModalState bz = initialBackupZipModalState
-    { zipExportSeq       = nextReqSeq bz.zipExportSeq
-    , restoreExistingSeq = nextReqSeq bz.restoreExistingSeq
-    , restoreSeq         = nextReqSeq bz.restoreSeq
     }
 
 -- | API エラーがサーバ側クォータ (文書数上限・容量上限・ペイロード上限等) 到達かどうかを判定する。
@@ -3098,8 +3087,8 @@ freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache = Workspa
     , customShortcuts              = Map.empty
     , macroStore                   = defaultMacroStore
     , macroUiState                 = emptyMacroUiState
-        { macroRecordSeq = counters.rcMacroRecordSeq
-        , macroReplaySeq = counters.rcMacroReplaySeq
+        { recordSeq = counters.rcMacroRecordSeq
+        , replaySeq = counters.rcMacroReplaySeq
         }
     , prefsSync                    = emptyPrefsSyncState
     , accountSettings              = emptyAccountSettingsState
@@ -3204,7 +3193,7 @@ data BulkOrganizeState = BulkOrganizeState
       -- ^ フォルダリネーム先パス入力値
     , confirmingFolderTrashDel :: !Bool
       -- ^ フォルダ削除 (配下ゴミ箱移動) の確認ボタン表示中か
-    , tagManagerOpen           :: !Bool
+    , isTagManagerOpen         :: !Bool
       -- ^ タグ一括管理パネルを展開中か
     , managingTag              :: !(Maybe Tag)
       -- ^ 現在リネーム／削除対象として選択中のタグ
@@ -3228,7 +3217,7 @@ emptyBulkOrganizeState = BulkOrganizeState
     , managingFolder           = Nothing
     , folderRenameInput        = ""
     , confirmingFolderTrashDel = False
-    , tagManagerOpen           = False
+    , isTagManagerOpen         = False
     , managingTag              = Nothing
     , tagRenameInput           = ""
     , confirmingTagDelete      = False
@@ -3253,71 +3242,65 @@ data TagSuggestionItem = TagSuggestionItem
 
 -- | 文書テンプレートモーダルの UI 状態 (M66 Phase 3)。
 data TemplateModalState = TemplateModalState
-    { tplServerLoaded     :: !Bool
+    { serverLoaded     :: !Bool
       -- ^ 現認証セッションで @GET /api/templates@ を 1 回以上正常取得済みか (IndexedDB 遅延到着による上書き防止)
-    , tplLoading          :: !Bool
+    , loading          :: !Bool
       -- ^ テンプレート一覧取得中か
-    , tplSaving           :: !Bool
+    , saving           :: !Bool
       -- ^ テンプレート登録・更新 API 送信中か
-    , tplDeletingId       :: !(Maybe TemplateId)
+    , deletingId       :: !(Maybe TemplateId)
       -- ^ 削除 API 送信中のテンプレート ID
-    , tplConfirmDeleteId  :: !(Maybe TemplateId)
+    , confirmDeleteId  :: !(Maybe TemplateId)
       -- ^ 削除 2 段階確認中のテンプレート ID
-    , tplEditingId        :: !(Maybe TemplateId)
+    , editingId        :: !(Maybe TemplateId)
       -- ^ 編集中のテンプレート ID ('Nothing' で新規登録モード)
-    , tplPreviewId        :: !(Maybe TemplateId)
+    , previewId        :: !(Maybe TemplateId)
       -- ^ 変数展開プレビューを開いているテンプレート ID
-    , tplPreviewNow       :: !(Maybe UTCTime)
+    , previewNow       :: !(Maybe UTCTime)
       -- ^ プレビュー描画用の基準 UTC 時刻
-    , tplCreateTitleInput :: !Text
+    , createTitleInput :: !Text
       -- ^ 新規作成時の任意タイトル入力値 (@{{title}}@ 変数へ展開)
-    , tplNameInput        :: !Text
+    , nameInput        :: !Text
       -- ^ フォーム: テンプレート名
-    , tplTitleInput       :: !Text
+    , titleInput       :: !Text
       -- ^ フォーム: タイトル雛形
-    , tplBodyInput        :: !Text
+    , bodyInput        :: !Text
       -- ^ フォーム: 本文雛形
-    , tplFormatInput      :: !DocumentFormat
+    , formatInput      :: !DocumentFormat
       -- ^ フォーム: 記法フォーマット
-    , tplFolderInput      :: !Text
+    , folderInput      :: !Text
       -- ^ フォーム: 既定フォルダパス
-    , tplTagsInput        :: !Text
+    , tagsInput        :: !Text
       -- ^ フォーム: 既定タグ (カンマ区切り)
-    , tplFormError        :: !(Maybe Text)
+    , formError        :: !(Maybe Text)
       -- ^ フォーム検証または API 失敗エラー文言
-    , tplRequestSeq       :: !(ReqSeq TemplatesFetchTag)
+    , requestSeq       :: !(ReqSeq TemplatesFetchTag)
       -- ^ テンプレート一覧取得の世代番号
-    , tplPendingCreateReq :: !(Maybe CreateDocumentRequest)
+    , pendingCreateReq :: !(Maybe CreateDocumentRequest)
       -- ^ テンプレートからのオンライン作成失敗時オフラインフォールバック用リクエスト保持
     } deriving (Eq)
 
 -- | 初期状態の 'TemplateModalState'。
 emptyTemplateModalState :: TemplateModalState
 emptyTemplateModalState = TemplateModalState
-    { tplServerLoaded     = False
-    , tplLoading          = False
-    , tplSaving           = False
-    , tplDeletingId       = Nothing
-    , tplConfirmDeleteId  = Nothing
-    , tplEditingId        = Nothing
-    , tplPreviewId        = Nothing
-    , tplPreviewNow       = Nothing
-    , tplCreateTitleInput = ""
-    , tplNameInput        = ""
-    , tplTitleInput       = ""
-    , tplBodyInput        = ""
-    , tplFormatInput      = defaultDocumentFormat
-    , tplFolderInput      = ""
-    , tplTagsInput        = ""
-    , tplFormError        = Nothing
-    , tplRequestSeq       = initialReqSeq
-    , tplPendingCreateReq = Nothing
-    }
-
--- | 認証切替・ログアウト時に世代番号を進めて 'TemplateModalState' を安全初期化する。
-resetTemplateModalState :: TemplateModalState -> TemplateModalState
-resetTemplateModalState tm = emptyTemplateModalState
-    { tplRequestSeq = nextReqSeq tm.tplRequestSeq
+    { serverLoaded     = False
+    , loading          = False
+    , saving           = False
+    , deletingId       = Nothing
+    , confirmDeleteId  = Nothing
+    , editingId        = Nothing
+    , previewId        = Nothing
+    , previewNow       = Nothing
+    , createTitleInput = ""
+    , nameInput        = ""
+    , titleInput       = ""
+    , bodyInput        = ""
+    , formatInput      = defaultDocumentFormat
+    , folderInput      = ""
+    , tagsInput        = ""
+    , formError        = Nothing
+    , requestSeq       = initialReqSeq
+    , pendingCreateReq = Nothing
     }
 
 -- | 取得完了済みバックリンク一覧ペイロード (M79 RF-CLH-04 / M80 RF-API-06)。
@@ -3373,62 +3356,76 @@ data ShareExpiryPreset
 -- | 文書オーナー向けの公開共有リンク管理モーダル UI 状態 (M71 Phase 3)。
 -- パスコード入力値は 'Show' 出力時に伏せ字 (@\"<redacted>\"@) として保護する。
 data DocumentShareModalState = DocumentShareModalState
-    { shareDocId          :: !(Maybe DocumentId)
+    { docId         :: !(Maybe DocumentId)
       -- ^ 対象文書 ID
-    , shareDocTitle       :: !Text
+    , docTitle      :: !Text
       -- ^ 対象文書タイトル (モーダルヘッダ表示用)
-    , shareFetchSeq       :: !(ReqSeq ShareFetchTag)
+    , fetchSeq      :: !(ReqSeq ShareFetchTag)
       -- ^ 非同期応答レース防止用の単調増加世代番号
-    , shareLoading        :: !Bool
+    , loading       :: !Bool
       -- ^ @GET /api/documents/{id}/share@ 読み込み中か
-    , shareSubmitting     :: !Bool
+    , submitting    :: !Bool
       -- ^ 作成・更新・再発行・停止 API 実行中か
-    , shareStatus         :: !(Maybe DocumentShareStatusResponse)
+    , status        :: !(Maybe DocumentShareStatusResponse)
       -- ^ サーバから取得済みの最新共有ステータス
-    , shareOriginUrl      :: !Text
+    , originUrl     :: !Text
       -- ^ ブラウザの @window.location.origin@ (空文字時は同一オリジン相対パス表示)
-    , shareExpiryPreset   :: !ShareExpiryPreset
+    , expiryPreset  :: !ShareExpiryPreset
       -- ^ フォームで選択中の有効期限プリセット
-    , sharePasscodeInput  :: !SecretText
+    , passcodeInput :: !SecretText
       -- ^ 任意パスコードの入力値 (空文字は未変更またはパスコードなし、'SecretText' により自動伏せ字)
-    , shareShowPasscode   :: !Bool
+    , showPasscode  :: !Bool
       -- ^ パスコード入力欄を平文表示しているか
-    , shareClearPasscode  :: !Bool
+    , clearPasscode :: !Bool
       -- ^ 既存パスコード保護を解除するチェックボックス状態
-    , shareConfirmRotate  :: !Bool
+    , confirmRotate :: !Bool
       -- ^ トークン再発行（旧リンク失効）2 段階確認パネル表示中か
-    , shareConfirmStop    :: !Bool
+    , confirmStop   :: !Bool
       -- ^ 公開停止 2 段階確認パネル表示中か
-    , shareModalError     :: !(Maybe Text)
+    , modalError    :: !(Maybe Text)
       -- ^ モーダル内インラインエラーメッセージ
-    , shareCopiedNotice   :: !Bool
+    , copiedNotice  :: !Bool
       -- ^ 直近の URL コピー成功インジケータ
     } deriving (Eq)
 
 -- | 初期状態の 'DocumentShareModalState'。
 emptyDocumentShareModalState :: DocumentShareModalState
 emptyDocumentShareModalState = DocumentShareModalState
-    { shareDocId          = Nothing
-    , shareDocTitle       = ""
-    , shareFetchSeq       = initialReqSeq
-    , shareLoading        = False
-    , shareSubmitting     = False
-    , shareStatus         = Nothing
-    , shareOriginUrl      = ""
-    , shareExpiryPreset   = ShareExpiryNever
-    , sharePasscodeInput  = ""
-    , shareShowPasscode   = False
-    , shareClearPasscode  = False
-    , shareConfirmRotate  = False
-    , shareConfirmStop    = False
-    , shareModalError     = Nothing
-    , shareCopiedNotice   = False
+    { docId         = Nothing
+    , docTitle      = ""
+    , fetchSeq      = initialReqSeq
+    , loading       = False
+    , submitting    = False
+    , status        = Nothing
+    , originUrl     = ""
+    , expiryPreset  = ShareExpiryNever
+    , passcodeInput = ""
+    , showPasscode  = False
+    , clearPasscode = False
+    , confirmRotate = False
+    , confirmStop   = False
+    , modalError    = Nothing
+    , copiedNotice  = False
     }
 
 -- | モーダル閉鎖・文書切替・認証切替時に世代番号を進めて 'DocumentShareModalState' を安全初期化する。
 resetDocumentShareModalState :: DocumentShareModalState -> DocumentShareModalState
-resetDocumentShareModalState sm = emptyDocumentShareModalState
-    { shareFetchSeq = nextReqSeq sm.shareFetchSeq
+resetDocumentShareModalState sm = DocumentShareModalState
+    { docId         = Nothing
+    , docTitle      = ""
+    , fetchSeq      = nextReqSeq sm.fetchSeq
+    , loading       = False
+    , submitting    = False
+    , status        = Nothing
+    , originUrl     = ""
+    , expiryPreset  = ShareExpiryNever
+    , passcodeInput = ""
+    , showPasscode  = False
+    , clearPasscode = False
+    , confirmRotate = False
+    , confirmStop   = False
+    , modalError    = Nothing
+    , copiedNotice  = False
     }
 
 -- | 公開共有リンクのパスコード解除フォーム状態 (M79 RF-CLH-04)。
@@ -3472,41 +3469,41 @@ data PublicSharePhase
 
 -- | 未認証公開閲覧ルート (@/shared/<token>@) のスタンドアロン読み取り専用ビュー状態 (M71 Phase 3 / M79 RF-CLH-04)。
 data PublicShareViewState = PublicShareViewState
-    { pubShareToken            :: !(Maybe ShareToken)
+    { token            :: !(Maybe ShareToken)
       -- ^ URL から解決した公開共有トークン (不正 URL 時は 'Nothing')
-    , pubShareFetchSeq         :: !(ReqSeq PublicShareFetchTag)
+    , fetchSeq         :: !(ReqSeq PublicShareFetchTag)
       -- ^ 非同期取得・解除レース防止用の世代番号
-    , pubShareWritingDirection :: !PreviewWritingDirection
+    , writingDirection :: !PreviewWritingDirection
       -- ^ 公開閲覧ページの横書き／縦書き表示方向
-    , pubSharePhase            :: !PublicSharePhase
+    , phase            :: !PublicSharePhase
       -- ^ 公開共有閲覧ページの排他フェーズ
-    , pubShareRenderCache      :: !(Maybe PublicShareRenderCache)
+    , renderCache      :: !(Maybe PublicShareRenderCache)
       -- ^ 公開共有文書のパース済み AST・見出し・コードハイライトメモ化キャッシュ (M79 RF-CLH-02)
     } deriving (Eq)
 
 -- | 有効な 'ShareToken' で公開閲覧ルートへ遷移した直後の読み込み状態を生成する。
 initialPublicShareViewState :: ReqSeq PublicShareFetchTag -> PreviewWritingDirection -> ShareToken -> PublicShareViewState
 initialPublicShareViewState seqNo initDir tok = PublicShareViewState
-    { pubShareToken            = Just tok
-    , pubShareFetchSeq         = seqNo
-    , pubShareWritingDirection = initDir
-    , pubSharePhase            = PublicShareLoading
-    , pubShareRenderCache      = Nothing
+    { token            = Just tok
+    , fetchSeq         = seqNo
+    , writingDirection = initDir
+    , phase            = PublicShareLoading
+    , renderCache      = Nothing
     }
 
 -- | 不正な @/shared/...@ URL で公開閲覧ルートへ遷移した際の 404 表示状態を生成する。
 notFoundPublicShareViewState :: ReqSeq PublicShareFetchTag -> PreviewWritingDirection -> PublicShareViewState
 notFoundPublicShareViewState seqNo initDir = PublicShareViewState
-    { pubShareToken            = Nothing
-    , pubShareFetchSeq         = seqNo
-    , pubShareWritingDirection = initDir
-    , pubSharePhase            = PublicShareNotFound
-    , pubShareRenderCache      = Nothing
+    { token            = Nothing
+    , fetchSeq         = seqNo
+    , writingDirection = initDir
+    , phase            = PublicShareNotFound
+    , renderCache      = Nothing
     }
 
 -- | 公開共有ビューが閲覧許可済みであれば対象文書を取り出す。
 publicShareDocumentMaybe :: PublicShareViewState -> Maybe PublicSharedDocument
-publicShareDocumentMaybe pv = case pv.pubSharePhase of
+publicShareDocumentMaybe pv = case pv.phase of
     PublicShareReady doc -> Just doc
     _                    -> Nothing
 

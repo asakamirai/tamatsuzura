@@ -61,7 +61,7 @@ module TamaTsuzura.Client.Update.Display
     , handleToggleListFilters
     , handleToggleShortcutsModal
     , handleCloseShortcutsModal
-    , handleShortcutEditorAct
+    , handleShortcutEditorAction
     , handleDismissError
     , handleDismissNotice
     , handleNoticeAutoDismissExpired
@@ -185,7 +185,7 @@ import           TamaTsuzura.ExtensionApi
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , DisplayAction(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , VersionInfoAction(..)
     )
 import           TamaTsuzura.Client.Ids
@@ -870,10 +870,6 @@ handleToggleShortcutsModal env = toggleSettingsTab env SettingsTabShortcuts
 handleCloseShortcutsModal :: Effect () () ClientState ClientAction
 handleCloseShortcutsModal = closeSettingsModalIfIdle
 
--- | 'ShortcutEditorAct' アクションを処理する: ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット操作
-handleShortcutEditorAct :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
-handleShortcutEditorAct = handleShortcutEditorOp
-
 -- | 'DismissError' アクションを処理する: 表示中のエラーバナーを閉じる
 handleDismissError :: Effect () () ClientState ClientAction
 handleDismissError =
@@ -1082,8 +1078,9 @@ handleAppCacheRebuildCompleted fSeq res =
                 s
             else s
 
-handleShortcutEditorOp :: ClientEnv -> ShortcutEditorOp -> Effect () () ClientState ClientAction
-handleShortcutEditorOp env op = do
+-- | 'ShortcutEditorAct' アクションを処理する: ショートカット一覧モーダル内のカスタマイズ編集・録音・リセット操作
+handleShortcutEditorAction :: ClientEnv -> ShortcutEditorAction -> Effect () () ClientState ClientAction
+handleShortcutEditorAction env op = do
     st <- get
     for_ (workspaceMaybe st) $ \ ws -> do
         let stopRecordingIfNeeded :: Effect () () ClientState ClientAction

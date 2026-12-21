@@ -1,7 +1,6 @@
 {-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
-{-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE StandaloneDeriving    #-}
 
@@ -30,7 +29,6 @@ module TamaTsuzura.Client.State.ViewCache
       -- * 統合 View キャッシュ状態
     , ViewCacheState(..)
     , emptyViewCacheState
-    , resetViewCacheState
     ) where
 
 import           Data.Map.Strict                  (Map)
@@ -299,13 +297,6 @@ emptyViewCacheState = ViewCacheState
     , vcPalette       = Nothing
     , vcDiffRender    = Map.empty
     , vcDocTimestamps = emptyDocTimestampsCache
-    }
-
--- | 認証セッション切替・ログアウト時に世代番号を進めつつ全ワークスペース View キャッシュを解放する。
--- 公開共有レンダリングキャッシュは 'PublicShareViewState.pubShareRenderCache' 側で独立管理される。
-resetViewCacheState :: ViewCacheState -> ViewCacheState
-resetViewCacheState vc = emptyViewCacheState
-    { vcDraftBodySeq = vc.vcDraftBodySeq + 1
     }
 
 #ifndef WASM

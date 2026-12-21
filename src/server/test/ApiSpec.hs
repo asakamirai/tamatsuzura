@@ -1865,16 +1865,16 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     resCreate <- sendJsonRequest Http.methodPost "/api/templates" aliceWrite (Just createPayload)
                     WaiTest.assertStatus 201 resCreate
                     tpl1 <- liftDecode resCreate :: WaiTest.Session DocumentTemplate
-                    liftEq (toText tpl1.tplName) "日報テンプレート"
-                    liftEq (fmap toText tpl1.tplFolder) (Just "work/daily")
+                    liftEq (toText tpl1.name) "日報テンプレート"
+                    liftEq (fmap toText tpl1.folder) (Just "work/daily")
 
                     resList <- sendJsonRequest Http.methodGet "/api/templates" aliceRead Nothing
                     WaiTest.assertStatus 200 resList
                     listRes <- liftDecode resList :: WaiTest.Session TemplateListResponse
-                    liftEq (map (.tplId) listRes.tplItems) [tpl1.tplId]
+                    liftEq (map (.id) listRes.templates) [tpl1.id]
 
                     let tplPath :: ByteString
-                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl1.tplId)
+                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl1.id)
                         bobRead :: Http.RequestHeaders
                         bobRead = [(Http.hCookie, bob.cookie)]
 
@@ -1913,8 +1913,8 @@ errorHandlingSpec = describe "Structured JSON error handling across status codes
                     resPut <- sendJsonRequest Http.methodPut tplPath aliceWrite (Just updatePayload)
                     WaiTest.assertStatus 200 resPut
                     tplUpdated <- liftDecode resPut :: WaiTest.Session DocumentTemplate
-                    liftEq (toText tplUpdated.tplName) "週報テンプレート"
-                    liftEq tplUpdated.tplFormat FormatPlainText
+                    liftEq (toText tplUpdated.name) "週報テンプレート"
+                    liftEq tplUpdated.format FormatPlainText
 
                     -- Body exceeding 64 KiB returns 413 Payload Too Large
                     let overBodyPayload :: LazyBS.ByteString
@@ -2360,7 +2360,7 @@ m80RfApi05Spec = describe "M80 Phase 1 (RF-API-05): /api/me/* canonical routes, 
                     WaiTest.assertStatus 201 resTplCreate
                     tpl <- liftDecode resTplCreate :: WaiTest.Session DocumentTemplate
                     let tplPath :: ByteString
-                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl.tplId)
+                        tplPath = "/api/templates/" <> TxtEnc.encodeUtf8 (toText tpl.id)
                     resTplGet <- sendJsonRequest Http.methodGet tplPath aliceRead Nothing
                     WaiTest.assertStatus 200 resTplGet
                     tplFetched <- liftDecode resTplGet :: WaiTest.Session DocumentTemplate

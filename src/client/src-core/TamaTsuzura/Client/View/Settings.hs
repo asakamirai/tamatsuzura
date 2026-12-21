@@ -78,11 +78,11 @@ import           TamaTsuzura.Client.Ffi
 import           TamaTsuzura.Client.I18n
     ( AccountStorageUiMessages(..)
     , DiffUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , PrefsSyncUiMessages(..)
     , UiMessages(..)
     , VersionUiMessages(..)
-    , WritingStatsMessages(..)
+    , WritingStatsUiMessages(..)
     , formatBrowserStorageEstimate
     , formatExtensionCategory
     , formatLocalCacheSummary
@@ -204,7 +204,7 @@ viewSettingsModal msgs state requestedTab =
             [ renderTabBody activeTab ]
         ]
   where
-    toolsUi :: EditorToolsMessages
+    toolsUi :: EditorToolsUiMessages
     toolsUi = msgs.editorToolsUi
 
     tabs :: [SettingsTab]
@@ -513,10 +513,10 @@ viewDisplayTabContent msgs state
     ds :: DisplaySettings
     ds = state.device.displaySettings
 
-    toolsUi :: EditorToolsMessages
+    toolsUi :: EditorToolsUiMessages
     toolsUi = msgs.editorToolsUi
 
-    statsUi :: WritingStatsMessages
+    statsUi :: WritingStatsUiMessages
     statsUi = msgs.writingStatsUi
 
     speedCpm :: Int
@@ -647,7 +647,7 @@ viewExtensionsTabContent msgs state ws =
             ]
         ]
   where
-    eUi :: EditorToolsMessages
+    eUi :: EditorToolsUiMessages
     eUi = msgs.editorToolsUi
 
     catalog :: [ExtensionCatalogEntry]

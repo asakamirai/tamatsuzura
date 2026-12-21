@@ -5,11 +5,8 @@
 -- HTML フラグメントシリアライザ（横書き／縦書き・ルビ／傍点・構文ハイライト対応）。
 module TamaTsuzura.Client.Markdown.Render.Html
     ( escapeHtmlText
-    , renderStandaloneHtmlDocument
-    , renderStandaloneHtmlDocumentWithLayout
     , renderStandaloneHtmlDocumentWithOptions
     , renderHtmlBodyFragmentWithOptions
-    , renderPlainTextAsHtmlDocument
     , renderPlainTextAsHtmlDocumentWithLayout
     , renderPlainTextAsHtmlBodyFragmentWithOptions
     ) where
@@ -81,22 +78,6 @@ sanitizeHtmlLangClass :: Text -> Text
 sanitizeHtmlLangClass =
     Txt.filter (\ ch -> (Char.isAscii ch && Char.isAlphaNum ch) || ch == '-' || ch == '_')
 
--- | パース済み Markdown ブロック AST を外部リソース依存のない安全なスタンドアロン HTML5 文書へシリアライズする。
--- テキスト・属性値・見出し ID・言語クラス名をすべて厳格にエスケープし、TOC アンカー ID をプレビューと一致させる。
-renderStandaloneHtmlDocument :: Text -> HtmlBoutenStyle -> [MarkdownBlock] -> Text
-renderStandaloneHtmlDocument docTitle boutenStyle =
-    renderStandaloneHtmlDocumentWithLayout docTitle boutenStyle HtmlWritingHorizontal
-
--- | 書字方向（横書き／縦書き）を指定して Markdown ブロック AST を安全なスタンドアロン HTML5 文書へシリアライズする。
-renderStandaloneHtmlDocumentWithLayout ::
-       Text
-    -> HtmlBoutenStyle
-    -> HtmlWritingDirection
-    -> [MarkdownBlock]
-    -> Text
-renderStandaloneHtmlDocumentWithLayout docTitle boutenStyle writingDir =
-    renderStandaloneHtmlDocumentWithOptions docTitle boutenStyle writingDir False
-
 -- | 書字方向（横書き／縦書き）および GFM 単一改行反映フラグを指定して
 -- Markdown ブロック AST を安全なスタンドアロン HTML5 文書へシリアライズする (M67 Phase 1)。
 renderStandaloneHtmlDocumentWithOptions ::
@@ -124,12 +105,6 @@ renderHtmlBodyFragmentWithOptions boutenStyle writingDir gfmBreaks blocks =
         tocHeadings :: [OutlineHeading]
         tocHeadings = extractOutlineHeadings (map (LocatedMarkdownBlock 1 1) blocks)
     in  Txt.concat (fst (renderHtmlBlocksWithSlugs boutenStyle useTcy gfmBreaks tocHeadings Set.empty blocks))
-
--- | プレーンテキスト文書内のルビ・傍点記法のみを解釈し、安全なスタンドアロン HTML5 文書へ変換する。
--- 空行で段落を分割し、段落内の改行は @<br>@ として保持する。
-renderPlainTextAsHtmlDocument :: Text -> HtmlBoutenStyle -> Text -> Text
-renderPlainTextAsHtmlDocument docTitle boutenStyle =
-    renderPlainTextAsHtmlDocumentWithLayout docTitle boutenStyle HtmlWritingHorizontal
 
 -- | 書字方向（横書き／縦書き）を指定してプレーンテキスト文書を安全なスタンドアロン HTML5 文書へ変換する。
 renderPlainTextAsHtmlDocumentWithLayout ::

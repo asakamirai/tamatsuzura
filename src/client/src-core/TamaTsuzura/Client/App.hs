@@ -151,6 +151,7 @@ module TamaTsuzura.Client.App
     , buildRecoveryRequestFromStoredDraft
     , SearchPanelState(..)
     , emptySearchPanelState
+    , setSearchPanelOpen
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , emptyRevisionHistoryState
@@ -173,14 +174,13 @@ module TamaTsuzura.Client.App
     , defaultEnabledExtensions
     , PendingShortcutConflict(..)
     , ShortcutEditorState(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , emptyShortcutEditorState
     , MacroUiState(..)
     , emptyMacroUiState
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , initialBackupZipModalState
-    , resetBackupZipModalState
     , isBackupRestoreQuotaError
     , MultiImportState(..)
     , emptyMultiImportState
@@ -207,7 +207,6 @@ module TamaTsuzura.Client.App
     , TemplateAction(..)
     , TemplateModalState(..)
     , emptyTemplateModalState
-    , resetTemplateModalState
     , BacklinksData(..)
     , BacklinksState(..)
     , emptyBacklinksState
@@ -226,7 +225,6 @@ module TamaTsuzura.Client.App
     , ShareAction(..)
     , PreviewCacheState(..)
     , emptyPreviewCacheState
-    , resetPreviewCacheState
     , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
@@ -271,10 +269,8 @@ module TamaTsuzura.Client.App
     , emptyBridgeSyncState
     , BulkExportState(..)
     , emptyBulkExportState
-    , resetBulkExportState
     , BulkTrashState(..)
     , emptyBulkTrashState
-    , resetBulkTrashState
     , BulkExportOnlineStage(..)
     , BulkExportOnlineJob(..)
     , BulkExportOfflineStage(..)
@@ -290,14 +286,11 @@ module TamaTsuzura.Client.App
     , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
-    , resetDraftCenterState
     , WritingStatsState(..)
     , emptyWritingStatsState
-    , resetWritingStatsState
     , setWritingGoals
     , PrefsSyncState(..)
     , emptyPrefsSyncState
-    , resetPrefsSyncState
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
@@ -311,11 +304,9 @@ module TamaTsuzura.Client.App
     , setSavedSearches
     , QuickPaletteState(..)
     , emptyQuickPaletteState
-    , resetQuickPaletteState
     , setRecentDocIds
     , ExtensionRuntimeState(..)
     , initialExtensionRuntimeState
-    , resetExtensionRuntimeState
     , setEnabledExtensions
     , setExtensionParams
     , setPinnedQuickCommands
@@ -335,7 +326,6 @@ module TamaTsuzura.Client.App
     , emptyDocTimestampsCache
     , ViewCacheState(..)
     , emptyViewCacheState
-    , resetViewCacheState
     , ClientState(..)
     , ClientAction(..)
     , SwrBootPayload(..)
@@ -641,7 +631,7 @@ import           TamaTsuzura.Client.Action
     , PaletteAction(..)
     , OfflineSyncAction(..)
     , PrefsSyncAction(..)
-    , ShortcutEditorOp(..)
+    , ShortcutEditorAction(..)
     , BulkOrganizeAction(..)
     , TemplateAction(..)
     , ShareAction(..)
@@ -894,6 +884,7 @@ import           TamaTsuzura.Client.State
     , DraftReconcileResult(..)
     , SearchPanelState(..)
     , emptySearchPanelState
+    , setSearchPanelOpen
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , emptyRevisionHistoryState
@@ -927,7 +918,6 @@ import           TamaTsuzura.Client.State
     , BackupRestoreReport(..)
     , BackupZipModalState(..)
     , initialBackupZipModalState
-    , resetBackupZipModalState
     , isBackupRestoreQuotaError
     , MultiImportState(..)
     , emptyMultiImportState
@@ -939,7 +929,6 @@ import           TamaTsuzura.Client.State
     , emptyBulkOrganizeState
     , TemplateModalState(..)
     , emptyTemplateModalState
-    , resetTemplateModalState
     , BacklinksData(..)
     , BacklinksState(..)
     , emptyBacklinksState
@@ -957,7 +946,6 @@ import           TamaTsuzura.Client.State
     , publicShareDocumentMaybe
     , PreviewCacheState(..)
     , emptyPreviewCacheState
-    , resetPreviewCacheState
     , OutlineEntry(..)
     , OutlineState(..)
     , emptyOutlineState
@@ -1002,10 +990,8 @@ import           TamaTsuzura.Client.State
     , emptyBridgeSyncState
     , BulkExportState(..)
     , emptyBulkExportState
-    , resetBulkExportState
     , BulkTrashState(..)
     , emptyBulkTrashState
-    , resetBulkTrashState
     , BulkExportOnlineStage(..)
     , BulkExportOnlineJob(..)
     , BulkExportOfflineStage(..)
@@ -1021,14 +1007,11 @@ import           TamaTsuzura.Client.State
     , ActiveBatchJob(..)
     , DraftCenterState(..)
     , emptyDraftCenterState
-    , resetDraftCenterState
     , WritingStatsState(..)
     , emptyWritingStatsState
-    , resetWritingStatsState
     , setWritingGoals
     , PrefsSyncState(..)
     , emptyPrefsSyncState
-    , resetPrefsSyncState
     , RoutingState(..)
     , initialRoutingState
     , resetRoutingTransientState
@@ -1042,11 +1025,9 @@ import           TamaTsuzura.Client.State
     , setSavedSearches
     , QuickPaletteState(..)
     , emptyQuickPaletteState
-    , resetQuickPaletteState
     , setRecentDocIds
     , ExtensionRuntimeState(..)
     , initialExtensionRuntimeState
-    , resetExtensionRuntimeState
     , setEnabledExtensions
     , setExtensionParams
     , setPinnedQuickCommands
@@ -1066,7 +1047,6 @@ import           TamaTsuzura.Client.State
     , emptyDocTimestampsCache
     , ViewCacheState(..)
     , emptyViewCacheState
-    , resetViewCacheState
     , ClientState(..)
     , initialClientState
     , initialClientStateWithBase
@@ -1224,143 +1204,176 @@ runUpdateClient rawEnv st0 action = do
             updateClientCore env action
             when (shouldCloseOverflowMenus action) $
                 modify closeOverflowMenusOnly
-            stAfterDocCheck <- get
-            let docChangedOrLeft :: Bool
-                docChangedOrLeft =
-                    selectedDocId stAfterDocCheck /= selectedDocId st0
-                        || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)
-                        || (isEditorPaneVisible st0 && not (isEditorPaneVisible stAfterDocCheck))
-                enteredPreview :: Bool
-                enteredPreview =
-                    fmap (.editorViewMode) (workspaceMaybe st0) /= Just ModePreview
-                        && fmap (.editorViewMode) (workspaceMaybe stAfterDocCheck) == Just ModePreview
-                sameAuthSession :: Bool
-                sameAuthSession = st0.device.authSessionSeq == stAfterDocCheck.device.authSessionSeq
-            when (selectedDocId stAfterDocCheck /= selectedDocId st0
-                    || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)) $ do
-                modify $ \ s ->
-                    if isShareModalOpen s
-                        then closeDocumentShareModal s
-                        else s
-            when (selectedDocId stAfterDocCheck /= selectedDocId st0) $ do
-                when (isNothing (publicShareViewMaybe stAfterDocCheck) && not (isSwrPending stAfterDocCheck)) $
-                    for_ (currentUserId stAfterDocCheck) $ \ uid ->
-                        for_ (selectedDocumentMaybe stAfterDocCheck) $ \ selDoc ->
-                            unless (isTrashed selDoc) $
-                                io_ (env.offlineStore.savePwaLastOpenedDoc (toText stAfterDocCheck.device.routing.appBasePath) uid selDoc.id)
-                modify $ \ s ->
-                    let nextGoalTxt :: Text
-                        nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
-                    in  syncPreviewSearchStatus Nothing $
-                            modifyWorkspace
-                                (\ ws -> ws
-                                    { previewCache = ws.previewCache
-                                        { previewRenderLimit      = defaultPreviewRenderLimit
-                                        , previewDebounceSeq      = nextReqSeq ws.previewCache.previewDebounceSeq
-                                        }
-                                    , writingStats = ws.writingStats
-                                        { writingStatsDebounceSeq = nextReqSeq ws.writingStats.writingStatsDebounceSeq
-                                        , goalInput               = nextGoalTxt
-                                        , goalInputError          = Nothing
-                                        }
-                                    , activeMenu     = if ws.activeMenu == Just MenuWritingStats then Nothing else ws.activeMenu
-                                    , backlinksState = resetBacklinksState ws.backlinksState
-                                    }
-                                )
-                                s
-                when (isInspectorTabOpen InspectorOrganize stAfterDocCheck) $
-                    for_ (selectedDocumentMaybe stAfterDocCheck) (UpdateCore.requestDocumentBacklinks env)
-            when ( ( not (isEditorPaneVisible stAfterDocCheck)
-                        || withWorkspaceOr False (\ ws -> isJust ws.activeModal || isJust ws.activeConfirm) stAfterDocCheck
-                   )
-                   && isStatsPopoverOpen stAfterDocCheck
-                 ) $
-                modify closeAllMenus
-            when (sameAuthSession && (docChangedOrLeft || enteredPreview)) $
-                for_ (workspaceMaybe stAfterDocCheck) $ \ wsAfter -> do
-                    when wsAfter.macroUiState.macroRecording $ do
-                        UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { macroRecording = False, macroStepCount = 0 } })
-                        io_ (env.sendEditorCmd CmdMacroStopRecording)
-                    when (isJust wsAfter.macroUiState.macroActiveReplayId) $ do
-                        UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { macroActiveReplayId = Nothing } })
-                        io_ (env.sendEditorCmd CmdMacroCancelReplay)
-            let docMetaChanged :: Bool
-                docMetaChanged =
-                    not (sameSelectedDocumentLightweight (selectedDocumentMaybe stAfterDocCheck) (selectedDocumentMaybe st0))
+            postHookDocumentTransition env st0 action
+            postHookPreviewAndStatsDebounce env action
+            postHookIdleAutoSave env st0 action
+    postHookUiInvariantsAndShortcuts env st0
+    postHookBridgeAndViewCacheSync env st0 prevLocale action
 
-                hasActiveDoc :: Bool
-                hasActiveDoc =
-                    isJust (selectedDocumentMaybe st0) || isJust (selectedDocumentMaybe stAfterDocCheck)
+postHookDocumentTransition ::
+       ClientEnv
+    -> ClientState
+    -> ClientAction
+    -> Effect () () ClientState ClientAction
+postHookDocumentTransition env st0 action = do
+    stAfterDocCheck <- get
+    let docChangedOrLeft :: Bool
+        docChangedOrLeft =
+            selectedDocId stAfterDocCheck /= selectedDocId st0
+                || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)
+                || (isEditorPaneVisible st0 && not (isEditorPaneVisible stAfterDocCheck))
 
-                isDraftDiffRefreshAction :: ClientAction -> Bool
-                isDraftDiffRefreshAction (RevisionDiffAct RefreshRevisionDraftDiff) = True
-                isDraftDiffRefreshAction _                                          = False
+        enteredPreview :: Bool
+        enteredPreview =
+            fmap (.editorViewMode) (workspaceMaybe st0) /= Just ModePreview
+                && fmap (.editorViewMode) (workspaceMaybe stAfterDocCheck) == Just ModePreview
 
-                isNoOpAuthOrRefreshAction :: ClientAction -> Bool
-                isNoOpAuthOrRefreshAction (AuthAct SubmitAuthForm) = True
-                isNoOpAuthOrRefreshAction (AuthAct RefreshAll)     = True
-                isNoOpAuthOrRefreshAction _                        = False
-            when (mayChangeSelectedDocument action && docMetaChanged) $
-                UpdateCore.modifyWorkspaceM (\ ws -> ws { selectedRefreshSeq = nextReqSeq ws.selectedRefreshSeq })
-            when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
-                    && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
-                UpdateCore.modifyWorkspaceM (\ ws -> ws { viewCache = ws.viewCache { vcDraftBodySeq = ws.viewCache.vcDraftBodySeq + 1 } })
-            let isUserLocalOrPrefsLoadAction :: Bool
-                isUserLocalOrPrefsLoadAction = case action of
-                    PrefsSyncAct UserExtensionPrefsLoaded{} -> True
-                    PrefsSyncAct RecentDocIdsLoaded{}       -> True
-                    PrefsSyncAct CachedTemplatesLoaded{}    -> True
-                    _                                       -> False
-            when (sameAuthSession
-                    && not isUserLocalOrPrefsLoadAction
-                    && fmap (.quickPalette.recentDocIds) (workspaceMaybe stAfterDocCheck) /= fmap (.quickPalette.recentDocIds) (workspaceMaybe st0)
-                    && withWorkspaceOr False (.quickPalette.localRecentLoaded) stAfterDocCheck) $
-                UpdatePrefs.persistLocalRecentDocIds env
-            stAfter <- get
-            case (action, workspaceMaybe stAfter) of
-                (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
-                    | Just edAfter <- wsAfter.activeEditor
-                    , wsAfter.editorViewMode == ModeSplit || (isJust wsAfter.inspectorTab && edAfter.draft.format == FormatMarkdown) -> do
-                        let nextSeq :: ReqSeq PreviewDebounceTag
-                            nextSeq = nextReqSeq wsAfter.previewCache.previewDebounceSeq
-                        UpdateCore.modifyWorkspaceM (\ ws -> ws { previewCache = ws.previewCache { previewDebounceSeq = nextSeq } })
+        sameAuthSession :: Bool
+        sameAuthSession = st0.device.authSessionSeq == stAfterDocCheck.device.authSessionSeq
+    when (selectedDocId stAfterDocCheck /= selectedDocId st0
+            || maybe False isTrashed (selectedDocumentMaybe stAfterDocCheck)) $ do
+        modify $ \ s ->
+            if isShareModalOpen s
+                then closeDocumentShareModal s
+                else s
+    when (selectedDocId stAfterDocCheck /= selectedDocId st0) $ do
+        when (isNothing (publicShareViewMaybe stAfterDocCheck) && not (isSwrPending stAfterDocCheck)) $
+            for_ (currentUserId stAfterDocCheck) $ \ uid ->
+                for_ (selectedDocumentMaybe stAfterDocCheck) $ \ selDoc ->
+                    unless (isTrashed selDoc) $
+                        io_ (env.offlineStore.savePwaLastOpenedDoc (toText stAfterDocCheck.device.routing.appBasePath) uid selDoc.id)
+        modify $ \ s ->
+            let nextGoalTxt :: Text
+                nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal s)
+            in  syncPreviewSearchStatus Nothing $
+                    modifyWorkspace
+                        (\ ws -> ws
+                            { previewCache = ws.previewCache
+                                { previewRenderLimit      = defaultPreviewRenderLimit
+                                , previewDebounceSeq      = nextReqSeq ws.previewCache.previewDebounceSeq
+                                }
+                            , writingStats = ws.writingStats
+                                { writingStatsDebounceSeq = nextReqSeq ws.writingStats.writingStatsDebounceSeq
+                                , goalInput               = nextGoalTxt
+                                , goalInputError          = Nothing
+                                }
+                            , activeMenu     = if ws.activeMenu == Just MenuWritingStats then Nothing else ws.activeMenu
+                            , backlinksState = resetBacklinksState ws.backlinksState
+                            }
+                        )
+                        s
+        when (isInspectorTabOpen InspectorOrganize stAfterDocCheck) $
+            for_ (selectedDocumentMaybe stAfterDocCheck) (UpdateCore.requestDocumentBacklinks env)
+    when ( ( not (isEditorPaneVisible stAfterDocCheck)
+                || withWorkspaceOr False (\ ws -> isJust ws.activeModal || isJust ws.activeConfirm) stAfterDocCheck
+           )
+           && isStatsPopoverOpen stAfterDocCheck
+         ) $
+        modify closeAllMenus
+    when (sameAuthSession && (docChangedOrLeft || enteredPreview)) $
+        for_ (workspaceMaybe stAfterDocCheck) $ \ wsAfter -> do
+            when wsAfter.macroUiState.recording $ do
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { recording = False, stepCount = 0 } })
+                io_ (env.sendEditorCmd CmdMacroStopRecording)
+            when (isJust wsAfter.macroUiState.activeReplayId) $ do
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { macroUiState = ws.macroUiState { activeReplayId = Nothing } })
+                io_ (env.sendEditorCmd CmdMacroCancelReplay)
+    let docMetaChanged :: Bool
+        docMetaChanged =
+            not (sameSelectedDocumentLightweight (selectedDocumentMaybe stAfterDocCheck) (selectedDocumentMaybe st0))
+
+        hasActiveDoc :: Bool
+        hasActiveDoc =
+            isJust (selectedDocumentMaybe st0) || isJust (selectedDocumentMaybe stAfterDocCheck)
+
+        isDraftDiffRefreshAction :: ClientAction -> Bool
+        isDraftDiffRefreshAction (RevisionDiffAct RefreshRevisionDraftDiff) = True
+        isDraftDiffRefreshAction _                                          = False
+
+        isNoOpAuthOrRefreshAction :: ClientAction -> Bool
+        isNoOpAuthOrRefreshAction (AuthAct SubmitAuthForm) = True
+        isNoOpAuthOrRefreshAction (AuthAct RefreshAll)     = True
+        isNoOpAuthOrRefreshAction _                        = False
+    when (mayChangeSelectedDocument action && docMetaChanged) $
+        UpdateCore.modifyWorkspaceM (\ ws -> ws { selectedRefreshSeq = nextReqSeq ws.selectedRefreshSeq })
+    when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
+            && (mayAffectPreview action || isDraftDiffRefreshAction action || docMetaChanged)) $
+        UpdateCore.modifyWorkspaceM (\ ws -> ws { viewCache = ws.viewCache { vcDraftBodySeq = ws.viewCache.vcDraftBodySeq + 1 } })
+    let isUserLocalOrPrefsLoadAction :: Bool
+        isUserLocalOrPrefsLoadAction = case action of
+            PrefsSyncAct UserExtensionPrefsLoaded{} -> True
+            PrefsSyncAct RecentDocIdsLoaded{}       -> True
+            PrefsSyncAct CachedTemplatesLoaded{}    -> True
+            _                                       -> False
+    when (sameAuthSession
+            && not isUserLocalOrPrefsLoadAction
+            && fmap (.quickPalette.recentDocIds) (workspaceMaybe stAfterDocCheck) /= fmap (.quickPalette.recentDocIds) (workspaceMaybe st0)
+            && withWorkspaceOr False (.quickPalette.localRecentLoaded) stAfterDocCheck) $
+        UpdatePrefs.persistLocalRecentDocIds env
+
+postHookPreviewAndStatsDebounce ::
+       ClientEnv
+    -> ClientAction
+    -> Effect () () ClientState ClientAction
+postHookPreviewAndStatsDebounce env action = do
+    stAfter <- get
+    case (action, workspaceMaybe stAfter) of
+        (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
+            | Just edAfter <- wsAfter.activeEditor
+            , wsAfter.editorViewMode == ModeSplit || (isJust wsAfter.inspectorTab && edAfter.draft.format == FormatMarkdown) -> do
+                let nextSeq :: ReqSeq PreviewDebounceTag
+                    nextSeq = nextReqSeq wsAfter.previewCache.previewDebounceSeq
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { previewCache = ws.previewCache { previewDebounceSeq = nextSeq } })
+                io $ do
+                    env.delayMs splitPreviewDebounceMs
+                    pure (EditorAct (FlushSplitPreview nextSeq))
+        _ ->
+            when (mayAffectPreview action) (modify (syncPreviewSearchStatus Nothing . syncPreviewCache))
+    case (action, workspaceMaybe stAfter) of
+        (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
+            | not (isStatsPopoverOpen stAfter)
+                && isJust (currentDocWritingGoal stAfter)
+                && isJust wsAfter.activeEditor -> do
+                let nextStatsSeq :: ReqSeq WritingStatsDebounceTag
+                    nextStatsSeq = nextReqSeq wsAfter.writingStats.writingStatsDebounceSeq
+                UpdateCore.modifyWorkspaceM (\ ws -> ws { writingStats = ws.writingStats { writingStatsDebounceSeq = nextStatsSeq } })
+                io $ do
+                    env.delayMs writingStatsDebounceMs
+                    pure (EditorAct (FlushWritingStats nextStatsSeq))
+        _ ->
+            when (mayAffectWritingStats action) (modify syncWritingStatsCache)
+
+postHookIdleAutoSave ::
+       ClientEnv
+    -> ClientState
+    -> ClientAction
+    -> Effect () () ClientState ClientAction
+postHookIdleAutoSave env st0 action = do
+    stAfterIdle <- get
+    if isIdleAutoSaveResetAction action
+        then for_ (workspaceMaybe stAfterIdle) $ \ wsIdle -> do
+            let nextIdleSeq :: ReqSeq IdleAutoSaveTag
+                nextIdleSeq = nextReqSeq wsIdle.draftCenter.idleAutoSaveSeq
+            UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
+            case (idleAutoSaveIntervalMs stAfterIdle.device.displaySettings.device.idleAutoSaveInterval, selectedDocumentMaybe stAfterIdle) of
+                (Just delayVal, Just doc)
+                    | isJust (currentUserProfile stAfterIdle)
+                        && not wsIdle.isLoggingOut
+                        && not (isTrashed doc)
+                        && isCurrentDocumentDirty stAfterIdle ->
                         io $ do
-                            env.delayMs splitPreviewDebounceMs
-                            pure (EditorAct (FlushSplitPreview nextSeq))
-                _ ->
-                    when (mayAffectPreview action) (modify (syncPreviewSearchStatus Nothing . syncPreviewCache))
-            case (action, workspaceMaybe stAfter) of
-                (EditorAct (EditorEventReceived EvtBodyChanged{}), Just wsAfter)
-                    | not (isStatsPopoverOpen stAfter)
-                        && isJust (currentDocWritingGoal stAfter)
-                        && isJust wsAfter.activeEditor -> do
-                        let nextStatsSeq :: ReqSeq WritingStatsDebounceTag
-                            nextStatsSeq = nextReqSeq wsAfter.writingStats.writingStatsDebounceSeq
-                        UpdateCore.modifyWorkspaceM (\ ws -> ws { writingStats = ws.writingStats { writingStatsDebounceSeq = nextStatsSeq } })
-                        io $ do
-                            env.delayMs writingStatsDebounceMs
-                            pure (EditorAct (FlushWritingStats nextStatsSeq))
-                _ ->
-                    when (mayAffectWritingStats action) (modify syncWritingStatsCache)
-            stAfterIdle <- get
-            if isIdleAutoSaveResetAction action
-                then for_ (workspaceMaybe stAfterIdle) $ \ wsIdle -> do
-                    let nextIdleSeq :: ReqSeq IdleAutoSaveTag
-                        nextIdleSeq = nextReqSeq wsIdle.draftCenter.idleAutoSaveSeq
-                    UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextIdleSeq } })
-                    case (idleAutoSaveIntervalMs stAfterIdle.device.displaySettings.device.idleAutoSaveInterval, selectedDocumentMaybe stAfterIdle) of
-                        (Just delayVal, Just doc)
-                            | isJust (currentUserProfile stAfterIdle)
-                                && not wsIdle.isLoggingOut
-                                && not (isTrashed doc)
-                                && isCurrentDocumentDirty stAfterIdle ->
-                                io $ do
-                                    env.delayMs delayVal
-                                    pure (DisplayAct (IdleAutoSaveTimerFired stAfterIdle.device.authSessionSeq nextIdleSeq doc.id))
-                        _ -> pure ()
-                else when (selectedDocId stAfterIdle /= selectedDocId st0
-                            || (isCurrentDocumentDirty st0 && not (isCurrentDocumentDirty stAfterIdle))) $
-                    UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextReqSeq ws.draftCenter.idleAutoSaveSeq } })
+                            env.delayMs delayVal
+                            pure (DisplayAct (IdleAutoSaveTimerFired stAfterIdle.device.authSessionSeq nextIdleSeq doc.id))
+                _ -> pure ()
+        else when (selectedDocId stAfterIdle /= selectedDocId st0
+                    || (isCurrentDocumentDirty st0 && not (isCurrentDocumentDirty stAfterIdle))) $
+            UpdateCore.modifyWorkspaceM (\ ws -> ws { draftCenter = ws.draftCenter { idleAutoSaveSeq = nextReqSeq ws.draftCenter.idleAutoSaveSeq } })
+
+postHookUiInvariantsAndShortcuts ::
+       ClientEnv
+    -> ClientState
+    -> Effect () () ClientState ClientAction
+postHookUiInvariantsAndShortcuts env st0 = do
     stFinal0 <- get
     when (withWorkspaceOr False (.zenModeActive) stFinal0 && not (canToggleZenMode stFinal0)) $
         UpdateCore.modifyWorkspaceM (\ ws -> ws { zenModeActive = False })
@@ -1431,6 +1444,15 @@ runUpdateClient rawEnv st0 action = do
     when (not (isSettingsTabOpen SettingsTabShortcuts stFinal)
             && withWorkspaceOr False (isJust . (.shortcutsTransferError)) stFinal) $
         UpdateCore.modifyWorkspaceM (\ ws -> ws { shortcutsTransferError = Nothing })
+
+postHookBridgeAndViewCacheSync ::
+       ClientEnv
+    -> ClientState
+    -> ResolvedLocale
+    -> ClientAction
+    -> Effect () () ClientState ClientAction
+postHookBridgeAndViewCacheSync env st0 prevLocale action = do
+    stFinal <- get
     let nextGuard :: Bool
         nextGuard = shouldGuardUnload stFinal
     when (stFinal.device.bridgeSync.lastBeforeUnloadGuard /= nextGuard) $ do
@@ -1486,7 +1508,7 @@ runUpdateClient rawEnv st0 action = do
         io_ (env.setDocumentTitle nextBrowserTitle)
     when (prevLocale /= nextLocale) $ do
         let nextEnv :: ClientEnv
-            nextEnv = rawEnv { messages = nextMsgs }
+            nextEnv = env { messages = nextMsgs }
         UpdateCore.syncEditorShortcuts nextEnv
         for_ (workspaceMaybe stFinal) $ \ ws ->
             unless (null ws.extRuntime.lintDiagnostics) $
@@ -1502,6 +1524,16 @@ runUpdateClient rawEnv st0 action = do
     when (stFinal.device.bridgeSync.lastSyncedKeyContext /= Just nextKeyCtx) $ do
         UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedKeyContext = Just nextKeyCtx } })
         io_ (env.syncKeyContext nextKeyCtx)
+    postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action
+
+postHookViewCacheSync ::
+       ClientState
+    -> ResolvedLocale
+    -> ResolvedLocale
+    -> UiMessages
+    -> ClientAction
+    -> Effect () () ClientState ClientAction
+postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action = do
     stBeforeViewCache <- get
     let preservePaletteCache :: Bool
         preservePaletteCache =
@@ -1564,7 +1596,7 @@ updateClientCore env action = case action of
     PrefsSyncAct sub ->
         UpdatePrefs.handlePrefsSyncAction env sub
     ShortcutEditorAct sub ->
-        UpdateDisplay.handleShortcutEditorAct env sub
+        UpdateDisplay.handleShortcutEditorAction env sub
     BulkOrganizeAct sub ->
         UpdateDocs.handleBulkOrganizeAction env sub
     TemplateAct sub ->

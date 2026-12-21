@@ -134,7 +134,6 @@ import           TamaTsuzura.Client.State.Helpers
     , isStickyRouteError
     , mergeDraftAfterSave
     , mkCleanActiveEditor
-    , normalizeViewMode
     , reconcileDocumentWithDraft
     , resolveDocumentViewMode
     , setAutoDismissNotice
@@ -440,8 +439,6 @@ applyDraftsLoaded msgs (Right drafts) state = case state.session of
                                                         }
                                                     )
                                                     w.activeEditor
-                                                , editorViewMode          = normalizeViewMode sd.format w.editorViewMode
-                                                , splitFallbackSuppressed = w.splitFallbackSuppressed
                                                 , draftSyncState          = DraftSyncSaved sd.savedAt
                                                 , restoredDraftDocId      = Just doc.id
                                                 , staleDraftPrompt        = Nothing

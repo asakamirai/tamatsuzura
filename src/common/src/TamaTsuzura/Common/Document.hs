@@ -89,8 +89,12 @@ import           TamaTsuzura.Common.Validation
 -- | 文書を一意に識別する ID。
 -- URL パスセグメントとして安全に扱える ASCII 英数字・ハイフン・アンダースコア (1〜64 文字) のみを許可し、
 -- 不正な ID 文字列の混入を防ぐためコンストラクタを非公開とする。
-newtype DocumentId = DocumentId Text
-    deriving (Eq, Ord, ToText)
+newtype DocumentId = DocumentId
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText DocumentId where
+    toText did = did.unWrap
 
 instance Show DocumentId where
     show = Txt.unpack . toText
@@ -125,8 +129,12 @@ mkDocumentId raw
 -- | 文書のタイトル。
 -- モバイルでの即座のメモ作成を妨げないよう空文字を許容しつつ、
 -- 制御文字を含まない単一行テキスト (最大 'maxDocumentTitleLength' 文字) であることを型で保証する。
-newtype DocumentTitle = DocumentTitle Text
-    deriving (Eq, Ord, ToText)
+newtype DocumentTitle = DocumentTitle
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText DocumentTitle where
+    toText docTitle = docTitle.unWrap
 
 instance Show DocumentTitle where
     show = Txt.unpack . toText
@@ -275,8 +283,12 @@ revisionNumberValue rev = rev.unWrap
 
 -- | 文書に付与する分類タグ。
 -- 前後空白除去後に空でなく、制御文字を含まない 1〜'maxTagLength' 文字の文字列であることを保証する。
-newtype Tag = Tag Text
-    deriving (Eq, Ord, ToText)
+newtype Tag = Tag
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText Tag where
+    toText tagVal = tagVal.unWrap
 
 instance Show Tag where
     show = Txt.unpack . toText
@@ -365,8 +377,12 @@ memberTag tag tags = Set.member tag tags.unWrap
 -- ルート直下は 'Maybe FolderPath' の 'Nothing' で表現し、
 -- 本型自体は常に先頭・末尾スラッシュなし、空セグメント・@.@・@..@・制御文字・バックスラッシュなしの
 -- 正規化済み相対パスであることを保証する。
-newtype FolderPath = FolderPath Text
-    deriving (Eq, Ord, ToText)
+newtype FolderPath = FolderPath
+    { unWrap :: Text
+    } deriving (Eq, Ord)
+
+instance ToText FolderPath where
+    toText fp = fp.unWrap
 
 instance Show FolderPath where
     show = Txt.unpack . toText

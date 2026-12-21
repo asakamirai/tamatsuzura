@@ -334,7 +334,6 @@ import           TamaTsuzura.Client.State.Helpers
     , setAutoDismissNotice
     , setStickyNotice
     , setAutoDismissNoticeIfEmpty
-    , normalizeViewMode
     , resolveDocumentViewMode
     , mergeLoadedDocViewModes
     , hasBlockingModalOpen
@@ -451,8 +450,6 @@ handleApplyStaleDraft env =
                             ( d { editorSyncVersion = d.editorSyncVersion + 1 }
                             , w
                                 { activeEditor            = Just (mkActiveEditor doc restoredDraft (computeTextStats (toText restoredDraft.body)))
-                                , editorViewMode          = normalizeViewMode restoredDraft.format w.editorViewMode
-                                , splitFallbackSuppressed = w.splitFallbackSuppressed
                                 , quickPalette            = w.quickPalette
                                     { commandPaletteQuery = ""
                                     }
@@ -508,8 +505,6 @@ handleDiscardCurrentDraft env =
                                         , draftSyncState          = DraftSyncIdle
                                         , restoredDraftDocId      = Nothing
                                         , staleDraftPrompt        = Nothing
-                                        , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
-                                        , splitFallbackSuppressed = w.splitFallbackSuppressed
                                         , extRuntime              = w.extRuntime
                                             { lintDiagnostics = []
                                             }
@@ -1355,8 +1350,6 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                                     in  ( d { editorSyncVersion = if bodyUnchanged && not editorConfigChanged then d.editorSyncVersion else d.editorSyncVersion + 1 }
                                         , w
                                             { activeEditor            = nextEditor
-                                            , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
-                                            , splitFallbackSuppressed = w.splitFallbackSuppressed
                                             , extRuntime              = w.extRuntime { lintDiagnostics = if bodyUnchanged then w.extRuntime.lintDiagnostics else [] }
                                             }
                                         )
@@ -1504,7 +1497,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
                     uid = authModeUserId mode
                 in  modifyWorkspaceM $ \ w ->
                         let matchedIds :: [DocumentId]
-                            matchedIds = searchRes.obsDocIds
+                            matchedIds = searchRes.docIds
 
                             matchedSet :: Set DocumentId
                             matchedSet = Set.fromList matchedIds
@@ -1516,7 +1509,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
                             offlineFlt = filterStateToOfflineFilter w.filterState
 
                             offlineFltNoSearch :: OfflineDocumentFilter
-                            offlineFltNoSearch = offlineFlt { offlineRawSearch = "" }
+                            offlineFltNoSearch = offlineFlt { rawSearch = "" }
 
                             parsedSearch :: ParsedSearchQuery
                             parsedSearch = parseSearchQueryText (Txt.strip w.filterState.searchInput)
@@ -1556,7 +1549,7 @@ handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
                             idbMatches :: Map DocumentId SearchMatchInfo
                             idbMatches = Map.filterWithKey
                                 (\ did _ -> Set.member did mergedIds && not (lruMember did w.cachedDocLru))
-                                searchRes.obsMatches
+                                searchRes.matches
 
                             mergedMatches :: Map DocumentId SearchMatchInfo
                             mergedMatches = Map.union memMatches idbMatches
@@ -2413,10 +2406,6 @@ handleConflictMergeSaved env seqNo docId eDoc =
                     (nextMode, nextSplitSuppressed)
                         | openingFresh =
                             resolveDocumentViewMode stBefore.device.displaySettings isNarrow wsBefore.docViewModes doc.id doc.format
-                        | shouldOpenOrSync =
-                            ( normalizeViewMode doc.format wsBefore.editorViewMode
-                            , wsBefore.splitFallbackSuppressed
-                            )
                         | otherwise =
                             (wsBefore.editorViewMode, wsBefore.splitFallbackSuppressed)
 
@@ -2483,7 +2472,7 @@ handleConflictMergeSaved env seqNo docId eDoc =
                     syncBrowserUrl env HistoryPush (RouteDocument doc.id)
                 for_ (currentUserId stAfter) $ \ uid ->
                     io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid Nothing doc.id doc.revision))
-                when (withWorkspaceOr False (\ w -> w.revisionHistory.isHistoryOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
+                when (withWorkspaceOr False (\ w -> w.revisionHistory.isOpen && w.revisionHistory.documentId == Just doc.id) stAfter) $
                     loadRevisionListForDocument env doc.id False
                 reloadDocumentsForCurrentFilter env
                 reloadTagsAndFolders env
@@ -2716,8 +2705,6 @@ handleDraftCenterDiscardDraft env docId =
                                     , restoredDraftDocId      = Nothing
                                     , staleDraftPrompt        = Nothing
                                     , draftCenter             = w.draftCenter { confirmDiscardAllDrafts = False }
-                                    , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
-                                    , splitFallbackSuppressed = w.splitFallbackSuppressed
                                     }
                                 )
                             )
@@ -2783,8 +2770,6 @@ handleDraftCenterConfirmDiscardAllDrafts env = do
                                     , restoredDraftDocId      = Nothing
                                     , staleDraftPrompt        = Nothing
                                     , draftCenter             = w.draftCenter { confirmDiscardAllDrafts = False }
-                                    , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
-                                    , splitFallbackSuppressed = w.splitFallbackSuppressed
                                     }
                                 )
                             )

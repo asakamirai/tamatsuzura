@@ -230,8 +230,8 @@ shouldGuardUnload state = withWorkspaceOr False checkWs state
             || ws.bulkOrganize.isMutating
             || ws.isImportingDocument
             || ws.backupZip.isRestoring
-            || ws.templateModal.tplSaving
-            || isJust ws.templateModal.tplDeletingId
+            || ws.templateModal.saving
+            || isJust ws.templateModal.deletingId
             || case ws.activeModal of
                 Just (ModalConflictMerge (MergeReady ms)) -> ms.isSavingMerge
                 _                                         -> False
@@ -435,7 +435,7 @@ shouldAutoFocusEditorOnOpen state = withWorkspaceOr False checkWs state
                 && not state.device.isNarrowViewport
                 && not state.device.hasCoarsePointer
                 && ws.editorViewMode /= ModePreview
-                && not ws.revisionHistory.isHistoryOpen
+                && not ws.revisionHistory.isOpen
                 && not ws.searchPanel.isOpen
                 && isNothing ws.activeModal
                 && isNothing ws.activeConfirm
@@ -771,7 +771,7 @@ canRunEditableHelper st = withWorkspaceOr False checkWs st
         maybe False (\ ed -> not (isTrashed ed.selectedDoc)) ws.activeEditor
             && isEditorPaneVisible st
             && ws.editorViewMode /= ModePreview
-            && not ws.revisionHistory.isHistoryOpen
+            && not ws.revisionHistory.isOpen
 
 -- | 選択文書が編集可能な Markdown 文書であり、Markdown 補助操作を実行できるかを判定する。
 canRunMarkdownHelper :: ClientState -> Bool
@@ -788,7 +788,7 @@ canFoldMarkdownEditor st = withWorkspaceOr False checkWs st
         maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
             && isEditorPaneVisible st
             && ws.editorViewMode /= ModePreview
-            && not ws.revisionHistory.isHistoryOpen
+            && not ws.revisionHistory.isOpen
             && isNothing (settingsModalTabMaybe st)
 
 -- | ライブアウトラインパネルの開閉・ジャンプ操作を受け付けられる Markdown 表示コンテキストか判定する。
@@ -800,7 +800,7 @@ canToggleOutlinePanel st = withWorkspaceOr False checkWs st
     checkWs ws =
         maybe False (\ ed -> ed.draft.format == FormatMarkdown) ws.activeEditor
             && isEditorPaneVisible st
-            && not ws.revisionHistory.isHistoryOpen
+            && not ws.revisionHistory.isOpen
             && isNothing (settingsModalTabMaybe st)
 
 -- | 集中（Zen）モードを有効・維持できる編集コンテキストか判定する。
@@ -812,7 +812,7 @@ canToggleZenMode st = withWorkspaceOr False checkWs st
     checkWs ws =
         isJust ws.activeEditor
             && isEditorPaneVisible st
-            && not ws.revisionHistory.isHistoryOpen
+            && not ws.revisionHistory.isOpen
             && not (isSettingsModalBusy st)
 
 -- | 集中（Zen）モードの ON/OFF 遷移を純粋に適用する。
@@ -849,7 +849,7 @@ isEditorEditableForMacro stNow = withWorkspaceOr False checkWs stNow
             not (isTrashed ed.selectedDoc)
                 && isEditorPaneVisible stNow
                 && ws.editorViewMode /= ModePreview
-                && not ws.revisionHistory.isHistoryOpen
+                && not ws.revisionHistory.isOpen
                 && isNothing ws.activeSave
                 && isNothing ws.mutatingDocumentId
                 && isNothing ws.restoringRevisionDoc

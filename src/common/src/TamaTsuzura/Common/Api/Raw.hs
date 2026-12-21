@@ -682,12 +682,12 @@ validateRawDeleteFolderRequest raw = do
 
 -- | @POST /api/templates@ / @PUT /api/templates/{id}@ の構文デコード済み生リクエスト。
 data RawUpsertTemplateRequest = RawUpsertTemplateRequest
-    { reqTplName          :: !Text
-    , reqTplTitleTemplate :: !Text
-    , reqTplBodyTemplate  :: !Text
-    , reqTplFormat        :: !Text
-    , reqTplFolder        :: !(Maybe Text)
-    , reqTplTags          :: ![Text]
+    { name          :: !Text
+    , titleTemplate :: !Text
+    , bodyTemplate  :: !Text
+    , format        :: !Text
+    , folder        :: !(Maybe Text)
+    , tags          :: ![Text]
     } deriving (Eq, Show)
 
 instance FromJSON RawUpsertTemplateRequest where
@@ -703,19 +703,19 @@ instance FromJSON RawUpsertTemplateRequest where
 -- | 'RawUpsertTemplateRequest' をドメイン制約検証し 'UpsertTemplateRequest' へ変換する。
 validateRawUpsertTemplateRequest :: RawUpsertTemplateRequest -> Either FieldValidationFailure UpsertTemplateRequest
 validateRawUpsertTemplateRequest raw = do
-    validName   <- first mkFieldValidationFailure (mkTemplateName raw.reqTplName)
-    validTitle  <- first mkFieldValidationFailure (mkTemplateTitlePattern raw.reqTplTitleTemplate)
-    validBody   <- first mkFieldValidationFailure (mkTemplateBody raw.reqTplBodyTemplate)
-    validFormat <- first mkFieldValidationFailure (parseDocumentFormat raw.reqTplFormat)
-    validFolder <- first mkFieldValidationFailure (traverse mkFolderPath raw.reqTplFolder)
-    validTags   <- first mkFieldValidationFailure (validateRawTagList raw.reqTplTags)
+    validName   <- first mkFieldValidationFailure (mkTemplateName raw.name)
+    validTitle  <- first mkFieldValidationFailure (mkTemplateTitlePattern raw.titleTemplate)
+    validBody   <- first mkFieldValidationFailure (mkTemplateBody raw.bodyTemplate)
+    validFormat <- first mkFieldValidationFailure (parseDocumentFormat raw.format)
+    validFolder <- first mkFieldValidationFailure (traverse mkFolderPath raw.folder)
+    validTags   <- first mkFieldValidationFailure (validateRawTagList raw.tags)
     Right UpsertTemplateRequest
-        { reqTplName          = validName
-        , reqTplTitleTemplate = validTitle
-        , reqTplBodyTemplate  = validBody
-        , reqTplFormat        = validFormat
-        , reqTplFolder        = validFolder
-        , reqTplTags          = validTags
+        { name          = validName
+        , titleTemplate = validTitle
+        , bodyTemplate  = validBody
+        , format        = validFormat
+        , folder        = validFolder
+        , tags          = validTags
         }
 
 -- | 'SyncedDisplaySettings' の構文デコード済み生表現。
@@ -752,18 +752,18 @@ instance FromJSON RawSyncedDisplaySettings where
 
 -- | 'SavedSearch' の構文デコード済み生表現。
 data RawSavedSearch = RawSavedSearch
-    { ssId              :: !Text
-    , ssName            :: !Text
-    , ssQuery           :: !Text
-    , ssTags            :: ![Text]
-    , ssTagMode         :: !Text
-    , ssUntagged        :: !Bool
-    , ssFolder          :: !(Maybe Text)
-    , ssUnfoldered      :: !Bool
-    , ssIncludeSub      :: !Bool
-    , ssFormat          :: !(Maybe Text)
-    , ssPinned          :: !Bool
-    , ssSort            :: !(Maybe Text)
+    { id         :: !Text
+    , name       :: !Text
+    , query      :: !Text
+    , tags       :: ![Text]
+    , tagMode    :: !Text
+    , untagged   :: !Bool
+    , folder     :: !(Maybe Text)
+    , unfoldered :: !Bool
+    , includeSub :: !Bool
+    , format     :: !(Maybe Text)
+    , pinned     :: !Bool
+    , sort       :: !(Maybe Text)
     } deriving (Eq, Show)
 
 instance FromJSON RawSavedSearch where
@@ -898,21 +898,21 @@ validateRawUpdateUserPreferencesRequest raw = do
 
     validateRawSavedSearch :: RawSavedSearch -> Either FieldValidationFailure SavedSearch
     validateRawSavedSearch ss = do
-        parsedQuery <- first (prefFieldErr "saved_searches" . toText) (mkSearchQuery ss.ssQuery) :: Either FieldValidationFailure (Maybe SearchQuery)
-        tagMode     <- first (prefFieldErr "saved_searches" . toText) (parseTagFilterMode ss.ssTagMode) :: Either FieldValidationFailure TagFilterMode
-        tagFlt      <- buildSavedTagFilter ss.ssUntagged tagMode ss.ssTags
-        folderFlt   <- buildSavedFolderFilter ss.ssUnfoldered ss.ssIncludeSub ss.ssFolder
-        mFmt        <- first (prefFieldErr "saved_searches" . toText) (traverse parseDocumentFormat ss.ssFormat) :: Either FieldValidationFailure (Maybe DocumentFormat)
-        mSort       <- first (prefFieldErr "saved_searches" . toText) (traverse parseDocumentSortOrder ss.ssSort) :: Either FieldValidationFailure (Maybe DocumentSortOrder)
+        parsedQuery <- first (prefFieldErr "saved_searches" . toText) (mkSearchQuery ss.query) :: Either FieldValidationFailure (Maybe SearchQuery)
+        tagMode     <- first (prefFieldErr "saved_searches" . toText) (parseTagFilterMode ss.tagMode) :: Either FieldValidationFailure TagFilterMode
+        tagFlt      <- buildSavedTagFilter ss.untagged tagMode ss.tags
+        folderFlt   <- buildSavedFolderFilter ss.unfoldered ss.includeSub ss.folder
+        mFmt        <- first (prefFieldErr "saved_searches" . toText) (traverse parseDocumentFormat ss.format) :: Either FieldValidationFailure (Maybe DocumentFormat)
+        mSort       <- first (prefFieldErr "saved_searches" . toText) (traverse parseDocumentSortOrder ss.sort) :: Either FieldValidationFailure (Maybe DocumentSortOrder)
         Right SavedSearch
-            { ssId           = ss.ssId
-            , ssName         = ss.ssName
-            , ssQuery        = parsedQuery
-            , ssTagFilter    = tagFlt
-            , ssFolderFilter = folderFlt
-            , ssFormat       = mFmt
-            , ssPinned       = ss.ssPinned
-            , ssSort         = mSort
+            { id           = ss.id
+            , name         = ss.name
+            , query        = parsedQuery
+            , tagFilter    = tagFlt
+            , folderFilter = folderFlt
+            , format       = mFmt
+            , pinned       = ss.pinned
+            , sort         = mSort
             }
       where
         buildSavedTagFilter :: Bool -> TagFilterMode -> [Text] -> Either FieldValidationFailure TagFilter

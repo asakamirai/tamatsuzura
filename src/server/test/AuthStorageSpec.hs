@@ -146,10 +146,10 @@ import           TamaTsuzura.Server.Storage.Auth
     , checkRateLimitsAt
     , clearLoginRateLimit
     , createSession
-    , createSessionWith
-    , createSessionWithLimit
+    , createSessionAt
+    , createSessionWithLimitAt
     , createUser
-    , createUserWith
+    , createUserAt
     , defaultIpv6RateLimitPrefixBits
     , defaultMaxSessionsPerUser
     , defaultSessionTtlSeconds
@@ -236,7 +236,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 t0 = utcAt 2026 11 20 8 0 0 123456
 
             createdAlice <- mustRight =<< withStorage cfg (\ h ->
-                createUserWith h uid1 t0 unameAlice (Just dnameAlice) pwHash)
+                createUserAt h uid1 t0 unameAlice (Just dnameAlice) pwHash)
             createdAlice.profile `shouldBe` UserProfile
                 { id          = uid1
                 , username    = unameAliceLower
@@ -258,9 +258,9 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             missingByName `shouldBe` Nothing
 
             -- 重複 ID と重複ユーザー名 (大文字小文字正規化後) はそれぞれ専用エラーで拒否する
-            dupIdRes <- withStorage cfg (\ h -> createUserWith h uid1 t0 unameBob Nothing pwHash)
+            dupIdRes <- withStorage cfg (\ h -> createUserAt h uid1 t0 unameBob Nothing pwHash)
             dupIdRes `shouldBe` Left (UserIdAlreadyExists uid1)
-            dupNameRes <- withStorage cfg (\ h -> createUserWith h uid2 t0 unameAliceLower Nothing pwHash)
+            dupNameRes <- withStorage cfg (\ h -> createUserAt h uid2 t0 unameAliceLower Nothing pwHash)
             dupNameRes `shouldBe` Left (UsernameAlreadyExists unameAliceLower)
 
             -- display_name = Nothing かつ UUIDv4 自動発行の createUser も正常動作する
@@ -288,7 +288,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 tAfter :: UTCTime
                 tAfter = utcAt 2026 11 20 12 0 0 1
 
-            user <- mustRight =<< withStorage cfg (\ h -> createUserWith h uid t0 uname Nothing pwHash)
+            user <- mustRight =<< withStorage cfg (\ h -> createUserAt h uid t0 uname Nothing pwHash)
 
             -- 未存在ユーザーへのセッション作成は UserNotFound
             csrf1 <- mustRight (mkCsrfToken (Txt.replicate 43 "a"))
@@ -296,7 +296,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             (rawTok1, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
             let tokHash1 = hashSessionToken rawTok1
 
-            eMissingUser <- withStorage cfg (\ h -> createSessionWith h tokHash1 missingUid csrf1 t0 tExp)
+            eMissingUser <- withStorage cfg (\ h -> createSessionAt h tokHash1 missingUid csrf1 t0 tExp)
             eMissingUser `shouldBe` Left (UserNotFound missingUid)
 
             -- 現在時刻で作成されたセッションが lookupValidSession で取得でき、deleteSession が冪等に動作する
@@ -308,7 +308,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             mAuthAfterLogout `shouldBe` Nothing
 
             -- 決定的な有効期限境界テスト: expires_at > now は有効、expires_at == now は失効
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h tokHash1 uid csrf1 t0 tExp)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h tokHash1 uid csrf1 t0 tExp)
             mValid <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h tokHash1 tMid)
             case mValid of
                 Nothing -> expectationFailure "Expected valid session before expiry"
@@ -350,7 +350,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             (rawTok2, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
             let tokHash2 = hashSessionToken rawTok2
             () <- mustRight =<< withStorage cfg (`deleteSessionByHash` tokHash2)
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h tokHash2 uid csrf2 t0 (addUTCTime 7200 tExtended))
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h tokHash2 uid csrf2 t0 (addUTCTime 7200 tExtended))
             purgedCount <- mustRight =<< withStorage cfg (`purgeExpiredSessionsAt` tExtended)
             purgedCount `shouldBe` 1
             mSurviving <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h tokHash2 tExtended)
@@ -427,7 +427,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             uname <- mustRight (mkUsername "corrupt_user")
             pw <- mustRight (mkPassword "password-12345")
             pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
-            _ <- mustRight =<< withStorage cfg (\ h -> createUserWith h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing pwHash)
+            _ <- mustRight =<< withStorage cfg (\ h -> createUserAt h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing pwHash)
             (rawToken, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
 
             -- sqlite-simple の withConnection には OsPath 版がないため破損データ注入時のみ String へ変換する
@@ -454,7 +454,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             withTempDbPath "auth-noncanonical-username.sqlite3" $ \ dbPath2 -> do
                 let cfg2 :: StorageConfig
                     cfg2 = defaultStorageConfig dbPath2
-                _ <- mustRight =<< withStorage cfg2 (\ h -> createUserWith h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing pwHash)
+                _ <- mustRight =<< withStorage cfg2 (\ h -> createUserAt h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing pwHash)
                 dbStr2 <- OS.decodeFS dbPath2
                 SQLite.withConnection dbStr2 $ \ conn -> do
                     SQLite.execute_ conn "PRAGMA ignore_check_constraints = ON"
@@ -479,7 +479,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             eRes <- withStorage (defaultStorageConfig dbPath) (`getUserById` anyUid)
             eRes `shouldBe` Left (LegacySchemaVersion 2 currentSchemaVersion)
 
-    it "rejects invalid session expiry timestamps on createSessionWith and touchSessionAt" $
+    it "rejects invalid session expiry timestamps on createSessionAt and touchSessionAt" $
         withInMemory $ \ storage -> do
             uid <- mustRight (mkUserId "user-ts")
             uname <- mustRight (mkUsername "time_user")
@@ -487,10 +487,10 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
             let t0 :: UTCTime
                 t0 = utcAt 2026 11 20 8 0 0 0
-            _ <- mustRight =<< createUserWith storage uid t0 uname Nothing pwHash
+            _ <- mustRight =<< createUserAt storage uid t0 uname Nothing pwHash
             (rawToken, _) <- mustRight =<< createSession storage uid defaultSessionTtlSeconds
             csrf <- mustRight (mkCsrfToken (Txt.replicate 43 "c"))
-            eBadCreate <- createSessionWith storage (hashSessionToken rawToken) uid csrf t0 t0
+            eBadCreate <- createSessionAt storage (hashSessionToken rawToken) uid csrf t0 t0
             eBadCreate `shouldSatisfy` isCorruptedData
             eBadTouch <- touchSessionAt storage (hashSessionToken rawToken) t0 (Just t0)
             eBadTouch `shouldSatisfy` isCorruptedData
@@ -506,7 +506,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             pw2 <- mustRight (mkPassword "new-password-456")
             h1 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw1)
             h2 <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "fedcba0987654321" pw2)
-            _ <- mustRight =<< withStorage cfg (\ h -> createUserWith h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing h1)
+            _ <- mustRight =<< withStorage cfg (\ h -> createUserAt h uid (utcAt 2026 11 20 8 0 0 0) uname Nothing h1)
             (rawTok, _) <- mustRight =<< withStorage cfg (\ h -> createSession h uid defaultSessionTtlSeconds)
 
             -- Missing user returns UserNotFound
@@ -663,7 +663,7 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 oldCreated = utcAt 2020 1 1 0 0 0 0
                 oldExpiry :: UTCTime
                 oldExpiry = utcAt 2020 1 2 0 0 0 0
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken rawTok) stored.profile.id expiredTok oldCreated oldExpiry)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h (hashSessionToken rawTok) stored.profile.id expiredTok oldCreated oldExpiry)
             ePurge <- runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminPurgeSessions
             purgeMsg <- mustRight ePurge
             purgeMsg `shouldBe` "Purged 1 expired session(s)"
@@ -1165,11 +1165,11 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
                 tS3 = addUTCTime 20 tS1
                 tExp :: UTCTime
                 tExp = addUTCTime 3600 tS1
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok1) storedCap.profile.id csrf1 tS1 tExp)
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok2) storedCap.profile.id csrf2 tS2 tExp)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimitAt h cap2 (hashSessionToken sTok1) storedCap.profile.id csrf1 tS1 tExp)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimitAt h cap2 (hashSessionToken sTok2) storedCap.profile.id csrf2 tS2 tExp)
             -- Touch session 1 at tS2+5 so session 2 becomes the oldest last_accessed_at
             _ <- mustRight =<< withStorage cfg (\ h -> touchSessionAt h (hashSessionToken sTok1) (addUTCTime 5 tS2) Nothing)
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimit h cap2 (hashSessionToken sTok3) storedCap.profile.id csrf3 tS3 tExp)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWithLimitAt h cap2 (hashSessionToken sTok3) storedCap.profile.id csrf3 tS3 tExp)
             mLookup1 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok1) tS3)
             mLookup2 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok2) tS3)
             mLookup3 <- mustRight =<< withStorage cfg (\ h -> lookupValidSessionAt h (hashSessionToken sTok3) tS3)
@@ -1514,9 +1514,9 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
             tokBobActive <- mustRight (mkSessionToken "bob-active-token-m72-000000000000000003")
             csrfA <- mustRight (mkCsrfToken "csrf-alice-m72-0000000000000000000000001")
             csrfB <- mustRight (mkCsrfToken "csrf-bob-m72-000000000000000000000000002")
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokAliceActive) aliceU.profile.id csrfA tNow tFuture)
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokAliceExpired) aliceU.profile.id csrfA tPast (addUTCTime 60 tPast))
-            _ <- mustRight =<< withStorage cfg (\ h -> createSessionWith h (hashSessionToken tokBobActive) bobU.profile.id csrfB tNow tFuture)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h (hashSessionToken tokAliceActive) aliceU.profile.id csrfA tNow tFuture)
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h (hashSessionToken tokAliceExpired) aliceU.profile.id csrfA tPast (addUTCTime 60 tPast))
+            _ <- mustRight =<< withStorage cfg (\ h -> createSessionAt h (hashSessionToken tokBobActive) bobU.profile.id csrfB tNow tFuture)
 
             -- Direct storage diagnostics check
             infoRep <- mustRight =<< withStorage cfg (\ h -> inspectDatabaseInfoAt h cfg.target tNow)

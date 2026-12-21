@@ -21,8 +21,6 @@ module TamaTsuzura.Client.QuickPalette
     , MacroBasicCommand(..)
     , macroBasicCommandKey
     , PaletteCommandKey(..)
-    , PaletteUiState(..)
-    , initialPaletteUiState
     , maxRecentDocuments
     , maxRecentCommands
       -- * 候補アイテム型
@@ -284,22 +282,6 @@ data PaletteCommandKey
       -- ^ 指定文書テンプレートからの直接新規作成 (M66 Phase 3)
     deriving (Eq, Ord)
 
--- | クイックスイッチャーおよびコマンドパレットの共有 UI・MRU 状態。
-data PaletteUiState = PaletteUiState
-    { paletteOpen        :: !Bool
-      -- ^ モーダルが開いているか
-    , paletteMode        :: !PaletteMode
-      -- ^ 現在のパレットモード (コマンド / 文書クイックスイッチャー)
-    , paletteQuery       :: !Text
-      -- ^ 検索入力文字列
-    , paletteActiveIndex :: !Int
-      -- ^ キーボード選択中の候補インデックス (0 始まり)
-    , recentDocIds       :: ![DocumentId]
-      -- ^ 最近開いた文書 ID リスト (先頭が最新、最大 'maxRecentDocuments' 件)
-    , recentCmdKeys      :: ![PaletteCommandKey]
-      -- ^ 最近実行したコマンドキーリスト (先頭が最新、最大 'maxRecentCommands' 件)
-    } deriving (Eq)
-
 -- | 文書 MRU リストの最大保持件数。
 maxRecentDocuments :: Int
 maxRecentDocuments = 32
@@ -307,17 +289,6 @@ maxRecentDocuments = 32
 -- | コマンド MRU リストの最大保持件数。
 maxRecentCommands :: Int
 maxRecentCommands = 32
-
--- | 初期状態の 'PaletteUiState'。
-initialPaletteUiState :: PaletteUiState
-initialPaletteUiState = PaletteUiState
-    { paletteOpen        = False
-    , paletteMode        = PaletteModeCommands
-    , paletteQuery       = ""
-    , paletteActiveIndex = 0
-    , recentDocIds       = []
-    , recentCmdKeys      = []
-    }
 
 -- | 文書クイックスイッチャーの 1 候補データ。
 data QuickDocCandidate = QuickDocCandidate
@@ -795,7 +766,6 @@ deriving instance Show AppCommandCategory
 deriving instance Show AppCommandId
 deriving instance Show MacroBasicCommand
 deriving instance Show PaletteCommandKey
-deriving instance Show PaletteUiState
 deriving instance Show QuickDocCandidate
 deriving instance Show a => Show (QuickCommandCandidate a)
 deriving instance Show QuickHeadingCandidate

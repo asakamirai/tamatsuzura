@@ -106,9 +106,9 @@ newtype TxConn (m :: TxMode) = TxConn
 -- - 読み取りクエリは @StorageTx m a@ として多相に記述でき、'ReadOnly' / 'ReadWrite' 両方から呼び出せる。
 -- - 書き込み操作は @StorageTx 'ReadWrite a@ に制約され、'runReadTx' 内から呼ぶとコンパイルエラーになる。
 -- - エラーは 'ExceptT StorageError' で自動短絡され、'Left' 返却時は自動的に @ROLLBACK@ される。
-newtype StorageTx (m :: TxMode) (a :: Type)
-    = StorageTx (ReaderT (TxConn m) (ExceptT StorageError IO) a)
-    deriving newtype (Functor, Applicative, Monad, MonadIO, MonadError StorageError)
+newtype StorageTx (m :: TxMode) (a :: Type) = StorageTx
+    { unWrap :: ReaderT (TxConn m) (ExceptT StorageError IO) a
+    } deriving newtype (Functor, Applicative, Monad, MonadIO, MonadError StorageError)
 
 -- | パラメータ付き SQL クエリを実行して結果行一覧を取得する (読み取り・書き込み両トランザクション対応)。
 txQuery :: (SQLite.ToRow q, SQLite.FromRow r) => SQLite.Query -> q -> StorageTx m [r]
@@ -283,7 +283,7 @@ askConn :: StorageTx m SQLite.Connection
 askConn = StorageTx (fmap (.unWrap) ask)
 
 runStorageTxInternal :: TxConn m -> StorageTx m a -> IO (Either StorageError a)
-runStorageTxInternal txConn (StorageTx m) = runExceptT (runReaderT m txConn)
+runStorageTxInternal txConn tx = runExceptT (runReaderT tx.unWrap txConn)
 
 withTransactionSql ::
        SQLite.Query

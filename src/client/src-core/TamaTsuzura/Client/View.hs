@@ -39,7 +39,7 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import           TamaTsuzura.Client.I18n
     ( BackupZipUiMessages(..)
-    , EditorToolsMessages(..)
+    , EditorToolsUiMessages(..)
     , UiMessages(..)
     )
 import           TamaTsuzura.Client.View.Chrome

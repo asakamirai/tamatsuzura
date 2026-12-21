@@ -50,4 +50,5 @@
 
 | 課題 | 出所 | 再検討のトリガ |
 | --- | --- | --- |
+| M80 Phase 1（`RF-API-05`）で旧 PWA / Service Worker キャッシュ過渡窓の未同期データ保護のため 1 リリース併置した旧 API ルートエイリアス 13 本（`TransitionalLegacyApi`：`/api/auth/{me,profile,password,account,storage-usage,trash-retention,preferences,preferences/cursors}`・`POST /api/documents/{id}/share`・`DELETE /api/tags?tag=...`・`DELETE /api/tags/{tag}`）、カンマ分割 `?tags=` 互換クエリ、および `TagListResponse` / `FolderListResponse` の旧 `tags` / `folders` `FromJSON` フォールバックの撤去 | M80 Phase 1 / Phase 3（`RF-API-05` 過渡期互換方針） | M80 を含むリリースを本番展開し、全端末の PWA Service Worker / Wasm キャッシュが正規ルート（`/api/me/*`・`POST /api/me/delete`・`PUT /api/documents/{id}/share`・`POST /api/tags/delete`・反復 `?tag=`）へ切り替わった次期メジャーリリース時 |
 | 非 `x86_64`（ARM64 等）Docker 環境での最新 HLint 対応（Ubuntu 22.04 `apt` 版の GHC 9.x 拡張制限） | 初期環境レビュー | ARM64 ホストでの Docker ビルド・Lint 実行が必要になったとき |

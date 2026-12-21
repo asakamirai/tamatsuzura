@@ -169,7 +169,7 @@ import           TamaTsuzura.Server.Storage
 import           TamaTsuzura.Server.Storage.Auth
     ( AuthenticatedSession(..)
     , StoredSession(..)
-    , createSessionWith
+    , createSessionAt
     , defaultSessionTtlSeconds
     , mkMaxSessionsPerUser
     , mkSessionTtlSeconds
@@ -642,7 +642,7 @@ authLifecycleSpec = describe "Auth endpoints (/api/auth/register, /login, /me, /
                 [SQLite.Only rawUid] -> do
                     aliceId <- mustRight (Aeson.eitherDecode ("\"" <> LazyBS.fromStrict (TxtEnc.encodeUtf8 rawUid) <> "\""))
                     _ <- mustRight =<< withStorage (defaultStorageConfig dbPath) (\ h ->
-                        createSessionWith h (hashSessionToken expiredTok) aliceId expiredCsrf expiredCreated expiredAt)
+                        createSessionAt h (hashSessionToken expiredTok) aliceId expiredCsrf expiredCreated expiredAt)
                     resExp <- sendRequest app Http.methodGet "/api/me" [(Http.hCookie, sessionCookieName <> "=" <> BS8.replicate 43 'z')] Nothing
                     assertStatusCode 401 resExp
                 _ -> expectationFailure "Expected alice_01 row in database"
@@ -1486,14 +1486,14 @@ systemVersionSpec = describe "Authenticated GET /api/system/version metadata dia
             Right fpNovels <- pure (mkFolderPath "novels")
             let sampleSavedSearch :: SavedSearch
                 sampleSavedSearch = SavedSearch
-                    { ssId           = "ss-active-novels"
-                    , ssName         = "執筆中の長編"
-                    , ssQuery        = sqActive
-                    , ssTagFilter    = TagFilterTags tsNovel TagModeAnd
-                    , ssFolderFilter = FolderFilterPath fpNovels True
-                    , ssFormat       = Just FormatMarkdown
-                    , ssPinned       = True
-                    , ssSort         = Just SortUpdatedDesc
+                    { id           = "ss-active-novels"
+                    , name         = "執筆中の長編"
+                    , query        = sqActive
+                    , tagFilter    = TagFilterTags tsNovel TagModeAnd
+                    , folderFilter = FolderFilterPath fpNovels True
+                    , format       = Just FormatMarkdown
+                    , pinned       = True
+                    , sort         = Just SortUpdatedDesc
                     }
                 req1 :: UpdateUserPreferencesRequest
                 req1 = UpdateUserPreferencesRequest

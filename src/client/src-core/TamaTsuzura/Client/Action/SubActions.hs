@@ -6,7 +6,7 @@
 -- 認証世代 ('SessionSeq')・リクエスト世代 ('ReqSeq')・JS ハンドル ('JsHandle') をすべて型安全化する。
 module TamaTsuzura.Client.Action.SubActions
     ( -- * ドメイン別サブアクション型
-      ShortcutEditorOp(..)
+      ShortcutEditorAction(..)
     , BulkOrganizeAction(..)
     , TemplateAction(..)
     , ShareAction(..)
@@ -134,7 +134,7 @@ import           TamaTsuzura.Common.Template
     )
 
 -- | ショートカット一覧モーダル内のカスタマイズ編集操作種別。
-data ShortcutEditorOp
+data ShortcutEditorAction
     = OpToggleEditMode
       -- ^ 閲覧モード / カスタマイズ編集モードを切り替える
     | OpStartRecording !ShortcutTarget
@@ -177,109 +177,109 @@ data ShortcutEditorOp
 
 -- | 複数選択一括操作・フォルダ管理・タグ管理 UI アクションの集約型 (M66)。
 data BulkOrganizeAction
-    = BulkActToggleSelectMode
+    = BulkToggleSelectMode
       -- ^ 複数選択モードの ON/OFF 切替
-    | BulkActToggleDoc !DocumentId
+    | BulkToggleDoc !DocumentId
       -- ^ 指定文書の選択状態トグル
-    | BulkActSelectAllVisible
+    | BulkSelectAllVisible
       -- ^ 現在表示中の一覧文書を上限 (200 件) まで全選択
-    | BulkActClearSelection
+    | BulkClearSelection
       -- ^ 選択中文書をすべて解除
-    | BulkActSetPanel !BulkPanelMode
+    | BulkSetPanel !BulkPanelMode
       -- ^ 移動／タグ追加／タグ削除インラインパネルの切替
-    | BulkActUpdateFolderInput !Text
+    | BulkUpdateFolderInput !Text
       -- ^ 一括フォルダ移動先の入力値更新
-    | BulkActUpdateTagsInput !Text
+    | BulkUpdateTagsInput !Text
       -- ^ 一括タグ追加／削除の入力値更新
-    | BulkActSubmitMoveFolder
+    | BulkSubmitMoveFolder
       -- ^ 入力欄のフォルダへ選択文書を一括移動 (空欄時はルート)
-    | BulkActSubmitMoveToRoot
+    | BulkSubmitMoveToRoot
       -- ^ 選択文書をルート (未分類) へ一括移動
-    | BulkActSubmitAddTags
+    | BulkSubmitAddTags
       -- ^ 入力欄のタグ群を選択文書へ一括追加
-    | BulkActSubmitRemoveTags
+    | BulkSubmitRemoveTags
       -- ^ 入力欄のタグ群を選択文書から一括削除
-    | BulkActSubmitSetPinned !Bool
+    | BulkSubmitSetPinned !Bool
       -- ^ 選択文書のピン留め状態を一括設定
-    | BulkActSubmitSoftDelete
+    | BulkSubmitSoftDelete
       -- ^ 選択文書を一括ゴミ箱移動
-    | BulkActSubmitRestore
+    | BulkSubmitRestore
       -- ^ 選択したゴミ箱文書を一括復元
-    | BulkActRequestPermanentDelete
+    | BulkRequestPermanentDelete
       -- ^ 選択したゴミ箱文書の一括完全削除確認モーダルを開く
-    | BulkActCancelPermanentDelete
+    | BulkCancelPermanentDelete
       -- ^ 一括完全削除確認モーダルを閉じる
-    | BulkActConfirmPermanentDelete
+    | BulkConfirmPermanentDelete
       -- ^ 選択したゴミ箱文書の一括完全削除を確定実行
-    | BulkActOpenFolderManage !FolderPath
+    | BulkOpenFolderManage !FolderPath
       -- ^ 指定フォルダの管理インラインパネルを開く
-    | BulkActCloseFolderManage
+    | BulkCloseFolderManage
       -- ^ フォルダ管理インラインパネルを閉じる
-    | BulkActUpdateFolderRenameInput !Text
+    | BulkUpdateFolderRenameInput !Text
       -- ^ フォルダリネーム先の入力値更新
-    | BulkActSubmitRenameFolder
+    | BulkSubmitRenameFolder
       -- ^ フォルダの一括リネームを実行
-    | BulkActSubmitDeleteFolderRoot
+    | BulkSubmitDeleteFolderRoot
       -- ^ フォルダ削除 (ルート退避) を実行
-    | BulkActRequestDeleteFolderTrash
+    | BulkRequestDeleteFolderTrash
       -- ^ フォルダ削除 (配下ゴミ箱移動) の確認状態へ遷移
-    | BulkActConfirmDeleteFolderTrash
+    | BulkConfirmDeleteFolderTrash
       -- ^ フォルダ削除 (配下ゴミ箱移動) を確定実行
-    | BulkActToggleTagManager
+    | BulkToggleTagManager
       -- ^ タグ一括管理パネルの開閉
-    | BulkActSelectManageTag !Tag
+    | BulkSelectManageTag !Tag
       -- ^ 編集・削除対象のタグを選択
-    | BulkActCloseManageTag
+    | BulkCloseManageTag
       -- ^ タグ個別編集パネルを閉じる
-    | BulkActUpdateTagRenameInput !Text
+    | BulkUpdateTagRenameInput !Text
       -- ^ タグリネーム／統合先の入力値更新
-    | BulkActSubmitRenameTag
+    | BulkSubmitRenameTag
       -- ^ タグの一括リネーム／統合を実行
-    | BulkActRequestDeleteTag
+    | BulkRequestDeleteTag
       -- ^ タグ一括削除の確認状態へ遷移
-    | BulkActConfirmDeleteTag
+    | BulkConfirmDeleteTag
       -- ^ タグ一括削除を確定実行
     deriving (Eq)
 
 -- | 文書テンプレートモーダルおよびパレット操作の集約アクション型 (M66 Phase 3)。
 data TemplateAction
-    = TplActOpenModal
+    = TemplateOpenModal
       -- ^ テンプレートモーダルを開く
-    | TplActCloseModal
+    | TemplateCloseModal
       -- ^ テンプレートモーダルを閉じる
-    | TplActReload
+    | TemplateReload
       -- ^ サーバからテンプレート一覧を再取得する
-    | TplActUpdateCreateTitle !Text
+    | TemplateUpdateCreateTitle !Text
       -- ^ 新規文書作成時の任意タイトル入力 (@{{title}}@ 変数用) を更新する
-    | TplActTogglePreview !TemplateId
+    | TemplateTogglePreview !TemplateId
       -- ^ 指定テンプレートの変数展開プレビュー表示を切り替える
-    | TplActRequestCreateDoc !TemplateId
+    | TemplateRequestCreateDoc !TemplateId
       -- ^ 指定テンプレートから新規文書作成を要求する (未保存確認対応・オンライン／オフライン両対応)
-    | TplActStartCreate
+    | TemplateStartCreate
       -- ^ テンプレート編集モードを解除し新規登録フォームへ戻す
-    | TplActStartEdit !TemplateId
+    | TemplateStartEdit !TemplateId
       -- ^ 指定テンプレートを編集フォームへ読み込む
-    | TplActFillFromCurrentDoc
+    | TemplateFillFromCurrentDoc
       -- ^ 現在開いている文書のタイトル・本文・形式・フォルダ・タグをフォームへ取り込む
-    | TplActUpdateName !Text
+    | TemplateUpdateName !Text
       -- ^ フォーム: テンプレート名を更新する
-    | TplActUpdateTitlePattern !Text
+    | TemplateUpdateTitlePattern !Text
       -- ^ フォーム: タイトル雛形を更新する
-    | TplActUpdateBodyPattern !Text
+    | TemplateUpdateBodyPattern !Text
       -- ^ フォーム: 本文雛形を更新する
-    | TplActUpdateFormat !DocumentFormat
+    | TemplateUpdateFormat !DocumentFormat
       -- ^ フォーム: 記法フォーマットを更新する
-    | TplActUpdateFolder !Text
+    | TemplateUpdateFolder !Text
       -- ^ フォーム: 既定フォルダを更新する
-    | TplActUpdateTags !Text
+    | TemplateUpdateTags !Text
       -- ^ フォーム: 既定タグを更新する
-    | TplActSubmitForm
+    | TemplateSubmitForm
       -- ^ フォームの内容を検証してテンプレートを登録または更新する
-    | TplActRequestDelete !TemplateId
+    | TemplateRequestDelete !TemplateId
       -- ^ 指定テンプレートの削除 2 段階確認を開始する
-    | TplActCancelDelete
+    | TemplateCancelDelete
       -- ^ テンプレート削除の確認状態を解除する
-    | TplActConfirmDelete !TemplateId
+    | TemplateConfirmDelete !TemplateId
       -- ^ 指定テンプレートの削除を確定実行する
     | TemplatePreviewTimeLoaded !SessionSeq !UTCTime
       -- ^ テンプレートモーダル展開プレビュー用の現在 UTC 時刻取得完了 (認証セッション世代番号, 現在時刻)
@@ -295,59 +295,59 @@ data TemplateAction
 
 -- | 公開共有リンク管理モーダルおよび公開閲覧ビューのサブアクション型 (M71 Phase 3)。
 data ShareAction
-    = ShareActOpenModal
+    = ShareOpenModal
       -- ^ 現在選択中の文書の公開共有リンク管理モーダルを開く
-    | ShareActCloseModal
+    | ShareCloseModal
       -- ^ 公開共有リンク管理モーダルを閉じる
-    | ShareActOriginLoaded !SessionSeq !(ReqSeq ShareFetchTag) !Text
+    | ShareOriginLoaded !SessionSeq !(ReqSeq ShareFetchTag) !Text
       -- ^ ブラウザの @window.location.origin@ 読み取り完了 (認証世代, モーダル世代番号, オリジン文字列)
-    | ShareActStatusLoaded !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
+    | ShareStatusLoaded !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError DocumentShareStatusResponse)
       -- ^ @GET /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 対象文書 ID, 結果)
-    | ShareActSelectExpiry !ShareExpiryPreset
+    | ShareSelectExpiry !ShareExpiryPreset
       -- ^ 有効期限プリセットを選択する
-    | ShareActInputPasscode !SecretText
+    | ShareInputPasscode !SecretText
       -- ^ 任意パスコード入力欄の値を更新する ('SecretText' により 'Show' 時は自動伏せ字)
-    | ShareActTogglePasscodeVisibility
+    | ShareTogglePasscodeVisibility
       -- ^ パスコード入力欄の表示／非表示を切り替える
-    | ShareActToggleClearPasscode !Bool
+    | ShareToggleClearPasscode !Bool
       -- ^ 既存パスコード保護解除チェックボックスを切り替える
-    | ShareActSubmit
+    | ShareSubmit
       -- ^ 公開リンクの新規作成または設定更新 (@POST /api/documents/{id}/share@) を送信する
-    | ShareActRequestRotate
+    | ShareRequestRotate
       -- ^ トークン再発行（旧リンク失効）2 段階確認パネルを開く
-    | ShareActCancelRotate
+    | ShareCancelRotate
       -- ^ トークン再発行 2 段階確認をキャンセルする
-    | ShareActConfirmRotate
+    | ShareConfirmRotate
       -- ^ トークン再発行を確定送信 (@rotate_token: true@) する
-    | ShareActSaved !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !Bool !(Either ApiClientError DocumentShareStatusResponse)
+    | ShareSaved !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !Bool !(Either ApiClientError DocumentShareStatusResponse)
       -- ^ @POST /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 再発行か, 結果)
-    | ShareActRequestStop
+    | ShareRequestStop
       -- ^ 公開停止 2 段階確認パネルを開く
-    | ShareActCancelStop
+    | ShareCancelStop
       -- ^ 公開停止 2 段階確認をキャンセルする
-    | ShareActConfirmStop
+    | ShareConfirmStop
       -- ^ 公開停止を確定送信 (@DELETE /api/documents/{id}/share@) する
-    | ShareActDeleted !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError ())
+    | ShareDeleted !SessionSeq !(ReqSeq ShareFetchTag) !DocumentId !(Either ApiClientError ())
       -- ^ @DELETE /api/documents/{id}/share@ の応答受信 (認証世代, モーダル世代, 文書 ID, 結果)
-    | ShareActCopyUrl
+    | ShareCopyUrl
       -- ^ 公開共有 URL をクリップボードへコピーする
-    | ShareActUrlCopied !SessionSeq !(ReqSeq ShareFetchTag) !(Either Text ())
+    | ShareUrlCopied !SessionSeq !(ReqSeq ShareFetchTag) !(Either Text ())
       -- ^ 公開共有 URL コピー結果 (認証世代, モーダル世代, 結果)
-    | ShareActPublicLoaded !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+    | SharePublicLoaded !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
       -- ^ @GET /api/public/shared/{token}@ の応答受信 (ビュー世代, トークン, 結果)
-    | ShareActPublicInputPasscode !SecretText
+    | SharePublicInputPasscode !SecretText
       -- ^ 公開閲覧ページのパスコード入力欄を更新する ('SecretText' により 'Show' 時は自動伏せ字)
-    | ShareActPublicTogglePasscodeVisibility
+    | SharePublicTogglePasscodeVisibility
       -- ^ 公開閲覧ページのパスコード入力欄表示／非表示を切り替える
-    | ShareActPublicSubmitUnlock
+    | SharePublicSubmitUnlock
       -- ^ 公開閲覧ページのパスコード解除 (@POST /api/public/shared/{token}/unlock@) を送信する
-    | ShareActPublicUnlocked !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
+    | SharePublicUnlocked !(ReqSeq PublicShareFetchTag) !ShareToken !(Either ApiClientError PublicSharedDocumentResponse)
       -- ^ @POST /api/public/shared/{token}/unlock@ の応答受信 (ビュー世代, トークン, 結果)
-    | ShareActPublicToggleWritingDirection
+    | SharePublicToggleWritingDirection
       -- ^ 公開閲覧ページの横書き／縦書き表示を切り替える
-    | ShareActPublicRetry
+    | SharePublicRetry
       -- ^ 公開文書読み込みエラー時の再試行
-    | ShareActPublicExit
+    | SharePublicExit
       -- ^ 公開閲覧ページからアプリ本体 (@RouteHome@) へ戻る
     deriving (Eq)
 
@@ -533,17 +533,17 @@ data MacroAction
       -- ^ マクロスロット名前変更を確定保存する
     | CancelRenameMacroSlot
       -- ^ マクロスロット名前変更をキャンセルする
-    | DeleteMacroSlotAct !MacroSlotId
+    | DeleteMacroSlot !MacroSlotId
       -- ^ 指定マクロスロットを削除する (確定実行)
     | RequestDeleteMacroSlot !MacroSlotId
       -- ^ 指定マクロスロットの 2 段階削除確認を表示する (M69 Phase 3)
     | CancelDeleteMacroSlot
       -- ^ マクロスロット削除確認をキャンセルする (M69 Phase 3)
-    | DuplicateMacroSlotAct !MacroSlotId
+    | DuplicateMacroSlot !MacroSlotId
       -- ^ 指定マクロスロットを別名複製する (M69 Phase 3)
-    | DeleteMacroStepAct !MacroSlotId !Int
+    | DeleteMacroStep !MacroSlotId !Int
       -- ^ 指定マクロスロットの指定 0 始まりステップを削除する (M69 Phase 3)
-    | MoveMacroStepAct !MacroSlotId !Int !Int
+    | MoveMacroStep !MacroSlotId !Int !Int
       -- ^ 指定マクロスロットの指定ステップを上下移動する (slotId, index, delta) (M69 Phase 3)
     | CancelMacroReplay
       -- ^ 進行中のマクロ再生を明示中断する (M69 Phase 3)
@@ -837,7 +837,7 @@ data DraftCenterMergeAction
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
-deriving instance Show ShortcutEditorOp
+deriving instance Show ShortcutEditorAction
 deriving instance Show BulkOrganizeAction
 deriving instance Show TemplateAction
 deriving instance Show ShareAction

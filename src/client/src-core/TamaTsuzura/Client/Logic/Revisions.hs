@@ -52,7 +52,6 @@ import           TamaTsuzura.Client.State
 import           TamaTsuzura.Client.State.Helpers
     ( computeRevisionDraftDiff
     , mkCleanActiveEditor
-    , normalizeViewMode
     , setAutoDismissNotice
     )
 import           TamaTsuzura.Common.Api           (DocumentStatusFilter(..))
@@ -83,7 +82,7 @@ applyRevisionListLoaded ::
     -> ClientState
 applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isHistoryOpen        -> state
+        | not ws.revisionHistory.isOpen        -> state
         | reqSeq /= ws.revisionHistory.listRequestSeq -> state
         | ws.revisionHistory.documentId /= Just docId -> state
         | selectedDocId state /= Just docId           -> state
@@ -155,7 +154,7 @@ applyRevisionDetailLoaded ::
     -> ClientState
 applyRevisionDetailLoaded msgs reqSeq docId revNo result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isHistoryOpen              -> state
+        | not ws.revisionHistory.isOpen              -> state
         | reqSeq /= ws.revisionHistory.detailRequestSeq     -> state
         | ws.revisionHistory.documentId /= Just docId       -> state
         | ws.revisionHistory.selectedRevision /= Just revNo -> state
@@ -204,7 +203,7 @@ applyRevisionMetaSaved ::
     -> ClientState
 applyRevisionMetaSaved msgs docId revNo result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isHistoryOpen        -> state
+        | not ws.revisionHistory.isOpen        -> state
         | ws.revisionHistory.documentId /= Just docId -> state
         | otherwise -> case result of
             Right updatedSummary ->
@@ -282,7 +281,7 @@ applyRevisionCompareLoaded ::
     -> ClientState
 applyRevisionCompareLoaded msgs reqSeq docId result state = case state.session of
     SessionWorkspace mode ws
-        | not ws.revisionHistory.isHistoryOpen           -> state
+        | not ws.revisionHistory.isOpen           -> state
         | reqSeq /= ws.revisionHistory.compareRequestSeq -> state
         | ws.revisionHistory.documentId /= Just docId    -> state
         | otherwise -> case result of
@@ -366,8 +365,6 @@ applyRevisionRestored msgs targetId result state = case state.session of
                             , draftSyncState           = if isSameSelected then DraftSyncIdle else ws.draftSyncState
                             , restoredDraftDocId       = if isSameSelected then Nothing else ws.restoredDraftDocId
                             , staleDraftPrompt         = if isSameSelected then Nothing else ws.staleDraftPrompt
-                            , editorViewMode           = if isSameSelected then normalizeViewMode doc.format ws.editorViewMode else ws.editorViewMode
-                            , splitFallbackSuppressed  = ws.splitFallbackSuppressed
                             , revisionHistory          = nextRevisionHistory
                             , extRuntime               = ws.extRuntime
                                 { lintDiagnostics = if isSameSelected then [] else ws.extRuntime.lintDiagnostics
