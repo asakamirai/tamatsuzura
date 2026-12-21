@@ -110,6 +110,7 @@ import           TamaTsuzura.Client.State
     , WorkspaceState(..)
     , SessionState(..)
     , authModeUserId
+    , effectiveCachedDocCap
     , workspaceMaybe
     , workspaceWithMode
     , withWorkspaceOr
@@ -325,7 +326,12 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                 for_ mEffectiveDoc $ \ effectiveDoc -> do
                     modify $ \ s ->
                         let baseWs :: WorkspaceState
-                            baseWs = freshWorkspaceState s.device.extensionCatalog s.device.resetCounters True False
+                            baseWs = freshWorkspaceState
+                                s.device.extensionCatalog
+                                s.device.resetCounters
+                                True
+                                False
+                                (effectiveCachedDocCap s.device)
 
                             entered :: ClientState
                             entered = ClientState

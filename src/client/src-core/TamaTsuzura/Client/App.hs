@@ -258,6 +258,7 @@ module TamaTsuzura.Client.App
     , emptyLruCache
     , lruLookup
     , lruMember
+    , lruResize
     , lruSize
     , lruNull
     , lruKeys
@@ -990,6 +991,7 @@ import           TamaTsuzura.Client.State
     , emptyLruCache
     , lruLookup
     , lruMember
+    , lruResize
     , lruSize
     , lruNull
     , lruKeys
@@ -1673,9 +1675,9 @@ handleLifecycleAction env action = case action of
     ViewportNarrowChanged a1 ->
         UpdateDisplay.handleViewportNarrowChanged env a1
     ViewportCompactChanged a1 ->
-        UpdateDisplay.handleViewportCompactChanged a1
+        UpdateDisplay.handleViewportCompactChanged env a1
     CoarsePointerChanged a1 ->
-        UpdateDisplay.handleCoarsePointerChanged a1
+        UpdateDisplay.handleCoarsePointerChanged env a1
     PlatformDetected a1 ->
         UpdateDisplay.handlePlatformDetected env a1
     BrowserLocaleDetected a1 ->

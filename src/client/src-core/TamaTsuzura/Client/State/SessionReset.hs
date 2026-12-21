@@ -74,6 +74,7 @@ import           TamaTsuzura.Client.State
     , closeDiffBeforeSaveModal
     , closeDocumentShareModal
     , closeModalIf
+    , effectiveCachedDocCap
     , emptySearchPanelState
     , emptyVersionInfoModalState
     , freshWorkspaceState
@@ -162,6 +163,7 @@ resetForWorkspaceMode nextMode mNextNet isOfflineCache mNotice state =
             nextCounters
             (isJust dev.routing.pendingDeepLinkDocId)
             isOfflineCache
+            (effectiveCachedDocCap dev)
 
         nextDev :: DeviceState
         nextDev = dev

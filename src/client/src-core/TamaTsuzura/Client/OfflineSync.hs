@@ -14,6 +14,7 @@ module TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , toCachedDocumentSummary
     , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , BaseMetadataSnapshot(..)
     , PendingSyncSave(..)
     , ConflictKind(..)
@@ -345,6 +346,7 @@ import           TamaTsuzura.Client.OfflineSync.SyncModel
     , isPermanentSyncError
     , localDocumentIdPrefix
     , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , maxSyncRetryAttempts
     , mergeBaseMetadata
     , mergeLoadedPendingSaves

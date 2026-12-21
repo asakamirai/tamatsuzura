@@ -23,6 +23,7 @@ module TamaTsuzura.Client.Update.Core
     , duplicateDocumentOffline
     , createLocalDuplicateFromDoc
     , syncDisplaySettingsToDomAndEditor
+    , syncMemoryLimitsForDevice
     , resetEditorForDocumentLeave
     , knownExtensionCommandKeys
     , syncEditorShortcuts
@@ -148,6 +149,7 @@ import TamaTsuzura.Client.Update.Core.Monad
     , resetEditorForDocumentLeave
     , syncBrowserUrl
     , syncDisplaySettingsToDomAndEditor
+    , syncMemoryLimitsForDevice
     , syncEditorForOpen
     , syncEditorFromCurrentState
     , syncEditorShortcuts

@@ -48,6 +48,7 @@ module TamaTsuzura.Client.State.DocHelpers
     , applyPendingSaveToDocument
     , documentFromPendingSave
     , insertCachedDocWithLru
+    , resizeCachedDocLruForDevice
     , touchCachedDoc
     , filterOfflineSummariesForState
     , computeOfflineSearchMatchesForState
@@ -150,11 +151,14 @@ import           TamaTsuzura.Client.State
     , WorkspaceState(..)
     , authModeUserId
     , defaultDiffLineLimit
+    , effectiveCachedDocCap
     , filterStateToFolderFilter
     , filterStateToOfflineFilter
     , filterStateToTagFilter
     , lruElems
     , lruInsertWithTieBreaker
+    , lruResize
+    , lruSize
     , lruTouch
     , mapActiveEditor
     , mkActiveEditor
@@ -855,34 +859,56 @@ documentFromPendingSave ps = Document
     , body = ps.body
     }
 
--- | メモリ上のキャッシュマップへ LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
+-- | メモリ上のキャッシュマップへ端末に応じた LRU 上限付きで文書を追加し、軽量メタデータマップおよびアクセス順位も同時更新する。
 insertCachedDocWithLru :: CachedDocument -> ClientState -> ClientState
-insertCachedDocWithLru cd = modifyWorkspace $ \ ws ->
+insertCachedDocWithLru cd st =
+    let cap :: Int
+        cap = effectiveCachedDocCap st.device
+    in  flip modifyWorkspace st $ \ ws ->
+            let protected :: Set DocumentId
+                protected = protectedDocIdsForWs ws
+
+                resized :: LruCache DocumentId CachedDocument
+                resized = lruResize (`Set.member` protected) cap ws.cache.cachedDocLru
+
+                nextLru :: LruCache DocumentId CachedDocument
+                nextLru = lruInsertWithTieBreaker
+                    (`Set.member` protected)
+                    (\ did item -> (item.cachedAt, did))
+                    cd.document.id
+                    cd
+                    resized
+            in  ws
+                { cache = ws.cache
+                    { cachedDocLru       = nextLru
+                    , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) ws.cache.cachedDocSummaries
+                    }
+                }
+
+-- | 現在の端末プロファイル（デスクトップ／モバイル）に応じて 'cachedDocLru' の容量上限を同期し、
+-- 超過している非保護エントリを古い順に退避する (M84 P-MEM-03)。
+resizeCachedDocLruForDevice :: ClientState -> ClientState
+resizeCachedDocLruForDevice st =
+    let cap :: Int
+        cap = effectiveCachedDocCap st.device
+    in  flip modifyWorkspace st $ \ ws ->
+            let protected :: Set DocumentId
+                protected = protectedDocIdsForWs ws
+            in  if ws.cache.cachedDocLru.capacity == cap && lruSize ws.cache.cachedDocLru <= cap
+                    then ws
+                    else ws { cache = ws.cache { cachedDocLru = lruResize (`Set.member` protected) cap ws.cache.cachedDocLru } }
+
+protectedDocIdsForWs :: WorkspaceState -> Set DocumentId
+protectedDocIdsForWs ws =
     let baseProtected :: Set DocumentId
         baseProtected = maybe
             (Map.keysSet ws.sync.pendingSaves)
             (\ ed -> Set.insert ed.selectedDoc.id (Map.keysSet ws.sync.pendingSaves))
             ws.editor.activeEditor
-
-        protected :: Set DocumentId
-        protected = maybe
+    in  maybe
             baseProtected
             (\ saveOp -> Set.insert saveOp.docId baseProtected)
             ws.editor.activeSave
-
-        nextLru :: LruCache DocumentId CachedDocument
-        nextLru = lruInsertWithTieBreaker
-            (`Set.member` protected)
-            (\ did item -> (item.cachedAt, did))
-            cd.document.id
-            cd
-            ws.cache.cachedDocLru
-    in  ws
-        { cache = ws.cache
-            { cachedDocLru       = nextLru
-            , cachedDocSummaries = Map.insert cd.document.id (toCachedDocumentSummary cd) ws.cache.cachedDocSummaries
-            }
-        }
 
 -- | メモリ上本文キャッシュにヒットした文書の LRU アクセス順位を最新へ更新する。
 touchCachedDoc :: DocumentId -> ClientState -> ClientState

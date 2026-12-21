@@ -93,6 +93,7 @@ import {
   suppressNativeHistoryKeymap,
 } from "./editor/extensions.js";
 import { getLifecycleCoordinator } from "./bridge/lifecycle.js";
+import { COARSE_POINTER_MEDIA_QUERY, NARROW_VIEWPORT_MEDIA_QUERY } from "./bridge/constants.js";
 import { getBridge, setBridge } from "./bridge/namespace.js";
 import { scrollCursorMethods } from "./editor/scroll-cursor.js";
 import { shortcutMethods } from "./editor/shortcuts.js";
@@ -981,6 +982,12 @@ class TamaTsuzuraEditorManager {
 
     const langExt = buildMarkdownLanguageExt(format);
 
+    const isCompactTouch =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      (window.matchMedia(NARROW_VIEWPORT_MEDIA_QUERY).matches || window.matchMedia(COARSE_POINTER_MEDIA_QUERY).matches);
+    const historyDepth = isCompactTouch ? 40 : 100;
+
     return [
       this.lineNumbersCompartment.of(this.showLineNumbers ? [lineNumbers(), highlightActiveLineGutter()] : []),
       highlightSpecialChars(),
@@ -989,7 +996,7 @@ class TamaTsuzuraEditorManager {
         (step) => self.recordMacroStep(step),
         () => self.isImeAutoCloseInputGuarded()
       ),
-      history(),
+      history({ minDepth: historyDepth }),
       drawSelection(),
       dropCursor(),
       EditorState.allowMultipleSelections.of(true),
@@ -1236,6 +1243,10 @@ class TamaTsuzuraEditorManager {
       this.view = null;
     }
     this.hostElement = null;
+  }
+
+  releasePreservedMountState() {
+    this.preservedMountState = null;
   }
 
   resetEditor() {

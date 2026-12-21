@@ -247,6 +247,23 @@ invalidateOutlineCache = modifyWorkspace $ \ ws ->
 syncPreviewCache :: ClientState -> ClientState
 syncPreviewCache = modifyWorkspace syncWs
   where
+    clearPreviewCache :: PreviewCacheState -> PreviewCacheState
+    clearPreviewCache pc = pc
+        { hasCachedPreview        = False
+        , cachedPreviewFormat     = FormatMarkdown
+        , cachedPreviewSource     = ""
+        , cachedPreviewBlocks     = []
+        , cachedPreviewHeadings   = []
+        , cachedPreviewCodeTokens = Map.empty
+        }
+
+    clearOutlineCache :: OutlineState -> OutlineState
+    clearOutlineCache ol = ol
+        { hasCachedOutline     = False
+        , cachedOutlineSource  = ""
+        , cachedOutlineEntries = []
+        }
+
     syncWs :: WorkspaceState -> WorkspaceState
     syncWs ws = case ws.editor.activeEditor of
         Nothing ->
@@ -261,19 +278,8 @@ syncPreviewCache = modifyWorkspace syncWs
                 then ws
                 else ws
                     { editor = ws.editor
-                        { previewCache = ws.editor.previewCache
-                        { hasCachedPreview        = False
-                        , cachedPreviewFormat     = FormatMarkdown
-                        , cachedPreviewSource     = ""
-                        , cachedPreviewBlocks     = []
-                        , cachedPreviewHeadings   = []
-                        , cachedPreviewCodeTokens = Map.empty
-                        }
-                        , outline      = ws.editor.outline
-                        { hasCachedOutline     = False
-                        , cachedOutlineSource  = ""
-                        , cachedOutlineEntries = []
-                        }
+                        { previewCache = clearPreviewCache ws.editor.previewCache
+                        , outline      = clearOutlineCache ws.editor.outline
                         }
                     }
         Just ed -> syncForEditor ws ed
@@ -289,11 +295,7 @@ syncPreviewCache = modifyWorkspace syncWs
                         then ws
                         else ws
                             { editor = ws.editor
-                                { outline = ws.editor.outline
-                                { hasCachedOutline     = False
-                                , cachedOutlineSource  = ""
-                                , cachedOutlineEntries = []
-                                }
+                                { outline = clearOutlineCache ws.editor.outline
                                 }
                             }
             in  if previewStale
@@ -309,9 +311,33 @@ syncPreviewCache = modifyWorkspace syncWs
                             }
                             }
                         }
-                    else clearedOutline
+                    else if not needsPreview && clearedOutline.editor.previewCache.hasCachedPreview
+                        then clearedOutline
+                            { editor = clearedOutline.editor
+                                { previewCache = clearPreviewCache clearedOutline.editor.previewCache
+                                }
+                            }
+                        else clearedOutline
         | not previewStale && not outlineStale =
-            ws
+            let clearPrev :: Bool
+                clearPrev = not needsPreview && ws.editor.previewCache.hasCachedPreview
+
+                clearOut :: Bool
+                clearOut = not needsOutline && ws.editor.outline.hasCachedOutline
+            in  if not clearPrev && not clearOut
+                    then ws
+                    else ws
+                        { editor = ws.editor
+                            { previewCache =
+                                if clearPrev
+                                    then clearPreviewCache ws.editor.previewCache
+                                    else ws.editor.previewCache
+                            , outline      =
+                                if clearOut
+                                    then clearOutlineCache ws.editor.outline
+                                    else ws.editor.outline
+                            }
+                        }
         | not previewStale && outlineStale =
             let headings :: [OutlineHeading]
                 headings
@@ -324,9 +350,16 @@ syncPreviewCache = modifyWorkspace syncWs
 
                 charCounts :: [Int]
                 charCounts = computeOutlineSectionCharCounts FormatMarkdown rawBody (map (\ h -> (h.level, h.sourceLine)) headings)
+
+                nextPreviewCache :: PreviewCacheState
+                nextPreviewCache =
+                    if not needsPreview && ws.editor.previewCache.hasCachedPreview
+                        then clearPreviewCache ws.editor.previewCache
+                        else ws.editor.previewCache
             in  ws
                 { editor = ws.editor
-                    { outline = ws.editor.outline
+                    { previewCache = nextPreviewCache
+                    , outline      = ws.editor.outline
                         { hasCachedOutline     = True
                         , cachedOutlineSource  = rawBody
                         , cachedOutlineEntries = zipWith OutlineEntry headings charCounts
@@ -369,7 +402,13 @@ syncPreviewCache = modifyWorkspace syncWs
                                     }
                                 }
                             }
-                    else withPreview
+                    else if not needsOutline && withPreview.editor.outline.hasCachedOutline
+                        then withPreview
+                            { editor = withPreview.editor
+                                { outline = clearOutlineCache withPreview.editor.outline
+                                }
+                            }
+                        else withPreview
       where
         rawBody :: Text
         rawBody = toText ed.draft.body

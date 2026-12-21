@@ -78,6 +78,11 @@ import           TamaTsuzura.Client.Api
     , listTags
     , loginUser
     , logoutUser
+    , EtagCacheLimits(..)
+    , mobileEtagCacheLimits
+    , desktopEtagCacheLimits
+    , clearEtagCache
+    , setEtagCacheLimits
     , maxEtagCacheEntries
     , maxEtagCacheEntryBytes
     , mkApiBaseUrl
@@ -459,6 +464,7 @@ import           TestHelpers
     , expectWorkspace
     , freshWorkspaceState
     , hasPendingBody
+    , maxInMemoryCachedDocs
     , isUnauthenticatedSession
     , mapActiveEditor
     , mkCleanActiveEditor
@@ -2546,7 +2552,7 @@ spec = do
             -- Next freshWorkspaceState and next authenticated workspace (via applyAuthSessionChecked -> resetWorkspaceForAuthenticated)
             -- inherit monotonically incremented debounce/macro sequences and start with clean preview cache
             let wsFresh :: WorkspaceState
-                wsFresh = freshWorkspaceState stReset.device.extensionCatalog stReset.device.resetCounters False False
+                wsFresh = freshWorkspaceState stReset.device.extensionCatalog stReset.device.resetCounters False False maxInMemoryCachedDocs
             wsFresh.editor.previewCache.previewDebounceSeq `shouldBe` nextReqSeq wsDirty.editor.previewCache.previewDebounceSeq
             wsFresh.editor.previewCache.hasCachedPreview `shouldBe` False
             wsFresh.editor.previewCache.cachedPreviewFormat `shouldBe` FormatMarkdown
@@ -3945,6 +3951,82 @@ spec = do
             writeIORef seenInmRef []
             _ <- getDocument aliceClient docA.id
             readIORef seenInmRef `shouldReturn` [Nothing]
+
+            -- 7c. Switching EtagCache to mobileEtagCacheLimits evicts oldest entries beyond 8,
+            -- preserves mobile limits across clearEtagCache, and enforces maxTotalBytes/maxEntryBytes shrinks atomically
+            writeIORef modeRef "200"
+            setEtagCacheLimits cache mobileEtagCacheLimits
+            mapM_
+                (\ i -> do
+                    did <- expectRight (mkDocumentId ("doc-mob-" <> Txt.pack (show i)))
+                    _ <- getDocument aliceClient did
+                    pure ()
+                )
+                ([1 .. mobileEtagCacheLimits.maxEntries + 2] :: [Int])
+            mobEvictedId <- expectRight (mkDocumentId "doc-mob-1")
+            mobKeptId <- expectRight (mkDocumentId ("doc-mob-" <> Txt.pack (show (mobileEtagCacheLimits.maxEntries + 2))))
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient mobEvictedId
+            _ <- getDocument aliceClient mobKeptId
+            seenMob <- readIORef seenInmRef
+            seenMob `shouldBe` [Nothing, Just "W/\"doc-etag-v1\""]
+
+            clearEtagCache cache
+            -- Verify mobile limits survived clearEtagCache (without resetting limits first)
+            mapM_
+                (\ i -> do
+                    did <- expectRight (mkDocumentId ("doc-mob-after-" <> Txt.pack (show i)))
+                    _ <- getDocument aliceClient did
+                    pure ()
+                )
+                ([1 .. mobileEtagCacheLimits.maxEntries + 2] :: [Int])
+            mobAfterEvictedId <- expectRight (mkDocumentId "doc-mob-after-1")
+            mobAfterKeptId <- expectRight (mkDocumentId ("doc-mob-after-" <> Txt.pack (show (mobileEtagCacheLimits.maxEntries + 2))))
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient mobAfterEvictedId
+            _ <- getDocument aliceClient mobAfterKeptId
+            readIORef seenInmRef `shouldReturn` [Nothing, Just "W/\"doc-etag-v1\""]
+
+            -- Shrink by maxTotalBytes evicts older entries until total bytes fit
+            let docJsonBytes :: Int
+                docJsonBytes = BS.length (encodeStrict docA)
+            clearEtagCache cache
+            setEtagCacheLimits cache EtagCacheLimits
+                { maxEntries    = 10
+                , maxEntryBytes = docJsonBytes + 64
+                , maxTotalBytes = docJsonBytes * 3
+                }
+            b1 <- expectRight (mkDocumentId "doc-byte-1")
+            b2 <- expectRight (mkDocumentId "doc-byte-2")
+            _ <- getDocument aliceClient b1
+            _ <- getDocument aliceClient b2
+            setEtagCacheLimits cache EtagCacheLimits
+                { maxEntries    = 10
+                , maxEntryBytes = docJsonBytes + 64
+                , maxTotalBytes = docJsonBytes + 16
+                }
+            writeIORef seenInmRef []
+            -- Check kept entry (b2) before missing entry (b1), because fetching b1 populates it and evicts b2 under tight maxTotalBytes
+            _ <- getDocument aliceClient b2
+            _ <- getDocument aliceClient b1
+            readIORef seenInmRef `shouldReturn` [Just "W/\"doc-etag-v1\"", Nothing]
+
+            -- Atomic maxEntryBytes enforcement drops oversized response AND evicts prior entry for that URL
+            setEtagCacheLimits cache EtagCacheLimits
+                { maxEntries    = 10
+                , maxEntryBytes = docJsonBytes + 64
+                , maxTotalBytes = docJsonBytes * 3
+                }
+            _ <- getDocument aliceClient b1
+            writeIORef modeRef "oversize"
+            _ <- getDocument aliceClient b1
+            writeIORef modeRef "200"
+            writeIORef seenInmRef []
+            _ <- getDocument aliceClient b1
+            readIORef seenInmRef `shouldReturn` [Nothing]
+
+            clearEtagCache cache
+            setEtagCacheLimits cache desktopEtagCacheLimits
 
             -- 8. fetchWorkspaceBootstrap request URL omits include when all 7 sections and encodes subsets deterministically
             _ <- fetchWorkspaceBootstrap aliceClient (Set.fromList [BootstrapTags, BootstrapFolders]) Nothing Nothing

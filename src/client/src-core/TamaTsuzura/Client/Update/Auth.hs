@@ -294,6 +294,7 @@ import           TamaTsuzura.Client.Update.Core
     , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
     , syncDisplaySettingsToDomAndEditor
+    , syncMemoryLimitsForDevice
     , resetEditorForDocumentLeave
     , syncEditorShortcuts
     , triggerRefreshWorkspace
@@ -492,6 +493,7 @@ handleBootDeviceSnapshotLoaded env snap = do
     io_ $ do
         resolvedEnv.sendEditorCmd (CmdSetShowInvisibles effDs.synced.showInvisibles)
         resolvedEnv.sendEditorCmd (CmdSetEditorOptions effDs.synced.showLineNumbers effDs.synced.lineWrapping effDs.synced.typewriterScroll)
+    syncMemoryLimitsForDevice resolvedEnv
     syncEditorShortcuts resolvedEnv
     handleInitialRouteLoaded resolvedEnv snap.snapInitialPathname
     stAfterRoute <- get

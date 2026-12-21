@@ -45,6 +45,7 @@ module TamaTsuzura.Client.State.Primitives
     , lruDelete
     , lruWithoutKeys
     , lruFilter
+    , lruResize
     , lruUnionMissing
     , lruFromMap
       -- * クロス・タブ同期ロック状態機械
@@ -311,6 +312,39 @@ lruFilter p cache =
     in  cache
             { entries     = nextEntries
             , accessOrder = Map.restrictKeys cache.accessOrder (Map.keysSet nextEntries)
+            }
+
+-- | LRU キャッシュの容量上限を変更し、新上限超過分を保護対象外から古い順に追い出す (M84 P-MEM-03)。
+lruResize :: forall k v. Ord k => (k -> Bool) -> Int -> LruCache k v -> LruCache k v
+lruResize isProtected newCap cache =
+    let maxCap :: Int
+        maxCap = max 1 newCap
+
+        evict :: Map k v -> Map k Int -> (Map k v, Map k Int)
+        evict es ordMap
+            | Map.size es <= maxCap = (es, ordMap)
+            | otherwise =
+                let candidates :: [((Int, k), k)]
+                    candidates =
+                        [ ((Map.findWithDefault 0 ek ordMap, ek), ek)
+                        | ek <- Map.keys es
+                        , not (isProtected ek)
+                        ]
+                in  case candidates of
+                        [] -> (es, ordMap)
+                        (c0 : cs) ->
+                            let (_, victimKey) =
+                                    foldl'
+                                        (\ best cand -> if fst cand < fst best then cand else best)
+                                        c0
+                                        cs
+                            in  evict (Map.delete victimKey es) (Map.delete victimKey ordMap)
+
+        (finalEntries, finalOrder) = evict cache.entries cache.accessOrder
+    in  cache
+            { entries     = finalEntries
+            , accessOrder = finalOrder
+            , capacity    = maxCap
             }
 
 -- | 既存エントリを優先して外部マップの不足エントリを容量上限内でマージする（一括読込復元用）。

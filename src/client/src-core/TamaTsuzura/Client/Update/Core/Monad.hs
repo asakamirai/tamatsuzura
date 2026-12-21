@@ -26,6 +26,7 @@ module TamaTsuzura.Client.Update.Core.Monad
     , releaseSyncLockIfHeld
     , resetEditorForDocumentLeave
     , syncDisplaySettingsToDomAndEditor
+    , syncMemoryLimitsForDevice
     , knownExtensionCommandKeys
     , syncEditorShortcuts
     , refreshOfflineSummariesInState
@@ -52,6 +53,12 @@ import           Miso                             (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , OfflineSyncAction(..)
+    )
+import           TamaTsuzura.Client.Api
+    ( EtagCacheLimits
+    , desktopEtagCacheLimits
+    , mobileEtagCacheLimits
+    , setApiClientEtagCacheLimits
     )
 import           TamaTsuzura.Client.BackupZip     (ParsedZipArchive(..))
 import           TamaTsuzura.Client.DraftStorage
@@ -146,6 +153,7 @@ import           TamaTsuzura.Client.State
     , extractPendingNavImportHandle
     , isSyncLockAcquiring
     , isSyncLockHeld
+    , isLowMemoryDevice
     , modifyDevice
     , modifyWorkspace
     , modifyWorkspaceWithDevice
@@ -161,6 +169,7 @@ import           TamaTsuzura.Client.State.Helpers
     , closeSettingsModalStateIfIdle
     , filterOfflineSummariesForState
     , insertCachedDocWithLru
+    , resizeCachedDocLruForDevice
     , syncPreviewSearchStatus
     , toStoredDraft
     )
@@ -367,6 +376,16 @@ syncDisplaySettingsToDomAndEditor env = do
         env.offlineStore.saveDisplaySettings ds
         env.sendEditorCmd (CmdSetShowInvisibles ds.synced.showInvisibles)
         env.sendEditorCmd (CmdSetEditorOptions ds.synced.showLineNumbers ds.synced.lineWrapping ds.synced.typewriterScroll)
+
+-- | 現在の端末プロファイル（デスクトップ／モバイル）に応じて 'cachedDocLru' および 'EtagCache' の
+-- 上限設定を同期し、超過している非保護エントリを即座に追い出す (M84 P-MEM-03)。
+syncMemoryLimitsForDevice :: ClientEnv -> Effect () () ClientState ClientAction
+syncMemoryLimitsForDevice env = do
+    modify resizeCachedDocLruForDevice
+    stNow <- get
+    let nextLim :: EtagCacheLimits
+        nextLim = if isLowMemoryDevice stNow.device then mobileEtagCacheLimits else desktopEtagCacheLimits
+    io_ (setApiClientEtagCacheLimits env.apiClient nextLim)
 
 -- | 登録済み拡張カタログから有効な拡張コマンドキー集合を生成する。
 knownExtensionCommandKeys :: ClientState -> Set (ExtensionId, CommandId)

@@ -50,6 +50,7 @@ import           TamaTsuzura.Client.App
     , MergeViewTab(..)
     , MobilePane(..)
     , PendingNavigation(..)
+    , PreviewCacheState(..)
     , PrefsSyncStatus(..)
     , SettingsTab(..)
     , ShortcutEditorAction(..)
@@ -99,6 +100,7 @@ import           TamaTsuzura.Client.App
     , QuickPaletteState(..)
     , WorkspaceLoadState(..)
     , ExtensionRuntimeState(..)
+    , OutlineState(..)
     , ExportModalAction(..)
     , MacroAction(..)
     , BackupZipAction(..)
@@ -378,15 +380,23 @@ import           TestHelpers
     , withEditorDoc
     , withEditorDocAndDraft
     , withWs
+    , wsField
     , workspaceModeMaybe
     , confirmPermanentDeleteMaybe
     , confirmSoftDeleteMaybe
     , isMenuOpen
+    , LruCache(..)
+    , freshWorkspaceState
+    , lruCacheFromList
     , lruCacheSingleton
     , lruKeys
     , lruLookup
     , lruMember
     , lruNull
+    , lruResize
+    , lruSize
+    , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , mkActiveSaveOp
     , mkTagsFilter
     , pendingNavigationMaybe
@@ -402,6 +412,7 @@ import           TestHelpers
     , expectPureTagSet
     , withDraftTitle
     , withDraftBody
+    , withDraftFormat
     , withFilterStatus
     , mkMockClientEnv
     , mkFullMockClientEnv
@@ -5166,4 +5177,129 @@ spec = do
             tabPort.acquireSyncLock uid `shouldReturn` False
             tabPort.broadcastTabEvent (TabDocPinned uid doc.id True)
             readIORef tabEventRef `shouldReturn` [TabDocPinned uid doc.id True]
+
+        it "applies mobile cachedDocLru cap (2) while protecting active doc and clears inactive previewCache on ModeEdit (M84 Phase 2)" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "usr-m84-p2"
+            d1 <- mkSampleDocument "doc-m84-1" "Doc 1"
+            d2 <- mkSampleDocument "doc-m84-2" "Doc 2"
+            d3 <- mkSampleDocument "doc-m84-3" "Doc 3"
+            d4 <- mkSampleDocument "doc-m84-4" "Doc 4"
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            let mkCd :: Document -> CachedDocument
+                mkCd d = CachedDocument uid d sampleUtcTime
+                stDesktop :: ClientState
+                stDesktop = withWs
+                    (\ ws -> ws
+                        { cache = ws.cache
+                            { cachedDocLru = lruCacheFromList
+                                [ (d1.id, mkCd d1)
+                                , (d2.id, mkCd d2)
+                                , (d3.id, mkCd d3)
+                                , (d4.id, mkCd d4)
+                                ]
+                            }
+                        }
+                    )
+                    (withEditorDoc d4 authBase)
+            wsField (\ ws -> lruSize ws.cache.cachedDocLru) stDesktop `shouldBe` Just 4
+            (stResized, _) <- runActionQueue env [LifecycleAct (ViewportNarrowChanged True)] stDesktop
+            wsField (\ ws -> ws.cache.cachedDocLru.capacity) stResized `shouldBe` Just 2
+            wsField (\ ws -> lruSize ws.cache.cachedDocLru) stResized `shouldBe` Just 2
+            wsField (\ ws -> lruMember d4.id ws.cache.cachedDocLru) stResized `shouldBe` Just True
+
+            -- Returning to desktop restores capacity = maxInMemoryCachedDocs (8)
+            (stDesktopAgain, _) <- runActionQueue env
+                [ LifecycleAct (ViewportNarrowChanged False)
+                , LifecycleAct (ViewportCompactChanged False)
+                , LifecycleAct (CoarsePointerChanged False)
+                ]
+                stResized
+            wsField (\ ws -> ws.cache.cachedDocLru.capacity) stDesktopAgain `shouldBe` Just maxInMemoryCachedDocs
+
+            -- ViewportCompactChanged and CoarsePointerChanged each trigger mobile cap (2)
+            (stCompact, _) <- runActionQueue env [LifecycleAct (ViewportCompactChanged True)] stDesktop
+            wsField (\ ws -> ws.cache.cachedDocLru.capacity) stCompact `shouldBe` Just maxMobileInMemoryCachedDocs
+            (stCoarse, _) <- runActionQueue env [LifecycleAct (CoarsePointerChanged True)] stDesktop
+            wsField (\ ws -> ws.cache.cachedDocLru.capacity) stCoarse `shouldBe` Just maxMobileInMemoryCachedDocs
+
+            -- freshWorkspaceState respects mobile cachedDocLru cap immediately on boot
+            let wsMobileBoot :: WorkspaceState
+                wsMobileBoot = freshWorkspaceState
+                    stResized.device.extensionCatalog
+                    stResized.device.resetCounters
+                    False
+                    False
+                    maxMobileInMemoryCachedDocs
+            wsMobileBoot.cache.cachedDocLru.capacity `shouldBe` maxMobileInMemoryCachedDocs
+
+            -- Preview cache populated in ModePreview is cleared when switching back to ModeEdit
+            (stPrev, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode OS.ModePreview)] (withEditorDoc d4 authBase)
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stPrev `shouldBe` Just True
+            (stEdit, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode OS.ModeEdit)] stPrev
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stEdit `shouldBe` Just False
+            wsField (\ ws -> ws.editor.previewCache.cachedPreviewSource) stEdit `shouldBe` Just ("" :: Text)
+
+            -- Non-Markdown doc in ModeEdit clears stale previewCache
+            let stStalePlain :: ClientState
+                stStalePlain = withWs
+                    (\ ws -> ws
+                        { editor = ws.editor
+                            { editorViewMode = OS.ModeEdit
+                            , previewCache   = ws.editor.previewCache
+                                { hasCachedPreview    = True
+                                , cachedPreviewSource = "stale-plain"
+                                }
+                            }
+                        }
+                    )
+                    (withEditorDocAndDraft d4 (withDraftFormat FormatPlainText (draftFromDocument d4)) authBase)
+            (stPlainSynced, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode OS.ModeEdit)] stStalePlain
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stPlainSynced `shouldBe` Just False
+            wsField (\ ws -> ws.editor.previewCache.cachedPreviewSource) stPlainSynced `shouldBe` Just ("" :: Text)
+
+            -- Closing inspector clears stale outline even when preview is rebuilt (otherwise branch)
+            let mdDoc :: Document
+                mdDoc = withDocBody (DocumentBody "# Heading\nBody") d4
+                stStaleOutline :: ClientState
+                stStaleOutline = withWs
+                    (\ ws -> ws
+                        { editor = ws.editor
+                            { editorViewMode = OS.ModeEdit
+                            , outline        = ws.editor.outline
+                                { hasCachedOutline    = True
+                                , cachedOutlineSource = "# Stale"
+                                }
+                            }
+                        , ui     = ws.ui { inspectorTab = Nothing }
+                        }
+                    )
+                    (withEditorDoc mdDoc authBase)
+            (stOutlineCleared, _) <- runActionQueue env [DocumentsAct (SetEditorViewMode OS.ModePreview)] stStaleOutline
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stOutlineCleared `shouldBe` Just True
+            wsField (\ ws -> ws.editor.outline.hasCachedOutline) stOutlineCleared `shouldBe` Just False
+            wsField (\ ws -> ws.editor.outline.cachedOutlineSource) stOutlineCleared `shouldBe` Just ("" :: Text)
+
+        it "clamps lruResize capacity <= 0 to 1 and keeps all protected entries even when exceeding newCap" $ do
+            d1 <- mkSampleDocument "doc-lru-1" "One"
+            d2 <- mkSampleDocument "doc-lru-2" "Two"
+            d3 <- mkSampleDocument "doc-lru-3" "Three"
+            uid <- mkSampleUserId "usr-lru-resize"
+            let mkCd :: Document -> CachedDocument
+                mkCd d = CachedDocument uid d sampleUtcTime
+                baseCache :: LruCache DocumentId CachedDocument
+                baseCache = lruCacheFromList [(d1.id, mkCd d1), (d2.id, mkCd d2), (d3.id, mkCd d3)]
+                -- Clamp 0 to 1 with no protected keys
+                clamped :: LruCache DocumentId CachedDocument
+                clamped = lruResize (const False) 0 baseCache
+                -- Protected set {d1, d2, d3} larger than cap 1 preserves all 3
+                overProtected :: LruCache DocumentId CachedDocument
+                overProtected = lruResize (\ k -> k `elem` [d1.id, d2.id, d3.id]) 1 baseCache
+            clamped.capacity `shouldBe` 1
+            lruSize clamped `shouldBe` 1
+            overProtected.capacity `shouldBe` 1
+            lruSize overProtected `shouldBe` 3
+            lruMember d1.id overProtected `shouldBe` True
+            lruMember d2.id overProtected `shouldBe` True
+            lruMember d3.id overProtected `shouldBe` True
 

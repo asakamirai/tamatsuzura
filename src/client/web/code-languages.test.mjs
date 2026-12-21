@@ -170,8 +170,14 @@ test("stream parsers tokenize JavaScript, Haskell, Python, JSON, HTML, CSS, YAML
   assert.ok(cTokens.some((t) => t.style === "keyword" && t.text === "return"));
 });
 
-test("buildCodeLanguageDescriptions wires all specs via injected constructors", () => {
-  const mockStreamLang = { define: (parser) => ({ parser }) };
+test("buildCodeLanguageDescriptions lazily constructs specs via injected constructors", async () => {
+  let defineCount = 0;
+  const mockStreamLang = {
+    define: (parser) => {
+      defineCount += 1;
+      return { parser };
+    },
+  };
   const mockLangDesc = { of: (cfg) => cfg };
   class MockSupport {
     constructor(lang) {
@@ -180,5 +186,12 @@ test("buildCodeLanguageDescriptions wires all specs via injected constructors", 
   }
   const descs = buildCodeLanguageDescriptions(mockStreamLang, mockLangDesc, MockSupport);
   assert.equal(descs.length, CODE_LANGUAGE_SPECS.length);
-  assert.ok(descs.every((d) => d.name && Array.isArray(d.alias) && d.support instanceof MockSupport));
+  assert.equal(defineCount, 0, "StreamLanguage.define must not run eagerly before a language is loaded");
+  assert.ok(descs.every((d) => d.name && Array.isArray(d.alias) && typeof d.load === "function"));
+
+  const first = await descs[0].load();
+  const firstAgain = await descs[0].load();
+  assert.ok(first instanceof MockSupport);
+  assert.equal(first, firstAgain, "loaded LanguageSupport must be memoized per language");
+  assert.equal(defineCount, 1);
 });

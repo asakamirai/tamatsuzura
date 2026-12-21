@@ -72,7 +72,10 @@ module TestHelpers
     , emptyLruCache
     , lruLookup
     , lruMember
+    , lruResize
     , lruSize
+    , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , lruNull
     , lruKeys
     , lruInsert
@@ -271,6 +274,7 @@ import           TamaTsuzura.Client.App
     , lruLookup
     , lruMember
     , lruNull
+    , lruResize
     , lruSize
     , lruTouch
     , mkActiveSaveOp
@@ -321,6 +325,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , OfflineDocumentFilter(..)
     , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , noopOfflineStore
     )
 import           TamaTsuzura.Client.Routing           (noopBrowserRouter)
@@ -761,7 +766,7 @@ mkAuthenticatedStateFor session =
     let base :: ClientState
         base = initialClientState bundledExtensions
         ws :: WorkspaceState
-        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False False
+        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False False maxInMemoryCachedDocs
     in  ClientState
             { device  = base.device
                 { connectionStatus = ConnOnline
@@ -786,7 +791,7 @@ mkOfflineStateFor user =
     let base :: ClientState
         base = initialClientState bundledExtensions
         ws :: WorkspaceState
-        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False True
+        ws = freshWorkspaceState base.device.extensionCatalog base.device.resetCounters False True maxInMemoryCachedDocs
     in  ClientState
             { device  = base.device
                 { authSessionSeq = mkSessionSeq 1

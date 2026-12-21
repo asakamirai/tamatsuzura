@@ -509,14 +509,29 @@ export function findCodeLanguageSpec(rawInfo) {
 
 // Build CodeMirror LanguageDescription array from CODE_LANGUAGE_SPECS using injected
 // StreamLanguage and LanguageDescription constructors from @codemirror/language.
+// StreamLanguage parser instances are constructed lazily on first load() so opening a
+// document without code blocks allocates zero language highlighters (M84 P-MEM-04).
 export function buildCodeLanguageDescriptions(StreamLanguage, LanguageDescription, LanguageSupport) {
   return CODE_LANGUAGE_SPECS.map((spec) => {
-    const lang = StreamLanguage.define(spec.parser);
-    const support = typeof LanguageSupport === "function" ? new LanguageSupport(lang) : lang;
-    return LanguageDescription.of({
+    let cachedSupport = null;
+    const ensureSupport = () => {
+      if (!cachedSupport) {
+        const lang = StreamLanguage.define(spec.parser);
+        cachedSupport = typeof LanguageSupport === "function" ? new LanguageSupport(lang) : lang;
+      }
+      return cachedSupport;
+    };
+    const desc = LanguageDescription.of({
       name: spec.name,
       alias: spec.alias,
-      support,
+      load: () => {
+        try {
+          return Promise.resolve(ensureSupport());
+        } catch (err) {
+          return Promise.reject(err);
+        }
+      },
     });
+    return desc;
   });
 }

@@ -176,6 +176,7 @@ executable tamatsuzura-client
     , tamatsuzura-client
   if arch(wasm32)
     default-extensions: JavaScriptFFI
+    c-sources:          cbits/wasm_rts_opts.c
     ghc-options:
       -no-hs-main
       -optl-mexec-model=reactor

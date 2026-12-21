@@ -286,6 +286,7 @@ import           TamaTsuzura.Client.Update.Core
     , openOrSwitchSettingsTab
     , openOrToggleInspectorTab
     , syncDisplaySettingsToDomAndEditor
+    , syncMemoryLimitsForDevice
     , syncEditorShortcuts
     , toggleSettingsTab
     , triggerSaveCurrentDocumentWithRevisionMeta
@@ -524,6 +525,7 @@ handleViewportNarrowChanged env isNarrow = do
                     SessionUnauthenticated form mTab (isNarrow && menuOpen)
                 other -> other
         in  ClientState { device = nextDev, session = nextSession }
+    syncMemoryLimitsForDevice env
     stAfter <- get
     for_ (workspaceMaybe stAfter) $ \ wsAfter ->
         when (not isNarrow
@@ -534,8 +536,8 @@ handleViewportNarrowChanged env isNarrow = do
             ensureSidebarWorkspaceLoaded env
 
 -- | 'ViewportCompactChanged' アクションを処理する: ビューポート幅の小型スマートフォン幅 (@max-width: 600px@) 変化通知
-handleViewportCompactChanged :: Bool -> Effect () () ClientState ClientAction
-handleViewportCompactChanged isCompact =
+handleViewportCompactChanged :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleViewportCompactChanged env isCompact = do
     modify $ \ st ->
         let nextDev :: DeviceState
             nextDev = st.device
@@ -557,11 +559,13 @@ handleViewportCompactChanged isCompact =
                         }
                 )
                 (modifyDevice (const nextDev) st)
+    syncMemoryLimitsForDevice env
 
 -- | 'CoarsePointerChanged' アクションを処理する: 主入力装置の粗ポインタ (@pointer: coarse@) 変化通知
-handleCoarsePointerChanged :: Bool -> Effect () () ClientState ClientAction
-handleCoarsePointerChanged isCoarse =
+handleCoarsePointerChanged :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+handleCoarsePointerChanged env isCoarse = do
     modifyDeviceM (\ d -> d { hasCoarsePointer = isCoarse })
+    syncMemoryLimitsForDevice env
 
 -- | 'PlatformDetected' アクションを処理する: 起動時のショートカット表記プラットフォーム判定結果通知
 handlePlatformDetected :: ClientEnv -> ShortcutPlatform -> Effect () () ClientState ClientAction

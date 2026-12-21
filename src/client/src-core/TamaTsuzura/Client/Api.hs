@@ -28,17 +28,22 @@ module TamaTsuzura.Client.Api
     , HttpTransport(..)
     , browserFetchTransport
     , EtagCache
+    , EtagCacheLimits(..)
+    , desktopEtagCacheLimits
+    , mobileEtagCacheLimits
     , maxEtagCacheEntries
     , maxEtagCacheEntryBytes
     , maxEtagCacheTotalBytes
     , newEtagCache
     , clearEtagCache
+    , setEtagCacheLimits
     , ApiClient(..)
     , defaultApiClient
     , defaultApiClientWithEtagCache
     , withExpectedUserId
     , withEtagCache
     , clearApiClientEtagCache
+    , setApiClientEtagCacheLimits
     , withIfNoneMatchHeader
     , ConditionalResponse(..)
     , parseConditionalJsonResponse
@@ -185,7 +190,7 @@ import qualified Data.ByteString               as BS
 import qualified Data.ByteString.Lazy          as LazyBS
 import qualified Data.Char                     as Char
 import           Data.Either                   (isRight)
-import           Data.IORef                    (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
+import           Data.IORef                    (IORef, atomicModifyIORef', newIORef, readIORef)
 import           Data.Map.Strict               (Map)
 import qualified Data.Map.Strict               as Map
 import           Data.Maybe                    (fromMaybe)
@@ -521,6 +526,32 @@ browserFetchTransport = HttpTransport $ \ req -> do
             }
         RawFetchFailed msg -> Left msg
 
+-- | インメモリ有界 'EtagCache' の上限設定 (M84 P-MEM-03: デスクトップ／モバイル動的切替)。
+data EtagCacheLimits = EtagCacheLimits
+    { maxEntries    :: !Int
+      -- ^ 最大保持エントリ件数
+    , maxEntryBytes :: !Int
+      -- ^ 単一レスポンス本文の最大格納バイト数
+    , maxTotalBytes :: !Int
+      -- ^ キャッシュ全体の総保持バイト数上限
+    } deriving (Eq, Show)
+
+-- | デスクトップ広幅環境向けの既定 'EtagCacheLimits' (32 件 / 単体 512 KiB / 総量 4 MiB)。
+desktopEtagCacheLimits :: EtagCacheLimits
+desktopEtagCacheLimits = EtagCacheLimits
+    { maxEntries    = maxEtagCacheEntries
+    , maxEntryBytes = maxEtagCacheEntryBytes
+    , maxTotalBytes = maxEtagCacheTotalBytes
+    }
+
+-- | モバイル狭幅／粗ポインタ環境向けの省メモリ 'EtagCacheLimits' (8 件 / 単体 256 KiB / 総量 1 MiB)。
+mobileEtagCacheLimits :: EtagCacheLimits
+mobileEtagCacheLimits = EtagCacheLimits
+    { maxEntries    = 8
+    , maxEntryBytes = 256 * 1024
+    , maxTotalBytes = 1024 * 1024
+    }
+
 -- | ユーザー分離・有界インメモリ ETag キャッシュの最大エントリ件数 (32-bit Wasm メモリ保護)。
 maxEtagCacheEntries :: Int
 maxEtagCacheEntries = 32
@@ -545,13 +576,15 @@ data EtagCacheState = EtagCacheState
     { entries    :: !(Map (UserId, Text) EtagCacheEntry)
     , totalBytes :: !Int
     , accessSeq  :: !Int
+    , limits     :: !EtagCacheLimits
     }
 
-emptyEtagCacheState :: EtagCacheState
-emptyEtagCacheState = EtagCacheState
+emptyEtagCacheState :: EtagCacheLimits -> EtagCacheState
+emptyEtagCacheState lim = EtagCacheState
     { entries    = Map.empty
     , totalBytes = 0
     , accessSeq  = 0
+    , limits     = lim
     }
 
 -- | ユーザー分離・LRU 有界のインメモリ ETag レスポンスキャッシュ (M77 RF-API-04)。
@@ -561,11 +594,30 @@ newtype EtagCache = EtagCache (IORef EtagCacheState)
 
 -- | 空の有界インメモリ 'EtagCache' を生成する。
 newEtagCache :: IO EtagCache
-newEtagCache = EtagCache <$> newIORef emptyEtagCacheState
+newEtagCache = EtagCache <$> newIORef (emptyEtagCacheState desktopEtagCacheLimits)
 
--- | 'EtagCache' の全エントリを即時破棄する (ログアウト・セッション失効・アカウント切替時)。
+-- | 'EtagCache' の全エントリを即時破棄する (ログアウト・セッション失効・アカウント切替時、上限設定は維持)。
 clearEtagCache :: EtagCache -> IO ()
-clearEtagCache (EtagCache ref) = writeIORef ref emptyEtagCacheState
+clearEtagCache (EtagCache ref) =
+    atomicModifyIORef' ref (\ st -> (emptyEtagCacheState st.limits, ()))
+
+-- | 'EtagCache' の上限設定を更新し、超過している既存エントリを古い順に即座に追い出す (M84 P-MEM-03)。
+setEtagCacheLimits :: EtagCache -> EtagCacheLimits -> IO ()
+setEtagCacheLimits (EtagCache ref) nextLim =
+    atomicModifyIORef' ref $ \ st ->
+        let filtered :: Map (UserId, Text) EtagCacheEntry
+            filtered = Map.filter (\ e -> BS.length e.bodyBytes <= nextLim.maxEntryBytes) st.entries
+
+            nextBytes :: Int
+            nextBytes = Map.foldl' (\ acc e -> acc + BS.length e.bodyBytes) 0 filtered
+
+            updated :: EtagCacheState
+            updated = st
+                { entries    = filtered
+                , totalBytes = nextBytes
+                , limits     = nextLim
+                }
+        in  (evictEtagCache updated, ())
 
 -- | ベース URL・トランスポート・期待ユーザー ID・任意 ETag キャッシュを束ねた API クライアントハンドル。
 data ApiClient = ApiClient
@@ -605,6 +657,10 @@ withEtagCache cache client = client { etagCache = Just cache }
 -- | 'ApiClient' に装着された 'EtagCache' を全消去する (未装着時は無操作)。
 clearApiClientEtagCache :: ApiClient -> IO ()
 clearApiClientEtagCache client = maybe (pure ()) clearEtagCache client.etagCache
+
+-- | 'ApiClient' に装着された 'EtagCache' の上限設定を更新する (未装着時は無操作)。
+setApiClientEtagCacheLimits :: ApiClient -> EtagCacheLimits -> IO ()
+setApiClientEtagCacheLimits client lim = maybe (pure ()) (`setEtagCacheLimits` lim) client.etagCache
 
 -- | API クライアント呼び出しで発生しうる失敗理由。
 data ApiClientError
@@ -2033,9 +2089,9 @@ executeRequest client httpReq parser = do
                                 pure (parser synthRes)
                             (200, _) -> do
                                 case res.etag of
-                                    Just newEtag | BS.length res.body <= maxEtagCacheEntryBytes ->
+                                    Just newEtag ->
                                         storeEtagCache cache uid httpReq.url newEtag res.body res.authUserId
-                                    _ ->
+                                    Nothing ->
                                         deleteEtagCacheEntry cache uid httpReq.url
                                 pure (parser res)
                             (401, _) -> do
@@ -2106,31 +2162,43 @@ deleteEtagCacheEntry (EtagCache ref) uid url =
 storeEtagCache :: EtagCache -> UserId -> Text -> Text -> ByteString -> Maybe Text -> IO ()
 storeEtagCache (EtagCache ref) uid url newEtag bodyBs mAuthUid =
     atomicModifyIORef' ref $ \ st ->
-        let nextSeq :: Int
-            nextSeq = st.accessSeq + 1
+        if BS.length bodyBs > st.limits.maxEntryBytes
+            then case Map.lookup (uid, url) st.entries of
+                Nothing -> (st, ())
+                Just old ->
+                    ( st
+                        { entries    = Map.delete (uid, url) st.entries
+                        , totalBytes = max 0 (st.totalBytes - BS.length old.bodyBytes)
+                        }
+                    , ()
+                    )
+            else
+                let nextSeq :: Int
+                    nextSeq = st.accessSeq + 1
 
-            oldBytes :: Int
-            oldBytes = maybe 0 (BS.length . (.bodyBytes)) (Map.lookup (uid, url) st.entries)
+                    oldBytes :: Int
+                    oldBytes = maybe 0 (BS.length . (.bodyBytes)) (Map.lookup (uid, url) st.entries)
 
-            newEntry :: EtagCacheEntry
-            newEntry = EtagCacheEntry
-                { etagValue   = newEtag
-                , bodyBytes   = bodyBs
-                , authUserId  = mAuthUid
-                , lastUsedSeq = nextSeq
-                }
+                    newEntry :: EtagCacheEntry
+                    newEntry = EtagCacheEntry
+                        { etagValue   = newEtag
+                        , bodyBytes   = bodyBs
+                        , authUserId  = mAuthUid
+                        , lastUsedSeq = nextSeq
+                        }
 
-            inserted :: EtagCacheState
-            inserted = EtagCacheState
-                { entries    = Map.insert (uid, url) newEntry st.entries
-                , totalBytes = max 0 (st.totalBytes - oldBytes) + BS.length bodyBs
-                , accessSeq  = nextSeq
-                }
-        in  (evictEtagCache inserted, ())
+                    inserted :: EtagCacheState
+                    inserted = EtagCacheState
+                        { entries    = Map.insert (uid, url) newEntry st.entries
+                        , totalBytes = max 0 (st.totalBytes - oldBytes) + BS.length bodyBs
+                        , accessSeq  = nextSeq
+                        , limits     = st.limits
+                        }
+                in  (evictEtagCache inserted, ())
 
 evictEtagCache :: EtagCacheState -> EtagCacheState
 evictEtagCache st
-    | Map.size st.entries <= maxEtagCacheEntries && st.totalBytes <= maxEtagCacheTotalBytes =
+    | Map.size st.entries <= st.limits.maxEntries && st.totalBytes <= st.limits.maxTotalBytes =
         st
     | otherwise =
         case oldestEntry st.entries of

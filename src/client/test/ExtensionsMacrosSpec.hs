@@ -366,6 +366,7 @@ import           TestHelpers
     , WorkspaceState(..)
     , SessionResetCounters(..)
     , freshWorkspaceState
+    , maxInMemoryCachedDocs
     , workspaceMaybe
     , isUnauthenticatedSession
     , expectWorkspace
@@ -509,7 +510,7 @@ spec = do
             settingsModalTabMaybe sExpired `shouldBe` Nothing
             isUnauthenticatedSession sExpired `shouldBe` True
             workspaceMaybe sExpired `shouldBe` Nothing
-            Set.size (freshWorkspaceState sExpired.device.extensionCatalog sExpired.device.resetCounters False False).tools.extRuntime.enabledExtensions `shouldBe` 3
+            Set.size (freshWorkspaceState sExpired.device.extensionCatalog sExpired.device.resetCounters False False maxInMemoryCachedDocs).tools.extRuntime.enabledExtensions `shouldBe` 3
 
             (sSwitchedTab, _) <- runActionQueue env [DocumentsAct (RequestStatusFilter StatusTrashed)] sOpen
             settingsModalTabMaybe sSwitchedTab `shouldBe` Nothing

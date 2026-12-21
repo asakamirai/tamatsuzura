@@ -255,8 +255,11 @@ module TamaTsuzura.Client.State
     , lruDelete
     , lruWithoutKeys
     , lruFilter
+    , lruResize
     , lruUnionMissing
     , lruFromMap
+    , isLowMemoryDevice
+    , effectiveCachedDocCap
     , SyncLockState(..)
     , isSyncLockHeld
     , isSyncLockAcquiring
@@ -445,6 +448,7 @@ import           TamaTsuzura.Client.State.Primitives
     , lruLookup
     , lruMember
     , lruNull
+    , lruResize
     , lruSize
     , lruToList
     , lruTouch
@@ -549,6 +553,7 @@ import           TamaTsuzura.Client.OfflineSync
     , browserOfflineStore
     , defaultDisplaySettings
     , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
@@ -3085,14 +3090,26 @@ data ClientState = ClientState
       -- ^ 認証確認中／未認証／公開共有／認証済みワークスペースの排他セッション状態
     } deriving (Eq)
 
--- | 拡張カタログとセッション横断リセットカウンタから、クリーンな新規 'WorkspaceState' を構築する。
+-- | モバイル狭幅または粗ポインタ（タッチ主入力）環境など、メモリ破棄耐性を優先すべき端末かを判定する (M84 P-MEM-03)。
+isLowMemoryDevice :: DeviceState -> Bool
+isLowMemoryDevice d = d.isNarrowViewport || d.hasCoarsePointer
+
+-- | 端末プロファイルに応じた本文付き 'CachedDocument' LRU キャッシュ上限件数を返す (M84 P-MEM-03)。
+effectiveCachedDocCap :: DeviceState -> Int
+effectiveCachedDocCap d
+    | isLowMemoryDevice d = maxMobileInMemoryCachedDocs
+    | otherwise           = maxInMemoryCachedDocs
+
+-- | 指定した拡張カタログ・リセットカウンタ・ディープリンク有無・オフラインフラグ・
+-- 文書 LRU キャッシュ上限件数（モバイル時は 'effectiveCachedDocCap'）からクリーンな新規 'WorkspaceState' を構築する。
 freshWorkspaceState ::
        [ExtensionCatalogEntry]
     -> SessionResetCounters
     -> Bool
     -> Bool
+    -> Int
     -> WorkspaceState
-freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache = WorkspaceState
+freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache docCacheCap = WorkspaceState
     { list        = WsListState
         { filterState                  = defaultFilterState
         , documentSummaries            = []
@@ -3146,7 +3163,7 @@ freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache = Workspa
         , backlinksState     = emptyBacklinksState
         }
     , cache       = WsCacheState
-        { cachedDocLru          = emptyLruCache maxInMemoryCachedDocs
+        { cachedDocLru          = emptyLruCache docCacheCap
         , cachedDocSummaries    = Map.empty
         , isServingOfflineCache = isOfflineCache
         , offlineStoreLoading   = False

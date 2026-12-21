@@ -20,6 +20,7 @@ module TamaTsuzura.Client.OfflineSync.SyncModel
     , CachedDocumentSummary(..)
     , toCachedDocumentSummary
     , maxInMemoryCachedDocs
+    , maxMobileInMemoryCachedDocs
     , BaseMetadataSnapshot(..)
     , PendingSyncSave(..)
     , ConflictKind(..)
@@ -269,6 +270,11 @@ toCachedDocumentSummary cd = CachedDocumentSummary
 -- | Wasm クライアントのメモリ上に本文付きで保持する 'CachedDocument' の既定 LRU 上限件数。
 maxInMemoryCachedDocs :: Int
 maxInMemoryCachedDocs = 8
+
+-- | モバイル狭幅／粗ポインタ環境向けの本文付き 'CachedDocument' LRU 上限件数 (M84 P-MEM-03)。
+-- 現在文書＋直前 1 件へ抑えることで Wasm リニアメモリ高水位線を抑止する（全件は IndexedDB から参照可能）。
+maxMobileInMemoryCachedDocs :: Int
+maxMobileInMemoryCachedDocs = 2
 
 -- | 編集開始時点のフォルダ・タグ・ピン留め状態の共通祖先スナップショット。
 -- 3-way マージ時のメタデータ自動解決（サーバ側のみ変更されたフォルダ・タグ・ピン留め状態の保護）に用いる。
