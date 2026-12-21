@@ -1270,12 +1270,14 @@ handleTabEventReceived env ev = do
                                                 cachedFolderRes = collectFolderListFromSummaries curUid wsB.filterState.status wsB.cachedDocSummaries
                                             in  base
                                                     { session = SessionWorkspace mB wsB
-                                                        { documentSummaries    = activeSummaries
-                                                        , totalDocuments       = length activeSummaries
-                                                        , availableTags        = cachedTags
-                                                        , availableTagCounts   = cachedTagCounts
-                                                        , availableFolders     = cachedFolderRes.folders
-                                                        , folderCountsResponse = cachedFolderRes
+                                                        { documentSummaries     = activeSummaries
+                                                        , totalDocuments        = length activeSummaries
+                                                        , documentsNextCursor   = Nothing
+                                                        , isServingOfflineCache = True
+                                                        , availableTags         = cachedTags
+                                                        , availableTagCounts    = cachedTagCounts
+                                                        , availableFolders      = cachedFolderRes.folders
+                                                        , folderCountsResponse  = cachedFolderRes
                                                         }
                                                     }
                                     _ -> base

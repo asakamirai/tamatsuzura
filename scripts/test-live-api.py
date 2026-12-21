@@ -27,7 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 
 class TestFailure(AssertionError):
@@ -965,6 +965,7 @@ def _run_authenticated_steps(
         rev_list = revs.json()
         expect(rev_list["total"] == 3, f"expected 3 revisions, got {rev_list['total']}")
         expect([r["revision"] for r in rev_list["revisions"]] == [3, 2, 1], "revisions should be descending [3, 2, 1]")
+        expect("next_cursor" not in rev_list, f"expected next_cursor omitted when all revisions fit: {rev_list}")
 
         rev2 = alice.request("GET", f"/api/documents/{doc_id}/revisions/2")
         expect_status(rev2, 200, "GET revision 2")
@@ -1012,9 +1013,111 @@ def _run_authenticated_steps(
         expect(rest_doc["revision"] == 4, f"expected revision 4 after restore, got {rest_doc['revision']}")
         expect(rest_doc["title"] == "Live API テスト文書 v2", "restored title mismatch")
         expect("第2版の2行目" in rest_doc["body"], "restored body mismatch")
-        return "r1->r3, compare, restore->r4, 409 locks ok"
 
-    run_step(ctx, "Revisions, 2-way compare, rollback & optimistic locks (MT-6/MT-10/MT-20/MT-67)", test_revisions_and_optimistic_lock)
+        # M80 Phase 2 (RF-API-06): Revision cursor pagination (r4..r1) & cursor validation
+        rev_p1 = alice.request("GET", f"/api/documents/{doc_id}/revisions?limit=2")
+        expect_status(rev_p1, 200, "GET revisions cursor page 1")
+        rev_p1_json = rev_p1.json()
+        expect(rev_p1_json.get("total") == 4, f"expected total=4 revisions, got {rev_p1_json}")
+        expect(
+            [r["revision"] for r in rev_p1_json.get("revisions", [])] == [4, 3],
+            f"expected revisions [4, 3] on page 1, got {rev_p1_json}",
+        )
+        rev_cursor = rev_p1_json.get("next_cursor")
+        expect(
+            isinstance(rev_cursor, str) and len(rev_cursor) > 0,
+            f"expected non-empty next_cursor on revisions page 1, got {rev_p1_json}",
+        )
+
+        rev_p2 = alice.request(
+            "GET",
+            f"/api/documents/{doc_id}/revisions?" + urllib.parse.urlencode({"limit": 2, "cursor": rev_cursor}),
+        )
+        expect_status(rev_p2, 200, "GET revisions cursor page 2")
+        rev_p2_json = rev_p2.json()
+        expect(rev_p2_json.get("total") == 4, f"expected total=4 on revisions page 2, got {rev_p2_json}")
+        expect(
+            [r["revision"] for r in rev_p2_json.get("revisions", [])] == [2, 1],
+            f"expected revisions [2, 1] on page 2, got {rev_p2_json}",
+        )
+        expect(
+            "next_cursor" not in rev_p2_json,
+            f"expected next_cursor omitted on final revisions page, got {rev_p2_json}",
+        )
+
+        # cursor + offset=0 mutual exclusion -> 400 field="cursor"
+        rev_conflict = alice.request(
+            "GET",
+            f"/api/documents/{doc_id}/revisions?"
+            + urllib.parse.urlencode({"limit": 2, "cursor": rev_cursor, "offset": 0}),
+        )
+        expect_status(rev_conflict, 400, "GET revisions with both cursor and offset")
+        expect(
+            rev_conflict.json().get("field") == "cursor",
+            f"expected field='cursor' for revision cursor+offset conflict, got {rev_conflict.json()}",
+        )
+
+        # Malformed cursor -> 400 field="cursor"
+        rev_malformed = alice.request(
+            "GET",
+            f"/api/documents/{doc_id}/revisions?" + urllib.parse.urlencode({"cursor": "invalid!!!"}),
+        )
+        expect_status(rev_malformed, 400, "GET revisions with malformed cursor")
+        expect(
+            rev_malformed.json().get("field") == "cursor",
+            f"expected field='cursor' for malformed revision cursor, got {rev_malformed.json()}",
+        )
+
+        # Document cursor passed to revisions endpoint (wrong kind) & wrong docId cursor -> 400 field="cursor"
+        tmp_cur_doc_id: Optional[str] = None
+        try:
+            r_tmp_cur = alice.request(
+                "POST",
+                "/api/documents",
+                json_body={
+                    "title": "Revision Cursor Check Temp",
+                    "body": "temp doc to mint document cursor",
+                    "format": "plain_text",
+                },
+                include_csrf=True,
+            )
+            expect_status(r_tmp_cur, 201, "create temp doc for cursor kind check")
+            tmp_cur_doc_id = r_tmp_cur.json()["id"]
+
+            doc_page1 = alice.request("GET", "/api/documents?limit=1")
+            expect_status(doc_page1, 200, "GET /api/documents?limit=1 to obtain document cursor")
+            doc_cursor = doc_page1.json().get("next_cursor")
+            expect(
+                isinstance(doc_cursor, str) and len(doc_cursor) > 0,
+                f"expected non-empty document next_cursor with >=2 docs, got {doc_page1.json()}",
+            )
+
+            rev_wrong_kind = alice.request(
+                "GET",
+                f"/api/documents/{doc_id}/revisions?" + urllib.parse.urlencode({"cursor": doc_cursor}),
+            )
+            expect_status(rev_wrong_kind, 400, "GET revisions with document cursor")
+            expect(
+                rev_wrong_kind.json().get("field") == "cursor",
+                f"expected field='cursor' for document cursor on revisions, got {rev_wrong_kind.json()}",
+            )
+
+            rev_wrong_doc = alice.request(
+                "GET",
+                f"/api/documents/{tmp_cur_doc_id}/revisions?" + urllib.parse.urlencode({"cursor": rev_cursor}),
+            )
+            expect_status(rev_wrong_doc, 400, "GET revisions with another doc's revision cursor")
+            expect(
+                rev_wrong_doc.json().get("field") == "cursor",
+                f"expected field='cursor' for wrong-docId revision cursor, got {rev_wrong_doc.json()}",
+            )
+        finally:
+            if tmp_cur_doc_id is not None:
+                cleanup_doc_best_effort(alice, tmp_cur_doc_id)
+
+        return "r1->r3, compare, restore->r4, cursor pagination & validation, 409 locks ok"
+
+    run_step(ctx, "Revisions, 2-way compare, rollback, cursor pagination & optimistic locks (MT-6/MT-10/MT-20/MT-67/MT-110)", test_revisions_and_optimistic_lock)
 
     # 4b. M51 Pinning, unfoldered filter, and status-aware folder counts (MT-65)
     def test_m51_pin_folders_unfoldered() -> str:
@@ -2171,13 +2274,28 @@ def _run_authenticated_steps(
                     "Bob GET Alice backlinks must return 404",
                 )
 
+            def assert_backlinks_payload(payload: Dict[str, Any], expected_count: int, label: str) -> None:
+                expect("total" not in payload, f"{label}: legacy 'total' key must not exist: {payload}")
+                expect(
+                    payload.get("returned_count") == expected_count,
+                    f"{label}: expected returned_count={expected_count}, got {payload}",
+                )
+                expect(
+                    payload.get("truncated") is False,
+                    f"{label}: expected truncated=False, got {payload}",
+                )
+                expect(
+                    len(payload.get("backlinks", [])) == expected_count,
+                    f"{label}: expected {expected_count} backlink items, got {payload}",
+                )
+
             # Query Alice's backlinks: expects wiki_id and url_id only, with no-store & user header
             bl1 = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
             expect_status(bl1, 200, "GET /api/documents/{id}/backlinks")
             expect("no-store" in bl1.headers.get("cache-control", "").lower(), "backlinks must be Cache-Control: no-store")
             expect(bool(bl1.headers.get("x-tamatsuzura-user-id", "")), "backlinks must include X-TamaTsuzura-User-Id")
             bl1_json = bl1.json()
-            expect(bl1_json.get("total") == 2, f"expected total=2 backlinks, got {bl1_json}")
+            assert_backlinks_payload(bl1_json, 2, "initial backlinks")
             bl1_ids = {item["id"] for item in bl1_json.get("backlinks", [])}
             expect(bl1_ids == {wiki_id, url_id}, f"unexpected backlink IDs: {bl1_ids}")
             for item in bl1_json["backlinks"]:
@@ -2188,15 +2306,17 @@ def _run_authenticated_steps(
             expect_status(alice.request("DELETE", f"/api/documents/{url_id}", include_csrf=True), 200, "soft-delete url_id")
             bl_trash = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
             expect_status(bl_trash, 200, "GET backlinks after soft-delete")
+            bl_trash_json = bl_trash.json()
+            assert_backlinks_payload(bl_trash_json, 1, "backlinks after soft-delete")
             expect(
-                [item["id"] for item in bl_trash.json()["backlinks"]] == [wiki_id],
-                f"expected only wiki_id after soft-delete, got {bl_trash.json()}",
+                [item["id"] for item in bl_trash_json["backlinks"]] == [wiki_id],
+                f"expected only wiki_id after soft-delete, got {bl_trash_json}",
             )
 
             expect_status(alice.request("POST", f"/api/documents/{url_id}/restore", include_csrf=True), 200, "restore url_id")
             bl_restored = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
             expect_status(bl_restored, 200, "GET backlinks after restore")
-            expect(bl_restored.json()["total"] == 2, f"expected total=2 after restore, got {bl_restored.json()}")
+            assert_backlinks_payload(bl_restored.json(), 2, "backlinks after restore")
 
             # Updating wiki_id to drop the link removes it; restoring rev 1 brings it back
             upd_wiki = alice.request(
@@ -2215,9 +2335,11 @@ def _run_authenticated_steps(
             expect_status(upd_wiki, 200, "update wiki_id to remove link")
             bl_after_upd = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
             expect_status(bl_after_upd, 200, "GET backlinks after link removal")
+            bl_after_upd_json = bl_after_upd.json()
+            assert_backlinks_payload(bl_after_upd_json, 1, "backlinks after edit")
             expect(
-                [item["id"] for item in bl_after_upd.json()["backlinks"]] == [url_id],
-                f"expected only url_id after edit, got {bl_after_upd.json()}",
+                [item["id"] for item in bl_after_upd_json["backlinks"]] == [url_id],
+                f"expected only url_id after edit, got {bl_after_upd_json}",
             )
 
             rev_restore = alice.request(
@@ -2229,9 +2351,9 @@ def _run_authenticated_steps(
             expect_status(rev_restore, 200, "restore wiki_id rev 1")
             bl_after_rev = alice.request("GET", f"/api/documents/{tgt_id}/backlinks")
             expect_status(bl_after_rev, 200, "GET backlinks after revision restore")
-            expect(bl_after_rev.json()["total"] == 2, f"expected total=2 after rev restore, got {bl_after_rev.json()}")
+            assert_backlinks_payload(bl_after_rev.json(), 2, "backlinks after rev restore")
 
-            return "backlinks 200/401/404, wiki+/documents/<id> index, trash/restore, rev-restore & owner isolation ok"
+            return "backlinks 200/401/404, returned_count/truncated (no total), wiki+/documents/<id> index, trash/restore, rev-restore & owner isolation ok"
         finally:
             for did in created_alice:
                 cleanup_doc_best_effort(alice, did)
@@ -2239,7 +2361,7 @@ def _run_authenticated_steps(
                 for did in created_bob:
                     cleanup_doc_best_effort(bob, did)
 
-    run_step(ctx, "M67 Document backlinks API & owner isolation (MT-89)", test_m67_document_backlinks)
+    run_step(ctx, "M67 Document backlinks API (returned_count/truncated) & owner isolation (MT-89/MT-110)", test_m67_document_backlinks)
 
     # 4.12. M68 Revision note/snapshot_label, added/removed line stats, named_only & q search, single-rev ?context=, PUT metadata & trash/owner guards (MT-90)
     def test_m68_revision_metadata_search_context() -> str:
@@ -2615,9 +2737,9 @@ def _run_authenticated_steps(
 
     run_step(ctx, "M70 Preferences sync (sepia/high-contrast themes, xlarge font, locale, MT-96..MT-97)", test_m70_preferences_sync)
 
-    # 5. Pagination (>50 docs) & sort orders (MT-12)
+    # 5. Pagination (>50 docs), cursor traversal & sort orders (MT-12 / MT-110)
     if ctx.skip_pagination:
-        skip_step(ctx, "Pagination (>50 docs) & sort order (MT-12)", "--skip-pagination specified")
+        skip_step(ctx, "Pagination (>50 docs), cursor traversal, validation & sort orders (MT-12/MT-110)", "--skip-pagination specified")
     else:
         def test_pagination_and_sort() -> str:
             target_client = bob if not using_existing_account else alice
@@ -2639,6 +2761,95 @@ def _run_authenticated_steps(
                     expect_status(r, 201, f"create pagination doc {idx}")
                     created_ids.append(r.json()["id"])
 
+                # M80 Phase 2 (RF-API-06): Cursor pagination traversal (default updated_desc, limit=20)
+                def traverse_by_cursor(extra_params: Dict[str, Any], label: str) -> Tuple[List[Dict[str, Any]], str]:
+                    collected: List[Dict[str, Any]] = []
+                    seen_ids: Set[str] = set()
+                    cursor: Optional[str] = None
+                    first_cursor: Optional[str] = None
+                    for page_idx in range(1, 11):
+                        params: Dict[str, Any] = {"tag": tag_marker, "limit": 20, **extra_params}
+                        if cursor is not None:
+                            params["cursor"] = cursor
+                        resp = target_client.request("GET", "/api/documents?" + urllib.parse.urlencode(params))
+                        expect_status(resp, 200, f"{label} page {page_idx}")
+                        page_data = resp.json()
+                        expect(page_data.get("total") == 55, f"{label} page {page_idx}: expected total=55, got {page_data.get('total')}")
+                        docs_page = page_data.get("documents", [])
+                        if page_idx == 1:
+                            expect(len(docs_page) == 20, f"{label} page 1: expected 20 docs, got {len(docs_page)}")
+                            first_cursor = page_data.get("next_cursor")
+                            expect(
+                                isinstance(first_cursor, str) and len(first_cursor) > 0,
+                                f"{label} page 1: expected non-empty next_cursor, got {page_data}",
+                            )
+                        for doc_item in docs_page:
+                            did = doc_item["id"]
+                            expect(did not in seen_ids, f"{label}: duplicate doc ID {did!r} across cursor pages")
+                            seen_ids.add(did)
+                            collected.append(doc_item)
+                        if "next_cursor" not in page_data:
+                            break
+                        next_cur = page_data["next_cursor"]
+                        expect(
+                            isinstance(next_cur, str) and len(next_cur) > 0,
+                            f"{label} page {page_idx}: next_cursor must be non-empty str, got {next_cur!r}",
+                        )
+                        cursor = next_cur
+                    else:
+                        raise TestFailure(f"{label}: cursor pagination did not terminate within 10 pages")
+                    expect(len(collected) == 55, f"{label}: expected 55 total docs via cursor, got {len(collected)}")
+                    expect(seen_ids == set(created_ids), f"{label}: cursor traversal doc ID set mismatch")
+                    if first_cursor is None:
+                        raise TestFailure(f"{label}: missing first page next_cursor")
+                    return collected, first_cursor
+
+                _, updated_desc_cursor = traverse_by_cursor({}, "cursor default updated_desc")
+                title_docs, _ = traverse_by_cursor({"sort": "title_asc"}, "cursor sort=title_asc")
+                expected_titles = [f"PageDoc-{i:02d}" for i in range(1, 56)]
+                actual_titles = [d["title"] for d in title_docs]
+                expect(
+                    actual_titles == expected_titles,
+                    f"cursor sort=title_asc titles mismatch: first={actual_titles[:3]!r}, last={actual_titles[-3:]!r}",
+                )
+
+                # Cursor validation: cursor + offset=0 conflict -> 400 field="cursor"
+                both_resp = target_client.request(
+                    "GET",
+                    "/api/documents?"
+                    + urllib.parse.urlencode({"tag": tag_marker, "limit": 20, "cursor": updated_desc_cursor, "offset": 0}),
+                )
+                expect_status(both_resp, 400, "GET /api/documents with both cursor and offset=0")
+                expect(
+                    both_resp.json().get("field") == "cursor",
+                    f"expected field='cursor' for cursor+offset conflict, got {both_resp.json()}",
+                )
+
+                # Sort-mismatched cursor (updated_desc cursor with sort=title_asc) -> 400 field="cursor"
+                mismatch_resp = target_client.request(
+                    "GET",
+                    "/api/documents?"
+                    + urllib.parse.urlencode({"tag": tag_marker, "limit": 20, "sort": "title_asc", "cursor": updated_desc_cursor}),
+                )
+                expect_status(mismatch_resp, 400, "GET /api/documents with sort-mismatched cursor")
+                expect(
+                    mismatch_resp.json().get("field") == "cursor",
+                    f"expected field='cursor' for sort-mismatched cursor, got {mismatch_resp.json()}",
+                )
+
+                # Malformed cursor -> 400 field="cursor"
+                malformed_resp = target_client.request(
+                    "GET",
+                    "/api/documents?"
+                    + urllib.parse.urlencode({"tag": tag_marker, "limit": 20, "cursor": "invalid!!!"}),
+                )
+                expect_status(malformed_resp, 400, "GET /api/documents with malformed cursor")
+                expect(
+                    malformed_resp.json().get("field") == "cursor",
+                    f"expected field='cursor' for malformed cursor, got {malformed_resp.json()}",
+                )
+
+                # Backward-compatible offset pagination & sort orders
                 p1 = target_client.request(
                     "GET",
                     "/api/documents?" + urllib.parse.urlencode({"tag": tag_marker, "limit": 50, "offset": 0, "sort": "title_asc"}),
@@ -2667,13 +2878,13 @@ def _run_authenticated_steps(
                 )
                 expect_status(desc, 200, "sort title_desc")
                 expect(desc.json()["documents"][0]["title"] == "PageDoc-55", "title_desc ordering mismatch")
-                return "55 docs paginated (50+5) & sorted"
+                return "55 docs cursor-paginated (updated_desc + title_asc), cursor 400 checks, offset 50+5 & title_desc ok"
             finally:
                 if using_existing_account and not ctx.keep_docs:
                     for did in created_ids:
                         cleanup_doc_best_effort(target_client, did)
 
-        run_step(ctx, "Pagination (>50 docs) & sort orders (MT-12)", test_pagination_and_sort)
+        run_step(ctx, "Pagination (>50 docs), cursor traversal, validation & sort orders (MT-12/MT-110)", test_pagination_and_sort)
 
     # 5.5. M71: Storage usage, trash retention, and read-only public share links (MT-98/MT-100)
     def test_m71_storage_retention_and_share() -> str:

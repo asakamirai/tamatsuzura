@@ -12,7 +12,7 @@ import           Control.Monad                        (forM_)
 import qualified Data.Aeson                           as Aeson
 import           Data.ByteString                      (ByteString)
 import qualified Data.ByteString.Lazy                 as LazyBS
-import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
+import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (fromMaybe, isJust, isNothing)
 import qualified Data.Set                             as Set
@@ -25,6 +25,7 @@ import           TamaTsuzura.Client.Api
     , ApiClientError(..)
     , HttpMethod(..)
     , HttpRequest(..)
+    , HttpResponse(..)
     , buildDocumentListQueryString
     , buildBatchMutateDocumentsRequest
     , buildDeleteFolderRequest
@@ -284,6 +285,7 @@ import           TamaTsuzura.Common.Api
     , emptyTagListResponse
     , healthOk
     , mkDocumentListResponse
+    , mkListCursor
     , mkSimpleFolderListResponse
     , mkSimpleTagListResponse
     )
@@ -740,6 +742,7 @@ spec = do
                     { documents     = []
                     , total         = zeroNonNegativeInt
                     , searchMatches = Map.empty
+                    , nextCursor    = Nothing
                     }
 
                 s2 :: ClientState
@@ -949,13 +952,21 @@ spec = do
             length cmdsExt `shouldBe` 1
 
 
-    describe "M21 Phase 2: Pagination offset on non-UpdatedDesc create, extension cursor/UTF-16, and NavOpenDocument draft notice" $ do
-        it "does not skip server documents on LoadMoreDocuments after creating a doc under non-UpdatedDesc sort" $ do
+    describe "M21 Phase 2 / M80 RF-API-06: Cursor pagination across create/soft-delete, extension cursor/UTF-16, and NavOpenDocument draft notice" $ do
+        it "sends opaque cursor on LoadMoreDocuments without drift across create/soft-delete and clears cursor on final page" $ do
             doc1 <- mkSampleDocument "doc-p2-1" "Alpha"
             doc2 <- mkSampleDocument "doc-p2-2" "Bravo"
             docNew <- mkSampleDocument "doc-p2-new" "Charlie"
+            cur1 <- expectRight (mkListCursor "cur_p2_1")
             let s1 = toDocumentSummary doc1
                 s2 = toDocumentSummary doc2
+                page1Resp :: DocumentListResponse
+                page1Resp = DocumentListResponse
+                    { documents     = [s1]
+                    , total         = clampNonNegativeInt 2
+                    , searchMatches = Map.empty
+                    , nextCursor    = Just cur1
+                    }
             reqUrlsRef <- newIORef ([] :: [Text])
             (envPg, _, _) <- mkMockClientEnv $ \ req -> do
                 modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
@@ -964,26 +975,38 @@ spec = do
             let sTitleAsc :: ClientState
                 sTitleAsc = withWs
                     (\ ws -> ws { filterState = defaultFilterState { sortOrder = SortTitleAsc } })
-                    (applyDocumentsResult jaMessages (mkReqSeq 0) (Right (mkDocumentListResponse [s1] 2)) authBase)
-            wsField (.serverListOffset) sTitleAsc `shouldBe` Just 1
+                    (applyDocumentsResult jaMessages (mkReqSeq 0) (Right page1Resp) authBase)
+            wsField (.documentsNextCursor) sTitleAsc `shouldBe` Just (Just cur1)
 
-            -- Creating a new document under SortTitleAsc with unread pages must NOT advance serverListOffset
+            -- Creating a new document under SortTitleAsc preserves documentsNextCursor without drift
             let sAfterCreate :: ClientState
                 sAfterCreate = applyDocumentCreated jaMessages (Right docNew) sTitleAsc
             wsAfterCreate <- expectWorkspace sAfterCreate
-            wsAfterCreate.serverListOffset `shouldBe` 1
+            wsAfterCreate.documentsNextCursor `shouldBe` Just cur1
             wsAfterCreate.totalDocuments `shouldBe` 3
             map (.id) wsAfterCreate.documentSummaries `shouldBe` [doc1.id, docNew.id]
 
-            -- LoadMoreDocuments requests offset=1 (not offset=2), avoiding skipping doc2, and re-sorts [Alpha, Bravo, Charlie]
+            -- Soft-deleting a document also keeps documentsNextCursor intact (no offset drift)
+            let sAfterSoftDel :: ClientState
+                sAfterSoftDel = applyDocumentSoftDeleted jaMessages docNew.id (Right (withDocDeletedAt (Just sampleUtcTime) docNew)) sAfterCreate
+            wsField (.documentsNextCursor) sAfterSoftDel `shouldBe` Just (Just cur1)
+            wsField (.totalDocuments) sAfterSoftDel `shouldBe` Just 2
+
+            -- LoadMoreDocuments requests cursor=cur_p2_1 (no offset=), appends doc2 without skipping, and clears nextCursor on final page
+            let htmlHasMore :: Text
+                htmlHasMore = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfterCreate (viewClient jaMessages sAfterCreate)))
+            htmlHasMore `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
             (sAfterMore, _) <- runActionQueue envPg [DocumentsAct LoadMoreDocuments] sAfterCreate
             urls <- readIORef reqUrlsRef
-            urls `shouldBe` ["/api/documents?sort=title_asc&offset=1"]
+            urls `shouldBe` ["/api/documents?sort=title_asc&cursor=cur_p2_1"]
             wsAfterMore <- expectWorkspace sAfterMore
             map (.id) wsAfterMore.documentSummaries `shouldBe` [doc1.id, doc2.id, docNew.id]
-            wsAfterMore.serverListOffset `shouldBe` 2
+            wsAfterMore.documentsNextCursor `shouldBe` Nothing
+            let htmlFinal :: Text
+                htmlFinal = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sAfterMore (viewClient jaMessages sAfterMore)))
+            htmlFinal `shouldNotSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
 
-            -- Creating a document when all server docs are already loaded DOES advance serverListOffset
+            -- Creating a document when final page is already loaded keeps documentsNextCursor = Nothing
             let sAllLoaded :: ClientState
                 sAllLoaded = withWs
                     (\ ws -> ws { filterState = defaultFilterState { sortOrder = SortTitleAsc } })
@@ -991,7 +1014,7 @@ spec = do
                 sAllAfterCreate :: ClientState
                 sAllAfterCreate = applyDocumentCreated jaMessages (Right docNew) sAllLoaded
             wsAllAfterCreate <- expectWorkspace sAllAfterCreate
-            wsAllAfterCreate.serverListOffset `shouldBe` 2
+            wsAllAfterCreate.documentsNextCursor `shouldBe` Nothing
             wsAllAfterCreate.totalDocuments `shouldBe` 2
 
         it "preserves cursor position on no-op extension command and clamps selection in UTF-16 units for surrogate pairs" $ do
@@ -2811,6 +2834,7 @@ spec = do
                     { documents     = [toDocumentSummary doc]
                     , total         = clampNonNegativeInt 1
                     , searchMatches = Map.singleton doc.id matchInfo
+                    , nextCursor    = Nothing
                     }
             (env, _, cmdRef) <- mkMockClientEnv $ \ req ->
                 if Txt.isSuffixOf (toText doc.id) req.url
@@ -4310,4 +4334,100 @@ spec = do
             modalHtml `shouldSatisfy` Txt.isInfixOf "tt-template-modal"
             modalHtml `shouldSatisfy` Txt.isInfixOf "2026-11-20 日報 - プレビュー題"
             modalHtml `shouldSatisfy` Txt.isInfixOf "時刻: 2026-11-20 18:35"
+
+        it "traverses multi-page next_cursor (without offset=) in collectAllFilteredDocumentIds for ConfirmEmptyTrash and guards against repeating cursors" $ do
+            authBase <- mkAuthenticatedState
+            dTrash1 <- withDocDeletedAt (Just sampleUtcTime) <$> mkSampleDocument "doc-trash-cur-1" "Trashed 1"
+            dTrash2 <- withDocDeletedAt (Just sampleLaterUtcTime) <$> mkSampleDocument "doc-trash-cur-2" "Trashed 2"
+            curP2 <- expectRight (mkListCursor "cur_trash_p2")
+            reqUrlsRef <- newIORef ([] :: [Text])
+            deletedIdsRef <- newIORef ([] :: [DocumentId])
+            let page1 :: DocumentListResponse
+                page1 = DocumentListResponse
+                    { documents     = [toDocumentSummary dTrash1]
+                    , total         = clampNonNegativeInt 2
+                    , searchMatches = Map.empty
+                    , nextCursor    = Just curP2
+                    }
+                page2 :: DocumentListResponse
+                page2 = DocumentListResponse
+                    { documents     = [toDocumentSummary dTrash2]
+                    , total         = clampNonNegativeInt 2
+                    , searchMatches = Map.empty
+                    , nextCursor    = Nothing
+                    }
+                handleBatchDelete :: IORef [DocumentId] -> HttpRequest -> IO (Either Text HttpResponse)
+                handleBatchDelete ref req = case req.body >>= Aeson.decodeStrict of
+                    Nothing -> pure (Left "Invalid DocumentBatchRequest JSON")
+                    Just (batchReq :: DocumentBatchRequest) -> do
+                        modifyIORef' ref (\ xs -> xs <> batchReq.documentIds)
+                        pure (Right (mkHttpResponse 200 (encodeStrict (DocumentBatchResponse batchReq.documentIds []))))
+                apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = case req.method of
+                    MethodGet
+                        | "/api/documents?" `Txt.isPrefixOf` req.url -> do
+                            modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
+                            if "cursor=cur_trash_p2" `Txt.isInfixOf` req.url
+                                then pure (Right (mkHttpResponse 200 (encodeStrict page2)))
+                                else pure (Right (mkHttpResponse 200 (encodeStrict page1)))
+                        | "/api/tags" `Txt.isPrefixOf` req.url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        | "/api/folders" `Txt.isPrefixOf` req.url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                    MethodPost
+                        | req.url == "/api/documents/batch" ->
+                            handleBatchDelete deletedIdsRef req
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+            (env, _, _) <- mkMockClientEnv apiHandler
+            let stTrash :: ClientState
+                stTrash = withWs
+                    (\ ws -> ws
+                        { filterState   = withFilterStatus StatusTrashed defaultFilterState
+                        , activeConfirm = Just DlgEmptyTrash
+                        })
+                    authBase
+            (stAfter, _) <- runActionQueue env [DocumentsAct ConfirmEmptyTrash] stTrash
+            wsAfter <- expectWorkspace stAfter
+            wsAfter.bulkTrash.isBulkTrashMutating `shouldBe` False
+            urls <- readIORef reqUrlsRef
+            let trashListUrls :: [Text]
+                trashListUrls = filter ("limit=100" `Txt.isInfixOf`) urls
+            trashListUrls `shouldBe`
+                [ "/api/documents?status=trashed&limit=100"
+                , "/api/documents?status=trashed&limit=100&cursor=cur_trash_p2"
+                ]
+            any (Txt.isInfixOf "offset=") trashListUrls `shouldBe` False
+            readIORef deletedIdsRef `shouldReturn` [dTrash1.id, dTrash2.id]
+
+            -- Defensive anti-loop guard: a faulty server repeating the same cursor/page terminates cleanly
+            loopUrlsRef <- newIORef ([] :: [Text])
+            loopDeletedRef <- newIORef ([] :: [DocumentId])
+            let repeatingHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                repeatingHandler req = case req.method of
+                    MethodGet
+                        | "/api/documents?" `Txt.isPrefixOf` req.url -> do
+                            modifyIORef' loopUrlsRef (\ xs -> xs <> [req.url])
+                            pure (Right (mkHttpResponse 200 (encodeStrict page1)))
+                        | "/api/tags" `Txt.isPrefixOf` req.url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                        | "/api/folders" `Txt.isPrefixOf` req.url ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                        | otherwise ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
+                    MethodPost
+                        | req.url == "/api/documents/batch" ->
+                            handleBatchDelete loopDeletedRef req
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+            (envLoop, _, _) <- mkMockClientEnv repeatingHandler
+            (stLoopDone, _) <- runActionQueue envLoop [DocumentsAct ConfirmEmptyTrash] stTrash
+            wsLoopDone <- expectWorkspace stLoopDone
+            wsLoopDone.bulkTrash.isBulkTrashMutating `shouldBe` False
+            loopUrls <- filter ("limit=100" `Txt.isInfixOf`) <$> readIORef loopUrlsRef
+            loopUrls `shouldBe`
+                [ "/api/documents?status=trashed&limit=100"
+                , "/api/documents?status=trashed&limit=100&cursor=cur_trash_p2"
+                ]
+            readIORef loopDeletedRef `shouldReturn` [dTrash1.id]
 

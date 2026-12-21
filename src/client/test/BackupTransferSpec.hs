@@ -143,8 +143,10 @@ import           TamaTsuzura.Common.Api
     , emptyFolderListResponse
     , emptyTagListResponse
     , mkDocumentListResponse
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Auth         (AuthSessionResponse(..), UserId, UserProfile(..))
+import           TamaTsuzura.Common.Diff         (emptyUnifiedDiff)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -169,6 +171,13 @@ import           TamaTsuzura.Common.Document
     , withDocumentSummary
     )
 import           TamaTsuzura.Common.Quantity     (clampNonNegativeInt, zeroNonNegativeInt)
+import           TamaTsuzura.Common.Revision
+    ( RevisionDetail(..)
+    , RevisionListResponse(..)
+    , RevisionSummary(..)
+    , mkContentHash
+    , mkRevisionId
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation   (DocumentValidationError(..), ValidationError(..), maxDocumentBodyBytes)
 import           Test.Hspec
@@ -1445,7 +1454,7 @@ spec = do
                 apiHandler req = case (req.method, req.url) of
                     (MethodGet, url)
                         | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docExistInWork] (clampNonNegativeInt 1) Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [toDocumentSummary docExistInWork] (clampNonNegativeInt 1) Map.empty Nothing))))
                         | "/api/tags" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | "/api/folders" `Txt.isPrefixOf` url ->
@@ -1562,7 +1571,7 @@ spec = do
                 apiHandler req = case (req.method, req.url) of
                     (MethodGet, url)
                         | url == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` url ->
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] zeroNonNegativeInt Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse [] zeroNonNegativeInt Map.empty Nothing))))
                         | "/api/tags" `Txt.isPrefixOf` url ->
                             pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                         | "/api/folders" `Txt.isPrefixOf` url ->
@@ -1936,4 +1945,163 @@ spec = do
             wsAfterMultiDropAttempt.isImportingDocument `shouldBe` False
             wsAfterMultiDropAttempt.backupZip.isZipExporting `shouldBe` True
             wsAfterMultiDropAttempt.pendingImportDiscardDocId `shouldBe` Nothing
+
+        it "paginates multi-page next_cursor (without offset=) across all 4 BackupExport paginators (bulk JSON docs/revisions, ZIP docs, and restore existing scan)" $ do
+            authBase <- mkAuthenticatedState
+            doc1 <- mkSampleDocument "doc-mp-1" "Multi Page 1"
+            doc2 <- mkSampleDocument "doc-mp-2" "Multi Page 2"
+            curDoc2 <- expectRight (mkListCursor "cur_mp_doc_p2")
+            curRev2 <- expectRight (mkListCursor "cur_mp_rev_p2")
+            revId1 <- expectRight (mkRevisionId "rev-mp-1")
+            revId2 <- expectRight (mkRevisionId "rev-mp-2")
+            revHash <- expectRight (mkContentHash (Txt.replicate 64 "a"))
+            let rev2Num = nextRevisionNumber initialRevisionNumber
+                revSum1 :: RevisionSummary
+                revSum1 = RevisionSummary
+                    { id               = revId1
+                    , documentId       = doc1.id
+                    , revision         = initialRevisionNumber
+                    , parentRevisionId = Nothing
+                    , title            = doc1.title
+                    , format           = FormatMarkdown
+                    , contentHash      = revHash
+                    , createdAt        = sampleUtcTime
+                    , note             = Nothing
+                    , snapshotLabel    = Nothing
+                    , addedLines       = zeroNonNegativeInt
+                    , removedLines     = zeroNonNegativeInt
+                    }
+                revSum2 :: RevisionSummary
+                revSum2 = revSum1
+                    { id               = revId2
+                    , revision         = rev2Num
+                    , parentRevisionId = Just revId1
+                    , createdAt        = sampleLaterUtcTime
+                    }
+                revDet1 :: RevisionDetail
+                revDet1 = RevisionDetail { summary = revSum1, body = DocumentBody "v1", diff = emptyUnifiedDiff }
+                revDet2 :: RevisionDetail
+                revDet2 = RevisionDetail { summary = revSum2, body = DocumentBody "v2", diff = emptyUnifiedDiff }
+                docPage1 :: DocumentListResponse
+                docPage1 = DocumentListResponse
+                    { documents     = [toDocumentSummary doc1]
+                    , total         = clampNonNegativeInt 2
+                    , searchMatches = Map.empty
+                    , nextCursor    = Just curDoc2
+                    }
+                docPage2 :: DocumentListResponse
+                docPage2 = DocumentListResponse
+                    { documents     = [toDocumentSummary doc2]
+                    , total         = clampNonNegativeInt 2
+                    , searchMatches = Map.empty
+                    , nextCursor    = Nothing
+                    }
+                revPage1 :: RevisionListResponse
+                revPage1 = RevisionListResponse
+                    { revisions  = [revSum2]
+                    , total      = clampNonNegativeInt 2
+                    , nextCursor = Just curRev2
+                    }
+                revPage2 :: RevisionListResponse
+                revPage2 = RevisionListResponse
+                    { revisions  = [revSum1]
+                    , total      = clampNonNegativeInt 2
+                    , nextCursor = Nothing
+                    }
+            seenUrlsRef <- newIORef ([] :: [Text])
+            bulkAppendedRef <- newIORef ([] :: [(DocumentId, Maybe Int)])
+            zipAppendedRef <- newIORef ([] :: [Text])
+            let apiHandler :: HttpRequest -> IO (Either Text HttpResponse)
+                apiHandler req = do
+                    modifyIORef' seenUrlsRef (\ xs -> xs <> [req.url])
+                    case req.method of
+                        MethodGet
+                            | "/api/documents?" `Txt.isPrefixOf` req.url ->
+                                if "cursor=cur_mp_doc_p2" `Txt.isInfixOf` req.url
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict docPage2)))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict docPage1)))
+                            | "/api/documents/doc-mp-1/revisions?" `Txt.isPrefixOf` req.url ->
+                                if "cursor=cur_mp_rev_p2" `Txt.isInfixOf` req.url
+                                    then pure (Right (mkHttpResponse 200 (encodeStrict revPage2)))
+                                    else pure (Right (mkHttpResponse 200 (encodeStrict revPage1)))
+                            | "/api/documents/doc-mp-2/revisions?" `Txt.isPrefixOf` req.url ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt Nothing))))
+                            | req.url == "/api/documents/doc-mp-1/revisions/1" ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict revDet1)))
+                            | req.url == "/api/documents/doc-mp-1/revisions/2" ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict revDet2)))
+                            | req.url == "/api/documents/doc-mp-1" ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict doc1)))
+                            | req.url == "/api/documents/doc-mp-2" ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict doc2)))
+                            | otherwise ->
+                                pure (Left ("unexpected GET: " <> req.url))
+                        MethodPost
+                            | req.url == "/api/documents/batch-fetch" ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict (BatchFetchDocumentsResponse [doc1, doc2] [] []))))
+                        _ -> pure (Left ("unexpected request: " <> req.url))
+            (baseEnv, _, _, _, _, _) <- mkFullMockClientEnv apiHandler (pure (Right [])) (pure FilePickCancelled)
+            let env :: ClientEnv
+                env = baseEnv
+                    { fileTransfer = baseEnv.fileTransfer
+                        { beginBulkExport                  = \ _ -> pure (Right (mkJsHandle 81))
+                        , beginBulkExportWithOptions       = \ _ _ _ -> pure (Right (mkJsHandle 81))
+                        , appendBulkExportDoc              = \ _ d -> modifyIORef' bulkAppendedRef (\ xs -> xs <> [(d.id, Nothing)]) >> pure (Right ())
+                        , appendBulkExportDocWithRevisions = \ _ d mRevs -> modifyIORef' bulkAppendedRef (\ xs -> xs <> [(d.id, fmap length mRevs)]) >> pure (Right ())
+                        , finishBulkExport                 = \ _ _ -> pure (Right ())
+                        , abortBulkExport                  = \ _ -> pure ()
+                        , beginZipExport                   = \ _ -> pure (Right (mkJsHandle 82))
+                        , appendZipExportEntry             = \ _ entry -> modifyIORef' zipAppendedRef (\ xs -> xs <> [entry.entryPath]) >> pure (Right ())
+                        , finishZipExport                  = \ _ -> pure (Right ())
+                        , abortZipExport                   = \ _ -> pure ()
+                        }
+                    }
+
+            -- 1. OpenBackupZipModal with a loaded bundle -> BackupRestoreExistingPageLoaded (2 pages via cursor, no offset)
+            parsedSampleBundle <- expectRight (parseBackupBundleJson (buildBulkExportSpec sampleUtcTime [doc1]).content)
+            let stWithBundle :: ClientState
+                stWithBundle = withWs
+                    (\ ws -> ws { backupZip = ws.backupZip { parsedBundle = Just parsedSampleBundle } })
+                    authBase
+            (stModal, _) <- runActionQueue env [BackupZipAct OpenBackupZipModal] stWithBundle
+            wsModal <- expectWorkspace stModal
+            fmap (map (.id)) wsModal.backupZip.existingSummaries `shouldBe` Just [doc1.id, doc2.id]
+            restoreUrls <- readIORef seenUrlsRef
+            restoreUrls `shouldBe`
+                [ "/api/documents?limit=100"
+                , "/api/documents?limit=100&cursor=cur_mp_doc_p2"
+                ]
+            any (Txt.isInfixOf "offset=") restoreUrls `shouldBe` False
+
+            -- 2. RequestBulkExport with backupIncludeRevisions=True -> BulkExportPageLoaded (2 doc pages) + BulkExportDocRevisionsLoaded (2 rev pages)
+            writeIORef seenUrlsRef []
+            (stBulkDone, _) <- runActionQueue env [BackupZipAct ToggleBackupIncludeRevisions, BackupZipAct RequestBulkExport] stModal
+            wsBulkDone <- expectWorkspace stBulkDone
+            wsBulkDone.bulkExport.isBulkExporting `shouldBe` False
+            stBulkDone.device.lastError `shouldBe` Nothing
+            bulkUrls <- readIORef seenUrlsRef
+            filter ("/api/documents?" `Txt.isPrefixOf`) bulkUrls `shouldBe`
+                [ "/api/documents?limit=100"
+                , "/api/documents?limit=100&cursor=cur_mp_doc_p2"
+                ]
+            filter ("/api/documents/doc-mp-1/revisions?" `Txt.isPrefixOf`) bulkUrls `shouldBe`
+                [ "/api/documents/doc-mp-1/revisions?limit=100"
+                , "/api/documents/doc-mp-1/revisions?limit=100&cursor=cur_mp_rev_p2"
+                ]
+            any (Txt.isInfixOf "offset=") bulkUrls `shouldBe` False
+            readIORef bulkAppendedRef `shouldReturn` [(doc1.id, Just 2), (doc2.id, Just 0)]
+
+            -- 3. RequestZipExport -> ZipExportPageLoaded (2 doc pages via cursor, no offset)
+            writeIORef seenUrlsRef []
+            (stZipDone, _) <- runActionQueue env [BackupZipAct RequestZipExport] stModal
+            wsZipDone <- expectWorkspace stZipDone
+            wsZipDone.backupZip.isZipExporting `shouldBe` False
+            wsZipDone.backupZip.zipExportError `shouldBe` Nothing
+            zipUrls <- readIORef seenUrlsRef
+            filter ("/api/documents?" `Txt.isPrefixOf`) zipUrls `shouldBe`
+                [ "/api/documents?limit=100"
+                , "/api/documents?limit=100&cursor=cur_mp_doc_p2"
+                ]
+            any (Txt.isInfixOf "offset=") zipUrls `shouldBe` False
+            readIORef zipAppendedRef `shouldReturn` ["Multi Page 1.md", "Multi Page 2.md"]
 

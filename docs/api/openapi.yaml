@@ -867,12 +867,25 @@ paths:
             default: 50
         - name: offset
           in: query
-          description: Zero-based pagination offset.
+          description: Zero-based pagination offset (kept for backward compatibility; mutually exclusive with `cursor`).
           required: false
           schema:
             type: integer
             minimum: 0
             default: 0
+        - name: cursor
+          in: query
+          description: |
+            Opaque keyset pagination cursor returned as `next_cursor` by the previous page.
+            Provides stable pagination without duplicate or skipped rows across concurrent inserts/deletes.
+            Mutually exclusive with `offset` (specifying both returns `400 Bad Request` with `field: "cursor"`).
+            Must match the requested `sort` order.
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
+            pattern: '^[A-Za-z0-9_-]+$'
         - $ref: '#/components/parameters/IfNoneMatchHeader'
       responses:
         '200':
@@ -1481,7 +1494,7 @@ paths:
         the specified document via either a wiki-link (`[[title]]` / `[[title|label]]` / `[[title#heading]]`,
         matched case-insensitively on ASCII via `lower(trim(title))`) or an internal document link (`/documents/{id}`).
         Self-references and trashed source documents are excluded. Results are ordered by `updated_at` descending
-        (tie-broken by `id` ascending) and capped at 200 items.
+        (tie-broken by `id` ascending) and capped at 200 items, reporting `returned_count` and `truncated`.
       operationId: listDocumentBacklinks
       security:
         - SessionCookie: []
@@ -1545,12 +1558,24 @@ paths:
             default: 50
         - name: offset
           in: query
-          description: Zero-based pagination offset.
+          description: Zero-based pagination offset (kept for backward compatibility; mutually exclusive with `cursor`).
           required: false
           schema:
             type: integer
             minimum: 0
             default: 0
+        - name: cursor
+          in: query
+          description: |
+            Opaque keyset pagination cursor returned as `next_cursor` by the previous page.
+            Mutually exclusive with `offset` (specifying both returns `400 Bad Request` with `field: "cursor"`).
+            Bound to the target document `{id}`.
+          required: false
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 2048
+            pattern: '^[A-Za-z0-9_-]+$'
       responses:
         '200':
           description: Revision summaries and total count
@@ -2854,18 +2879,24 @@ components:
       type: object
       required:
         - backlinks
-        - total
+        - returned_count
+        - truncated
       properties:
         backlinks:
           type: array
           maxItems: 200
           items:
             $ref: '#/components/schemas/BacklinkItem'
-        total:
+        returned_count:
           type: integer
           minimum: 0
           maximum: 200
+          description: Number of backlink items returned in this response (`backlinks.length`, up to 200)
           example: 2
+        truncated:
+          type: boolean
+          description: Whether more than 200 matching backlinks exist and results were truncated at the 200-item cap
+          example: false
 
     Document:
       type: object
@@ -3174,8 +3205,15 @@ components:
         total:
           type: integer
           minimum: 0
-          description: Total revision count before limit/offset pagination
+          description: Total matching revision count before limit/offset/cursor pagination
           example: 5
+        next_cursor:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 2048
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: Opaque keyset pagination cursor for fetching the next page (omitted on the final page)
 
     RestoreRevisionRequest:
       type: object
@@ -3245,13 +3283,20 @@ components:
         total:
           type: integer
           minimum: 0
-          description: Total matching document count before limit/offset pagination
+          description: Total matching document count before limit/offset/cursor pagination
           example: 12
         search_matches:
           type: object
           description: Optional per-document search snippet, match count, and first body hit line keyed by `DocumentId` (included when `q` contains positive search terms)
           additionalProperties:
             $ref: '#/components/schemas/SearchMatchInfo'
+        next_cursor:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 2048
+          pattern: '^[A-Za-z0-9_-]+$'
+          description: Opaque keyset pagination cursor for fetching the next page (omitted on the final page)
 
     TagCountEntry:
       type: object

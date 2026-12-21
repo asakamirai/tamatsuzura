@@ -34,6 +34,7 @@ import qualified Data.Map.Strict               as Map
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
 import           GHC.Records                   (HasField(..))
+import           TamaTsuzura.Common.Api.Query  (ListCursor)
 import           TamaTsuzura.Common.Document
     ( DocumentBody
     , DocumentFormat
@@ -273,19 +274,22 @@ instance FromJSON UpdateDocumentPinRequest where
 -- 将来のページネーション拡張に備え、裸の配列ではなくメタデータを含むオブジェクト形式で返す。
 data DocumentListResponse = DocumentListResponse
     { documents     :: ![DocumentSummary]
-      -- ^ 条件に一致した文書サマリ一覧 (更新日時降順)
+      -- ^ 条件に一致した文書サマリ一覧 (指定ソート順・ピン留め先頭優先)
     , total         :: !NonNegativeInt
-      -- ^ @limit@ / @offset@ 適用前の総一致件数 (0 以上)
+      -- ^ @limit@ / @offset@ / @cursor@ 適用前の総一致件数 (0 以上)
     , searchMatches :: !(Map DocumentId SearchMatchInfo)
       -- ^ 検索クエリ (@q@) 指定時の文書別本文一致スニペット・一致件数・先頭ヒット行 (非検索時は空マップ)
+    , nextCursor    :: !(Maybe ListCursor)
+      -- ^ 次ページが存在する場合の不透明キーセットカーソル (最終ページでは 'Nothing')
     } deriving (Eq, Show)
 
--- | スニペット情報なしの標準 'DocumentListResponse' を構築するヘルパ。
+-- | スニペット情報・次ページカーソルなしの標準 'DocumentListResponse' を構築するヘルパ。
 mkDocumentListResponse :: [DocumentSummary] -> Int -> DocumentListResponse
 mkDocumentListResponse docs tot = DocumentListResponse
     { documents     = docs
     , total         = clampNonNegativeInt tot
     , searchMatches = Map.empty
+    , nextCursor    = Nothing
     }
 
 instance ToText DocumentListResponse where
@@ -300,14 +304,17 @@ instance ToJSON DocumentListResponse where
     toJSON res = Aeson.object $
         [ "documents" Aeson..= res.documents
         , "total"     Aeson..= res.total
-        ] <> [ "search_matches" Aeson..= res.searchMatches | not (Map.null res.searchMatches) ]
+        ]
+            <> [ "search_matches" Aeson..= res.searchMatches | not (Map.null res.searchMatches) ]
+            <> [ "next_cursor"    Aeson..= cur               | Just cur <- [res.nextCursor] ]
 
     toEncoding res = Aeson.pairs
         (  "documents" Aeson..= res.documents
         <> "total"     Aeson..= res.total
-        <> if Map.null res.searchMatches
-               then mempty
-               else "search_matches" Aeson..= res.searchMatches
+        <> (if Map.null res.searchMatches
+                then mempty
+                else "search_matches" Aeson..= res.searchMatches)
+        <> maybe mempty ("next_cursor" Aeson..=) res.nextCursor
         )
 
 instance FromJSON DocumentListResponse where
@@ -316,6 +323,7 @@ instance FromJSON DocumentListResponse where
             <$> obj Aeson..:  "documents"
             <*> obj Aeson..:  "total"
             <*> obj Aeson..:! "search_matches" Aeson..!= Map.empty
+            <*> obj Aeson..:? "next_cursor"
 
 -- | タグごとの所属文書件数エントリ (M66)。
 data TagCountEntry = TagCountEntry

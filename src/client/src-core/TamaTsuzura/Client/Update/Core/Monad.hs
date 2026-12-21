@@ -396,6 +396,7 @@ refreshOfflineSummariesInState base = case base.session of
                         , folderCountsResponse  = cachedFolderRes
                         , documentSummaries     = activeSummaries
                         , totalDocuments        = length activeSummaries
+                        , documentsNextCursor   = Nothing
                         , isServingOfflineCache = True
                         }
                     }

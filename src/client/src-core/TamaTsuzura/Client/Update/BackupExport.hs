@@ -102,7 +102,7 @@ import           TamaTsuzura.Client.Api
     , getDocumentRevision
     , isAuthMismatchError
     , isUnauthorizedError
-    , listDocumentRevisions
+    , listDocumentRevisionsFiltered
     , listDocuments
     )
 import           TamaTsuzura.Client.BackupZip
@@ -192,14 +192,13 @@ import           TamaTsuzura.Common.Api
     , DocumentListResponse(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
+    , ListCursor
     , ListLimit
-    , ListOffset
     , TagFilter(..)
     , defaultDocumentListQuery
     , defaultListLimitValue
     , defaultListOffsetValue
     , mkListLimit
-    , mkListOffset
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -222,7 +221,6 @@ import           TamaTsuzura.Common.Document
     , toDocumentSummary
     , withDocumentSummary
     )
-import           TamaTsuzura.Common.Quantity      (nonNegativeIntValue)
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     , RevisionListResponse(..)
@@ -705,23 +703,19 @@ handleBulkExportPageLoaded env seqNo exportSeq ePage =
                                 let merged :: [DocumentSummary]
                                     merged = accSummaries <> page.documents
 
-                                    nextOff :: Int
-                                    nextOff = length merged
-
                                     (incTrashed, _) = ws.bulkExport.bulkExportOptions
-                                in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
-                                        then case mkListOffset nextOff of
-                                            Left _ -> startBulkExportBodyFetch env seqNo job merged
-                                            Right off -> do
-                                                let nextQuery :: DocumentListQuery
-                                                    nextQuery = defaultDocumentListQuery
-                                                        { status = if incTrashed then StatusAll else StatusActive
-                                                        , limit  = fromRight defaultListLimitValue (mkListLimit 100)
-                                                        , offset = off
-                                                        }
-                                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineCollecting merged }) })
-                                                withAuthedApi env (\ api -> BackupZipAct . BulkExportPageLoaded seqNo exportSeq <$> listDocuments api nextQuery)
-                                        else startBulkExportBodyFetch env seqNo job merged
+                                in  case page.nextCursor of
+                                        Just nextCur | not (null page.documents) -> do
+                                            let nextQuery :: DocumentListQuery
+                                                nextQuery = defaultDocumentListQuery
+                                                    { status = if incTrashed then StatusAll else StatusActive
+                                                    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                                                    , offset = defaultListOffsetValue
+                                                    , cursor = Just nextCur
+                                                    }
+                                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineCollecting merged }) })
+                                            withAuthedApi env (\ api -> BackupZipAct . BulkExportPageLoaded seqNo exportSeq <$> listDocuments api nextQuery)
+                                        _ -> startBulkExportBodyFetch env seqNo job merged
                 _ -> pure ()
 
 -- | 'BulkExportDocLoaded' アクションを処理する: 一括エクスポート用の単一文書本文取得結果 (認証世代, 出力世代, 結果)
@@ -901,23 +895,17 @@ handleBulkExportDocRevisionsLoaded env seqNo exportSeq eRevPage =
                                 let merged :: [RevisionSummary]
                                     merged = take maxBackupRevisionsPerDoc (accRevs <> page.revisions)
 
-                                    nextOff :: Int
-                                    nextOff = length merged
-
                                     remCap :: Int
-                                    remCap = maxBackupRevisionsPerDoc - nextOff
-                                in  if not (null page.revisions) && nextOff < nonNegativeIntValue page.total && remCap > 0
-                                        then case (mkListLimit (min 100 remCap), mkListOffset nextOff) of
-                                            (Right lim, Right off) -> do
+                                    remCap = maxBackupRevisionsPerDoc - length merged
+                                in  case page.nextCursor of
+                                        Just nextCur
+                                            | not (null page.revisions) && remCap > 0
+                                            , Right lim <- mkListLimit (min 100 remCap) -> do
                                                 modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline job { beoStage = BulkOnlineLoadingRevs handle effectiveDoc remaining localOnlyPending merged }) })
                                                 withAuthedApi env $ \ api ->
                                                     BackupZipAct . BulkExportDocRevisionsLoaded seqNo exportSeq
-                                                        <$> listDocumentRevisions api effectiveDoc.id (Just lim) (Just off)
-                                            _ ->
-                                                let orderedRevNums :: [RevisionNumber]
-                                                    orderedRevNums = map (.revision) (sortOn (.revision) merged)
-                                                in  stepBulkExportRevisionDetail env seqNo job handle effectiveDoc remaining localOnlyPending [] orderedRevNums
-                                        else
+                                                        <$> listDocumentRevisionsFiltered api effectiveDoc.id False Nothing (Just lim) Nothing (Just nextCur)
+                                        _ ->
                                             let orderedRevNums :: [RevisionNumber]
                                                 orderedRevNums = map (.revision) (sortOn (.revision) merged)
                                             in  stepBulkExportRevisionDetail env seqNo job handle effectiveDoc remaining localOnlyPending [] orderedRevNums
@@ -1093,7 +1081,7 @@ handleRequestZipExport env = do
             case authModeSession mode of
                 Just _ | st.device.networkStatus == NetworkOnline -> do
                     let firstQuery :: DocumentListQuery
-                        firstQuery = buildZipListQuery effectiveScope ws.filterState defaultListOffsetValue
+                        firstQuery = buildZipListQuery effectiveScope ws.filterState Nothing
 
                         initJob :: ZipExportOnlineJob
                         initJob = ZipExportOnlineJob
@@ -1211,18 +1199,13 @@ handleZipExportPageLoaded env seqNo zipSeq ePage =
                             Right page ->
                                 let merged :: [DocumentSummary]
                                     merged = accSummaries <> page.documents
-
-                                    nextOff :: Int
-                                    nextOff = length merged
-                                in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
-                                        then case mkListOffset nextOff of
-                                            Left _ -> startZipExportBodyFetch env seqNo job merged
-                                            Right off -> do
-                                                let nextQuery :: DocumentListQuery
-                                                    nextQuery = buildZipListQuery job.zeoScope ws.filterState off
-                                                modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineCollecting merged }) })
-                                                withAuthedApi env (\ api -> BackupZipAct . ZipExportPageLoaded seqNo zipSeq <$> listDocuments api nextQuery)
-                                        else startZipExportBodyFetch env seqNo job merged
+                                in  case page.nextCursor of
+                                        Just nextCur | not (null page.documents) -> do
+                                            let nextQuery :: DocumentListQuery
+                                                nextQuery = buildZipListQuery job.zeoScope ws.filterState (Just nextCur)
+                                            modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobZipExportOnline job { zeoStage = ZipOnlineCollecting merged }) })
+                                            withAuthedApi env (\ api -> BackupZipAct . ZipExportPageLoaded seqNo zipSeq <$> listDocuments api nextQuery)
+                                        _ -> startZipExportBodyFetch env seqNo job merged
                 _ -> pure ()
 
 -- | 'ZipExportStreamStarted' アクションを処理する: ZIP ストリーミング出力の開始結果 (認証世代, ZIP世代, ハンドル)
@@ -1770,29 +1753,17 @@ handleBackupRestoreExistingPageLoaded env seqNo existingSeq accSummaries ePage =
                         Right page ->
                             let merged :: [DocumentSummary]
                                 merged = accSummaries <> page.documents
-
-                                nextOff :: Int
-                                nextOff = length merged
-                            in  if not (null page.documents) && nextOff < nonNegativeIntValue page.total
-                                    then case mkListOffset nextOff of
-                                        Left _ ->
-                                            let finalSums :: [DocumentSummary]
-                                                finalSums = overlayLocalPendingSummaries uidMay ws.pendingSaves merged
-                                            in  modifyWorkspaceM $ \ w -> w
-                                                    { backupZip = w.backupZip
-                                                        { existingSummaries = Just finalSums
-                                                        , isLoadingExisting = False
-                                                        }
-                                                    }
-                                        Right off ->
-                                            let nextQuery :: DocumentListQuery
-                                                nextQuery = defaultDocumentListQuery
-                                                    { status = StatusActive
-                                                    , limit  = fromRight defaultListLimitValue (mkListLimit 100)
-                                                    , offset = off
-                                                    }
-                                            in  withAuthedApi env (\ api -> BackupZipAct . BackupRestoreExistingPageLoaded seqNo existingSeq merged <$> listDocuments api nextQuery)
-                                    else
+                            in  case page.nextCursor of
+                                    Just nextCur | not (null page.documents) ->
+                                        let nextQuery :: DocumentListQuery
+                                            nextQuery = defaultDocumentListQuery
+                                                { status = StatusActive
+                                                , limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                                                , offset = defaultListOffsetValue
+                                                , cursor = Just nextCur
+                                                }
+                                        in  withAuthedApi env (\ api -> BackupZipAct . BackupRestoreExistingPageLoaded seqNo existingSeq merged <$> listDocuments api nextQuery)
+                                    _ ->
                                         let finalSums :: [DocumentSummary]
                                             finalSums = overlayLocalPendingSummaries uidMay ws.pendingSaves merged
                                         in  modifyWorkspaceM $ \ w -> w
@@ -2960,6 +2931,7 @@ handleOfflineImportCreated env seqNo createdTuples failCount mFirstErr = do
                                         , folderCountsResponse  = cachedFolderRes
                                         , documentSummaries     = if useOfflineList then activeSummaries else wsB.documentSummaries
                                         , totalDocuments        = if useOfflineList then length activeSummaries else wsB.totalDocuments
+                                        , documentsNextCursor   = if useOfflineList then Nothing else wsB.documentsNextCursor
                                         , isServingOfflineCache = useOfflineList || isNothing (authModeSession modeB)
                                         }
                                     }
@@ -3189,7 +3161,7 @@ appendOrFetchBulkExportRevisions env seqNo job handle remaining localOnlyPending
                 modifyWorkspaceM (\ w -> w { activeBatchJob = Just (JobBulkExportOnline nextJob) })
                 withAuthedApi env $ \ api ->
                     BackupZipAct . BulkExportDocRevisionsLoaded seqNo job.beoJobSeq
-                        <$> listDocumentRevisions api effectiveDoc.id firstLim (Just defaultListOffsetValue)
+                        <$> listDocumentRevisionsFiltered api effectiveDoc.id False Nothing firstLim Nothing Nothing
             else do
                 let nextJob :: BulkExportOnlineJob
                     nextJob = job
@@ -3418,13 +3390,14 @@ stepOfflineBulkExport env seqNo job handle remaining localOnlyPending =
             Left err -> pure (Left err)
             Right () -> appendPendingDocs h pss
 
-buildZipListQuery :: ZipExportScope -> FilterState -> ListOffset -> DocumentListQuery
-buildZipListQuery ZipScopeAllActive _ off = defaultDocumentListQuery
+buildZipListQuery :: ZipExportScope -> FilterState -> Maybe ListCursor -> DocumentListQuery
+buildZipListQuery ZipScopeAllActive _ mCursor = defaultDocumentListQuery
     { status = StatusActive
     , limit  = fromRight defaultListLimitValue (mkListLimit 100)
-    , offset = off
+    , offset = defaultListOffsetValue
+    , cursor = mCursor
     }
-buildZipListQuery ZipScopeCurrentFilter flt off =
+buildZipListQuery ZipScopeCurrentFilter flt mCursor =
     let baseQuery :: DocumentListQuery
         baseQuery = case buildListQueryFromFilter (setFilterStatus StatusActive flt) of
             Right q -> q
@@ -3432,7 +3405,8 @@ buildZipListQuery ZipScopeCurrentFilter flt off =
     in  baseQuery
             { status = StatusActive
             , limit  = fromRight defaultListLimitValue (mkListLimit 100)
-            , offset = off
+            , offset = defaultListOffsetValue
+            , cursor = mCursor
             }
 
 filterPendingSavesForZipScope :: UserId -> ZipExportScope -> FilterState -> [PendingSyncSave] -> [PendingSyncSave]

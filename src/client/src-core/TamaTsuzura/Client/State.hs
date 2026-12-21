@@ -578,6 +578,7 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , FolderListResponse(..)
+    , ListCursor
     , SearchQuery
     , SystemVersionInfo(..)
     , TagFilter(..)
@@ -1693,6 +1694,8 @@ data RevisionHistoryState = RevisionHistoryState
       -- ^ リビジョンサマリ一覧 (リビジョン番号降順)
     , totalRevisions      :: !Int
       -- ^ サーバ側の総リビジョン件数 (フィルタ適用後)
+    , nextCursor          :: !(Maybe ListCursor)
+      -- ^ 履歴一覧ページネーションの次ページ用不透明カーソル (最終ページは 'Nothing')
     , namedOnly           :: !Bool
       -- ^ 名前付きスナップショットのみへ絞り込み中か (M68 Phase 1)
     , revSearchInput      :: !Text
@@ -1767,6 +1770,7 @@ emptyRevisionHistoryState = RevisionHistoryState
     , isLoadingMore       = False
     , revisions           = []
     , totalRevisions      = 0
+    , nextCursor          = Nothing
     , namedOnly           = False
     , revSearchInput      = ""
     , appliedSearchQuery  = ""
@@ -2791,8 +2795,8 @@ data WorkspaceState = WorkspaceState
       -- ^ 取得済みの文書サマリ一覧
     , totalDocuments               :: !Int
       -- ^ サーバ側の総一致文書件数
-    , serverListOffset             :: !Int
-      -- ^ サーバ一覧ページネーションの現在取得済みオフセット (重複・削除ずれによる無限取得防止用)
+    , documentsNextCursor          :: !(Maybe ListCursor)
+      -- ^ サーバ文書一覧ページネーションの次ページ用不透明カーソル (最終ページ・オフライン時は 'Nothing')
     , listRequestSeq               :: !(ReqSeq DocsListTag)
       -- ^ 文書一覧取得リクエストの世代番号 (古い非同期応答の破棄に使用)
     , listSearchDebounceSeq        :: !(ReqSeq ListSearchDebounceTag)
@@ -3021,7 +3025,7 @@ freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache = Workspa
     , duplicatingDocId             = Nothing
     , documentSummaries            = []
     , totalDocuments               = 0
-    , serverListOffset             = 0
+    , documentsNextCursor          = Nothing
     , listRequestSeq               = initialReqSeq
     , listSearchDebounceSeq        = initialReqSeq
     , isLoadingDocuments           = False
@@ -3316,13 +3320,15 @@ resetTemplateModalState tm = emptyTemplateModalState
     { tplRequestSeq = nextReqSeq tm.tplRequestSeq
     }
 
--- | 取得完了済みバックリンク一覧ペイロード (M79 RF-CLH-04)。
+-- | 取得完了済みバックリンク一覧ペイロード (M79 RF-CLH-04 / M80 RF-API-06)。
 data BacklinksData = BacklinksData
-    { items     :: ![BacklinkItem]
+    { items         :: ![BacklinkItem]
       -- ^ 取得またはオフラインキャッシュ算出したバックリンク一覧
-    , total     :: !Int
-      -- ^ バックリンク総件数
-    , fromCache :: !Bool
+    , returnedCount :: !Int
+      -- ^ 返却されたバックリンク件数 (@length items@)
+    , truncated     :: !Bool
+      -- ^ 上限件数超過によりバックリンク一覧が切り詰められているか
+    , fromCache     :: !Bool
       -- ^ オフラインキャッシュからローカル算出した結果か
     } deriving (Eq)
 

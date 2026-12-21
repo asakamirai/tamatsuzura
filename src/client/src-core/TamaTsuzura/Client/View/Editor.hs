@@ -1151,8 +1151,16 @@ viewMetadataPanel msgs state ws readOnly =
             blLoading :: Bool
             blLoading = isAsyncLoading bl.backlinksData
 
-            blTotal :: Int
-            blTotal = maybe 0 (.total) mData
+            blReturnedCount :: Int
+            blReturnedCount = maybe 0 (.returnedCount) mData
+
+            blTruncated :: Bool
+            blTruncated = maybe False (.truncated) mData
+
+            blCountLabel :: Text
+            blCountLabel =
+                Txt.pack (show blReturnedCount)
+                    <> if blTruncated then "+" else ""
 
             blFromCache :: Bool
             blFromCache = maybe False (.fromCache) mData
@@ -1160,35 +1168,40 @@ viewMetadataPanel msgs state ws readOnly =
             blItems :: [BacklinkItem]
             blItems = maybe [] (.items) mData
         in  H.div_ [ HP.class_ "tt-field tt-field-wide tt-backlinks-section" ]
-                [ H.div_ [ HP.class_ "tt-backlinks-head" ]
-                    [ H.div_ [ HP.class_ "tt-backlinks-head-meta" ]
-                        ( [ H.span_ [ HP.class_ "tt-field-label tt-backlinks-title" ]
-                                [ text (ms toolsUi.backlinksSectionTitle) ]
-                          , H.span_ [ HP.class_ "tt-backlinks-count" ]
-                                [ text (ms (Txt.pack (show blTotal))) ]
-                          ]
-                            <> [ H.span_ [ HP.class_ "tt-backlinks-badge" ]
-                                    [ text (ms toolsUi.backlinksOfflineBadge) ]
-                               | blFromCache
-                               ]
-                        )
-                    , H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-backlinks-refresh-btn"
-                          , HE.onClick (DocumentsAct RefreshDocumentBacklinks)
-                          ] <> disabledAttr blLoading
-                        )
-                        [ text (ms toolsUi.backlinksRefreshLabel) ]
-                    ]
-                , if blLoading
-                    then H.p_ [ HP.class_ "tt-backlinks-status" ]
-                        [ text (ms toolsUi.backlinksLoading) ]
-                    else if null blItems
-                        then H.p_ [ HP.class_ "tt-backlinks-empty" ]
-                            [ text (ms toolsUi.backlinksEmpty) ]
-                        else H.ul_ [ HP.class_ "tt-backlinks-list" ]
-                            (map (viewBacklinkItem m) blItems)
-                ]
+                ( [ H.div_ [ HP.class_ "tt-backlinks-head" ]
+                        [ H.div_ [ HP.class_ "tt-backlinks-head-meta" ]
+                            ( [ H.span_ [ HP.class_ "tt-field-label tt-backlinks-title" ]
+                                    [ text (ms toolsUi.backlinksSectionTitle) ]
+                              , H.span_ [ HP.class_ "tt-backlinks-count" ]
+                                    [ text (ms blCountLabel) ]
+                              ]
+                                <> [ H.span_ [ HP.class_ "tt-backlinks-badge" ]
+                                        [ text (ms toolsUi.backlinksOfflineBadge) ]
+                                   | blFromCache
+                                   ]
+                            )
+                        , H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-btn tt-btn-ghost tt-btn-xs tt-backlinks-refresh-btn"
+                              , HE.onClick (DocumentsAct RefreshDocumentBacklinks)
+                              ] <> disabledAttr blLoading
+                            )
+                            [ text (ms toolsUi.backlinksRefreshLabel) ]
+                        ]
+                  , if blLoading
+                        then H.p_ [ HP.class_ "tt-backlinks-status" ]
+                            [ text (ms toolsUi.backlinksLoading) ]
+                        else if null blItems
+                            then H.p_ [ HP.class_ "tt-backlinks-empty" ]
+                                [ text (ms toolsUi.backlinksEmpty) ]
+                            else H.ul_ [ HP.class_ "tt-backlinks-list" ]
+                                (map (viewBacklinkItem m) blItems)
+                  ]
+                    <> [ H.p_ [ HP.class_ "tt-backlinks-truncated" ]
+                            [ text (ms toolsUi.backlinksTruncatedNote) ]
+                       | blTruncated && not blLoading
+                       ]
+                )
 
     viewBacklinkItem :: UiMessages -> BacklinkItem -> View () () ClientState ClientAction
     viewBacklinkItem m item =

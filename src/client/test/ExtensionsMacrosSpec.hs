@@ -450,7 +450,7 @@ spec = do
             let handler :: HttpRequest -> IO (Either Text HttpResponse)
                 handler req
                     | req.method == MethodGet && req.url == "/api/documents/doc-ext-g1/revisions" =
-                        pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt))))
+                        pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt Nothing))))
                     | req.method == MethodGet && req.url == "/api/documents?status=trashed" =
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [] 0))))
                     | otherwise =

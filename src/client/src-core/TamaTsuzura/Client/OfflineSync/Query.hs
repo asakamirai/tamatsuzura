@@ -49,10 +49,11 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth                  (UserId)
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
-    , BacklinksResponse(..)
+    , BacklinksResponse
     , ExtractedDocLink(..)
     , extractDocumentLinksWithSnippets
     , maxBacklinksPerQuery
+    , mkBacklinksResponse
     , normalizeDocLinkTitle
     )
 import           TamaTsuzura.Common.Document
@@ -69,7 +70,6 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     , toDocumentSummary
     )
-import           TamaTsuzura.Common.Quantity              (nonNegativeLength)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo
@@ -214,12 +214,11 @@ computeOfflineBacklinks targetDocId targetTitle docs =
         matched :: [BacklinkItem]
         matched = mapMaybe (matchDoc normTargetTitle) docs
 
-        ordered :: [BacklinkItem]
-        ordered = take maxBacklinksPerQuery (sortOn (\ it -> (Down it.updatedAt, it.id)) matched)
-    in  BacklinksResponse
-            { backlinks = ordered
-            , total     = nonNegativeLength ordered
-            }
+        sorted :: [BacklinkItem]
+        sorted = sortOn (\ it -> (Down it.updatedAt, it.id)) matched
+
+        (taken, overflow) = splitAt maxBacklinksPerQuery sorted
+    in  mkBacklinksResponse taken (not (null overflow))
   where
     matchDoc :: Text -> Document -> Maybe BacklinkItem
     matchDoc normTitle doc

@@ -14,6 +14,7 @@ module TamaTsuzura.Common.DocLink
     , ParsedWikiLink(..)
     , BacklinkItem(..)
     , BacklinksResponse(..)
+    , mkBacklinksResponse
       -- * 上限定数
     , maxBacklinksPerQuery
     , maxExtractedLinksPerDocument
@@ -63,7 +64,11 @@ import           TamaTsuzura.Common.Markdown.Syntax
     , parseOpeningFence
     , stripUpTo3Spaces
     )
-import           TamaTsuzura.Common.Quantity             (NonNegativeInt)
+import           TamaTsuzura.Common.Quantity
+    ( NonNegativeInt
+    , nonNegativeIntValue
+    , nonNegativeLength
+    )
 import           TamaTsuzura.Common.Search               (normalizeSearchText)
 
 -- | 文書本文から抽出された他文書へのリンク参照先。
@@ -119,30 +124,51 @@ instance FromJSON BacklinkItem where
             <*> obj .:  "updated_at"
             <*> obj .:! "snippet" .!= ""
 
--- | @GET /api/documents/{id}/backlinks@ のレスポンス本体。
+-- | @GET /api/documents/{id}/backlinks@ のレスポンス本体 (M80 RF-API-06)。
+-- 全体件数 (@total@) と誤認されやすい旧フィールドを廃止し、実返却件数 (@returned_count@) と
+-- 上限 ('maxBacklinksPerQuery') 超過による切り詰め有無 (@truncated@) を明示する。
 data BacklinksResponse = BacklinksResponse
-    { backlinks :: ![BacklinkItem]
-      -- ^ 更新日時降順のバックリンク一覧
-    , total     :: !NonNegativeInt
-      -- ^ 返却件数 (上限 'maxBacklinksPerQuery')
+    { backlinks     :: ![BacklinkItem]
+      -- ^ 更新日時降順のバックリンク一覧 (最大 'maxBacklinksPerQuery' 件)
+    , returnedCount :: !NonNegativeInt
+      -- ^ このレスポンスに含まれる実返却件数 (@length backlinks@、0 以上)
+    , truncated     :: !Bool
+      -- ^ 上限 'maxBacklinksPerQuery' 件を超えるバックリンクが存在し切り詰められたか
     } deriving (Eq, Show)
+
+-- | バックリンク一覧と切り詰めフラグから整合した 'BacklinksResponse' を構築する。
+mkBacklinksResponse :: [BacklinkItem] -> Bool -> BacklinksResponse
+mkBacklinksResponse items isTruncated = BacklinksResponse
+    { backlinks     = items
+    , returnedCount = nonNegativeLength items
+    , truncated     = isTruncated
+    }
 
 instance ToJSON BacklinksResponse where
     toJSON res = Aeson.object
-        [ "backlinks" .= res.backlinks
-        , "total"     .= res.total
+        [ "backlinks"      .= res.backlinks
+        , "returned_count" .= res.returnedCount
+        , "truncated"      .= res.truncated
         ]
 
     toEncoding res = Aeson.pairs
-        (  "backlinks" .= res.backlinks
-        <> "total"     .= res.total
+        (  "backlinks"      .= res.backlinks
+        <> "returned_count" .= res.returnedCount
+        <> "truncated"      .= res.truncated
         )
 
 instance FromJSON BacklinksResponse where
-    parseJSON = Aeson.withObject "BacklinksResponse" $ \ obj ->
-        BacklinksResponse
-            <$> obj .: "backlinks"
-            <*> obj .: "total"
+    parseJSON = Aeson.withObject "BacklinksResponse" $ \ obj -> do
+        items <- obj .: "backlinks"
+        cnt   <- obj .: "returned_count"
+        trunc <- obj .: "truncated"
+        if nonNegativeIntValue cnt /= length items
+            then fail "returned_count does not match backlinks length"
+            else pure BacklinksResponse
+                { backlinks     = items
+                , returnedCount = cnt
+                , truncated     = trunc
+                }
 
 -- | 1 回のバックリンク照会で返却する最大件数。
 maxBacklinksPerQuery :: Int

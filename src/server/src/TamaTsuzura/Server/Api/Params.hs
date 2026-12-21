@@ -68,6 +68,7 @@ import           Data.ByteString                  (ByteString)
 import qualified Data.ByteString.Char8            as BS8
 import qualified Data.Char                        as Char
 import           Data.Kind                        (Type)
+import           Data.Maybe                       (isJust)
 import           Data.Proxy                       (Proxy(..))
 import           Data.Set                         (Set)
 import           Data.Text                        (Text)
@@ -91,6 +92,7 @@ import           TamaTsuzura.Common.Api
     , DocumentSortOrder
     , DocumentStatusFilter
     , FolderFilter(..)
+    , ListCursor
     , ListLimit
     , ListOffset
     , SearchQuery
@@ -103,6 +105,7 @@ import           TamaTsuzura.Common.Api
     , defaultListOffsetValue
     , defaultTagFilterMode
     , mkApiError
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -130,7 +133,9 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Share         (ShareToken, mkShareToken)
 import           TamaTsuzura.Common.Template      (TemplateId, mkTemplateId)
 import           TamaTsuzura.Common.Validation
-    ( maxDiffContextLines
+    ( QueryValidationError(..)
+    , ValidationError(..)
+    , maxDiffContextLines
     , maxListLimit
     , minDiffContextLines
     , minListLimit
@@ -257,6 +262,7 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
         , "sort"
         , "limit"
         , "offset"
+        , "cursor"
         ]
 
     parseQueryRecord qPairs = do
@@ -274,6 +280,7 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
         mSort       <- lookupUtf8QueryParam "sort" qPairs
         mLimit      <- lookupUtf8QueryParam "limit" qPairs
         mOffset     <- lookupUtf8QueryParam "offset" qPairs
+        mCursor     <- lookupUtf8QueryParam "cursor" qPairs
         parseDocumentListQuery RawDocumentListQuery
             { rawStatus            = mStatus
             , rawTag               = Nothing
@@ -290,24 +297,27 @@ instance ParseQueryRecord DocumentListQueryTag DocumentListQuery where
             , rawSort              = mSort
             , rawLimit             = mLimit
             , rawOffset            = mOffset
+            , rawCursor            = mCursor
             }
 
 -- | @GET /api/documents/{id}/revisions@ 用の 'QueryRecord' タグ。
 data RevisionListQueryTag
 
 instance ParseQueryRecord RevisionListQueryTag RevisionListQuery where
-    queryRecordParamNames _ = ["named_only", "q", "limit", "offset"]
+    queryRecordParamNames _ = ["named_only", "q", "limit", "offset", "cursor"]
 
     parseQueryRecord qPairs = do
         mNamedOnly <- lookupUtf8QueryParam "named_only" qPairs
         mSearch    <- lookupUtf8QueryParam "q" qPairs
         mLimit     <- lookupUtf8QueryParam "limit" qPairs
         mOffset    <- lookupUtf8QueryParam "offset" qPairs
+        mCursor    <- lookupUtf8QueryParam "cursor" qPairs
         parseRevisionListQuery RawRevisionListQuery
             { rawNamedOnly = mNamedOnly
             , rawSearch    = mSearch
             , rawLimit     = mLimit
             , rawOffset    = mOffset
+            , rawCursor    = mCursor
             }
 
 -- | @GET /api/documents/{id}/revisions/compare@ 用の 'QueryRecord' タグ。
@@ -387,6 +397,7 @@ data RawDocumentListQuery = RawDocumentListQuery
     , rawSort              :: !(Maybe Text)
     , rawLimit             :: !(Maybe Text)
     , rawOffset            :: !(Maybe Text)
+    , rawCursor            :: !(Maybe Text)
     } deriving (Eq, Show)
 
 -- | 全クエリパラメータ未指定を表す 'RawDocumentListQuery'。
@@ -407,6 +418,7 @@ emptyRawDocumentListQuery = RawDocumentListQuery
     , rawSort              = Nothing
     , rawLimit             = Nothing
     , rawOffset            = Nothing
+    , rawCursor            = Nothing
     }
 
 -- | 未検証クエリパラメータ群を検証済み 'DocumentListQuery' へ変換する。
@@ -429,6 +441,7 @@ parseDocumentListQuery raw = do
     sortOrder         <- parseSort raw.rawSort
     limit             <- parseLimit raw.rawLimit
     offset            <- parseOffset raw.rawOffset
+    mCursor           <- parseListCursorParam raw.rawCursor raw.rawOffset
     Right DocumentListQuery
         { status       = status
         , tagFilter    = tagFilter
@@ -439,6 +452,7 @@ parseDocumentListQuery raw = do
         , sort         = sortOrder
         , limit        = limit
         , offset       = offset
+        , cursor       = mCursor
         }
   where
     parseStatus :: Maybe Text -> Either ApiError DocumentStatusFilter
@@ -530,6 +544,7 @@ data RawRevisionListQuery = RawRevisionListQuery
     , rawSearch    :: !(Maybe Text)
     , rawLimit     :: !(Maybe Text)
     , rawOffset    :: !(Maybe Text)
+    , rawCursor    :: !(Maybe Text)
     } deriving (Eq, Show)
 
 -- | 全クエリパラメータ未指定を表す 'RawRevisionListQuery'。
@@ -539,6 +554,7 @@ emptyRawRevisionListQuery = RawRevisionListQuery
     , rawSearch    = Nothing
     , rawLimit     = Nothing
     , rawOffset    = Nothing
+    , rawCursor    = Nothing
     }
 
 -- | リビジョン履歴一覧取得の検証済みクエリ条件。
@@ -547,6 +563,7 @@ data RevisionListQuery = RevisionListQuery
     , search    :: !(Maybe SearchQuery)
     , limit     :: !ListLimit
     , offset    :: !ListOffset
+    , cursor    :: !(Maybe ListCursor)
     } deriving (Eq, Show)
 
 -- | パラメータ未指定時の既定リビジョン一覧クエリ条件。
@@ -556,6 +573,7 @@ defaultRevisionListQuery = RevisionListQuery
     , search    = Nothing
     , limit     = defaultListLimitValue
     , offset    = defaultListOffsetValue
+    , cursor    = Nothing
     }
 
 -- | 未検証リビジョン一覧クエリを検証済み 'RevisionListQuery' へ変換する。
@@ -565,11 +583,13 @@ parseRevisionListQuery raw = do
     mSearch       <- parseSearch raw.rawSearch
     limit         <- parseListLimitParam raw.rawLimit
     offset        <- parseListOffsetParam raw.rawOffset
+    mCursor       <- parseListCursorParam raw.rawCursor raw.rawOffset
     Right RevisionListQuery
         { namedOnly = namedOnlyFlag
         , search    = mSearch
         , limit     = limit
         , offset    = offset
+        , cursor    = mCursor
         }
   where
     parseBoolParam :: Text -> Maybe Text -> Either ApiError Bool
@@ -804,6 +824,13 @@ parseListOffsetParam (Just s) = do
     offsetRangeMessage :: Text -> Text
     offsetRangeMessage rawVal =
         "List offset must be a non-negative integer within supported range, got " <> rawVal
+
+parseListCursorParam :: Maybe Text -> Maybe Text -> Either ApiError (Maybe ListCursor)
+parseListCursorParam mRawCursor mRawOffset
+    | isJust mRawCursor && isJust mRawOffset =
+        Left (validationErrorToApiError (QueryValError CursorAndOffsetConflict))
+    | otherwise =
+        traverse (first validationErrorToApiError . mkListCursor) mRawCursor
 
 parseBoundedInteger ::
        Text

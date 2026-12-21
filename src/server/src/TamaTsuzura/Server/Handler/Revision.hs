@@ -78,7 +78,8 @@ handleListDocumentRevisions storageRunner docId sessionCtx query = do
             { namedOnly = query.namedOnly
             , search    = query.search
             }
-    runStorage storageRunner (\ handle -> Storage.listDocumentRevisionsFiltered handle ownerId docId flt query.limit query.offset)
+    runStorage storageRunner
+        (\ handle -> Storage.listDocumentRevisionsFilteredWithCursor handle ownerId docId flt query.limit query.offset query.cursor)
 
 -- | @GET /api/documents/:id/revisions/compare@ — 2 つのリビジョン間差分を比較する。
 handleCompareDocumentRevisions ::

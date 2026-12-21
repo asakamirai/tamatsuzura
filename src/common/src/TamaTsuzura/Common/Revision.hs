@@ -45,6 +45,7 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import           Data.Time.Clock               (UTCTime)
 import           GHC.Records                   (HasField(..))
+import           TamaTsuzura.Common.Api.Query  (ListCursor)
 import           TamaTsuzura.Common.Diff       (UnifiedDiff)
 import           TamaTsuzura.Common.Document
     ( DocumentBody
@@ -413,10 +414,12 @@ toRevisionSummary detail = detail.summary
 
 -- | リビジョン履歴一覧 API (@GET /api/documents/{id}/revisions@) のレスポンス DTO。
 data RevisionListResponse = RevisionListResponse
-    { revisions :: ![RevisionSummary]
+    { revisions  :: ![RevisionSummary]
       -- ^ リビジョン番号降順 (新しい順) のサマリ一覧
-    , total     :: !NonNegativeInt
-      -- ^ @limit@ / @offset@ 適用前の総リビジョン件数 (0 以上)
+    , total      :: !NonNegativeInt
+      -- ^ @limit@ / @offset@ / @cursor@ 適用前の総リビジョン件数 (0 以上)
+    , nextCursor :: !(Maybe ListCursor)
+      -- ^ 次ページが存在する場合の不透明キーセットカーソル (最終ページでは 'Nothing')
     } deriving (Eq, Show)
 
 instance ToText RevisionListResponse where
@@ -428,21 +431,23 @@ instance ToText RevisionListResponse where
             <> ")"
 
 instance ToJSON RevisionListResponse where
-    toJSON res = Aeson.object
+    toJSON res = Aeson.object $
         [ "revisions" Aeson..= res.revisions
         , "total"     Aeson..= res.total
-        ]
+        ] <> [ "next_cursor" Aeson..= cur | Just cur <- [res.nextCursor] ]
 
     toEncoding res = Aeson.pairs
         (  "revisions" Aeson..= res.revisions
         <> "total"     Aeson..= res.total
+        <> maybe mempty ("next_cursor" Aeson..=) res.nextCursor
         )
 
 instance FromJSON RevisionListResponse where
     parseJSON = Aeson.withObject "RevisionListResponse" $ \ obj ->
         RevisionListResponse
-            <$> obj Aeson..: "revisions"
-            <*> obj Aeson..: "total"
+            <$> obj Aeson..:  "revisions"
+            <*> obj Aeson..:  "total"
+            <*> obj Aeson..:? "next_cursor"
 
 -- | 任意 2 リビジョン比較 API (@GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}@) のレスポンス DTO。
 -- 比較元・比較先の各メタデータサマリと、比較元本文から比較先本文への unified diff を返す。

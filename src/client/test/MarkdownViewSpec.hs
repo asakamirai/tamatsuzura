@@ -201,6 +201,7 @@ import           TamaTsuzura.Client.I18n
     , formatValidationError
     , jaMessages
     )
+import           TamaTsuzura.Client.I18n.En           (enMessages)
 import           TamaTsuzura.Client.OfflineSync
     ( CachedDocument(..)
     , CachedDocumentSummary(..)
@@ -220,6 +221,7 @@ import           TamaTsuzura.Client.OfflineSync
     , ThemeMode(..)
     , UiLocale(..)
     , UserExtensionPrefs(..)
+    , computeOfflineBacklinks
     , decodeDisplaySettingsJson
     , decodeUserExtensionPrefsJson
     , defaultDisplaySettings
@@ -301,9 +303,15 @@ import           TamaTsuzura.Common.Api
     , DocumentStatusFilter(..)
     , healthOk
     , mkDocumentListResponse
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Auth              (AuthSessionResponse(..), UserId, UserProfile(..))
-import           TamaTsuzura.Common.DocLink           (BacklinkItem(..), BacklinksResponse(..))
+import           TamaTsuzura.Common.DocLink
+    ( BacklinkItem(..)
+    , BacklinksResponse(..)
+    , maxBacklinksPerQuery
+    , mkBacklinksResponse
+    )
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -326,6 +334,7 @@ import           TamaTsuzura.Common.Merge             (ConflictBlock(..), Confli
 import           TamaTsuzura.Common.Quantity
     ( clampNonNegativeInt
     , nextConflictIndex
+    , nonNegativeIntValue
     , zeroConflictIndex
     , zeroNonNegativeInt
     )
@@ -1553,12 +1562,14 @@ spec = do
                                 { documents     = [toDocumentSummary trashedDoc1]
                                 , total         = clampNonNegativeInt 1
                                 , searchMatches = Map.empty
+                                , nextCursor    = Nothing
                                 }
                         (MethodGet, u) | u == "/api/documents" || Txt.isPrefixOf "/api/documents?" u ->
                             pure $ Right $ mkHttpResponse 200 $ LazyBS.toStrict $ Aeson.encode DocumentListResponse
                                 { documents     = [toDocumentSummary doc1, toDocumentSummary doc2]
                                 , total         = clampNonNegativeInt 2
                                 , searchMatches = Map.empty
+                                , nextCursor    = Nothing
                                 }
                         (MethodGet, u) | Txt.isInfixOf "/api/documents/doc-bulk-1" u ->
                             pure (Right (mkHttpResponse 200 (LazyBS.toStrict (Aeson.encode doc1))))
@@ -2288,17 +2299,25 @@ spec = do
             confirmSoftDeleteMaybe sConfirm `shouldBe` Just docId
             wsField (.mutatingDocumentId) sConfirm `shouldBe` Just Nothing
 
-            -- Pagination drift: duplicate page advances serverListOffset and soft-delete decrements it
+            -- Cursor pagination: soft-delete keeps documentsNextCursor intact, duplicate page deduplicates and clears nextCursor
+            curM19 <- expectRight (mkListCursor "cur_m19_1")
             let sPage1 :: ClientState
-                sPage1 = applyDocumentsResult jaMessages (mkReqSeq 0) (Right (mkDocumentListResponse [toDocumentSummary doc] 2)) authState0
-            wsField (.serverListOffset) sPage1 `shouldBe` Just 1
+                sPage1 = applyDocumentsResult jaMessages (mkReqSeq 0)
+                    (Right DocumentListResponse
+                        { documents     = [toDocumentSummary doc]
+                        , total         = clampNonNegativeInt 2
+                        , searchMatches = Map.empty
+                        , nextCursor    = Just curM19
+                        })
+                    authState0
+            wsField (.documentsNextCursor) sPage1 `shouldBe` Just (Just curM19)
             let sAfterDel :: ClientState
                 sAfterDel = applyDocumentSoftDeleted jaMessages doc.id (Right (withDocDeletedAt (Just sampleUtcTime) doc)) sPage1
-            wsField (.serverListOffset) sAfterDel `shouldBe` Just 0
+            wsField (.documentsNextCursor) sAfterDel `shouldBe` Just (Just curM19)
             let sPage2 :: ClientState
-                sPage2 = applyMoreDocumentsResult jaMessages (mkReqSeq 0) 1 (Right (mkDocumentListResponse [toDocumentSummary doc] 2)) sPage1
+                sPage2 = applyMoreDocumentsResult jaMessages (mkReqSeq 0) (Right (mkDocumentListResponse [toDocumentSummary doc] 2)) sPage1
             wsPage2 <- expectWorkspace sPage2
-            wsPage2.serverListOffset `shouldBe` 2
+            wsPage2.documentsNextCursor `shouldBe` Nothing
             length wsPage2.documentSummaries `shouldBe` 1
 
             -- Cancellable bulk trash mutation cleans up already-processed items on partial completion + cancel
@@ -3891,20 +3910,17 @@ spec = do
             docSourceRaw <- mkSampleDocument "doc-m67-source" "第一章"
             let docSource :: Document
                 docSource = withDocBody (DocumentBody ("詳しくは[[世界観設定]]と[IDリンク](/documents/" <> toText docTarget.id <> ")および[[未作成メモ]]を参照。")) docSourceRaw
-                sampleBacklinkResp :: BacklinksResponse
-                sampleBacklinkResp = BacklinksResponse
-                    { backlinks =
-                        [ BacklinkItem
-                            { id        = docSource.id
-                            , title     = docSource.title
-                            , folder    = docSource.folder
-                            , format    = docSource.format
-                            , updatedAt = docSource.updatedAt
-                            , snippet   = "詳しくは[[世界観設定]]を参照。"
-                            }
-                        ]
-                    , total = clampNonNegativeInt 1
+                sampleBacklinkItem :: BacklinkItem
+                sampleBacklinkItem = BacklinkItem
+                    { id        = docSource.id
+                    , title     = docSource.title
+                    , folder    = docSource.folder
+                    , format    = docSource.format
+                    , updatedAt = docSource.updatedAt
+                    , snippet   = "詳しくは[[世界観設定]]を参照。"
                     }
+                sampleBacklinkResp :: BacklinksResponse
+                sampleBacklinkResp = mkBacklinksResponse [sampleBacklinkItem] False
             (env, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
                 (\ req ->
                     if "/backlinks" `Txt.isSuffixOf` req.url
@@ -3952,7 +3968,8 @@ spec = do
             -- 4. Opening metadata panel fetches online backlinks via GET /api/documents/{id}/backlinks
             (stMetaOpen, _) <- runActionQueue env [DocumentsAct ToggleMetadataPanel] stOpenedTarget
             wsMetaOpen <- expectWorkspace stMetaOpen
-            fmap (.total) (asyncReadyMaybe wsMetaOpen.backlinksState.backlinksData) `shouldBe` Just 1
+            fmap (.returnedCount) (asyncReadyMaybe wsMetaOpen.backlinksState.backlinksData) `shouldBe` Just 1
+            fmap (.truncated) (asyncReadyMaybe wsMetaOpen.backlinksState.backlinksData) `shouldBe` Just False
             fmap (.fromCache) (asyncReadyMaybe wsMetaOpen.backlinksState.backlinksData) `shouldBe` Just False
             fmap (map (.id) . (.items)) (asyncReadyMaybe wsMetaOpen.backlinksState.backlinksData) `shouldBe` Just [docSource.id]
             reqs <- readIORef reqRef
@@ -3961,6 +3978,8 @@ spec = do
                 metaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stMetaOpen (viewClient jaMessages stMetaOpen)))
             metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-section"
             metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-head-meta"
+            metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-count\">1<"
+            metaHtml `shouldNotSatisfy` Txt.isInfixOf "tt-backlinks-truncated"
             metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-item-btn"
             metaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-item-snippet"
             metaHtml `shouldSatisfy` Txt.isInfixOf "第一章"
@@ -4002,12 +4021,55 @@ spec = do
             (stOfflineMeta, _) <- runActionQueue env [DocumentsAct ToggleMetadataPanel] stOffline
             wsOfflineMeta <- expectWorkspace stOfflineMeta
             fmap (.fromCache) (asyncReadyMaybe wsOfflineMeta.backlinksState.backlinksData) `shouldBe` Just True
-            fmap (.total) (asyncReadyMaybe wsOfflineMeta.backlinksState.backlinksData) `shouldBe` Just 1
+            fmap (.returnedCount) (asyncReadyMaybe wsOfflineMeta.backlinksState.backlinksData) `shouldBe` Just 1
+            fmap (.truncated) (asyncReadyMaybe wsOfflineMeta.backlinksState.backlinksData) `shouldBe` Just False
             fmap (map (.id) . (.items)) (asyncReadyMaybe wsOfflineMeta.backlinksState.backlinksData) `shouldBe` Just [docSource.id]
 
             -- 6. buildGetDocumentBacklinksRequest builds expected URL path
             (buildGetDocumentBacklinksRequest defaultApiBaseUrl docTarget.id).url
                 `shouldBe` ("/api/documents/" <> toText docTarget.id <> "/backlinks")
+
+            -- 7. Truncated backlinks UI renders "200+" count badge and truncation hint in JA & EN;
+            --    computeOfflineBacklinks sets truncated = True iff more than maxBacklinksPerQuery docs match
+            let stTruncatedBl :: ClientState
+                stTruncatedBl = withWs (\ ws -> ws
+                    { inspectorTab   = Just InspectorOrganize
+                    , backlinksState = ws.backlinksState
+                        { backlinksDocId = Just docTarget.id
+                        , backlinksData  = AsyncReady BacklinksData
+                            { items         = [sampleBacklinkItem]
+                            , returnedCount = maxBacklinksPerQuery
+                            , truncated     = True
+                            , fromCache     = False
+                            }
+                        }
+                    }) stOpenedTarget
+                truncJaHtml :: Text
+                truncJaHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTruncatedBl (viewClient jaMessages stTruncatedBl)))
+                truncEnHtml :: Text
+                truncEnHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stTruncatedBl (viewClient enMessages stTruncatedBl)))
+            truncJaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-count\">200+<"
+            truncJaHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-truncated"
+            truncJaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.backlinksTruncatedNote
+            truncEnHtml `shouldSatisfy` Txt.isInfixOf "tt-backlinks-count\">200+<"
+            truncEnHtml `shouldSatisfy` Txt.isInfixOf enMessages.editorToolsUi.backlinksTruncatedNote
+
+            manyLinkingDocs <- traverse
+                (\ idx ->
+                    withDocBody (DocumentBody "[[世界観設定]]")
+                        <$> mkSampleDocument ("doc-bl-src-" <> Txt.pack (show idx)) ("参照元" <> Txt.pack (show idx))
+                )
+                [1 .. maxBacklinksPerQuery + 1]
+            let exactBlRes :: BacklinksResponse
+                exactBlRes = computeOfflineBacklinks docTarget.id docTarget.title (take maxBacklinksPerQuery manyLinkingDocs)
+                overflowBlRes :: BacklinksResponse
+                overflowBlRes = computeOfflineBacklinks docTarget.id docTarget.title manyLinkingDocs
+            length exactBlRes.backlinks `shouldBe` maxBacklinksPerQuery
+            nonNegativeIntValue exactBlRes.returnedCount `shouldBe` maxBacklinksPerQuery
+            exactBlRes.truncated `shouldBe` False
+            length overflowBlRes.backlinks `shouldBe` maxBacklinksPerQuery
+            nonNegativeIntValue overflowBlRes.returnedCount `shouldBe` maxBacklinksPerQuery
+            overflowBlRes.truncated `shouldBe` True
 
     describe "M75 Phase 3: View hot-path memoization, Keyed VDOM, SWR guard, and fallback JSON parity" $ do
         it "RF-WEB-04 / RF-UI-05: defaultDisplaySettingsFallbackJson separates synced (12) and device (13) sections and roundtrips defaultDisplaySettings" $ do
@@ -4626,7 +4688,7 @@ spec = do
                     { inspectorTab   = Just InspectorOrganize
                     , backlinksState = ws.backlinksState
                         { backlinksDocId = Just docMd.id
-                        , backlinksData  = AsyncReady BacklinksData { items = [], total = 0, fromCache = False }
+                        , backlinksData  = AsyncReady BacklinksData { items = [], returnedCount = 0, truncated = False, fromCache = False }
                         , backlinksSeq   = mkReqSeq 5
                         }
                     }) stDocBase

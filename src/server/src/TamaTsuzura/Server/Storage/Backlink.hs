@@ -16,8 +16,9 @@ import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
 import           TamaTsuzura.Common.Auth          (UserId)
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
-    , BacklinksResponse(..)
+    , BacklinksResponse
     , maxBacklinksPerQuery
+    , mkBacklinksResponse
     , normalizeDocLinkTitle
     )
 import           TamaTsuzura.Common.Document
@@ -27,7 +28,6 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , parseDocumentFormat
     )
-import           TamaTsuzura.Common.Quantity      (nonNegativeLength)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error (StorageError(..), mapValidationToCorrupted)
 import           TamaTsuzura.Server.Storage.Time  (unixMicrosToUtcTime)
@@ -57,6 +57,7 @@ instance FromRow BacklinkDbRow where
 -- | 指定ユーザーが所有する対象文書へリンクしている稼働中他文書（バックリンク）一覧を取得する。
 -- 対象文書が存在しないか他ユーザー所有の場合は 'DocumentNotFound' を返す。
 -- ゴミ箱内の参照元文書および自己参照は除外し、更新日時降順・最大 'maxBacklinksPerQuery' 件を返す。
+-- @maxBacklinksPerQuery + 1@ 件を先読みして上限超過時の切り詰め有無 (@truncated@) を正確に判定する。
 listDocumentBacklinks ::
        StorageHandle
     -> UserId
@@ -74,6 +75,9 @@ listDocumentBacklinks handle ownerId targetDocId =
             Just (Only rawTargetTitle) -> do
                 let normTitle :: Text
                     normTitle = normalizeDocLinkTitle rawTargetTitle
+
+                    fetchLimit :: Int
+                    fetchLimit = maxBacklinksPerQuery + 1
                 rows <-
                     if Txt.null normTitle
                         then txQuery
@@ -92,7 +96,7 @@ listDocumentBacklinks handle ownerId targetDocId =
                             , toText ownerId
                             , toText targetDocId
                             , toText targetDocId
-                            , maxBacklinksPerQuery
+                            , fetchLimit
                             )
                             :: StorageTx 'ReadOnly [BacklinkDbRow]
                         else txQuery
@@ -112,14 +116,16 @@ listDocumentBacklinks handle ownerId targetDocId =
                             , toText targetDocId
                             , toText targetDocId
                             , normTitle
-                            , maxBacklinksPerQuery
+                            , fetchLimit
                             )
                             :: StorageTx 'ReadOnly [BacklinkDbRow]
-                items <- txLiftEither (traverse decodeBacklinkRow rows)
-                pure BacklinksResponse
-                    { backlinks = items
-                    , total     = nonNegativeLength items
-                    }
+                let isTruncated :: Bool
+                    isTruncated = length rows > maxBacklinksPerQuery
+
+                    takenRows :: [BacklinkDbRow]
+                    takenRows = take maxBacklinksPerQuery rows
+                items <- txLiftEither (traverse decodeBacklinkRow takenRows)
+                pure (mkBacklinksResponse items isTruncated)
   where
     decodeBacklinkRow :: BacklinkDbRow -> Either StorageError BacklinkItem
     decodeBacklinkRow row = do

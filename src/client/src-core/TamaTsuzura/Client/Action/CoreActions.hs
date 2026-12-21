@@ -342,9 +342,9 @@ data DocumentsAction
     = DocumentsLoaded !SessionSeq !(ReqSeq DocsListTag) !(Either ApiClientError DocumentListResponse)
       -- ^ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
     | LoadMoreDocuments
-      -- ^ 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
-    | MoreDocumentsLoaded !SessionSeq !(ReqSeq DocsListTag) !Int !(Either ApiClientError DocumentListResponse)
-      -- ^ 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 要求オフセット, 結果)
+      -- ^ 文書一覧・ゴミ箱の次ページを不透明カーソル ('documentsNextCursor') で追加読み込みする
+    | MoreDocumentsLoaded !SessionSeq !(ReqSeq DocsListTag) !(Either ApiClientError DocumentListResponse)
+      -- ^ 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
     | SelectSortOrder !DocumentSortOrder
       -- ^ 文書一覧のソート順を切り替える
     | TagsLoaded !SessionSeq !DocumentStatusFilter !(Either ApiClientError TagListResponse)

@@ -275,6 +275,7 @@ import           TamaTsuzura.Common.Api
     , emptyTagListResponse
     , healthOk
     , mkDocumentListResponse
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Auth              (AuthSessionResponse(..), UserId, UserProfile(..))
 import           TamaTsuzura.Common.Diff              (emptyUnifiedDiff)
@@ -2397,13 +2398,14 @@ spec = do
                 isNonDocLinkSyncCmd _                          = True
             filter isNonDocLinkSyncCmd metaCmds `shouldBe` []
 
-            -- 6. Remote soft-delete removes doc from active list, decrements totalDocuments and serverListOffset, and syncs readOnly editor
+            -- 6. Remote soft-delete removes doc from active list, decrements totalDocuments, preserves documentsNextCursor, and syncs readOnly editor
+            curKeep <- expectRight (mkListCursor "cur_remote_del_keep")
             let sActiveList :: ClientState
                 sActiveList = withWs
                     (\ ws -> ws
-                        { documentSummaries = [toDocumentSummary docA, toDocumentSummary docB]
-                        , totalDocuments    = 2
-                        , serverListOffset  = 2
+                        { documentSummaries   = [toDocumentSummary docA, toDocumentSummary docB]
+                        , totalDocuments      = 2
+                        , documentsNextCursor = Just curKeep
                         }
                     )
                     sCleanA
@@ -2413,7 +2415,7 @@ spec = do
             wsTrashedRefreshed <- expectWorkspace sTrashedRefreshed
             map (.id) wsTrashedRefreshed.documentSummaries `shouldBe` [docB.id]
             wsTrashedRefreshed.totalDocuments `shouldBe` 1
-            wsTrashedRefreshed.serverListOffset `shouldBe` 1
+            wsTrashedRefreshed.documentsNextCursor `shouldBe` Just curKeep
             fmap (.deletedAt) (selectedDocumentMaybe sTrashedRefreshed) `shouldBe` Just (Just sampleLaterUtcTime)
             cmdsTrash <- readIORef cmdRef
             let isReadOnlySync :: EditorCommand -> Bool
@@ -4570,7 +4572,7 @@ spec = do
                             let docs = if Txt.isInfixOf "status=all" req.url
                                     then [toDocumentSummary docActive, toDocumentSummary docTrashed]
                                     else [toDocumentSummary docActive]
-                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docs (clampNonNegativeInt (length docs)) Map.empty))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (DocumentListResponse docs (clampNonNegativeInt (length docs)) Map.empty Nothing))))
                     else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-active" req.url
                         then pure (Right (mkHttpResponse 200 (encodeStrict docActive)))
                     else if req.method == MethodGet && Txt.isSuffixOf "/api/documents/doc-bk-trashed" req.url
@@ -4578,9 +4580,9 @@ spec = do
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions/1" req.url
                         then pure (Right (mkHttpResponse 200 (encodeStrict revDet1)))
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-active/revisions" req.url
-                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [revSum1] (clampNonNegativeInt 1)))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [revSum1] (clampNonNegativeInt 1) Nothing))))
                     else if req.method == MethodGet && Txt.isInfixOf "/doc-bk-trashed/revisions" req.url
-                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt))))
+                        then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] zeroNonNegativeInt Nothing))))
                     else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
                 )
                 (pure (Right []))

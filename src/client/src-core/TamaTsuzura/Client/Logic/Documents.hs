@@ -147,7 +147,6 @@ import           TamaTsuzura.Client.State.Helpers
     )
 import           TamaTsuzura.Common.Api
     ( DocumentListResponse(..)
-    , DocumentSortOrder(..)
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , TagCountEntry(..)
@@ -265,7 +264,7 @@ applyDocumentsResult msgs reqSeq result state = case state.session of
                             { documentSummaries      = mergedSummaries
                             , savedSearch            = ws.savedSearch { listSearchMatches = mergedMatches }
                             , totalDocuments         = nonNegativeIntValue res.total + length localPendingSummaries
-                            , serverListOffset       = length res.documents
+                            , documentsNextCursor    = res.nextCursor
                             , isLoadingDocuments     = False
                             , isLoadingMoreDocuments = False
                             , isServingOfflineCache  = False
@@ -306,7 +305,7 @@ applyDocumentsResult msgs reqSeq result state = case state.session of
                                 { documentSummaries      = cachedSummaries
                                 , savedSearch            = ws.savedSearch { listSearchMatches = cachedMatches }
                                 , totalDocuments         = length cachedSummaries
-                                , serverListOffset       = 0
+                                , documentsNextCursor    = Nothing
                                 , availableTags          = cachedTags
                                 , availableTagCounts     = cachedTagCounts
                                 , availableFolders       = if null ws.availableFolders then cachedFolderRes.folders else ws.availableFolders
@@ -327,15 +326,15 @@ applyDocumentsResult msgs reqSeq result state = case state.session of
     _ -> state
 
 -- | 文書一覧の次ページ追加取得応答 (@MoreDocumentsLoaded@) を純粋に反映する。
--- 重複 ID を除外しつつ既存一覧の末尾へ追記し、総件数を最新値へ更新する。
+-- 重複 ID を除外して追記したうえで現在のソート順（およびピン留め先頭優先）で再整列し、
+-- ページ送り途中のオンライン新規作成・更新・ピン切替による並び順崩れを防止する。
 applyMoreDocumentsResult ::
        UiMessages
     -> ReqSeq DocsListTag
-    -> Int
     -> Either ApiClientError DocumentListResponse
     -> ClientState
     -> ClientState
-applyMoreDocumentsResult msgs reqSeq sentOffset result state = case state.session of
+applyMoreDocumentsResult msgs reqSeq result state = case state.session of
     SessionWorkspace mode ws
         | reqSeq /= ws.listRequestSeq -> state
         | otherwise -> case result of
@@ -357,21 +356,19 @@ applyMoreDocumentsResult msgs reqSeq sentOffset result state = case state.sessio
                     localCount :: Int
                     localCount = length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)
 
-                    nextServerOffset :: Int
-                    nextServerOffset =
-                        if null res.documents
-                            then nonNegativeIntValue res.total
-                            else sentOffset + length res.documents
+                    mergedSummaries :: [DocumentSummary]
+                    mergedSummaries =
+                        sortDocumentSummaries ws.filterState.sortOrder (ws.documentSummaries <> appended)
                 in  ClientState
                         { device = dev
                             { networkStatus = NetworkOnline
                             , lastError     = nextError
                             }
                         , session = SessionWorkspace mode ws
-                            { documentSummaries      = sortDocumentSummaries ws.filterState.sortOrder (ws.documentSummaries <> appended)
+                            { documentSummaries      = mergedSummaries
                             , savedSearch            = ws.savedSearch { listSearchMatches = Map.union res.searchMatches ws.savedSearch.listSearchMatches }
                             , totalDocuments         = nonNegativeIntValue res.total + localCount
-                            , serverListOffset       = nextServerOffset
+                            , documentsNextCursor    = res.nextCursor
                             , isLoadingMoreDocuments = False
                             , isServingOfflineCache  = False
                             }
@@ -797,25 +794,6 @@ applyDocumentCreated _ (Right doc) state = case state.session of
                 if isNewDoc
                     then ws.totalDocuments + 1
                     else ws.totalDocuments
-
-            localCount :: Int
-            localCount = length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)
-
-            prevServerTotal :: Int
-            prevServerTotal = max 0 (ws.totalDocuments - localCount)
-
-            -- 未読ページが残っている状態で非 UpdatedDesc/CreatedDesc ソート時に新規作成すると、
-            -- 新規文書はサーバ側の未読ページ末尾側に位置し得るため serverListOffset を進めない
-            -- (進めると 1 件スキップして取りこぼす)。全件読込済みか先頭挿入ソート時のみ +1 する。
-            nextServerOffset :: Int
-            nextServerOffset =
-                if isNewDoc
-                    && not (isLocalDocumentId doc.id)
-                    && (ws.serverListOffset >= prevServerTotal
-                        || ws.filterState.sortOrder == SortUpdatedDesc
-                        || ws.filterState.sortOrder == SortCreatedDesc)
-                    then ws.serverListOffset + 1
-                    else ws.serverListOffset
         in  invalidateOutlineCache ClientState
                 { device = state.device
                     { editorSyncVersion = state.device.editorSyncVersion + 1
@@ -825,7 +803,6 @@ applyDocumentCreated _ (Right doc) state = case state.session of
                 , session = SessionWorkspace mode ws
                     { documentSummaries       = sortDocumentSummaries ws.filterState.sortOrder (summary : remaining)
                     , totalDocuments          = nextTotal
-                    , serverListOffset        = nextServerOffset
                     , isCreatingDocument      = False
                     , openingDocumentId       = Nothing
                     , autoOpeningDraftId      = Nothing
@@ -1113,12 +1090,6 @@ applyDocumentSoftDeleted msgs targetId result state = case state.session of
                     StatusActive -> max 0 (ws.totalDocuments - removedCount)
                     _            -> ws.totalDocuments
 
-                nextServerOffset :: Int
-                nextServerOffset = case ws.filterState.status of
-                    StatusActive | not (isLocalDocumentId targetId) ->
-                        max 0 (ws.serverListOffset - removedCount)
-                    _ -> ws.serverListOffset
-
                 wasSelected :: Bool
                 wasSelected = selectedDocId state == Just targetId
             in  ClientState
@@ -1127,7 +1098,6 @@ applyDocumentSoftDeleted msgs targetId result state = case state.session of
                         { mutatingDocumentId = Nothing
                         , documentSummaries  = nextSummaries
                         , totalDocuments     = nextTotal
-                        , serverListOffset   = nextServerOffset
                         , activeEditor       = if wasSelected then Nothing else ws.activeEditor
                         , storedDrafts       = Map.delete targetId ws.storedDrafts
                         , quickPalette       = ws.quickPalette { recentDocIds = removeMruItem targetId ws.quickPalette.recentDocIds }
@@ -1179,12 +1149,6 @@ applyDocumentRestored msgs targetId result state = case state.session of
                     StatusTrashed -> max 0 (ws.totalDocuments - removedCount)
                     _             -> ws.totalDocuments
 
-                nextServerOffset :: Int
-                nextServerOffset = case ws.filterState.status of
-                    StatusTrashed | not (isLocalDocumentId targetId) ->
-                        max 0 (ws.serverListOffset - removedCount)
-                    _ -> ws.serverListOffset
-
                 wasSelected :: Bool
                 wasSelected = selectedDocId state == Just targetId
             in  (if wasSelected then clearDirtyFlags else id) ClientState
@@ -1196,7 +1160,6 @@ applyDocumentRestored msgs targetId result state = case state.session of
                         { mutatingDocumentId = Nothing
                         , documentSummaries  = nextSummaries
                         , totalDocuments     = nextTotal
-                        , serverListOffset   = nextServerOffset
                         , activeEditor       = if wasSelected
                             then fmap (\ ed -> ed { selectedDoc = doc, draft = draftFromDocument doc }) ws.activeEditor
                             else ws.activeEditor
@@ -1226,12 +1189,6 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case state.session 
                 removedCount :: Int
                 removedCount = length ws.documentSummaries - length remaining
 
-                nextServerOffset :: Int
-                nextServerOffset =
-                    if isLocalDocumentId targetId
-                        then ws.serverListOffset
-                        else max 0 (ws.serverListOffset - removedCount)
-
                 wasSelected :: Bool
                 wasSelected = selectedDocId state == Just targetId
             in  clearConfirmIf (\ d -> d == DlgPermanentDelete targetId) ClientState
@@ -1240,7 +1197,6 @@ applyDocumentPermanentlyDeleted msgs targetId result state = case state.session 
                         { mutatingDocumentId = Nothing
                         , documentSummaries  = remaining
                         , totalDocuments     = max 0 (ws.totalDocuments - removedCount)
-                        , serverListOffset   = nextServerOffset
                         , activeEditor       = if wasSelected then Nothing else ws.activeEditor
                         , storedDrafts       = Map.delete targetId ws.storedDrafts
                         , quickPalette       = ws.quickPalette { recentDocIds = removeMruItem targetId ws.quickPalette.recentDocIds }

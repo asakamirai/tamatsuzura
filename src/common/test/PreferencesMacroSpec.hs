@@ -42,6 +42,7 @@ import           TamaTsuzura.Common.Api
     , mkApiError
     , mkApiErrorWithReason
     , mkSearchQuery
+    , mkListCursor
     , mkSimpleFolderListResponse
     , mkSimpleTagListResponse
     , validationErrorToApiError
@@ -937,10 +938,11 @@ spec = do
                 tpl :: DocumentTemplate
                 tpl = DocumentTemplate tplId tplName tplPat tplBody FormatMarkdown (Just fp) ts now now
 
+            Right sampleCur <- pure (mkListCursor "eyJ2IjoxLCJrIjoiZG9jIn0")
             checkEncodingEq doc
             checkEncodingEq (toDocumentSummary doc)
-            checkEncodingEq (DocumentListResponse [toDocumentSummary doc] (clampNonNegativeInt 1) (Map.singleton docId (SearchMatchInfo "hit" onePositiveInt (Just onePositiveInt))))
-            checkEncodingEq (DocumentListResponse [] zeroNonNegativeInt Map.empty)
+            checkEncodingEq (DocumentListResponse [toDocumentSummary doc] (clampNonNegativeInt 1) (Map.singleton docId (SearchMatchInfo "hit" onePositiveInt (Just onePositiveInt))) (Just sampleCur))
+            checkEncodingEq (DocumentListResponse [] zeroNonNegativeInt Map.empty Nothing)
             checkEncodingEq (SearchMatchInfo "hit" onePositiveInt Nothing)
             checkEncodingEq (mkApiError ErrValidation "invalid" (Just "title"))
             checkEncodingEq (mkApiError ErrNotFound "not found" Nothing)
@@ -974,8 +976,10 @@ spec = do
                     qMaxRevs
                     (Just qRet30))
             checkEncodingEq (UnifiedDiff "diff")
-            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] (clampNonNegativeInt 1))
-            checkEncodingEq (RevisionListResponse [revSummary] (clampNonNegativeInt 1))
+            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] (clampNonNegativeInt 1) False)
+            checkEncodingEq (BacklinksResponse [BacklinkItem docId docTitle (Just fp) FormatMarkdown now "snip"] (clampNonNegativeInt 1) True)
+            checkEncodingEq (RevisionListResponse [revSummary] (clampNonNegativeInt 1) Nothing)
+            checkEncodingEq (RevisionListResponse [revSummary] (clampNonNegativeInt 1) (Just sampleCur))
             checkEncodingEq revDetail
             checkEncodingEq (RevisionCompareResponse docId revSummary revSummary (UnifiedDiff ""))
             checkEncodingEq defaultRestoreRevisionRequest

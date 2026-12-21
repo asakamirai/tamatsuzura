@@ -9,7 +9,7 @@ module RevisionSpec
 
 import           Control.Concurrent                 (forkIO, newEmptyMVar, putMVar, takeMVar, tryPutMVar)
 import           Control.Exception                  (bracket, finally, try)
-import           Control.Monad                      (forM_)
+import           Control.Monad                      (forM_, when)
 import           Control.Monad.IO.Class             (liftIO)
 import qualified Data.Aeson                         as Aeson
 import           Data.ByteString                    (ByteString)
@@ -36,9 +36,14 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
     , CreateDocumentRequest(..)
+    , DocumentListResponse(..)
+    , DocumentSortOrder(..)
+    , ListCursor
+    , ListLimit
     , UpdateDocumentRequest(..)
     , defaultListLimitValue
     , defaultListOffsetValue
+    , listCursorValue
     , listLimitValue
     , listOffsetValue
     , mkListLimit
@@ -64,6 +69,7 @@ import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
     , DocumentFormat(..)
+    , DocumentId
     , emptyDocumentTitle
     , emptyTagSet
     , initialRevisionNumber
@@ -87,6 +93,7 @@ import           TamaTsuzura.Common.Revision
     , mkSnapshotLabel
     )
 import           TamaTsuzura.Common.Text            (ToText(..))
+import           TamaTsuzura.Common.Validation      (QueryValidationError(..), ValidationError(..), maxListCursorLength)
 import           TamaTsuzura.Server.Api
     ( CompareRevisionsQuery(..)
     , RawRevisionListQuery(..)
@@ -113,6 +120,7 @@ import           TamaTsuzura.Server.Storage
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
     , createDocumentWith
+    , defaultRevisionListFilter
     , defaultStorageConfig
     , getDocument
     , getDocumentRevision
@@ -120,6 +128,7 @@ import           TamaTsuzura.Server.Storage
     , inMemoryStorageConfig
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
+    , listDocumentRevisionsFilteredWithCursor
     , mkBusyTimeoutMs
     , permanentDeleteDocument
     , restoreDocumentRevisionAt
@@ -130,9 +139,10 @@ import           TamaTsuzura.Server.Storage
     , withStorage
     )
 import           TamaTsuzura.Server.Storage.Auth     (StoredUser(..), createUserWith)
+import           TamaTsuzura.Server.Storage.Cursor   (DocumentCursorKey(..), encodeDocumentCursor)
 import           TamaTsuzura.Server.Storage.Revision (computeRevisionContentHash)
 import           TamaTsuzura.Server.Storage.Time     (utcTimeToUnixMicros)
-import           Test.Hspec                         (Spec, describe, expectationFailure, it, shouldBe, shouldSatisfy)
+import           Test.Hspec                         (Spec, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldSatisfy)
 
 data SessionHeaders = SessionHeaders
     { cookie :: !ByteString
@@ -145,6 +155,7 @@ revisionSpec = do
     revisionStorageSpec
     revisionApiSpec
     m68RevisionPhase1Spec
+    m80RevisionCursorPaginationSpec
 
 revisionParamParserSpec :: Spec
 revisionParamParserSpec = describe "Revision query and path parameter validation" $ do
@@ -155,9 +166,17 @@ revisionParamParserSpec = describe "Revision query and path parameter validation
             , rawSearch    = Nothing
             , rawLimit     = Just "20"
             , rawOffset    = Just "5"
+            , rawCursor    = Nothing
             }
         listLimitValue parsed.limit `shouldBe` 20
         listOffsetValue parsed.offset `shouldBe` 5
+        parsed.cursor `shouldBe` Nothing
+
+        parsedCur <- mustRight $ parseRevisionListQuery emptyRawRevisionListQuery
+            { rawLimit  = Just "10"
+            , rawCursor = Just "eyJ2IjoxfQ"
+            }
+        fmap listCursorValue parsedCur.cursor `shouldBe` Just "eyJ2IjoxfQ"
 
     it "validates revision path parameters and reports exact field names" $ do
         r1 <- mustRight (parseRevisionNumberParam "1")
@@ -172,6 +191,10 @@ revisionParamParserSpec = describe "Revision query and path parameter validation
         assertFieldError "limit" (parseRevisionListQuery emptyRawRevisionListQuery { rawLimit = Just "0" })
         assertFieldError "limit" (parseRevisionListQuery emptyRawRevisionListQuery { rawLimit = Just "201" })
         assertFieldError "offset" (parseRevisionListQuery emptyRawRevisionListQuery { rawOffset = Just "-1" })
+        assertFieldError "cursor" (parseRevisionListQuery emptyRawRevisionListQuery { rawCursor = Just "" })
+        assertFieldError "cursor" (parseRevisionListQuery emptyRawRevisionListQuery { rawCursor = Just "bad!cursor" })
+        assertFieldError "cursor" (parseRevisionListQuery emptyRawRevisionListQuery { rawCursor = Just (Txt.replicate (maxListCursorLength + 1) "a") })
+        assertFieldError "cursor" (parseRevisionListQuery emptyRawRevisionListQuery { rawCursor = Just "eyJ2IjoxfQ", rawOffset = Just "0" })
 
     it "maps RevisionNotFound and RevisionConflict to structured ApiError" $ do
         docId <- mustRight (mkDocumentId "doc-rev")
@@ -1384,6 +1407,7 @@ m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, 
             , rawSearch    = Just "初稿 -draft"
             , rawLimit     = Just "10"
             , rawOffset    = Just "0"
+            , rawCursor    = Nothing
             }
         qVal.namedOnly `shouldBe` True
         fmap toText qVal.search `shouldBe` Just "初稿 -draft"
@@ -1656,6 +1680,268 @@ m68RevisionPhase1Spec = describe "M68 Phase 1: Revision notes, snapshot labels, 
                     WaiTest.assertStatus 409 resTrashMeta
                 )
                 app
+
+m80RevisionCursorPaginationSpec :: Spec
+m80RevisionCursorPaginationSpec = describe "M80 Phase 2 (RF-API-06): Revision list keyset cursor pagination" $ do
+    it "paginates revisions via cursor with named_only/q filters, stays stable across appends, and rejects foreign/wrong-kind cursors" $
+        withInMemory $ \ storage -> do
+            alice <- seedUser storage "m80-rev-a" "m80_rev_alice"
+            bob   <- seedUser storage "m80-rev-b" "m80_rev_bob"
+            doc1  <- mustRight (mkDocumentId "doc-m80-rev-1")
+            doc2  <- mustRight (mkDocumentId "doc-m80-rev-2")
+            t1    <- mustRight (mkDocumentTitle "改訂テスト")
+            lbl1  <- mustRight (mkSnapshotLabel "snap-1")
+            lbl3  <- mustRight (mkSnapshotLabel "snap-3")
+            lbl5  <- mustRight (mkSnapshotLabel "snap-5")
+            lbl7  <- mustRight (mkSnapshotLabel "snap-7")
+            note2 <- mustRight (mkRevisionNote "milestone alpha")
+            note5 <- mustRight (mkRevisionNote "milestone beta")
+            note7 <- mustRight (mkRevisionNote "milestone gamma")
+
+            _ <- mustRight =<< createDocumentWith storage alice doc1 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
+                { title         = t1
+                , body          = DocumentBody "v1\n"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = False
+                , revisionNote  = Nothing
+                , snapshotLabel = Just lbl1
+                }
+            _ <- mustRight =<< createDocumentWith storage alice doc2 (utcAt 2026 12 20 10 0 1) CreateDocumentRequest
+                { title         = t1
+                , body          = DocumentBody "other\n"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = False
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
+                }
+
+            let updates :: [(Int, Maybe Text, Maybe Text)]
+                updates =
+                    [ (2, Just (toText note2), Nothing)
+                    , (3, Nothing,             Just (toText lbl3))
+                    , (4, Nothing,             Nothing)
+                    , (5, Just (toText note5), Just (toText lbl5))
+                    , (6, Nothing,             Nothing)
+                    , (7, Just (toText note7), Just (toText lbl7))
+                    ]
+            forM_ updates $ \ (revIdx, mRawNote, mRawLbl) -> do
+                mNote <- traverse (mustRight . mkRevisionNote) mRawNote
+                mLbl  <- traverse (mustRight . mkSnapshotLabel) mRawLbl
+                _ <- mustRight =<< updateDocumentAt storage alice doc1 (utcAt 2026 12 20 10 0 revIdx) UpdateDocumentRequest
+                    { title         = t1
+                    , body          = DocumentBody ("v" <> Txt.pack (show revIdx) <> "\n")
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
+                    , baseUpdatedAt = Nothing
+                    , revisionNote  = mNote
+                    , snapshotLabel = mLbl
+                    }
+                pure ()
+
+            lim2 <- mustRight (mkListLimit 2)
+            lim1 <- mustRight (mkListLimit 1)
+
+            -- 1. Unfiltered walk yields [7..1]
+            allWalked <- walkRevisionPages storage alice doc1 defaultRevisionListFilter lim2 7
+            allWalked `shouldBe` [7, 6, 5, 4, 3, 2, 1]
+
+            -- 2. named_only=true walk yields [7, 5, 3, 1]
+            let namedFlt :: RevisionListFilter
+                namedFlt = RevisionListFilter { namedOnly = True, search = Nothing }
+            namedWalked <- walkRevisionPages storage alice doc1 namedFlt lim2 4
+            namedWalked `shouldBe` [7, 5, 3, 1]
+
+            -- 3. q="milestone" walk with limit=1 yields [7, 5, 2]
+            mQ <- mustRight (mkSearchQuery "milestone")
+            let qFlt :: RevisionListFilter
+                qFlt = RevisionListFilter { namedOnly = False, search = mQ }
+            qWalked <- walkRevisionPages storage alice doc1 qFlt lim1 3
+            qWalked `shouldBe` [7, 5, 2]
+
+            -- 4. Mid-pagination stability when r8 is appended between page 1 and page 2
+            p1 <- mustRight =<< listDocumentRevisionsFilteredWithCursor storage alice doc1 defaultRevisionListFilter lim2 defaultListOffsetValue Nothing
+            map (revisionNumberValue . (.revision)) p1.revisions `shouldBe` [7, 6]
+            cur1 <- case p1.nextCursor of
+                Just c  -> pure c
+                Nothing -> fail "Expected nextCursor on revision page 1"
+
+            _ <- mustRight =<< updateDocumentAt storage alice doc1 (utcAt 2026 12 20 10 1 0) UpdateDocumentRequest
+                { title         = t1
+                , body          = DocumentBody "v8\n"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
+                }
+            p2 <- mustRight =<< listDocumentRevisionsFilteredWithCursor storage alice doc1 defaultRevisionListFilter lim2 defaultListOffsetValue (Just cur1)
+            map (revisionNumberValue . (.revision)) p2.revisions `shouldBe` [5, 4]
+            nonNegativeIntValue p2.total `shouldBe` 8
+
+            -- 5. Cross-document cursor, document-kind cursor, and owner isolation
+            eWrongDoc <- listDocumentRevisionsFilteredWithCursor storage alice doc2 defaultRevisionListFilter lim2 defaultListOffsetValue (Just cur1)
+            eWrongDoc `shouldSatisfy` isInvalidRevCursorStorage
+
+            docCur <- mustRight $ encodeDocumentCursor SortUpdatedDesc DocumentCursorKey
+                { isPinned   = 0
+                , updatedAt  = 1
+                , createdAt  = 1
+                , titleLower = ""
+                , deletedAt  = Nothing
+                , docId      = doc1
+                }
+            eWrongKind <- listDocumentRevisionsFilteredWithCursor storage alice doc1 defaultRevisionListFilter lim2 defaultListOffsetValue (Just docCur)
+            eWrongKind `shouldSatisfy` isInvalidRevCursorStorage
+
+            eBob <- listDocumentRevisionsFilteredWithCursor storage bob doc1 defaultRevisionListFilter lim2 defaultListOffsetValue (Just cur1)
+            eBob `shouldBe` Left (DocumentNotFound doc1)
+
+    it "serves GET /api/documents/{id}/revisions?cursor=... over HTTP and rejects invalid/conflicting cursors with 400 field=cursor" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m80_rev_http") app
+            let readHdrs :: Http.RequestHeaders
+                readHdrs = [(Http.hCookie, alice.cookie)]
+                writeHdrs :: Http.RequestHeaders
+                writeHdrs = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+            WaiTest.runSession
+                ( do
+                    resD1 <- sendJsonRequest Http.methodPost "/api/documents" writeHdrs
+                        (Just "{\"title\":\"RevDoc1\",\"body\":\"r1\\n\",\"snapshot_label\":\"s1\"}")
+                    WaiTest.assertStatus 201 resD1
+                    d1 <- liftDecode resD1 :: WaiTest.Session Document
+
+                    resD2 <- sendJsonRequest Http.methodPost "/api/documents" writeHdrs
+                        (Just "{\"title\":\"RevDoc2\",\"body\":\"other\\n\"}")
+                    WaiTest.assertStatus 201 resD2
+                    d2 <- liftDecode resD2 :: WaiTest.Session Document
+
+                    let d1Path :: ByteString
+                        d1Path = "/api/documents/" <> TxtEnc.encodeUtf8 (toText d1.id)
+                        d1RevsPath :: ByteString
+                        d1RevsPath = d1Path <> "/revisions"
+                        d2RevsPath :: ByteString
+                        d2RevsPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText d2.id) <> "/revisions"
+
+                    forM_ [2 :: Int .. 5] $ \ n -> do
+                        let payload :: LazyBS.ByteString
+                            payload = Aeson.encode $ Aeson.object
+                                [ "title"          Aeson..= ("RevDoc1" :: Text)
+                                , "body"           Aeson..= ("r" <> Txt.pack (show n) <> "\n")
+                                , "format"         Aeson..= ("markdown" :: Text)
+                                , "tags"           Aeson..= ([] :: [Text])
+                                , "snapshot_label" Aeson..= (if odd n then Just ("s" <> Txt.pack (show n)) else Nothing :: Maybe Text)
+                                ]
+                        resU <- sendJsonRequest Http.methodPut d1Path writeHdrs (Just payload)
+                        WaiTest.assertStatus 200 resU
+
+                    -- Walk pages via next_cursor with limit=2: [5,4] -> [3,2] -> [1]
+                    resP1 <- sendJsonRequest Http.methodGet (d1RevsPath <> "?limit=2") readHdrs Nothing
+                    WaiTest.assertStatus 200 resP1
+                    p1 <- liftDecode resP1 :: WaiTest.Session RevisionListResponse
+                    liftEq (nonNegativeIntValue p1.total) 5
+                    liftEq (map (revisionNumberValue . (.revision)) p1.revisions) [5, 4]
+                    cur1 <- case p1.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Missing next_cursor on page 1") >> liftIO (fail "unreachable")
+
+                    let cur1Bytes :: ByteString
+                        cur1Bytes = TxtEnc.encodeUtf8 (listCursorValue cur1)
+                    resP2 <- sendJsonRequest Http.methodGet (d1RevsPath <> "?limit=2&cursor=" <> cur1Bytes) readHdrs Nothing
+                    WaiTest.assertStatus 200 resP2
+                    p2 <- liftDecode resP2 :: WaiTest.Session RevisionListResponse
+                    liftEq (nonNegativeIntValue p2.total) 5
+                    liftEq (map (revisionNumberValue . (.revision)) p2.revisions) [3, 2]
+                    cur2 <- case p2.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Missing next_cursor on page 2") >> liftIO (fail "unreachable")
+
+                    resP3 <- sendJsonRequest Http.methodGet (d1RevsPath <> "?limit=2&cursor=" <> TxtEnc.encodeUtf8 (listCursorValue cur2)) readHdrs Nothing
+                    WaiTest.assertStatus 200 resP3
+                    p3 <- liftDecode resP3 :: WaiTest.Session RevisionListResponse
+                    liftEq (nonNegativeIntValue p3.total) 5
+                    liftEq (map (revisionNumberValue . (.revision)) p3.revisions) [1]
+                    liftEq p3.nextCursor Nothing
+
+                    -- Filtered walk with named_only=true & limit=2: [5,3] -> [1]
+                    resNamed1 <- sendJsonRequest Http.methodGet (d1RevsPath <> "?named_only=true&limit=2") readHdrs Nothing
+                    WaiTest.assertStatus 200 resNamed1
+                    named1 <- liftDecode resNamed1 :: WaiTest.Session RevisionListResponse
+                    liftEq (nonNegativeIntValue named1.total) 3
+                    liftEq (map (revisionNumberValue . (.revision)) named1.revisions) [5, 3]
+                    namedCur <- case named1.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Missing next_cursor on named_only page 1") >> liftIO (fail "unreachable")
+
+                    resNamed2 <- sendJsonRequest Http.methodGet (d1RevsPath <> "?named_only=true&limit=2&cursor=" <> TxtEnc.encodeUtf8 (listCursorValue namedCur)) readHdrs Nothing
+                    WaiTest.assertStatus 200 resNamed2
+                    named2 <- liftDecode resNamed2 :: WaiTest.Session RevisionListResponse
+                    liftEq (nonNegativeIntValue named2.total) 3
+                    liftEq (map (revisionNumberValue . (.revision)) named2.revisions) [1]
+                    liftEq named2.nextCursor Nothing
+
+                    -- Obtain a document cursor from GET /api/documents?limit=1 to verify kind mismatch rejection
+                    resDocPage <- sendJsonRequest Http.methodGet "/api/documents?limit=1" readHdrs Nothing
+                    WaiTest.assertStatus 200 resDocPage
+                    docPage <- liftDecode resDocPage :: WaiTest.Session DocumentListResponse
+                    docCur <- case docPage.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Missing document next_cursor") >> liftIO (fail "unreachable")
+
+                    let badRequests :: [ByteString]
+                        badRequests =
+                            [ d1RevsPath <> "?cursor=" <> cur1Bytes <> "&offset=0"
+                            , d1RevsPath <> "?cursor=a"
+                            , d1RevsPath <> "?cursor=bm90LWpzb24"
+                            , d1RevsPath <> "?cursor=" <> TxtEnc.encodeUtf8 (listCursorValue docCur)
+                            , d2RevsPath <> "?cursor=" <> cur1Bytes
+                            ]
+                    forM_ badRequests $ \ badUrl -> do
+                        resBad <- sendJsonRequest Http.methodGet badUrl readHdrs Nothing
+                        WaiTest.assertStatus 400 resBad
+                        badErr <- liftDecode resBad :: WaiTest.Session ApiError
+                        liftEq badErr.code ErrValidation
+                        liftEq badErr.field (Just "cursor")
+                )
+                app
+
+walkRevisionPages ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionListFilter
+    -> ListLimit
+    -> Int
+    -> IO [Int]
+walkRevisionPages storage ownerId docId flt lim expectedTotal = go Nothing []
+  where
+    go :: Maybe ListCursor -> [[Int]] -> IO [Int]
+    go mCur accRev = do
+        res <- mustRight =<< listDocumentRevisionsFilteredWithCursor storage ownerId docId flt lim defaultListOffsetValue mCur
+        nonNegativeIntValue res.total `shouldBe` expectedTotal
+        let pageRevs :: [Int]
+            pageRevs = map (revisionNumberValue . (.revision)) res.revisions
+
+            nextAcc :: [[Int]]
+            nextAcc = pageRevs : accRev
+        when (isJust mCur) $
+            pageRevs `shouldNotBe` []
+        case res.nextCursor of
+            Nothing      -> pure (concat (reverse nextAcc))
+            Just nextCur -> go (Just nextCur) nextAcc
+
+isInvalidRevCursorStorage :: Either StorageError a -> Bool
+isInvalidRevCursorStorage (Left (StorageValidationError (QueryValError InvalidListCursor{}))) = True
+isInvalidRevCursorStorage _                                                                    = False
 
 seedUser :: StorageHandle -> Text -> Text -> IO UserId
 seedUser storage rawUid rawUname = do

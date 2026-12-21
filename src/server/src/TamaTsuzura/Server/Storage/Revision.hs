@@ -19,6 +19,7 @@ module TamaTsuzura.Server.Storage.Revision
     , defaultRevisionListFilter
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
+    , listDocumentRevisionsFilteredWithCursor
     , getDocumentRevision
     , getDocumentRevisionWithContext
     , compareDocumentRevisions
@@ -50,7 +51,8 @@ import qualified Data.UUID.V4                           as UUID4
 import           Database.SQLite.Simple                 (FromRow(..), NamedParam(..), Only(..), field)
 import qualified Database.SQLite.Simple                 as SQLite
 import           TamaTsuzura.Common.Api
-    ( ListLimit
+    ( ListCursor
+    , ListLimit
     , ListOffset
     , SearchQuery
     , listLimitValue
@@ -105,6 +107,7 @@ import           TamaTsuzura.Common.Revision
 import           TamaTsuzura.Common.Search              (ParsedSearchQuery(..), SearchTerm, parseSearchQueryText, searchTermNormalized)
 import           TamaTsuzura.Common.Text                (ToText(..))
 import           TamaTsuzura.Common.Validation          (maxDiffContextLines, minDiffContextLines)
+import           TamaTsuzura.Server.Storage.Cursor      (decodeRevisionCursor, encodeRevisionCursor)
 import           TamaTsuzura.Server.Storage.DocumentRow (fetchDocumentInTx)
 import           TamaTsuzura.Server.Storage.Error       (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
 import           TamaTsuzura.Server.Storage.IndexSync
@@ -470,43 +473,102 @@ listDocumentRevisionsFiltered ::
     -> ListOffset
     -> IO (Either StorageError RevisionListResponse)
 listDocumentRevisionsFiltered handle ownerId docId flt limit offset =
+    listDocumentRevisionsFilteredWithCursor handle ownerId docId flt limit offset Nothing
+
+-- | 名前付きスナップショット絞り込み・キーワード検索・キーセットカーソル付きで
+-- リビジョン履歴サマリ一覧を降順取得する (M80 RF-API-06)。
+-- @mCursor@ 指定時は @revision < curRev@ によるキーセット走査を行い @offset@ を無視する。
+-- 常に @limit + 1@ 件を先読みし、次ページが存在する場合のみ不透明な @next_cursor@ を返す。
+listDocumentRevisionsFilteredWithCursor ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> RevisionListFilter
+    -> ListLimit
+    -> ListOffset
+    -> Maybe ListCursor
+    -> IO (Either StorageError RevisionListResponse)
+listDocumentRevisionsFilteredWithCursor handle ownerId docId flt limit offset mCursor =
     runReadTx handle $ do
         owned <- documentOwnedByInTx ownerId docId
         unless owned $
             txThrowError (DocumentNotFound docId)
+        mCursorRev <- case mCursor of
+            Nothing -> pure Nothing
+            Just rawCur -> case decodeRevisionCursor docId rawCur of
+                Left valErr -> txThrowError (StorageValidationError valErr)
+                Right rev   -> pure (Just rev)
         let (whereSql, filterParams) = buildRevisionListWhere docId flt
+
+            lim :: Int
+            lim = listLimitValue limit
+
+            fetchLimit :: Int
+            fetchLimit = lim + 1
+
             countSql :: SQLite.Query
             countSql = SQLite.Query ("SELECT COUNT(*) FROM document_revisions" <> whereSql)
 
-            selectSql :: SQLite.Query
-            selectSql = SQLite.Query
-                ( "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
-                  \ note, snapshot_label, added_lines, removed_lines\
-                  \ FROM document_revisions"
-                    <> whereSql
-                    <> " ORDER BY revision DESC\
-                       \ LIMIT :limit OFFSET :offset"
-                )
-
-            selectParams :: [NamedParam]
-            selectParams =
-                filterParams
-                    <> [ ":limit"  := listLimitValue limit
-                       , ":offset" := listOffsetValue offset
-                       ]
+            (selectSql, selectParams) = case mCursorRev of
+                Just curRev ->
+                    ( SQLite.Query
+                        ( "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
+                          \ note, snapshot_label, added_lines, removed_lines\
+                          \ FROM document_revisions"
+                            <> whereSql
+                            <> " AND revision < :cur_revision\
+                               \ ORDER BY revision DESC\
+                               \ LIMIT :limit"
+                        )
+                    , filterParams
+                        <> [ ":cur_revision" := revisionNumberValue curRev
+                           , ":limit"        := fetchLimit
+                           ]
+                    )
+                Nothing ->
+                    ( SQLite.Query
+                        ( "SELECT id, document_id, revision, parent_revision_id, title, format, content_hash, created_at,\
+                          \ note, snapshot_label, added_lines, removed_lines\
+                          \ FROM document_revisions"
+                            <> whereSql
+                            <> " ORDER BY revision DESC\
+                               \ LIMIT :limit OFFSET :offset"
+                        )
+                    , filterParams
+                        <> [ ":limit"  := fetchLimit
+                           , ":offset" := listOffsetValue offset
+                           ]
+                    )
         countRows <- txQueryNamed countSql filterParams :: StorageTx 'ReadOnly [Only Int]
         totalCount <- case countRows of
             [Only n] -> pure n
             _        -> txThrowError (CorruptedData "Unexpected row count from SELECT COUNT(*) on document_revisions")
         rows <- txQueryNamed selectSql selectParams :: StorageTx 'ReadOnly [RevisionSummaryDbRow]
+        let hasMore :: Bool
+            hasMore = length rows > lim
+
+            takenRows :: [RevisionSummaryDbRow]
+            takenRows = take lim rows
         txLiftEither $ do
             totalNn <- either (Left . CorruptedData) Right (mkNonNegativeInt totalCount)
-            summaries <- traverse decodeRevisionSummaryRow rows
+            summaries <- traverse decodeRevisionSummaryRow takenRows
+            mNextCursor <-
+                if hasMore
+                    then case lastMaybe summaries of
+                        Nothing      -> Right Nothing
+                        Just lastSum -> Just <$> encodeRevisionCursor docId lastSum.revision
+                    else Right Nothing
             Right RevisionListResponse
-                { revisions = summaries
-                , total     = totalNn
+                { revisions  = summaries
+                , total      = totalNn
+                , nextCursor = mNextCursor
                 }
   where
+    lastMaybe :: [a] -> Maybe a
+    lastMaybe []       = Nothing
+    lastMaybe [x]      = Just x
+    lastMaybe (_ : xs) = lastMaybe xs
+
     buildRevisionListWhere :: DocumentId -> RevisionListFilter -> (Text, [NamedParam])
     buildRevisionListWhere targetDocId revFlt =
         let baseCond :: [Text]

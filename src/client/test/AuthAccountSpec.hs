@@ -234,6 +234,7 @@ import           TamaTsuzura.Common.Api
     , emptyWorkspaceBootstrapResponse
     , healthOk
     , mkDocumentListResponse
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -311,6 +312,7 @@ import           Test.Hspec
     , expectationFailure
     , it
     , shouldBe
+    , shouldNotSatisfy
     , shouldReturn
     , shouldSatisfy
     )
@@ -2602,21 +2604,25 @@ spec = do
                 syncBarHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sBothConflictAndPending (viewClient jaMessages sBothConflictAndPending)))
             syncBarHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionSyncNow
 
-            -- 6. LoadMoreDocuments excludes local-* count from server offset and applyMoreDocumentsResult preserves local count in totalDocuments
+            -- 6. LoadMoreDocuments sends cursor from documentsNextCursor and applyMoreDocumentsResult preserves local count in totalDocuments
             writeIORef reqRef []
+            cur1 <- expectRight (mkListCursor "auth_cursor_1")
             let sPaged :: ClientState
-                sPaged = withWs (\ ws -> ws { totalDocuments = 5 }) sOnlineListed
+                sPaged = withWs (\ ws -> ws { totalDocuments = 5, documentsNextCursor = Just cur1 }) sOnlineListed
             wsPaged <- expectWorkspace sPaged
             (_, _) <- runUpdateStep env0 (DocumentsAct LoadMoreDocuments) sPaged
             pageReqs <- readIORef reqRef
             case pageReqs of
-                (r : _) -> r.url `shouldSatisfy` Txt.isInfixOf "offset=1"
-                []      -> expectationFailure "Expected LoadMoreDocuments HTTP request"
+                (r : _) -> do
+                    r.url `shouldSatisfy` Txt.isInfixOf "cursor=auth_cursor_1"
+                    r.url `shouldNotSatisfy` Txt.isInfixOf "offset="
+                [] -> expectationFailure "Expected LoadMoreDocuments HTTP request"
             (sMore, _) <- runActionQueue env0
-                [DocumentsAct (MoreDocumentsLoaded sPaged.device.authSessionSeq wsPaged.listRequestSeq 1 (Right (mkDocumentListResponse [toDocumentSummary doc1Tagged] 4)))]
+                [DocumentsAct (MoreDocumentsLoaded sPaged.device.authSessionSeq wsPaged.listRequestSeq (Right (mkDocumentListResponse [toDocumentSummary doc1Tagged] 4)))]
                 sPaged
             wsMore <- expectWorkspace sMore
             wsMore.totalDocuments `shouldBe` 5
+            wsMore.documentsNextCursor `shouldBe` Nothing
 
             -- 7. TabDocDeleted updates offline documentSummaries and clears clean selected local doc;
             --    TabPendingReloaded evicts stale in-memory cachedDocuments so updated summaries are not shadowed;

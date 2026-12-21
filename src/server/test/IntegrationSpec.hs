@@ -37,8 +37,10 @@ import           TamaTsuzura.Common.Api
     , HealthStatus(..)
     , TagListResponse(..)
     , healthOk
+    , listCursorValue
     )
 import           TamaTsuzura.Common.Auth            (AuthSessionResponse(..), UserProfile(..))
+import           TamaTsuzura.Common.DocLink         (BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentFormat(..)
@@ -220,6 +222,34 @@ warpIntegrationSpec = describe "Warp standalone server end-to-end integration" $
                 revList <- decodeJson (HttpClient.responseBody resRevs) :: IO RevisionListResponse
                 nonNegativeIntValue revList.total `shouldBe` 2
                 map (\ s -> revisionNumberValue s.revision) revList.revisions `shouldBe` [2, 1]
+                revList.nextCursor `shouldBe` Nothing
+
+                -- Revision cursor pagination + cursor/offset conflict + BacklinksResponse over Warp
+                resRevPage1 <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions?limit=1") aliceRead Nothing
+                Http.statusCode (HttpClient.responseStatus resRevPage1) `shouldBe` 200
+                revPage1 <- decodeJson (HttpClient.responseBody resRevPage1) :: IO RevisionListResponse
+                map (\ s -> revisionNumberValue s.revision) revPage1.revisions `shouldBe` [2]
+                revCur1 <- case revPage1.nextCursor of
+                    Just c  -> pure (Txt.unpack (listCursorValue c))
+                    Nothing -> expectationFailure "Missing next_cursor on Warp revision page 1" >> fail "unreachable"
+
+                resRevPage2 <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions?limit=1&cursor=" <> revCur1) aliceRead Nothing
+                Http.statusCode (HttpClient.responseStatus resRevPage2) `shouldBe` 200
+                revPage2 <- decodeJson (HttpClient.responseBody resRevPage2) :: IO RevisionListResponse
+                map (\ s -> revisionNumberValue s.revision) revPage2.revisions `shouldBe` [1]
+                revPage2.nextCursor `shouldBe` Nothing
+
+                resRevConflict <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions?cursor=" <> revCur1 <> "&offset=0") aliceRead Nothing
+                Http.statusCode (HttpClient.responseStatus resRevConflict) `shouldBe` 400
+                revConflictErr <- decodeJson (HttpClient.responseBody resRevConflict) :: IO ApiError
+                revConflictErr.code `shouldBe` ErrValidation
+                revConflictErr.field `shouldBe` Just "cursor"
+
+                resBacklinks <- httpJsonWith manager Http.methodGet (docUrl <> "/backlinks") aliceRead Nothing
+                Http.statusCode (HttpClient.responseStatus resBacklinks) `shouldBe` 200
+                blResp <- decodeJson (HttpClient.responseBody resBacklinks) :: IO BacklinksResponse
+                nonNegativeIntValue blResp.returnedCount `shouldBe` 0
+                blResp.truncated `shouldBe` False
 
                 resRev1 <- httpJsonWith manager Http.methodGet (docUrl <> "/revisions/1") aliceRead Nothing
                 Http.statusCode (HttpClient.responseStatus resRev1) `shouldBe` 200
@@ -453,6 +483,28 @@ cgiIntegrationSpec = describe "CGI/1.1 handler end-to-end integration" $ do
             cgiRevList <- decodeJson resCgiRevs.body :: IO RevisionListResponse
             nonNegativeIntValue cgiRevList.total `shouldBe` 2
             map (\ s -> revisionNumberValue s.revision) cgiRevList.revisions `shouldBe` [2, 1]
+            cgiRevList.nextCursor `shouldBe` Nothing
+
+            -- Stateless CGI revision cursor handoff + BacklinksResponse
+            resCgiRevP1 <- invokeCgi dbPathStr "/api" "GET" ("/documents/" <> idSegment <> "/revisions") "limit=1" aliceReadEnv Nothing
+            resCgiRevP1.statusCode `shouldBe` 200
+            cgiRevP1 <- decodeJson resCgiRevP1.body :: IO RevisionListResponse
+            map (\ s -> revisionNumberValue s.revision) cgiRevP1.revisions `shouldBe` [2]
+            cgiRevCur1 <- case cgiRevP1.nextCursor of
+                Just c  -> pure (Txt.unpack (listCursorValue c))
+                Nothing -> expectationFailure "Missing next_cursor on CGI revision page 1" >> fail "unreachable"
+
+            resCgiRevP2 <- invokeCgi dbPathStr "/api" "GET" ("/documents/" <> idSegment <> "/revisions") ("limit=1&cursor=" <> cgiRevCur1) aliceReadEnv Nothing
+            resCgiRevP2.statusCode `shouldBe` 200
+            cgiRevP2 <- decodeJson resCgiRevP2.body :: IO RevisionListResponse
+            map (\ s -> revisionNumberValue s.revision) cgiRevP2.revisions `shouldBe` [1]
+            cgiRevP2.nextCursor `shouldBe` Nothing
+
+            resCgiBl <- invokeCgi dbPathStr "/api" "GET" ("/documents/" <> idSegment <> "/backlinks") "" aliceReadEnv Nothing
+            resCgiBl.statusCode `shouldBe` 200
+            cgiBlResp <- decodeJson resCgiBl.body :: IO BacklinksResponse
+            nonNegativeIntValue cgiBlResp.returnedCount `shouldBe` 0
+            cgiBlResp.truncated `shouldBe` False
 
             resCgiRev1 <- invokeCgi dbPathStr "/cgi-bin/tamatsuzura.cgi" "GET" ("/api/documents/" <> idSegment <> "/revisions/1") "" aliceReadEnv Nothing
             resCgiRev1.statusCode `shouldBe` 200

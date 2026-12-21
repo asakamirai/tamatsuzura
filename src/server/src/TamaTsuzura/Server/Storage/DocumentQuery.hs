@@ -53,8 +53,14 @@ import           TamaTsuzura.Common.Search
     , searchTermNormalized
     )
 import           TamaTsuzura.Common.Text                (ToText(..))
+import           TamaTsuzura.Server.Storage.Cursor
+    ( DocumentCursorKey(..)
+    , buildDocumentCursorPredicate
+    , decodeDocumentCursor
+    , encodeDocumentCursor
+    )
 import           TamaTsuzura.Server.Storage.DocumentRow
-    ( SummaryWithTotalDbRow(..)
+    ( SummaryDbRow(..)
     , decodeSummaryBase
     , fetchTagsByDocumentIdsInTx
     )
@@ -71,6 +77,22 @@ import           TamaTsuzura.Server.Storage.Tx
     , txThrowError
     )
 import           TamaTsuzura.Server.TextUtil            (escapeLikePattern)
+
+data SummaryPageDbRow = SummaryPageDbRow
+    { summary    :: !SummaryDbRow
+    , titleLower :: !Text
+    }
+
+instance FromRow SummaryPageDbRow where
+    fromRow = SummaryPageDbRow <$> fromRow <*> field
+
+data SummaryPageWithTotalDbRow = SummaryPageWithTotalDbRow
+    { pageRow    :: !SummaryPageDbRow
+    , totalCount :: !Int
+    }
+
+instance FromRow SummaryPageWithTotalDbRow where
+    fromRow = SummaryPageWithTotalDbRow <$> fromRow <*> field
 
 data DocBodyPairRow = DocBodyPairRow
     { docId :: !Text
@@ -100,13 +122,16 @@ listDocumentsAt ::
     -> UTCTime
     -> DocumentListQuery
     -> IO (Either StorageError DocumentListResponse)
-listDocumentsAt handle ownerId now query = do
-    ePre <- case query.status of
-        StatusActive -> pure (Right 0)
-        _            -> purgeExpiredTrashForUserAt handle ownerId now
-    case ePre of
-        Left err -> pure (Left err)
-        Right _  -> listDocumentsReadOnly handle ownerId query
+listDocumentsAt handle ownerId now query =
+    case traverse (decodeDocumentCursor query.sort) query.cursor of
+        Left valErr -> pure (Left (StorageValidationError valErr))
+        Right _     -> do
+            ePre <- case query.status of
+                StatusActive -> pure (Right 0)
+                _            -> purgeExpiredTrashForUserAt handle ownerId now
+            case ePre of
+                Left err -> pure (Left err)
+                Right _  -> listDocumentsReadOnly handle ownerId query
 
 listDocumentsReadOnly ::
        StorageHandle
@@ -116,41 +141,106 @@ listDocumentsReadOnly ::
 listDocumentsReadOnly handle ownerId query =
     runReadTx handle (listDocumentsInTx ownerId query)
 
--- | 既に開かれている読み取り専用トランザクション内で文書サマリ一覧と総一致件数を取得する。
+-- | 既に開かれている読み取り専用トランザクション内で文書サマリ一覧・総一致件数・次ページカーソルを取得する。
 listDocumentsInTx ::
        UserId
     -> DocumentListQuery
     -> StorageTx 'ReadOnly DocumentListResponse
 listDocumentsInTx ownerId query = do
     let (whereSql, filterParams) = buildListFilter ownerId query
-        selectSql :: SQLite.Query
-        selectSql = SQLite.Query
-            ( "SELECT d.id, d.title, d.format, d.folder, d.is_pinned, d.revision, d.created_at, d.updated_at, d.deleted_at, COUNT(*) OVER ()\
-              \ FROM documents d"
-                <> whereSql
-                <> orderByClause query.sort
-                <> " LIMIT :limit OFFSET :offset"
-            )
 
-        selectParams :: [NamedParam]
-        selectParams =
-            filterParams
-                <> [ ":limit"  := listLimitValue query.limit
-                   , ":offset" := listOffsetValue query.offset
-                   ]
-    summaryRowsWithTotal <- txQueryNamed selectSql selectParams :: StorageTx 'ReadOnly [SummaryWithTotalDbRow]
-    totalCount <- case summaryRowsWithTotal of
-        (firstRow : _) -> pure firstRow.totalCount
-        []
-            | listOffsetValue query.offset == 0 -> pure 0
-            | otherwise -> do
-                let countSql :: SQLite.Query
-                    countSql = SQLite.Query ("SELECT COUNT(*) FROM documents d" <> whereSql)
-                countRows <- txQueryNamed countSql filterParams :: StorageTx 'ReadOnly [Only Int]
-                case countRows of
-                    [Only totalCnt] -> pure totalCnt
-                    _               -> txThrowError (CorruptedData "Unexpected row count from SELECT COUNT(*)")
-    baseSummaries <- txLiftEither (traverse (decodeSummaryBase . (.summary)) summaryRowsWithTotal)
+        lim :: Int
+        lim = listLimitValue query.limit
+
+        fetchLimit :: Int
+        fetchLimit = lim + 1
+
+    (pageRows, totalCount) <- case query.cursor of
+        Just rawCur -> do
+            cursorKey <- case decodeDocumentCursor query.sort rawCur of
+                Left valErr -> txThrowError (StorageValidationError valErr)
+                Right key   -> pure key
+            let (cursorPredSql, cursorParams) = buildDocumentCursorPredicate query.sort cursorKey
+
+                countSql :: SQLite.Query
+                countSql = SQLite.Query ("SELECT COUNT(*) FROM documents d" <> whereSql)
+
+                selectSql :: SQLite.Query
+                selectSql = SQLite.Query
+                    ( "SELECT d.id, d.title, d.format, d.folder, d.is_pinned, d.revision, d.created_at, d.updated_at, d.deleted_at, d.title_lower\
+                      \ FROM documents d"
+                        <> whereSql
+                        <> " AND "
+                        <> cursorPredSql
+                        <> orderByClause query.sort
+                        <> " LIMIT :limit"
+                    )
+
+                selectParams :: [NamedParam]
+                selectParams =
+                    filterParams
+                        <> cursorParams
+                        <> [":limit" := fetchLimit]
+            countRows <- txQueryNamed countSql filterParams :: StorageTx 'ReadOnly [Only Int]
+            tot <- case countRows of
+                [Only totalCnt] -> pure totalCnt
+                _               -> txThrowError (CorruptedData "Unexpected row count from SELECT COUNT(*)")
+            rows <- txQueryNamed selectSql selectParams :: StorageTx 'ReadOnly [SummaryPageDbRow]
+            pure (rows, tot)
+        Nothing -> do
+            let selectSql :: SQLite.Query
+                selectSql = SQLite.Query
+                    ( "SELECT d.id, d.title, d.format, d.folder, d.is_pinned, d.revision, d.created_at, d.updated_at, d.deleted_at, d.title_lower, COUNT(*) OVER ()\
+                      \ FROM documents d"
+                        <> whereSql
+                        <> orderByClause query.sort
+                        <> " LIMIT :limit OFFSET :offset"
+                    )
+
+                selectParams :: [NamedParam]
+                selectParams =
+                    filterParams
+                        <> [ ":limit"  := fetchLimit
+                           , ":offset" := listOffsetValue query.offset
+                           ]
+            rowsWithTotal <- txQueryNamed selectSql selectParams :: StorageTx 'ReadOnly [SummaryPageWithTotalDbRow]
+            tot <- case rowsWithTotal of
+                (firstRow : _) -> pure firstRow.totalCount
+                []
+                    | listOffsetValue query.offset == 0 -> pure 0
+                    | otherwise -> do
+                        let countSql :: SQLite.Query
+                            countSql = SQLite.Query ("SELECT COUNT(*) FROM documents d" <> whereSql)
+                        countRows <- txQueryNamed countSql filterParams :: StorageTx 'ReadOnly [Only Int]
+                        case countRows of
+                            [Only totalCnt] -> pure totalCnt
+                            _               -> txThrowError (CorruptedData "Unexpected row count from SELECT COUNT(*)")
+            pure (map (.pageRow) rowsWithTotal, tot)
+
+    let hasMore :: Bool
+        hasMore = length pageRows > lim
+
+        takenRows :: [SummaryPageDbRow]
+        takenRows = take lim pageRows
+
+    baseSummaries <- txLiftEither (traverse (decodeSummaryBase . (.summary)) takenRows)
+    mNextCursor <-
+        if hasMore
+            then case lastMaybe (zip takenRows baseSummaries) of
+                Nothing -> pure Nothing
+                Just (lastRow, lastSummary) ->
+                    Just <$> txLiftEither
+                        ( encodeDocumentCursor query.sort DocumentCursorKey
+                            { isPinned   = lastRow.summary.isPinned
+                            , updatedAt  = lastRow.summary.updatedAt
+                            , createdAt  = lastRow.summary.createdAt
+                            , titleLower = lastRow.titleLower
+                            , deletedAt  = lastRow.summary.deletedAt
+                            , docId      = lastSummary.id
+                            }
+                        )
+            else pure Nothing
+
     let docIds :: [DocumentId]
         docIds = map (.id) baseSummaries
     tagMap <- fetchTagsByDocumentIdsInTx docIds
@@ -172,6 +262,7 @@ listDocumentsInTx ownerId query = do
         { documents     = summaries
         , total         = clampNonNegativeInt totalCount
         , searchMatches = matchMap
+        , nextCursor    = mNextCursor
         }
   where
     orderByClause :: DocumentSortOrder -> Text
@@ -186,6 +277,11 @@ listDocumentsInTx ownerId query = do
 
     attachTags :: Map DocumentId TagSet -> DocumentSummary -> DocumentSummary
     attachTags tagMap sm = sm { tags = fromMaybe emptyTagSet (Map.lookup sm.id tagMap) }
+
+    lastMaybe :: [a] -> Maybe a
+    lastMaybe []       = Nothing
+    lastMaybe [x]      = Just x
+    lastMaybe (_ : xs) = lastMaybe xs
 
 -- | ヒットした文書一覧の本文を 'txFold' で 1 件ずつストリーミング読み出しし、
 -- スニペット・一致件数・先頭一致行のみを正格抽出して本文を即座に GC 解放する (M77 RF-DB-04)。

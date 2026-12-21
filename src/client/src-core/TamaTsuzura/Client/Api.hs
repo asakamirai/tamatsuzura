@@ -215,6 +215,7 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse
     , FolderMutationResponse
     , HealthStatus
+    , ListCursor
     , ListLimit
     , ListOffset
     , RenameFolderRequest
@@ -697,8 +698,13 @@ buildDocumentListQueryString query =
         , [ ("q", toText s) | Just s <- [query.search] ]
         , [ ("sort", toText query.sort) | query.sort /= defaultDocumentSortOrder ]
         , [ ("limit", toText query.limit) | query.limit /= defaultListLimitValue ]
-        , [ ("offset", toText query.offset) | query.offset /= defaultListOffsetValue ]
+        , paginationPairs
         ]
+
+    paginationPairs :: [(Text, Text)]
+    paginationPairs = case query.cursor of
+        Just cur -> [("cursor", toText cur)]
+        Nothing  -> [ ("offset", toText query.offset) | query.offset /= defaultListOffsetValue ]
 
     tagPairs :: [(Text, Text)]
     tagPairs = case query.tagFilter of
@@ -1292,16 +1298,19 @@ buildDeleteTemplateRequest base csrf tplId = HttpRequest
 
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
-buildRevisionListQueryString = buildRevisionListQueryStringWithFilter False Nothing
+buildRevisionListQueryString mLimit mOffset =
+    buildRevisionListQueryStringWithFilter False Nothing mLimit mOffset Nothing
 
--- | 名前付きスナップショット絞り込み・キーワード検索付きのリビジョン一覧クエリ文字列を構築する (M68 Phase 1)。
+-- | 名前付きスナップショット絞り込み・キーワード検索・不透明カーソル付きのリビジョン一覧クエリ文字列を構築する (M68 Phase 1 / M80 RF-API-06)。
+-- @mCursor@ が 'Just' の場合は @cursor=@ を出力して @offset=@ を省略する。
 buildRevisionListQueryStringWithFilter ::
        Bool
     -> Maybe Text
     -> Maybe ListLimit
     -> Maybe ListOffset
+    -> Maybe ListCursor
     -> Text
-buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset =
+buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset mCursor =
     case queryPairs of
         []    -> ""
         pairs -> "?" <> Txt.intercalate "&" (map formatPair pairs)
@@ -1311,12 +1320,17 @@ buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset =
         Just q | not (Txt.null q) -> Just q
         _                         -> Nothing
 
+    paginationPairs :: [(Text, Text)]
+    paginationPairs = case mCursor of
+        Just cur -> [("cursor", toText cur)]
+        Nothing  -> [ ("offset", toText o) | Just o <- [mOffset], o /= defaultListOffsetValue ]
+
     queryPairs :: [(Text, Text)]
     queryPairs =
         [ ("named_only", "true") | namedOnly ]
             <> [ ("q", q) | Just q <- [mTrimmedQuery] ]
             <> [ ("limit", toText l) | Just l <- [mLimit], l /= defaultListLimitValue ]
-            <> [ ("offset", toText o) | Just o <- [mOffset], o /= defaultListOffsetValue ]
+            <> paginationPairs
 
     formatPair :: (Text, Text) -> Text
     formatPair (k, v) =
@@ -1329,10 +1343,10 @@ buildListRevisionsRequest ::
     -> Maybe ListLimit
     -> Maybe ListOffset
     -> HttpRequest
-buildListRevisionsRequest base docId =
-    buildListRevisionsRequestWithFilter base docId False Nothing
+buildListRevisionsRequest base docId mLimit mOffset =
+    buildListRevisionsRequestWithFilter base docId False Nothing mLimit mOffset Nothing
 
--- | 名前付き版フィルタ・キーワード検索付きで @GET /api/documents/{id}/revisions@ のリクエストを構築する (M68 Phase 1)。
+-- | 名前付き版フィルタ・キーワード検索・不透明カーソル付きで @GET /api/documents/{id}/revisions@ のリクエストを構築する (M68 Phase 1 / M80 RF-API-06)。
 buildListRevisionsRequestWithFilter ::
        ApiBaseUrl
     -> DocumentId
@@ -1340,10 +1354,11 @@ buildListRevisionsRequestWithFilter ::
     -> Maybe Text
     -> Maybe ListLimit
     -> Maybe ListOffset
+    -> Maybe ListCursor
     -> HttpRequest
-buildListRevisionsRequestWithFilter base docId namedOnly mQuery mLimit mOffset = HttpRequest
+buildListRevisionsRequestWithFilter base docId namedOnly mQuery mLimit mOffset mCursor = HttpRequest
     { method  = MethodGet
-    , url     = documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset)
+    , url     = documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset mCursor)
     , headers = acceptJsonHeaders
     , body    = Nothing
     }
@@ -1801,10 +1816,10 @@ listDocumentRevisions ::
     -> Maybe ListLimit
     -> Maybe ListOffset
     -> IO (Either ApiClientError RevisionListResponse)
-listDocumentRevisions client docId =
-    listDocumentRevisionsFiltered client docId False Nothing
+listDocumentRevisions client docId mLimit mOffset =
+    listDocumentRevisionsFiltered client docId False Nothing mLimit mOffset Nothing
 
--- | 名前付き版フィルタ・キーワード検索付きでリビジョン履歴サマリ一覧を取得する (M68 Phase 1)。
+-- | 名前付き版フィルタ・キーワード検索・不透明カーソル付きでリビジョン履歴サマリ一覧を取得する (M68 Phase 1 / M80 RF-API-06)。
 listDocumentRevisionsFiltered ::
        ApiClient
     -> DocumentId
@@ -1812,11 +1827,12 @@ listDocumentRevisionsFiltered ::
     -> Maybe Text
     -> Maybe ListLimit
     -> Maybe ListOffset
+    -> Maybe ListCursor
     -> IO (Either ApiClientError RevisionListResponse)
-listDocumentRevisionsFiltered client docId namedOnly mQuery mLimit mOffset =
+listDocumentRevisionsFiltered client docId namedOnly mQuery mLimit mOffset mCursor =
     executeRequest
         client
-        (buildListRevisionsRequestWithFilter client.baseUrl docId namedOnly mQuery mLimit mOffset)
+        (buildListRevisionsRequestWithFilter client.baseUrl docId namedOnly mQuery mLimit mOffset mCursor)
         (parseJsonResponse 200)
 
 -- | 特定リビジョンの再構成済み詳細 (@GET /api/documents/{id}/revisions/{revision}@) を取得する。

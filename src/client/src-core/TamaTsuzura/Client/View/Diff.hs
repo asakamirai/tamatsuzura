@@ -199,7 +199,7 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
     loadedCount = length rh.revisions
 
     hasMoreRevisions :: Bool
-    hasMoreRevisions = loadedCount < rh.totalRevisions
+    hasMoreRevisions = isJust rh.nextCursor
 
     countLabel :: Text
     countLabel

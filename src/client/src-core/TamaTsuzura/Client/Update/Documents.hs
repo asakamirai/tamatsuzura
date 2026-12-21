@@ -192,6 +192,7 @@ import           TamaTsuzura.Common.Api
     , FolderFilter(..)
     , FolderListResponse(..)
     , FolderMutationResponse(..)
+    , ListCursor
     , RenameFolderRequest(..)
     , RenameTagRequest(..)
     , TagFilter(..)
@@ -201,9 +202,9 @@ import           TamaTsuzura.Common.Api
     , UpdateDocumentRequest(..)
     , defaultDocumentListQuery
     , defaultListLimitValue
+    , defaultListOffsetValue
     , matchesDocumentStatus
     , mkListLimit
-    , mkListOffset
     , mkSearchQuery
     , validateDocumentBatchRequest
     , validateRenameFolderRequest
@@ -474,7 +475,7 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
                 in  unless (Txt.null q) $
                         io (OfflineSyncAct . OfflineBodySearchFinished seqNo reqSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid q)
 
--- | 'LoadMoreDocuments' アクションを処理する: 文書一覧・ゴミ箱の次ページを追加読み込みする (@offset = length documentSummaries@)
+-- | 'LoadMoreDocuments' アクションを処理する: 文書一覧・ゴミ箱の次ページを不透明カーソルで追加読み込みする
 handleLoadMoreDocuments :: ClientEnv -> Effect () () ClientState ClientAction
 handleLoadMoreDocuments env = do
     st <- get
@@ -484,32 +485,30 @@ handleLoadMoreDocuments env = do
                 && not ws.isLoadingMoreDocuments
                 && not ws.isServingOfflineCache
                 && st.device.networkStatus == NetworkOnline
-                && ws.serverListOffset < max 0 (ws.totalDocuments - length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)) ->
+            , Just nextCur <- ws.documentsNextCursor ->
                 case buildListQueryFromFilter ws.filterState of
                     Left vErr ->
                         modifyDeviceM (\ d -> d { lastError = Just (formatValidationError env.messages vErr) })
-                    Right baseQuery ->
-                        let effectiveOffset :: Int
-                            effectiveOffset = ws.serverListOffset
-                        in  case mkListOffset effectiveOffset of
-                            Left _ -> pure ()
-                            Right nextOffset -> do
-                                let authSeq :: SessionSeq
-                                    authSeq = st.device.authSessionSeq
+                    Right baseQuery -> do
+                        let authSeq :: SessionSeq
+                            authSeq = st.device.authSessionSeq
 
-                                    nextSeq :: ReqSeq DocsListTag
-                                    nextSeq = nextReqSeq ws.listRequestSeq
+                            nextSeq :: ReqSeq DocsListTag
+                            nextSeq = nextReqSeq ws.listRequestSeq
 
-                                    pageQuery :: DocumentListQuery
-                                    pageQuery = baseQuery { offset = nextOffset }
-                                modifyWorkspaceWithDeviceM $ \ d w ->
-                                    ( d { lastError = Nothing }
-                                    , w
-                                        { listRequestSeq         = nextSeq
-                                        , isLoadingMoreDocuments = True
-                                        }
-                                    )
-                                withAuthedApi env (\ api -> DocumentsAct . MoreDocumentsLoaded authSeq nextSeq effectiveOffset <$> listDocuments api pageQuery)
+                            pageQuery :: DocumentListQuery
+                            pageQuery = baseQuery
+                                { offset = defaultListOffsetValue
+                                , cursor = Just nextCur
+                                }
+                        modifyWorkspaceWithDeviceM $ \ d w ->
+                            ( d { lastError = Nothing }
+                            , w
+                                { listRequestSeq         = nextSeq
+                                , isLoadingMoreDocuments = True
+                                }
+                            )
+                        withAuthedApi env (\ api -> DocumentsAct . MoreDocumentsLoaded authSeq nextSeq <$> listDocuments api pageQuery)
         _ -> pure ()
 
 -- | 'MoreDocumentsLoaded' アクションを処理する: 次ページ @GET /api/documents@ の結果受信 (認証セッション世代番号, リクエスト世代番号, 結果)
@@ -517,12 +516,11 @@ handleMoreDocumentsLoaded ::
        ClientEnv
     -> SessionSeq
     -> ReqSeq DocsListTag
-    -> Int
     -> Either ApiClientError DocumentListResponse
     -> Effect () () ClientState ClientAction
-handleMoreDocumentsLoaded env seqNo reqSeq sentOffset eDocs =
+handleMoreDocumentsLoaded env seqNo reqSeq eDocs =
     guardAuthResponse env seqNo eDocs $
-        modify (applyMoreDocumentsResult env.messages reqSeq sentOffset eDocs)
+        modify (applyMoreDocumentsResult env.messages reqSeq eDocs)
 
 -- | 'SelectSortOrder' アクションを処理する: 文書一覧のソート順を切り替える
 handleSelectSortOrder :: ClientEnv -> DocumentSortOrder -> Effect () () ClientState ClientAction
@@ -1157,6 +1155,7 @@ handleLocalDocumentDuplicated env seqNo localDoc pendingItem = do
                                     (\ w -> w
                                         { documentSummaries     = activeSummaries
                                         , totalDocuments        = length activeSummaries
+                                        , documentsNextCursor   = Nothing
                                         , isServingOfflineCache = True
                                         }
                                     )
@@ -1301,9 +1300,10 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                             { backlinksState = w.backlinksState
                                 { backlinksDocId = Just targetId
                                 , backlinksData  = AsyncReady BacklinksData
-                                    { items     = resp.backlinks
-                                    , total     = nonNegativeIntValue resp.total
-                                    , fromCache = False
+                                    { items         = resp.backlinks
+                                    , returnedCount = nonNegativeIntValue resp.returnedCount
+                                    , truncated     = resp.truncated
+                                    , fromCache     = False
                                     }
                                 }
                             }
@@ -1315,9 +1315,10 @@ handleBacklinksLoaded env seqNo blSeq targetId eRes =
                                     { backlinksState = w.backlinksState
                                         { backlinksDocId = Just targetId
                                         , backlinksData  = AsyncReady BacklinksData
-                                            { items     = fallback.backlinks
-                                            , total     = nonNegativeIntValue fallback.total
-                                            , fromCache = True
+                                            { items         = fallback.backlinks
+                                            , returnedCount = nonNegativeIntValue fallback.returnedCount
+                                            , truncated     = fallback.truncated
+                                            , fromCache     = True
                                             }
                                         }
                                     }
@@ -1456,9 +1457,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             nextTotal :: Int
                                                                             nextTotal = max 0 (w.totalDocuments - removedCount)
 
-                                                                            nextOffset :: Int
-                                                                            nextOffset = max 0 (w.serverListOffset - removedCount)
-
                                                                             nextHistory :: RevisionHistoryState
                                                                             nextHistory =
                                                                                 if w.revisionHistory.isHistoryOpen
@@ -1473,7 +1471,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                                 { activeEditor            = Just (mkActiveEditor doc restoredDraft (computeTextStats (toText restoredDraft.body)))
                                                                                 , documentSummaries       = nextSummaries
                                                                                 , totalDocuments          = nextTotal
-                                                                                , serverListOffset        = nextOffset
                                                                                 , draftSyncState          = DraftSyncSaved sd.savedAt
                                                                                 , restoredDraftDocId      = Just doc.id
                                                                                 , staleDraftPrompt        = Nothing
@@ -1504,9 +1501,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
 
                                                                         nextTotal :: Int
                                                                         nextTotal = max 0 (w.totalDocuments - removedCount)
-
-                                                                        nextOffset :: Int
-                                                                        nextOffset = max 0 (w.serverListOffset - removedCount)
 
                                                                         nextHistory :: RevisionHistoryState
                                                                         nextHistory =
@@ -1548,7 +1542,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                                             { activeEditor            = nextEditor
                                                                             , documentSummaries       = nextSummaries
                                                                             , totalDocuments          = nextTotal
-                                                                            , serverListOffset        = nextOffset
                                                                             , storedDrafts            = nextStoredDrafts
                                                                             , staleDraftPrompt        = nextStalePrompt
                                                                             , editorViewMode          = normalizeViewMode doc.format w.editorViewMode
@@ -1590,7 +1583,6 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                                     , w
                                                         { documentSummaries  = remaining
                                                         , totalDocuments     = max 0 (w.totalDocuments - removedCount)
-                                                        , serverListOffset   = max 0 (w.serverListOffset - removedCount)
                                                         , cachedDocLru       = lruDelete docId w.cachedDocLru
                                                         , cachedDocSummaries = Map.delete docId w.cachedDocSummaries
                                                         , quickPalette       = w.quickPalette { recentDocIds = removeMruItem docId w.quickPalette.recentDocIds }
@@ -1847,6 +1839,7 @@ handleLocalDocumentCreated env seqNo localDoc pendingItem = do
                                     (\ w -> w
                                         { documentSummaries     = activeSummaries
                                         , totalDocuments        = length activeSummaries
+                                        , documentsNextCursor   = Nothing
                                         , isServingOfflineCache = True
                                         }
                                     )
@@ -4068,36 +4061,34 @@ collectAllFilteredDocumentIds ::
        ApiClient
     -> DocumentListQuery
     -> IO (Either ApiClientError [DocumentId])
-collectAllFilteredDocumentIds client baseQuery = go 0 Set.empty []
+collectAllFilteredDocumentIds client baseQuery = go Nothing Set.empty []
   where
-    go :: Int -> Set DocumentId -> [DocumentId] -> IO (Either ApiClientError [DocumentId])
-    go offset seen acc =
-        case mkListOffset offset of
-            Left _ -> pure (Right (reverse acc))
-            Right off -> do
-                let query :: DocumentListQuery
-                    query = baseQuery
-                        { limit  = fromRight defaultListLimitValue (mkListLimit 100)
-                        , offset = off
-                        }
-                ePage <- listDocuments client query
-                case ePage of
-                    Left err -> pure (Left err)
-                    Right page ->
-                        let freshIds :: [DocumentId]
-                            freshIds = [s.id | s <- page.documents, not (Set.member s.id seen)]
+    go :: Maybe ListCursor -> Set DocumentId -> [DocumentId] -> IO (Either ApiClientError [DocumentId])
+    go mCur seen acc = do
+        let query :: DocumentListQuery
+            query = baseQuery
+                { limit  = fromRight defaultListLimitValue (mkListLimit 100)
+                , offset = defaultListOffsetValue
+                , cursor = mCur
+                }
+        ePage <- listDocuments client query
+        case ePage of
+            Left err -> pure (Left err)
+            Right page ->
+                let freshIds :: [DocumentId]
+                    freshIds = [s.id | s <- page.documents, not (Set.member s.id seen)]
 
-                            nextSeen :: Set DocumentId
-                            nextSeen = foldr Set.insert seen freshIds
+                    nextSeen :: Set DocumentId
+                    nextSeen = foldr Set.insert seen freshIds
 
-                            nextAcc :: [DocumentId]
-                            nextAcc = reverse freshIds <> acc
-
-                            nextOffset :: Int
-                            nextOffset = offset + length page.documents
-                        in  if null page.documents || nextOffset >= nonNegativeIntValue page.total
-                                then pure (Right (reverse nextAcc))
-                                else go nextOffset nextSeen nextAcc
+                    nextAcc :: [DocumentId]
+                    nextAcc = reverse freshIds <> acc
+                in  case page.nextCursor of
+                        Just nextCur
+                            | not (null freshIds) && Just nextCur /= mCur ->
+                                go (Just nextCur) nextSeen nextAcc
+                        _ ->
+                            pure (Right (reverse nextAcc))
 
 -- | 文書一覧・検索フィルタ・保存検索・ピン・複製・開閉・新規作成・メタデータ編集・保存・ゴミ箱・文書間リンクのサブアクションを処理する。
 handleDocumentsAction :: ClientEnv -> DocumentsAction -> Effect () () ClientState ClientAction
@@ -4106,8 +4097,8 @@ handleDocumentsAction env action = case action of
         handleDocumentsLoaded env a1 a2 a3
     LoadMoreDocuments ->
         handleLoadMoreDocuments env
-    MoreDocumentsLoaded a1 a2 a3 a4 ->
-        handleMoreDocumentsLoaded env a1 a2 a3 a4
+    MoreDocumentsLoaded a1 a2 a3 ->
+        handleMoreDocumentsLoaded env a1 a2 a3
     SelectSortOrder a1 ->
         handleSelectSortOrder env a1
     TagsLoaded a1 a2 a3 ->

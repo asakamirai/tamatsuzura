@@ -1727,8 +1727,8 @@ fallbackLegacyBootstrapRequests env authSeq listSeq tplSeq uid statusFilter sect
         UpdateCore.withAuthedApi env $ \ api ->
             let query :: DocumentListQuery
                 query = case defaultDocumentListQuery of
-                    DocumentListQuery _ tf ff fmt pin srch srt lim off ->
-                        DocumentListQuery statusFilter tf ff fmt pin srch srt lim off
+                    DocumentListQuery _ tf ff fmt pin srch srt lim off cur ->
+                        DocumentListQuery statusFilter tf ff fmt pin srch srt lim off cur
             in  DocumentsAct . DocumentsLoaded authSeq listSeq <$> listDocuments api query
     when (Set.member BootstrapTags sections) $
         UpdateCore.withAuthedApi env $ \ api ->

@@ -8,7 +8,8 @@ module ApiAuthSpec
     ) where
 
 import qualified Data.Aeson                as Aeson
-import           Data.Either               (isLeft)
+import           Data.Char                 (isAscii, isAlphaNum)
+import           Data.Either               (isLeft, isRight)
 import qualified Data.Map.Strict           as Map
 import           Data.Maybe                (isNothing)
 import qualified Data.Set                  as Set
@@ -38,6 +39,7 @@ import           TamaTsuzura.Common.Api
     , FolderListResponse(..)
     , FolderMutationResponse(..)
     , HealthStatus(..)
+    , ListCursor
     , RenameFolderRequest(..)
     , RenameTagRequest(..)
     , SystemVersionInfo(..)
@@ -59,11 +61,13 @@ import           TamaTsuzura.Common.Api
     , fieldValidationFailureToApiError
     , healthOk
     , isDescendantFolderPath
+    , listCursorValue
     , listLimitValue
     , listOffsetValue
     , matchesDocumentStatus
     , mkApiError
     , mkApiErrorWithReason
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -170,6 +174,7 @@ import           TamaTsuzura.Common.Validation
     , defaultListLimit
     , maxBatchDocumentIds
     , maxCsrfTokenLength
+    , maxListCursorLength
     , maxDisplayNameLength
     , maxDocumentBodyBytes
     , maxSessionIdLength
@@ -194,7 +199,7 @@ import           Test.Hspec
     , shouldBe
     , shouldSatisfy
     )
-import           Test.QuickCheck           (forAll)
+import           Test.QuickCheck           (forAll, property)
 import           TestHelpers
     ( sampleTime
     , sampleLaterTime
@@ -468,15 +473,31 @@ spec = do
                     { documents     = []
                     , total         = zeroNonNegativeInt
                     , searchMatches = Map.empty
+                    , nextCursor    = Nothing
                     }
             Aeson.decode (Aeson.encode emptyListRes) `shouldBe` Just emptyListRes
-            -- Backward compatibility: omit empty search_matches in JSON and accept legacy JSON without search_matches
+            -- Backward compatibility: omit empty search_matches / next_cursor in JSON and accept legacy JSON
             Aeson.toJSON emptyListRes `shouldBe` Aeson.object
                 [ "documents" Aeson..= ([] :: [Aeson.Value])
                 , "total"     Aeson..= (0 :: Int)
                 ]
             (Aeson.decode "{\"documents\":[],\"total\":0}" :: Maybe DocumentListResponse) `shouldBe` Just emptyListRes
+            (Aeson.decode "{\"documents\":[],\"total\":0,\"next_cursor\":null}" :: Maybe DocumentListResponse) `shouldBe` Just emptyListRes
             (Aeson.decode "{\"documents\":[],\"total\":-1}" :: Maybe DocumentListResponse) `shouldBe` Nothing
+            (Aeson.decode "{\"documents\":[],\"total\":0,\"next_cursor\":\"bad cursor!\"}" :: Maybe DocumentListResponse) `shouldBe` Nothing
+
+            -- ListCursor validation & next_cursor JSON roundtrip (M80 RF-API-06)
+            mkListCursor "" `shouldSatisfy` isLeft
+            mkListCursor "bad/cursor" `shouldSatisfy` isLeft
+            mkListCursor (Txt.replicate maxListCursorLength "a") `shouldSatisfy` isRight
+            mkListCursor (Txt.replicate (maxListCursorLength + 1) "a") `shouldSatisfy` isLeft
+            Right (sampleCur :: ListCursor) <- pure (mkListCursor "eyJ2IjoxLCJrIjoiZG9jIn0")
+            listCursorValue sampleCur `shouldBe` "eyJ2IjoxLCJrIjoiZG9jIn0"
+            validationErrorField (QueryValError (InvalidListCursor "bad")) `shouldBe` "cursor"
+            validationErrorField (QueryValError CursorAndOffsetConflict) `shouldBe` "cursor"
+            let withCursorRes :: DocumentListResponse
+                withCursorRes = emptyListRes { nextCursor = Just sampleCur }
+            Aeson.decode (Aeson.encode withCursorRes) `shouldBe` Just withCursorRes
 
             Right matchDocId <- pure (mkDocumentId "doc-match-1")
             Right pos3 <- pure (mkPositiveInt 3)
@@ -490,6 +511,7 @@ spec = do
                         , matchCount   = pos3
                         , firstHitLine = Just pos4
                         }
+                    , nextCursor    = Nothing
                     }
             Aeson.decode (Aeson.encode withMatchRes) `shouldBe` Just withMatchRes
 
@@ -1130,4 +1152,19 @@ spec = do
             tooManyIds <- either (fail . show) pure $
                 traverse (\ i -> mkDocumentId ("doc-bf-" <> Txt.pack (show i))) ([1 .. 51] :: [Int])
             validateBatchFetchDocumentsRequest (BatchFetchDocumentsRequest tooManyIds) `shouldSatisfy` isLeft
+
+        it "QuickCheck: mkListCursor accepts iff non-empty, bounded, and URL-safe ASCII" $
+            property $ \ (rawStr :: String) ->
+                let txt :: Text
+                    txt = Txt.pack rawStr
+                    isUrlSafe :: Char -> Bool
+                    isUrlSafe ch = (isAscii ch && isAlphaNum ch) || ch == '-' || ch == '_'
+                    expectedOk :: Bool
+                    expectedOk =
+                        not (Txt.null txt)
+                            && Txt.length txt <= maxListCursorLength
+                            && Txt.all isUrlSafe txt
+                in  case mkListCursor txt of
+                        Right cur -> expectedOk && listCursorValue cur == txt
+                        Left _    -> not expectedOk
 

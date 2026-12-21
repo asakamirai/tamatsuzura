@@ -35,6 +35,9 @@ module TamaTsuzura.Common.Api.Query
     , mkListOffset
     , defaultListOffsetValue
     , listOffsetValue
+    , ListCursor
+    , mkListCursor
+    , listCursorValue
     , DocumentListQuery(..)
     , defaultDocumentListQuery
     ) where
@@ -55,11 +58,12 @@ import           TamaTsuzura.Common.Document
     , tagSetToList
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
-import           TamaTsuzura.Common.Util       (showInt)
+import           TamaTsuzura.Common.Util       (isUrlSafeAsciiChar, showInt)
 import           TamaTsuzura.Common.Validation
     ( QueryValidationError(..)
     , ValidationError(..)
     , defaultListLimit
+    , maxListCursorLength
     , maxListLimit
     , maxSearchQueryLength
     , minListLimit
@@ -353,6 +357,39 @@ defaultListOffsetValue = ListOffset 0
 listOffsetValue :: ListOffset -> Int
 listOffsetValue offset = offset.unWrap
 
+-- | キーセットページネーション用の不透明カーソル (@cursor@ / @next_cursor@、M80 RF-API-06)。
+-- URL セーフな ASCII 英数字・ハイフン・アンダースコア (Base64URL 無パディング形式、1〜'maxListCursorLength' 文字) のみを許可し、
+-- 不正なカーソル文字列の混入を型レベルで排除する。
+newtype ListCursor = ListCursor
+    { unWrap :: Text
+    } deriving (Eq, Ord, ToText)
+
+instance Show ListCursor where
+    show = Txt.unpack . toText
+
+instance ToJSON ListCursor where
+    toJSON = toJSON . toText
+    toEncoding = toEncoding . toText
+
+instance FromJSON ListCursor where
+    parseJSON = Aeson.withText "ListCursor" $ \ raw ->
+        either (fail . Txt.unpack . toText) pure (mkListCursor raw)
+
+-- | 文字列が URL セーフかつ許容長以内であることを検証して 'ListCursor' を構築する。
+mkListCursor :: Text -> Either ValidationError ListCursor
+mkListCursor raw
+    | Txt.null raw                         = Left (QueryValError (InvalidListCursor "cursor must not be empty"))
+    | len > maxListCursorLength            = Left (QueryValError (InvalidListCursor ("cursor length " <> showInt len <> " exceeds maximum " <> showInt maxListCursorLength)))
+    | not (Txt.all isUrlSafeAsciiChar raw) = Left (QueryValError (InvalidListCursor "cursor contains invalid characters"))
+    | otherwise                            = Right (ListCursor raw)
+  where
+    len :: Int
+    len = Txt.length raw
+
+-- | 検証済み 'ListCursor' から生のトークン文字列を取り出す。
+listCursorValue :: ListCursor -> Text
+listCursorValue cur = cur.unWrap
+
 -- | 文書一覧 API (@GET /api/documents@) のフォルダ絞り込み条件。
 -- 特定フォルダ指定とルート直下（未分類 @folder IS NULL@）指定の矛盾状態を型で排除する。
 data FolderFilter
@@ -439,7 +476,9 @@ data DocumentListQuery = DocumentListQuery
     , limit        :: !ListLimit
       -- ^ 1 回の取得件数上限
     , offset       :: !ListOffset
-      -- ^ 取得開始位置のオフセット
+      -- ^ 取得開始位置のオフセット (互換維持。@cursor@ と排他)
+    , cursor       :: !(Maybe ListCursor)
+      -- ^ キーセットページネーション用の不透明カーソル (@next_cursor@ の引き継ぎ値。@offset@ と排他)
     } deriving (Eq, Show)
 
 instance ToText DocumentListQuery where
@@ -447,7 +486,7 @@ instance ToText DocumentListQuery where
         "status=" <> toText query.status
             <> ", sort=" <> toText query.sort
             <> ", limit=" <> toText query.limit
-            <> ", offset=" <> toText query.offset
+            <> maybe (", offset=" <> toText query.offset) (\ cur -> ", cursor=" <> toText cur) query.cursor
 
 -- | パラメータ未指定時の既定一覧クエリ条件。
 defaultDocumentListQuery :: DocumentListQuery
@@ -461,4 +500,5 @@ defaultDocumentListQuery = DocumentListQuery
     , sort         = defaultDocumentSortOrder
     , limit        = defaultListLimitValue
     , offset       = defaultListOffsetValue
+    , cursor       = Nothing
     }

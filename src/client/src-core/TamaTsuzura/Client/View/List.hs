@@ -1318,17 +1318,10 @@ viewDocumentListBody msgs lbls state authMode ws
         let loadedCount :: Int
             loadedCount = length ws.documentSummaries
 
-            localCount :: Int
-            localCount = length (filter (isLocalDocumentId . (.id)) ws.documentSummaries)
-
-            serverTotal :: Int
-            serverTotal = max 0 (ws.totalDocuments - localCount)
-
             hasMore :: Bool
             hasMore =
                 not ws.isServingOfflineCache
-                    && loadedCount < ws.totalDocuments
-                    && ws.serverListOffset < serverTotal
+                    && isJust ws.documentsNextCursor
 
             loadMoreLabel :: MisoString
             loadMoreLabel =

@@ -17,6 +17,7 @@ import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
@@ -180,8 +181,9 @@ spec = do
                         summary = toRevisionSummary detail
                         listRes :: RevisionListResponse
                         listRes = RevisionListResponse
-                            { revisions = [summary]
-                            , total     = clampNonNegativeInt 2
+                            { revisions  = [summary]
+                            , total      = clampNonNegativeInt 2
+                            , nextCursor = Nothing
                             }
                         restoreReq :: RestoreRevisionRequest
                         restoreReq = RestoreRevisionRequest
@@ -220,6 +222,12 @@ spec = do
                     Aeson.decode (Aeson.encode summary) `shouldBe` Just summary
                     Aeson.decode (Aeson.encode detail) `shouldBe` Just detail
                     Aeson.decode (Aeson.encode listRes) `shouldBe` Just listRes
+                    Right sampleRevCur <- pure (mkListCursor "eyJ2IjoxLCJrIjoicmV2In0")
+                    let listResWithCursor :: RevisionListResponse
+                        listResWithCursor = listRes { nextCursor = Just sampleRevCur }
+                    Aeson.decode (Aeson.encode listResWithCursor) `shouldBe` Just listResWithCursor
+                    (Aeson.decode "{\"revisions\":[],\"total\":0,\"next_cursor\":null}" :: Maybe RevisionListResponse)
+                        `shouldBe` Just (RevisionListResponse [] zeroNonNegativeInt Nothing)
                     (Aeson.decode "{\"revisions\":[],\"total\":-1}" :: Maybe RevisionListResponse) `shouldBe` Nothing
 
                     Aeson.decode "{}" `shouldBe` Just defaultRestoreRevisionRequest

@@ -61,6 +61,7 @@ module TamaTsuzura.Server.Storage
     , defaultRevisionListFilter
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
+    , listDocumentRevisionsFilteredWithCursor
     , getDocumentRevision
     , getDocumentRevisionWithContext
     , compareDocumentRevisions
@@ -234,6 +235,7 @@ import           TamaTsuzura.Server.Storage.Revision
     , getDocumentRevisionWithContext
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
+    , listDocumentRevisionsFilteredWithCursor
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
     , updateRevisionMetadata

@@ -691,10 +691,15 @@
   }
 
   .tt-backlinks-status,
-  .tt-backlinks-empty {
+  .tt-backlinks-empty,
+  .tt-backlinks-truncated {
     margin: 0;
     font-size: 0.82rem;
     color: var(--tt-muted);
+  }
+
+  .tt-backlinks-truncated {
+    margin-top: 0.4rem;
   }
 
   .tt-backlinks-list {

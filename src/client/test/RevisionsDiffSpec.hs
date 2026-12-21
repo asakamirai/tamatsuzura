@@ -132,6 +132,7 @@ import           TamaTsuzura.Common.Api
     , emptyFolderListResponse
     , emptyTagListResponse
     , mkDocumentListResponse
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     )
@@ -200,6 +201,7 @@ import           Test.Hspec
     , expectationFailure
     , it
     , shouldBe
+    , shouldNotSatisfy
     , shouldReturn
     , shouldSatisfy
     )
@@ -311,8 +313,9 @@ spec = do
                     }
                 listRes :: RevisionListResponse
                 listRes = RevisionListResponse
-                    { revisions = [toRevisionSummary detail1]
-                    , total     = clampNonNegativeInt 1
+                    { revisions  = [toRevisionSummary detail1]
+                    , total      = clampNonNegativeInt 1
+                    , nextCursor = Nothing
                     }
                 mkClient :: HttpResponse -> ApiClient
                 mkClient fixed = ApiClient
@@ -387,8 +390,9 @@ spec = do
 
                 listRes :: RevisionListResponse
                 listRes = RevisionListResponse
-                    { revisions = [toRevisionSummary detail2, toRevisionSummary detail1]
-                    , total     = clampNonNegativeInt 2
+                    { revisions  = [toRevisionSummary detail2, toRevisionSummary detail1]
+                    , total      = clampNonNegativeInt 2
+                    , nextCursor = Nothing
                     }
 
                 sOpen :: ClientState
@@ -570,8 +574,9 @@ spec = do
                                     else [toRevisionSummary detail2, toRevisionSummary detail1]
                             res :: RevisionListResponse
                             res = RevisionListResponse
-                                { revisions = summaries
-                                , total     = clampNonNegativeInt (length summaries)
+                                { revisions  = summaries
+                                , total      = clampNonNegativeInt (length summaries)
+                                , nextCursor = Nothing
                                 }
                         pure (Right (mkHttpResponse 200 (encodeStrict res)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-mvu-rev/revisions/1" =
@@ -745,11 +750,20 @@ spec = do
                     , diff = generateUnifiedDiff "lineA\nv1" "lineA\nv2"
                     }
 
-                page1 :: RevisionListResponse
-                page1 = RevisionListResponse { revisions = [toRevisionSummary detail2], total = clampNonNegativeInt 2 }
+            revCur1 <- expectRight (mkListCursor "rev_cur_1")
+            let page1 :: RevisionListResponse
+                page1 = RevisionListResponse
+                    { revisions  = [toRevisionSummary detail2]
+                    , total      = clampNonNegativeInt 2
+                    , nextCursor = Just revCur1
+                    }
 
                 page2 :: RevisionListResponse
-                page2 = RevisionListResponse { revisions = [toRevisionSummary detail1], total = clampNonNegativeInt 2 }
+                page2 = RevisionListResponse
+                    { revisions  = [toRevisionSummary detail1]
+                    , total      = clampNonNegativeInt 2
+                    , nextCursor = Nothing
+                    }
 
                 conflictErr :: ApiError
                 conflictErr = mkApiError ErrConflict "base_revision mismatch" Nothing
@@ -761,7 +775,7 @@ spec = do
                 pageHandler req
                     | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions" =
                         pure (Right (mkHttpResponse 200 (encodeStrict page1)))
-                    | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions?offset=1" =
+                    | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions?cursor=rev_cur_1" =
                         pure (Right (mkHttpResponse 200 (encodeStrict page2)))
                     | req.method == MethodGet && req.url == "/api/documents/doc-page/revisions/2" =
                         pure (Right (mkHttpResponse 200 (encodeStrict detail2)))
@@ -775,10 +789,11 @@ spec = do
             let s0 :: ClientState
                 s0 = withEditorDoc doc1V2 baseState
 
-            -- Page 1 loads 1/2 revisions and renders load-more button + diff lines (ctx/del/add)
+            -- Page 1 loads 1/2 revisions with nextCursor and renders load-more button + diff lines (ctx/del/add)
             (s1, _) <- runActionQueue env [RevisionDiffAct ToggleRevisionHistory, RevisionDiffAct (SetRevisionDetailTab RevTabDiff)] s0
             ws1 <- expectWorkspace s1
             length ws1.revisionHistory.revisions `shouldBe` 1
+            ws1.revisionHistory.nextCursor `shouldBe` Just revCur1
             let htmlPage1 :: Text
                 htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s1 (viewClient jaMessages s1)))
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "1 / 2件"
@@ -788,11 +803,15 @@ spec = do
             htmlPage1 `shouldSatisfy` Txt.isInfixOf "tt-diff-add"
             htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.diffNoTrailingNewline
 
-            -- LoadMoreRevisions appends page 2
+            -- LoadMoreRevisions sends cursor=rev_cur_1, appends page 2, clears nextCursor, and hides load-more button
             (s2, _) <- runActionQueue env [RevisionDiffAct LoadMoreRevisions] s1
             ws2 <- expectWorkspace s2
             length ws2.revisionHistory.revisions `shouldBe` 2
             ws2.revisionHistory.totalRevisions `shouldBe` 2
+            ws2.revisionHistory.nextCursor `shouldBe` Nothing
+            let htmlPage2 :: Text
+                htmlPage2 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () s2 (viewClient jaMessages s2)))
+            htmlPage2 `shouldNotSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreHistory
 
             -- 409 Conflict clears restoringRevisionDoc and reports conflict error
             (sConflict, _) <- runActionQueue env [RevisionDiffAct (ConfirmRestoreRevision initialRevisionNumber)] s2
@@ -1485,6 +1504,7 @@ spec = do
             docA <- mkSampleDocument "doc-pg-a" "Beta"
             docB <- mkSampleDocument "doc-pg-b" "Alpha"
             docC <- mkSampleDocument "doc-pg-c" "Gamma"
+            docCur1 <- expectRight (mkListCursor "doc_pg_cur_1")
             let sA = toDocumentSummary docA
                 sB = toDocumentSummary docB
                 sC = toDocumentSummary docC
@@ -1492,7 +1512,7 @@ spec = do
             (envPg, _, _) <- mkMockClientEnv $ \ req -> do
                 modifyIORef' reqUrlsRef (\ xs -> xs <> [req.url])
                 case req.url of
-                    "/api/documents?offset=2" ->
+                    "/api/documents?cursor=doc_pg_cur_1" ->
                         -- Include duplicate sB to verify deduplication on append
                         pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [sB, sC] 3))))
                     "/api/documents?sort=title_asc" ->
@@ -1501,21 +1521,25 @@ spec = do
             authBase <- mkAuthenticatedState
             let page1State :: ClientState
                 page1State = withWs (\ ws -> ws
-                    { documentSummaries = [sA, sB]
-                    , totalDocuments    = 3
-                    , serverListOffset  = 2
+                    { documentSummaries   = [sA, sB]
+                    , totalDocuments      = 3
+                    , documentsNextCursor = Just docCur1
                     }) authBase
-            -- View renders Load More button when loaded < total
+            -- View renders Load More button when documentsNextCursor is Just
             let htmlPage1 :: Text
                 htmlPage1 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () page1State (viewClient jaMessages page1State)))
             htmlPage1 `shouldSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
 
-            -- LoadMoreDocuments requests offset=2 and appends deduplicated docC
+            -- LoadMoreDocuments requests cursor=doc_pg_cur_1, appends deduplicated docC, and clears documentsNextCursor
             (sPage2, _) <- runActionQueue envPg [DocumentsAct LoadMoreDocuments] page1State
             wsPage2 <- expectWorkspace sPage2
             map (.id) wsPage2.documentSummaries `shouldBe` [docA.id, docB.id, docC.id]
             wsPage2.totalDocuments `shouldBe` 3
+            wsPage2.documentsNextCursor `shouldBe` Nothing
             wsPage2.isLoadingMoreDocuments `shouldBe` False
+            let htmlPage2 :: Text
+                htmlPage2 = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () sPage2 (viewClient jaMessages sPage2)))
+            htmlPage2 `shouldNotSatisfy` Txt.isInfixOf jaMessages.actionLoadMoreDocuments
 
             -- SelectSortOrder triggers sorted API fetch
             (sSorted, _) <- runActionQueue envPg [DocumentsAct (SelectSortOrder SortTitleAsc)] sPage2
@@ -1523,7 +1547,7 @@ spec = do
             wsSorted.filterState.sortOrder `shouldBe` SortTitleAsc
             map (.id) wsSorted.documentSummaries `shouldBe` [docB.id, docA.id, docC.id]
             urls <- readIORef reqUrlsRef
-            urls `shouldBe` ["/api/documents?offset=2", "/api/documents?sort=title_asc"]
+            urls `shouldBe` ["/api/documents?cursor=doc_pg_cur_1", "/api/documents?sort=title_asc"]
 
             -- Offline SelectSortOrder re-sorts cachedDocuments locally without HTTP
             uid <- mkSampleUserId "user-alice"
@@ -1544,7 +1568,7 @@ spec = do
             let staleSeq :: ReqSeq DocsListTag
                 staleSeq = mkReqSeq (wsOffSorted.listRequestSeq.unWrap - 1)
             (sIgnoredStale, _) <- runUpdateStep envPg
-                (DocumentsAct (MoreDocumentsLoaded sOffSorted.device.authSessionSeq staleSeq 0 (Right (mkDocumentListResponse [sA] 1))))
+                (DocumentsAct (MoreDocumentsLoaded sOffSorted.device.authSessionSeq staleSeq (Right (mkDocumentListResponse [sA] 1))))
                 sOffSorted
             wsIgnoredStale <- expectWorkspace sIgnoredStale
             map (.id) wsIgnoredStale.documentSummaries `shouldBe` [docC.id, docA.id, docB.id]
@@ -2045,9 +2069,17 @@ spec = do
             lblV  <- expectRight (mkSnapshotLabel "v1.0")
 
             let reqList :: HttpRequest
-                reqList = buildListRevisionsRequestWithFilter defaultApiBaseUrl docId True (Just "初稿") Nothing Nothing
+                reqList = buildListRevisionsRequestWithFilter defaultApiBaseUrl docId True (Just "初稿") Nothing Nothing Nothing
             reqList.url `shouldSatisfy` Txt.isInfixOf "named_only=true"
             reqList.url `shouldSatisfy` Txt.isInfixOf "q="
+
+            revCur <- expectRight (mkListCursor "rev_cur_abc")
+            limV   <- expectRight (mkListLimit 25)
+            offV   <- expectRight (mkListOffset 50)
+            let reqCur :: HttpRequest
+                reqCur = buildListRevisionsRequestWithFilter defaultApiBaseUrl docId True (Just "初稿") (Just limV) (Just offV) (Just revCur)
+            reqCur.url `shouldSatisfy` Txt.isInfixOf "cursor=rev_cur_abc"
+            reqCur.url `shouldNotSatisfy` Txt.isInfixOf "offset="
 
             let reqDefaultCtx :: HttpRequest
                 reqDefaultCtx = buildGetRevisionRequestWithContext defaultApiBaseUrl docId rev2 Nothing
@@ -2293,7 +2325,7 @@ spec = do
                     else if req.method == MethodGet && Txt.isInfixOf "/revisions" req.url
                         then do
                             let revs = if Txt.isInfixOf "named_only=true" req.url then [sum1] else [sum2, sum1]
-                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (clampNonNegativeInt (length revs))))))
+                            pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse revs (clampNonNegativeInt (length revs)) Nothing))))
                     else if req.method == MethodPut && Txt.isSuffixOf "/revisions/1/metadata" req.url
                         then do
                             let updatedSum1 :: RevisionSummary

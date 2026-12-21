@@ -14,6 +14,7 @@ module TamaTsuzura.Common.Validation
     , minListLimit
     , maxListLimit
     , defaultListLimit
+    , maxListCursorLength
     , maxBatchDocumentIds
     , maxBatchFetchDocumentIds
     , maxBatchFetchResponseBytes
@@ -105,6 +106,11 @@ maxListLimit = 200
 -- | 一覧取得件数上限 (@limit@) の既定値。
 defaultListLimit :: Int
 defaultListLimit = 50
+
+-- | 不透明カーソル (@cursor@ / @next_cursor@) の最大文字数。
+-- 255 文字の多バイト UTF-8 タイトルとメタデータを含む Base64URL JSON カーソルを安全に収容する上限。
+maxListCursorLength :: Int
+maxListCursorLength = 2048
 
 -- | 文書一括操作 API (@POST /api/documents/batch@) で 1 リクエストに指定できる文書 ID の最大件数。
 -- 共有ホスティング CGI のタイムアウト・SQLite バインド上限・32-bit Wasm メモリ制約を保護する。
@@ -315,6 +321,10 @@ data QueryValidationError
       -- ^ 一覧取得件数上限が許容範囲外である (実際値, 下限, 上限)
     | NegativeListOffset !Int
       -- ^ 一覧取得オフセットが負数である
+    | InvalidListCursor !Text
+      -- ^ 一覧取得カーソル (@cursor@) の書式・バージョン・ソート順または対象文書が不正である
+    | CursorAndOffsetConflict
+      -- ^ 一覧取得で @cursor@ と @offset@ が同時指定された
     | EmptyBatchDocuments
       -- ^ 文書一括操作の対象文書 ID リストが空である
     | TooManyBatchDocuments !Int !Int
@@ -354,6 +364,10 @@ instance ToText QueryValidationError where
         "List limit " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
     toText (NegativeListOffset actual) =
         "List offset must be non-negative, got " <> showInt actual
+    toText (InvalidListCursor detail) =
+        "Invalid pagination cursor: " <> detail
+    toText CursorAndOffsetConflict =
+        "Cannot specify both cursor and offset"
     toText EmptyBatchDocuments =
         "Batch document_ids must not be empty"
     toText (TooManyBatchDocuments actual limit) =
@@ -694,6 +708,8 @@ queryErrorField SearchQueryTooLong{}          = "q"
 queryErrorField SearchQueryContainsControlChar = "q"
 queryErrorField ListLimitOutOfRange{}         = "limit"
 queryErrorField NegativeListOffset{}          = "offset"
+queryErrorField InvalidListCursor{}           = "cursor"
+queryErrorField CursorAndOffsetConflict       = "cursor"
 queryErrorField EmptyBatchDocuments           = "document_ids"
 queryErrorField TooManyBatchDocuments{}       = "document_ids"
 queryErrorField EmptyBatchTags                = "tags"

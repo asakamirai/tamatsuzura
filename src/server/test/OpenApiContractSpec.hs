@@ -56,6 +56,7 @@ import           TamaTsuzura.Common.Api
     , healthOk
     , mkApiError
     , mkApiErrorWithReason
+    , mkListCursor
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -72,7 +73,7 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     )
 import           TamaTsuzura.Common.Diff         (emptyUnifiedDiff)
-import           TamaTsuzura.Common.DocLink      (BacklinkItem(..), BacklinksResponse(..))
+import           TamaTsuzura.Common.DocLink      (BacklinkItem(..), BacklinksResponse, mkBacklinksResponse)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -301,6 +302,7 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         sToken  <- either (fail . show) pure (mkShareToken "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-ab")
         revId   <- either (fail . show) pure (mkRevisionId "rev-contract-1")
         cHash   <- either (fail . show) pure (mkContentHash (Txt.replicate 64 "a"))
+        sampleCursor <- either (fail . show) pure (mkListCursor "eyJ2IjoxfQ")
         maxBytes64 <- either (fail . Txt.unpack) pure (mkPositiveInt64 1024)
 
         let profile :: UserProfile
@@ -420,7 +422,7 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
 
             bootstrapResp :: WorkspaceBootstrapResponse
             bootstrapResp = emptyWorkspaceBootstrapResponse
-                { documents    = Just (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty)
+                { documents    = Just (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty Nothing)
                 , tags         = Just emptyTagListResponse
                 , folders      = Just emptyFolderListResponse
                 , templates    = Just (TemplateListResponse [sampleTpl])
@@ -452,7 +454,8 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         assertJsonMatchesSchema doc "DeleteTagRequest" DeleteTagRequest { tag = tagVal }
         assertJsonMatchesSchema doc "DocumentSummary" sampleSummary
         assertJsonMatchesSchema doc "Document" sampleDoc
-        assertJsonMatchesSchema doc "DocumentListResponse" (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty)
+        assertJsonMatchesSchema doc "DocumentListResponse" (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty Nothing)
+        assertJsonMatchesSchema doc "DocumentListResponse" (DocumentListResponse [sampleSummary] (clampNonNegativeInt 1) Map.empty (Just sampleCursor))
         assertJsonMatchesSchema doc "DocumentBatchResponse" (DocumentBatchResponse [docId] [])
         let nonEmptyTags :: TagListResponse
             nonEmptyTags = TagListResponse
@@ -479,10 +482,17 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         assertJsonMatchesSchema doc "UserPreferencesResponse" (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
         assertJsonMatchesSchema doc "CursorPositionsResponse" (CursorPositionsResponse [])
         assertJsonMatchesSchema doc "BatchUpsertCursorsResponse" (BatchUpsertCursorsResponse zeroNonNegativeInt zeroNonNegativeInt)
-        assertJsonMatchesSchema doc "BacklinksResponse" (BacklinksResponse [BacklinkItem docId title (Just folder) FormatMarkdown sampleTime "excerpt"] (clampNonNegativeInt 1))
+        let sampleBacklinks :: BacklinksResponse
+            sampleBacklinks = mkBacklinksResponse [BacklinkItem docId title (Just folder) FormatMarkdown sampleTime "excerpt"] False
+        assertJsonMatchesSchema doc "BacklinksResponse" sampleBacklinks
+        assertJsonMatchesSchema doc "BacklinksResponse" (mkBacklinksResponse [] True)
+        case Aeson.toJSON sampleBacklinks of
+            Object km -> Set.fromList (map Key.toText (KeyMap.keys km)) `shouldBe` Set.fromList ["backlinks", "returned_count", "truncated"]
+            other     -> expectationFailure ("Expected BacklinksResponse JSON object, got: " <> show other)
         assertJsonMatchesSchema doc "RevisionSummary" revSummary
         assertJsonMatchesSchema doc "RevisionDetail" revDetail
-        assertJsonMatchesSchema doc "RevisionListResponse" (RevisionListResponse [revSummary] (clampNonNegativeInt 1))
+        assertJsonMatchesSchema doc "RevisionListResponse" (RevisionListResponse [revSummary] (clampNonNegativeInt 1) Nothing)
+        assertJsonMatchesSchema doc "RevisionListResponse" (RevisionListResponse [revSummary] (clampNonNegativeInt 1) (Just sampleCursor))
         assertJsonMatchesSchema doc "RevisionCompareResponse" (RevisionCompareResponse docId revSummary revSummary emptyUnifiedDiff)
         assertJsonMatchesSchema doc "DocumentShareInfo" shareInfo
         assertJsonMatchesSchema doc "DocumentShareStatusResponse" ShareNotShared

@@ -10,6 +10,7 @@ module ApiSpec
 
 import           Control.Concurrent                 (threadDelay)
 import           Control.Exception                  (bracket)
+import           Control.Monad                      (forM_)
 import           Control.Monad.IO.Class             (liftIO)
 import qualified Data.Aeson                         as Aeson
 import qualified Data.Aeson.Key                     as Key
@@ -53,6 +54,7 @@ import           TamaTsuzura.Common.Api
     , FolderMutationResponse(..)
     , DocumentBatchResponse(..)
     , HealthStatus(..)
+    , ListCursor
     , SystemVersionInfo(..)
     , TagCountEntry(..)
     , TagFilter(..)
@@ -63,6 +65,7 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentListQuery
     , emptySystemVersionInfo
     , healthOk
+    , listCursorValue
     , listLimitValue
     , listOffsetValue
     )
@@ -76,6 +79,7 @@ import           TamaTsuzura.Common.DocLink         (BacklinkItem(..), Backlinks
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentFormat(..)
+    , DocumentId
     , DocumentSummary(..)
     , emptyDocumentBody
     , emptyDocumentTitle
@@ -92,11 +96,12 @@ import           TamaTsuzura.Common.Quantity
     , positiveIntValue
     , trashRetentionDaysValue
     )
+import           TamaTsuzura.Common.Revision        (RevisionListResponse(..))
 import           TamaTsuzura.Common.Search          (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Share           (DocumentShareStatusResponse(..))
 import           TamaTsuzura.Common.Template        (DocumentTemplate(..), TemplateListResponse(..))
 import           TamaTsuzura.Common.Text            (ToText(..))
-import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes, maxTemplateBodyBytes)
+import           TamaTsuzura.Common.Validation      (maxDocumentBodyBytes, maxListCursorLength, maxTemplateBodyBytes)
 import           TamaTsuzura.Server.Api
     ( ApiRoutePolicy(..)
     , RawDocumentListQuery(..)
@@ -210,6 +215,7 @@ apiSpec = do
     restEndpointSpec
     errorHandlingSpec
     m80RfApi05Spec
+    m80RfApi06Spec
 
 configSpec :: Spec
 configSpec = describe "Server configuration and CGI path normalization" $ do
@@ -568,6 +574,7 @@ queryParserSpec = describe "Query and path parameter validation" $ do
             , rawSort              = Just "title_asc"
             , rawLimit             = Just "25"
             , rawOffset            = Just "10"
+            , rawCursor            = Nothing
             }
         parsed.status `shouldBe` StatusAll
         case parsed.tagFilter of
@@ -701,6 +708,15 @@ queryParserSpec = describe "Query and path parameter validation" $ do
         assertFieldError "offset" (parseDocumentListQuery emptyRawDocumentListQuery { rawOffset = Just "xyz" })
         assertFieldError "offset" (parseDocumentListQuery emptyRawDocumentListQuery { rawOffset = Just "-1" })
         assertFieldError "offset" (parseDocumentListQuery emptyRawDocumentListQuery { rawOffset = Just "99999999999999999999999999" })
+        parsedCur <- mustRight $ parseDocumentListQuery emptyRawDocumentListQuery
+            { rawLimit  = Just "20"
+            , rawCursor = Just "eyJ2IjoxfQ"
+            }
+        fmap listCursorValue parsedCur.cursor `shouldBe` Just "eyJ2IjoxfQ"
+        assertFieldError "cursor" (parseDocumentListQuery emptyRawDocumentListQuery { rawCursor = Just "" })
+        assertFieldError "cursor" (parseDocumentListQuery emptyRawDocumentListQuery { rawCursor = Just "bad!cursor" })
+        assertFieldError "cursor" (parseDocumentListQuery emptyRawDocumentListQuery { rawCursor = Just (Txt.replicate (maxListCursorLength + 1) "a") })
+        assertFieldError "cursor" (parseDocumentListQuery emptyRawDocumentListQuery { rawCursor = Just "eyJ2IjoxfQ", rawOffset = Just "0" })
         assertFieldError "id" (parseDocumentIdParam "bad!id")
 
 restEndpointSpec :: Spec
@@ -1264,7 +1280,8 @@ restEndpointSpec = describe "WAI / Servant REST API endpoints" $ do
                     resBl <- sendJsonRequest Http.methodGet ("/api/documents/" <> TxtEnc.encodeUtf8 (toText tgt.id) <> "/backlinks") aliceRead Nothing
                     WaiTest.assertStatus 200 resBl
                     bl <- liftDecode resBl :: WaiTest.Session BacklinksResponse
-                    liftEq (nonNegativeIntValue bl.total) 1
+                    liftEq (nonNegativeIntValue bl.returnedCount) 1
+                    liftEq bl.truncated False
                     liftEq (map (.id) bl.backlinks) [src.id]
 
                     -- Bob cannot inspect Alice's document backlinks (404)
@@ -2571,6 +2588,161 @@ m80RfApi05Spec = describe "M80 Phase 1 (RF-API-05): /api/me/* canonical routes, 
                     WaiTest.assertStatus 204 resLegDel
                     liftEq (lookup authUserIdResponseHeaderName (WaiTest.simpleHeaders resLegDel)) Nothing
                     WaiTest.assertStatus 401 =<< sendJsonRequest Http.methodGet "/api/auth/me" [(Http.hCookie, legNewCookie)] Nothing
+                )
+                app
+
+m80RfApi06Spec :: Spec
+m80RfApi06Spec = describe "M80 Phase 2 (RF-API-06): HTTP cursor pagination and BacklinksResponse JSON contract" $ do
+    it "paginates GET /api/documents via next_cursor with mid-pagination stability, supports bootstrap handoff, and rejects bad/conflicting cursors with 400 field=cursor" $
+        withTestApp $ \ app ->
+            WaiTest.runSession
+                ( do
+                    sess <- registerTestUser "m80_cursor_api"
+                    let readHdrs :: Http.RequestHeaders
+                        readHdrs = [(Http.hCookie, sess.cookie)]
+                        writeHdrs :: Http.RequestHeaders
+                        writeHdrs = [(Http.hCookie, sess.cookie), (csrfHeaderName, sess.csrf)]
+
+                        createDoc :: Text -> Text -> Bool -> WaiTest.Session Document
+                        createDoc rawTitle rawBody pinned = do
+                            let payload :: LazyBS.ByteString
+                                payload = Aeson.encode $ Aeson.object
+                                    [ "title"     Aeson..= rawTitle
+                                    , "body"      Aeson..= rawBody
+                                    , "is_pinned" Aeson..= pinned
+                                    ]
+                            res <- sendJsonRequest Http.methodPost "/api/documents" writeHdrs (Just payload)
+                            WaiTest.assertStatus 201 res
+                            liftDecode res
+
+                    dB <- createDoc "B-doc" "v1" False
+                    dC <- createDoc "C-doc" "See [[B-doc]]" False
+                    dD <- createDoc "D-doc" "body d" False
+                    dE <- createDoc "E-doc" "body e" False
+                    dPin <- createDoc "Z-pinned" "pinned body" True
+
+                    -- Add a 2nd revision to dB so GET /revisions?limit=1 emits a valid revision cursor
+                    let dBPath :: ByteString
+                        dBPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText dB.id)
+                    resUpdB <- sendJsonRequest Http.methodPut dBPath writeHdrs
+                        (Just "{\"title\":\"B-doc\",\"body\":\"v2\",\"format\":\"markdown\",\"tags\":[]}")
+                    WaiTest.assertStatus 200 resUpdB
+
+                    -- Verify GET /api/documents/{id}/backlinks emits returned_count & truncated (never total)
+                    resBl <- sendJsonRequest Http.methodGet (dBPath <> "/backlinks") readHdrs Nothing
+                    WaiTest.assertStatus 200 resBl
+                    blVal <- liftDecode resBl :: WaiTest.Session Aeson.Value
+                    case blVal of
+                        Aeson.Object km ->
+                            liftEq (Set.fromList (map Key.toText (KeyMap.keys km)))
+                                (Set.fromList ["backlinks", "returned_count", "truncated"])
+                        other ->
+                            liftIO (expectationFailure ("Expected BacklinksResponse JSON object, got: " <> show other))
+                    bl <- liftDecode resBl :: WaiTest.Session BacklinksResponse
+                    liftEq (nonNegativeIntValue bl.returnedCount) 1
+                    liftEq bl.truncated False
+                    liftEq (map (.id) bl.backlinks) [dC.id]
+
+                    -- 1. Full walk over GET /api/documents?sort=title_asc&limit=2 matches single full fetch
+                    resFull <- sendJsonRequest Http.methodGet "/api/documents?sort=title_asc&limit=50" readHdrs Nothing
+                    WaiTest.assertStatus 200 resFull
+                    fullList <- liftDecode resFull :: WaiTest.Session DocumentListResponse
+                    liftEq fullList.nextCursor Nothing
+                    liftEq (map (.id) fullList.documents) [dPin.id, dB.id, dC.id, dD.id, dE.id]
+
+                    let walkHttpPages :: ByteString -> Maybe ListCursor -> [[DocumentId]] -> Int -> WaiTest.Session [DocumentId]
+                        walkHttpPages basePath mCur accRev expectedTotal = do
+                            let url :: ByteString
+                                url = case mCur of
+                                    Nothing  -> basePath
+                                    Just cur -> basePath <> "&cursor=" <> TxtEnc.encodeUtf8 (listCursorValue cur)
+                            res <- sendJsonRequest Http.methodGet url readHdrs Nothing
+                            WaiTest.assertStatus 200 res
+                            page <- liftDecode res :: WaiTest.Session DocumentListResponse
+                            liftEq (nonNegativeIntValue page.total) expectedTotal
+                            let nextAcc :: [[DocumentId]]
+                                nextAcc = map (.id) page.documents : accRev
+                            case page.nextCursor of
+                                Nothing      -> pure (concat (reverse nextAcc))
+                                Just nextCur -> walkHttpPages basePath (Just nextCur) nextAcc expectedTotal
+
+                    walkedTitle <- walkHttpPages "/api/documents?sort=title_asc&limit=2" Nothing [] 5
+                    liftEq walkedTitle [dPin.id, dB.id, dC.id, dD.id, dE.id]
+
+                    -- 2. Workspace bootstrap emits next_cursor and hands off cleanly to GET /api/documents?cursor=...
+                    resBoot <- sendJsonRequest Http.methodGet "/api/workspace/bootstrap?include=documents&limit=2" readHdrs Nothing
+                    WaiTest.assertStatus 200 resBoot
+                    boot <- liftDecode resBoot :: WaiTest.Session WorkspaceBootstrapResponse
+                    (bootIds, bootCur) <- case boot.documents of
+                        Just dl -> case dl.nextCursor of
+                            Just c  -> pure (map (.id) dl.documents, c)
+                            Nothing -> liftIO (expectationFailure "Expected next_cursor in bootstrap documents") >> liftIO (fail "unreachable")
+                        Nothing -> liftIO (expectationFailure "Expected documents section in bootstrap") >> liftIO (fail "unreachable")
+                    liftEq (length bootIds) 2
+                    bootRestIds <- walkHttpPages "/api/documents?limit=2" (Just bootCur) [] 5
+                    liftEq (length (bootIds <> bootRestIds)) 5
+                    liftEq (Set.size (Set.fromList (bootIds <> bootRestIds))) 5
+
+                    -- 3. Obtain a valid revision cursor and a valid updated_desc doc cursor for negative tests
+                    resRevPage <- sendJsonRequest Http.methodGet (dBPath <> "/revisions?limit=1") readHdrs Nothing
+                    WaiTest.assertStatus 200 resRevPage
+                    revPage <- liftDecode resRevPage :: WaiTest.Session RevisionListResponse
+                    revCur <- case revPage.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Expected revision next_cursor") >> liftIO (fail "unreachable")
+
+                    let bootCurBytes :: ByteString
+                        bootCurBytes = TxtEnc.encodeUtf8 (listCursorValue bootCur)
+
+                        badUrls :: [ByteString]
+                        badUrls =
+                            [ "/api/documents?cursor="
+                            , "/api/documents?cursor=a"
+                            , "/api/documents?cursor=bm90LWpzb24"
+                            , "/api/documents?cursor=WzFd"
+                            , "/api/documents?cursor=" <> TxtEnc.encodeUtf8 (listCursorValue revCur)
+                            , "/api/documents?sort=updated_asc&cursor=" <> bootCurBytes
+                            , "/api/documents?cursor=" <> bootCurBytes <> "&offset=0"
+                            ]
+                    forM_ badUrls $ \ badUrl -> do
+                        resBad <- sendJsonRequest Http.methodGet badUrl readHdrs Nothing
+                        WaiTest.assertStatus 400 resBad
+                        badErr <- liftDecode resBad :: WaiTest.Session ApiError
+                        liftEq badErr.code ErrValidation
+                        liftEq badErr.field (Just "cursor")
+
+                    -- 4. Mid-pagination stability over HTTP (sort=title_asc, unpinned docs):
+                    --    Page 1 returns [dPin, dB]; insert "A-new" before dB & delete dB (anchor) -> Page 2 still returns [dC, dD]!
+                    resStab1 <- sendJsonRequest Http.methodGet "/api/documents?sort=title_asc&limit=2" readHdrs Nothing
+                    WaiTest.assertStatus 200 resStab1
+                    stab1 <- liftDecode resStab1 :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) stab1.documents) [dPin.id, dB.id]
+                    stabCur1 <- case stab1.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Expected next_cursor on stability page 1") >> liftIO (fail "unreachable")
+
+                    _ <- createDoc "A-new" "inserted before anchor" False
+                    resDelB <- sendJsonRequest Http.methodDelete dBPath writeHdrs Nothing
+                    WaiTest.assertStatus 200 resDelB
+
+                    resStab2 <- sendJsonRequest Http.methodGet
+                        ("/api/documents?sort=title_asc&limit=2&cursor=" <> TxtEnc.encodeUtf8 (listCursorValue stabCur1))
+                        readHdrs Nothing
+                    WaiTest.assertStatus 200 resStab2
+                    stab2 <- liftDecode resStab2 :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) stab2.documents) [dC.id, dD.id]
+                    liftEq (nonNegativeIntValue stab2.total) 5
+                    stabCur2 <- case stab2.nextCursor of
+                        Just c  -> pure c
+                        Nothing -> liftIO (expectationFailure "Expected next_cursor on stability page 2") >> liftIO (fail "unreachable")
+
+                    resStab3 <- sendJsonRequest Http.methodGet
+                        ("/api/documents?sort=title_asc&limit=2&cursor=" <> TxtEnc.encodeUtf8 (listCursorValue stabCur2))
+                        readHdrs Nothing
+                    WaiTest.assertStatus 200 resStab3
+                    stab3 <- liftDecode resStab3 :: WaiTest.Session DocumentListResponse
+                    liftEq (map (.id) stab3.documents) [dE.id]
+                    liftEq stab3.nextCursor Nothing
                 )
                 app
 

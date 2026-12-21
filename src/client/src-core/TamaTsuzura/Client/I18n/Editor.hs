@@ -201,6 +201,8 @@ data EditorToolsMessages = EditorToolsMessages
       -- ^ オフラインキャッシュ算出バックリンクを示すバッジ (M67 Phase 3)
     , backlinksRefreshLabel           :: !Text
       -- ^ バックリンク再読込ボタンラベル (M67 Phase 3)
+    , backlinksTruncatedNote          :: !Text
+      -- ^ 上限件数超過によりバックリンク一覧が切り詰められた際の補足案内 (M80 RF-API-06)
     , backlinksUnresolvedNoticePrefix :: !Text
       -- ^ 未作成の @[[文書タイトル]]@ クリック時の通知接頭辞 (M67 Phase 3)
     , exportPreviewHeading            :: !Text
@@ -823,6 +825,7 @@ jaEditorToolsMessages = EditorToolsMessages
     , backlinksEmpty                  = "この文書を参照している文書はまだありません。"
     , backlinksOfflineBadge           = "オフラインキャッシュ"
     , backlinksRefreshLabel           = "再読込"
+    , backlinksTruncatedNote          = "上限（200件）を超えるバックリンクがあるため、最新200件のみ表示しています。"
     , backlinksUnresolvedNoticePrefix = "リンク先の文書が見つかりません: "
     , exportPreviewHeading            = "変換結果プレビュー"
     , exportPreviewTruncatedPrefix    = "（先頭 "
@@ -1012,6 +1015,7 @@ enEditorToolsMessages = EditorToolsMessages
     , backlinksEmpty                  = "No other documents link here yet."
     , backlinksOfflineBadge           = "Offline cache"
     , backlinksRefreshLabel           = "Reload"
+    , backlinksTruncatedNote          = "Showing the 200 most recent backlinks (more exist)."
     , backlinksUnresolvedNoticePrefix = "Linked document not found: "
     , exportPreviewHeading            = "Converted Output Preview"
     , exportPreviewTruncatedPrefix    = " (showing first "

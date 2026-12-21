@@ -31,6 +31,7 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.DocLink
     ( BacklinkItem(..)
     , BacklinksResponse(..)
+    , mkBacklinksResponse
     , ExtractedDocLink(..)
     , ParsedWikiLink(..)
     , extractDocumentLinksWithSnippets
@@ -88,7 +89,7 @@ import           TamaTsuzura.Common.Preferences
     , mergeUserPreferencesPayload
     , validateUserPreferencesPayload
     )
-import           TamaTsuzura.Common.Quantity (clampNonNegativeInt, positiveIntValue)
+import           TamaTsuzura.Common.Quantity (positiveIntValue)
 import           TamaTsuzura.Common.Search
     ( ParsedSearchQuery(..)
     , SearchMatchInfo(..)
@@ -932,7 +933,7 @@ spec = do
                 , LinkByTitle "StillVisibleAfterUnclosed"
                 ]
 
-        it "round-trips BacklinkItem and BacklinksResponse JSON with snake_case updated_at" $ do
+        it "round-trips BacklinkItem and BacklinksResponse JSON with returned_count, truncated, and snake_case updated_at" $ do
             did <- either (fail . show) pure (mkDocumentId "doc-src-1")
             ttl <- either (fail . show) pure (mkDocumentTitle "参照元文書")
             fp  <- either (fail . show) pure (mkFolderPath "novel/notes")
@@ -941,11 +942,21 @@ spec = do
                 item :: BacklinkItem
                 item = BacklinkItem did ttl (Just fp) FormatMarkdown ts "本文から[[対象]]を参照"
                 resp :: BacklinksResponse
-                resp = BacklinksResponse [item] (clampNonNegativeInt 1)
+                resp = mkBacklinksResponse [item] False
+                respTrunc :: BacklinksResponse
+                respTrunc = mkBacklinksResponse [item] True
                 encoded :: Text
                 encoded = Txt.pack (show (Aeson.encode resp))
             encoded `shouldSatisfy` Txt.isInfixOf "updated_at"
+            encoded `shouldSatisfy` Txt.isInfixOf "returned_count"
+            encoded `shouldSatisfy` Txt.isInfixOf "truncated"
             Aeson.decode (Aeson.encode resp) `shouldBe` Just resp
+            Aeson.decode (Aeson.encode respTrunc) `shouldBe` Just respTrunc
+            -- Mismatched returned_count or missing truncated must be rejected
+            (Aeson.decode "{\"backlinks\":[],\"returned_count\":1,\"truncated\":false}" :: Maybe BacklinksResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"backlinks\":[],\"total\":0}" :: Maybe BacklinksResponse)
+                `shouldBe` Nothing
 
         it "QuickCheck: extractDocumentLinksWithSnippets is bounded, deterministic, and empty for PlainText" $
             property $ \ (rawStr :: String) ->

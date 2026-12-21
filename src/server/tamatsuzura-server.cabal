@@ -55,6 +55,7 @@ library
     TamaTsuzura.Server.Storage.Auth
     TamaTsuzura.Server.Storage.Backlink
     TamaTsuzura.Server.Storage.Connection
+    TamaTsuzura.Server.Storage.Cursor
     TamaTsuzura.Server.Storage.Document
     TamaTsuzura.Server.Storage.DocumentQuery
     TamaTsuzura.Server.Storage.DocumentRow

@@ -10,6 +10,7 @@ module StorageSpec
 
 import           Control.Concurrent                (forkIO, newEmptyMVar, putMVar, takeMVar, threadDelay, tryPutMVar)
 import           Control.Exception                 (SomeException, bracket, finally, throwIO, try)
+import           Control.Monad                     (forM_, when)
 import           Control.Monad.IO.Class            (liftIO)
 import qualified Data.ByteString                   as BS
 import           Data.IORef                        (atomicModifyIORef', newIORef, readIORef)
@@ -46,6 +47,7 @@ import           TamaTsuzura.Common.Api
     , FolderFilter(..)
     , FolderListResponse(..)
     , FolderMutationResponse(..)
+    , ListCursor
     , RenameFolderRequest(..)
     , RenameTagRequest(..)
     , SearchQuery
@@ -59,6 +61,7 @@ import           TamaTsuzura.Common.Api
     , defaultDocumentListQuery
     , emptyFolderListResponse
     , emptyTagListResponse
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -72,7 +75,7 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
-import           TamaTsuzura.Common.DocLink        (BacklinkItem(..), BacklinksResponse(..))
+import           TamaTsuzura.Common.DocLink        (BacklinkItem(..), BacklinksResponse(..), maxBacklinksPerQuery)
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
@@ -226,6 +229,13 @@ import           TamaTsuzura.Server.Storage
     )
 import           TamaTsuzura.Server.Storage.Auth       (StoredUser(..), createUserWith, deleteUserById)
 import           TamaTsuzura.Server.Storage.Connection (synchronousPragmaForJournalMode)
+import           TamaTsuzura.Server.Storage.Cursor
+    ( DocumentCursorKey(..)
+    , decodeDocumentCursor
+    , decodeRevisionCursor
+    , encodeDocumentCursor
+    , encodeRevisionCursor
+    )
 import           TamaTsuzura.Server.Storage.FileMode   (getPosixPermissionBits, setPosixPermissionBits)
 import           TamaTsuzura.Server.Storage.IndexSync  (rebuildFtsIndexInTx)
 import           TamaTsuzura.Server.Storage.Migrations (initializeSchema, schemaMigrations)
@@ -252,7 +262,7 @@ import           TamaTsuzura.Server.Storage.Tx
     )
 import           TamaTsuzura.Server.Storage.Usage      (computeExactUserStorageBytesInTx, userStorageBytesInTx)
 import           TamaTsuzura.Server.TextUtil           (asciiToLower, escapeLikePattern)
-import           Test.Hspec                        (Spec, describe, it, shouldBe, shouldSatisfy)
+import           Test.Hspec                        (Spec, describe, it, shouldBe, shouldNotBe, shouldSatisfy)
 
 storageSpec :: Spec
 storageSpec = do
@@ -272,6 +282,7 @@ storageSpec = do
     m71StorageUsageAndTrashRetentionSpec
     m75MigrationAndSetBasedSqlSpec
     m77SchemaOverhaulSpec
+    m80CursorPaginationAndBacklinksSpec
     corruptedDataSpec
 
 configAndUtilSpec :: Spec
@@ -1006,7 +1017,12 @@ listQueryAndMetadataSpec = describe "Document listing, filtering, search, pagina
         withInMemory $ \ storage -> do
             ownerId <- seedUser storage "user-1" "alice"
             emptyList <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
-            emptyList `shouldBe` DocumentListResponse { documents = [], total = zeroNonNegativeInt, searchMatches = Map.empty }
+            emptyList `shouldBe` DocumentListResponse
+                { documents     = []
+                , total         = zeroNonNegativeInt
+                , searchMatches = Map.empty
+                , nextCursor    = Nothing
+                }
             emptyTags <- mustRight =<< listTags storage ownerId
             emptyTags `shouldBe` emptyTagListResponse
             emptyFolders <- mustRight =<< listFolders storage ownerId StatusActive
@@ -2658,7 +2674,8 @@ m67BacklinksSpec = describe "M67 Phase 3: Document links index and owner-isolate
 
             -- Initial backlinks: srcUrl (t3, newer) then srcWiki (t2); excludes self, plain_text, and Bob
             bl1 <- mustRight =<< listDocumentBacklinks storage alice tgt.id
-            nonNegativeIntValue bl1.total `shouldBe` 2
+            nonNegativeIntValue bl1.returnedCount `shouldBe` 2
+            bl1.truncated `shouldBe` False
             map (.id) bl1.backlinks `shouldBe` [srcUrl.id, srcWiki.id]
 
             -- Bob requesting Alice's target document gets DocumentNotFound
@@ -3473,6 +3490,288 @@ m77SchemaOverhaulSpec = describe "M77 Phase 2: Option B FTS5, structured rate li
                 , purgedCount        = clampNonNegativeInt 0
                 }
             pure (Right ()))
+
+m80CursorPaginationAndBacklinksSpec :: Spec
+m80CursorPaginationAndBacklinksSpec = describe "M80 Phase 2 (RF-API-06): Cursor pagination and backlinks truncation" $ do
+    it "encodes and decodes document and revision cursors across all sort orders and rejects tampered payloads" $ do
+        docId1 <- mustRight (mkDocumentId "doc-cur-1")
+        docId2 <- mustRight (mkDocumentId "doc-cur-2")
+        rev3 <- mustRight (mkRevisionNumber 3)
+        let baseKey :: DocumentCursorKey
+            baseKey = DocumentCursorKey
+                { isPinned   = 1
+                , updatedAt  = 1766200000123456
+                , createdAt  = 1766100000654321
+                , titleLower = "日本語テスト alpha"
+                , deletedAt  = Just 1766250000000000
+                , docId      = docId1
+                }
+            allSorts :: [DocumentSortOrder]
+            allSorts = [minBound .. maxBound]
+
+        forM_ allSorts $ \ sortOrd -> do
+            cur <- mustRight (encodeDocumentCursor sortOrd baseKey)
+            decoded <- mustRight (decodeDocumentCursor sortOrd cur)
+            decoded.isPinned `shouldBe` baseKey.isPinned
+            decoded.docId `shouldBe` baseKey.docId
+            case sortOrd of
+                SortUpdatedDesc -> decoded.updatedAt `shouldBe` baseKey.updatedAt
+                SortUpdatedAsc  -> decoded.updatedAt `shouldBe` baseKey.updatedAt
+                SortCreatedDesc -> decoded.createdAt `shouldBe` baseKey.createdAt
+                SortCreatedAsc  -> decoded.createdAt `shouldBe` baseKey.createdAt
+                SortTitleAsc    -> do
+                    decoded.titleLower `shouldBe` baseKey.titleLower
+                    decoded.updatedAt `shouldBe` baseKey.updatedAt
+                SortTitleDesc   -> do
+                    decoded.titleLower `shouldBe` baseKey.titleLower
+                    decoded.updatedAt `shouldBe` baseKey.updatedAt
+                SortDeletedDesc -> do
+                    decoded.deletedAt `shouldBe` baseKey.deletedAt
+                    decoded.updatedAt `shouldBe` baseKey.updatedAt
+                SortDeletedAsc  -> do
+                    decoded.deletedAt `shouldBe` baseKey.deletedAt
+                    decoded.updatedAt `shouldBe` baseKey.updatedAt
+
+        -- SortDeletedDesc / SortDeletedAsc round-trip with deletedAt = Nothing (active docs in StatusAll)
+        let activeKey :: DocumentCursorKey
+            activeKey = baseKey { isPinned = 0, deletedAt = Nothing }
+        forM_ [SortDeletedDesc, SortDeletedAsc] $ \ sortOrd -> do
+            cur <- mustRight (encodeDocumentCursor sortOrd activeKey)
+            decoded <- mustRight (decodeDocumentCursor sortOrd cur)
+            decoded.deletedAt `shouldBe` Nothing
+            decoded.updatedAt `shouldBe` activeKey.updatedAt
+
+        -- Revision cursor round-trip and wrong-document / wrong-kind rejection
+        revCur <- mustRight (encodeRevisionCursor docId1 rev3)
+        decodeRevisionCursor docId1 revCur `shouldBe` Right rev3
+        decodeRevisionCursor docId2 revCur `shouldSatisfy` isInvalidCursorVal
+        decodeDocumentCursor SortUpdatedDesc revCur `shouldSatisfy` isInvalidCursorVal
+
+        -- Document cursor sort mismatch & wrong kind on revision decoder
+        docCurUpd <- mustRight (encodeDocumentCursor SortUpdatedDesc baseKey)
+        decodeDocumentCursor SortUpdatedAsc docCurUpd `shouldSatisfy` isInvalidCursorVal
+        decodeDocumentCursor SortTitleAsc docCurUpd `shouldSatisfy` isInvalidCursorVal
+        decodeRevisionCursor docId1 docCurUpd `shouldSatisfy` isInvalidCursorVal
+
+        -- Malformed base64url, non-JSON, non-object JSON, wrong version, bad pinned flag, missing sort key, r=0
+        let malformedDocVectors :: [Text]
+            malformedDocVectors =
+                [ "a"
+                , "e31" -- non-canonical Base64URL (trailing unused bit set; canonical for "{}" is "e30")
+                , "bm90LWpzb24"
+                , "WzFd"
+                , "eyJ2IjoyLCJrIjoiZG9jIiwicyI6InVwZGF0ZWRfZGVzYyIsInAiOjAsImlkIjoiZC0xIiwidSI6MX0"
+                , "eyJ2IjoxLCJrIjoiZG9jIiwicyI6InVwZGF0ZWRfZGVzYyIsInAiOjIsImlkIjoiZC0xIiwidSI6MX0"
+                ]
+        forM_ malformedDocVectors $ \ rawVec -> do
+            cur <- mustRight (mkListCursor rawVec)
+            decodeDocumentCursor SortUpdatedDesc cur `shouldSatisfy` isInvalidCursorVal
+
+        missingDelCur <- mustRight (mkListCursor "eyJ2IjoxLCJrIjoiZG9jIiwicyI6ImRlbGV0ZWRfZGVzYyIsInAiOjAsImlkIjoiZC0xIiwidSI6MX0")
+        decodeDocumentCursor SortDeletedDesc missingDelCur `shouldSatisfy` isInvalidCursorVal
+
+        revZeroCur <- mustRight (mkListCursor "eyJ2IjoxLCJrIjoicmV2IiwiZG9jIjoiZC0xIiwiciI6MH0")
+        revWrongVerCur <- mustRight (mkListCursor "eyJ2IjoyLCJrIjoicmV2IiwiZG9jIjoiZC0xIiwiciI6MX0")
+        docD1 <- mustRight (mkDocumentId "d-1")
+        decodeRevisionCursor docD1 revZeroCur `shouldSatisfy` isInvalidCursorVal
+        decodeRevisionCursor docD1 revWrongVerCur `shouldSatisfy` isInvalidCursorVal
+
+    it "walks identical order without duplicates or gaps across all 8 DocumentSortOrder modes over mixed pinned/active/trashed docs" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "m80-cur-u1" "m80_cur_alice"
+            let t1 :: UTCTime
+                t1 = utcAt 2026 12 10 10 0 0 0
+                t2 :: UTCTime
+                t2 = utcAt 2026 12 10 11 0 0 0
+                t3 :: UTCTime
+                t3 = utcAt 2026 12 10 12 0 0 0
+                t4 :: UTCTime
+                t4 = utcAt 2026 12 10 13 0 0 0
+                tDel1 :: UTCTime
+                tDel1 = utcAt 2026 12 15 10 0 0 0
+                tDel2 :: UTCTime
+                tDel2 = utcAt 2026 12 15 12 0 0 0
+
+            -- 2 pinned active docs sharing identical timestamps & identical lowercase title
+            p1 <- seedDoc storage ownerId "doc-p-1" t2 "Alpha" "body" Nothing []
+            p2 <- seedDoc storage ownerId "doc-p-2" t2 "alpha" "body" Nothing []
+            _ <- mustRight =<< setDocumentPinned storage ownerId p1.id True
+            _ <- mustRight =<< setDocumentPinned storage ownerId p2.id True
+
+            -- 5 unpinned active docs with ties on created_at, updated_at, and title_lower + Unicode title
+            _ <- seedDoc storage ownerId "doc-a-1" t1 "Alpha" "body" Nothing []
+            _ <- seedDoc storage ownerId "doc-a-2" t3 "alpha" "body" Nothing []
+            _ <- seedDoc storage ownerId "doc-a-3" t3 "Beta" "body" Nothing []
+            _ <- seedDoc storage ownerId "doc-a-4" t3 "日本語タイトル" "body" Nothing []
+            a5 <- seedDoc storage ownerId "doc-a-5" t1 "Gamma" "body" Nothing []
+            -- Advance a5 updated_at separately from created_at so SortCreated* and SortUpdated* diverge
+            _ <- mustRight =<< updateDocumentAt storage ownerId a5.id t4 UpdateDocumentRequest
+                { title         = a5.title
+                , body          = DocumentBody "updated body"
+                , format        = FormatMarkdown
+                , folder        = Nothing
+                , tags          = emptyTagSet
+                , isPinned      = Nothing
+                , baseRevision  = Nothing
+                , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
+                }
+
+            -- 3 trashed docs (2 sharing identical deleted_at tDel2, 1 older deleted_at tDel1)
+            tr1 <- seedDoc storage ownerId "doc-t-1" t1 "Trashed Old" "body" Nothing []
+            tr2 <- seedDoc storage ownerId "doc-t-2" t2 "Trashed Tie A" "body" Nothing []
+            tr3 <- seedDoc storage ownerId "doc-t-3" t2 "Trashed Tie B" "body" Nothing []
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId tr1.id tDel1
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId tr2.id tDel2
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId tr3.id tDel2
+
+            lim1 <- mustRight (mkListLimit 1)
+            lim2 <- mustRight (mkListLimit 2)
+            lim50 <- mustRight (mkListLimit 50)
+            let allSorts :: [DocumentSortOrder]
+                allSorts = [minBound .. maxBound]
+
+            forM_ allSorts $ \ sortOrd -> do
+                fullRes <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                    { status = StatusAll
+                    , sort   = sortOrd
+                    , limit  = lim50
+                    }
+                fullRes.nextCursor `shouldBe` Nothing
+                let expectedIds :: [DocumentId]
+                    expectedIds = map (.id) fullRes.documents
+                    expectedTotal :: Int
+                    expectedTotal = length expectedIds
+                expectedTotal `shouldBe` 10
+
+                walked2 <- walkAllCursorPages storage ownerId
+                    defaultDocumentListQuery { status = StatusAll, sort = sortOrd, limit = lim2 }
+                    expectedTotal
+                walked2 `shouldBe` expectedIds
+
+                walked1 <- walkAllCursorPages storage ownerId
+                    defaultDocumentListQuery { status = StatusAll, sort = sortOrd, limit = lim1 }
+                    expectedTotal
+                walked1 `shouldBe` expectedIds
+
+            -- Mismatched sort order and wrong kind cursor fail with StorageValidationError
+            page1 <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery
+                { status = StatusAll
+                , sort   = SortUpdatedDesc
+                , limit  = lim2
+                }
+            curUpdDesc <- case page1.nextCursor of
+                Just c  -> pure c
+                Nothing -> fail "Expected nextCursor on page 1"
+            eMismatch <- listDocuments storage ownerId defaultDocumentListQuery
+                { status = StatusAll
+                , sort   = SortTitleAsc
+                , limit  = lim2
+                , cursor = Just curUpdDesc
+                }
+            eMismatch `shouldSatisfy` isInvalidCursorStorage
+
+            rev1 <- mustRight (mkRevisionNumber 1)
+            revCur <- mustRight (encodeRevisionCursor p1.id rev1)
+            eWrongKind <- listDocuments storage ownerId defaultDocumentListQuery
+                { status = StatusAll
+                , sort   = SortUpdatedDesc
+                , limit  = lim2
+                , cursor = Just revCur
+                }
+            eWrongKind `shouldSatisfy` isInvalidCursorStorage
+
+    it "keeps keyset pagination stable across concurrent inserts and deletions of prior/anchor rows" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "m80-cur-u2" "m80_cur_bob"
+            d1 <- seedDoc storage ownerId "doc-s-1" (utcAt 2026 12 10 10 0 1 0) "D1" "b" Nothing []
+            d2 <- seedDoc storage ownerId "doc-s-2" (utcAt 2026 12 10 10 0 2 0) "D2" "b" Nothing []
+            d3 <- seedDoc storage ownerId "doc-s-3" (utcAt 2026 12 10 10 0 3 0) "D3" "b" Nothing []
+            d4 <- seedDoc storage ownerId "doc-s-4" (utcAt 2026 12 10 10 0 4 0) "D4" "b" Nothing []
+            d5 <- seedDoc storage ownerId "doc-s-5" (utcAt 2026 12 10 10 0 5 0) "D5" "b" Nothing []
+            d6 <- seedDoc storage ownerId "doc-s-6" (utcAt 2026 12 10 10 0 6 0) "D6" "b" Nothing []
+            lim2 <- mustRight (mkListLimit 2)
+
+            p1 <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { limit = lim2 }
+            map (.id) p1.documents `shouldBe` [d6.id, d5.id]
+            nonNegativeIntValue p1.total `shouldBe` 6
+            cur1 <- case p1.nextCursor of
+                Just c  -> pure c
+                Nothing -> fail "Expected nextCursor on page 1"
+
+            -- Concurrent mutations before page 2: insert newer d7, soft-delete d6 and anchor d5
+            _ <- seedDoc storage ownerId "doc-s-7" (utcAt 2026 12 10 10 0 7 0) "D7" "b" Nothing []
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId d6.id (utcAt 2026 12 10 11 0 0 0)
+            _ <- mustRight =<< softDeleteDocumentAt storage ownerId d5.id (utcAt 2026 12 10 11 0 1 0)
+
+            -- Page 2 continues cleanly at [d4, d3] with no duplicates and no skips; total reflects current 5 active docs
+            p2 <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { limit = lim2, cursor = Just cur1 }
+            map (.id) p2.documents `shouldBe` [d4.id, d3.id]
+            nonNegativeIntValue p2.total `shouldBe` 5
+            cur2 <- case p2.nextCursor of
+                Just c  -> pure c
+                Nothing -> fail "Expected nextCursor on page 2"
+
+            p3 <- mustRight =<< listDocuments storage ownerId defaultDocumentListQuery { limit = lim2, cursor = Just cur2 }
+            map (.id) p3.documents `shouldBe` [d2.id, d1.id]
+            nonNegativeIntValue p3.total `shouldBe` 5
+            p3.nextCursor `shouldBe` Nothing
+
+    it "reports exact returned_count and truncated boundary on backlinks (200 vs 201 linking documents)" $
+        withInMemory $ \ storage -> do
+            ownerId <- seedUser storage "m80-bl-u1" "m80_bl_alice"
+            tgt <- seedDoc storage ownerId "doc-bl-hub" (utcAt 2026 12 10 0 0 0 0) "Hub Target" "Hub body" Nothing []
+
+            -- Seed exactly maxBacklinksPerQuery (200) linking documents
+            forM_ [1 :: Int .. maxBacklinksPerQuery] $ \ idx -> do
+                let rawId :: Text
+                    rawId = "doc-bl-src-" <> Txt.pack (show idx)
+                    ts :: UTCTime
+                    ts = utcAt 2026 12 10 1 (idx `div` 60) (idx `mod` 60) 0
+                _ <- seedDoc storage ownerId rawId ts ("Ref " <> Txt.pack (show idx)) "See [[Hub Target]]" Nothing []
+                pure ()
+
+            bl200 <- mustRight =<< listDocumentBacklinks storage ownerId tgt.id
+            nonNegativeIntValue bl200.returnedCount `shouldBe` maxBacklinksPerQuery
+            length bl200.backlinks `shouldBe` maxBacklinksPerQuery
+            bl200.truncated `shouldBe` False
+
+            -- Add 201st linking document with the newest timestamp -> truncated becomes True
+            newestSrc <- seedDoc storage ownerId "doc-bl-src-201" (utcAt 2026 12 10 5 0 0 0) "Ref 201" "See [[Hub Target]]" Nothing []
+            bl201 <- mustRight =<< listDocumentBacklinks storage ownerId tgt.id
+            nonNegativeIntValue bl201.returnedCount `shouldBe` maxBacklinksPerQuery
+            length bl201.backlinks `shouldBe` maxBacklinksPerQuery
+            bl201.truncated `shouldBe` True
+            case bl201.backlinks of
+                firstBl : _ -> firstBl.id `shouldBe` newestSrc.id
+                []          -> fail "Expected non-empty backlinks list"
+
+walkAllCursorPages :: StorageHandle -> UserId -> DocumentListQuery -> Int -> IO [DocumentId]
+walkAllCursorPages storage ownerId baseQuery expectedTotal = go Nothing []
+  where
+    go :: Maybe ListCursor -> [[DocumentId]] -> IO [DocumentId]
+    go mCur accRev = do
+        res <- mustRight =<< listDocuments storage ownerId baseQuery { cursor = mCur }
+        nonNegativeIntValue res.total `shouldBe` expectedTotal
+        let pageIds :: [DocumentId]
+            pageIds = map (.id) res.documents
+
+            nextAcc :: [[DocumentId]]
+            nextAcc = pageIds : accRev
+        when (isJust mCur) $
+            pageIds `shouldNotBe` []
+        case res.nextCursor of
+            Nothing      -> pure (concat (reverse nextAcc))
+            Just nextCur -> go (Just nextCur) nextAcc
+
+isInvalidCursorVal :: Either ValidationError a -> Bool
+isInvalidCursorVal (Left (QueryValError InvalidListCursor{})) = True
+isInvalidCursorVal _                                          = False
+
+isInvalidCursorStorage :: Either StorageError a -> Bool
+isInvalidCursorStorage (Left (StorageValidationError (QueryValError InvalidListCursor{}))) = True
+isInvalidCursorStorage _                                                                    = False
 
 seedUser :: StorageHandle -> Text -> Text -> IO UserId
 seedUser storage rawUid rawUname = do

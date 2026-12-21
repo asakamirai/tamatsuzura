@@ -344,6 +344,7 @@ import           TamaTsuzura.Common.Api
     , emptyWorkspaceBootstrapResponse
     , healthOk
     , mkDocumentListResponse
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     , mkSearchQuery
@@ -612,11 +613,20 @@ spec = do
                     , sort         = SortTitleAsc
                     , limit        = limitVal
                     , offset       = offsetVal
+                    , cursor       = Nothing
                     }
                 qs :: Text
                 qs = buildDocumentListQueryString query
             qs `shouldBe`
                 "?status=trashed&tag=%E4%BB%95%E4%BA%8B&folder=work%2Fnotes&include_subfolders=true&q=%E6%A4%9C%E7%B4%A2%20%26%20%E3%83%86%E3%82%B9%E3%83%88&sort=title_asc&limit=20&offset=40"
+
+            cursorVal <- expectRight (mkListCursor "eyJ2IjoxfQ")
+            let cursorQs :: Text
+                cursorQs = buildDocumentListQueryString query { cursor = Just cursorVal }
+            cursorQs `shouldSatisfy` Txt.isInfixOf "cursor=eyJ2IjoxfQ"
+            cursorQs `shouldNotSatisfy` Txt.isInfixOf "offset="
+            buildDocumentListQueryString defaultDocumentListQuery { cursor = Just cursorVal }
+                `shouldBe` "?cursor=eyJ2IjoxfQ"
 
         it "emits unfoldered=true for FolderFilterRoot and omits folder params for FolderFilterAll" $ do
             buildDocumentListQueryString defaultDocumentListQuery { folderFilter = FolderFilterAll }
@@ -813,6 +823,7 @@ spec = do
                     { documents     = [sampleSummary]
                     , total         = clampNonNegativeInt 1
                     , searchMatches = Map.empty
+                    , nextCursor    = Nothing
                     }
 
                 sampleTags :: TagListResponse

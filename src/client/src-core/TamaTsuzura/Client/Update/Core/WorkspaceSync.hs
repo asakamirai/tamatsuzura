@@ -198,9 +198,8 @@ import           TamaTsuzura.Common.Api
     ( BootstrapSection(..)
     , DocumentStatusFilter
     , FolderListResponse(..)
-    , ListOffset
+    , ListCursor
     , defaultDocumentSortOrder
-    , mkListOffset
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -334,6 +333,7 @@ reloadDocumentsForCurrentFilter env = do
                                     ( d { lastError = if isStickyRouteError env.messages d.lastError then d.lastError else Nothing }
                                     , w
                                         { listRequestSeq         = nextSeq
+                                        , documentsNextCursor    = Nothing
                                         , isLoadingDocuments     = True
                                         , isLoadingMoreDocuments = False
                                         , workspaceLoad          = w.workspaceLoad { listDataRequested = True }
@@ -371,6 +371,7 @@ reloadDocumentsForCurrentFilter env = do
                 , documentSummaries      = cachedSummaries
                 , savedSearch            = w.savedSearch { listSearchMatches = cachedMatches }
                 , totalDocuments         = length cachedSummaries
+                , documentsNextCursor    = Nothing
                 , availableTags          = cachedTags
                 , availableTagCounts     = cachedTagCounts
                 , availableFolders       = cachedFolderRes.folders
@@ -938,10 +939,10 @@ loadRevisionListForDocument env docId isAppend = do
                 nextListSeq :: ReqSeq RevisionListTag
                 nextListSeq = nextReqSeq ws.revisionHistory.listRequestSeq
 
-                mOffset :: Maybe ListOffset
-                mOffset =
+                mCursor :: Maybe ListCursor
+                mCursor =
                     if isAppend
-                        then either (const Nothing) Just (mkListOffset (length ws.revisionHistory.revisions))
+                        then ws.revisionHistory.nextCursor
                         else Nothing
 
                 namedOnlyFlag :: Bool
@@ -956,11 +957,12 @@ loadRevisionListForDocument env docId isAppend = do
                 { revisionHistory = w.revisionHistory
                     { documentId     = Just docId
                     , listRequestSeq = nextListSeq
+                    , nextCursor     = if isAppend then w.revisionHistory.nextCursor else Nothing
                     , isLoadingList  = not isAppend
                     , isLoadingMore  = isAppend
                     }
                 }
-            withAuthedApi env (\ api -> RevisionDiffAct . RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing mOffset)
+            withAuthedApi env (\ api -> RevisionDiffAct . RevisionListLoaded authSeq nextListSeq docId isAppend <$> listDocumentRevisionsFiltered api docId namedOnlyFlag mQuery Nothing Nothing mCursor)
         _ -> pure ()
 
 -- | 指定文書へのバックリンク一覧をサーバ API (@GET /api/documents/{id}/backlinks@) または
@@ -995,9 +997,10 @@ requestDocumentBacklinks env doc = do
                             { backlinksState = BacklinksState
                                 { backlinksDocId = Just doc.id
                                 , backlinksData  = AsyncReady BacklinksData
-                                    { items     = resp.backlinks
-                                    , total     = nonNegativeIntValue resp.total
-                                    , fromCache = True
+                                    { items         = resp.backlinks
+                                    , returnedCount = nonNegativeIntValue resp.returnedCount
+                                    , truncated     = resp.truncated
+                                    , fromCache     = True
                                     }
                                 , backlinksSeq   = nextBlSeq
                                 }

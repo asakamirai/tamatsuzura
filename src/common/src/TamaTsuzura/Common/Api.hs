@@ -31,6 +31,9 @@ module TamaTsuzura.Common.Api
     , mkListOffset
     , defaultListOffsetValue
     , listOffsetValue
+    , ListCursor
+    , mkListCursor
+    , listCursorValue
     , DocumentListQuery(..)
     , defaultDocumentListQuery
       -- * 文書 CRUD リクエスト / レスポンス DTO
@@ -163,6 +166,7 @@ import           TamaTsuzura.Common.Api.Query
     , DocumentStatusFilter(..)
     , FolderFilter(..)
     , HealthStatus(..)
+    , ListCursor
     , ListLimit
     , ListOffset
     , SearchQuery
@@ -177,10 +181,12 @@ import           TamaTsuzura.Common.Api.Query
     , defaultTagFilterMode
     , emptySystemVersionInfo
     , healthOk
+    , listCursorValue
     , listLimitValue
     , listOffsetValue
     , matchesDocumentStatus
     , matchesTagFilter
+    , mkListCursor
     , mkListLimit
     , mkListOffset
     , mkSearchQuery

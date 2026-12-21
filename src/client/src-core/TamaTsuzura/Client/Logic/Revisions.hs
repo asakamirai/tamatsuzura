@@ -125,6 +125,7 @@ applyRevisionListLoaded msgs reqSeq docId isAppend result state = case state.ses
                                 , isLoadingMore    = False
                                 , revisions        = mergedRevisions
                                 , totalRevisions   = nonNegativeIntValue res.total
+                                , nextCursor       = res.nextCursor
                                 , selectedRevision = nextSelected
                                 , revisionDetail   = nextDetail
                                 }

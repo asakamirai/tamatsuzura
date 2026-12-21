@@ -8,7 +8,6 @@ module TamaTsuzura.Server.Storage.DocumentRow
     ( -- * SQLite 行デコードレコード (FromRow)
       DocumentDbRow(..)
     , SummaryDbRow(..)
-    , SummaryWithTotalDbRow(..)
       -- * デコード・フラグ変換ヘルパ
     , decodeDocumentRow
     , decodeSummaryBase
@@ -119,15 +118,6 @@ instance FromRow SummaryDbRow where
             <*> field
             <*> field
             <*> field
-
--- | @COUNT(*) OVER ()@ ウィンドウ集計付きサマリ行の型安全 'FromRow' レコード。
-data SummaryWithTotalDbRow = SummaryWithTotalDbRow
-    { summary    :: !SummaryDbRow
-    , totalCount :: !Int
-    }
-
-instance FromRow SummaryWithTotalDbRow where
-    fromRow = SummaryWithTotalDbRow <$> fromRow <*> field
 
 data DocumentTagPairRow = DocumentTagPairRow
     { docId :: !Text

@@ -269,7 +269,7 @@ handleRefreshRevisionHistory env = do
             _ -> pure ()
         _ -> pure ()
 
--- | 'LoadMoreRevisions' アクションを処理する: 現在開いている文書のリビジョン履歴の次ページを追加取得する
+-- | 'LoadMoreRevisions' アクションを処理する: 現在開いている文書のリビジョン履歴の次ページを不透明カーソルで追加取得する
 handleLoadMoreRevisions :: ClientEnv -> Effect () () ClientState ClientAction
 handleLoadMoreRevisions env =
     withWorkspaceM $ \ ws -> case ws.activeEditor of
@@ -277,7 +277,7 @@ handleLoadMoreRevisions env =
             | ws.revisionHistory.isHistoryOpen
                 && not ws.revisionHistory.isLoadingList
                 && not ws.revisionHistory.isLoadingMore
-                && length ws.revisionHistory.revisions < ws.revisionHistory.totalRevisions ->
+                && isJust ws.revisionHistory.nextCursor ->
                 loadRevisionListForDocument env ed.selectedDoc.id True
         _ -> pure ()
 

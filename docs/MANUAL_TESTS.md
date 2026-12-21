@@ -3136,6 +3136,40 @@
 
 ---
 
+### MT-110: カーソルページネーション（文書一覧・リビジョン履歴・一括バックアップ／ZIP）・バックリンク件数仕様統一（`returned_count`/`truncated`・`200+` 表示）・カーソル検証（M80 Phase 2 / RF-API-06）
+
+**確認したいこと**: （1）`GET /api/documents` および `GET /api/documents/{id}/revisions` が不透明キーセットカーソル `next_cursor`（最終ページでは省略）を返し、ブラウザの文書一覧（全 8 種のソート順＋ピン留め先頭優先）・リビジョン履歴・一括 JSON バックアップ／ZIP エクスポートの追加読込がすべて `cursor` ベースで重複・欠落なく完走すること（ページ送り途中で別タブや API から文書を新規作成／削除しても既読行の重複や未読行のスキップが発生せず、最終ページ到達時に **さらに読み込む** ボタンが消えること）、（2）`GET /api/documents/{id}/backlinks` の応答が旧 `total` キーを廃止して `returned_count` / `truncated` に統一され、通常時（200 件以下）は件数のみ、200 件超過による切り詰め時（`truncated: true`）は文書インスペクタの **整理・リンク** タブ内バックリンク件数バッジ（`.tt-backlinks-count`）に `200+` と表示されること（オフラインキャッシュ算出時も同様）、ならびに（3）`cursor` と `offset` の同時指定・不正形式・種別不一致・ソート順不一致・対象文書不一致がいずれも HTTP `400`（`field: "cursor"`）で拒否され、後方互換の `offset` ページネーションも引き続き動作すること。
+
+**手順**:
+1. **文書一覧のカーソルページネーション・全ソート順・ページ送り途中の追加／削除ドリフト耐性**:
+   - 55 件以上の文書を作成したユーザーでログインし、DevTools の Network タブ（Fetch/XHR）を開いてヘッダの **再読込** を押す。
+   - 確認項目: 初回 `GET /api/documents`（または `/api/workspace/bootstrap` 内包部）の JSON に `total`（55 以上）と非空の `next_cursor` が含まれ、一覧下部に `50 / <総件数>件` と **さらに読み込む** ボタン（`.tt-list-pagination`）が表示されること。
+   - 2 ページ目を開く前に別タブまたは API から先頭側へ新規文書を 1 件作成（あるいは 1 ページ目の文書を 1 件削除）した上で、元のタブで **さらに読み込む** を押す。
+   - 確認項目: 発行されたリクエストが `offset=` ではなく `?cursor=<next_cursor>` を含み、既読文書の重複表示や未読文書のスキップを起こさずに残りが追記され、最終ページ（応答 JSON に `next_cursor` キーなし）へ到達すると `.tt-list-pagination`（**さらに読み込む** ボタン）が消えること。
+   - 検索行右端の **絞込 ▸** から並び順セレクトを全ソート順（**更新が新しい順**・**更新が古い順**・**作成が新しい順**・**作成が古い順**・**タイトル昇順**・**タイトル降順**、さらにゴミ箱タブで **削除が新しい順**・**削除が古い順**）かつピン留め文書混在状態で切り替え、いずれも **さらに読み込む** で最終ページまで重複なく取得できること。
+2. **リビジョン履歴のカーソルページネーション**:
+   - 同一文書で 1 ページ表示上限を超えるリビジョン（例: 51 版以上。既定ページサイズ 50 件超過）が存在する状態でリビジョン履歴パネルを開く。
+   - 確認項目: 履歴一覧下部の **さらに読み込む** を押下した際、Network タブに `GET /api/documents/<id>/revisions?...&cursor=<next_cursor>` が発行され、重複や番号飛びなく旧版が追記され、最終ページ（`next_cursor` 省略）で **さらに読み込む** ボタンが非表示になること。**名前付きのみ** トグルやキーワード検索を併用した状態でも同様に動作すること。
+3. **一括 JSON バックアップ／ZIP エクスポートのカーソル全件走査**:
+   - 101 件以上（一括取得の 1 ページあたり `limit=100` を超える件数）の文書がある状態で、ツールバーの **バックアップ・取込** モーダルを開き **JSON バックアップをダウンロード** および **ZIP を出力** をそれぞれ実行する。
+   - 確認項目: Network タブで 2 ページ目以降の `GET /api/documents` が `?cursor=...` を用いて最終ページまで走査され、出力された JSON / ZIP に重複・欠落なく対象文書がすべて含まれること。
+4. **バックリンク応答（`returned_count` / `truncated`）と上限超過時 `200+` UI 表示**:
+   - 文書 A へリンクする文書を 2 件作成し、文書 A を開いて文書インスペクタの **整理・リンク** タブを開く。
+   - 確認項目: Network タブの `GET /api/documents/<AのID>/backlinks` 応答 JSON が `{"backlinks": [...], "returned_count": 2, "truncated": false}` であり旧 `total` キーを含まないこと、およびバックリンク件数バッジ（`.tt-backlinks-count`）に `2` と表示され切り詰め注記（`.tt-backlinks-truncated`）が表示されないこと。
+   - （上限切り詰め確認）API スクリプト等で文書 A へ `[[<文書Aタイトル>]]` でリンクする文書を 201 件作成（またはオフラインキャッシュに 201 件保持）し、文書 A のバックリンクを再読込する。
+   - 確認項目: API 応答が `returned_count: 200`・`truncated: true` となり、`.tt-backlinks-count` に `200+`、あわせて `.tt-backlinks-truncated` に「上限（200件）を超えるバックリンクがあるため、最新200件のみ表示しています。」が表示されること。さらに DevTools で Offline に切り替えてバックリンクの **再読込** を押した場合も、`オフラインキャッシュ` バッジと併せて `200+` と切り詰め注記が表示されること。
+5. **Live API 自動テストおよび Playwright E2E による契約・異常系検証**:
+   - 使い捨てテスト環境または実稼働サーバに対し `scripts/test-live-api.sh <BASE_URL>`（`--skip-pagination` を付けずに実行）および `scripts/test-live-e2e.sh <BASE_URL>`（特に関連する `04`, `30`, `43`, `44` を含む全スイート）を実行する。
+   - 確認項目:
+     - 文書一覧（既定 `updated_desc` および `sort=title_asc`）の `limit=20` カーソル全ページ走査（55 件・重複 0 件・最終ページ `next_cursor` 省略）と後方互換 `offset=50` がパスすること。
+     - リビジョン一覧（r4〜r1）の `limit=2` カーソル 2 ページ走査（`[4, 3]` → `[2, 1]`、最終ページ `next_cursor` 省略）がパスすること。
+     - `cursor`＋`offset=0` 同時指定、ソート順不一致カーソル（`updated_desc` カーソルを `sort=title_asc` へ指定）、不正文字列（`cursor=invalid!!!`）、種別不一致（文書カーソルを `/revisions` へ指定）、および他文書 ID のリビジョンカーソルがいずれも HTTP `400`（`field: "cursor"`）を返すこと。
+     - バックリンク応答が `returned_count` / `truncated: false`（`total` 不在）を満たし、Playwright E2E がコンソールエラー／ページエラーゼロでパスすること。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{Api,Api/Documents,Api/Query,DocLink,Revision,Validation}.hs`、`src/server/src/TamaTsuzura/Server/{Api/Params,Handler/Revision,Storage,Storage/Backlink,Storage/Cursor,Storage/DocumentQuery,Storage/Revision}.hs`、`src/client/src-core/TamaTsuzura/Client/{Action/CoreActions,Api,App,I18n/Editor,Logic/Documents,Logic/Revisions,OfflineSync/Query,State,State/DocHelpers,Update/BackupExport,Update/Core/Monad,Update/Core/WorkspaceSync,Update/Documents,Update/OfflineSync,Update/Revisions,View/Diff,View/Editor,View/List}.hs`、`src/client/web/styles/components/inspector.css`、`docs/api/openapi.yaml`、`scripts/test-live-api.py`、`e2e/tests/{04-pwa-offline-merge-multitab-account,30-m52-backup-restore-and-zip-export,43-m67-markdown-novel-stats-backlinks,44-m68-revisions-drafts-merge}.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

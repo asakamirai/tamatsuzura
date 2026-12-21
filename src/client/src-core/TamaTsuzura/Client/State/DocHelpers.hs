@@ -189,7 +189,8 @@ import           TamaTsuzura.Common.Diff
     , generateDiffWithContext
     )
 import           TamaTsuzura.Common.DocLink
-    ( BacklinksResponse(..)
+    ( BacklinksResponse
+    , mkBacklinksResponse
     , normalizeDocLinkTitle
     )
 import           TamaTsuzura.Common.Document
@@ -220,7 +221,7 @@ import           TamaTsuzura.Common.Merge
     , resolveConflictBlock
     , resolveMergeOutcome
     )
-import           TamaTsuzura.Common.Quantity     (ConflictIndex, zeroNonNegativeInt)
+import           TamaTsuzura.Common.Quantity     (ConflictIndex)
 import           TamaTsuzura.Common.Revision
     ( RevisionDetail(..)
     , RevisionNote
@@ -1262,7 +1263,7 @@ computeOfflineBacklinksForState targetDoc state = case state.session of
             mergedDocs :: [Document]
             mergedDocs = applyPendingSavesToBulkDocs uid ws.pendingSaves cachedOwned
         in  computeOfflineBacklinks targetDoc.id targetDoc.title mergedDocs
-    _ -> BacklinksResponse { backlinks = [], total = zeroNonNegativeInt }
+    _ -> mkBacklinksResponse [] False
 
 -- | ドラフトセンターに表示する未保存ローカルドラフト一覧を全フォルダ横断で収集する (M68 Phase 2)。
 -- 現在編集中の文書に未保存変更があり IndexedDB デバウンス前（'storedDrafts' 未反映）の場合も漏れなく含め、
