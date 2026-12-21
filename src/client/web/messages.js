@@ -14,6 +14,7 @@ export { resolveEffectiveLocale };
 
 export const BOOT_MESSAGES = Object.freeze({
   bootPhaseStartingApp: "TamaTsuzura を起動しています...",
+  bootPhaseResuming: "前回の編集画面を復元しています...",
   bootPhaseDownloading: "アプリケーションをダウンロードしています...",
   bootPhaseInitializing: "WebAssembly モジュールを初期化しています...",
   bootPhaseLaunching: "エディタを起動しています...",
@@ -44,6 +45,7 @@ export const BOOT_MESSAGES = Object.freeze({
 
 export const BOOT_MESSAGES_EN = Object.freeze({
   bootPhaseStartingApp: "Starting TamaTsuzura...",
+  bootPhaseResuming: "Restoring your last document...",
   bootPhaseDownloading: "Downloading application...",
   bootPhaseInitializing: "Initializing WebAssembly module...",
   bootPhaseLaunching: "Launching editor...",

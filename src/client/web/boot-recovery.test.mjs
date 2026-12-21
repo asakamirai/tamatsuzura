@@ -185,7 +185,13 @@ function createFakeDocument({ withBootStatus = true } = {}) {
   return doc;
 }
 
-function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
+function loadIndexBootHelpers({
+  doc,
+  win,
+  clearCacheStub,
+  isPwaStandaloneModeStub,
+  readPwaLastDocStub,
+} = {}) {
   const stripped = INDEX_JS_SOURCE.replace(/^import\s+[\s\S]*?;\s*$/gm, "")
     .replace(/const APP_BASE_URL = new URL\("\.\/", import\.meta\.url\);/, 'const APP_BASE_URL = new URL("https://example.com/");')
     .replace(
@@ -229,6 +235,8 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
       clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
     startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     startBootIdbPrefetch: () => ({ started: false, skipReason: "test-stub" }),
+    isPwaStandaloneMode: isPwaStandaloneModeStub || (() => false),
+    readPwaLastOpenedDocRecordForIdbPrefetch: readPwaLastDocStub || (() => null),
     flushPendingDraftsBestEffort: async (storageBridge) => {
       if (storageBridge && typeof storageBridge.flushPending === "function") {
         await storageBridge.flushPending();
@@ -299,7 +307,7 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(
-    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, boot };`,
+    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, detectResumeBootContext, boot };`,
     sandbox
   );
   return {
@@ -966,5 +974,98 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
       "wasiInitEnd",
       "hsStart",
     ]);
+  });
+
+  it("M83 P-BOOT-06: detects resume boot context (wasDiscarded / PWA last-doc), applies calm skeleton + deferred progress, and cancels timer cleanly", async () => {
+    // Resume detection via document.wasDiscarded
+    const docDiscarded = createFakeDocument({ withBootStatus: true });
+    docDiscarded.wasDiscarded = true;
+    const { boot: bootDiscarded } = loadIndexBootHelpers({ doc: docDiscarded });
+
+    let releaseWasm;
+    const wasmGate = new Promise((resolve) => {
+      releaseWasm = resolve;
+    });
+    const bootTask = bootDiscarded({
+      instantiateWasmImpl: async () => {
+        await wasmGate;
+        return { instance: { exports: { hs_start: async () => {} } } };
+      },
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+
+    const statusEl = docDiscarded.getElementById("tt-boot-status");
+    const phaseEl = docDiscarded.getElementById("tt-boot-phase");
+    assert.equal(statusEl.getAttribute("data-boot-mode"), "resume");
+    assert.equal(statusEl.getAttribute("data-progress-deferred"), "true");
+    assert.equal(phaseEl.textContent, BOOT_MESSAGES.bootPhaseResuming);
+    assert.ok(docDiscarded.getElementById("tt-boot-skeleton"), "resume boot must render calm skeleton placeholder");
+
+    // After 320 ms (past 280 ms delay), progress wrap becomes visible
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(statusEl.getAttribute("data-progress-deferred"), null);
+
+    releaseWasm();
+    await bootTask;
+
+    // Fast boot (< 280 ms) clears body and cancels timer without ever showing progress wrap
+    const docFast = createFakeDocument({ withBootStatus: true });
+    docFast.wasDiscarded = true;
+    const { boot: bootFast } = loadIndexBootHelpers({ doc: docFast });
+    await bootFast({
+      instantiateWasmImpl: async () => ({ instance: { exports: { hs_start: async () => {} } } }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    assert.equal(docFast.body.textContent, "");
+
+    // Resume detection via PWA standalone + valid pwaLastDoc record
+    const docPwa = createFakeDocument({ withBootStatus: true });
+    const pwaCtx = loadIndexBootHelpers({
+      doc: docPwa,
+      isPwaStandaloneModeStub: () => true,
+      readPwaLastDocStub: () => ({ ownerId: "u1", docId: "doc-42" }),
+    });
+    assert.equal(pwaCtx.detectResumeBootContext({ doc: docPwa }), true);
+
+    // Non-standalone normal browser tab (wasDiscarded false) must NOT trigger resume mode
+    const docBrowser = createFakeDocument({ withBootStatus: true });
+    const browserCtx = loadIndexBootHelpers({
+      doc: docBrowser,
+      isPwaStandaloneModeStub: () => false,
+      readPwaLastDocStub: () => ({ ownerId: "u1", docId: "doc-42" }),
+    });
+    assert.equal(browserCtx.detectResumeBootContext({ doc: docBrowser }), false);
+    await browserCtx.boot({
+      instantiateWasmImpl: async () => {
+        const status = docBrowser.getElementById("tt-boot-status");
+        assert.equal(status.getAttribute("data-boot-mode"), null);
+        assert.equal(status.getAttribute("data-progress-deferred"), null);
+        assert.equal(docBrowser.getElementById("tt-boot-skeleton"), null);
+        return { instance: { exports: { hs_start: async () => {} } } };
+      },
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+
+    // PWA standalone without any last-opened document record must NOT trigger resume mode
+    const docPwaEmpty = createFakeDocument({ withBootStatus: true });
+    const pwaEmptyCtx = loadIndexBootHelpers({
+      doc: docPwaEmpty,
+      isPwaStandaloneModeStub: () => true,
+      readPwaLastDocStub: () => null,
+    });
+    assert.equal(pwaEmptyCtx.detectResumeBootContext({ doc: docPwaEmpty }), false);
+
+    // PWA standalone navigating directly to a public /shared/<token> URL must NOT trigger resume mode
+    const docPwaShared = createFakeDocument({ withBootStatus: true });
+    const pwaSharedCtx = loadIndexBootHelpers({
+      doc: docPwaShared,
+      win: { location: { pathname: "/shared/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" } },
+      isPwaStandaloneModeStub: () => true,
+      readPwaLastDocStub: () => ({ ownerId: "u1", docId: "doc-42" }),
+    });
+    assert.equal(pwaSharedCtx.detectResumeBootContext({ doc: docPwaShared }), false);
   });
 });

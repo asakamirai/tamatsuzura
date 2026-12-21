@@ -159,8 +159,8 @@ bundle_wasm_assets() {
     node --check "${js_file}"
     js_count=$((js_count + 1))
   done
-  if [ "${js_count}" -lt 9 ]; then
-    echo "Error: Expected at least 9 JS files in ${dist_dir}, found ${js_count}" >&2
+  if [ "${js_count}" -lt 10 ]; then
+    echo "Error: Expected at least 10 JS files in ${dist_dir}, found ${js_count}" >&2
     exit 1
   fi
 
@@ -187,6 +187,7 @@ bundle_wasm_assets() {
     findUnique(/^styles\.[0-9a-f]{12}\.css$/, "hashed styles.css");
     findUnique(/^index\.[0-9a-f]{12}\.js$/, "hashed index.js");
     findUnique(/^editor-bridge\.[0-9a-f]{12}\.js$/, "hashed editor-bridge.js");
+    findUnique(/^macro-runner\.[0-9a-f]{12}\.js$/, "hashed macro-runner.js");
     findUnique(/^browser-bridge\.[0-9a-f]{12}\.js$/, "hashed browser-bridge.js");
     findUnique(/^messages\.[0-9a-f]{12}\.js$/, "hashed messages.js");
     findUnique(/^zip-writer\.[0-9a-f]{12}\.js$/, "hashed zip-writer.js");

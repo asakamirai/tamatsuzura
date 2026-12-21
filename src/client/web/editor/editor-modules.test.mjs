@@ -4,6 +4,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { commandDispatchMethods } from "./commands.js";
+import { buildMarkdownLanguageExt, deleteMarkupBackward, insertNewlineContinueMarkup } from "./extensions.js";
+import { EditorState } from "@codemirror/state";
+import { keymap } from "@codemirror/view";
+import { ensureSyntaxTree } from "@codemirror/language";
 import { shortcutMethods } from "./shortcuts.js";
 import { buildDispatchMap } from "../shortcut-keymap.js";
 import { TamaTsuzuraUiBridge } from "../bridge/ui-bridge.js";
@@ -802,6 +806,201 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       } else {
         delete globalThis.document;
       }
+    }
+  });
+
+  it("M83 Phase 3: composes slim Markdown language without markdown(), unifies EditorState.create via Text.of, and lazy-loads macro-runner on demand", async () => {
+    const extSrc = fs.readFileSync(path.join(EDITOR_DIR, "extensions.js"), "utf8");
+    const entrySrc = fs.readFileSync(path.join(WEB_DIR, "editor-entry.js"), "utf8");
+    const runnerSrc = fs.readFileSync(path.join(EDITOR_DIR, "macro-runner.js"), "utf8");
+
+    // extensions.js must NOT call markdown() (which pulls in @codemirror/lang-html / lang-css / @lezer/javascript)
+    assert.equal(/\bmarkdown\s*\(/.test(stripCommentsAndStrings(extSrc)), false);
+    assert.ok(extSrc.includes('from "@lezer/markdown"'));
+    // editor-entry.js must NOT create a probe EditorState before the real EditorState.create
+    assert.equal(entrySrc.includes("const probe = EditorState.create"), false);
+    assert.ok(entrySrc.includes("Text.of("));
+    // editor-entry.js must NOT statically import macro-engine.js or macro-runner.js
+    assert.equal(/^import\s+(?!\()[^;]*?macro-(?:engine|runner)\.js/m.test(entrySrc), false);
+    // macro-runner.js must have zero @codemirror/* imports (injected via deps)
+    assert.equal(/^import\s+[^;]*?@codemirror\//m.test(runnerSrc), false);
+
+    // Functional check: slim Markdown language preserves GFM syntax tree, fenced code, list continuation, and deleteMarkupBackward
+    const mdExt = buildMarkdownLanguageExt("markdown");
+    let state = EditorState.create({
+      doc: "- item 1\n```js\nconst x = 1;\n```",
+      selection: { anchor: 8 },
+      extensions: [mdExt],
+    });
+    const tree = ensureSyntaxTree(state, state.doc.length, 500);
+    assert.ok(tree && tree.length === state.doc.length);
+    const nodeNames = [];
+    tree.iterate({ enter: (n) => { nodeNames.push(n.name); } });
+    assert.ok(nodeNames.includes("BulletList"), "GFM/CommonMark BulletList must be parsed");
+    assert.ok(nodeNames.includes("FencedCode"), "FencedCode must be parsed");
+
+    let afterEnter = state;
+    const enterHandled = insertNewlineContinueMarkup({
+      state,
+      dispatch: (tr) => { afterEnter = tr.state; },
+    });
+    assert.equal(enterHandled, true);
+    assert.ok(afterEnter.doc.toString().startsWith("- item 1\n- "));
+
+    let afterBksp = afterEnter;
+    const bkspHandled = deleteMarkupBackward({
+      state: afterEnter,
+      dispatch: (tr) => { afterBksp = tr.state; },
+    });
+    assert.equal(bkspHandled, true);
+    assert.ok(bkspHandled && afterBksp.doc.toString().startsWith("- item 1\n"));
+
+    // Slim Markdown language retains pasteURLAsLink extension alongside markdownKeymap
+    assert.ok(extSrc.includes("pasteURLAsLink"), "extensions.js must preserve pasteURLAsLink");
+    assert.ok(Array.isArray(mdExt.extension) && mdExt.extension.length >= 2);
+
+    // Lazy-loading macro-runner works on demand and respects cancellation & doc-switch guards while loading
+    const editorMgr = getBridge("editor");
+    const prevRunner = editorMgr.macroRunner;
+    const prevPromise = editorMgr.macroRunnerPromise;
+    const prevView = editorMgr.view;
+    const prevDocId = editorMgr.currentDocId;
+    const prevReadOnly = editorMgr.currentReadOnly;
+    const prevSeq = editorMgr.macroLoadSeq;
+    const prevPendingLazy = editorMgr.pendingLazyMacroReplay;
+    const emitted = [];
+    const listener = (ev) => emitted.push(typeof ev === "string" ? JSON.parse(ev) : ev);
+    editorMgr.listeners.add(listener);
+    try {
+      editorMgr.macroRunner = null;
+      editorMgr.macroRunnerPromise = null;
+      const runner = await editorMgr.ensureMacroRunnerLoaded();
+      assert.ok(runner && typeof runner.startRecording === "function" && typeof runner.startReplay === "function");
+      assert.equal(typeof editorMgr.macroKeyEventMapper, "function");
+
+      // Full-extension keymap precedence: buildMarkdownAssistKeymap Enter MUST precede markdownKeymap
+      // so ordered-list auto-renumbering runs (1. a\n5. b -> 1. a\n2. \n3. b).
+      editorMgr.currentFormat = "markdown";
+      const fullExts = editorMgr.buildExtensions("markdown", false, "");
+      let fullState = EditorState.create({
+        doc: "1. a\n5. b",
+        selection: { anchor: 4 },
+        extensions: fullExts,
+      });
+      const fakeView = {
+        get state() {
+          return fullState;
+        },
+        composing: false,
+        dispatch(trOrSpec) {
+          fullState = trOrSpec && trOrSpec.state ? trOrSpec.state : fullState.update(trOrSpec).state;
+        },
+      };
+      const enterHandlers = fullState
+        .facet(keymap)
+        .flat()
+        .filter((b) => b && b.key === "Enter" && typeof b.run === "function");
+      assert.ok(enterHandlers.length >= 2, "expected assist + markdown Enter handlers");
+      let enterConsumed = false;
+      for (const h of enterHandlers) {
+        if (h.run(fakeView)) {
+          enterConsumed = true;
+          break;
+        }
+      }
+      assert.equal(enterConsumed, true);
+      assert.equal(
+        fullState.doc.toString(),
+        "1. a\n2. \n3. b",
+        "buildMarkdownAssistKeymap must run before markdownKeymap and renumber ordered lists"
+      );
+
+      // Simulate pending lazy import cancelled by cancelMacroRecording() before load resolves
+      let resolveDelayedRunner;
+      let delayedStartCount = 0;
+      const fakeRunner = {
+        startRecording: () => { delayedStartCount += 1; },
+        startReplay: () => { delayedStartCount += 1; },
+        cancelRecording: () => {},
+        cancelReplay: () => {},
+      };
+      editorMgr.view = { state: EditorState.create({ doc: "hello" }) };
+      editorMgr.currentDocId = "doc-a";
+      editorMgr.currentReadOnly = false;
+      editorMgr.macroRunner = null;
+      editorMgr.macroRunnerPromise = new Promise((resolve) => {
+        resolveDelayedRunner = () => resolve(fakeRunner);
+      });
+      emitted.length = 0;
+      editorMgr.startMacroRecording(7, "quick");
+      editorMgr.cancelMacroRecording();
+      resolveDelayedRunner();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(delayedStartCount, 0, "cancelled lazy macro recording must not start after chunk resolves");
+      assert.ok(
+        emitted.some((e) => e.type === "macroRecordingState" && e.recordId === 7 && e.recording === false),
+        "cancelMacroRecording during lazy load must emit recording: false"
+      );
+
+      // Simulate pending lazy replay cancelled during the microtask race where this.macroRunner is
+      // already assigned while this.macroReplaySession is still null
+      emitted.length = 0;
+      let resolveDelayedReplay;
+      editorMgr.macroRunner = null;
+      editorMgr.macroReplaySession = null;
+      editorMgr.macroRunnerPromise = new Promise((resolve) => {
+        resolveDelayedReplay = () => resolve(fakeRunner);
+      });
+      editorMgr.startMacroReplay({ replayId: 9, slotId: "quick", steps: [], repeatCount: 1 });
+      editorMgr.macroRunner = fakeRunner; // simulate ensureMacroRunnerLoaded inner .then completing first
+      editorMgr.cancelMacroReplay(true);
+      resolveDelayedReplay();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(delayedStartCount, 0, "cancelled lazy macro replay must not start after chunk resolves");
+      assert.ok(
+        emitted.some((e) => e.type === "macroReplayFinished" && e.payload?.replayId === 9 && e.payload?.stopReason === "cancelled"),
+        "cancelMacroReplay(true) during lazy-load microtask race must still emit cancelled macroReplayFinished"
+      );
+
+      // Simulate Escape cancelling pendingLazyMacroReplay
+      emitted.length = 0;
+      let resolveEscapeReplay;
+      editorMgr.macroRunner = null;
+      editorMgr.macroReplaySession = null;
+      editorMgr.macroRunnerPromise = new Promise((resolve) => {
+        resolveEscapeReplay = () => resolve(fakeRunner);
+      });
+      editorMgr.startMacroReplay({ replayId: 11, slotId: "quick", steps: [], repeatCount: 1 });
+      let escPrevented = false;
+      editorMgr.handleGlobalKeyDown({
+        key: "Escape",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        defaultPrevented: false,
+        preventDefault: () => { escPrevented = true; },
+        stopPropagation: () => {},
+      });
+      resolveEscapeReplay();
+      await Promise.resolve();
+      await Promise.resolve();
+      assert.equal(escPrevented, true, "Escape must cancel pendingLazyMacroReplay");
+      assert.ok(
+        emitted.some((e) => e.type === "macroReplayFinished" && e.payload?.replayId === 11 && e.payload?.stopReason === "cancelled")
+      );
+    } finally {
+      editorMgr.listeners.delete(listener);
+      editorMgr.macroRunner = prevRunner;
+      editorMgr.macroRunnerPromise = prevPromise;
+      editorMgr.view = prevView;
+      editorMgr.currentDocId = prevDocId;
+      editorMgr.currentReadOnly = prevReadOnly;
+      editorMgr.macroLoadSeq = prevSeq;
+      editorMgr.pendingLazyMacroRecording = null;
+      editorMgr.pendingLazyMacroReplay = prevPendingLazy;
     }
   });
 });

@@ -87,8 +87,8 @@ export function buildPreloadLinksHtml(
   // Keep canonical attribute order (rel="(module)?preload" href="/...") so deploy_assets/setup.sh
   // can expand PUBLIC_URL_PATH cleanly in pure bash without Node.js on shared-hosting targets.
   // crossorigin="anonymous" on as="fetch" matches fetch(url, { credentials: "same-origin" }).
-  // Low-frequency ZIP chunks (zip-writer.js & zip-reader.js) are intentionally omitted from
-  // modulepreload and loaded on demand via dynamic import(), while remaining in SW APP_SHELL_ASSETS.
+  // Low-frequency lazy chunks (zip-writer.js, zip-reader.js, macro-runner.js) are intentionally
+  // omitted from modulepreload and loaded on demand via dynamic import(), while remaining in SW APP_SHELL_ASSETS.
   const modulePreloads = [
     hashedIndexJs,
     hashedBrowserBridge,
@@ -327,22 +327,51 @@ export async function buildWebAssets({
       await minifyJsModule(rawJsffi, "ghc_wasm_jsffi.js")
     );
 
-    // 3c. CodeMirror 6 editor bundle
-    const editorBuild = await esbuild.build({
-      entryPoints: [path.join(webSrcDir, "editor-entry.js")],
+    // 3c. Lazy keyboard macro chunk (macro-runner.js) + CodeMirror 6 editor bundle (editor-bridge.js)
+    const macroRunnerBuild = await esbuild.build({
+      entryPoints: [path.join(webSrcDir, "editor", "macro-runner.js")],
       bundle: true,
       format: "esm",
       minify: true,
       target: "es2020",
       write: false,
     });
+    if (!macroRunnerBuild.outputFiles || macroRunnerBuild.outputFiles.length === 0) {
+      throw new Error("esbuild produced no output for editor/macro-runner.js");
+    }
+    const hashedMacroRunner = await emitHashed(
+      "macro-runner.js",
+      Buffer.from(macroRunnerBuild.outputFiles[0].contents)
+    );
+
+    const externalMacroRunnerPlugin = {
+      name: "external-macro-runner",
+      setup(build) {
+        build.onResolve({ filter: /(?:^|\/)macro-runner\.js$/ }, () => ({
+          path: "./macro-runner.js",
+          external: true,
+        }));
+      },
+    };
+    const editorBuild = await esbuild.build({
+      entryPoints: [path.join(webSrcDir, "editor-entry.js")],
+      bundle: true,
+      format: "esm",
+      minify: true,
+      target: "es2020",
+      plugins: [externalMacroRunnerPlugin],
+      write: false,
+    });
     if (!editorBuild.outputFiles || editorBuild.outputFiles.length === 0) {
       throw new Error("esbuild produced no output for editor-entry.js");
     }
-    const hashedEditorBridge = await emitHashed(
-      "editor-bridge.js",
-      Buffer.from(editorBuild.outputFiles[0].contents)
+    const bundledEditorBridge = Buffer.from(editorBuild.outputFiles[0].contents).toString("utf8");
+    const rewrittenEditorBridge = rewriteExactReplacements(
+      bundledEditorBridge,
+      [["./macro-runner.js", `./${hashedMacroRunner}`]],
+      "editor-bridge.js"
     );
+    const hashedEditorBridge = await emitHashed("editor-bridge.js", rewrittenEditorBridge);
 
     // 3d. CSS bundle (resolves styles/**/*.css @import modules and @layer cascade cleanly)
     const cssBuild = await esbuild.build({
@@ -530,6 +559,7 @@ export async function buildWebAssets({
       hashedIndexJs,
       hashedMessages,
       hashedEditorBridge,
+      hashedMacroRunner,
       hashedBrowserBridge,
       hashedZipWriter,
       hashedZipReader,

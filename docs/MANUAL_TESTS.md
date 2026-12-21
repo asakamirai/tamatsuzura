@@ -3214,6 +3214,28 @@
 
 ---
 
+### MT-113: `editor-bridge.js` 軽量化・マクロ遅延チャンク（オフライン含む）・SW Static Routing API・レジューム起動演出（M83 Phase 3）
+
+**目的**: （1）`@lezer/markdown` 直接構成へ刷新された `editor-bridge.<hash>.js` 上で GFM 構文・フェンスコードブロックハイライト・`Enter`/`Backspace` リスト継続・URL 貼り付けリンク化・ルビ／傍点ハイライトが無回帰に動作すること、（2）初期起動では `macro-runner.<hash>.js` を読み込まず、オフライン状態を含め初回マクロ録画／再生時にオンデマンド読込・録画・再生・単一 Undo が正常動作すること、（3）Chromium 123+（Apache `.htaccess` または Warp の `Content-Encoding: br` + `Vary: Accept-Encoding` 環境）で Service Worker Static Routing API が `/api/*` を `network` バイパスしハッシュ付き静的アセットを HTTP キャッシュ無効・オフライン下でも `cache` ソースから欠損なく配信すること、および開いているタブが存在する間は自動 `skipWaiting()` せずクライアント 0 件時のみ自動適用されること、（4）`document.wasDiscarded` または PWA スタンドアロン復元時の起動画面が穏やかな再開スケルトンと 280 ms 遅延進捗表示となり、通常ブラウザタブの初回起動へ干渉しないことを確認する。
+
+**手順**:
+1. **スリム Markdown エディタと遅延マクロチャンク（オフライン動作含む）**:
+   - 本番ビルド済みクライアント（`WASM_OPT=1 scripts/build-wasm.sh`）を配信し、DevTools の Network タブを開いて文書画面を再読み込みする。
+   - 確認項目: 初期ロードの一覧に `editor-bridge.<hash>.js` は含まれるが `macro-runner.<hash>.js` は含まれないこと。エディタで箇条書き `- item`＋`Enter`（次行 `- ` 継続）・`Backspace`（リスト記号解除）・フェンスコードブロック（```` ```js ````）のハイライト・選択語への URL ペーストリンク化・ルビ `｜漢字《かんじ》` ハイライトがいずれも正常に動作すること。
+   - 続けて DevTools で **Offline** に切り替え、キーボードマクロ録画（`Ctrl+Alt+Shift+R` / `⌘⌥⇧R` またはツールバー `…` → **マクロ録画開始**）→ 簡単な文字入力 → 録画停止 → 再生（`Ctrl+Alt+X` / `⌘⌥X`）を実行する。
+   - 確認項目: オフラインでも Service Worker キャッシュから `macro-runner.<hash>.js` が遅延読込され、録画・再生・`Ctrl+Z` 単一 Undo がエラーなく完了すること。
+2. **SW Static Routing API（`Vary: Accept-Encoding` オフライン耐性）と 0 クライアント限定 `skipWaiting()`**:
+   - Chromium 系ブラウザの DevTools → Network タブで **Disable cache** にチェックを入れ、さらに **Offline** へ切り替えて文書 URL を再読み込みする（事前に 1 度オンラインで SW を `activated` 状態にしておくこと）。
+   - 確認項目: ハッシュ付き静的アセット（`styles.*.css` / `index.*.js` / `editor-bridge.*.js` / `tamatsuzura-client.*.wasm` 等）がいずれも HTTP `200`（ServiceWorker Static Routing `cache` 経路）で成功し、`Vary: Accept-Encoding` に起因するキャッシュミスや起動失敗が発生しないこと。オンライン復帰後の `/api/me` 等は SW 起動を介さず `network` 経路へバイパスされること。
+   - 新しいビルドを配置した際、別タブが開いている間は即座に強制リロードされず更新バナーが待機し、全タブを閉じた状態（クライアント 0 件）でのバックグラウンド更新または再起動時は待機 SW が自動で有効化されること。
+3. **レジューム起動演出（`P-BOOT-06`）**:
+   - Android 実機のホーム画面 PWA（または Chrome DevTools `chrome://discards` で対象タブを `Urgent Discard` した直後の復帰、必要に応じ DevTools の CPU 4x / Slow 4G スロットリング併用）で再起動時の初期画面を目視確認する。
+   - 確認項目: 「前回の編集画面を復元しています...」（英語 UI では `Restoring your last document...`）と落ち着いたスケルトンプレースホルダが表示され、280 ms 以内に完了する場合は進捗バーがちらつかず、280 ms を超過した場合のみ進捗バーがフェード表示されること。また通常ブラウザタブの初回起動（`wasDiscarded === false`）では従来の標準起動画面が表示されること。
+
+**再実施が必要になる変更**: `src/client/web/{package.json,text-utils.js,macro-engine.js,editor-entry.js,build-assets.mjs,sw.js,messages.js,index.js}`、`src/client/web/editor/{extensions,macro-runner}.js`、`src/client/web/styles/base.css`、`scripts/build-wasm.sh` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

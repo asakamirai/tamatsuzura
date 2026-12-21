@@ -129,7 +129,15 @@ describe("M55 build-assets pipeline helpers", () => {
         "@layer components { .tt-btn { min-height: var(--tt-ctrl-h); } }\n".repeat(4)
       );
       await fs.mkdir(path.join(webSrcDir, "bridge"), { recursive: true });
-      await fs.writeFile(path.join(webSrcDir, "editor-entry.js"), "export const editorReady = true;\n");
+      await fs.mkdir(path.join(webSrcDir, "editor"), { recursive: true });
+      await fs.writeFile(
+        path.join(webSrcDir, "editor", "macro-runner.js"),
+        "export function createMacroRunner() { return {}; }\n".repeat(4)
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "editor-entry.js"),
+        'export const editorReady = true;\nexport const loadMacro = () => import("./macro-runner.js");\n'
+      );
       await fs.writeFile(path.join(webSrcDir, "zip-writer.js"), "export class StreamingZipWriter {}\n".repeat(4));
       await fs.writeFile(
         path.join(webSrcDir, "bridge", "zip-reader.js"),
@@ -233,6 +241,22 @@ describe("M55 build-assets pipeline helpers", () => {
       const zipReaderBuildCall = buildCalls.find((c) => c.entryPoints[0].endsWith(path.join("bridge", "zip-reader.js")));
       assert.ok(zipReaderBuildCall, "bridge/zip-reader.js must be bundled as an independent lazy chunk");
 
+      const macroRunnerBuildCall = buildCalls.find((c) => c.entryPoints[0].endsWith(path.join("editor", "macro-runner.js")));
+      assert.ok(macroRunnerBuildCall, "editor/macro-runner.js must be bundled as an independent lazy chunk");
+      const editorBuildCall = buildCalls.find((c) => c.entryPoints[0].endsWith("editor-entry.js"));
+      assert.ok(editorBuildCall && Array.isArray(editorBuildCall.plugins) && editorBuildCall.plugins.length > 0);
+      const editorResolvers = [];
+      editorBuildCall.plugins[0].setup({
+        onResolve(opts, cb) {
+          editorResolvers.push({ opts, cb });
+        },
+      });
+      assert.equal(editorResolvers.length, 1);
+      assert.ok(editorResolvers[0].opts.filter.test("./editor/macro-runner.js"));
+      assert.ok(editorResolvers[0].opts.filter.test("./macro-runner.js"));
+      assert.equal(editorResolvers[0].opts.filter.test("./not-macro-runner.js"), false);
+      assert.deepEqual(editorResolvers[0].cb(), { path: "./macro-runner.js", external: true });
+
       // Stale files, symlinks, and obsolete subdirectories purged
       await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css")));
       await assert.rejects(() => fs.access(path.join(distDir, "styles.000000000000.css.br")));
@@ -244,18 +268,25 @@ describe("M55 build-assets pipeline helpers", () => {
       const hashedStyles = res.assetMap["styles.css"];
       const hashedIndex = res.assetMap["index.js"];
       const hashedBridge = res.assetMap["browser-bridge.js"];
+      const hashedEditor = res.assetMap["editor-bridge.js"];
+      const hashedMacroRunner = res.assetMap["macro-runner.js"];
       const hashedZip = res.assetMap["zip-writer.js"];
       const hashedZipReader = res.assetMap["zip-reader.js"];
       assert.match(hashedWasm, /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/);
       assert.match(hashedStyles, /^styles\.[0-9a-f]{12}\.css$/);
       assert.match(hashedIndex, /^index\.[0-9a-f]{12}\.js$/);
+      assert.match(hashedMacroRunner, /^macro-runner\.[0-9a-f]{12}\.js$/);
       assert.match(hashedZipReader, /^zip-reader\.[0-9a-f]{12}\.js$/);
       await fs.access(path.join(distDir, `${hashedWasm}.br`));
       await fs.access(path.join(distDir, `${hashedWasm}.gz`));
       await fs.access(path.join(distDir, `${hashedStyles}.br`));
       await fs.access(path.join(distDir, `${hashedStyles}.gz`));
+      await fs.access(path.join(distDir, `${hashedMacroRunner}.br`));
+      await fs.access(path.join(distDir, `${hashedMacroRunner}.gz`));
       await fs.access(path.join(distDir, `${hashedZipReader}.br`));
       await fs.access(path.join(distDir, `${hashedZipReader}.gz`));
+      const builtEditorJs = await fs.readFile(path.join(distDir, hashedEditor), "utf8");
+      assert.ok(builtEditorJs.includes(`./${hashedMacroRunner}`), "editor-bridge.js must reference hashed macro-runner chunk");
 
       // index.html and sw.js are NOT pre-compressed and preserve setup.sh markers + M64 preload/modulepreload hints
       await assert.rejects(() => fs.access(path.join(distDir, "index.html.br")));
@@ -283,7 +314,12 @@ describe("M55 build-assets pipeline helpers", () => {
           `index.html must include modulepreload for ${logicalModule} (${hashedMod})`
         );
       }
-      // M78 RF-WEB-06: lazy ZIP chunks must NOT be modulepreloaded in initial HTML
+      // M78 RF-WEB-06 / M83 Phase 3: lazy ZIP and macro chunks must NOT be modulepreloaded in initial HTML
+      assert.equal(
+        builtHtml.includes(`<link rel="modulepreload" href="/${hashedMacroRunner}">`),
+        false,
+        "macro-runner must be lazy-loaded rather than modulepreloaded"
+      );
       assert.equal(
         builtHtml.includes(`<link rel="modulepreload" href="/${hashedZip}">`),
         false,
@@ -319,6 +355,7 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(builtSw.includes(`./${hashedIndex}`));
       assert.ok(builtSw.includes(`./${hashedZip}`), "sw.js must precache lazy zip-writer chunk for offline export");
       assert.ok(builtSw.includes(`./${hashedZipReader}`), "sw.js must precache lazy zip-reader chunk for offline import");
+      assert.ok(builtSw.includes(`./${hashedMacroRunner}`), "sw.js must precache lazy macro-runner chunk for offline macros");
 
       // Rewritten imports inside browser-bridge, zip-reader, and index.js
       const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");

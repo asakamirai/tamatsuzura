@@ -4,6 +4,8 @@ import {
   getBridge,
   getConfigValue,
   getLifecycleCoordinator,
+  isPwaStandaloneMode,
+  readPwaLastOpenedDocRecordForIdbPrefetch,
   setBridge,
   setConfigValue,
   startBootIdbPrefetch,
@@ -34,6 +36,84 @@ setConfigValue("derivedAppBase", APP_BASE_URL.pathname);
 }
 
 const DEFAULT_BOOT_TIMEOUT_MS = 60000;
+const RESUME_PROGRESS_DELAY_MS = 280;
+let activeResumeBootMode = false;
+
+function isPublicSharedPathname(win, derivedAppBase) {
+  const pathname = win && win.location && typeof win.location.pathname === "string" ? win.location.pathname : "";
+  if (!pathname) {
+    return false;
+  }
+  const base = typeof derivedAppBase === "string" && derivedAppBase.endsWith("/") ? derivedAppBase : "/";
+  const rel = pathname.startsWith(base) ? pathname.slice(base.length) : pathname.replace(/^\/+/, "");
+  return rel.startsWith("shared/");
+}
+
+function detectResumeBootContext({
+  doc = typeof document !== "undefined" ? document : null,
+  win = typeof window !== "undefined" ? window : null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  derivedAppBase = APP_BASE_URL.pathname,
+  storage,
+} = {}) {
+  if (doc && doc.wasDiscarded === true) {
+    return true;
+  }
+  if (isPublicSharedPathname(win, derivedAppBase)) {
+    return false;
+  }
+  const standalone = isPwaStandaloneMode(win, nav);
+  if (!standalone) {
+    return false;
+  }
+  try {
+    const rec = readPwaLastOpenedDocRecordForIdbPrefetch(derivedAppBase || "/", {
+      standalone: true,
+      storage,
+    });
+    return Boolean(rec && rec.docId);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function applyResumeBootPresentation(doc) {
+  if (!doc || typeof doc.getElementById !== "function") {
+    return () => {};
+  }
+  const bootStatusEl = doc.getElementById("tt-boot-status");
+  if (!bootStatusEl) {
+    return () => {};
+  }
+  bootStatusEl.setAttribute("data-boot-mode", "resume");
+  bootStatusEl.setAttribute("data-progress-deferred", "true");
+  if (typeof doc.createElement === "function" && !doc.getElementById("tt-boot-skeleton")) {
+    const skel = doc.createElement("div");
+    skel.id = "tt-boot-skeleton";
+    skel.className = "tt-boot-skeleton";
+    skel.setAttribute("aria-hidden", "true");
+    for (const cls of [
+      "tt-boot-skel-title",
+      "tt-boot-skel-line",
+      "tt-boot-skel-line tt-boot-skel-line-mid",
+      "tt-boot-skel-line tt-boot-skel-line-short",
+    ]) {
+      const bar = doc.createElement("div");
+      bar.className = cls;
+      skel.appendChild(bar);
+    }
+    bootStatusEl.appendChild(skel);
+  }
+  const timerId = setTimeout(() => {
+    const currentEl = doc.getElementById("tt-boot-status");
+    if (currentEl) {
+      currentEl.removeAttribute("data-progress-deferred");
+    }
+  }, RESUME_PROGRESS_DELAY_MS);
+  return () => {
+    clearTimeout(timerId);
+  };
+}
 const FATAL_WASM_MESSAGE_PATTERN =
   /WebAssembly\.(?:RuntimeError|CompileError|LinkError)|WASI proc_exit\(|wasm-function\[|\[wasm code\]|memory access out of bounds|table index is out of bounds|null function or function signature mismatch|integer divide by zero|integer overflow|unreachable executed|ExitStatus|GHC RTS/i;
 
@@ -92,9 +172,22 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
     return;
   }
 
+  if (phase === "resuming") {
+    if (phaseEl) {
+      phaseEl.textContent = msgs.bootPhaseResuming;
+    }
+    if (progressEl) {
+      progressEl.removeAttribute("value");
+    }
+    if (detailEl) {
+      detailEl.textContent = "";
+    }
+    return;
+  }
+
   if (phase === "starting") {
     if (phaseEl) {
-      phaseEl.textContent = msgs.bootPhaseStartingApp;
+      phaseEl.textContent = activeResumeBootMode ? msgs.bootPhaseResuming : msgs.bootPhaseStartingApp;
     }
     return;
   }
@@ -102,7 +195,7 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
   if (phase === "downloading") {
     const progress = computeBootProgress(loadedBytes, totalBytes);
     if (phaseEl) {
-      phaseEl.textContent = msgs.bootPhaseDownloading;
+      phaseEl.textContent = activeResumeBootMode ? msgs.bootPhaseResuming : msgs.bootPhaseDownloading;
     }
     if (progressEl) {
       if (progress.determinate) {
@@ -112,7 +205,9 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
       }
     }
     if (detailEl) {
-      if (progress.determinate) {
+      if (activeResumeBootMode) {
+        detailEl.textContent = "";
+      } else if (progress.determinate) {
         detailEl.textContent = `${progress.percent}% (${formatBootBytes(progress.loadedBytes)} / ${formatBootBytes(progress.totalBytes)})`;
       } else if (progress.loadedBytes > 0) {
         detailEl.textContent = `${msgs.bootProgressDownloadedPrefix}${formatBootBytes(progress.loadedBytes)}`;
@@ -125,7 +220,7 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
 
   if (phase === "initializing") {
     if (phaseEl) {
-      phaseEl.textContent = msgs.bootPhaseInitializing;
+      phaseEl.textContent = activeResumeBootMode ? msgs.bootPhaseResuming : msgs.bootPhaseInitializing;
     }
     if (progressEl) {
       progressEl.removeAttribute("value");
@@ -138,7 +233,7 @@ function updateBootProgressUi({ phase, loadedBytes = 0, totalBytes = null }) {
 
   if (phase === "launching") {
     if (phaseEl) {
-      phaseEl.textContent = msgs.bootPhaseLaunching;
+      phaseEl.textContent = activeResumeBootMode ? msgs.bootPhaseResuming : msgs.bootPhaseLaunching;
     }
     if (progressEl) {
       progressEl.value = 100;
@@ -1019,86 +1114,104 @@ async function registerServiceWorker() {
 }
 
 async function boot(options = {}) {
-  updateBootProgressUi({ phase: "starting" });
+  const isResumeBoot =
+    typeof options.isResumeBoot === "boolean"
+      ? options.isResumeBoot
+      : detectResumeBootContext({
+          derivedAppBase: APP_BASE_URL.pathname,
+          storage: options.storage,
+        });
+  activeResumeBootMode = isResumeBoot;
+  const cancelResumeProgressDelay = isResumeBoot
+    ? applyResumeBootPresentation(typeof document !== "undefined" ? document : null)
+    : () => {};
 
-  const instantiateWasmImpl =
-    typeof options.instantiateWasmImpl === "function" ? options.instantiateWasmImpl : instantiateWasm;
-  const loadEditorBridgeImpl =
-    typeof options.loadEditorBridgeImpl === "function"
-      ? options.loadEditorBridgeImpl
-      : loadEditorBridgeModule;
-  const registerServiceWorkerImpl =
-    typeof options.registerServiceWorkerImpl === "function"
-      ? options.registerServiceWorkerImpl
-      : registerServiceWorker;
-  const startBootPrefetchImpl =
-    typeof options.startBootPrefetchImpl === "function"
-      ? options.startBootPrefetchImpl
-      : startBootPrefetch;
-  const startBootIdbPrefetchImpl =
-    typeof options.startBootIdbPrefetchImpl === "function"
-      ? options.startBootIdbPrefetchImpl
-      : startBootIdbPrefetch;
-
-  // Kick off same-origin auth (+ target document) HTTP prefetch and single-Tx IndexedDB
-  // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83).
   try {
-    startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
-  } catch (_err) {
-    // Prefetch is strictly opportunistic; never block boot.
+    updateBootProgressUi({ phase: isResumeBoot ? "resuming" : "starting" });
+
+    const instantiateWasmImpl =
+      typeof options.instantiateWasmImpl === "function" ? options.instantiateWasmImpl : instantiateWasm;
+    const loadEditorBridgeImpl =
+      typeof options.loadEditorBridgeImpl === "function"
+        ? options.loadEditorBridgeImpl
+        : loadEditorBridgeModule;
+    const registerServiceWorkerImpl =
+      typeof options.registerServiceWorkerImpl === "function"
+        ? options.registerServiceWorkerImpl
+        : registerServiceWorker;
+    const startBootPrefetchImpl =
+      typeof options.startBootPrefetchImpl === "function"
+        ? options.startBootPrefetchImpl
+        : startBootPrefetch;
+    const startBootIdbPrefetchImpl =
+      typeof options.startBootIdbPrefetchImpl === "function"
+        ? options.startBootIdbPrefetchImpl
+        : startBootIdbPrefetch;
+
+    // Kick off same-origin auth (+ target document) HTTP prefetch and single-Tx IndexedDB
+    // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83).
+    try {
+      startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+    } catch (_err) {
+      // Prefetch is strictly opportunistic; never block boot.
+    }
+    try {
+      startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+    } catch (_err) {
+      // IDB preread is strictly opportunistic; never block boot.
+    }
+
+    const wasi = new BrowserWasiShim({
+      args: ["tamatsuzura-client"],
+      env: [],
+    });
+
+    const wasmExports = {};
+    const importObject = {
+      wasi_snapshot_preview1: wasi.wasiImport,
+      ghc_wasm_jsffi: ghcWasmJsffi(wasmExports),
+    };
+
+    const wasmUrl = new URL("./tamatsuzura-client.wasm", APP_BASE_URL).href;
+    // Fetch/compile Wasm and dynamically import the CodeMirror editor bridge in parallel
+    // so parsing/downloading editor-bridge never delays starting the Wasm fetch.
+    markBootTelemetry("wasmInstStart");
+    const wasmTask = instantiateWasmImpl(wasmUrl, importObject).then((res) => {
+      markBootTelemetry("wasmInstEnd");
+      return res;
+    });
+    markBootTelemetry("editorBridgeStart");
+    const editorTask = loadEditorBridgeImpl().then((mod) => {
+      markBootTelemetry("editorBridgeEnd");
+      return mod;
+    });
+    const [{ instance }] = await Promise.all([wasmTask, editorTask]);
+    Object.assign(wasmExports, instance.exports);
+    if (instance.exports && instance.exports.memory) {
+      attachWasmMemoryTelemetry(instance.exports.memory);
+    }
+    markBootTelemetry("wasiInitStart");
+    wasi.initialize(instance);
+    markBootTelemetry("wasiInitEnd");
+
+    updateBootProgressUi({ phase: "launching" });
+
+    // Register Service Worker after Wasm download/instantiation to avoid competing for first-load bandwidth.
+    registerServiceWorkerImpl();
+
+    // Miso startApp draws onto an empty <body>
+    cancelResumeProgressDelay();
+    document.body.textContent = "";
+
+    if (typeof instance.exports.hs_start !== "function") {
+      throw new Error("Missing exported hs_start entry point in tamatsuzura-client.wasm");
+    }
+    markBootTelemetry("hsStart");
+    await instance.exports.hs_start();
+  } finally {
+    cancelResumeProgressDelay();
+    activeResumeBootMode = false;
   }
-  try {
-    startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
-  } catch (_err) {
-    // IDB preread is strictly opportunistic; never block boot.
-  }
-
-  const wasi = new BrowserWasiShim({
-    args: ["tamatsuzura-client"],
-    env: [],
-  });
-
-  const wasmExports = {};
-  const importObject = {
-    wasi_snapshot_preview1: wasi.wasiImport,
-    ghc_wasm_jsffi: ghcWasmJsffi(wasmExports),
-  };
-
-  const wasmUrl = new URL("./tamatsuzura-client.wasm", APP_BASE_URL).href;
-  // Fetch/compile Wasm and dynamically import the CodeMirror editor bridge in parallel
-  // so parsing/downloading editor-bridge never delays starting the Wasm fetch.
-  markBootTelemetry("wasmInstStart");
-  const wasmTask = instantiateWasmImpl(wasmUrl, importObject).then((res) => {
-    markBootTelemetry("wasmInstEnd");
-    return res;
-  });
-  markBootTelemetry("editorBridgeStart");
-  const editorTask = loadEditorBridgeImpl().then((mod) => {
-    markBootTelemetry("editorBridgeEnd");
-    return mod;
-  });
-  const [{ instance }] = await Promise.all([wasmTask, editorTask]);
-  Object.assign(wasmExports, instance.exports);
-  if (instance.exports && instance.exports.memory) {
-    attachWasmMemoryTelemetry(instance.exports.memory);
-  }
-  markBootTelemetry("wasiInitStart");
-  wasi.initialize(instance);
-  markBootTelemetry("wasiInitEnd");
-
-  updateBootProgressUi({ phase: "launching" });
-
-  // Register Service Worker after Wasm download/instantiation to avoid competing for first-load bandwidth.
-  registerServiceWorkerImpl();
-
-  // Miso startApp draws onto an empty <body>
-  document.body.textContent = "";
-
-  if (typeof instance.exports.hs_start !== "function") {
-    throw new Error("Missing exported hs_start entry point in tamatsuzura-client.wasm");
-  }
-  markBootTelemetry("hsStart");
-  await instance.exports.hs_start();
 }
 
 initServiceWorkerTrustedTypesPolicy();

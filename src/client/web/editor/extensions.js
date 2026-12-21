@@ -5,15 +5,24 @@ import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemir
 import { defaultKeymap, historyKeymap, indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
 import {
   HighlightStyle,
+  Language,
   LanguageDescription,
   LanguageSupport,
+  ParseContext,
   StreamLanguage,
   codeFolding,
   foldGutter,
   foldService,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import { insertNewlineContinueMarkup, markdown, markdownLanguage } from "@codemirror/lang-markdown";
+import {
+  deleteMarkupBackward,
+  insertNewlineContinueMarkup,
+  markdownKeymap,
+  markdownLanguage,
+  pasteURLAsLink,
+} from "@codemirror/lang-markdown";
+import { parseCode } from "@lezer/markdown";
 import { SearchQuery, searchKeymap } from "@codemirror/search";
 import { buildCodeLanguageDescriptions } from "../code-languages.js";
 import {
@@ -43,7 +52,7 @@ import {
   normalizeLintDiagnosticsForDoc,
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
-import { countCodePointsFromIter } from "../macro-engine.js";
+import { countCodePointsFromIter } from "../text-utils.js";
 import { isMacPlatform as detectMacPlatform } from "../bridge/constants.js";
 
 const CODE_LANGUAGES = buildCodeLanguageDescriptions(
@@ -52,10 +61,47 @@ const CODE_LANGUAGES = buildCodeLanguageDescriptions(
   LanguageSupport
 );
 
+function buildCodeParser(languages) {
+  return (info) => {
+    if (!info || !languages) {
+      return null;
+    }
+    const match = /\S*/.exec(info);
+    const langName = match ? match[0] : "";
+    if (!langName) {
+      return null;
+    }
+    const found = LanguageDescription.matchLanguageName(languages, langName, true);
+    if (found instanceof LanguageDescription) {
+      return found.support
+        ? found.support.language.parser
+        : ParseContext.getSkippingParser(found.load());
+    }
+    return found ? found.parser : null;
+  };
+}
+
+// Compose Markdown LanguageSupport directly from markdownLanguage + @lezer/markdown's parseCode
+// without calling @codemirror/lang-markdown's markdown(), so esbuild tree-shakes the unused
+// embedded HTML/CSS/JavaScript Lezer parsers (~131 KiB) while preserving GFM, fenced-code
+// StreamLanguage highlighting, markdownKeymap, and pasteURLAsLink (M83 Phase 3 / P-BOOT-03).
+let cachedSlimMarkdownSupport = null;
+
 function buildMarkdownLanguageExt(format) {
-  return format === "markdown"
-    ? markdown({ base: markdownLanguage, codeLanguages: CODE_LANGUAGES })
-    : [];
+  if (format !== "markdown") {
+    return [];
+  }
+  if (!cachedSlimMarkdownSupport) {
+    const parserWithCode = markdownLanguage.parser.configure(
+      parseCode({ codeParser: buildCodeParser(CODE_LANGUAGES) })
+    );
+    const lang = new Language(markdownLanguage.data, parserWithCode, [], "markdown");
+    cachedSlimMarkdownSupport = new LanguageSupport(lang, [
+      pasteURLAsLink,
+      keymap.of(markdownKeymap),
+    ]);
+  }
+  return cachedSlimMarkdownSupport;
 }
 
 const autoCloseAnnotation = Annotation.define();
@@ -1236,17 +1282,20 @@ export {
   computeSearchStatus,
   createCursorMovedThrottle,
   cssVarHighlightStyle,
+  deleteMarkupBackward,
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
   findMatchIndexBinarySearch,
   getCurrentEditorLocale,
   getMarkdownFoldIndex,
+  insertNewlineContinueMarkup,
   isImeComposing,
   isMacPlatform,
   isNativeInputTarget,
   lintDiagnosticsField,
   macroReplayAnnotation,
+  markdownLanguage,
   setLintDiagnosticsEffect,
   suppressNativeHistoryKeymap,
 };

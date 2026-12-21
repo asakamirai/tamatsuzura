@@ -30,10 +30,19 @@ function makeFakeResponse({ status = 200, type = "basic", headers = {}, body = "
   return res;
 }
 
-function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
+function loadSwSandbox({
+  scope = "https://example.com/",
+  fetchImpl,
+  assets,
+  clientsList = [],
+  cachesOpenImpl,
+} = {}) {
   const listeners = new Map();
   const cacheMap = new Map();
   const putLog = [];
+  let openCalls = 0;
+  let skipWaitingCalls = 0;
+  let matchAllCalls = [];
 
   const getOrCreateCache = (name) => {
     if (!cacheMap.has(name)) {
@@ -57,14 +66,22 @@ function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
   const selfObj = {
     location: { origin: scopeUrl.origin, href: scopeUrl.href },
     registration: { scope: scopeUrl.href },
-    clients: { claim: async () => {} },
-    skipWaiting: () => {},
+    clients: {
+      claim: async () => {},
+      matchAll: async (opts) => {
+        matchAllCalls.push(opts);
+        return typeof clientsList === "function" ? clientsList(opts) : clientsList;
+      },
+    },
+    skipWaiting: async () => {
+      skipWaitingCalls += 1;
+    },
     addEventListener: (type, fn) => {
       listeners.set(type, fn);
     },
   };
 
-  const sampleAssets = [
+  const sampleAssets = assets || [
     "./",
     "./index.html",
     "./index.js",
@@ -87,7 +104,13 @@ function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
       });
     },
     caches: {
-      open: async (name) => getOrCreateCache(name),
+      open: async (name) => {
+        openCalls += 1;
+        if (typeof cachesOpenImpl === "function") {
+          return cachesOpenImpl(name, getOrCreateCache);
+        }
+        return getOrCreateCache(name);
+      },
       keys: async () => Array.from(cacheMap.keys()),
       delete: async (name) => cacheMap.delete(name),
     },
@@ -95,6 +118,22 @@ function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
   });
 
   vm.runInContext(swCode, context);
+
+  const dispatchInstall = async ({ addRoutes } = {}) => {
+    const installHandler = listeners.get("install");
+    assert.ok(installHandler, "SW install listener must be registered");
+    const waitPromises = [];
+    const event = {
+      waitUntil: (p) => {
+        waitPromises.push(Promise.resolve(p));
+      },
+    };
+    if (addRoutes !== undefined) {
+      event.addRoutes = addRoutes;
+    }
+    installHandler(event);
+    await Promise.all(waitPromises);
+  };
 
   const dispatchFetch = async (url, { method = "GET", mode = "cors" } = {}) => {
     const fetchHandler = listeners.get("fetch");
@@ -113,7 +152,16 @@ function loadSwSandbox({ scope = "https://example.com/", fetchImpl } = {}) {
     return { intercepted: true, response: await responsePromise };
   };
 
-  return { context, cacheMap, putLog, dispatchFetch };
+  return {
+    context,
+    cacheMap,
+    putLog,
+    dispatchInstall,
+    dispatchFetch,
+    getOpenCalls: () => openCalls,
+    getSkipWaitingCalls: () => skipWaitingCalls,
+    getMatchAllCalls: () => matchAllCalls,
+  };
 }
 
 function loadServiceWorkerHelpers({ baseUrl = "https://example.com/", trustedTypes, onWarn } = {}) {
@@ -1589,5 +1637,157 @@ describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP header
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
     }
+  });
+});
+
+describe("M83 Phase 3 (P-BOOT-04): Service Worker Static Routing API, shell cache memoization, and 0-client skipWaiting", () => {
+  it("registers network-bypass rules for /api and /api.cgi and cacheName rules exclusively for 12-hex content-hashed shell assets", async () => {
+    const assets = [
+      "./",
+      "./index.html",
+      "./manifest.webmanifest",
+      "./icons/icon-192.png",
+      "./styles.a1b2c3d4e5f6.css",
+      "./index.0123456789ab.js",
+      "./editor-bridge.fedcba987654.js",
+      "./macro-runner.112233445566.js",
+      "./tamatsuzura-client.abcdef012345.wasm",
+      "./tamatsuzura-client.abcdef012345.wasm", // duplicate must be deduplicated
+    ];
+    const addedRuleBatches = [];
+    const sw = loadSwSandbox({
+      scope: "https://example.com/editor/",
+      assets,
+      clientsList: [{ id: "client-1" }],
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "ok" }),
+    });
+
+    await sw.dispatchInstall({
+      addRoutes: async (rules) => {
+        addedRuleBatches.push(rules);
+      },
+    });
+
+    assert.equal(addedRuleBatches.length, 1);
+    const rules = addedRuleBatches[0];
+    // 2 API network bypass rules + 5 unique hashed assets = 7 rules total
+    assert.equal(rules.length, 7);
+    assert.deepEqual(JSON.parse(JSON.stringify(rules[0])), {
+      condition: { urlPattern: { pathname: "/editor/api{/*}?" } },
+      source: "network",
+    });
+    assert.deepEqual(JSON.parse(JSON.stringify(rules[1])), {
+      condition: { urlPattern: { pathname: "/editor/api.cgi{/*}?" } },
+      source: "network",
+    });
+
+    const cacheRules = rules.slice(2);
+    const expectedPathnames = [
+      "/editor/styles.a1b2c3d4e5f6.css",
+      "/editor/index.0123456789ab.js",
+      "/editor/editor-bridge.fedcba987654.js",
+      "/editor/macro-runner.112233445566.js",
+      "/editor/tamatsuzura-client.abcdef012345.wasm",
+    ];
+    assert.deepEqual(
+      Array.from(cacheRules, (r) => r.condition.urlPattern.pathname),
+      expectedPathnames
+    );
+    for (const r of cacheRules) {
+      assert.equal(r.condition.urlPattern.search, "");
+      assert.equal(r.condition.requestMethod, "GET");
+      assert.deepEqual(JSON.parse(JSON.stringify(r.source)), {
+        cacheName: "tamatsuzura-shell-testv1",
+      });
+    }
+    // Non-hashed mutable assets must NEVER receive a static cacheName route
+    assert.equal(
+      cacheRules.some((r) =>
+        ["/editor/", "/editor/index.html", "/editor/manifest.webmanifest", "/editor/icons/icon-192.png"].includes(
+          r.condition.urlPattern.pathname
+        )
+      ),
+      false
+    );
+    // Open client exists -> must NOT call skipWaiting() automatically
+    assert.equal(sw.getSkipWaitingCalls(), 0);
+    assert.deepEqual(JSON.parse(JSON.stringify(sw.getMatchAllCalls())), [
+      { includeUncontrolled: true, type: "all" },
+    ]);
+  });
+
+  it("calls self.skipWaiting() automatically ONLY when 0 clients exist after precaching completes, and safely tolerates unsupported/failing addRoutes", async () => {
+    // Case 1: 0 clients + no addRoutes API (Firefox / Safari) -> precache succeeds and calls skipWaiting()
+    const swZeroClients = loadSwSandbox({
+      scope: "https://example.com/",
+      clientsList: [],
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "ok" }),
+    });
+    await swZeroClients.dispatchInstall({});
+    assert.equal(swZeroClients.getSkipWaitingCalls(), 1);
+
+    // Case 2: 0 clients + rejecting addRoutes -> precache still succeeds and calls skipWaiting()
+    const swRejectAddRoutes = loadSwSandbox({
+      scope: "https://example.com/",
+      clientsList: [],
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "ok" }),
+    });
+    await swRejectAddRoutes.dispatchInstall({
+      addRoutes: () => Promise.reject(new TypeError("Unsupported router condition")),
+    });
+    assert.equal(swRejectAddRoutes.getSkipWaitingCalls(), 1);
+
+    // Case 3: 0 clients + synchronously throwing addRoutes -> precache still succeeds
+    const swThrowAddRoutes = loadSwSandbox({
+      scope: "https://example.com/",
+      clientsList: [],
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "ok" }),
+    });
+    await swThrowAddRoutes.dispatchInstall({
+      addRoutes: () => {
+        throw new Error("boom");
+      },
+    });
+    assert.equal(swThrowAddRoutes.getSkipWaitingCalls(), 1);
+
+    // Case 4: precaching fails -> must NOT call skipWaiting()
+    const swFailPrecache = loadSwSandbox({
+      scope: "https://example.com/",
+      clientsList: [],
+      fetchImpl: async () => makeFakeResponse({ status: 500, body: "err" }),
+    });
+    await assert.rejects(() => swFailPrecache.dispatchInstall({}), /Failed to precache/);
+    assert.equal(swFailPrecache.getSkipWaitingCalls(), 0);
+  });
+
+  it("memoizes caches.open(CACHE_NAME) across repeated fetch events and resets memoization if caches.open rejects", async () => {
+    // Memoized path: multiple fetches only invoke caches.open once
+    const swMemo = loadSwSandbox({
+      scope: "https://example.com/",
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "ok" }),
+    });
+    await swMemo.dispatchFetch("https://example.com/index.js");
+    await swMemo.dispatchFetch("https://example.com/styles.css");
+    await swMemo.dispatchFetch("https://example.com/index.js");
+    assert.equal(swMemo.getOpenCalls(), 1, "openShellCache() should reuse the memoized Cache Promise");
+
+    // Failure recovery path: a transient caches.open rejection clears the memo slot so the next request succeeds
+    let failNext = true;
+    const swRecover = loadSwSandbox({
+      scope: "https://example.com/",
+      cachesOpenImpl: async (name, getOrCreate) => {
+        if (failNext) {
+          failNext = false;
+          throw new Error("transient storage error");
+        }
+        return getOrCreate(name);
+      },
+      fetchImpl: async () => makeFakeResponse({ status: 200, body: "recovered" }),
+    });
+    await assert.rejects(() => swRecover.dispatchFetch("https://example.com/index.js"), /transient storage error/);
+    const recovered = await swRecover.dispatchFetch("https://example.com/index.js");
+    assert.equal(recovered.intercepted, true);
+    assert.equal(recovered.response.status, 200);
+    assert.equal(swRecover.getOpenCalls(), 2);
   });
 });

@@ -36,6 +36,60 @@
     display: flex;
     flex-direction: column;
     gap: 0.45rem;
+    transition: opacity 0.18s ease;
+  }
+
+  .tt-boot-screen[data-boot-mode="resume"] {
+    max-width: 760px;
+    margin: 1rem auto;
+    padding: 1.25rem 1.35rem;
+    background: var(--tt-bg);
+    border-color: var(--tt-border);
+  }
+
+  .tt-boot-screen[data-boot-mode="resume"] .tt-boot-phase {
+    font-size: 0.9rem;
+    font-weight: 500;
+    color: var(--tt-muted);
+    margin-bottom: 0.5rem;
+  }
+
+  .tt-boot-screen[data-progress-deferred="true"] .tt-boot-progress-wrap {
+    opacity: 0;
+    visibility: hidden;
+  }
+
+  .tt-boot-skeleton {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    margin-top: 0.85rem;
+  }
+
+  .tt-boot-skel-title,
+  .tt-boot-skel-line {
+    border-radius: 4px;
+    background: var(--tt-border);
+    opacity: 0.45;
+  }
+
+  .tt-boot-skel-title {
+    height: 1.25rem;
+    width: 48%;
+    margin-bottom: 0.25rem;
+  }
+
+  .tt-boot-skel-line {
+    height: 0.85rem;
+    width: 100%;
+  }
+
+  .tt-boot-skel-line-mid {
+    width: 82%;
+  }
+
+  .tt-boot-skel-line-short {
+    width: 60%;
   }
 
   .tt-boot-progress {

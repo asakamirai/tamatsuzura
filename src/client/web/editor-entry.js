@@ -1,7 +1,7 @@
 // TamaTsuzura CodeMirror 6 Editor Manager Entrypoint
 // Bundled by esbuild into editor-bridge.<hash>.js and exposed on globalThis.__tamatsuzura.editor.
 
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Text } from "@codemirror/state";
 import {
   EditorView,
   crosshairCursor,
@@ -16,7 +16,14 @@ import {
   rectangularSelection,
 } from "@codemirror/view";
 import { history, indentWithTab, isolateHistory, redoDepth, undoDepth } from "@codemirror/commands";
-import { bracketMatching, indentOnInput, syntaxHighlighting } from "@codemirror/language";
+import {
+  LanguageSupport,
+  bracketMatching,
+  ensureSyntaxTree,
+  indentOnInput,
+  syntaxHighlighting,
+  syntaxTree,
+} from "@codemirror/language";
 import {
   SearchQuery,
   closeSearchPanel,
@@ -33,12 +40,16 @@ import {
   buildDefaultShortcutBindings,
   buildDispatchMap,
 } from "./shortcut-keymap.js";
+import { clampUtf16Boundary, computeMinimalDocChange } from "./text-utils.js";
 import {
-  QUICK_SLOT_ID,
-  clampUtf16Boundary,
-  computeMinimalDocChange,
-  mapKeyEventToEditorCommand,
-} from "./macro-engine.js";
+  computeInsertLink,
+  computeInsertRuby,
+  computeSetHeadingLevel,
+  computeToggleBlockquote,
+  computeToggleInlineFormat,
+  computeToggleListFormat,
+  computeToggleTaskCompletion,
+} from "./markdown-edit.js";
 import {
   computeSmartPasteTsvTable,
   computeSmartPasteUrl,
@@ -66,15 +77,18 @@ import {
   computeSearchStatus,
   createCursorMovedThrottle,
   cssVarHighlightStyle,
+  deleteMarkupBackward,
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
   getCurrentEditorLocale,
   getMarkdownFoldIndex,
+  insertNewlineContinueMarkup,
   isImeComposing,
   isMacPlatform,
   lintDiagnosticsField,
   macroReplayAnnotation,
+  markdownLanguage,
   setLintDiagnosticsEffect,
   suppressNativeHistoryKeymap,
 } from "./editor/extensions.js";
@@ -82,8 +96,22 @@ import { getLifecycleCoordinator } from "./bridge/lifecycle.js";
 import { getBridge, setBridge } from "./bridge/namespace.js";
 import { scrollCursorMethods } from "./editor/scroll-cursor.js";
 import { shortcutMethods } from "./editor/shortcuts.js";
-import { macroRunnerMethods } from "./editor/macro-runner.js";
 import { commandDispatchMethods } from "./editor/commands.js";
+
+const QUICK_SLOT_ID = "quick";
+const MARKDOWN_EDIT_DEPS = {
+  computeInsertLink,
+  computeInsertRuby,
+  computeSetHeadingLevel,
+  computeToggleBlockquote,
+  computeToggleInlineFormat,
+  computeToggleListFormat,
+  computeToggleTaskCompletion,
+};
+
+function loadMacroRunnerModule() {
+  return import("./editor/macro-runner.js");
+}
 
 class TamaTsuzuraEditorManager {
   constructor() {
@@ -168,6 +196,12 @@ class TamaTsuzuraEditorManager {
     this.macroLastComposedAt = 0;
     this.macroReplaySession = null;
     this.macroReplayChunkTimer = 0;
+    this.macroRunner = null;
+    this.macroRunnerPromise = null;
+    this.macroKeyEventMapper = null;
+    this.macroLoadSeq = 0;
+    this.pendingLazyMacroRecording = null;
+    this.pendingLazyMacroReplay = null;
     this.hardwareKeyboardDetectedEmitted = false;
     this.imeComposingActive = false;
     this.imeSavedSelectionText = "";
@@ -834,7 +868,10 @@ class TamaTsuzuraEditorManager {
         ) {
           return;
         }
-        const cmdName = mapKeyEventToEditorCommand(event, isMacPlatform);
+        const cmdName =
+          typeof self.macroKeyEventMapper === "function"
+            ? self.macroKeyEventMapper(event, isMacPlatform)
+            : null;
         if (!cmdName) {
           return;
         }
@@ -1046,10 +1083,10 @@ class TamaTsuzuraEditorManager {
     if (canReusePreserved) {
       state = preserved.state;
     } else {
-      const probe = EditorState.create({ doc: initial.body || "" });
-      const initialSelection = buildInitialSelection(probe.doc, initial);
+      const doc = Text.of((initial.body || "").split(/\r\n?|\n/));
+      const initialSelection = buildInitialSelection(doc, initial);
       state = EditorState.create({
-        doc: probe.doc,
+        doc,
         selection: initialSelection,
         extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
       });
@@ -1241,6 +1278,9 @@ class TamaTsuzuraEditorManager {
     this.macroComposeSuffixLen = -1;
     this.macroLastComposedText = "";
     this.macroLastComposedAt = 0;
+    this.macroLoadSeq += 1;
+    this.pendingLazyMacroRecording = null;
+    this.pendingLazyMacroReplay = null;
     this.clearMacroReplayChunkTimer();
     this.macroReplaySession = null;
     if (this.view) {
@@ -1308,6 +1348,15 @@ class TamaTsuzuraEditorManager {
       this.pendingSync = payload;
     }
     if (!this.view) {
+      if (this.currentDocId !== payload.docId || Boolean(payload.readOnly)) {
+        if (this.pendingLazyMacroRecording) {
+          this.cancelMacroRecording();
+        }
+        if (this.pendingLazyMacroReplay) {
+          this.cancelMacroReplay(true);
+        }
+        this.macroLoadSeq += 1;
+      }
       if (this.currentDocId !== payload.docId) {
         this.pendingJumpLine = null;
       }
@@ -1336,8 +1385,14 @@ class TamaTsuzuraEditorManager {
     if (mustResetState) {
       this.activeLintDiagnostics = [];
     }
-    if (this.macroReplaySession && (mustResetState || Boolean(payload.readOnly))) {
-      this.cancelMacroReplay(true);
+    if (mustResetState || Boolean(payload.readOnly)) {
+      if (this.pendingLazyMacroRecording) {
+        this.cancelMacroRecording();
+      }
+      if (this.macroReplaySession || this.pendingLazyMacroReplay) {
+        this.cancelMacroReplay(true);
+      }
+      this.macroLoadSeq += 1;
     }
     if (mustResetState) {
       if (switchingDocument && this.currentDocId && this.hasUserPositionDirty) {
@@ -1350,11 +1405,11 @@ class TamaTsuzuraEditorManager {
       this.cancelPendingTypewriter();
       this.pendingCompositionSync = false;
       this.resetImeAutoCloseState();
-      const probe = EditorState.create({ doc: payload.body || "" });
-      const initialSelection = buildInitialSelection(probe.doc, payload);
+      const doc = Text.of((payload.body || "").split(/\r\n?|\n/));
+      const initialSelection = buildInitialSelection(doc, payload);
       this.currentLocale = getCurrentEditorLocale();
       const nextState = EditorState.create({
-        doc: probe.doc,
+        doc,
         selection: initialSelection,
         extensions: this.buildExtensions(payload.format, payload.readOnly, payload.placeholder),
       });
@@ -1428,7 +1483,7 @@ class TamaTsuzuraEditorManager {
     const versionChanged = payload.version !== this.currentSyncVersion;
     const currentText = versionChanged ? this.view.state.doc.toString() : null;
     const shouldReplaceBody = versionChanged && currentText !== payload.body;
-    if (shouldReplaceBody && this.macroReplaySession) {
+    if (shouldReplaceBody && (this.macroReplaySession || this.pendingLazyMacroReplay)) {
       this.cancelMacroReplay(true);
     }
     const hasExplicitSelection =
@@ -1555,13 +1610,330 @@ class TamaTsuzuraEditorManager {
       this.view.focus();
     }
   }
+
+  captureActiveSearchSnapshot() {
+    if (!this.activeSearch || typeof this.activeSearch.query !== "string" || !this.activeSearch.query) {
+      return null;
+    }
+    return {
+      query: this.activeSearch.query,
+      caseSensitive: Boolean(this.activeSearch.caseSensitive),
+      wholeWord: Boolean(this.activeSearch.wholeWord),
+      useRegex: Boolean(this.activeSearch.useRegex),
+    };
+  }
+
+  beginMacroCompositionTracking(view) {
+    this.macroPendingComposedText = "";
+    const targetView = view || this.view;
+    if (targetView && targetView.state) {
+      const sel = targetView.state.selection.main;
+      this.macroComposeActive = true;
+      this.macroComposeStartOffset = sel.from;
+      this.macroComposeSuffixLen = targetView.state.doc.length - sel.to;
+    } else {
+      this.macroComposeActive = false;
+      this.macroComposeStartOffset = -1;
+      this.macroComposeSuffixLen = -1;
+    }
+  }
+
+  captureComposeAnchorFromTransaction(tr) {
+    if (this.macroComposeActive || !tr || !tr.startState) {
+      return;
+    }
+    const sel = tr.startState.selection.main;
+    this.macroComposeActive = true;
+    this.macroComposeStartOffset = sel.from;
+    this.macroComposeSuffixLen = tr.startState.doc.length - sel.to;
+  }
+
+  resetMacroCompositionTracking() {
+    this.macroPendingComposedText = "";
+    this.macroComposeActive = false;
+    this.macroComposeStartOffset = -1;
+    this.macroComposeSuffixLen = -1;
+  }
+
+  extractComposedCommitText(event, view) {
+    const rawData = event && typeof event.data === "string" ? event.data : "";
+    let committed = rawData;
+    let resolvedFromSpan = false;
+    const targetView = view || this.view;
+    if (
+      committed.length === 0 &&
+      this.macroComposeActive &&
+      targetView &&
+      targetView.state &&
+      this.macroComposeStartOffset >= 0 &&
+      this.macroComposeSuffixLen >= 0
+    ) {
+      const docLen = targetView.state.doc.length;
+      const endOffset = docLen - this.macroComposeSuffixLen;
+      if (endOffset >= this.macroComposeStartOffset && endOffset <= docLen) {
+        committed = targetView.state.sliceDoc(this.macroComposeStartOffset, endOffset);
+        resolvedFromSpan = true;
+      }
+    }
+    if (committed.length === 0 && !resolvedFromSpan) {
+      committed = this.macroPendingComposedText;
+    }
+    this.resetMacroCompositionTracking();
+    return committed;
+  }
+
+  ensureMacroRunnerLoaded() {
+    if (this.macroRunner) {
+      return Promise.resolve(this.macroRunner);
+    }
+    if (!this.macroRunnerPromise) {
+      this.macroRunnerPromise = loadMacroRunnerModule()
+        .then((mod) => {
+          this.macroKeyEventMapper =
+            typeof mod.mapKeyEventToEditorCommand === "function"
+              ? mod.mapKeyEventToEditorCommand
+              : null;
+          this.macroRunner = mod.createMacroRunner(this, {
+            EditorState,
+            isolateHistory,
+            ensureSyntaxTree,
+            syntaxTree,
+            LanguageSupport,
+            deleteMarkupBackward,
+            insertNewlineContinueMarkup,
+            markdownLanguage,
+            buildSearchQueryObject,
+            macroReplayAnnotation,
+            markdownEdit: MARKDOWN_EDIT_DEPS,
+          });
+          return this.macroRunner;
+        })
+        .catch((err) => {
+          this.macroRunnerPromise = null;
+          console.error("[tamatsuzura] Failed to lazy-load macro-runner chunk:", err);
+          return null;
+        });
+    }
+    return this.macroRunnerPromise;
+  }
+
+  clearMacroReplayChunkTimer() {
+    if (this.macroReplayChunkTimer) {
+      clearTimeout(this.macroReplayChunkTimer);
+      this.macroReplayChunkTimer = 0;
+    }
+  }
+
+  recordMacroCommittedText(committed) {
+    if (this.macroRunner) {
+      this.macroRunner.recordCommittedText(committed);
+    }
+  }
+
+  recordMacroCompositionCommit(event, view) {
+    const committed = this.extractComposedCommitText(event, view);
+    this.recordMacroCommittedText(committed);
+  }
+
+  recordMacroStep(rawStep) {
+    if (this.macroRunner) {
+      this.macroRunner.recordStep(rawStep);
+    }
+  }
+
+  startMacroRecording(recordId, slotId) {
+    const recId = Number(recordId) || 0;
+    if (!this.view || this.currentReadOnly || this.macroReplaySession || this.pendingLazyMacroReplay) {
+      this.emit({
+        type: "macroRecordingState",
+        recordId: recId,
+        recording: false,
+        stepCount: 0,
+      });
+      return;
+    }
+    if (this.macroRunner) {
+      this.macroRunner.startRecording(recordId, slotId);
+      return;
+    }
+    const seq = ++this.macroLoadSeq;
+    const targetDocId = this.currentDocId;
+    this.macroRecordingId = recId;
+    this.pendingLazyMacroRecording = { seq, recordId: recId, docId: targetDocId };
+    this.ensureMacroRunnerLoaded().then((runner) => {
+      if (this.pendingLazyMacroRecording && this.pendingLazyMacroRecording.seq === seq) {
+        this.pendingLazyMacroRecording = null;
+      }
+      if (this.macroLoadSeq !== seq) {
+        return;
+      }
+      if (this.currentDocId !== targetDocId) {
+        this.emit({
+          type: "macroRecordingState",
+          recordId: recId,
+          recording: false,
+          stepCount: 0,
+        });
+        return;
+      }
+      if (runner) {
+        runner.startRecording(recordId, slotId);
+      } else {
+        this.emit({
+          type: "macroRecordingState",
+          recordId: recId,
+          recording: false,
+          stepCount: 0,
+        });
+      }
+    });
+  }
+
+  stopMacroRecording() {
+    this.macroLoadSeq += 1;
+    const pendingLazy = this.pendingLazyMacroRecording;
+    this.pendingLazyMacroRecording = null;
+    if (this.macroRunner && this.macroRecording) {
+      this.macroRunner.stopRecording();
+      return;
+    }
+    this.emit({
+      type: "macroRecordingState",
+      recordId: pendingLazy ? pendingLazy.recordId : this.macroRecordingId,
+      recording: false,
+      stepCount: 0,
+    });
+  }
+
+  cancelMacroRecording() {
+    this.macroLoadSeq += 1;
+    const pendingLazy = this.pendingLazyMacroRecording;
+    this.pendingLazyMacroRecording = null;
+    if (this.macroRunner && this.macroRecording) {
+      this.macroRunner.cancelRecording();
+      return;
+    }
+    this.macroRecording = false;
+    this.macroRecordedSteps = [];
+    this.macroRecordingTruncated = false;
+    if (pendingLazy) {
+      this.emit({
+        type: "macroRecordingState",
+        recordId: pendingLazy.recordId,
+        recording: false,
+        stepCount: 0,
+      });
+    }
+  }
+
+  appendMacroStepFromWasm(rawStep) {
+    if (this.macroRunner) {
+      this.macroRunner.appendStepFromWasm(rawStep);
+    }
+  }
+
+  startMacroReplay(req) {
+    if (!req || typeof req !== "object") {
+      return;
+    }
+    if (this.macroRunner) {
+      this.macroRunner.startReplay(req);
+      return;
+    }
+    const replayId = Number(req.replayId) || 0;
+    const slotId = typeof req.slotId === "string" && req.slotId ? req.slotId : QUICK_SLOT_ID;
+    if (!this.view || this.currentReadOnly) {
+      this.emit({
+        type: "macroReplayFinished",
+        payload: {
+          replayId,
+          slotId,
+          completedIterations: 0,
+          stopReason: "read_only",
+          error: "",
+          changed: false,
+        },
+      });
+      return;
+    }
+    const seq = ++this.macroLoadSeq;
+    const targetDocId = this.currentDocId;
+    this.pendingLazyMacroReplay = { seq, replayId, slotId, docId: targetDocId };
+    this.ensureMacroRunnerLoaded().then((runner) => {
+      if (this.pendingLazyMacroReplay && this.pendingLazyMacroReplay.seq === seq) {
+        this.pendingLazyMacroReplay = null;
+      }
+      if (this.macroLoadSeq !== seq) {
+        return;
+      }
+      if (this.currentDocId !== targetDocId) {
+        this.emit({
+          type: "macroReplayFinished",
+          payload: {
+            replayId,
+            slotId,
+            completedIterations: 0,
+            stopReason: "cancelled",
+            error: "",
+            changed: false,
+          },
+        });
+        return;
+      }
+      if (runner) {
+        runner.startReplay(req);
+      } else {
+        this.emit({
+          type: "macroReplayFinished",
+          payload: {
+            replayId,
+            slotId,
+            completedIterations: 0,
+            stopReason: "extension_error",
+            error: "Failed to load macro runner module",
+            changed: false,
+          },
+        });
+      }
+    });
+  }
+
+  handleMacroReplayExtResult(res) {
+    if (this.macroRunner) {
+      this.macroRunner.handleReplayExtResult(res);
+    }
+  }
+
+  cancelMacroReplay(emitFinished) {
+    this.macroLoadSeq += 1;
+    const pendingLazy = this.pendingLazyMacroReplay;
+    this.pendingLazyMacroReplay = null;
+    if (this.macroRunner && this.macroReplaySession) {
+      this.macroRunner.cancelReplay(emitFinished);
+      return;
+    }
+    this.clearMacroReplayChunkTimer();
+    this.macroReplaySession = null;
+    if (pendingLazy && emitFinished) {
+      this.emit({
+        type: "macroReplayFinished",
+        payload: {
+          replayId: pendingLazy.replayId,
+          slotId: pendingLazy.slotId,
+          completedIterations: 0,
+          stopReason: "cancelled",
+          error: "",
+          changed: false,
+        },
+      });
+    }
+  }
 }
 
 Object.assign(
   TamaTsuzuraEditorManager.prototype,
   scrollCursorMethods,
   shortcutMethods,
-  macroRunnerMethods,
   commandDispatchMethods
 );
 

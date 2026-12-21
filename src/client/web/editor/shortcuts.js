@@ -494,7 +494,7 @@ export const shortcutMethods = {
         return;
       }
       const plainEscape = !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey;
-      if (this.macroReplaySession && plainEscape) {
+      if ((this.macroReplaySession || this.pendingLazyMacroReplay) && plainEscape) {
         event.preventDefault();
         event.stopPropagation();
         this.cancelMacroReplay(true);
