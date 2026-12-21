@@ -284,7 +284,7 @@ foreign import javascript safe
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns && ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } } catch (_err) {} })()"
+    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns) { if (ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } if (ns.bootIdbPrefetch && typeof ns.bootIdbPrefetch.discardAll === 'function') { ns.bootIdbPrefetch.discardAll(); ns.bootIdbPrefetch = null; } } } catch (_err) {} })()"
     jsDiscardBootPrefetch :: IO ()
 
 foreign import javascript unsafe
@@ -774,6 +774,8 @@ data BootTimingDiagnostics = BootTimingDiagnostics
       -- ^ @editor-bridge.js@ 動的インポート所要時間 (ms)
     , wasiInitMs         :: !(Maybe Double)
       -- ^ @wasi.initialize@ 所要時間 (ms)
+    , bootIdbPrefetchMs  :: !(Maybe Double)
+      -- ^ Wasm 並列単一 Tx IndexedDB プリリード所要時間 (ms; M83 Phase 2)
     , hsStartAtMs        :: !(Maybe Double)
       -- ^ ナビゲーション開始から @hs_start()@ 到達までの経過時間 (ms)
     , firstEditorReadyMs :: !(Maybe Double)
@@ -788,6 +790,7 @@ emptyBootTimingDiagnostics = BootTimingDiagnostics
     { wasmInstantiateMs  = Nothing
     , editorBridgeLoadMs = Nothing
     , wasiInitMs         = Nothing
+    , bootIdbPrefetchMs  = Nothing
     , hsStartAtMs        = Nothing
     , firstEditorReadyMs = Nothing
     , wasmDirectResponse = Nothing
@@ -836,6 +839,7 @@ instance FromJSON BootTimingDiagnostics where
             <$> (sanitizeNonNegDouble =<< obj Aeson..:? "wasmInstantiateMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "editorBridgeLoadMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "wasiInitMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "bootIdbPrefetchMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "hsStartAtMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "firstEditorReadyMs")
             <*> obj Aeson..:? "wasmDirectResponse"
@@ -917,6 +921,7 @@ formatRuntimeDiagnosticsReport buildInfo sw diag =
         , "boot.wasmInstantiateMs: " <> maybe "-" formatDiagnosticsMs bp.wasmInstantiateMs
         , "boot.editorBridgeLoadMs: " <> maybe "-" formatDiagnosticsMs bp.editorBridgeLoadMs
         , "boot.wasiInitMs: " <> maybe "-" formatDiagnosticsMs bp.wasiInitMs
+        , "boot.bootIdbPrefetchMs: " <> maybe "-" formatDiagnosticsMs bp.bootIdbPrefetchMs
         , "boot.hsStartAtMs: " <> maybe "-" formatDiagnosticsMs bp.hsStartAtMs
         , "boot.firstEditorReadyMs: " <> maybe "-" formatDiagnosticsMs bp.firstEditorReadyMs
         , "memory.wasmLinear: " <> maybe "-" formatDiagnosticsBytes diag.wasmLinearMemoryBytes

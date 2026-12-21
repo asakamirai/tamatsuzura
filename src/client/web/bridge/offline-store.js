@@ -1,6 +1,7 @@
 // Thin facade composing IndexedDB repository, browser environment, multi-tab sync,
 // offline search, display DOM sync, debounced cursor/view-mode queues, and lifecycle hooks.
 
+import { discardBootIdbPrefetch } from "./boot-idb-prefetch.js";
 import {
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
@@ -53,6 +54,7 @@ import {
   loadAuthProfile,
   loadCachedTemplates,
   loadDocumentLocalBootstrap,
+  loadDocumentLocalBootstrapEnvelope,
   loadUserExtPrefs,
   loadUserLocalState,
   normalizeCursorRecord,
@@ -68,6 +70,7 @@ import {
 } from "./idb-repo.js";
 import { getLifecycleCoordinator } from "./lifecycle.js";
 import { getBridge } from "./namespace.js";
+import { isPwaStandaloneMode } from "./pwa-restore.js";
 import { searchCachedDocumentsInDb } from "./offline-search.js";
 import { TabSyncCoordinator } from "./tab-sync.js";
 
@@ -322,6 +325,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   cancelPendingLocalWrites(ownerId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId)) {
       return;
     }
@@ -429,6 +433,32 @@ class TamaTsuzuraOfflineStoreBridge {
     return readBrowserLocaleSafe();
   }
 
+  readBootDeviceSnapshotJson() {
+    const displaySections = readDisplaySettingsSectionsFromStorage();
+    applyDisplaySettingsToDom(displaySections);
+    const guestSections = readGuestDisplaySettingsSectionsFromStorage();
+    const initialPathname =
+      typeof window !== "undefined" &&
+      window.location &&
+      typeof window.location.pathname === "string"
+        ? window.location.pathname
+        : "";
+    return JSON.stringify({
+      tzOffsetMinutes: getTimezoneOffsetMinutes(),
+      displaySettings: displaySections,
+      guestDisplaySettings: guestSections,
+      isViewportNarrow: isViewportNarrow(),
+      isViewportCompact: isViewportCompact(),
+      isCoarsePointer: isCoarsePointer(),
+      isMacPlatform: isMacPlatform(),
+      browserLocale: readBrowserLocaleSafe(),
+      isPwaStandalone: isPwaStandaloneMode(),
+      wasPageDiscarded: wasPageDiscarded(),
+      isBrowserOnline: isOnline(),
+      initialPathname,
+    });
+  }
+
   loadDisplaySettings() {
     const sections = readDisplaySettingsSectionsFromStorage();
     applyDisplaySettingsToDom(sections);
@@ -462,10 +492,12 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putStoreRecord(storeName, jsonStr) {
+    discardBootIdbPrefetch();
     return putStoreRecord(storeName, jsonStr);
   }
 
   deleteStoreRecord(storeName, ownerId, docId) {
+    discardBootIdbPrefetch();
     return deleteStoreRecord(storeName, ownerId, docId);
   }
 
@@ -474,10 +506,12 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putCachedDocument(jsonStr, rawBody) {
+    discardBootIdbPrefetch();
     return putCachedDocument(jsonStr, rawBody);
   }
 
   deleteCachedDocument(ownerId, docId) {
+    discardBootIdbPrefetch();
     return deleteCachedDocument(ownerId, docId);
   }
 
@@ -502,10 +536,12 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putPendingSave(jsonStr, rawBody) {
+    discardBootIdbPrefetch();
     return putStoreRecord(PENDING_SAVES_STORE, jsonStr, rawBody);
   }
 
   deletePendingSave(ownerId, docId) {
+    discardBootIdbPrefetch();
     return deleteStoreRecord(PENDING_SAVES_STORE, ownerId, docId);
   }
 
@@ -514,10 +550,12 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putSyncConflict(jsonStr) {
+    discardBootIdbPrefetch();
     return putStoreRecord(SYNC_CONFLICTS_STORE, jsonStr);
   }
 
   deleteSyncConflict(ownerId, docId) {
+    discardBootIdbPrefetch();
     return deleteStoreRecord(SYNC_CONFLICTS_STORE, ownerId, docId);
   }
 
@@ -526,6 +564,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   clearUserCachedDocs(ownerId) {
+    discardBootIdbPrefetch();
     return clearUserCachedDocs(ownerId);
   }
 
@@ -534,6 +573,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   async clearUserOfflineData(ownerId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId)) {
       return ffiOk();
     }
@@ -542,18 +582,56 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putAuthProfile(jsonStr) {
+    const bp = getBridge("bootIdbPrefetch");
+    if (bp && typeof bp.invalidateAuthForOwner === "function") {
+      try {
+        const parsed = JSON.parse(jsonStr);
+        const ownerId =
+          parsed &&
+          typeof parsed === "object" &&
+          !Array.isArray(parsed) &&
+          parsed.user &&
+          typeof parsed.user === "object" &&
+          !Array.isArray(parsed.user) &&
+          isNonEmptyString(parsed.user.id)
+            ? parsed.user.id
+            : null;
+        if (ownerId) {
+          bp.invalidateAuthForOwner(ownerId);
+        } else {
+          discardBootIdbPrefetch();
+        }
+      } catch (_err) {
+        discardBootIdbPrefetch();
+      }
+    } else {
+      discardBootIdbPrefetch();
+    }
     return putAuthProfile(jsonStr);
   }
 
   deleteAuthProfile() {
+    discardBootIdbPrefetch();
     return deleteAuthProfile();
   }
 
-  loadAuthProfile() {
+  async loadAuthProfile() {
+    const bp = getBridge("bootIdbPrefetch");
+    if (bp && typeof bp.consumeAuthProfile === "function") {
+      try {
+        const prefetched = await bp.consumeAuthProfile();
+        if (typeof prefetched === "string") {
+          return prefetched;
+        }
+      } catch (_err) {
+        // Fall back to direct IDB read
+      }
+    }
     return loadAuthProfile();
   }
 
   putUserExtPrefs(jsonStr) {
+    discardBootIdbPrefetch();
     return putUserExtPrefs(jsonStr);
   }
 
@@ -562,6 +640,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putCachedTemplates(jsonStr) {
+    discardBootIdbPrefetch();
     return putCachedTemplates(jsonStr);
   }
 
@@ -570,6 +649,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putUserLocalState(jsonStr) {
+    discardBootIdbPrefetch();
     return putUserLocalState(jsonStr);
   }
 
@@ -752,6 +832,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putCursorPosition(jsonStr) {
+    discardBootIdbPrefetch();
     let parsed;
     try {
       parsed = JSON.parse(jsonStr);
@@ -792,6 +873,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putCursorPositions(jsonArrayStr) {
+    discardBootIdbPrefetch();
     let parsed;
     try {
       parsed = JSON.parse(jsonArrayStr);
@@ -815,6 +897,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   flushCursorPosition(jsonStr) {
+    discardBootIdbPrefetch();
     let parsed;
     try {
       parsed = JSON.parse(jsonStr);
@@ -850,6 +933,7 @@ class TamaTsuzuraOfflineStoreBridge {
     if (this.pendingCursorRecords.size === 0) {
       return;
     }
+    discardBootIdbPrefetch();
     const records = Array.from(this.pendingCursorRecords.values());
     for (const timer of this.pendingCursorTimers.values()) {
       clearTimeout(timer);
@@ -864,6 +948,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   async deleteCursorPosition(ownerId, docId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return ffiOk();
     }
@@ -888,6 +973,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   async renameCursorPosition(ownerId, oldDocId, newDocId) {
+    discardBootIdbPrefetch();
     if (
       !isNonEmptyString(ownerId) ||
       !isNonEmptyString(oldDocId) ||
@@ -962,6 +1048,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putDocViewMode(jsonStr) {
+    discardBootIdbPrefetch();
     let parsed;
     try {
       parsed = JSON.parse(jsonStr);
@@ -1037,6 +1124,7 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   async deleteDocViewMode(ownerId, docId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return ffiOk();
     }
@@ -1056,11 +1144,27 @@ class TamaTsuzuraOfflineStoreBridge {
     return loadDocumentLocalBootstrap(ownerId, docId);
   }
 
+  async loadDocumentLocalBootstrapEnvelope(ownerId, docId) {
+    const bp = getBridge("bootIdbPrefetch");
+    if (bp && typeof bp.consumeBootstrapEnvelope === "function") {
+      try {
+        const prefetched = await bp.consumeBootstrapEnvelope(ownerId, docId);
+        if (typeof prefetched === "string") {
+          return prefetched;
+        }
+      } catch (_err) {
+        // Fall back to direct IDB envelope read
+      }
+    }
+    return loadDocumentLocalBootstrapEnvelope(ownerId, docId);
+  }
+
   hasAnyProtectedLocalData(ownerId) {
     return hasAnyProtectedLocalData(ownerId);
   }
 
   async renameDocViewMode(ownerId, oldDocId, newDocId) {
+    discardBootIdbPrefetch();
     if (
       !isNonEmptyString(ownerId) ||
       !isNonEmptyString(oldDocId) ||

@@ -2752,6 +2752,8 @@ data DeviceState = DeviceState
       -- ^ アプリ実行中に @GET /api/health@ の成功応答を 1 回以上受信済みか (未認証遷移時の @registrationEnabled@ 取得制御用)
     , pwaStandaloneMode       :: !Bool
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動しているか (M73 Phase 2)
+    , wasPageDiscarded        :: !Bool
+      -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動か (M83 P-SYNC-04 / P-BOOT-03)
     , pwaRestoreDocId         :: !(Maybe DocumentId)
       -- ^ PWA スタンドアロンモードでルート (@/@) 起動した際に復元対象として読み取った前回閲覧文書 ID
     , resetCounters           :: !SessionResetCounters
@@ -3159,6 +3161,7 @@ initialClientStateWithBase initBasePath exts =
                 , displaySettingsResolved = True
                 , healthFetched           = False
                 , pwaStandaloneMode       = False
+                , wasPageDiscarded        = False
                 , pwaRestoreDocId         = Nothing
                 , resetCounters           = initialSessionResetCounters
                 }

@@ -1634,6 +1634,8 @@ handleLifecycleAction :: ClientEnv -> LifecycleAction -> Effect () () ClientStat
 handleLifecycleAction env action = case action of
     Initialize ->
         UpdateAuth.handleInitialize env
+    BootDeviceSnapshotLoaded a1 ->
+        UpdateAuth.handleBootDeviceSnapshotLoaded env a1
     InitialRouteLoaded a1 ->
         UpdateAuth.handleInitialRouteLoaded env a1
     BrowserPopState a1 ->

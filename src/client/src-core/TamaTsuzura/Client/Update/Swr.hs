@@ -401,8 +401,9 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                     when shouldCleanRedundant $
                         io_ (env.draftStorage.deleteStoredDraft uid docId)
                     io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs))))
-                    io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
-                    io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
+                    unless boot.deferredMeta $ do
+                        io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
+                        io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
                     syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
                     syncEditorForOpen env False
 

@@ -2,12 +2,16 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedStrings     #-}
+{-# LANGUAGE StandaloneDeriving    #-}
 
 -- | ブラウザのオンライン状態・ビューポート・入力装置・ロケール・PWA 起動記憶を扱う
 -- 焦点化ポート ('BrowserEnvPort') と Miso Subscription 群。
 module TamaTsuzura.Client.OfflineSync.BrowserEnv
-    ( -- * ブラウザ環境ポート
-      BrowserEnvPort(..)
+    ( -- * 起動時同期デバイススナップショット (M83 Phase 2)
+      BootDeviceSnapshot(..)
+    , decodeBootDeviceSnapshotJson
+      -- * ブラウザ環境ポート
+    , BrowserEnvPort(..)
     , noopBrowserEnvPort
     , browserBrowserEnvPort
       -- * ブラウザイベント購読 Miso Subscription
@@ -22,8 +26,15 @@ module TamaTsuzura.Client.OfflineSync.BrowserEnv
     , coarsePointerSub
     ) where
 
+import           Data.Aeson                               (FromJSON(..))
+import qualified Data.Aeson                               as Aeson
 import           Data.Text                                (Text)
+import qualified Data.Text.Encoding                       as TxtEnc
 import           Miso.Effect                              (Sub)
+import           TamaTsuzura.Client.OfflineSync.Settings
+    ( DisplaySettings(..)
+    , defaultDisplaySettings
+    )
 import           TamaTsuzura.Common.Auth                  (UserId)
 #ifdef WASM
 import           Data.Maybe                               (fromMaybe)
@@ -41,6 +52,59 @@ import           TamaTsuzura.Common.Text                  (ToText(..))
 import           TamaTsuzura.Client.OfflineSync.SyncModel (NetworkStatus, TabSyncEvent)
 import           TamaTsuzura.Common.Document              (DocumentId)
 #endif
+
+-- | 起動時にブラウザから同期取得できる端末・表示設定・ビューポート・ルート情報の一括スナップショット (M83 P-BOOT-03)。
+-- 個別 @io@ アクション 10 本を 1 回の JSFFI 呼び出し＋単一アクションへ集約し、起動時の Miso VDOM 多重再計算を削減する。
+data BootDeviceSnapshot = BootDeviceSnapshot
+    { snapTzOffsetMinutes      :: !Int
+      -- ^ ブラウザのローカルタイムゾーンオフセット (分)
+    , snapDisplaySettings      :: !DisplaySettings
+      -- ^ ローカル保存済み表示設定
+    , snapGuestDisplaySettings :: !DisplaySettings
+      -- ^ 未ログイン用ゲスト基準表示設定
+    , snapIsViewportNarrow     :: !Bool
+      -- ^ モバイル狭幅 (@max-width: 899px@) か
+    , snapIsViewportCompact    :: !Bool
+      -- ^ 小型スマートフォン幅 (@max-width: 600px@) か
+    , snapIsCoarsePointer      :: !Bool
+      -- ^ 粗ポインタ (@pointer: coarse@) か
+    , snapIsMacPlatform        :: !Bool
+      -- ^ Apple 系プラットフォームか
+    , snapBrowserLocale        :: !Text
+      -- ^ ブラウザ優先言語文字列 (@"ja"@ / @"en"@ 等)
+    , snapIsPwaStandalone      :: !Bool
+      -- ^ PWA スタンドアロンモードか
+    , snapWasPageDiscarded     :: !Bool
+      -- ^ Page Lifecycle API の @document.wasDiscarded@ フラグ
+    , snapIsBrowserOnline      :: !Bool
+      -- ^ 起動時の @navigator.onLine@ 状態
+    , snapInitialPathname      :: !Text
+      -- ^ 起動時の @window.location.pathname@
+    } deriving (Eq)
+
+#ifndef WASM
+deriving instance Show BootDeviceSnapshot
+#endif
+
+instance FromJSON BootDeviceSnapshot where
+    parseJSON = Aeson.withObject "BootDeviceSnapshot" $ \ obj ->
+        BootDeviceSnapshot
+            <$> obj Aeson..:? "tzOffsetMinutes"      Aeson..!= 0
+            <*> obj Aeson..:? "displaySettings"      Aeson..!= defaultDisplaySettings
+            <*> obj Aeson..:? "guestDisplaySettings" Aeson..!= defaultDisplaySettings
+            <*> obj Aeson..:? "isViewportNarrow"     Aeson..!= False
+            <*> obj Aeson..:? "isViewportCompact"    Aeson..!= False
+            <*> obj Aeson..:? "isCoarsePointer"      Aeson..!= False
+            <*> obj Aeson..:? "isMacPlatform"        Aeson..!= False
+            <*> obj Aeson..:? "browserLocale"        Aeson..!= "ja"
+            <*> obj Aeson..:? "isPwaStandalone"      Aeson..!= False
+            <*> obj Aeson..:? "wasPageDiscarded"     Aeson..!= False
+            <*> obj Aeson..:? "isBrowserOnline"      Aeson..!= True
+            <*> obj Aeson..:? "initialPathname"      Aeson..!= ""
+
+-- | JS 側の @readBootDeviceSnapshotJson()@ が返した JSON 文字列から 'BootDeviceSnapshot' を純粋にデコードする。
+decodeBootDeviceSnapshotJson :: Text -> Maybe BootDeviceSnapshot
+decodeBootDeviceSnapshotJson = Aeson.decodeStrict' . TxtEnc.encodeUtf8
 
 -- | ブラウザのネットワーク状態・ビューポート・ロケール・離脱ガード・PWA スタンドアロン記憶など、
 -- IndexedDB 永続化に依存しないブラウザ環境操作を束ねたポート。
@@ -65,6 +129,8 @@ data BrowserEnvPort = BrowserEnvPort
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
     , wasPageDiscarded         :: !(IO Bool)
       -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
+    , readBootDeviceSnapshot   :: !(IO (Maybe BootDeviceSnapshot))
+      -- ^ 起動時の同期端末情報 12 項目を 1 回の JSFFI 呼び出しで一括取得する ('Nothing' のテストモック時は個別ポートから合成する; M83 P-BOOT-03)
     , loadPwaLastOpenedDoc     :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc     :: !(Text -> UserId -> DocumentId -> IO ())
@@ -88,6 +154,7 @@ noopBrowserEnvPort = BrowserEnvPort
     , readBrowserLocale        = pure "ja"
     , isPwaStandalone          = pure False
     , wasPageDiscarded         = pure False
+    , readBootDeviceSnapshot   = pure Nothing
     , loadPwaLastOpenedDoc     = \ _ _ -> pure Nothing
     , savePwaLastOpenedDoc     = \ _ _ _ -> pure ()
     , clearPwaLastOpenedDoc    = \ _ _ _ -> pure ()
@@ -114,6 +181,10 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.wasPageDiscarded === 'function') ? Boolean(o.wasPageDiscarded()) : (typeof document !== 'undefined' && document.wasDiscarded === true); })()"
     jsWasPageDiscarded :: IO Bool
+
+foreign import javascript unsafe
+    "(() => { try { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.readBootDeviceSnapshotJson === 'function') { return o.readBootDeviceSnapshotJson(); } } catch (_err) {} return ''; })()"
+    jsReadBootDeviceSnapshotJson :: IO JSVal
 
 foreign import javascript unsafe
     "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isOnline === 'function') ? o.isOnline() : true; })()"
@@ -203,12 +274,18 @@ browserBrowserEnvPort = BrowserEnvPort
     , readBrowserLocale        = readBrowserLocaleBrowser
     , isPwaStandalone          = jsIsPwaStandalone
     , wasPageDiscarded         = jsWasPageDiscarded
+    , readBootDeviceSnapshot   = readBootDeviceSnapshotBrowser
     , loadPwaLastOpenedDoc     = loadPwaLastOpenedDocBrowser
     , savePwaLastOpenedDoc     = savePwaLastOpenedDocBrowser
     , clearPwaLastOpenedDoc    = clearPwaLastOpenedDocBrowser
     , promotePwaLastOpenedDoc  = promotePwaLastOpenedDocBrowser
     }
   where
+    readBootDeviceSnapshotBrowser :: IO (Maybe BootDeviceSnapshot)
+    readBootDeviceSnapshotBrowser = do
+        rawVal  <- jsReadBootDeviceSnapshotJson
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure (mRawTxt >>= decodeBootDeviceSnapshotJson)
     readBrowserLocaleBrowser :: IO Text
     readBrowserLocaleBrowser = do
         rawVal <- jsReadBrowserLocale

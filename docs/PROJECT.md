@@ -10,7 +10,7 @@
 
 ## 現在地
 
-計画済みマイルストーン M0〜M82 が完了済み（M81〜M82 で Android PWA アプリ切替 UX 改善の全 28 観点を実測評価・採否確定し、採用 26 観点を M83〜M86 として起票）。現在 **M83（起動即効高速化・SW バイパス・Page Lifecycle／実機診断基盤）の Phase 2** を進行中です。
+計画済みマイルストーン M0〜M82 が完了済み（M81〜M82 で Android PWA アプリ切替 UX 改善の全 28 観点を実測評価・採否確定し、採用 26 観点を M83〜M86 として起票）。現在 **M83（起動即効高速化・SW バイパス・Page Lifecycle／実機診断基盤）の Phase 3** を進行中です。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
@@ -28,7 +28,7 @@
 
 ### M83: Android PWA 起動即効高速化・SW バイパス・Page Lifecycle／実機診断基盤
 - [x] **Phase 1**: Page Lifecycle API（`freeze`/`resume`/`wasDiscarded`）統合（`P-SYNC-04`）、実機向け起動・メモリ・破棄診断可視化（`P-PWA-05`）、直接 `Response` Wasm インスタンス化（`P-BOOT-01`）
-- [ ] **Phase 2**: Wasm 並列単一 Tx IDB プリリード、スリムブートストラップ＆生本文エンベロープ分離、起動アクション `BootDeviceSnapshot` 集約（`P-BOOT-03` 前半）（← 次）
-- [ ] **Phase 3**: `editor-bridge.js` 軽量化（`@lezer/markdown` 直接構成・マクロ遅延 `import()`・二重 `EditorState.create` 統合）、SW Static Routing API（`Vary` オフライン検証ゲート付き）＆メモ化、レジューム演出最適化、前後実測＆完了アーカイブ（`P-BOOT-03` 後半・`P-MEM-04` 一部・`P-BOOT-04`・`P-BOOT-06`）
+- [x] **Phase 2**: Wasm 並列単一 Tx IDB プリリード、スリムブートストラップ＆生本文エンベロープ分離、起動アクション `BootDeviceSnapshot` 集約（`P-BOOT-03` 前半）
+- [ ] **Phase 3**: `editor-bridge.js` 軽量化（`@lezer/markdown` 直接構成・マクロ遅延 `import()`・二重 `EditorState.create` 統合）、SW Static Routing API（`Vary` オフライン検証ゲート付き）＆メモ化、レジューム演出最適化、前後実測＆完了アーカイブ（`P-BOOT-03` 後半・`P-MEM-04` 一部・`P-BOOT-04`・`P-BOOT-06`）（← 次）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

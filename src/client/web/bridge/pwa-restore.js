@@ -174,6 +174,18 @@ export function readPwaLastOpenedDocRecordForPrefetch(appBasePath, options = {})
   return { ownerId: rec.ownerId, docId: rec.docId };
 }
 
+export function readPwaLastOpenedDocRecordForIdbPrefetch(appBasePath, options = {}) {
+  if (!resolveStandaloneFlag(options)) {
+    return null;
+  }
+  const storage = getStorageSafe(options);
+  const rec = readRawPwaRecord(storage, pwaLastDocStorageKey(appBasePath));
+  if (!rec) {
+    return null;
+  }
+  return { ownerId: rec.ownerId, docId: rec.docId };
+}
+
 export function clearPwaLastOpenedDoc(appBasePath, expectedOwnerId = null, expectedDocId = null, options = {}) {
   const storage = getStorageSafe(options);
   if (!storage || typeof storage.removeItem !== "function") {

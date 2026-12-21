@@ -77,6 +77,8 @@ module TamaTsuzura.Client.OfflineSync
     , filterDocViewModesForUser
     , renameDocViewModeInMap
     , OfflineStore(..)
+    , BootDeviceSnapshot(..)
+    , decodeBootDeviceSnapshotJson
     , BrowserEnvPort(..)
     , DisplayPrefsPort(..)
     , TabSyncPort(..)
@@ -126,6 +128,7 @@ module TamaTsuzura.Client.OfflineSync
     , decodeStoreWriteJson
     , decodeLocalCacheUsageJson
     , decodeDocumentLocalBootstrapJson
+    , decodeDocumentLocalBootstrapEnvelope
     , decodeLocalProtectedDataSummaryJson
       -- * 純粋な同期キュー・ローカル仮 ID・オフライン検索・競合判定ロジック
     , localDocumentIdPrefix
@@ -174,9 +177,11 @@ module TamaTsuzura.Client.OfflineSync
     ) where
 
 import           TamaTsuzura.Client.OfflineSync.BrowserEnv
-    ( BrowserEnvPort(..)
+    ( BootDeviceSnapshot(..)
+    , BrowserEnvPort(..)
     , browserBrowserEnvPort
     , coarsePointerSub
+    , decodeBootDeviceSnapshotJson
     , networkStatusSub
     , noopBrowserEnvPort
     , pageFreezeSub
@@ -307,6 +312,7 @@ import           TamaTsuzura.Client.OfflineSync.SyncModel
     , decodeCachedDocumentMaybeJson
     , decodeCachedDocumentSummaryListJson
     , decodeDocumentIdListJson
+    , decodeDocumentLocalBootstrapEnvelope
     , decodeDocumentLocalBootstrapJson
     , decodeLocalCacheUsageJson
     , decodeLocalProtectedDataSummaryJson

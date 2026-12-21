@@ -363,6 +363,7 @@ import           TamaTsuzura.Client.State
     , setSearchPanelOpen
     , SettingsTab(..)
     , ShortcutEditorState(..)
+    , WorkspaceAuthMode(..)
     , WorkspaceLoadState(..)
     , WorkspaceState(..)
     , WritingStatsState(..)
@@ -1168,7 +1169,7 @@ handleOpenGoToLinePalette env = do
 handleSetPaletteMode :: ClientEnv -> PaletteMode -> Effect () () ClientState ClientAction
 handleSetPaletteMode env nextMode = do
     st <- get
-    for_ (workspaceWithMode st) $ \ (mode, _ws) ->
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
         unless (hasBlockingModalOpen st) $ do
             modify $ \ s ->
                 let base :: ClientState
@@ -1186,8 +1187,7 @@ handleSetPaletteMode env nextMode = do
                         base
             when (nextMode == PaletteModeQuickSwitcher) $ do
                 triggerQuickSwitcherFetch env ""
-                when (st.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)) $
-                    ensureFullOfflineStoreLoaded env
+                hydrateQuickSwitcherLocalData env mode ws st.device.authSessionSeq st.device.networkStatus
             when (nextMode == PaletteModeCommands) $
                 ensureTemplatesLoaded env
             when (shouldAutoFocusModalInput st) $
@@ -1226,8 +1226,7 @@ handleUpdateCommandPaletteQuery env q = do
             }
         case resolveEffectivePaletteInput ws.quickPalette.paletteMode q of
             PaletteInputDocs docQ -> do
-                when (isNothing (authModeSession mode) || st.device.networkStatus == NetworkOffline) $
-                    ensureFullOfflineStoreLoaded env
+                hydrateQuickSwitcherLocalData env mode ws st.device.authSessionSeq st.device.networkStatus
                 let trimmed :: Text
                     trimmed = Txt.strip docQ
                 if Txt.null trimmed
@@ -1438,7 +1437,7 @@ handleExecutePaletteAppCommand ::
     -> Effect () () ClientState ClientAction
 handleExecutePaletteAppCommand dispatch env appCmdId = do
     st <- get
-    for_ (workspaceMaybe st) $ \ ws ->
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
         unless (isAppCommandDisabled st appCmdId) $ do
             let nextRecent :: [PaletteCommandKey]
                 nextRecent = recordMruItem maxRecentCommands (PalKeyApp appCmdId) ws.quickPalette.recentCmdKeys
@@ -1460,6 +1459,7 @@ handleExecutePaletteAppCommand dispatch env appCmdId = do
                                 )
                                 base
                     triggerQuickSwitcherFetch env ""
+                    hydrateQuickSwitcherLocalData env mode ws st.device.authSessionSeq st.device.networkStatus
                     when (shouldAutoFocusModalInput st) $
                         io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
                 AppCmdGoToLine -> do
@@ -3040,12 +3040,37 @@ openOrTogglePalette env targetMode = do
                         (closeAllMenus base)
             when (opening && targetMode == PaletteModeQuickSwitcher) $ do
                 triggerQuickSwitcherFetch env ""
-                when (st.device.networkStatus == NetworkOffline || isNothing (authModeSession mode)) $
-                    ensureFullOfflineStoreLoaded env
+                hydrateQuickSwitcherLocalData env mode ws st.device.authSessionSeq st.device.networkStatus
             when (opening && targetMode == PaletteModeCommands) $
                 ensureTemplatesLoaded env
             when (opening && shouldAutoFocusModalInput st) $
                 io_ (env.sendEditorCmd CmdFocusCommandPaletteInput)
+
+-- | クイックスイッチャー表示時に、遅延済み @recentDocIds@ およびオフライン時の全件オフラインストアを
+-- 重複読込なしでオンデマンド補完する (M83 P-BOOT-03)。
+hydrateQuickSwitcherLocalData ::
+       ClientEnv
+    -> WorkspaceAuthMode
+    -> WorkspaceState
+    -> SessionSeq
+    -> NetworkStatus
+    -> Effect () () ClientState ClientAction
+hydrateQuickSwitcherLocalData env mode ws authSeq netStatus = do
+    let isOffline :: Bool
+        isOffline = netStatus == NetworkOffline || isNothing (authModeSession mode)
+
+        willTriggerFullLoad :: Bool
+        willTriggerFullLoad =
+            isOffline
+                && ws.workspaceLoad.isDocumentFirstBoot
+                && not ws.workspaceLoad.fullOfflineStoreLoaded
+                && not ws.workspaceLoad.fullOfflineStoreLoading
+    when isOffline $
+        ensureFullOfflineStoreLoaded env
+    unless (ws.quickPalette.localRecentLoaded || willTriggerFullLoad) $ do
+        let uid :: UserId
+            uid = authModeUserId mode
+        io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
 
 -- | クイックスイッチャー向けにサイドバー現フィルタおよびページ 1 の制限を超えたアクティブ文書一覧をサーバから取得する。
 triggerQuickSwitcherFetch :: ClientEnv -> Text -> Effect () () ClientState ClientAction

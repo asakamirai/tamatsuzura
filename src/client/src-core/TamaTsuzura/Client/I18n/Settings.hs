@@ -138,6 +138,8 @@ data VersionUiMessages = VersionUiMessages
       -- ^ 項目ラベル: エディタ JS 読込
     , versionFieldWasiInit              :: !Text
       -- ^ 項目ラベル: WASI 初期化
+    , versionFieldBootIdbPrefetch       :: !Text
+      -- ^ 項目ラベル: 並列 IDB 先読 (M83 Phase 2)
     , versionFieldHsStart               :: !Text
       -- ^ 項目ラベル: アプリ開始到達 (hs_start)
     , versionFieldFirstEditorReady      :: !Text
@@ -464,6 +466,7 @@ jaVersionUiMessages = VersionUiMessages
     , versionFieldWasmCompile           = "Wasm インスタンス化"
     , versionFieldEditorBridgeLoad      = "エディタ JS 読込"
     , versionFieldWasiInit              = "WASI 初期化"
+    , versionFieldBootIdbPrefetch       = "並列 IDB 先読"
     , versionFieldHsStart               = "アプリ開始 (hs_start)"
     , versionFieldFirstEditorReady      = "初回編集可能到達"
     , versionFieldWasmMemory            = "Wasm リニアメモリ"
@@ -545,6 +548,7 @@ enVersionUiMessages = VersionUiMessages
     , versionFieldWasmCompile           = "Wasm instantiation"
     , versionFieldEditorBridgeLoad      = "Editor JS load"
     , versionFieldWasiInit              = "WASI init"
+    , versionFieldBootIdbPrefetch       = "Parallel IDB preread"
     , versionFieldHsStart               = "App launch (hs_start)"
     , versionFieldFirstEditorReady      = "First editor ready"
     , versionFieldWasmMemory            = "Wasm linear memory"

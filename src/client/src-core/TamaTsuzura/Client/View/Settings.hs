@@ -1868,6 +1868,7 @@ viewAboutTabContent msgs state =
                         , renderField vui.versionFieldWasmCompile      (fmap formatDiagnosticsMs rtBoot.wasmInstantiateMs) False
                         , renderField vui.versionFieldEditorBridgeLoad (fmap formatDiagnosticsMs rtBoot.editorBridgeLoadMs) False
                         , renderField vui.versionFieldWasiInit         (fmap formatDiagnosticsMs rtBoot.wasiInitMs)        False
+                        , renderField vui.versionFieldBootIdbPrefetch  (fmap formatDiagnosticsMs rtBoot.bootIdbPrefetchMs) False
                         , renderField vui.versionFieldHsStart          (fmap formatDiagnosticsMs rtBoot.hsStartAtMs)       False
                         , renderField vui.versionFieldFirstEditorReady (fmap formatDiagnosticsMs rtBoot.firstEditorReadyMs) False
                         , renderField vui.versionFieldWasmMemory       (fmap formatDiagnosticsBytes rtDiag.wasmLinearMemoryBytes) False

@@ -30,6 +30,56 @@ function compositeDocKey(ownerId, docId) {
   return String(ownerId) + "\0" + String(docId);
 }
 
+function clampNonNegativeCursorInt(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) {
+    return 0;
+  }
+  return Math.min(100000000, Math.round(num));
+}
+
+function normalizeCursorRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (!isNonEmptyString(raw.ownerId) || !isNonEmptyString(raw.docId)) {
+    return null;
+  }
+  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
+  const updatedAt = Number.isFinite(parsedMs)
+    ? new Date(parsedMs).toISOString()
+    : new Date().toISOString();
+  return {
+    ownerId: raw.ownerId,
+    docId: raw.docId,
+    cursorOffset: clampNonNegativeCursorInt(raw.cursorOffset),
+    scrollTop: clampNonNegativeCursorInt(raw.scrollTop),
+    updatedAt,
+  };
+}
+
+function normalizeDocViewModeRecord(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  if (!isNonEmptyString(raw.ownerId) || !isNonEmptyString(raw.docId)) {
+    return null;
+  }
+  if (raw.viewMode !== "edit" && raw.viewMode !== "split" && raw.viewMode !== "preview") {
+    return null;
+  }
+  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
+  const updatedAt = Number.isFinite(parsedMs)
+    ? new Date(parsedMs).toISOString()
+    : new Date().toISOString();
+  return {
+    ownerId: raw.ownerId,
+    docId: raw.docId,
+    viewMode: raw.viewMode,
+    updatedAt,
+  };
+}
+
 function ownerDocKeyRange(ownerId) {
   if (
     typeof ownerId === "string" &&
@@ -481,6 +531,7 @@ export {
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
+  clampNonNegativeCursorInt,
   compositeDocKey,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
@@ -488,6 +539,8 @@ export {
   invalidateSharedDb,
   isNonEmptyString,
   normalizeCompositeStoreRecord,
+  normalizeCursorRecord,
+  normalizeDocViewModeRecord,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   reconstructCachedDocument,

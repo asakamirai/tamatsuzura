@@ -10,6 +10,7 @@ module ApiRoutingSpec
 
 import           Control.Monad                        (foldM, foldM_)
 import qualified Data.Aeson                           as Aeson
+import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
@@ -17,6 +18,7 @@ import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import qualified Data.Text.Encoding                   as TxtEnc
+import           Data.Time.Clock                      (addUTCTime)
 import           Miso                                 (Component(..))
 import           Miso.Html.Render                     (toHtmlWith)
 import           TamaTsuzura.Client.Api
@@ -110,6 +112,7 @@ import           TamaTsuzura.Client.App
     , MobilePane(..)
     , PendingNavigation(..)
     , SettingsTab(..)
+    , QuickPaletteState(..)
     , WorkspaceLoadState(..)
     , SwrBootPayload(..)
     , isBackupRestoreQuotaError
@@ -271,7 +274,8 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.I18n.En           (enMessages)
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedAuthProfile(..)
+    ( BootDeviceSnapshot(..)
+    , CachedAuthProfile(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , ConflictKind(..)
@@ -289,6 +293,8 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncConflict(..)
     , TabSyncEvent(..)
     , TabDeleteKind(..)
+    , decodeBootDeviceSnapshotJson
+    , decodeDocumentLocalBootstrapEnvelope
     , decodeDocumentLocalBootstrapJson
     , decodeLocalProtectedDataSummaryJson
     , defaultDisplaySettings
@@ -1838,7 +1844,7 @@ spec = do
         it "M83 P-PWA-05: decodes 64-bit runtime diagnostics, renders collapsible About diagnostics in JA/EN, and copies report with stale-seq protection" $ do
             let validJson :: Text
                 validJson =
-                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
+                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"bootIdbPrefetchMs\":14.2,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
                 decoded :: RuntimeDiagnostics
                 decoded = decodeRuntimeDiagnosticsJson validJson
             decoded.wasmLinearMemoryBytes `shouldBe` Just 18939904
@@ -1851,6 +1857,7 @@ spec = do
                 { wasmInstantiateMs  = Just 322.7
                 , editorBridgeLoadMs = Just 159.4
                 , wasiInitMs         = Just 27.7
+                , bootIdbPrefetchMs  = Just 14.2
                 , hsStartAtMs        = Just 455.2
                 , firstEditorReadyMs = Just 980.4
                 , wasmDirectResponse = Just True
@@ -1873,6 +1880,7 @@ spec = do
                 reportTxt = formatRuntimeDiagnosticsReport sampleBuild sampleSw decoded
             reportTxt `shouldSatisfy` Txt.isInfixOf "commit: m83test"
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasmDirectResponse: true"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "boot.bootIdbPrefetchMs: 14.2 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "boot.firstEditorReadyMs: 980.4 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "memory.wasmLinear: 18.06 MiB"
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasDiscarded: true (sessionCount=3)"
@@ -4611,3 +4619,189 @@ spec = do
                 `shouldReturn` Right doc
             createDocumentWithIdempotencyKey (mkCreateClient 200) csrf (Just "idem-key-1") defaultCreateDocumentRequest
                 `shouldReturn` Right doc
+
+    describe "M83 Phase 2: BOOT1 raw-body bootstrap envelope, BootDeviceSnapshot consolidation, and deferred meta hydration" $ do
+        it "decodes BOOT1 UTF-8 raw-body bootstrap envelopes (multibyte/emoji/newlines), ERR, and legacy JSON defensively" $ do
+            uid <- expectRight (mkUserId "user-m83-p2")
+            docId <- expectRight (mkDocumentId "doc-m83-p2")
+            let cachedBody :: Text
+                cachedBody = "日本語の本文\n\"quoted\" \\ slash 🎉✨\n最終行"
+                draftBody :: Text
+                draftBody = "ドラフト編集中 📝\n2行目"
+                pendingBody :: Text
+                pendingBody = "未同期キュー本文\n行末"
+                cBytes :: Int
+                cBytes = BS.length (TxtEnc.encodeUtf8 cachedBody)
+                dBytes :: Int
+                dBytes = BS.length (TxtEnc.encodeUtf8 draftBody)
+                pBytes :: Int
+                pBytes = BS.length (TxtEnc.encodeUtf8 pendingBody)
+                metaJson :: Text
+                metaJson =
+                    "{\"cachedDocument\":{\"ownerId\":\"user-m83-p2\",\"docId\":\"doc-m83-p2\",\"cachedAt\":\"2026-12-21T00:01:00Z\",\"document\":{\"id\":\"doc-m83-p2\",\"title\":\"高速起動\",\"format\":\"markdown\",\"folder\":null,\"tags\":[\"pwa\"],\"revision\":2,\"is_pinned\":false,\"created_at\":\"2026-12-20T00:00:00Z\",\"updated_at\":\"2026-12-21T00:00:00Z\",\"deleted_at\":null}},\"storedDraft\":{\"docId\":\"doc-m83-p2\",\"ownerId\":\"user-m83-p2\",\"titleInput\":\"高速起動\",\"format\":\"markdown\",\"folderInput\":\"\",\"tagsInput\":\"pwa\",\"baseUpdatedAt\":\"2026-12-21T00:00:00Z\",\"savedAt\":\"2026-12-21T00:02:00Z\"},\"pendingSave\":{\"docId\":\"doc-m83-p2\",\"ownerId\":\"user-m83-p2\",\"title\":\"高速起動\",\"format\":\"markdown\",\"folder\":null,\"tags\":[\"pwa\"],\"baseRevision\":2,\"baseUpdatedAt\":\"2026-12-21T00:00:00Z\",\"baseMetadata\":null,\"isLocalCreate\":false,\"queuedAt\":\"2026-12-21T00:03:00Z\"},\"syncConflict\":null,\"cursorPosition\":{\"ownerId\":\"user-m83-p2\",\"docId\":\"doc-m83-p2\",\"cursorOffset\":12,\"scrollTop\":80,\"updatedAt\":\"2026-12-21T00:03:00Z\"},\"docViewMode\":{\"ownerId\":\"user-m83-p2\",\"docId\":\"doc-m83-p2\",\"viewMode\":\"preview\",\"updatedAt\":\"2026-12-21T00:03:00Z\"},\"userExtPrefs\":null,\"deferredMeta\":true}"
+                envelope :: Text
+                envelope =
+                    "BOOT1\n"
+                        <> Txt.pack (show cBytes) <> " " <> Txt.pack (show dBytes) <> " " <> Txt.pack (show pBytes) <> "\n"
+                        <> metaJson <> "\n"
+                        <> cachedBody <> draftBody <> pendingBody
+            case decodeDocumentLocalBootstrapEnvelope envelope of
+                Left err -> expectationFailure ("Expected Right BOOT1 decode, got Left: " <> Txt.unpack err)
+                Right boot -> do
+                    boot.deferredMeta `shouldBe` True
+                    boot.cachedTemplates `shouldBe` []
+                    boot.recentDocIds `shouldBe` []
+                    fmap (\ c -> (c.ownerId, c.document.id, toText c.document.body)) boot.cachedDocument
+                        `shouldBe` Just (uid, docId, cachedBody)
+                    fmap (\ d -> (d.ownerId, d.docId, toText d.body)) boot.storedDraft
+                        `shouldBe` Just (Just uid, docId, draftBody)
+                    fmap (\ p -> (p.ownerId, p.docId, toText p.body)) boot.pendingSave
+                        `shouldBe` Just (uid, docId, pendingBody)
+                    fmap (\ cp -> (cp.cursorOffset, cp.scrollTop)) boot.cursorPosition `shouldBe` Just (12, 80)
+                    fmap (.viewMode) boot.docViewMode `shouldBe` Just ModePreview
+
+            -- Empty bodies (0 0 0) decode cleanly
+            let emptyBoot1 :: Text
+                emptyBoot1 = "BOOT1\n0 0 0\n{\"deferredMeta\":true}\n"
+            decodeDocumentLocalBootstrapEnvelope emptyBoot1
+                `shouldBe` Right emptyDocumentLocalBootstrap { deferredMeta = True }
+            -- Negative lengths, truncated lengths, 32-bit/64-bit overflow tokens, and mid-UTF-8 byte splits fail closed
+            isLeftEither (decodeDocumentLocalBootstrapEnvelope ("BOOT1\n-1 0 0\n" <> metaJson <> "\n")) `shouldBe` True
+            isLeftEither (decodeDocumentLocalBootstrapEnvelope ("BOOT1\n999 0 0\n" <> metaJson <> "\nshort")) `shouldBe` True
+            isLeftEither (decodeDocumentLocalBootstrapEnvelope "BOOT1\n1431655766 1431655766 1431655764\n{\"deferredMeta\":true}\n") `shouldBe` True
+            isLeftEither (decodeDocumentLocalBootstrapEnvelope "BOOT1\n18446744073709551616 0 0\n{\"deferredMeta\":true}\n") `shouldBe` True
+            isLeftEither (decodeDocumentLocalBootstrapEnvelope "BOOT1\n1 2 0\n{\"deferredMeta\":true}\nあ") `shouldBe` True
+            -- ERR\n prefix propagates error message
+            decodeDocumentLocalBootstrapEnvelope "ERR\nidb unavailable" `shouldBe` Left "idb unavailable"
+            -- Legacy JSON fallback continues to decode transparently
+            let legacyEmptyJson :: Text
+                legacyEmptyJson = "{\"ok\":true,\"data\":{\"cachedDocument\":null,\"storedDraft\":null,\"pendingSave\":null,\"syncConflict\":null,\"cursorPosition\":null,\"docViewMode\":null,\"userExtPrefs\":null,\"cachedTemplates\":[],\"recentDocIds\":[]}}"
+            decodeDocumentLocalBootstrapEnvelope legacyEmptyJson `shouldBe` Right emptyDocumentLocalBootstrap
+
+        it "decodes BootDeviceSnapshot JSON and consolidates Initialize into 3 batched io actions" $ do
+            let snapJson :: Text
+                snapJson =
+                    "{\"tzOffsetMinutes\":540,\"displaySettings\":{\"synced\":{\"theme\":\"dark\",\"locale\":\"en\"},\"device\":{\"sidebarCollapsed\":true}},\"guestDisplaySettings\":{\"synced\":{\"theme\":\"sepia\"},\"device\":{}},\"isViewportNarrow\":true,\"isViewportCompact\":true,\"isCoarsePointer\":true,\"isMacPlatform\":true,\"browserLocale\":\"en\",\"isPwaStandalone\":true,\"wasPageDiscarded\":true,\"isBrowserOnline\":false,\"initialPathname\":\"/documents/doc-snap\"}"
+            snap <- case decodeBootDeviceSnapshotJson snapJson of
+                Nothing -> expectationFailure "Expected BootDeviceSnapshot decode" >> fail "unreachable"
+                Just s  -> pure s
+            snap.snapTzOffsetMinutes `shouldBe` 540
+            snap.snapIsViewportNarrow `shouldBe` True
+            snap.snapIsViewportCompact `shouldBe` True
+            snap.snapIsCoarsePointer `shouldBe` True
+            snap.snapIsMacPlatform `shouldBe` True
+            snap.snapBrowserLocale `shouldBe` "en"
+            snap.snapIsPwaStandalone `shouldBe` True
+            snap.snapWasPageDiscarded `shouldBe` True
+            snap.snapIsBrowserOnline `shouldBe` False
+            snap.snapInitialPathname `shouldBe` "/documents/doc-snap"
+            decodeBootDeviceSnapshotJson "{bad" `shouldBe` Nothing
+
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let snapEnv :: ClientEnv
+                snapEnv = baseEnv
+                    { offlineStore = baseEnv.offlineStore
+                        { readBootDeviceSnapshot = pure (Just snap)
+                        }
+                    }
+            snapDocId <- expectRight (mkDocumentId "doc-snap")
+            (stInit, initActs) <- runUpdateStep snapEnv (LifecycleAct Initialize) (initialClientState bundledExtensions)
+            -- Consolidated from 12 io actions to 3: BootDeviceSnapshotLoaded + AuthSessionChecked + SwrBootProbeLoaded
+            length initActs `shouldBe` 3
+            case initActs of
+                (LifecycleAct (BootDeviceSnapshotLoaded loadedSnap) : _) -> do
+                    loadedSnap `shouldBe` snap
+                    (stApplied, _) <- runUpdateStep snapEnv (LifecycleAct (BootDeviceSnapshotLoaded loadedSnap)) stInit
+                    stApplied.device.tzOffsetMinutes `shouldBe` 540
+                    stApplied.device.isNarrowViewport `shouldBe` True
+                    stApplied.device.isCompactViewport `shouldBe` True
+                    stApplied.device.hasCoarsePointer `shouldBe` True
+                    stApplied.device.pwaStandaloneMode `shouldBe` True
+                    stApplied.device.wasPageDiscarded `shouldBe` True
+                    stApplied.device.networkStatus `shouldBe` NetworkOffline
+                    stApplied.device.displaySettingsResolved `shouldBe` True
+                    stApplied.device.viewportNarrowResolved `shouldBe` True
+                    stApplied.device.routing.initialRoutePending `shouldBe` False
+                    stApplied.device.routing.pendingDeepLinkDocId `shouldBe` Just snapDocId
+                other ->
+                    expectationFailure ("Expected BootDeviceSnapshotLoaded first, got: " <> show other)
+
+        it "defers cachedTemplates and recentDocIds on slim bootstrap (deferredMeta=True) and hydrates them on idle or modal open" $ do
+            session <- mkSampleAuthSession "user-m83-slim" "slim" (Just "Slim")
+            doc <- mkSampleDocument "doc-m83-slim" "スリム起動文書"
+            tplId <- expectRight (mkTemplateId "tpl-m83-slim")
+            tplName <- expectRight (mkTemplateName "議事録")
+            let cachedTpl :: DocumentTemplate
+                cachedTpl = DocumentTemplate
+                    { id            = tplId
+                    , name          = tplName
+                    , titleTemplate = emptyTemplateTitlePattern
+                    , bodyTemplate  = emptyTemplateBody
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , createdAt     = sampleUtcTime
+                    , updatedAt     = sampleUtcTime
+                    }
+                slimBoot :: DocumentLocalBootstrap
+                slimBoot = emptyDocumentLocalBootstrap
+                    { cachedDocument = Just (CachedDocument session.user.id doc sampleUtcTime)
+                    , deferredMeta   = True
+                    }
+            tplReadsRef <- newIORef (0 :: Int)
+            recentReadsRef <- newIORef (0 :: Int)
+            (baseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "offline"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { router = baseEnv.router { readPathname = pure ("/documents/" <> toText doc.id) }
+                    , offlineStore = baseEnv.offlineStore
+                        { isBrowserOnline            = pure False
+                        , isViewportNarrow           = pure True
+                        , loadCachedAuthProfile      = pure (Right (Just (CachedAuthProfile session.user sampleUtcTime (Just (addUTCTime 3600 sampleUtcTime)))))
+                        , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right slimBoot))
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        , loadCachedTemplates        = \ _ -> modifyIORef' tplReadsRef (+ 1) >> pure (Right [cachedTpl])
+                        , loadRecentDocIds           = \ _ -> modifyIORef' recentReadsRef (+ 1) >> pure (Right [doc.id])
+                        }
+                    }
+            -- Pause before PostOpenIdleHydrationFired: templates and recentDocIds must NOT have been read on boot critical path
+            let runUntilIdle :: [ClientAction] -> ClientState -> IO (ClientState, [ClientAction])
+                runUntilIdle = go []
+                  where
+                    go :: [ClientAction] -> [ClientAction] -> ClientState -> IO (ClientState, [ClientAction])
+                    go held [] st = pure (st, reverse held)
+                    go held (act@(LifecycleAct PostOpenIdleHydrationFired{}) : rest) st =
+                        go (act : held) rest st
+                    go held (act : rest) st = do
+                        (st', nextActs) <- runUpdateStep env act st
+                        go held (rest <> nextActs) st'
+            (stBooted, heldIdle) <- runUntilIdle [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsBooted <- expectWorkspace stBooted
+            selectedDocId stBooted `shouldBe` Just doc.id
+            wsBooted.templates `shouldBe` []
+            wsBooted.quickPalette.localRecentLoaded `shouldBe` False
+            readIORef tplReadsRef >>= (`shouldBe` 0)
+            readIORef recentReadsRef >>= (`shouldBe` 0)
+            heldIdle `shouldSatisfy` (not . null)
+
+            -- Opening Template Modal offline before idle hydration loads cachedTemplates on demand
+            (stAfterTplModal, _) <- runActionQueue env [TemplateAct TemplateOpenModal] stBooted
+            wsAfterTplModal <- expectWorkspace stAfterTplModal
+            map (.id) wsAfterTplModal.templates `shouldBe` [tplId]
+            readIORef tplReadsRef >>= (`shouldBe` 1)
+
+            -- Executing AppCmdOpenQuickSwitcher before idle hydration loads recentDocIds once (without duplicate reads)
+            (stAfterQuickCmd, _) <- runActionQueue env [PaletteAct (ExecutePaletteAppCommand AppCmdOpenQuickSwitcher)] stBooted
+            wsAfterQuickCmd <- expectWorkspace stAfterQuickCmd
+            wsAfterQuickCmd.quickPalette.localRecentLoaded `shouldBe` True
+            wsAfterQuickCmd.quickPalette.recentDocIds `shouldBe` [doc.id]
+            readIORef recentReadsRef >>= (`shouldBe` 1)
+
+            -- Running the deferred idle hydration from stBooted loads templates and recentDocIds cleanly
+            writeIORef recentReadsRef 0
+            (stAfterIdle, _) <- runActionQueue env heldIdle stBooted
+            wsAfterIdle <- expectWorkspace stAfterIdle
+            map (.id) wsAfterIdle.templates `shouldBe` [tplId]
+            wsAfterIdle.quickPalette.localRecentLoaded `shouldBe` True
+            wsAfterIdle.quickPalette.recentDocIds `shouldBe` [doc.id]
+            readIORef recentReadsRef >>= (`shouldBe` 1)

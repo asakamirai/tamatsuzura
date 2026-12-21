@@ -34,6 +34,7 @@ module TamaTsuzura.Client.OfflineSync.SyncModel
     , DocumentLocalBootstrap(..)
     , emptyDocumentLocalBootstrap
     , decodeDocumentLocalBootstrapJson
+    , decodeDocumentLocalBootstrapEnvelope
     , LocalProtectedDataSummary(..)
     , emptyLocalProtectedDataSummary
     , hasAnyProtectedLocalCount
@@ -86,6 +87,8 @@ import           Control.Applicative                         ((<|>))
 import           Data.Aeson                                  (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                                  as Aeson
 import qualified Data.Aeson.Types                            as AesonTypes
+import           Data.ByteString                             (ByteString)
+import qualified Data.ByteString                             as BS
 import qualified Data.ByteString.Lazy                        as LazyBS
 import           Data.Either                                 (fromRight)
 import           Data.Int                                    (Int64)
@@ -99,8 +102,9 @@ import qualified Data.Text                                   as Txt
 import qualified Data.Text.Encoding                          as TxtEnc
 import           Data.Time.Clock                             (NominalDiffTime, UTCTime, addUTCTime)
 import           Data.Time.Clock.POSIX                       (utcTimeToPOSIXSeconds)
+import           Text.Read                                   (readMaybe)
 import           TamaTsuzura.Client.Api                      (ApiClientError(..))
-import           TamaTsuzura.Client.DraftStorage             (StoredDraft)
+import           TamaTsuzura.Client.DraftStorage             (StoredDraft(..))
 import           TamaTsuzura.Client.Ffi
     ( decodeFfiEnvelopeWithLegacy
     , decodeFfiUnit
@@ -575,9 +579,10 @@ encodeTabSyncEventJson =
 decodeTabSyncEventJson :: Text -> Maybe TabSyncEvent
 decodeTabSyncEventJson = Aeson.decodeStrict' . TxtEnc.encodeUtf8
 
--- | 単一文書のダイレクト起動時に 1 トランザクションの O(log N) ポイント読込で取得するローカル状態 (M73 Phase 1 / M78 v9)。
--- 全件走査を行わず、対象文書 1 件分のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モードおよび
--- ユーザー設定・テンプレートキャッシュ・最近開いた文書履歴を読み込む。
+-- | 単一文書のダイレクト起動時に 1 トランザクションの O(log N) ポイント読込で取得するローカル状態 (M73 Phase 1 / M78 v9 / M83 P-BOOT-03)。
+-- 全件走査を行わず、対象文書 1 件分のキャッシュ・ドラフト・未同期保存・競合・カーソル・表示モードおよびユーザー設定を読み込む。
+-- M83 P-BOOT-03 のスリム起動経路 (@deferredMeta = True@) ではテンプレートキャッシュ (@cached_templates@) および
+-- 最近開いた文書履歴 (@user_local_state@) を初期クリティカルパスから除外し、アイドル補完またはモーダル／パレット開放時に遅延読込する。
 data DocumentLocalBootstrap = DocumentLocalBootstrap
     { cachedDocument  :: !(Maybe CachedDocument)
       -- ^ 対象文書のキャッシュ済み本体 (本文含む)
@@ -597,6 +602,8 @@ data DocumentLocalBootstrap = DocumentLocalBootstrap
       -- ^ 当該ユーザーのオフライン用キャッシュ済みテンプレート一覧 (@cached_templates@)
     , recentDocIds    :: ![DocumentId]
       -- ^ 当該ユーザーの端末ローカル最近開いた文書 ID 履歴 (@user_local_state@)
+    , deferredMeta    :: !Bool
+      -- ^ テンプレート一覧および最近開いた文書履歴の読込をアイドル水和へ後回しにしたか (M83 P-BOOT-03)
     } deriving (Eq)
 
 -- | 空の 'DocumentLocalBootstrap'。
@@ -611,6 +618,7 @@ emptyDocumentLocalBootstrap = DocumentLocalBootstrap
     , userExtPrefs    = Nothing
     , cachedTemplates = []
     , recentDocIds    = []
+    , deferredMeta    = False
     }
 
 data DocumentLocalBootstrapBody = DocumentLocalBootstrapBody
@@ -623,6 +631,7 @@ data DocumentLocalBootstrapBody = DocumentLocalBootstrapBody
     , userExtPrefs    :: !(Maybe UserExtPrefsRecord)
     , cachedTemplates :: ![Aeson.Value]
     , recentDocIds    :: !(Maybe Aeson.Value)
+    , deferredMeta    :: !Bool
     } deriving (Eq)
 
 parseDocumentLocalBootstrapBody :: Aeson.Object -> AesonTypes.Parser DocumentLocalBootstrapBody
@@ -637,6 +646,7 @@ parseDocumentLocalBootstrapBody obj =
         <*> obj Aeson..:? "userExtPrefs"
         <*> obj Aeson..:? "cachedTemplates" Aeson..!= []
         <*> obj Aeson..:? "recentDocIds"
+        <*> obj Aeson..:? "deferredMeta" Aeson..!= False
 
 data DocumentLocalBootstrapPayload = DocumentLocalBootstrapPayload
     { ok     :: !Bool
@@ -677,12 +687,210 @@ decodeDocumentLocalBootstrapJson rawJson =
                     , userExtPrefs    = fmap userExtPrefsRecordToPrefs b.userExtPrefs
                     , cachedTemplates = decodeCachedTemplatesValue b.cachedTemplates
                     , recentDocIds    = decodeRecentDocIdsValue b.recentDocIds
+                    , deferredMeta    = b.deferredMeta
                     }
             | otherwise ->
                 Left (fromMaybe "Failed to read document local bootstrap" payload.errMsg)
   where
     ePayload :: Either String DocumentLocalBootstrapPayload
     ePayload = Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
+data StoredDraftMetaEnvelopePayload = StoredDraftMetaEnvelopePayload
+    { docId         :: !DocumentId
+    , ownerId       :: !(Maybe UserId)
+    , titleInput    :: !Text
+    , format        :: !DocumentFormat
+    , folderInput   :: !Text
+    , tagsInput     :: !Text
+    , baseUpdatedAt :: !UTCTime
+    , savedAt       :: !UTCTime
+    } deriving (Eq)
+
+instance FromJSON StoredDraftMetaEnvelopePayload where
+    parseJSON = Aeson.withObject "StoredDraftMetaEnvelopePayload" $ \ obj ->
+        StoredDraftMetaEnvelopePayload
+            <$> obj Aeson..:  "docId"
+            <*> obj Aeson..:? "ownerId"
+            <*> obj Aeson..:  "titleInput"
+            <*> obj Aeson..:  "format"
+            <*> obj Aeson..:  "folderInput"
+            <*> obj Aeson..:  "tagsInput"
+            <*> obj Aeson..:  "baseUpdatedAt"
+            <*> obj Aeson..:  "savedAt"
+
+data PendingSyncSaveMetaEnvelopePayload = PendingSyncSaveMetaEnvelopePayload
+    { docId         :: !DocumentId
+    , ownerId       :: !UserId
+    , title         :: !DocumentTitle
+    , format        :: !DocumentFormat
+    , folder        :: !(Maybe FolderPath)
+    , tags          :: !TagSet
+    , isPinned      :: !(Maybe Bool)
+    , baseRevision  :: !RevisionNumber
+    , baseUpdatedAt :: !(Maybe UTCTime)
+    , baseMetadata  :: !(Maybe BaseMetadataSnapshot)
+    , isLocalCreate :: !Bool
+    , queuedAt      :: !UTCTime
+    , revisionNote  :: !(Maybe RevisionNote)
+    , snapshotLabel :: !(Maybe SnapshotLabel)
+    } deriving (Eq)
+
+instance FromJSON PendingSyncSaveMetaEnvelopePayload where
+    parseJSON = Aeson.withObject "PendingSyncSaveMetaEnvelopePayload" $ \ obj ->
+        PendingSyncSaveMetaEnvelopePayload
+            <$> obj Aeson..:  "docId"
+            <*> obj Aeson..:  "ownerId"
+            <*> obj Aeson..:  "title"
+            <*> obj Aeson..:  "format"
+            <*> obj Aeson..:? "folder"
+            <*> obj Aeson..:  "tags"
+            <*> obj Aeson..:? "isPinned"
+            <*> obj Aeson..:  "baseRevision"
+            <*> obj Aeson..:? "baseUpdatedAt"
+            <*> obj Aeson..:? "baseMetadata"
+            <*> obj Aeson..:? "isLocalCreate" Aeson..!= False
+            <*> obj Aeson..:  "queuedAt"
+            <*> obj Aeson..:? "revisionNote"
+            <*> obj Aeson..:? "snapshotLabel"
+
+data BootstrapMetaEnvelopePayload = BootstrapMetaEnvelopePayload
+    { cachedDocument  :: !(Maybe CachedDocMetaEnvelopePayload)
+    , storedDraft     :: !(Maybe StoredDraftMetaEnvelopePayload)
+    , pendingSave     :: !(Maybe PendingSyncSaveMetaEnvelopePayload)
+    , syncConflict    :: !(Maybe SyncConflict)
+    , cursorPosition  :: !(Maybe DocumentCursorPosition)
+    , docViewMode     :: !(Maybe DocumentViewMode)
+    , userExtPrefs    :: !(Maybe UserExtPrefsRecord)
+    , cachedTemplates :: ![Aeson.Value]
+    , recentDocIds    :: !(Maybe Aeson.Value)
+    , deferredMeta    :: !Bool
+    } deriving (Eq)
+
+instance FromJSON BootstrapMetaEnvelopePayload where
+    parseJSON = Aeson.withObject "BootstrapMetaEnvelopePayload" $ \ obj ->
+        BootstrapMetaEnvelopePayload
+            <$> obj Aeson..:? "cachedDocument"
+            <*> obj Aeson..:? "storedDraft"
+            <*> obj Aeson..:? "pendingSave"
+            <*> obj Aeson..:? "syncConflict"
+            <*> obj Aeson..:? "cursorPosition"
+            <*> obj Aeson..:? "docViewMode"
+            <*> obj Aeson..:? "userExtPrefs"
+            <*> obj Aeson..:? "cachedTemplates" Aeson..!= []
+            <*> obj Aeson..:? "recentDocIds"
+            <*> obj Aeson..:? "deferredMeta" Aeson..!= True
+
+-- | JSFFI の @loadDocumentLocalBootstrapEnvelope(ownerId, docId)@ 生本文分離エンベロープ
+-- (@"BOOT1\\n<cachedLen> <draftLen> <pendingLen>\\n<metaJson>\\n<rawBodies>"@ / @"ERR\\n<msg>"@) を
+-- 'DocumentLocalBootstrap' へ純粋にデコードする (M83 Phase 2 / P-BOOT-03)。
+-- UTF-8 バイト長で本文を切り出すことで大容量本文の JSON エスケープ／再パースを回避し、
+-- 旧 JSON 形式 (@{...}@) も透過受容する。
+decodeDocumentLocalBootstrapEnvelope :: Text -> Either Text DocumentLocalBootstrap
+decodeDocumentLocalBootstrapEnvelope rawText
+    | Just errMsg <- Txt.stripPrefix "ERR\n" rawText = Left errMsg
+    | Just rest <- Txt.stripPrefix "BOOT1\n" rawText =
+        let (lensLine, afterLens) = Txt.breakOn "\n" rest
+        in  case (parseThreeLengths lensLine, Txt.stripPrefix "\n" afterLens) of
+                (Just (cLen, dLen, pLen), Just afterLensLine) ->
+                    let (metaLine, afterMeta) = Txt.breakOn "\n" afterLensLine
+                    in  case Txt.stripPrefix "\n" afterMeta of
+                            Nothing ->
+                                Left "Malformed BOOT1 bootstrap envelope: missing body separator"
+                            Just rawBodiesText ->
+                                decodeBoot1Payload cLen dLen pLen metaLine rawBodiesText
+                _ ->
+                    Left "Malformed BOOT1 bootstrap envelope: invalid body lengths header"
+    | Just _ <- Txt.stripPrefix "{" (Txt.stripStart rawText) =
+        decodeDocumentLocalBootstrapJson rawText
+    | otherwise =
+        Left "Malformed document local bootstrap envelope"
+  where
+    parseBoundedNonNegInt :: Text -> Maybe Int
+    parseBoundedNonNegInt tok = do
+        n <- readMaybe (Txt.unpack tok) :: Maybe Integer
+        if n >= 0 && n <= toInteger (maxBound :: Int)
+            then Just (fromInteger n)
+            else Nothing
+
+    parseThreeLengths :: Text -> Maybe (Int, Int, Int)
+    parseThreeLengths line = case Txt.words line of
+        [a, b, c] -> (,,) <$> parseBoundedNonNegInt a <*> parseBoundedNonNegInt b <*> parseBoundedNonNegInt c
+        _         -> Nothing
+
+    decodeBoot1Payload :: Int -> Int -> Int -> Text -> Text -> Either Text DocumentLocalBootstrap
+    decodeBoot1Payload cLen dLen pLen metaLine rawBodiesText =
+        let rawBodiesBs :: ByteString
+            rawBodiesBs = TxtEnc.encodeUtf8 rawBodiesText
+
+            totalExpectedBytes :: Integer
+            totalExpectedBytes = toInteger cLen + toInteger dLen + toInteger pLen
+        in  if toInteger (BS.length rawBodiesBs) /= totalExpectedBytes
+                then Left "Malformed BOOT1 bootstrap envelope: body byte length mismatch"
+                else
+                    let (cachedBs, restAfterCached) = BS.splitAt cLen rawBodiesBs
+                        (draftBs, pendingBs)        = BS.splitAt dLen restAfterCached
+                    in  case (TxtEnc.decodeUtf8' cachedBs, TxtEnc.decodeUtf8' draftBs, TxtEnc.decodeUtf8' pendingBs) of
+                            (Right cachedBodyTxt, Right draftBodyTxt, Right pendingBodyTxt) ->
+                                case Aeson.eitherDecodeStrict' (TxtEnc.encodeUtf8 metaLine) of
+                                    Left parseErr ->
+                                        Left ("Malformed BOOT1 bootstrap envelope metadata: " <> Txt.pack parseErr)
+                                    Right (meta :: BootstrapMetaEnvelopePayload) ->
+                                        Right DocumentLocalBootstrap
+                                            { cachedDocument  = fmap (attachCachedBody cachedBodyTxt) meta.cachedDocument
+                                            , storedDraft     = fmap (attachDraftBody draftBodyTxt) meta.storedDraft
+                                            , pendingSave     = fmap (attachPendingBody pendingBodyTxt) meta.pendingSave
+                                            , syncConflict    = meta.syncConflict
+                                            , cursorPosition  = meta.cursorPosition
+                                            , docViewMode     = meta.docViewMode
+                                            , userExtPrefs    = fmap userExtPrefsRecordToPrefs meta.userExtPrefs
+                                            , cachedTemplates = decodeCachedTemplatesValue meta.cachedTemplates
+                                            , recentDocIds    = decodeRecentDocIdsValue meta.recentDocIds
+                                            , deferredMeta    = meta.deferredMeta
+                                            }
+                            _ ->
+                                Left "Malformed BOOT1 bootstrap envelope: invalid UTF-8 body boundary"
+
+    attachCachedBody :: Text -> CachedDocMetaEnvelopePayload -> CachedDocument
+    attachCachedBody bodyTxt cm = CachedDocument
+        { ownerId  = cm.ownerId
+        , document = Document
+            { summary = cm.document
+            , body    = DocumentBody bodyTxt
+            }
+        , cachedAt = cm.cachedAt
+        }
+
+    attachDraftBody :: Text -> StoredDraftMetaEnvelopePayload -> StoredDraft
+    attachDraftBody bodyTxt dm = StoredDraft
+        { docId         = dm.docId
+        , ownerId       = dm.ownerId
+        , titleInput    = dm.titleInput
+        , body          = DocumentBody bodyTxt
+        , format        = dm.format
+        , folderInput   = dm.folderInput
+        , tagsInput     = dm.tagsInput
+        , baseUpdatedAt = dm.baseUpdatedAt
+        , savedAt       = dm.savedAt
+        }
+
+    attachPendingBody :: Text -> PendingSyncSaveMetaEnvelopePayload -> PendingSyncSave
+    attachPendingBody bodyTxt pm = PendingSyncSave
+        { docId         = pm.docId
+        , ownerId       = pm.ownerId
+        , title         = pm.title
+        , body          = DocumentBody bodyTxt
+        , format        = pm.format
+        , folder        = pm.folder
+        , tags          = pm.tags
+        , isPinned      = pm.isPinned
+        , baseRevision  = pm.baseRevision
+        , baseUpdatedAt = pm.baseUpdatedAt
+        , baseMetadata  = pm.baseMetadata
+        , isLocalCreate = pm.isLocalCreate
+        , queuedAt      = pm.queuedAt
+        , revisionNote  = pm.revisionNote
+        , snapshotLabel = pm.snapshotLabel
+        }
 
 -- | ログアウト前安全確認およびアイドル時バックグラウンド同期判定のための保護対象ローカル件数サマリ (M73 Phase 1)。
 data LocalProtectedDataSummary = LocalProtectedDataSummary

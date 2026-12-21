@@ -703,7 +703,7 @@ ensureFullOfflineStoreLoaded env = do
             io (OfflineSyncAct . DocViewModesLoaded authSeq uid <$> env.offlineStore.listDocViewModes uid)
             when needPrefs $
                 io (PrefsSyncAct . UserExtensionPrefsLoaded authSeq ws.prefsSync.userPrefsMutationSeq uid <$> env.offlineStore.loadUserExtensionPrefs uid)
-            when (needPrefs && not ws.templateModal.serverLoaded && null ws.templates) $
+            when (not ws.templateModal.serverLoaded && null ws.templates) $
                 io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
             unless ws.quickPalette.localRecentLoaded $
                 io (PrefsSyncAct . RecentDocIdsLoaded authSeq uid <$> env.offlineStore.loadRecentDocIds uid)
@@ -741,16 +741,22 @@ ensureTagsAndFoldersLoaded env = do
                         ensureFullOfflineStoreLoaded env
 
 -- | 文書テンプレート一覧が未要求であればオンデマンドで取得を開始する。
+-- スリム起動 (@deferredMeta = True@) でテンプレートキャッシュ読込を後回しにした場合でも、
+-- オンライン・オフライン双方で未取得なら先に @cached_templates@ を補完して即時表示と通信失敗時のフォールバックを両立する (M83 P-BOOT-03)。
 ensureTemplatesLoaded :: ClientEnv -> Effect () () ClientState ClientAction
 ensureTemplatesLoaded env = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) ->
-        when (ws.workspaceLoad.isDocumentFirstBoot
-                && isJust (authModeSession mode)
-                && st.device.networkStatus == NetworkOnline
-                && not ws.workspaceLoad.templatesRequested
-                && not ws.templateModal.loading) $
-            loadUserTemplatesFromServer env
+        when ws.workspaceLoad.isDocumentFirstBoot $ do
+            when (not ws.templateModal.serverLoaded && null ws.templates) $ do
+                let uid :: UserId
+                    uid = authModeUserId mode
+                io (PrefsSyncAct . CachedTemplatesLoaded st.device.authSessionSeq uid <$> env.offlineStore.loadCachedTemplates uid)
+            when (isJust (authModeSession mode)
+                    && st.device.networkStatus == NetworkOnline
+                    && not ws.workspaceLoad.templatesRequested
+                    && not ws.templateModal.loading) $
+                loadUserTemplatesFromServer env
 
 -- | サイドバー可視化時 (一覧画面遷移・PC サイドバー展開・Zen 解除・広幅リサイズ等) に
 -- 未読込の文書一覧・タグ・フォルダをオンデマンドで取得開始する。

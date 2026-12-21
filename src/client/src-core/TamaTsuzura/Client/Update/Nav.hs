@@ -5,6 +5,7 @@
 
 module TamaTsuzura.Client.Update.Nav
     ( triggerSessionBootstrap
+    , triggerSessionBootstrapWithNetworkCheck
     , loadOfflineWorkspace
     , loadDocumentFirstWorkspace
     , bootstrapAuthenticatedWorkspace
@@ -235,7 +236,13 @@ import           TamaTsuzura.Client.Update.PrefsSync
 -- M73 Phase 1 では認証済み起動の CGI 同時起動数を最小化するため @GET /api/health@ を初期クリティカルパスから外し、
 -- 未認証画面遷移時のみ遅延取得して @registrationEnabled@ を反映する。
 triggerSessionBootstrap :: ClientEnv -> Effect () () ClientState ClientAction
-triggerSessionBootstrap env = do
+triggerSessionBootstrap env = triggerSessionBootstrapWithNetworkCheck env True
+
+-- | 現在認証セッション取得 (@GET /api/auth/me@) を発行する。
+-- 第 2 引数が 'False' のときはオンライン状態確認 (@isBrowserOnline@) を 'BootDeviceSnapshotLoaded' 側へ委譲し、
+-- 起動時の重複 @io@ 発行を抑止する (M83 P-BOOT-03)。
+triggerSessionBootstrapWithNetworkCheck :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+triggerSessionBootstrapWithNetworkCheck env checkNetwork = do
     st <- get
     let nextAuthSeq :: SessionSeq
         nextAuthSeq = nextSessionSeq st.device.authSessionSeq
@@ -248,9 +255,10 @@ triggerSessionBootstrap env = do
             }
         , session = SessionBooting
         }
-    io $ do
-        online <- env.offlineStore.isBrowserOnline
-        pure (OfflineSyncAct (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline)))
+    when checkNetwork $
+        io $ do
+            online <- env.offlineStore.isBrowserOnline
+            pure (OfflineSyncAct (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline)))
     io (AuthAct . AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
 
 -- | オンライン認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
@@ -485,8 +493,9 @@ handleDocumentLocalBootstrapLoaded env seqNo expectedMutSeq docId eBoot = do
                                 )
                                 withCached
                     io (pure (PrefsSyncAct (UserExtensionPrefsLoaded seqNo expectedMutSeq uid (Right boot.userExtPrefs))))
-                    io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
-                    io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
+                    unless boot.deferredMeta $ do
+                        io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
+                        io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
                     stMid <- get
                     for_ (workspaceWithMode stMid) $ \ (modeMid, wsMid) -> do
                         let mEffectivePending :: Maybe PendingSyncSave
@@ -591,6 +600,10 @@ handlePostOpenIdleHydrationFired env seqNo = do
                             <$> fetchWorkspaceBootstrap api sections Nothing Nothing
                 unless shouldPullPrefs $
                     withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
+            when (not ws.templateModal.serverLoaded && null ws.templates) $
+                io (PrefsSyncAct . CachedTemplatesLoaded seqNo uid <$> env.offlineStore.loadCachedTemplates uid)
+            unless ws.quickPalette.localRecentLoaded $
+                io (PrefsSyncAct . RecentDocIdsLoaded seqNo uid <$> env.offlineStore.loadRecentDocIds uid)
             when (not ws.workspaceLoad.fullOfflineStoreLoaded && not ws.workspaceLoad.fullOfflineStoreLoading) $
                 io (LifecycleAct . BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
 

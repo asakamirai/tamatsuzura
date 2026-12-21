@@ -4,6 +4,14 @@
 // lazily via dynamic import() inside file-transfer.js (not bundled into browser-bridge.js).
 
 import {
+  createBootIdbPrefetchController,
+  discardBootIdbPrefetch,
+  encodeDocumentLocalBootstrapEnvelope,
+  resolveBootIdbPrefetchTarget,
+  startBootIdbPrefetch,
+  utf8ByteLength,
+} from "./bridge/boot-idb-prefetch.js";
+import {
   DEFAULT_BOOT_PREFETCH_TIMEOUT_MS,
   DEFAULT_BOOT_PREFETCH_TTL_MS,
   createBootPrefetchController,
@@ -157,6 +165,7 @@ import {
   promotePwaLastOpenedDoc,
   pwaLastDocStorageKey,
   readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForIdbPrefetch,
   readPwaLastOpenedDocRecordForPrefetch,
   savePwaLastOpenedDoc,
 } from "./bridge/pwa-restore.js";
@@ -263,9 +272,12 @@ export {
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
+  createBootIdbPrefetchController,
   createBootPrefetchController,
   createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
+  discardBootIdbPrefetch,
+  encodeDocumentLocalBootstrapEnvelope,
   ensureEffectiveDensityMediaListener,
   ensureTamatsuzuraNamespace,
   estimateCachedDocBodyBytes,
@@ -312,6 +324,7 @@ export {
   readGuestDisplaySettingsFromStorage,
   readGuestSyncedDisplayPrefsFromStorage,
   readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForIdbPrefetch,
   readPwaLastOpenedDocRecordForPrefetch,
   readRuntimeDiagnosticsObject,
   readServiceWorkerStatusObject,
@@ -325,6 +338,7 @@ export {
   resetRuntimeDiagnosticsForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveBootIdbPrefetchTarget,
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
@@ -341,10 +355,12 @@ export {
   setWasmMemory,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
+  startBootIdbPrefetch,
   startBootPrefetch,
   syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
   toCachedDocSummary,
   upgradeTamatsuzuraDb,
+  utf8ByteLength,
   wasPageDiscarded,
 };

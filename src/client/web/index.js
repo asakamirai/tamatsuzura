@@ -6,6 +6,7 @@ import {
   getLifecycleCoordinator,
   setBridge,
   setConfigValue,
+  startBootIdbPrefetch,
   startBootPrefetch,
 } from "./browser-bridge.js";
 import { BrowserWasiShim } from "./wasi-shim.js";
@@ -1034,13 +1035,22 @@ async function boot(options = {}) {
     typeof options.startBootPrefetchImpl === "function"
       ? options.startBootPrefetchImpl
       : startBootPrefetch;
+  const startBootIdbPrefetchImpl =
+    typeof options.startBootIdbPrefetchImpl === "function"
+      ? options.startBootIdbPrefetchImpl
+      : startBootIdbPrefetch;
 
-  // Kick off same-origin auth (+ target document) prefetch in parallel with Wasm
-  // download/instantiation and editor-bridge dynamic import (M73 Phase 2).
+  // Kick off same-origin auth (+ target document) HTTP prefetch and single-Tx IndexedDB
+  // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83).
   try {
     startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
   } catch (_err) {
     // Prefetch is strictly opportunistic; never block boot.
+  }
+  try {
+    startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+  } catch (_err) {
+    // IDB preread is strictly opportunistic; never block boot.
   }
 
   const wasi = new BrowserWasiShim({

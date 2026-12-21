@@ -22,7 +22,7 @@ import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
 import           Data.Time.Clock                      (UTCTime)
 import           Miso                                 (Effect, io, modify)
-import           TamaTsuzura.Client.Action            (ClientAction(..), DocumentsAction(..), TemplateAction(..))
+import           TamaTsuzura.Client.Action            (ClientAction(..), DocumentsAction(..), PrefsSyncAction(..), TemplateAction(..))
 import           TamaTsuzura.Client.Api
     ( ApiClientError
     , createDocument
@@ -41,7 +41,7 @@ import           TamaTsuzura.Client.Ids
     , SessionSeq
     , TemplatesFetchTag
     )
-import           TamaTsuzura.Client.OfflineSync       (NetworkStatus(..))
+import           TamaTsuzura.Client.OfflineSync       (NetworkStatus(..), OfflineStore(..))
 import           TamaTsuzura.Client.QuickPalette
     ( PaletteCommandKey(..)
     , maxRecentCommands
@@ -65,6 +65,7 @@ import           TamaTsuzura.Client.State
     , TemplateModalState(..)
     , WorkspaceState(..)
     , authModeSession
+    , authModeUserId
     , closeAllMenus
     , closeModalIf
     , currentAuthSession
@@ -98,7 +99,7 @@ import           TamaTsuzura.Common.Api
     ( CreateDocumentRequest(..)
     , DocumentStatusFilter(..)
     )
-import           TamaTsuzura.Common.Auth              (AuthSessionResponse(..))
+import           TamaTsuzura.Common.Auth              (AuthSessionResponse(..), UserId)
 import           TamaTsuzura.Common.Document          (defaultDocumentFormat)
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -144,6 +145,10 @@ handleTemplateAction env act = case act of
                             )
                             base
                 io (TemplateAct . TemplatePreviewTimeLoaded authSeq <$> env.getCurrentUtcTime)
+                when (not ws.templateModal.serverLoaded && null ws.templates) $ do
+                    let uid :: UserId
+                        uid = authModeUserId mode
+                    io (PrefsSyncAct . CachedTemplatesLoaded authSeq uid <$> env.offlineStore.loadCachedTemplates uid)
                 when (st.device.networkStatus == NetworkOnline && isJust (authModeSession mode)) $
                     loadUserTemplatesFromServer env
     TemplateCloseModal -> do

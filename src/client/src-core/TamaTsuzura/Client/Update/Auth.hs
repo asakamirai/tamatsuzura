@@ -7,6 +7,7 @@ module TamaTsuzura.Client.Update.Auth
     ( handleAuthAction
     , handleAccountSettingsAction
     , handleInitialize
+    , handleBootDeviceSnapshotLoaded
     , handleInitialRouteLoaded
     , handleBrowserPopState
     , handleRefreshAll
@@ -79,6 +80,7 @@ import           Control.Monad.State.Class       (get)
 import           Data.Foldable                   (for_)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
+import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import           Data.Time.Clock                 (UTCTime)
@@ -120,15 +122,22 @@ import           TamaTsuzura.Client.Ids
     ( ReqSeq
     , SessionSeq
     , SessionsFetchTag
+    , initialReqSeq
     , nextReqSeq
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedAuthProfile(..)
+    ( BootDeviceSnapshot(..)
+    , CachedAuthProfile(..)
+    , DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , LocalCacheUsage(..)
     , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
+    , SyncedDisplaySettings(..)
     , TabSyncEvent(..)
+    , applySyncedDisplaySettings
+    , extractSyncedDisplaySettings
     , hasAnyProtectedLocalCount
     , isCachedAuthProfileExpired
     , isNetworkError
@@ -142,7 +151,9 @@ import           TamaTsuzura.Client.Routing
     , parseAppRoute
     )
 import           TamaTsuzura.Client.Shortcuts
-    ( shortcutPlatformFromBool
+    ( ShortcutPlatform
+    , sanitizeCustomShortcuts
+    , shortcutPlatformFromBool
     )
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
@@ -176,6 +187,7 @@ import           TamaTsuzura.Common.Document
     ( DocumentId
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.ExtensionApi        (CommandId, ExtensionId)
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
@@ -196,12 +208,17 @@ import           TamaTsuzura.Client.State
     , AuthFormState(..)
     , emptyAuthFormState
     , AccountSettingsState(..)
+    , ActiveMenu(..)
     , AsyncData(..)
     , ConfirmDialog(..)
+    , EditorViewMode(..)
     , LruCache(..)
     , SecretText(..)
+    , ShortcutEditorState(..)
     , asyncReadyMaybe
     , selectedDocId
+    , selectedDocumentMaybe
+    , withWorkspaceOr
     , clearAsyncError
     , emptyLruCache
     , failAsyncLoad
@@ -254,11 +271,15 @@ import           TamaTsuzura.Client.State.Helpers
     , closeSettingsModalStateIfIdle
     , isSettingsTabOpen
     , setAutoDismissNotice
+    , resolveStateMessages
+    , shouldRenderListPane
+    , syncWritingStatsCache
     , clearSelectedDocumentState
     )
 import           TamaTsuzura.Client.Update.Core
     ( enterInvalidPublicShareRoute
     , enterPublicShareRoute
+    , knownExtensionCommandKeys
     , syncBrowserUrl
     , currentAppRoute
     , cacheAuthProfileLocally
@@ -298,6 +319,7 @@ import           TamaTsuzura.Client.Update.PrefsSync
     )
 import           TamaTsuzura.Client.Update.Nav
     ( triggerSessionBootstrap
+    , triggerSessionBootstrapWithNetworkCheck
     , bootstrapAuthenticatedWorkspace
     , bootstrapOfflineWorkspace
     , reconcileFailedDeepLinkRoute
@@ -312,7 +334,8 @@ import           TamaTsuzura.Client.Update.Swr
     , triggerSwrBootProbe
     )
 
--- | 'Initialize' アクションを処理する: マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/me@) トリガ
+-- | 'Initialize' アクションを処理する: マウント時の同期端末スナップショット一括読込・
+-- 認証セッション確認 (@GET /api/auth/me@)・SWR キャッシュ先行表示プローブを並列発火する (M83 P-BOOT-03)。
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
     modifyDeviceM $ \ d -> d
@@ -320,21 +343,155 @@ handleInitialize env = do
         , viewportNarrowResolved  = False
         , displaySettingsResolved = False
         }
-    io $
-        LifecycleAct
-            <$> (ClientPreferencesLoaded
-                    <$> env.offlineStore.getTimezoneOffsetMinutes
-                    <*> env.offlineStore.loadDisplaySettings)
-    io (LifecycleAct . GuestDisplaySettingsLoaded <$> env.offlineStore.loadGuestDisplaySettings)
-    io (LifecycleAct . ViewportNarrowChanged <$> env.offlineStore.isViewportNarrow)
-    io (LifecycleAct . ViewportCompactChanged <$> env.offlineStore.isViewportCompact)
-    io (LifecycleAct . CoarsePointerChanged <$> env.offlineStore.isCoarsePointer)
-    io (LifecycleAct . PlatformDetected . shortcutPlatformFromBool <$> env.offlineStore.isMacPlatform)
-    io (LifecycleAct . BrowserLocaleDetected . parseBrowserLocale <$> env.offlineStore.readBrowserLocale)
-    io (LifecycleAct . PwaStandaloneDetected <$> env.offlineStore.isPwaStandalone)
-    io (LifecycleAct . InitialRouteLoaded <$> env.router.readPathname)
-    triggerSessionBootstrap env
+    io $ do
+        mSnap <- env.offlineStore.readBootDeviceSnapshot
+        snap  <- maybe (assembleBootDeviceSnapshot env) pure mSnap
+        pure (LifecycleAct (BootDeviceSnapshotLoaded snap))
+    triggerSessionBootstrapWithNetworkCheck env False
     triggerSwrBootProbe env
+  where
+    assembleBootDeviceSnapshot :: ClientEnv -> IO BootDeviceSnapshot
+    assembleBootDeviceSnapshot clientEnv = do
+        tzOff      <- clientEnv.offlineStore.getTimezoneOffsetMinutes
+        ds         <- clientEnv.offlineStore.loadDisplaySettings
+        guestDs    <- clientEnv.offlineStore.loadGuestDisplaySettings
+        isNarrow   <- clientEnv.offlineStore.isViewportNarrow
+        isCompact  <- clientEnv.offlineStore.isViewportCompact
+        isCoarse   <- clientEnv.offlineStore.isCoarsePointer
+        isMac      <- clientEnv.offlineStore.isMacPlatform
+        rawLocale  <- clientEnv.offlineStore.readBrowserLocale
+        standalone <- clientEnv.offlineStore.isPwaStandalone
+        discarded  <- clientEnv.offlineStore.wasPageDiscarded
+        online     <- clientEnv.offlineStore.isBrowserOnline
+        pathname   <- clientEnv.router.readPathname
+        pure BootDeviceSnapshot
+            { snapTzOffsetMinutes      = tzOff
+            , snapDisplaySettings      = ds
+            , snapGuestDisplaySettings = guestDs
+            , snapIsViewportNarrow     = isNarrow
+            , snapIsViewportCompact    = isCompact
+            , snapIsCoarsePointer      = isCoarse
+            , snapIsMacPlatform        = isMac
+            , snapBrowserLocale        = rawLocale
+            , snapIsPwaStandalone      = standalone
+            , snapWasPageDiscarded     = discarded
+            , snapIsBrowserOnline      = online
+            , snapInitialPathname      = pathname
+            }
+
+-- | 'BootDeviceSnapshotLoaded' アクションを処理する: 起動時に一括取得した端末・表示設定・ビューポート・
+-- ロケール・PWA・オンライン状態・初期パスを単一の MVU サイクルへ統合反映する (M83 P-BOOT-03)。
+handleBootDeviceSnapshotLoaded :: ClientEnv -> BootDeviceSnapshot -> Effect () () ClientState ClientAction
+handleBootDeviceSnapshotLoaded env snap = do
+    stBefore <- get
+    let effNarrow :: Bool
+        effNarrow = snap.snapIsViewportNarrow || snap.snapIsViewportCompact
+
+        isCompact :: Bool
+        isCompact = snap.snapIsViewportCompact
+
+        platform :: ShortcutPlatform
+        platform = shortcutPlatformFromBool snap.snapIsMacPlatform
+
+        nextNetwork :: NetworkStatus
+        nextNetwork = if snap.snapIsBrowserOnline then NetworkOnline else NetworkOffline
+    modify $ \ st ->
+        let hasUserPrefs :: Bool
+            hasUserPrefs = withWorkspaceOr False
+                (\ ws -> ws.prefsSync.prefsLocalLoaded || ws.prefsSync.prefsServerLoaded || ws.prefsSync.userPrefsMutationSeq > initialReqSeq)
+                st
+
+            effectiveDs :: DisplaySettings
+            effectiveDs =
+                if hasUserPrefs
+                    then applySyncedDisplaySettings (extractSyncedDisplaySettings st.device.displaySettings) snap.snapDisplaySettings
+                    else snap.snapDisplaySettings
+
+            knownCmdKeys :: Set (ExtensionId, CommandId)
+            knownCmdKeys = knownExtensionCommandKeys st
+
+            nextDev :: DeviceState
+            nextDev = st.device
+                { tzOffsetMinutes         = snap.snapTzOffsetMinutes
+                , displaySettings         = effectiveDs
+                , exportOptions           = effectiveDs.device.lastExportOptions
+                , displaySettingsResolved = True
+                , guestDisplaySettings    = snap.snapGuestDisplaySettings
+                , isNarrowViewport        = effNarrow
+                , isCompactViewport       = isCompact
+                , viewportNarrowResolved  = True
+                , hasCoarsePointer        = snap.snapIsCoarsePointer
+                , shortcutPlatform        = platform
+                , browserLocale           = parseBrowserLocale snap.snapBrowserLocale
+                , pwaStandaloneMode       = snap.snapIsPwaStandalone
+                , wasPageDiscarded        = snap.snapWasPageDiscarded
+                , networkStatus           = nextNetwork
+                }
+
+            nextSession :: SessionState
+            nextSession = case st.session of
+                SessionWorkspace mode ws ->
+                    let (nextMode, nextSplitSuppressed)
+                            | effNarrow && ws.editorViewMode == ModeSplit =
+                                (ModeEdit, True)
+                            | not effNarrow
+                                && ws.splitFallbackSuppressed
+                                && ws.editorViewMode == ModeEdit
+                                && isJust ws.activeEditor =
+                                (ModeSplit, False)
+                            | not effNarrow =
+                                (ws.editorViewMode, False)
+                            | otherwise =
+                                (ws.editorViewMode, ws.splitFallbackSuppressed)
+                    in  SessionWorkspace mode ws
+                            { editorViewMode          = nextMode
+                            , splitFallbackSuppressed = nextSplitSuppressed
+                            , customShortcuts         = sanitizeCustomShortcuts platform knownCmdKeys ws.customShortcuts
+                            , shortcutEditor          = ws.shortcutEditor { pendingConflict = Nothing }
+                            , syncRetryAttempt        = 0
+                            , syncRetrySeq            = nextReqSeq ws.syncRetrySeq
+                            , syncSkippedDocIds       = if snap.snapIsBrowserOnline then Set.empty else ws.syncSkippedDocIds
+                            , activeMenu              = case ws.activeMenu of
+                                Just MenuHeader        | effNarrow -> Just MenuHeader
+                                Just MenuListBottom    | effNarrow -> Just MenuListBottom
+                                Just MenuEditorToolbar | effNarrow -> Just MenuEditorToolbar
+                                Just MenuWritingStats              -> Just MenuWritingStats
+                                _                                  -> Nothing
+                            }
+                SessionUnauthenticated form mTab menuOpen ->
+                    SessionUnauthenticated form mTab (effNarrow && menuOpen)
+                other -> other
+        in  syncWritingStatsCache ClientState { device = nextDev, session = nextSession }
+    stAfterDev <- get
+    let effDs :: DisplaySettings
+        effDs = stAfterDev.device.displaySettings
+
+        resolvedEnv :: ClientEnv
+        resolvedEnv = env { messages = resolveStateMessages stAfterDev }
+    unless snap.snapIsBrowserOnline (releaseSyncLockIfHeld resolvedEnv)
+    when snap.snapIsBrowserOnline $ case stBefore.session of
+        SessionWorkspace ModeOffline{} _ -> triggerRevalidateOfflineAuth resolvedEnv False
+        _                                -> pure ()
+    io_ $ do
+        resolvedEnv.sendEditorCmd (CmdSetShowInvisibles effDs.synced.showInvisibles)
+        resolvedEnv.sendEditorCmd (CmdSetEditorOptions effDs.synced.showLineNumbers effDs.synced.lineWrapping effDs.synced.typewriterScroll)
+    syncEditorShortcuts resolvedEnv
+    handleInitialRouteLoaded resolvedEnv snap.snapInitialPathname
+    stAfterRoute <- get
+    for_ (workspaceMaybe stAfterRoute) $ \ wsAfter -> do
+        let needSidebarFromDisplay :: Bool
+            needSidebarFromDisplay =
+                isJust (selectedDocumentMaybe stAfterRoute) && shouldRenderListPane stAfterRoute
+
+            needSidebarFromViewport :: Bool
+            needSidebarFromViewport =
+                not effNarrow
+                    && not stAfterRoute.device.routing.initialRoutePending
+                    && isNothing stAfterRoute.device.routing.pendingDeepLinkDocId
+                    && (isJust wsAfter.activeEditor || isNothing wsAfter.openingDocumentId)
+                    && shouldRenderListPane stAfterRoute
+        when (needSidebarFromDisplay || needSidebarFromViewport) $
+            ensureSidebarWorkspaceLoaded resolvedEnv
 
 -- | 'PwaStandaloneDetected' アクションを処理する: PWA スタンドアロンモード判定結果を反映する (M73 Phase 2)。
 handlePwaStandaloneDetected :: Bool -> Effect () () ClientState ClientAction

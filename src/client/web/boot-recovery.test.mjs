@@ -228,6 +228,7 @@ function loadIndexBootHelpers({ doc, win, clearCacheStub } = {}) {
     clearAppShellCacheAndServiceWorkers:
       clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
     startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
+    startBootIdbPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     flushPendingDraftsBestEffort: async (storageBridge) => {
       if (storageBridge && typeof storageBridge.flushPending === "function") {
         await storageBridge.flushPending();
@@ -861,6 +862,64 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
     await bootSafe({
       startBootPrefetchImpl: () => {
         throw new Error("storage blocked");
+      },
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            hs_start: async () => {
+              startedAfterErr = true;
+            },
+          },
+        },
+      }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    assert.equal(startedAfterErr, true);
+  });
+
+  it("M83 Phase 2: boot() triggers startBootIdbPrefetch in parallel with Wasm/editor-bridge and tolerates errors", async () => {
+    const doc = createFakeDocument({ withBootStatus: true });
+    const { boot } = loadIndexBootHelpers({ doc });
+    const order = [];
+    let idbPrefetchArg = null;
+
+    await boot({
+      startBootPrefetchImpl: () => {
+        order.push("http-prefetch:start");
+        return { started: true };
+      },
+      startBootIdbPrefetchImpl: (opts) => {
+        idbPrefetchArg = opts;
+        order.push("idb-prefetch:start");
+        return { started: true };
+      },
+      instantiateWasmImpl: async () => {
+        order.push("wasm:start");
+        return { instance: { exports: { hs_start: async () => { order.push("hs_start"); } } } };
+      },
+      loadEditorBridgeImpl: async () => {
+        order.push("editor:start");
+      },
+      registerServiceWorkerImpl: () => {
+        order.push("sw:register");
+      },
+    });
+
+    assert.equal(idbPrefetchArg?.derivedAppBase, "/");
+    assert.deepEqual(Object.keys(idbPrefetchArg), ["derivedAppBase"]);
+    assert.ok(order.indexOf("idb-prefetch:start") >= 0);
+    assert.ok(order.indexOf("idb-prefetch:start") < order.indexOf("wasm:start"));
+    assert.ok(order.indexOf("idb-prefetch:start") < order.indexOf("editor:start"));
+    assert.equal(order[order.length - 1], "hs_start");
+
+    // Throwing IDB prefetch helper must never block boot
+    const docSafe = createFakeDocument({ withBootStatus: true });
+    const { boot: bootSafe } = loadIndexBootHelpers({ doc: docSafe });
+    let startedAfterErr = false;
+    await bootSafe({
+      startBootIdbPrefetchImpl: () => {
+        throw new Error("idb unavailable");
       },
       instantiateWasmImpl: async () => ({
         instance: {

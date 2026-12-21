@@ -908,9 +908,10 @@ spec = do
                         }
                     }
             (stAfterInit, emitted) <- runUpdateStep macEnv (LifecycleAct Initialize) (initialClientState bundledExtensions)
-            emitted `shouldSatisfy` elem (LifecycleAct (PlatformDetected PlatformMac))
-            (stMac, _) <- runUpdateStep macEnv (LifecycleAct (PlatformDetected PlatformMac)) stAfterInit
+            (stMac, _) <- runActionQueue macEnv emitted stAfterInit
             stMac.device.shortcutPlatform `shouldBe` PlatformMac
+            (stDirectMac, _) <- runUpdateStep macEnv (LifecycleAct (PlatformDetected PlatformMac)) stAfterInit
+            stDirectMac.device.shortcutPlatform `shouldBe` PlatformMac
 
 
     describe "M30 Phase 2: Shortcut transitions, helper-bar commands, help modal, and OS-aware tooltips" $ do

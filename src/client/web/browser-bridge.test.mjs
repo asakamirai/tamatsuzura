@@ -55,9 +55,12 @@ import {
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
+  createBootIdbPrefetchController,
   createBootPrefetchController,
   createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
+  discardBootIdbPrefetch,
+  encodeDocumentLocalBootstrapEnvelope,
   ensureEffectiveDensityMediaListener,
   estimateCachedDocBytes,
   extractPreviewAnchorTargetId,
@@ -86,6 +89,7 @@ import {
   readBrowserLocale,
   readClientBuildInfoObject,
   readPwaLastOpenedDoc,
+  readPwaLastOpenedDocRecordForIdbPrefetch,
   readPwaLastOpenedDocRecordForPrefetch,
   readRuntimeDiagnosticsObject,
   readServiceWorkerStatusObject,
@@ -98,6 +102,7 @@ import {
   resetRuntimeDiagnosticsForTest,
   resetSharedDbStateForTest,
   resetVerticalWheelListenerForTest,
+  resolveBootIdbPrefetchTarget,
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
@@ -110,6 +115,7 @@ import {
   setWasmMemory,
   shouldSuppressTouchModalTextFocus,
   splitCachedDocumentRecord,
+  startBootIdbPrefetch,
   startBootPrefetch,
   syncEffectiveDensityAttribute,
   syncVerticalWheelListener,
@@ -5248,12 +5254,12 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
         assert.equal(alicePrefs.data.cachedTemplates, undefined);
         assert.equal(alicePrefs.data.recentDocIds, undefined);
 
-        // Single-transaction document bootstrap includes cachedTemplates & recentDocIds
+        // M83 Phase 2: slim single-transaction document bootstrap defers cachedTemplates & recentDocIds
         const bootAlice = JSON.parse(await bridge.loadDocumentLocalBootstrap("user-alice", "doc-1"));
         assert.equal(bootAlice.ok, true);
-        assert.equal(bootAlice.data.cachedTemplates.length, 1);
-        assert.equal(bootAlice.data.cachedTemplates[0].id, "tpl-a1");
-        assert.deepEqual(bootAlice.data.recentDocIds, ["doc-1", "doc-2"]);
+        assert.equal(bootAlice.data.deferredMeta, true);
+        assert.deepEqual(bootAlice.data.cachedTemplates, []);
+        assert.deepEqual(bootAlice.data.recentDocIds, []);
 
         // Updating recentDocIds writes ONLY user_local_state (never user_ext_prefs)
         assert.equal(
@@ -5436,6 +5442,8 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       recordBootMark("editorBridgeEnd", 260.4);
       recordBootMark("wasiInitStart", 423.0);
       recordBootMark("wasiInitEnd", 450.7);
+      recordBootMark("bootIdbPrefetchStart", 102.0);
+      recordBootMark("bootIdbPrefetchEnd", 114.5);
       recordBootMark("hsStart", 455.2);
       // First editor ready is write-once so subsequent document switches don't overwrite boot metric
       recordFirstEditorReady(980.44);
@@ -5469,6 +5477,7 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
         wasmInstantiateMs: 322.8,
         editorBridgeLoadMs: 159.4,
         wasiInitMs: 27.7,
+        bootIdbPrefetchMs: 12.5,
         hsStartAtMs: 455.2,
         firstEditorReadyMs: 980.4,
         wasmDirectResponse: true,
@@ -5801,6 +5810,501 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       draftBridge.dispose();
       resetSharedDbStateForTest();
       globalThis.indexedDB = prevIndexedDb;
+    }
+  });
+
+  it("M83 Phase 2: resolves parallel IDB preread targets for deep links and PWA standalone restores including offline local-* docs", () => {
+    // Explicit /documents/<id> works with or without standalone and allows local-* offline docs
+    assert.deepEqual(
+      resolveBootIdbPrefetchTarget({ locationPathname: "/documents/doc-42", standalone: false }),
+      { skipReason: null, appBase: "", docId: "doc-42", expectedOwnerId: null, fromPwaRestore: false }
+    );
+    assert.deepEqual(
+      resolveBootIdbPrefetchTarget({ locationPathname: "/editor/documents/local-9", derivedAppBase: "/editor", standalone: false }),
+      { skipReason: null, appBase: "/editor", docId: "local-9", expectedOwnerId: null, fromPwaRestore: false }
+    );
+    // PWA standalone root restores both server and local-* docs with expectedOwnerId
+    assert.deepEqual(
+      resolveBootIdbPrefetchTarget({
+        locationPathname: "/",
+        standalone: true,
+        pwaLastDocRecord: { ownerId: "user-alice", docId: "local-7" },
+      }),
+      { skipReason: null, appBase: "", docId: "local-7", expectedOwnerId: "user-alice", fromPwaRestore: true }
+    );
+    // Non-standalone root and /shared/* are strictly skipped
+    assert.equal(
+      resolveBootIdbPrefetchTarget({
+        locationPathname: "/",
+        standalone: false,
+        pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-1" },
+      }).skipReason,
+      "no-target-doc"
+    );
+    assert.equal(
+      resolveBootIdbPrefetchTarget({ locationPathname: "/shared/tok-abc", derivedAppBase: "/", standalone: true }).skipReason,
+      "public-share"
+    );
+    assert.equal(
+      resolveBootIdbPrefetchTarget({
+        locationPathname: "/shared/0123456789abcdef0123456789abcdef",
+        standalone: true,
+      }).skipReason,
+      "public-share"
+    );
+    assert.equal(
+      resolveBootIdbPrefetchTarget({ locationPathname: "/documents/bad.id", derivedAppBase: "/", standalone: false }).skipReason,
+      "invalid-document-path"
+    );
+
+    // readPwaLastOpenedDocRecordForIdbPrefetch allows local-* only when standalone === true
+    const map = new Map();
+    const fakeStorage = {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+    const key = pwaLastDocStorageKey("/editor");
+    map.set(key, JSON.stringify({ ownerId: "user-alice", docId: "local-12", updatedAt: 1000 }));
+    assert.deepEqual(
+      readPwaLastOpenedDocRecordForIdbPrefetch("/editor", { standalone: true, storage: fakeStorage }),
+      { ownerId: "user-alice", docId: "local-12" }
+    );
+    assert.equal(
+      readPwaLastOpenedDocRecordForIdbPrefetch("/editor", { standalone: false, storage: fakeStorage }),
+      null
+    );
+  });
+
+  it("M83 Phase 2: runs single-Tx Wasm-parallel IDB preread with BOOT1 raw-body envelope, one-shot consumption, owner guard, and write invalidation", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+    const draftBridge = new TamaTsuzuraDraftStorageBridge();
+    const offlineBridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+    try {
+      const cachedBody = '日本語タイトル\n"quoted" \\ slash 🎉✨\nline 3';
+      const draftBody = "下書き編集 🎉\n2行目";
+      const pendingBody = "未同期本文\n最終行";
+
+      // Seed auth_profile and target document stores for user-alice
+      const nowFixedMs = Date.parse("2026-12-21T01:00:00Z");
+      await offlineBridge.putAuthProfile(
+        JSON.stringify({
+          user: { id: "user-alice", username: "alice", display_name: "Alice" },
+          cachedAt: "2026-12-21T00:00:00Z",
+          sessionExpiresAt: "2026-12-28T00:00:00Z",
+        })
+      );
+      await offlineBridge.putCachedDocument(
+        JSON.stringify({
+          docId: "doc-p2",
+          ownerId: "user-alice",
+          document: {
+            id: "doc-p2",
+            title: "並列先読テスト",
+            format: "markdown",
+            tags: ["pwa"],
+            revision: 3,
+            is_pinned: false,
+            created_at: "2026-12-20T00:00:00Z",
+            updated_at: "2026-12-21T00:00:00Z",
+          },
+          cachedAt: "2026-12-21T00:01:00Z",
+        }),
+        cachedBody
+      );
+      await offlineBridge.putPendingSave(
+        JSON.stringify({
+          docId: "doc-p2",
+          ownerId: "user-alice",
+          title: "並列先読テスト",
+          format: "markdown",
+          folder: null,
+          tags: ["pwa"],
+          baseRevision: 3,
+          baseUpdatedAt: "2026-12-21T00:00:00Z",
+          baseMetadata: null,
+          isLocalCreate: false,
+          queuedAt: "2026-12-21T00:02:00Z",
+        }),
+        pendingBody
+      );
+      // Seed malformed cursor/viewMode updatedAt directly in IDB to verify shared normalization
+      {
+        const db = await openTamatsuzuraDb();
+        await new Promise((resolve, reject) => {
+          const tx = db.transaction([CURSOR_POSITIONS_STORE, DOC_VIEW_MODES_STORE], "readwrite");
+          tx.objectStore(CURSOR_POSITIONS_STORE).put({
+            ownerId: "user-alice",
+            docId: "doc-p2",
+            cursorOffset: 12.6,
+            scrollTop: 999999999,
+            updatedAt: "not-a-timestamp",
+          });
+          tx.objectStore(DOC_VIEW_MODES_STORE).put({
+            ownerId: "user-alice",
+            docId: "doc-p2",
+            viewMode: "preview",
+            updatedAt: "",
+          });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+      draftBridge.scheduleSaveWithBody(
+        JSON.stringify({
+          docId: "doc-p2",
+          ownerId: "user-alice",
+          titleInput: "並列先読テスト",
+          format: "markdown",
+          folderInput: "",
+          tagsInput: "pwa",
+          baseUpdatedAt: "2026-12-21T00:00:00Z",
+          savedAt: "2026-12-21T00:03:00Z",
+        }),
+        draftBody,
+        0
+      );
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Verify BOOT1 UTF-8 byte framing directly, including lone-surrogate boundary normalization
+      const directEnv = encodeDocumentLocalBootstrapEnvelope({
+        cachedDocument: {
+          ownerId: "user-alice",
+          docId: "doc-p2",
+          cachedAt: "2026-12-21T00:01:00Z",
+          document: { id: "doc-p2", title: "T", body: cachedBody, format: "markdown" },
+        },
+        storedDraft: { docId: "doc-p2", ownerId: "user-alice", body: draftBody },
+        pendingSave: { docId: "doc-p2", ownerId: "user-alice", body: pendingBody },
+      });
+      assert.ok(directEnv.startsWith("BOOT1\n"));
+      const [header, lengthsLine, metaLine, ...bodyRest] = directEnv.split("\n");
+      assert.equal(header, "BOOT1");
+      const [cLen, dLen, pLen] = lengthsLine.split(" ").map(Number);
+      assert.equal(cLen, Buffer.byteLength(cachedBody, "utf8"));
+      assert.equal(dLen, Buffer.byteLength(draftBody, "utf8"));
+      assert.equal(pLen, Buffer.byteLength(pendingBody, "utf8"));
+      const parsedMeta = JSON.parse(metaLine);
+      assert.equal(parsedMeta.deferredMeta, true);
+      assert.equal("body" in parsedMeta.cachedDocument.document, false);
+      assert.equal("body" in parsedMeta.storedDraft, false);
+      assert.equal("body" in parsedMeta.pendingSave, false);
+      assert.equal(bodyRest.join("\n"), `${cachedBody}${draftBody}${pendingBody}`);
+
+      const loneEnv = encodeDocumentLocalBootstrapEnvelope({
+        cachedDocument: {
+          ownerId: "user-alice",
+          docId: "doc-p2",
+          cachedAt: "2026-12-21T00:01:00Z",
+          document: { id: "doc-p2", title: "T", body: "abc\ud800", format: "markdown" },
+        },
+        storedDraft: { docId: "doc-p2", ownerId: "user-alice", body: "\udc00def" },
+        pendingSave: null,
+      });
+      const [, loneLens, , ...loneBodyLines] = loneEnv.split("\n");
+      const [lc, ld, lp] = loneLens.split(" ").map(Number);
+      const loneConcat = loneBodyLines.join("\n");
+      assert.equal(lc + ld + lp, Buffer.byteLength(loneConcat, "utf8"));
+      assert.equal(loneConcat, "abc\ufffd\ufffddef");
+
+      // Single-Tx parallel IDB preread + one-shot consumption + auto-detachment via offlineBridge
+      let txCount = 0;
+      const origOpen = openTamatsuzuraDb;
+      const countingOpenDb = async () => {
+        const db = await origOpen();
+        const origTx = db.transaction.bind(db);
+        return {
+          objectStoreNames: db.objectStoreNames,
+          transaction(stores, mode) {
+            txCount += 1;
+            return origTx(stores, mode);
+          },
+        };
+      };
+
+      const startRes = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        standalone: false,
+        openDbImpl: countingOpenDb,
+        nowImpl: () => nowFixedMs,
+      });
+      assert.equal(startRes.started, true);
+      const controller = startRes.controller;
+      assert.equal(typeof controller.whenSettled, "function");
+
+      // 1st loadAuthProfile consumes prefetched auth_profile (one-shot)
+      const authJson = await offlineBridge.loadAuthProfile();
+      const authRes = JSON.parse(authJson);
+      assert.equal(authRes.ok, true);
+      assert.equal(authRes.data.user.id, "user-alice");
+      assert.equal(txCount, 1, "auth_profile + 8 document stores must be read in a single readonly transaction");
+      // 2nd consumeAuthProfile returns null (strictly one-shot)
+      assert.equal(await controller.consumeAuthProfile(), null);
+
+      // loadDocumentLocalBootstrapEnvelope consumes prefetched BOOT1 envelope (one-shot) and releases bridge ref
+      const bootEnv = await offlineBridge.loadDocumentLocalBootstrapEnvelope("user-alice", "doc-p2");
+      assert.ok(bootEnv.startsWith("BOOT1\n"));
+      const nl1 = bootEnv.indexOf("\n");
+      const nl2 = bootEnv.indexOf("\n", nl1 + 1);
+      const nl3 = bootEnv.indexOf("\n", nl2 + 1);
+      const bootMetaObj = JSON.parse(bootEnv.slice(nl2 + 1, nl3));
+      assert.equal(bootMetaObj.cursorPosition.cursorOffset, 13);
+      assert.equal(bootMetaObj.cursorPosition.scrollTop, 100000000);
+      assert.equal(Number.isFinite(Date.parse(bootMetaObj.cursorPosition.updatedAt)), true);
+      assert.equal(Number.isFinite(Date.parse(bootMetaObj.docViewMode.updatedAt)), true);
+      assert.equal(bootEnv.slice(nl3 + 1), `${cachedBody}${draftBody}${pendingBody}`);
+      assert.equal(getBridge("bootIdbPrefetch"), null, "controller must detach itself after both slots are consumed");
+      assert.equal(await controller.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+
+      // Mismatched docId lookup immediately discards & detaches controller
+      const mismatchDocStart = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        nowImpl: () => nowFixedMs,
+      });
+      await mismatchDocStart.controller.whenSettled();
+      assert.equal(await mismatchDocStart.controller.consumeBootstrapEnvelope("user-alice", "doc-other"), null);
+      assert.equal(getBridge("bootIdbPrefetch"), null);
+
+      // Same-user putAuthProfile invalidates auth slot while preserving bootstrapData; cross-user discards all
+      const sameUserStart = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        nowImpl: () => nowFixedMs,
+      });
+      await sameUserStart.controller.whenSettled();
+      await offlineBridge.putAuthProfile(
+        JSON.stringify({
+          user: { id: "user-alice", username: "alice", display_name: "Alice" },
+          cachedAt: "2026-12-21T01:00:00Z",
+          sessionExpiresAt: "2026-12-28T01:00:00Z",
+        })
+      );
+      assert.equal(await sameUserStart.controller.consumeAuthProfile(), null);
+      const preservedEnv = await offlineBridge.loadDocumentLocalBootstrapEnvelope("user-alice", "doc-p2");
+      assert.ok(preservedEnv.startsWith("BOOT1\n"));
+      assert.equal(getBridge("bootIdbPrefetch"), null);
+
+      const crossUserStart = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        nowImpl: () => nowFixedMs,
+      });
+      await crossUserStart.controller.whenSettled();
+      await offlineBridge.putAuthProfile(
+        JSON.stringify({
+          user: { id: "user-bob", username: "bob", display_name: "Bob" },
+          cachedAt: "2026-12-21T01:00:00Z",
+          sessionExpiresAt: "2026-12-28T01:00:00Z",
+        })
+      );
+      assert.equal(getBridge("bootIdbPrefetch"), null);
+      assert.equal(await crossUserStart.controller.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+
+      // Concurrent race: consumeAuthProfile() in-flight + same-user putAuthProfile() before IDB settles
+      // must fall back to direct IDB loadAuthProfile() (not ffiOk(null)) while preserving bootstrapData
+      let releaseGatedOpen = null;
+      const gatedOpenPromise = new Promise((resolve) => {
+        releaseGatedOpen = resolve;
+      });
+      const raceStart = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        openDbImpl: async () => {
+          await gatedOpenPromise;
+          return origOpen();
+        },
+        nowImpl: () => nowFixedMs,
+      });
+      assert.equal(raceStart.started, true);
+      const inFlightAuthLoad = offlineBridge.loadAuthProfile();
+      await offlineBridge.putAuthProfile(
+        JSON.stringify({
+          user: { id: "user-alice", username: "alice", display_name: "Alice Refreshed" },
+          cachedAt: "2026-12-21T01:00:00Z",
+          sessionExpiresAt: "2026-12-28T01:00:00Z",
+        })
+      );
+      releaseGatedOpen();
+      const raceAuthParsed = JSON.parse(await inFlightAuthLoad);
+      assert.equal(raceAuthParsed.ok, true);
+      assert.equal(raceAuthParsed.data.user.display_name, "Alice Refreshed");
+      const raceBootEnv = await offlineBridge.loadDocumentLocalBootstrapEnvelope("user-alice", "doc-p2");
+      assert.ok(raceBootEnv.startsWith("BOOT1\n"));
+      assert.equal(getBridge("bootIdbPrefetch"), null);
+
+      // Restore user-alice auth profile for remaining checks
+      await offlineBridge.putAuthProfile(
+        JSON.stringify({
+          user: { id: "user-alice", username: "alice", display_name: "Alice" },
+          cachedAt: "2026-12-21T00:00:00Z",
+          sessionExpiresAt: "2026-12-28T00:00:00Z",
+        })
+      );
+
+      // Expired CachedAuthProfile (past sessionExpiresAt or >7d cachedAt): delivers authProfile to Haskell, skips 8-store doc preread, and detaches after auth consumption
+      const expiredStart = startBootIdbPrefetch({
+        locationPathname: "/documents/doc-p2",
+        derivedAppBase: "/",
+        nowImpl: () => Date.parse("2026-12-29T00:00:00Z"),
+      });
+      await expiredStart.controller.whenSettled();
+      const expiredAuthRaw = await expiredStart.controller.consumeAuthProfile();
+      assert.equal(JSON.parse(expiredAuthRaw).data.user.id, "user-alice");
+      assert.equal(getBridge("bootIdbPrefetch"), null, "controller with bootstrapData=null must detach once auth is consumed");
+      assert.equal(await expiredStart.controller.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+
+      // Owner mismatch between expectedOwnerId and cached auth_profile fails closed without pre-reading doc
+      const mismatchCtrl = createBootIdbPrefetchController(
+        { docId: "doc-p2", expectedOwnerId: "user-bob", fromPwaRestore: true },
+        { nowImpl: () => nowFixedMs }
+      );
+      await mismatchCtrl.whenSettled();
+      assert.equal(await mismatchCtrl.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+      assert.equal(await mismatchCtrl.consumeBootstrapEnvelope("user-bob", "doc-p2"), null);
+
+      // Post-settlement TTL expiration prevents stale consumption
+      let fakeNow = nowFixedMs;
+      const ttlCtrl = createBootIdbPrefetchController(
+        { docId: "doc-p2", expectedOwnerId: "user-alice", fromPwaRestore: true },
+        { nowImpl: () => fakeNow, ttlMs: 5000 }
+      );
+      await ttlCtrl.whenSettled();
+      fakeNow = nowFixedMs + 6000;
+      assert.equal(await ttlCtrl.consumeAuthProfile(), null);
+      assert.equal(await ttlCtrl.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+
+      // Post-settlement local write mutations invalidate active bootIdbPrefetch across all boot-critical stores
+      const writeMutators = [
+        async () => offlineBridge.deletePendingSave("user-alice", "doc-p2"),
+        async () => draftBridge.deleteDraft("user-alice", "doc-p2"),
+        async () =>
+          draftBridge.scheduleSaveMeta(
+            JSON.stringify({
+              docId: "doc-p2",
+              ownerId: "user-alice",
+              titleInput: "Meta Edit",
+              format: "markdown",
+              folderInput: "",
+              tagsInput: "",
+              baseUpdatedAt: "2026-12-21T00:00:00Z",
+              savedAt: "2026-12-21T01:05:00Z",
+            }),
+            500
+          ),
+        async () =>
+          offlineBridge.putCursorPosition(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-p2",
+              cursorOffset: 5,
+              scrollTop: 10,
+              updatedAt: "2026-12-21T01:05:00Z",
+            })
+          ),
+        async () =>
+          offlineBridge.putDocViewMode(
+            JSON.stringify({
+              ownerId: "user-alice",
+              docId: "doc-p2",
+              viewMode: "edit",
+              updatedAt: "2026-12-21T01:05:00Z",
+            })
+          ),
+      ];
+      for (const mutate of writeMutators) {
+        const started = startBootIdbPrefetch({
+          locationPathname: "/documents/doc-p2",
+          derivedAppBase: "/",
+          nowImpl: () => nowFixedMs,
+        });
+        await started.controller.whenSettled();
+        await mutate();
+        assert.equal(getBridge("bootIdbPrefetch"), null);
+        assert.equal(await started.controller.consumeBootstrapEnvelope("user-alice", "doc-p2"), null);
+      }
+
+      // startBootIdbPrefetch skips cleanly when no target doc is present
+      const skipRes = startBootIdbPrefetch({ locationPathname: "/", standalone: false });
+      assert.equal(skipRes.started, false);
+      assert.equal(skipRes.skipReason, "no-target-doc");
+      discardBootIdbPrefetch();
+    } finally {
+      discardBootIdbPrefetch();
+      offlineBridge.dispose();
+      draftBridge.dispose();
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+    }
+  });
+
+  it("M83 Phase 2: readBootDeviceSnapshotJson returns all 12 synchronous boot fields in a single FFI call", () => {
+    const prevStorage = globalThis.localStorage;
+    const prevWin = globalThis.window;
+    const prevDoc = globalThis.document;
+    const prevNav = globalThis.navigator;
+    const map = new Map();
+    globalThis.localStorage = {
+      getItem: (k) => (map.has(k) ? map.get(k) : null),
+      setItem: (k, v) => map.set(k, String(v)),
+      removeItem: (k) => map.delete(k),
+    };
+    globalThis.document = {
+      wasDiscarded: true,
+      documentElement: { dataset: {}, lang: "", style: { setProperty() {} } },
+      querySelector: () => null,
+    };
+    globalThis.window = {
+      location: { pathname: "/editor/documents/doc-snap-1" },
+      matchMedia: (q) => ({
+        matches: q.includes("899px") || q.includes("600px") || q.includes("coarse") || q.includes("standalone"),
+        addEventListener() {},
+        removeEventListener() {},
+      }),
+    };
+    const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        onLine: false,
+        platform: "MacIntel",
+        language: "en-US",
+        languages: ["en-US", "ja-JP"],
+      },
+    });
+    try {
+      const bridge = new TamaTsuzuraOfflineStoreBridge();
+      bridge.saveGuestDisplaySettings(JSON.stringify({ synced: { theme: "sepia" }, device: {} }));
+      bridge.saveDisplaySettings(JSON.stringify({ synced: { theme: "dark", locale: "en" }, device: { sidebarCollapsed: true } }));
+
+      const snap = JSON.parse(bridge.readBootDeviceSnapshotJson());
+      assert.equal(typeof snap.tzOffsetMinutes, "number");
+      assert.equal(snap.displaySettings.synced.theme, "dark");
+      assert.equal(snap.displaySettings.device.sidebarCollapsed, true);
+      assert.equal(snap.guestDisplaySettings.synced.theme, "sepia");
+      assert.equal(snap.isViewportNarrow, true);
+      assert.equal(snap.isViewportCompact, true);
+      assert.equal(snap.isCoarsePointer, true);
+      assert.equal(snap.isMacPlatform, true);
+      assert.equal(snap.browserLocale, "en");
+      assert.equal(snap.isPwaStandalone, true);
+      assert.equal(snap.wasPageDiscarded, true);
+      assert.equal(snap.isBrowserOnline, false);
+      assert.equal(snap.initialPathname, "/editor/documents/doc-snap-1");
+      bridge.dispose();
+    } finally {
+      globalThis.localStorage = prevStorage;
+      globalThis.window = prevWin;
+      globalThis.document = prevDoc;
+      if (prevNavDesc) {
+        Object.defineProperty(globalThis, "navigator", prevNavDesc);
+      } else {
+        delete globalThis.navigator;
+      }
     }
   });
 });

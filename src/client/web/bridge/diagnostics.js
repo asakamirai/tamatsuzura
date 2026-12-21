@@ -227,6 +227,7 @@ async function readRuntimeDiagnosticsObject(env = {}) {
       wasmInstantiateMs: computeDeltaMs(marks, "wasmInstStart", "wasmInstEnd"),
       editorBridgeLoadMs: computeDeltaMs(marks, "editorBridgeStart", "editorBridgeEnd"),
       wasiInitMs: computeDeltaMs(marks, "wasiInitStart", "wasiInitEnd"),
+      bootIdbPrefetchMs: computeDeltaMs(marks, "bootIdbPrefetchStart", "bootIdbPrefetchEnd"),
       hsStartAtMs: roundMetricMs(marks.hsStart),
       firstEditorReadyMs: roundMetricMs(marks.firstEditorReady),
       wasmDirectResponse:

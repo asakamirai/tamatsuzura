@@ -25,7 +25,8 @@ module TamaTsuzura.Client.OfflineSync.Store
 import qualified Data.Map.Strict                             as Map
 import           Data.Text                                   (Text)
 import           TamaTsuzura.Client.OfflineSync.BrowserEnv
-    ( BrowserEnvPort(..)
+    ( BootDeviceSnapshot
+    , BrowserEnvPort(..)
 #ifdef WASM
     , browserBrowserEnvPort
 #endif
@@ -76,7 +77,7 @@ import           TamaTsuzura.Client.OfflineSync.SyncModel
     , decodeCachedDocumentListJson
     , decodeCachedDocumentSummaryListJson
     , decodeDocumentIdListJson
-    , decodeDocumentLocalBootstrapJson
+    , decodeDocumentLocalBootstrapEnvelope
     , decodeLocalCacheUsageJson
     , decodeLocalProtectedDataSummaryJson
     , decodeOfflineBodySearchJson
@@ -248,6 +249,8 @@ data OfflineStore = OfflineStore
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動中か判定する (M73 Phase 2)
     , wasPageDiscarded                 :: !(IO Bool)
       -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
+    , readBootDeviceSnapshot           :: !(IO (Maybe BootDeviceSnapshot))
+      -- ^ 起動時の同期端末情報 12 項目を 1 回の JSFFI 呼び出しで一括取得する ('Nothing' のテストモック時は個別ポートから合成する; M83 P-BOOT-03)
     , loadPwaLastOpenedDoc             :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc             :: !(Text -> UserId -> DocumentId -> IO ())
@@ -271,6 +274,7 @@ offlineStoreBrowserEnv store = BrowserEnvPort
     , readBrowserLocale        = store.readBrowserLocale
     , isPwaStandalone          = store.isPwaStandalone
     , wasPageDiscarded         = store.wasPageDiscarded
+    , readBootDeviceSnapshot   = store.readBootDeviceSnapshot
     , loadPwaLastOpenedDoc     = store.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc     = store.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc    = store.clearPwaLastOpenedDoc
@@ -354,6 +358,7 @@ noopOfflineStore = OfflineStore
     , checkLocalProtectedData          = Nothing
     , isPwaStandalone                  = noopBrowserEnvPort.isPwaStandalone
     , wasPageDiscarded                 = noopBrowserEnvPort.wasPageDiscarded
+    , readBootDeviceSnapshot           = noopBrowserEnvPort.readBootDeviceSnapshot
     , loadPwaLastOpenedDoc             = noopBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = noopBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = noopBrowserEnvPort.clearPwaLastOpenedDoc
@@ -534,7 +539,7 @@ foreign import javascript safe
     jsReadLocalCacheUsage :: JSVal -> IO JSVal
 
 foreign import javascript safe
-    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadDocumentLocalBootstrap === 'function') { return await o.loadDocumentLocalBootstrap($1, $2); } return JSON.stringify({ ok: false, code: 'bridge_unavailable', message: 'Offline store bridge is unavailable' }); })()"
+    "(async () => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.loadDocumentLocalBootstrapEnvelope === 'function') { return await o.loadDocumentLocalBootstrapEnvelope($1, $2); } if (o && typeof o.loadDocumentLocalBootstrap === 'function') { return await o.loadDocumentLocalBootstrap($1, $2); } return 'ERR\\nOffline store bridge is unavailable'; })()"
     jsLoadDocumentLocalBootstrap :: JSVal -> JSVal -> IO JSVal
 
 foreign import javascript safe
@@ -604,6 +609,7 @@ browserOfflineStore = OfflineStore
     , checkLocalProtectedData          = Just checkLocalProtectedDataBrowser
     , isPwaStandalone                  = browserBrowserEnvPort.isPwaStandalone
     , wasPageDiscarded                 = browserBrowserEnvPort.wasPageDiscarded
+    , readBootDeviceSnapshot           = browserBrowserEnvPort.readBootDeviceSnapshot
     , loadPwaLastOpenedDoc             = browserBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = browserBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = browserBrowserEnvPort.clearPwaLastOpenedDoc
@@ -942,7 +948,7 @@ browserOfflineStore = OfflineStore
         mRawTxt  <- fromJSVal rawVal :: IO (Maybe Text)
         pure $ case mRawTxt of
             Nothing     -> Left "JSFFI loadDocumentLocalBootstrap returned a non-string value"
-            Just rawTxt -> decodeDocumentLocalBootstrapJson rawTxt
+            Just rawTxt -> decodeDocumentLocalBootstrapEnvelope rawTxt
 
     checkLocalProtectedDataBrowser :: UserId -> IO (Either Text LocalProtectedDataSummary)
     checkLocalProtectedDataBrowser uid = do

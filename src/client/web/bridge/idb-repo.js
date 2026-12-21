@@ -1,6 +1,7 @@
 // IndexedDB repository operations (v9 schema) returning unified FFI JSON envelopes:
 //   { ok: true, data } / { ok: false, code, message }
 
+import { encodeDocumentLocalBootstrapEnvelope } from "./boot-idb-prefetch.js";
 import {
   AUTH_PROFILE_KEY,
   AUTH_PROFILE_STORE,
@@ -21,66 +22,19 @@ import {
   isNonEmptyString,
 } from "./constants.js";
 import {
+  clampNonNegativeCursorInt,
   compositeDocKey,
   estimateCachedDocBytes,
   getResolvedDb,
   invalidateSharedDb,
+  normalizeCursorRecord,
+  normalizeDocViewModeRecord,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   reconstructCachedDocument,
   splitCachedDocumentRecord,
   toCachedDocSummary,
 } from "./db.js";
-
-function clampNonNegativeCursorInt(val) {
-  const num = Number(val);
-  if (!Number.isFinite(num) || num <= 0) {
-    return 0;
-  }
-  return Math.min(100000000, Math.round(num));
-}
-
-function normalizeCursorRecord(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return null;
-  }
-  if (!isNonEmptyString(raw.ownerId) || !isNonEmptyString(raw.docId)) {
-    return null;
-  }
-  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
-  const updatedAt = Number.isFinite(parsedMs)
-    ? new Date(parsedMs).toISOString()
-    : new Date().toISOString();
-  return {
-    ownerId: raw.ownerId,
-    docId: raw.docId,
-    cursorOffset: clampNonNegativeCursorInt(raw.cursorOffset),
-    scrollTop: clampNonNegativeCursorInt(raw.scrollTop),
-    updatedAt,
-  };
-}
-
-function normalizeDocViewModeRecord(raw) {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return null;
-  }
-  if (!isNonEmptyString(raw.ownerId) || !isNonEmptyString(raw.docId)) {
-    return null;
-  }
-  if (raw.viewMode !== "edit" && raw.viewMode !== "split" && raw.viewMode !== "preview") {
-    return null;
-  }
-  const parsedMs = typeof raw.updatedAt === "string" ? Date.parse(raw.updatedAt) : NaN;
-  const updatedAt = Number.isFinite(parsedMs)
-    ? new Date(parsedMs).toISOString()
-    : new Date().toISOString();
-  return {
-    ownerId: raw.ownerId,
-    docId: raw.docId,
-    viewMode: raw.viewMode,
-    updatedAt,
-  };
-}
 
 function runStoreWriteTxSyncFirst(storeName, errorLabel, txBuilder) {
   const startOnDb = (db) => {
@@ -965,7 +919,7 @@ async function listDocViewModes(ownerId) {
   }
 }
 
-async function loadDocumentLocalBootstrap(ownerId, docId) {
+async function readDocumentLocalBootstrapData(ownerId, docId) {
   const emptyData = {
     cachedDocument: null,
     storedDraft: null,
@@ -976,140 +930,144 @@ async function loadDocumentLocalBootstrap(ownerId, docId) {
     userExtPrefs: null,
     cachedTemplates: [],
     recentDocIds: [],
+    deferredMeta: true,
   };
   if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
-    return ffiOk(emptyData);
+    return emptyData;
   }
-  try {
-    const db = await openTamatsuzuraDb();
-    const wantedStores = [
-      CACHED_DOCS_STORE,
-      CACHED_DOC_BODIES_STORE,
-      DRAFTS_STORE,
-      PENDING_SAVES_STORE,
-      SYNC_CONFLICTS_STORE,
-      CURSOR_POSITIONS_STORE,
-      DOC_VIEW_MODES_STORE,
-      USER_EXT_PREFS_STORE,
-      CACHED_TEMPLATES_STORE,
-      USER_LOCAL_STATE_STORE,
-    ];
-    const availableStores = wantedStores.filter(
-      (name) => db.objectStoreNames && db.objectStoreNames.contains(name)
-    );
-    if (availableStores.length === 0) {
-      return ffiOk(emptyData);
-    }
-    const hasStore = (name) => availableStores.includes(name);
-    const data = await new Promise((resolve, reject) => {
-      const tx = db.transaction(availableStores, "readonly");
-      const compositeKey = [ownerId, docId];
-      let rawMeta = null;
-      let rawBody = null;
-      let storedDraft = null;
-      let pendingSave = null;
-      let syncConflict = null;
-      let cursorPosition = null;
-      let docViewMode = null;
-      let userExtPrefs = null;
-      let cachedTemplates = [];
-      let recentDocIds = [];
+  const db = await openTamatsuzuraDb();
+  // Defer cached_templates and user_local_state (recentDocIds) off the boot critical path
+  // so only the 8 stores required to render and edit the target document are opened (M83 P-BOOT-03).
+  const wantedStores = [
+    CACHED_DOCS_STORE,
+    CACHED_DOC_BODIES_STORE,
+    DRAFTS_STORE,
+    PENDING_SAVES_STORE,
+    SYNC_CONFLICTS_STORE,
+    CURSOR_POSITIONS_STORE,
+    DOC_VIEW_MODES_STORE,
+    USER_EXT_PREFS_STORE,
+  ];
+  const availableStores = wantedStores.filter(
+    (name) => db.objectStoreNames && db.objectStoreNames.contains(name)
+  );
+  if (availableStores.length === 0) {
+    return emptyData;
+  }
+  const hasStore = (name) => availableStores.includes(name);
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(availableStores, "readonly");
+    const compositeKey = [ownerId, docId];
+    let rawMeta = null;
+    let rawBody = null;
+    let storedDraft = null;
+    let pendingSave = null;
+    let syncConflict = null;
+    let cursorPosition = null;
+    let docViewMode = null;
+    let userExtPrefs = null;
 
-      const issueGet = (storeName, key, onVal) => {
-        if (!hasStore(storeName)) {
-          return;
-        }
-        const req = tx.objectStore(storeName).get(key);
-        req.onsuccess = () => onVal(req.result || null);
-        req.onerror = () =>
-          reject(req.error || new Error(`IndexedDB point read failed (${storeName})`));
-      };
+    const issueGet = (storeName, key, onVal) => {
+      if (!hasStore(storeName)) {
+        return;
+      }
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => onVal(req.result || null);
+      req.onerror = () =>
+        reject(req.error || new Error(`IndexedDB point read failed (${storeName})`));
+    };
 
-      issueGet(CACHED_DOCS_STORE, compositeKey, (val) => {
-        const matchesDoc =
-          val && (val.docId === docId || (val.document && val.document.id === docId));
-        if (matchesDoc && val.ownerId === ownerId) {
-          rawMeta = val;
-        }
-      });
-      issueGet(CACHED_DOC_BODIES_STORE, compositeKey, (val) => {
-        if (val && val.ownerId === ownerId && val.docId === docId) {
-          rawBody = val;
-        }
-      });
-      issueGet(DRAFTS_STORE, compositeKey, (val) => {
-        if (val && val.ownerId === ownerId && val.docId === docId) {
-          storedDraft = val;
-        }
-      });
-      issueGet(PENDING_SAVES_STORE, compositeKey, (val) => {
-        if (val && val.ownerId === ownerId && val.docId === docId) {
-          pendingSave = val;
-        }
-      });
-      issueGet(SYNC_CONFLICTS_STORE, compositeKey, (val) => {
-        if (val && val.ownerId === ownerId && val.docId === docId) {
-          syncConflict = val;
-        }
-      });
-      issueGet(CURSOR_POSITIONS_STORE, compositeKey, (val) => {
-        const norm = normalizeCursorRecord(val);
-        if (norm && norm.ownerId === ownerId && norm.docId === docId) {
-          cursorPosition = norm;
-        }
-      });
-      issueGet(DOC_VIEW_MODES_STORE, compositeKey, (val) => {
-        const norm = normalizeDocViewModeRecord(val);
-        if (norm && norm.ownerId === ownerId && norm.docId === docId) {
-          docViewMode = norm;
-        }
-      });
-      issueGet(USER_EXT_PREFS_STORE, ownerId, (val) => {
-        if (val && val.ownerId === ownerId) {
-          userExtPrefs = val;
-        }
-      });
-      issueGet(CACHED_TEMPLATES_STORE, ownerId, (val) => {
-        if (val && val.ownerId === ownerId && Array.isArray(val.templates)) {
-          cachedTemplates = val.templates;
-        }
-      });
-      issueGet(USER_LOCAL_STATE_STORE, ownerId, (val) => {
-        if (val && val.ownerId === ownerId && Array.isArray(val.recentDocIds)) {
-          recentDocIds = val.recentDocIds;
-        }
-      });
-
-      tx.oncomplete = () => {
-        let cachedDocument = null;
-        if (rawMeta) {
-          if (rawMeta.document && typeof rawMeta.document === "object") {
-            cachedDocument = rawMeta;
-          } else {
-            cachedDocument = reconstructCachedDocument(rawMeta, rawBody);
-          }
-        }
-        resolve({
-          cachedDocument,
-          storedDraft,
-          pendingSave,
-          syncConflict,
-          cursorPosition,
-          docViewMode,
-          userExtPrefs,
-          cachedTemplates,
-          recentDocIds,
-        });
-      };
-      tx.onerror = () =>
-        reject(tx.error || new Error("IndexedDB read failed (document local bootstrap)"));
-      tx.onabort = () =>
-        reject(tx.error || new Error("IndexedDB read aborted (document local bootstrap)"));
+    issueGet(CACHED_DOCS_STORE, compositeKey, (val) => {
+      const matchesDoc =
+        val && (val.docId === docId || (val.document && val.document.id === docId));
+      if (matchesDoc && val.ownerId === ownerId) {
+        rawMeta = val;
+      }
     });
+    issueGet(CACHED_DOC_BODIES_STORE, compositeKey, (val) => {
+      if (val && val.ownerId === ownerId && val.docId === docId) {
+        rawBody = val;
+      }
+    });
+    issueGet(DRAFTS_STORE, compositeKey, (val) => {
+      if (val && val.ownerId === ownerId && val.docId === docId) {
+        storedDraft = val;
+      }
+    });
+    issueGet(PENDING_SAVES_STORE, compositeKey, (val) => {
+      if (val && val.ownerId === ownerId && val.docId === docId) {
+        pendingSave = val;
+      }
+    });
+    issueGet(SYNC_CONFLICTS_STORE, compositeKey, (val) => {
+      if (val && val.ownerId === ownerId && val.docId === docId) {
+        syncConflict = val;
+      }
+    });
+    issueGet(CURSOR_POSITIONS_STORE, compositeKey, (val) => {
+      const norm = normalizeCursorRecord(val);
+      if (norm && norm.ownerId === ownerId && norm.docId === docId) {
+        cursorPosition = norm;
+      }
+    });
+    issueGet(DOC_VIEW_MODES_STORE, compositeKey, (val) => {
+      const norm = normalizeDocViewModeRecord(val);
+      if (norm && norm.ownerId === ownerId && norm.docId === docId) {
+        docViewMode = norm;
+      }
+    });
+    issueGet(USER_EXT_PREFS_STORE, ownerId, (val) => {
+      if (val && val.ownerId === ownerId) {
+        userExtPrefs = val;
+      }
+    });
+
+    tx.oncomplete = () => {
+      let cachedDocument = null;
+      if (rawMeta) {
+        if (rawMeta.document && typeof rawMeta.document === "object") {
+          cachedDocument = rawMeta;
+        } else {
+          cachedDocument = reconstructCachedDocument(rawMeta, rawBody);
+        }
+      }
+      resolve({
+        cachedDocument,
+        storedDraft,
+        pendingSave,
+        syncConflict,
+        cursorPosition,
+        docViewMode,
+        userExtPrefs,
+        cachedTemplates: [],
+        recentDocIds: [],
+        deferredMeta: true,
+      });
+    };
+    tx.onerror = () =>
+      reject(tx.error || new Error("IndexedDB read failed (document local bootstrap)"));
+    tx.onabort = () =>
+      reject(tx.error || new Error("IndexedDB read aborted (document local bootstrap)"));
+  });
+}
+
+async function loadDocumentLocalBootstrap(ownerId, docId) {
+  try {
+    const data = await readDocumentLocalBootstrapData(ownerId, docId);
     return ffiOk(data);
   } catch (err) {
     const msg = err && err.message ? String(err.message) : String(err);
     return ffiError("idb_read_failed", msg);
+  }
+}
+
+async function loadDocumentLocalBootstrapEnvelope(ownerId, docId) {
+  try {
+    const data = await readDocumentLocalBootstrapData(ownerId, docId);
+    return encodeDocumentLocalBootstrapEnvelope(data);
+  } catch (err) {
+    const msg = err && err.message ? String(err.message) : String(err);
+    return `ERR\n${msg}`;
   }
 }
 
@@ -1209,6 +1167,7 @@ export {
   loadAuthProfile,
   loadCachedTemplates,
   loadDocumentLocalBootstrap,
+  loadDocumentLocalBootstrapEnvelope,
   loadUserExtPrefs,
   loadUserLocalState,
   normalizeCursorRecord,

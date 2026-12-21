@@ -58,7 +58,8 @@ import           TamaTsuzura.Client.Ids
     )
 import           TamaTsuzura.Client.Macro        (MacroSlotId(..))
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedAuthProfile(..)
+    ( BootDeviceSnapshot(..)
+    , CachedAuthProfile(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
     , DisplaySettings(..)
@@ -145,6 +146,8 @@ data SwrBootPayload = SwrBootPayload
 data LifecycleAction
     = Initialize
       -- ^ マウント時の初回ヘルスチェック・認証セッション確認 (@GET /api/auth/me@) トリガ
+    | BootDeviceSnapshotLoaded !BootDeviceSnapshot
+      -- ^ 起動時に同期取得した端末・表示設定・ビューポート・オンライン状態・初期パスの一括反映 (M83 P-BOOT-03)
     | InitialRouteLoaded !Text
       -- ^ 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
     | BrowserPopState !Text

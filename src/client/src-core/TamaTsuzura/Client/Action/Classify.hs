@@ -203,6 +203,7 @@ classifyBuiltinShortcut scId = docTimestampEffects
 classifyLifecycle :: LifecycleAction -> ActionEffects
 classifyLifecycle act = case act of
     Initialize                                     -> workspaceMutationEffects
+    BootDeviceSnapshotLoaded{}                     -> workspaceMutationEffects
     InitialRouteLoaded{}                           -> workspaceMutationEffects { affectPreview = False }
     BrowserPopState{}                              -> workspaceMutationEffects { flushPendingBody = True, closeOverflowMenus = True }
     ClientPreferencesLoaded{}                      -> workspaceMutationEffects

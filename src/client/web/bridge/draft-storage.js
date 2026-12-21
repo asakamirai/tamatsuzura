@@ -1,5 +1,6 @@
 // Debounced local IndexedDB draft storage bridge with synchronous unload/pagehide flush.
 
+import { discardBootIdbPrefetch } from "./boot-idb-prefetch.js";
 import { ffiError, ffiOk } from "./constants.js";
 import {
   CACHED_DOCS_STORE,
@@ -179,6 +180,7 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   cancelAllPendingForOwner(ownerId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId)) {
       return;
     }
@@ -315,6 +317,7 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   scheduleSaveMeta(metaJson, debounceMs) {
+    discardBootIdbPrefetch();
     let meta;
     try {
       meta = JSON.parse(metaJson);
@@ -447,6 +450,7 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   scheduleSaveInternal(draftJson, rawBody, debounceMs) {
+    discardBootIdbPrefetch();
     let record;
     try {
       record = JSON.parse(draftJson);
@@ -531,6 +535,7 @@ class TamaTsuzuraDraftStorageBridge {
     if (this.pendingRecords.size === 0) {
       return Promise.resolve(true);
     }
+    discardBootIdbPrefetch();
     const entries = [];
     for (const [key, record] of this.pendingRecords.entries()) {
       if (!record || !isNonEmptyString(record.ownerId) || !isNonEmptyString(record.docId)) {
@@ -693,6 +698,7 @@ class TamaTsuzuraDraftStorageBridge {
   }
 
   deleteDraft(ownerId, docId) {
+    discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return Promise.resolve();
     }
