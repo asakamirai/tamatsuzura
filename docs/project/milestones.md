@@ -1801,3 +1801,101 @@
     - 採否結果と判断理由を `docs/project/android-pwa-switching/evaluation.md`（および `README.md`）へ確定記録し、先送り・再検討対象を [backlog.md](./backlog.md) へ反映する。
     - 採用項目について `add-milestone` スキルで実装マイルストーン（M83〜）を `docs/project/milestones.md`・[PROJECT.md](../PROJECT.md) へ起票し、`deliverable-review` による整合性検証を経て M82 を完了アーカイブ（`docs/project/history/M82.md`・`docs/project/history/README.md`）する。
 - **完了条件**: `docs/project/android-pwa-switching/evaluation.md` に M81 全観点の実現可能性・手法・メリット・デメリット・根拠・採否判断理由が網羅され、ユーザー合意のもとで実装マイルストーン（M83〜）が起票され、関連ドキュメントの整合性確認および `deliverable-review` を通過して M82 が完了アーカイブされていること。
+
+---
+
+## M83: Android PWA 起動即効高速化・SW バイパス・Page Lifecycle／実機診断基盤
+- **目的**: M82 の実測ベースラインで特定した、Wasm 本体大規模改修なしで即効効果が得られる起動クリティカルパス上のボトルネック（合成 `Response` ラッパ・起動後直列 IDB 読込・巨大単一 JSON 往復・起動時 12 本個別 `io`・`editor-bridge.js` の余剰 166.8 KiB と二重 `EditorState.create`・Service Worker コールド起動）を一掃するとともに、後続 M84〜M86 の前提となる Page Lifecycle API 基盤（`freeze`/`resume`/`document.wasDiscarded`）および Android 実機向け診断画面を整備する。
+- **前提・制約**:
+  - **セキュリティ境界（M33）と通常ブラウザ非干渉（M73）の厳守**: Wasm 並列 IDB プリリードは単回消費（one-shot）・有効期限内 `CachedAuthProfile` および `ownerId` 一致を厳格照合し、401・別ユーザー検知・ログアウト時は即座に破棄する。レジューム判定は `document.wasDiscarded` または PWA スタンドアロン＋`pwaLastDoc` に限定する。
+  - **SW Static Routing API の `Vary: Accept-Encoding` 検証ゲート（要件 3-2）**: `/api/*`・`/api.cgi/*` の `source: "network"` バイパスと `sw.js` 内部メモ化は無条件導入しつつ、ハッシュ付き静的アセット（`.js`/`.mjs`/`.css`/`.wasm`）の `source: { cacheName: CACHE_NAME }` ルート（非キャプチャ・拡張子別ワイルドカード＋`requestMethod: "GET"`＋`search: ""`）は Apache `.htaccess` の `Vary: Accept-Encoding` 下でのオフライン起動検証を必須ゲートとし、オフラインミスが発生する場合は無理に有効化せず安全性を最優先する。また待機中 SW の自動 `skipWaiting()` は未制御含むクライアント 0 件時のみに厳格限定する。
+  - **CodeMirror Markdown 機能回帰防止**: `@codemirror/lang-markdown` の `markdown()`／モジュールトップレベル `htmlNoMatch` 経路を排して `@lezer/markdown`（`GFM` + `parseCode`）＋`LRLanguage`＋`LanguageSupport` で直接構成する際、`markdownKeymap`（`Enter`/`Backspace` リスト継続）・`pasteURLAsLink`・既存ルビ／傍点ハイライト・フェンスコードブロックハイライトの無回帰をテストし、`esbuild --metafile` で HTML/JS/CSS Lezer パーサ群（~131.2 KiB）の完全除去を確認する。
+  - **厳格 CSP / Trusted Types・Safari / iOS 互換性維持**: `addRoutes`・`freeze`/`resume`・`wasDiscarded`・`performance.memory` 等の非対応ブラウザ環境で安全にフォールバックする。
+- **対象観点（6 観点＋`P-MEM-04` 一部）**: `P-BOOT-01`, `P-BOOT-03`, `P-BOOT-04`, `P-BOOT-06`, `P-SYNC-04`, `P-PWA-05`, `P-MEM-04`（JS バンドル削減分）
+- **作業項目**:
+  - **Phase 1（Page Lifecycle 基盤・実機診断可視化・直接 `Response` Wasm インスタンス化：`P-SYNC-04`, `P-PWA-05`, `P-BOOT-01`）**:
+    - `src/client/web/bridge/lifecycle.js` へ `freeze` / `resume` イベントを優先度付き調停へ統合し、`bridge/browser-env.js`・`Ffi`・`OfflineSync` へ `wasDiscarded()` ヘルパを公開する（`P-SYNC-04`）。
+    - `index.js` および各ブリッジへ軽量な `performance.now()` 起動内訳タイムスタンプ・Wasm リニアメモリ（`instance.exports.memory.buffer.byteLength`）・補助 `performance.memory`・`wasDiscarded`／破棄復帰回数・`navigator.storage.persisted()` 状態の収集基盤を導入し、設定モーダル「アプリ情報」タブへ折りたたみ可能な診断表示＋クリップボードコピー機能を追加する（`P-PWA-05`）。
+    - `index.js` の `instantiateWasm` で `new Response(trackedStream, ...)` 合成ラップを撤廃し、`fetch` 実 `Response` を直接 `WebAssembly.instantiateStreaming(response, imports)` へ渡す方式（`AbortController` タイムアウト＋不定進捗表示）へ刷新して V8 Wasm コードキャッシュとインスタンス化高速化を実現する（`P-BOOT-01`）。
+  - **Phase 2（Wasm 並列 IDB プリリード・スリムブートストラップ＆生本文分離・起動アクション集約：`P-BOOT-03` 前半）**:
+    - `index.js` の `boot()` 冒頭で Wasm ロードと並列に IndexedDB を開き、単一 read-only トランザクション内で `auth_profile` 読取→同一 Tx 内チェイン取得により対象文書 1 件（PWA 復元／`/documents/<id>`、`local-*` 対応）のローカル状態を先行取得する `bridge/boot-idb-prefetch.js`（単回消費・401/別ユーザー破棄）を実装する。
+    - `loadDocumentLocalBootstrap` から初回描画不要の `cached_templates`・`user_local_state` をアイドル水和へ分離し、キャッシュ本文・ドラフト本文のメタ JSON＋生本文エンベロープ分離（M79 `RF-CLH-09` 方式）を導入する。
+    - `handleInitialize` の同期読取系 `io` アクション群を単一 `BootDeviceSnapshot` FFI 呼び出し＋単一アクションへ集約し、起動時の Miso VDOM 多重再計算を削減する。
+  - **Phase 3（`editor-bridge.js` 軽量化・二重 `EditorState.create` 統合・SW Static Routing・レジューム演出・計測＆アーカイブ：`P-BOOT-03` 後半, `P-MEM-04` 一部, `P-BOOT-04`, `P-BOOT-06`）**:
+    - `editor/extensions.js` の Markdown 言語サポートを `@lezer/markdown` + `LRLanguage` + `LanguageSupport` 直接構成へ刷新して未使用 HTML/JS/CSS Lezer パーサ群（~131.2 KiB）を除去し、`countCodePointsFromIter` を極小モジュールへ切り出したうえで `macro-engine.js`＋`editor/macro-runner.js`（35.6 KiB）をオンデマンド動的 `import()` 化（`build-assets.mjs` / `sw.js` 遅延チャンク対応含む）する。さらに `editor-entry.js`（`mount()` L1049–L1055・`syncDocument()` L1345–L1352）の二重 `EditorState.create` を `Text.of` ベースの単一構築へ統合し、`print.css` の `media="print"` 分離等の安全な CSS 最適化を検討・適用する。
+    - `sw.js` へ Static Routing API（`event.addRoutes`：`/api/*`・`/api.cgi/*` の `network` バイパス、および `Vary: Accept-Encoding` オフライン検証ゲートを通過した場合のハッシュ付き静的アセット `cacheName` ルート）、`CACHE_NAME` / 許可パス `Set` のモジュールスコープメモ化、および 0 クライアント限定 `skipWaiting()` を導入する（`P-BOOT-04`）。
+    - `document.wasDiscarded` または PWA スタンドアロン復元時のブート演出を最適化し、250〜300 ms 遅延進捗表示・穏やかな再開スケルトン表現へ改善する（`P-BOOT-06`）。
+    - CPU 4x Playwright ベンチマークで M80 ベースライン（1.62 秒）からの短縮幅と `editor-bridge.js` 削減量を前後実測し、`scripts/check.sh`・Playwright E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/BROWSER_COMPATIBILITY.md` §2-6・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M83.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: 対象 6 観点＋JS バンドル削減が実装され、`editor-bridge.js` の HTML/JS/CSS パーサ群除去（`esbuild --metafile` 確認）・直接 `Response` 渡し・並列 IDB プリリード・起動アクション集約・SW バイパス（`Vary` オフライン無回帰）・実機診断画面・レジューム演出が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M84: Android PWA Wasm バイナリ＆メモリフットプリント抜本削減（LMK 耐性強化）
+- **目的**: Android LMK によるバックグラウンド破棄頻度を下げつつ起動速度をさらに引き上げるため、M82 で特定した 2 層メモリ構造（縮小不可の Wasm コード／リニアメモリ vs GC で最大 72% 縮小する JS ヒープ）へ抜本対処し、本番 Wasm バイナリサイズ・関数数・Wasm リニアメモリ高水位線・JS/DOM 常駐およびバックグラウンド時メモリを大幅に削減する。
+- **前提・制約**:
+  - **`wizer` プリイニシャライズは不採用確定（M82 合意）**: `wasi.initialize` 所要時間（4x で 27.7 ms）に対し `data` 最大 +8.44 MiB 膨張で逆効果のため実施しない。
+  - **型安全性と機能無回帰**: `WorkspaceState`（107 フィールド）のドメイン別サブレコード分割は `-Wall -Werror` と既存全テスト無回帰で段階実施する。型安全な I18n カタログを破壊する変更を行う場合は事前にトレードオフと削減効果を実測比較する。
+  - **GHC RTS チューニング実測ゲート（`P-MEM-02`）**: `-no-hs-main -optl-mexec-model=reactor` 環境でどの注入経路（`wasi-shim.js` `GHCRTS`＋`-rtsopts` / 極小 C スタブ `ghc_rts_opts` / `-with-rtsopts`）が実効するかを最初に検証し、CPU 4x での打鍵・プレビュー・起動レイテンシ悪化が許容内に収まる設定のみを採用する。
+  - **オフライン機能とフォアグラウンド体験維持**: モバイルキャッシュ上限縮小後も全キャッシュ文書は IndexedDB から問題なく閲覧でき、フォアグラウンドでのプレビュー⇔編集往復中の Undo 履歴（`preservedMountState`）は破壊しない。
+- **対象観点（6 観点）**: `P-BOOT-02`（`wizer` 除く）, `P-MEM-01`, `P-MEM-02`, `P-MEM-03`, `P-MEM-04`（残り）, `P-MEM-05`
+- **作業項目**:
+  - **Phase 1（ビルド最適化検証・`ghc_wasm_jsffi` 除去・`WorkspaceState` サブレコード分割：`P-BOOT-02`, `P-MEM-01`）**:
+    - `scripts/build-wasm.sh` で `post-link.mjs` 抽出完了後に `ghc_wasm_jsffi` カスタムセクション（-110.0 KiB）を除去する。
+    - `cabal.project.wasm` の最適化フラグ（`-O1` vs `-O2`、`-funfolding-use-threshold`、`-split-sections` / `--gc-sections`、`shared: True` の影響有無）を実測比較して最適設定を選定する。
+    - `WorkspaceState`（107 フィールド）をドメイン別サブレコード（エディタ・ドキュメント一覧・オフライン同期・UI パネル・モーダル/バッチ・設定等）へ段階分割し、`.o` コード 35.7% を占める `Client.Update.*` の巨大レコード更新展開を大幅に削減する。あわせて `Common` / `View` / `I18n` / 不要 `deriving (Eq)` のコード・`data` サイズ削減施策を実測しつつ適用する。
+  - **Phase 2（GHC RTS チューニング・Haskell キャッシュ最適化・JS/CodeMirror 常駐メモリ削減：`P-MEM-02`, `P-MEM-03`, `P-MEM-04` 残り）**:
+    - `P-MEM-02` 実測ゲートを通過した RTS 設定（`-c` コンパクト GC・`-F`・`-A`・`-I0` 等の最適値）を導入し、`wasi.initialize` 直後および長文編集時の Wasm リニアメモリ高水位線を抑止する。
+    - モバイル狭幅／粗ポインタ環境向けに `cachedDocLru`（8→2 件）・`EtagCache`（32 件/4 MiB→8 件/1 MiB/単体 256 KiB）の動的上限を導入し、非表示パネル閉鎖・文書切替時の `previewCache` / `outline` / `writingStats` / `viewCache` 旧参照クリアおよび `storedDrafts` メタ／本文分離を実施する（`P-MEM-03`）。
+    - `code-languages.js`（13 言語 StreamLanguage）のコードブロック含有時オンデマンド生成化、モバイル向け CodeMirror `history` 深度／サイズ有界化、および一覧表示・別文書切替時の `preservedMountState` 解放を実装する（`P-MEM-04` 残り）。
+  - **Phase 3（バックグラウンド遷移時 `hidden`/`freeze` メモリ解放・前後実測＆アーカイブ：`P-MEM-05`）**:
+    - `visibilitychange: hidden`（軽量即解放＋短時間デバウンス）および `freeze`（M83 `P-SYNC-04` 連携による即解放）時に、ドラフト・カーソルフラッシュ完了後、Haskell 側の非アクティブキャッシュ／`EtagCache`／非表示 `viewCache` クリア＋`System.Mem.performMajorGC`（`JSVal` 早期最終化）と、JS/DOM 側の非表示 `preservedMountState` 解放（紐づく `WeakMap` 3 種の自動 GC 回収促進）・非表示プレビュー DOM クリア・プレビューブロック計測キャッシュ解放を実行する。
+    - M80 / M83 ベースラインに対する本番 Wasm サイズ（raw/br/関数数）・Wasm リニアメモリ・JS ヒープ推移・CPU 4x 起動時間を前後実測し、`scripts/check.sh`・Playwright E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/project/architecture.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M84.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: 本番 Wasm バイナリ・関数数・Wasm リニアメモリ高水位線・JS ヒープ（特にバックグラウンド遷移後）がいずれも定量改善され、オフライン保護・フォアグラウンド操作性を損なうことなく `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M85: Android PWA 切替同期・状態連続性・モバイル操作性・`launch_handler`
+- **目的**: 他アプリとの頻繁な切替・バックグラウンド凍結・プロセス破棄復帰の前後を通じて、編集コンテキスト（選択範囲・スクロール・検索・折りたたみ等）の完全な連続性、離脱時のデータ保護・無駄な通信の削減・復帰ノイズ解消、Android 特有の「戻る」ジェスチャ誤終了防止・分割画面計測整合、および `launch_handler` による生存クライアント再利用を一貫して実現する。
+- **前提・制約**:
+  - **M33 セキュリティ境界と M73 通常ブラウザ非干渉**: 新たに保存する UI コンテキスト（選択範囲・スクロール・検索クエリ・折りたたみ・一覧フィルタ等）は `(appBasePath, ownerId, docId)` で分離し、ログアウト・401 失効・退会・別ユーザー切替時に即時全消去する。PWA 履歴補完は PWA スタンドアロンモードの `/` 復元時限定とし通常ブラウザの戻る履歴へ干渉しない。
+  - **WHATWG Fetch `keepalive` 累積 64 KiB 制約**: `keepalive: true` は同時 in-flight 全リクエスト合算 64 KiB 上限のため、`PUT /api/me/cursors` を優先して合算バイト予算を管理し、超過するペイロード（最大 256 KiB の `UserPreferencesPayload` 等）は通常 `fetch` へ自動フォールバックする。
+  - **Android Chrome History Manipulation Intervention（`P-STATE-06`）**: 起動直後の無操作 `pushState` は Chrome にスキップされる仕様のため、`CloseWatcher` による UI 階層クローズと初回ユーザー操作（transient user activation）後の遅延履歴深さ 2 補完を組み合わせ、Android 実機検証ゲートで挙動を確認する。
+  - **iOS Safari 互換維持**: `mobile-viewport.js` 改修時は既存の iOS 回避策（[BROWSER_COMPATIBILITY.md](../BROWSER_COMPATIBILITY.md) §2-1）を無回帰に保つ。
+- **対象観点（11 観点）**: `P-SYNC-01`, `P-SYNC-02`, `P-SYNC-03`, `P-SYNC-05`, `P-STATE-01`, `P-STATE-03`, `P-STATE-04`, `P-STATE-05`, `P-STATE-06`, `P-STATE-07`, `P-PWA-01`
+- **作業項目**:
+  - **Phase 1（離脱保護・`keepalive`＆クールダウン・Doze／SWR／更新検知・Persistent Storage：`P-SYNC-01`, `P-SYNC-02`, `P-SYNC-03`, `P-SYNC-05`）**:
+    - `lifecycle.js` の `freeze` イベントへ優先度 10→20→30 フラッシュ連鎖を接続し、タイトル・フォルダ・タグ `<input>` の離脱時同期回収フォールバックおよび `EditContext` 変換途中バッファ退避の保護・テストを整備する（`P-SYNC-01`）。
+    - `handleTabBecameVisible` へ短時間離脱クールダウン（例: 60 秒未満の無駄な `GET /api/me`・設定同期スキップ）を導入し、`Ffi.fetchRaw` へ累積 64 KiB 予算管理付き `keepalive: true` 経路を追加して `PUT /api/me/cursors`・`PUT /api/me/preferences` の離脱時送信成功率を高める（`P-SYNC-02`）。
+    - 復帰直後の Doze 揺らぎ（`navigator.onLine === true` 時のネットワークエラー）に対する 1 回短時間リトライ、SWR 確認中（`ModeSwrPending` / `swrPendingSave`）の明示的視覚フィードバック（[backlog.md](./backlog.md) 連動）、およびクールダウン経過後復帰時のクリーン文書 `ETag` `304` 更新検知（`refreshSelectedDocumentIfClean`）を実装する（`P-SYNC-03`）。
+    - 認証済みアイドル時の静かな `navigator.storage.persist()` 要求と診断表示連携を追加する（`P-SYNC-05`）。
+  - **Phase 2（選択範囲・スクロール・検索・折りたたみ・一覧コンテキスト・復帰視認性復元：`P-STATE-01`, `P-STATE-03`, `P-STATE-04`, `P-STATE-05`）**:
+    - ローカルカーソル記憶へ選択範囲（`selectionAnchor`/`selectionHead`）・相対先頭表示行（`topVisibleLine`）・プレビュー縦書き／横書きスクロール位置（`previewScrollTop`/`previewScrollLeft`/`[data-source-line]`）を後方互換拡張し、離脱時保存・復帰時復元を実装する（`P-STATE-01`）。
+    - 検索・置換パネル状態とクエリ（`P-STATE-03`）、コード折りたたみ行範囲（`foldedRanges`）・インスペクタタブ・一覧画面フィルタ／スクロール位置（`P-STATE-04`）を所有者分離＋401/ログアウト消去付きで復元する。
+    - 破棄復帰時の復元カーソル行ハイライトアニメーションと、直前フォーカス中だった場合のワンタップ「続きを入力」再開導線を実装する（`P-STATE-05`）。
+  - **Phase 3（Android「戻る」ジェスチャ・分割画面ビューポート整合・`launch_handler`・検証＆アーカイブ：`P-STATE-06`, `P-STATE-07`, `P-PWA-01`）**:
+    - `ActiveModal`/`ConfirmDialog`/`ActiveMenu`/`inspectorTab`/`searchPanel` へ `CloseWatcher` を統合し、PWA スタンドアロン `/` 復元時の初回ユーザー操作後遅延履歴深さ 2 補完を実装する（`P-STATE-06`）。
+    - `mobile-viewport.js` へ `onVisible`/`onPageShow` 再同期、フォーカス中分割画面移行時の `baselineHeights` 誤保持修正（`innerHeight` 縮小と `visualViewport.height` 低下の分離）、および極小縦幅向け最小高さ CSS 調整を実装する（`P-STATE-07`）。
+    - `manifest.webmanifest` へ `launch_handler: { client_mode: ["focus-existing", "auto"] }` を追加し、`window.launchQueue.setConsumer` をサブディレクトリ正規化・未保存確認保護（`PendingNavigation`）付き SPA ルーティングへ接続する（`P-PWA-01`）。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md` の Android 実機「戻る」／分割画面／Doze 検証手順・`docs/BROWSER_COMPATIBILITY.md`・`docs/project/backlog.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M85.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: 対象 11 観点すべてが実装され、離脱時データ保護・クールダウン＆合算 64 KiB `keepalive`・Doze/SWR/更新検知・編集コンテキスト復元・`CloseWatcher`＋遅延履歴補完・分割画面計測整合・`launch_handler` が `scripts/check.sh`・Playwright E2E（iOS/WebKit 無回帰含む）・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M86: Android PWA 即時閲覧シェル（案 A）・Undo 履歴永続化・App Shortcuts
+- **目的**: M83〜M85 で実現した物理起動短縮・LMK 耐性・状態連続性の上積みとして、破棄復帰直後の体感待ち時間を約 0.2 秒へ縮める即時閲覧シェル（案 A）、破棄を跨いだ有界 Undo/Redo 履歴復元、およびホーム画面アイコン長押しからのダイレクト起動（PWA App Shortcuts）を実装し、Android PWA 執筆体験を仕上げる。
+- **前提・制約**:
+  - **即時閲覧シェルは案 A（読み取り専用スナップショット）限定（M82 合意）**: 案 B（先行入力）は高複雑性・IME 途切れリスクのため採用せず [backlog.md](./backlog.md) へ保留済み。案 A では M33 セキュリティ境界（有効期限内 `CachedAuthProfile`＋`ownerId` 一致のみ表示、401／別ユーザー検知時は即時消去）を厳守し、未保存 `storedDraft` / `pendingSave` が存在する場合は `cached_doc_bodies` より優先して最新未保存本文を表示する。
+  - **有界 Undo 履歴の安全性**: `view.state.toJSON({ history: historyField })` / `EditorState.fromJSON` の保存対象は直近ステップ数・最大バイト上限（例: 256〜512 KiB）で厳格に有界化し、本文ハッシュ一致時のみ復元、他端末更新・文書削除・ログアウト・401 失効・別ユーザー切替時は即時破棄する。
+  - **App Shortcuts の安全な遷移**: クエリ（`?action=new` / `?action=list`）処理後は即座に `history.replaceState` で URL を掃除し、未認証・オフライン・未保存ドラフト存在時は既存の確認保護フローへ接続する。
+- **対象観点（3 観点）**: `P-BOOT-05`（案 A）, `P-STATE-02`, `P-PWA-04`
+- **作業項目**:
+  - **Phase 1（Wasm 起動前 0.2 秒即時閲覧シェル案 A：`P-BOOT-05` 案 A）**:
+    - M83 の並列 IDB プリリード完了時点（t ≈ 150〜250 ms）で、有効期限内 `CachedAuthProfile` と所有者一致文書（未保存 `storedDraft` / `pendingSave` 優先）がある場合、実エディタと同一テーマ・フォント・余白でタイトル＋本文テキスト＋控えめな起動中インジケータおよび直前スクロール位置を DOM 描画する即時閲覧シェルを実装する。
+    - Miso + CodeMirror 6 マウント完了時の無縫合差し替え（1 フレームちらつき防止）および 401／期限切れ／別ユーザー時の即時消去テストを整備する。
+  - **Phase 2（有界 Undo / Redo 履歴の破棄耐性：`P-STATE-02`）**:
+    - `hidden` / `freeze` / `pagehide` 時（および必要に応じアイドル時）に、M84 `P-MEM-05` の `preservedMountState` 解放より前の優先順位で（プレビュー単体モード等でアンマウント中の場合は `preservedMountState` から参照し）、上限バイト数・ステップ数以内の現在文書 Undo/Redo 履歴スナップショット（`historyField`）を本文ハッシュ・所有者 ID 付きで IndexedDB へ退避する。
+    - 破棄復帰時に本文ハッシュが完全一致した場合のみ `EditorState.fromJSON` で Undo/Redo 履歴を復元し、サイズ超過・不一致・401・ログアウト・文書削除時の安全破棄を単体テストおよび E2E で検証する。
+  - **Phase 3（PWA App Shortcuts・総合検証＆完了アーカイブ：`P-PWA-04`）**:
+    - `manifest.webmanifest` へ `shortcuts`（「新規文書を作成」`./?action=new`・「文書一覧を開く」`./?action=list`）を追加し、初回起動および M85 の `launchQueue` 双方でアクションクエリを処理（即時 `replaceState` 掃除・未保存変更保護付き、かつ `?action=new` / `?action=list` 起動時は M86 Phase 1 の直前文書即時閲覧シェルを抑止）する。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M86.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: 0.2 秒即時閲覧シェル（案 A・ドラフト優先・M33 境界厳守）、有界 Undo/Redo 履歴復元、および PWA App Shortcuts が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
