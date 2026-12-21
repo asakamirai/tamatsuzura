@@ -194,4 +194,15 @@ test("buildCodeLanguageDescriptions lazily constructs specs via injected constru
   assert.ok(first instanceof MockSupport);
   assert.equal(first, firstAgain, "loaded LanguageSupport must be memoized per language");
   assert.equal(defineCount, 1);
+
+  const failingDescs = buildCodeLanguageDescriptions(
+    {
+      define: () => {
+        throw new Error("boom");
+      },
+    },
+    mockLangDesc,
+    MockSupport
+  );
+  await assert.rejects(() => failingDescs[0].load(), /boom/);
 });

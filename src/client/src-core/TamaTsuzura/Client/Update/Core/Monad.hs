@@ -1,3 +1,4 @@
+{-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
@@ -27,6 +28,7 @@ module TamaTsuzura.Client.Update.Core.Monad
     , resetEditorForDocumentLeave
     , syncDisplaySettingsToDomAndEditor
     , syncMemoryLimitsForDevice
+    , releaseBackgroundMemory
     , knownExtensionCommandKeys
     , syncEditorShortcuts
     , refreshOfflineSummariesInState
@@ -50,12 +52,16 @@ import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           Miso                             (Effect, io, io_, modify)
+#ifdef WASM
+import           System.Mem                       (performMajorGC)
+#endif
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , OfflineSyncAction(..)
     )
 import           TamaTsuzura.Client.Api
     ( EtagCacheLimits
+    , clearApiClientEtagCache
     , desktopEtagCacheLimits
     , mobileEtagCacheLimits
     , setApiClientEtagCacheLimits
@@ -169,6 +175,7 @@ import           TamaTsuzura.Client.State.Helpers
     , closeSettingsModalStateIfIdle
     , filterOfflineSummariesForState
     , insertCachedDocWithLru
+    , releaseWorkspaceBackgroundMemory
     , resizeCachedDocLruForDevice
     , syncPreviewSearchStatus
     , toStoredDraft
@@ -386,6 +393,20 @@ syncMemoryLimitsForDevice env = do
     let nextLim :: EtagCacheLimits
         nextLim = if isLowMemoryDevice stNow.device then mobileEtagCacheLimits else desktopEtagCacheLimits
     io_ (setApiClientEtagCacheLimits env.apiClient nextLim)
+
+-- | バックグラウンド退避 (@visibilitychange: hidden@ / @freeze@) 時に再構築可能な Haskell キャッシュと
+-- 'EtagCache' を解放し、Wasm 環境ではメジャー GC を促して JSVal ファイナライゼーションを早める (M84 P-MEM-05)。
+releaseBackgroundMemory :: ClientEnv -> Effect () () ClientState ClientAction
+releaseBackgroundMemory env = do
+    modify releaseWorkspaceBackgroundMemory
+    io_ (clearApiClientEtagCache env.apiClient >> performBackgroundGc)
+  where
+    performBackgroundGc :: IO ()
+#ifdef WASM
+    performBackgroundGc = performMajorGC
+#else
+    performBackgroundGc = pure ()
+#endif
 
 -- | 登録済み拡張カタログから有効な拡張コマンドキー集合を生成する。
 knownExtensionCommandKeys :: ClientState -> Set (ExtensionId, CommandId)

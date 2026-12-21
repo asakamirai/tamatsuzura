@@ -3236,6 +3236,29 @@
 
 ---
 
+### MT-114: Wasm バイナリ削減・GHC Wasm RTS チューニング・モバイルキャッシュ上限・遅延言語パーサ・`hidden`/`freeze` メモリ解放（M84 Phase 1〜3）
+
+**目的**: （1）`ghc_wasm_jsffi` 除去・最適化フラグ・`WorkspaceState` 11 サブレコード分割および GHC 9.12 Wasm reactor RTS 構成（`-F1.3 -A512k -I0`）適用後も全主要機能が無回帰に動作し、リニアメモリ高水位線が大幅に低減されていること、（2）モバイル幅（または粗ポインタ）でコードブロック構文ハイライトが遅延生成され Undo 履歴が有界（40 ステップ）かつ `cachedDocLru` 上限 2 件・`EtagCache` 8 件／1 MiB で動作し、デスクトップ幅へ戻すと上限が復元されること、（3）`visibilitychange: hidden` および `freeze` 発火時に編集中ドラフト・未同期保存キュー・保存処理対象・ZIP 復元中計画を一切破壊せず派生キャッシュが解放され、タブ復帰（`visible`）時にプレビュー／アウトラインが必要に応じて再構築されることを確認する。
+
+**手順**:
+1. **Wasm バイナリ・GHC Wasm RTS 実行確認**:
+   - `WASM_OPT=1 scripts/build-wasm.sh` を実行し、ログで `Stripped ghc_wasm_jsffi custom section` および `tamatsuzura-client.*.wasm` が約 `12.7 MiB`（raw）・`2.7 MiB`（Brotli q11）前後であることを確認する。
+   - 本番ビルド済みアプリをモバイルエミュレーション（`390×844`）で開き、228 KiB 程度の Markdown 文書を読み込んだ状態で **設定 → アプリ情報 → パフォーマンス・メモリ診断** を確認する。
+   - 確認項目: Wasm リニアメモリが約 `11 MiB` 前後（4.5 KiB 文書では約 `9 MiB`、1.11 MiB 文書では約 `15 MiB`）で安定し、コンソールに RTS 関連エラーや `pageerror` が一切発生しないこと。
+2. **遅延言語パーサとモバイル有界 Undo 履歴**:
+   - コードブロックを含まない文書を開いて通常入力を行い、続けて ```` ```js ```` や ```` ```rust ```` のコードブロックを追加して構文ハイライトが正常に適用されることを確認する。
+   - モバイル幅（`390×844` または Android 実機）で 45 回以上の独立した文字編集を行い、`Undo` を連続実行する。
+   - 確認項目: 構文ハイライトが初回表示時にオンデマンドで正常動作すること。モバイル時の Undo 履歴が有界（40 ステップ前後以上保持され、無制限肥大化しない）であり、デスクトップ幅（`>= 900px` 非粗ポインタ）では通常履歴（100 ステップ）が利用可能なこと。
+3. **バックグラウンド退避（`hidden` / `freeze`）と復帰（`visible`）のデータ保全**:
+   - 編集中の Markdown 文書に未保存文字を入力した状態（プレビュー表示または分割表示＋インスペクタ「アウトライン」を開いた状態）で、別アプリまたは別タブへ切り替えて `visibilitychange: hidden` を発生させる（Android 実機、または Chrome DevTools Console から `document.dispatchEvent(new Event("freeze"))` を発火させる）。
+   - 数秒後にタブへ戻る。
+   - 確認項目: 入力中の未保存ドラフト本文・ダーティ表示が欠落せずそのまま残り、プレビュー表示・アウトラインが復帰後に正しく再描画されること。また、編集モード（`ModeEdit`・インスペクタ閉）の状態で復帰した場合に不要なプレビュー解析が走らず快適に入力を継続できること。
+   - （可能であれば）バックアップ／ZIP 復元ループ実行中に別タブへ切り替えて戻った際も、復元進捗および衝突処理計画が崩れずに完了すること。
+
+**再実施が必要になる変更**: `cabal.project.wasm`、`scripts/build-wasm.sh`、`src/client/cbits/wasm_rts_opts.c`、`src/client/tamatsuzura-client.cabal`、`src/client/src-core/TamaTsuzura/Client/{Api,App,State}.hs`、`src/client/src-core/TamaTsuzura/Client/State/{DocHelpers,Primitives,SessionReset,ViewCacheSync}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Display,Swr}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/Core/Monad.hs`、`src/client/web/{code-languages,editor-entry,editor-extensions}.js`、`src/client/web/editor/extensions.js` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

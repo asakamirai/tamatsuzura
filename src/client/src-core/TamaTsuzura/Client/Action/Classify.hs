@@ -213,8 +213,9 @@ classifyLifecycle act = case act of
     CoarsePointerChanged{}                         -> docTimestampEffects { affectWritingStats = True }
     PlatformDetected{}                             -> docTimestampEffects { affectWritingStats = True }
     BrowserLocaleDetected{}                        -> docTimestampEffects { affectWritingStats = True }
-    TabBecameVisible                               -> workspaceMutationEffects { affectPreview = False }
-    TabBecameHidden                                -> docTimestampEffects { affectWritingStats = True }
+    TabBecameVisible                               -> workspaceMutationEffects
+    TabBecameHidden                                -> docTimestampEffects
+    PageBecameFrozen                               -> docTimestampEffects
     PwaStandaloneDetected{}                        -> docTimestampEffects
     PwaRestoreTargetLoaded{}                       -> docTimestampEffects
     BootCachedAuthScrubChecked{}                   -> docTimestampEffects { affectWritingStats = True }

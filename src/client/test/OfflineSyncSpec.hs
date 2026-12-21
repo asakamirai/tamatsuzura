@@ -35,15 +35,19 @@ import           TamaTsuzura.Client.Api
     , mkHttpResponse
     )
 import           TamaTsuzura.Client.App
-    ( BackupZipModalState(..)
+    ( BackupPlanCache(..)
+    , BackupPlanSourceKey(..)
+    , BackupZipModalState(..)
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
     , ConflictMergeState(..)
     , ConnectionStatus(..)
+    , DocTimestampsCache(..)
     , DraftReconcileResult(..)
     , EditorDraft(..)
     , FilterState(..)
+    , InspectorTab(..)
     , MergeCompareBaseline(..)
     , MergePreviewBaseline(..)
     , MergeSession(..)
@@ -54,6 +58,7 @@ import           TamaTsuzura.Client.App
     , PrefsSyncStatus(..)
     , SettingsTab(..)
     , ShortcutEditorAction(..)
+    , ViewCacheState(..)
     , MacroUiState(..)
     , applyDocumentCreated
     , applyDocumentLoaded
@@ -5302,4 +5307,174 @@ spec = do
             lruMember d1.id overProtected `shouldBe` True
             lruMember d2.id overProtected `shouldBe` True
             lruMember d3.id overProtected `shouldBe` True
+
+        it "releases derived caches on TabBecameHidden and PageBecameFrozen while preserving active doc, pendingSaves, activeSave, capacity, goals, restore plan, and draft (M84 Phase 3)" $ do
+            authBase <- mkAuthenticatedState
+            uid <- mkSampleUserId "usr-m84-p3"
+            dActive <- mkSampleDocument "doc-m84-p3-act" "Active"
+            dPending <- mkSampleDocument "doc-m84-p3-pend" "Pending"
+            dSaveOp <- mkSampleDocument "doc-m84-p3-save" "Saving"
+            dCold <- mkSampleDocument "doc-m84-p3-cold" "Cold"
+            (env, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unexpected"))
+            let mkCd :: Document -> CachedDocument
+                mkCd d = CachedDocument uid d sampleUtcTime
+                activeDraftDirty :: EditorDraft
+                activeDraftDirty = withDraftBody (DocumentBody "# Heading\nDraftBody") (draftFromDocument dActive)
+                pendingItem :: PendingSyncSave
+                pendingItem = PendingSyncSave
+                    { docId         = dPending.id
+                    , ownerId       = uid
+                    , title         = dPending.title
+                    , body          = dPending.body
+                    , format        = dPending.format
+                    , folder        = dPending.folder
+                    , tags          = dPending.tags
+                    , isPinned      = Nothing
+                    , baseRevision  = dPending.revision
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = False
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                mkPlanCache :: BackupZipModalState -> Bool -> BackupPlanCache
+                mkPlanCache bz frozen = BackupPlanCache
+                    { bpcPolicy            = bz.conflictPolicy
+                    , bpcSourceKey         = BackupSourceBundle Nothing 0 0 0 0 0 []
+                    , bpcFileName          = Nothing
+                    , bpcExistingFromModal = False
+                    , bpcExistingSig       = []
+                    , bpcFrozenForRestore  = frozen
+                    , bpcStats             = (0, 0, 0, 0, [])
+                    }
+                stLoaded :: ClientState
+                stLoaded = withWs
+                    (\ ws -> ws
+                        { list    = ws.list { documentSummaries = [toDocumentSummary dActive] }
+                        , editor  = ws.editor
+                            { editorViewMode = OS.ModePreview
+                            , activeSave     = Just (mkActiveSaveOp dSaveOp (draftFromDocument dSaveOp))
+                            , previewCache   = ws.editor.previewCache
+                                { hasCachedPreview    = True
+                                , cachedPreviewSource = "# Cached"
+                                }
+                            , outline        = ws.editor.outline
+                                { hasCachedOutline    = True
+                                , cachedOutlineSource = "# Cached"
+                                }
+                            , writingStats   = ws.editor.writingStats
+                                { writingGoals             = Map.singleton dActive.id 500
+                                , goalInput                = "500"
+                                , cachedWritingStatsSource = "# Cached"
+                                }
+                            }
+                        , cache   = ws.cache
+                            { cachedDocLru = lruCacheFromList
+                                [ (dCold.id, mkCd dCold)
+                                , (dPending.id, mkCd dPending)
+                                , (dSaveOp.id, mkCd dSaveOp)
+                                , (dActive.id, mkCd dActive)
+                                ]
+                            }
+                        , sync    = ws.sync
+                            { pendingSaves = Map.singleton dPending.id pendingItem
+                            }
+                        , ui      = ws.ui
+                            { activeModal  = Just ModalBackupZip
+                            , inspectorTab = Just InspectorOutline
+                            }
+                        , account = ws.account
+                            { viewCache = ws.account.viewCache
+                                { vcDraftBodySeq  = 7
+                                , vcBackupPlan    = Just (mkPlanCache ws.transfer.backupZip False)
+                                , vcDocTimestamps = DocTimestampsCache
+                                    { dtcTzOffset      = 540
+                                    , dtcDeletedPrefix = "DEL:"
+                                    , dtcEntries       = Map.singleton dActive.id (sampleUtcTime, Nothing, "2026-01-01 00:00")
+                                    }
+                                }
+                            }
+                        }
+                    )
+                    (withEditorDocAndDraft dActive activeDraftDirty authBase)
+            origCap <- case wsField (\ ws -> ws.cache.cachedDocLru.capacity) stLoaded of
+                Just c  -> pure c
+                Nothing -> fail "expected workspace"
+            origPrevSeq <- case wsField (\ ws -> ws.editor.previewCache.previewDebounceSeq) stLoaded of
+                Just s  -> pure s
+                Nothing -> fail "expected previewDebounceSeq"
+            origStatsSeq <- case wsField (\ ws -> ws.editor.writingStats.writingStatsDebounceSeq) stLoaded of
+                Just s  -> pure s
+                Nothing -> fail "expected writingStatsDebounceSeq"
+
+            -- TabBecameHidden releases derived caches (including viewCache, NOT rebuilt by postHookViewCacheSync)
+            (stHidden, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stLoaded
+            wsField (\ ws -> ws.cache.cachedDocLru.capacity) stHidden `shouldBe` Just origCap
+            wsField (\ ws -> lruMember dCold.id ws.cache.cachedDocLru) stHidden `shouldBe` Just False
+            wsField (\ ws -> lruMember dActive.id ws.cache.cachedDocLru) stHidden `shouldBe` Just True
+            wsField (\ ws -> lruMember dPending.id ws.cache.cachedDocLru) stHidden `shouldBe` Just True
+            wsField (\ ws -> lruMember dSaveOp.id ws.cache.cachedDocLru) stHidden `shouldBe` Just True
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stHidden `shouldBe` Just False
+            wsField (\ ws -> ws.editor.previewCache.cachedPreviewSource) stHidden `shouldBe` Just ("" :: Text)
+            wsField (\ ws -> ws.editor.previewCache.previewDebounceSeq) stHidden `shouldBe` Just origPrevSeq
+            wsField (\ ws -> ws.editor.outline.hasCachedOutline) stHidden `shouldBe` Just False
+            wsField (\ ws -> ws.editor.writingStats.cachedWritingStatsSource) stHidden `shouldBe` Just ("" :: Text)
+            wsField (\ ws -> ws.editor.writingStats.writingStatsDebounceSeq) stHidden `shouldBe` Just origStatsSeq
+            wsField (\ ws -> ws.editor.writingStats.writingGoals) stHidden `shouldBe` Just (Map.singleton dActive.id 500)
+            wsField (\ ws -> ws.editor.writingStats.goalInput) stHidden `shouldBe` Just ("500" :: Text)
+            wsField (\ ws -> ws.ui.activeModal) stHidden `shouldBe` Just (Just ModalBackupZip)
+            wsField (\ ws -> ws.account.viewCache.vcDraftBodySeq) stHidden `shouldBe` Just 7
+            wsField (\ ws -> ws.account.viewCache.vcBackupPlan) stHidden `shouldBe` Just Nothing
+            wsField (\ ws -> Map.null ws.account.viewCache.vcDocTimestamps.dtcEntries) stHidden `shouldBe` Just True
+            wsField (\ ws -> ws.account.viewCache.vcDocTimestamps.dtcTzOffset) stHidden `shouldBe` Just 540
+            wsField (\ ws -> ws.account.viewCache.vcDocTimestamps.dtcDeletedPrefix) stHidden `shouldBe` Just ("DEL:" :: Text)
+            (activeDraftOrEmpty stHidden).body `shouldBe` DocumentBody "# Heading\nDraftBody"
+            selectedDocId stHidden `shouldBe` Just dActive.id
+
+            -- Active ZIP restore preserves frozen vcBackupPlan across hidden/freeze
+            let stRestoring :: ClientState
+                stRestoring = withWs
+                    (\ ws -> ws
+                        { transfer = ws.transfer { backupZip = ws.transfer.backupZip { isRestoring = True } }
+                        , account  = ws.account
+                            { viewCache = ws.account.viewCache
+                                { vcBackupPlan = Just (mkPlanCache ws.transfer.backupZip True)
+                                }
+                            }
+                        }
+                    )
+                    stLoaded
+            (stRestoringFrozen, _) <- runActionQueue env [LifecycleAct PageBecameFrozen] stRestoring
+            wsField (\ ws -> isJust ws.account.viewCache.vcBackupPlan) stRestoringFrozen `shouldBe` Just True
+
+            -- PageBecameFrozen performs the same immediate derived-cache release when idle
+            (stFrozen, _) <- runActionQueue env [LifecycleAct PageBecameFrozen] stLoaded
+            wsField (\ ws -> lruMember dCold.id ws.cache.cachedDocLru) stFrozen `shouldBe` Just False
+            wsField (\ ws -> lruMember dActive.id ws.cache.cachedDocLru) stFrozen `shouldBe` Just True
+            wsField (\ ws -> lruMember dPending.id ws.cache.cachedDocLru) stFrozen `shouldBe` Just True
+            wsField (\ ws -> lruMember dSaveOp.id ws.cache.cachedDocLru) stFrozen `shouldBe` Just True
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stFrozen `shouldBe` Just False
+            wsField (\ ws -> ws.editor.writingStats.cachedWritingStatsSource) stFrozen `shouldBe` Just ("" :: Text)
+            wsField (\ ws -> ws.account.viewCache.vcBackupPlan) stFrozen `shouldBe` Just Nothing
+            wsField (\ ws -> Map.null ws.account.viewCache.vcDocTimestamps.dtcEntries) stFrozen `shouldBe` Just True
+
+            -- TabBecameVisible rebuilds previewCache & outline when visible WITHOUT bumping vcDraftBodySeq
+            (stVisible, _) <- runActionQueue env [LifecycleAct TabBecameVisible] stFrozen
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stVisible `shouldBe` Just True
+            wsField (\ ws -> ws.editor.outline.hasCachedOutline) stVisible `shouldBe` Just True
+            wsField (\ ws -> ws.account.viewCache.vcDraftBodySeq) stVisible `shouldBe` Just 7
+
+            -- TabBecameVisible in ModeEdit with inspector closed does NOT parse preview
+            let stFrozenEdit :: ClientState
+                stFrozenEdit = withWs
+                    (\ ws -> ws
+                        { editor = ws.editor { editorViewMode = OS.ModeEdit }
+                        , ui     = ws.ui { inspectorTab = Nothing }
+                        }
+                    )
+                    stFrozen
+            (stVisibleEdit, _) <- runActionQueue env [LifecycleAct TabBecameVisible] stFrozenEdit
+            wsField (\ ws -> ws.editor.previewCache.hasCachedPreview) stVisibleEdit `shouldBe` Just False
+            wsField (\ ws -> ws.editor.outline.hasCachedOutline) stVisibleEdit `shouldBe` Just False
 

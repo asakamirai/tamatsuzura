@@ -89,3 +89,4 @@ TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M83
 | M81 | Android PWA アプリ切替時の UX 改善観点の洗い出し（全 5 カテゴリ・28 観点策定） | **完了** | [M81.md](./M81.md) |
 | M82 | Android PWA アプリ切替 UX 改善の技術評価・採否決定および実装マイルストーン（M83〜M86）起票 | **完了** | [M82.md](./M82.md) |
 | M83 | Android PWA 起動即効高速化・SW Static Routing バイパス・Page Lifecycle／実機診断基盤（CPU 4x 228 KiB: 1,623→825 ms） | **完了** | [M83.md](./M83.md) |
+| M84 | Android PWA Wasm バイナリ＆メモリフットプリント抜本削減・LMK 耐性強化（Wasm 19.25→12.71 MiB / リニアメモリ -27〜-31% / `hidden`・`freeze` 解放） | **完了** | [M84.md](./M84.md) |

@@ -593,7 +593,7 @@ export function findMatchIndexBinarySearch(starts, ends, selFrom, selTo) {
  */
 export function createSearchMatchCache(maxQueriesPerDoc = MAX_CACHED_QUERIES_PER_DOC) {
   const cap = Number.isInteger(maxQueriesPerDoc) && maxQueriesPerDoc > 0 ? maxQueriesPerDoc : MAX_CACHED_QUERIES_PER_DOC;
-  const cache = new WeakMap();
+  let cache = new WeakMap();
   return {
     getOrCompute(doc, params, computeFn) {
       if (!doc || typeof doc !== "object") {
@@ -616,6 +616,9 @@ export function createSearchMatchCache(maxQueriesPerDoc = MAX_CACHED_QUERIES_PER
       }
       perDoc.set(key, entry);
       return entry;
+    },
+    clear() {
+      cache = new WeakMap();
     },
   };
 }

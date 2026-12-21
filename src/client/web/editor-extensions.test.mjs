@@ -455,6 +455,11 @@ test("M64 Phase 1: findMatchIndexBinarySearch and createSearchMatchCache perform
   assert.equal(computeCount, 4);
   cache.getOrCompute(docA, { query: "foo" }, compute);
   assert.equal(computeCount, 5);
+
+  // Explicit clear() drops all cached search match entries immediately (M84 P-MEM-05)
+  cache.clear();
+  cache.getOrCompute(docA, { query: "foo" }, compute);
+  assert.equal(computeCount, 6);
 });
 
 test("M64 Phase 1: createCursorMovedThrottle emits leading immediately, coalesces rapid bursts into 1 trailing emit, and cancels cleanly", () => {

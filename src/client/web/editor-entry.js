@@ -72,6 +72,7 @@ import {
   buildSearchQueryObject,
   buildWikiLinkAutocompleteExt,
   clampUtf16Offset,
+  clearEditorAuxiliaryCaches,
   computeEditorStats,
   computeImeAutoCloseSpec,
   computeSearchStatus,
@@ -215,6 +216,7 @@ class TamaTsuzuraEditorManager {
     this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
     this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
+    this.handleBackgroundMemoryRelease = this.handleBackgroundMemoryRelease.bind(this);
     if (typeof window !== "undefined") {
       window.addEventListener("keydown", this.handleGlobalKeyDown, { capture: true });
       window.addEventListener("mousedown", this.handleGlobalMouseDown, { capture: true });
@@ -224,6 +226,8 @@ class TamaTsuzuraEditorManager {
       lifecycle.onPageHide(this.handleLifecycleFlush, 10),
       lifecycle.onBeforeUnload(this.handleLifecycleFlush, 10),
       lifecycle.onHidden(this.handleVisibilityChange, 10),
+      lifecycle.onHidden(this.handleBackgroundMemoryRelease, 80),
+      lifecycle.onFreeze(this.handleBackgroundMemoryRelease, 80),
     ];
   }
   // Debounce full-document serialization across JS <-> Wasm during continuous typing.
@@ -1245,8 +1249,13 @@ class TamaTsuzuraEditorManager {
     this.hostElement = null;
   }
 
+  handleBackgroundMemoryRelease() {
+    this.releasePreservedMountState();
+  }
+
   releasePreservedMountState() {
     this.preservedMountState = null;
+    clearEditorAuxiliaryCaches();
   }
 
   resetEditor() {

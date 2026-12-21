@@ -49,6 +49,7 @@ module TamaTsuzura.Client.State.DocHelpers
     , documentFromPendingSave
     , insertCachedDocWithLru
     , resizeCachedDocLruForDevice
+    , releaseWorkspaceBackgroundMemory
     , touchCachedDoc
     , filterOfflineSummariesForState
     , computeOfflineSearchMatchesForState
@@ -100,6 +101,8 @@ import           TamaTsuzura.Client.EditorBridge
     ( DocLinkCandidate(..)
     , EditorSearchStatus(..)
     , computeTextStats
+    , defaultReadingSpeedCpm
+    , emptyWritingStats
     )
 import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
@@ -126,9 +129,11 @@ import           TamaTsuzura.Client.State
     ( ActiveEditor(..)
     , ActiveSaveOp(..)
     , AuthFormState(..)
+    , BackupZipModalState(..)
     , ClientState(..)
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
+    , DocTimestampsCache(..)
     , DraftReconcileResult(..)
     , EditorDraft(..)
     , EditorViewMode(..)
@@ -137,18 +142,24 @@ import           TamaTsuzura.Client.State
     , LruCache(..)
     , MergePreviewBaseline(..)
     , MergeSession(..)
+    , OutlineState(..)
+    , PreviewCacheState(..)
     , QuickPaletteState(..)
     , SearchPanelState(..)
     , SecretText(..)
     , SessionState(..)
     , TagSuggestionItem(..)
+    , ViewCacheState(..)
+    , WsAccountState(..)
     , WsCacheState(..)
     , WsDraftState(..)
     , WsEditorState(..)
     , WsListState(..)
     , WsSyncState(..)
     , WsToolsState(..)
+    , WsTransferState(..)
     , WorkspaceState(..)
+    , WritingStatsState(..)
     , authModeUserId
     , defaultDiffLineLimit
     , effectiveCachedDocCap
@@ -156,6 +167,7 @@ import           TamaTsuzura.Client.State
     , filterStateToOfflineFilter
     , filterStateToTagFilter
     , lruElems
+    , lruEvictUnprotected
     , lruInsertWithTieBreaker
     , lruResize
     , lruSize
@@ -205,7 +217,7 @@ import           TamaTsuzura.Common.DocLink
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
-    , DocumentFormat
+    , DocumentFormat(..)
     , DocumentId
     , DocumentLifecycle(..)
     , DocumentSummary(..)
@@ -897,6 +909,62 @@ resizeCachedDocLruForDevice st =
             in  if ws.cache.cachedDocLru.capacity == cap && lruSize ws.cache.cachedDocLru <= cap
                     then ws
                     else ws { cache = ws.cache { cachedDocLru = lruResize (`Set.member` protected) cap ws.cache.cachedDocLru } }
+
+-- | バックグラウンド退避 (@visibilitychange: hidden@ / @freeze@) 時に再構築可能な派生キャッシュを解放する (M84 P-MEM-05)。
+-- 編集中のドラフト ('activeEditor')、未同期保存キュー ('pendingSaves')、保存処理中対象、
+-- デバウンス世代番号、および 'cachedDocLru' の容量上限設定は一切破壊せず保持する。
+releaseWorkspaceBackgroundMemory :: ClientState -> ClientState
+releaseWorkspaceBackgroundMemory = modifyWorkspace $ \ ws ->
+    let protected :: Set DocumentId
+        protected = protectedDocIdsForWs ws
+
+        trimmedLru :: LruCache DocumentId CachedDocument
+        trimmedLru = lruEvictUnprotected (`Set.member` protected) ws.cache.cachedDocLru
+
+        clearedPreview :: PreviewCacheState
+        clearedPreview = ws.editor.previewCache
+            { hasCachedPreview        = False
+            , cachedPreviewFormat     = FormatMarkdown
+            , cachedPreviewSource     = ""
+            , cachedPreviewBlocks     = []
+            , cachedPreviewHeadings   = []
+            , cachedPreviewCodeTokens = Map.empty
+            }
+
+        clearedOutline :: OutlineState
+        clearedOutline = ws.editor.outline
+            { hasCachedOutline     = False
+            , cachedOutlineSource  = ""
+            , cachedOutlineEntries = []
+            }
+
+        clearedStats :: WritingStatsState
+        clearedStats = ws.editor.writingStats
+            { cachedWritingStatsSource = ""
+            , cachedWritingStatsFormat = FormatMarkdown
+            , cachedWritingStatsSpeed  = defaultReadingSpeedCpm
+            , cachedWritingStats       = emptyWritingStats
+            }
+
+        clearedViewCache :: ViewCacheState
+        clearedViewCache = ws.account.viewCache
+            { vcExportModal   = Nothing
+            -- Preserve frozen backup plan while a ZIP/JSON restore loop is active (bpcFrozenForRestore invariant).
+            , vcBackupPlan    = if ws.transfer.backupZip.isRestoring then ws.account.viewCache.vcBackupPlan else Nothing
+            , vcMergePreview  = Nothing
+            , vcPalette       = Nothing
+            , vcDiffRender    = Map.empty
+            , vcDocTimestamps = ws.account.viewCache.vcDocTimestamps { dtcEntries = Map.empty }
+            }
+    in  ws
+            { editor  = ws.editor
+                { previewCache = clearedPreview
+                , outline      = clearedOutline
+                , writingStats = clearedStats
+                }
+            , cache   = ws.cache { cachedDocLru = trimmedLru }
+            , account = ws.account { viewCache = clearedViewCache }
+            }
 
 protectedDocIdsForWs :: WorkspaceState -> Set DocumentId
 protectedDocIdsForWs ws =

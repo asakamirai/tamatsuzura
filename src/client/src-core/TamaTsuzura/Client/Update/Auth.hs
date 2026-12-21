@@ -70,6 +70,7 @@ module TamaTsuzura.Client.Update.Auth
     , handleTabBecameVisible
     , handleVisibilityAuthChecked
     , handleTabBecameHidden
+    , handlePageBecameFrozen
     , handleBootCachedAuthScrubChecked
     , handlePwaStandaloneDetected
     , handlePwaRestoreTargetLoaded
@@ -295,6 +296,7 @@ import           TamaTsuzura.Client.Update.Core
     , triggerRevalidateOfflineAuth
     , syncDisplaySettingsToDomAndEditor
     , syncMemoryLimitsForDevice
+    , releaseBackgroundMemory
     , resetEditorForDocumentLeave
     , syncEditorShortcuts
     , triggerRefreshWorkspace
@@ -2504,7 +2506,8 @@ handleVisibilityAuthChecked env seqNo eSession = do
                     | otherwise               -> pure ()
             _ -> pure ()
 
--- | 'TabBecameHidden' アクションを処理する: ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった (カーソルバッチ同期トリガ)
+-- | 'TabBecameHidden' アクションを処理する: ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった際に
+-- カーソル・設定のバッチ同期を試行し、その後再構築可能な派生キャッシュを解放する (M84 P-MEM-05)。
 handleTabBecameHidden :: ClientEnv -> Effect () () ClientState ClientAction
 handleTabBecameHidden env = do
     flushDirtyCursorsToServer env
@@ -2522,6 +2525,11 @@ handleTabBecameHidden env = do
                 && stNow.device.networkStatus == NetworkOnline
                 && isJust (authModeSession modeNow)) $
             pushUserPreferencesToServer env
+    releaseBackgroundMemory env
+
+-- | 'PageBecameFrozen' アクションを処理する: ブラウザ凍結 (@freeze@) 直前に再構築可能な派生キャッシュを即時解放する (M84 P-MEM-05)。
+handlePageBecameFrozen :: ClientEnv -> Effect () () ClientState ClientAction
+handlePageBecameFrozen = releaseBackgroundMemory
 
 -- | 'BootCachedAuthScrubChecked' アクションを処理する: 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、
 -- 残留表示設定をゲスト基準へ戻すとともに PWA スタンドアロン復元対象文書 ID を引き継ぐ (認証世代, 前回キャッシュ所有者, PWA 復元対象文書 ID)

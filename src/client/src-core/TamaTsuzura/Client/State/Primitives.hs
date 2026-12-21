@@ -43,6 +43,7 @@ module TamaTsuzura.Client.State.Primitives
     , lruTouch
     , lruAdjust
     , lruDelete
+    , lruEvictUnprotected
     , lruWithoutKeys
     , lruFilter
     , lruResize
@@ -346,6 +347,22 @@ lruResize isProtected newCap cache =
             , accessOrder = finalOrder
             , capacity    = maxCap
             }
+
+-- | 保護キー述語 (@isProtected@) が 'False' のエントリをすべて追い出し、
+-- 容量上限 (@capacity@) および保護エントリのアクセス順位を保持したまま返す (M84 P-MEM-05)。
+lruEvictUnprotected :: forall k v. (k -> Bool) -> LruCache k v -> LruCache k v
+lruEvictUnprotected isProtected cache =
+    let keptEntries :: Map k v
+        keptEntries = Map.filterWithKey (\ k _ -> isProtected k) cache.entries
+
+        keptOrder :: Map k Int
+        keptOrder = Map.filterWithKey (\ k _ -> isProtected k) cache.accessOrder
+    in  if Map.size keptEntries == Map.size cache.entries
+            then cache
+            else cache
+                { entries     = keptEntries
+                , accessOrder = keptOrder
+                }
 
 -- | 既存エントリを優先して外部マップの不足エントリを容量上限内でマージする（一括読込復元用）。
 -- 新規取り込み分はコールドエントリ (@accessOrder = 0@) として追加し、既存のアクセス順位を保ったまま優先的に追い出されるようにする。

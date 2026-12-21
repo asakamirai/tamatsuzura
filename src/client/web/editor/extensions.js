@@ -148,9 +148,15 @@ function buildInitialSelection(doc, payload) {
   return undefined;
 }
 
-const docCodePointCache = new WeakMap();
-const docFoldIndexCache = new WeakMap();
+let docCodePointCache = new WeakMap();
+let docFoldIndexCache = new WeakMap();
 const searchMatchCache = createSearchMatchCache(MAX_CACHED_QUERIES_PER_DOC);
+
+function clearEditorAuxiliaryCaches() {
+  docCodePointCache = new WeakMap();
+  docFoldIndexCache = new WeakMap();
+  searchMatchCache.clear();
+}
 
 function getMarkdownFoldIndex(doc) {
   if (!doc) {
@@ -1277,6 +1283,7 @@ export {
   buildSearchQueryObject,
   buildWikiLinkAutocompleteExt,
   clampUtf16Offset,
+  clearEditorAuxiliaryCaches,
   computeEditorStats,
   computeImeAutoCloseSpec,
   computeSearchStatus,

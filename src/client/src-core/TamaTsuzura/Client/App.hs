@@ -599,6 +599,7 @@ import           TamaTsuzura.Client.OfflineSync
     , coarsePointerSub
     , idleAutoSaveIntervalMs
     , networkStatusSub
+    , pageFreezeSub
     , tabHiddenSub
     , tabSyncEventsSub
     , tabVisibleSub
@@ -1317,9 +1318,10 @@ postHookDocumentTransition env st0 action = do
         isDraftDiffRefreshAction _                                          = False
 
         isNoOpAuthOrRefreshAction :: ClientAction -> Bool
-        isNoOpAuthOrRefreshAction (AuthAct SubmitAuthForm) = True
-        isNoOpAuthOrRefreshAction (AuthAct RefreshAll)     = True
-        isNoOpAuthOrRefreshAction _                        = False
+        isNoOpAuthOrRefreshAction (AuthAct SubmitAuthForm)          = True
+        isNoOpAuthOrRefreshAction (AuthAct RefreshAll)              = True
+        isNoOpAuthOrRefreshAction (LifecycleAct TabBecameVisible)   = True
+        isNoOpAuthOrRefreshAction _                                 = False
     when (mayChangeSelectedDocument action && docMetaChanged) $
         UpdateCore.modifyWorkspaceM (\ ws -> ws { editor = ws.editor { selectedRefreshSeq = nextReqSeq ws.editor.selectedRefreshSeq } })
     when (hasActiveDoc && not (isNoOpAuthOrRefreshAction action)
@@ -1561,46 +1563,50 @@ postHookViewCacheSync ::
     -> UiMessages
     -> ClientAction
     -> Effect () () ClientState ClientAction
-postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action = do
-    stBeforeViewCache <- get
-    let preservePaletteCache :: Bool
-        preservePaletteCache =
-            isCommandPaletteOpen st0
-                && isCommandPaletteOpen stBeforeViewCache
-                && fmap (.tools.quickPalette.paletteMode) (workspaceMaybe st0) == fmap (.tools.quickPalette.paletteMode) (workspaceMaybe stBeforeViewCache)
-                && fmap (.tools.quickPalette.commandPaletteQuery) (workspaceMaybe st0) == fmap (.tools.quickPalette.commandPaletteQuery) (workspaceMaybe stBeforeViewCache)
-                && prevLocale == nextLocale
-                && isPaletteCandidateInvariantAction action
+postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action = case action of
+    -- Background memory release (M84 P-MEM-05): never immediately rebuild cleared derived view caches.
+    LifecycleAct TabBecameHidden  -> pure ()
+    LifecycleAct PageBecameFrozen -> pure ()
+    _ -> do
+        stBeforeViewCache <- get
+        let preservePaletteCache :: Bool
+            preservePaletteCache =
+                isCommandPaletteOpen st0
+                    && isCommandPaletteOpen stBeforeViewCache
+                    && fmap (.tools.quickPalette.paletteMode) (workspaceMaybe st0) == fmap (.tools.quickPalette.paletteMode) (workspaceMaybe stBeforeViewCache)
+                    && fmap (.tools.quickPalette.commandPaletteQuery) (workspaceMaybe st0) == fmap (.tools.quickPalette.commandPaletteQuery) (workspaceMaybe stBeforeViewCache)
+                    && prevLocale == nextLocale
+                    && isPaletteCandidateInvariantAction action
 
-        shouldSyncTimestamps :: Bool
-        shouldSyncTimestamps =
-            mayAffectDocTimestamps action
-                || st0.device.tzOffsetMinutes /= stBeforeViewCache.device.tzOffsetMinutes
-                || prevLocale /= nextLocale
-                || withWorkspaceOr False
-                    (\ ws -> Map.null ws.account.viewCache.vcDocTimestamps.dtcEntries && not (null ws.list.documentSummaries))
-                    stBeforeViewCache
-    modify $ \ s ->
-        let s1 :: ClientState
-            s1 = syncExportModalCache s
+            shouldSyncTimestamps :: Bool
+            shouldSyncTimestamps =
+                mayAffectDocTimestamps action
+                    || st0.device.tzOffsetMinutes /= stBeforeViewCache.device.tzOffsetMinutes
+                    || prevLocale /= nextLocale
+                    || withWorkspaceOr False
+                        (\ ws -> Map.null ws.account.viewCache.vcDocTimestamps.dtcEntries && not (null ws.list.documentSummaries))
+                        stBeforeViewCache
+        modify $ \ s ->
+            let s1 :: ClientState
+                s1 = syncExportModalCache s
 
-            s2 :: ClientState
-            s2 = syncBackupPlanCache s1
+                s2 :: ClientState
+                s2 = syncBackupPlanCache s1
 
-            s3 :: ClientState
-            s3 = syncMergePreviewCache nextMsgs s2
+                s3 :: ClientState
+                s3 = syncMergePreviewCache nextMsgs s2
 
-            s4 :: ClientState
-            s4 = syncPublicShareCache s3
+                s4 :: ClientState
+                s4 = syncPublicShareCache s3
 
-            s5 :: ClientState
-            s5 = syncDiffRenderCache nextMsgs s4
+                s5 :: ClientState
+                s5 = syncDiffRenderCache nextMsgs s4
 
-            s6 :: ClientState
-            s6 = if shouldSyncTimestamps then syncDocTimestampsCache nextMsgs s5 else s5
-        in  if preservePaletteCache
-                then s6
-                else syncPaletteCandidatesCache nextMsgs s6
+                s6 :: ClientState
+                s6 = if shouldSyncTimestamps then syncDocTimestampsCache nextMsgs s5 else s5
+            in  if preservePaletteCache
+                    then s6
+                    else syncPaletteCandidatesCache nextMsgs s6
 
 -- | すべての 'ClientAction' を各ドメイン更新モジュールへ網羅的に振り分ける内部ディスパッチャ (M79 RF-CLH-05)。
 updateClientCore :: ClientEnv -> ClientAction -> Effect () () ClientState ClientAction
@@ -1686,6 +1692,8 @@ handleLifecycleAction env action = case action of
         UpdateAuth.handleTabBecameVisible env
     TabBecameHidden ->
         UpdateAuth.handleTabBecameHidden env
+    PageBecameFrozen ->
+        UpdateAuth.handlePageBecameFrozen env
     PwaStandaloneDetected a1 ->
         UpdateAuth.handlePwaStandaloneDetected a1
     PwaRestoreTargetLoaded a1 a2 ->
@@ -1852,6 +1860,7 @@ mkClientComponent env renderView =
             , tabSyncEventsSub (OfflineSyncAct . TabEventReceived)
             , tabVisibleSub (LifecycleAct TabBecameVisible)
             , tabHiddenSub (LifecycleAct TabBecameHidden)
+            , pageFreezeSub (LifecycleAct PageBecameFrozen)
             , viewportNarrowSub (LifecycleAct . ViewportNarrowChanged)
             , viewportCompactSub (LifecycleAct . ViewportCompactChanged)
             , coarsePointerSub (LifecycleAct . CoarsePointerChanged)

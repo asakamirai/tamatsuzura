@@ -169,7 +169,9 @@ data LifecycleAction
     | TabBecameVisible
       -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
     | TabBecameHidden
-      -- ^ ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった (カーソルバッチ同期トリガ)
+      -- ^ ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった (カーソルバッチ同期・メモリ解放トリガ)
+    | PageBecameFrozen
+      -- ^ ブラウザがページを凍結 (@freeze@) する直前通知 (M84 P-MEM-05 即時メモリ解放トリガ)
     | PwaStandaloneDetected !Bool
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) の起動時判定結果 (M73 Phase 2)
     | PwaRestoreTargetLoaded !SessionSeq !(Maybe DocumentId)

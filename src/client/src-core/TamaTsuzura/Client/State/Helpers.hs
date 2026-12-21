@@ -43,6 +43,7 @@ module TamaTsuzura.Client.State.Helpers
     , applyPendingSaveToDocument
     , documentFromPendingSave
     , insertCachedDocWithLru
+    , releaseWorkspaceBackgroundMemory
     , resizeCachedDocLruForDevice
     , touchCachedDoc
     , filterOfflineSummariesForState
@@ -199,6 +200,7 @@ import TamaTsuzura.Client.State.DocHelpers
     , formatTagsInput
     , hasActiveFilters
     , insertCachedDocWithLru
+    , releaseWorkspaceBackgroundMemory
     , resizeCachedDocLruForDevice
     , isCurrentDocumentDirty
     , isDraftDirty

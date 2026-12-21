@@ -253,6 +253,7 @@ module TamaTsuzura.Client.State
     , lruTouch
     , lruAdjust
     , lruDelete
+    , lruEvictUnprotected
     , lruWithoutKeys
     , lruFilter
     , lruResize
@@ -440,6 +441,7 @@ import           TamaTsuzura.Client.State.Primitives
     , lruAdjust
     , lruDelete
     , lruElems
+    , lruEvictUnprotected
     , lruFilter
     , lruFromMap
     , lruInsert
