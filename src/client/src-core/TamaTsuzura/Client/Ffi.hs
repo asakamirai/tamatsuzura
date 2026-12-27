@@ -15,9 +15,11 @@ module TamaTsuzura.Client.Ffi
     , RawFetchResult(..)
     , defaultFetchTimeoutMs
     , encodeFetchMetaJson
+    , encodeFetchMetaJsonWithOptions
     , decodeFetchEnvelope
       -- * ブラウザ JSFFI エンドポイント
     , fetchRaw
+    , fetchRawWithOptions
     , discardBootPrefetch
     , readConfiguredApiBaseUrl
     , readConfiguredAppBasePath
@@ -59,11 +61,14 @@ module TamaTsuzura.Client.Ffi
     , readClientBuildInfo
     , readServiceWorkerStatus
     , readRuntimeDiagnostics
+    , decodeStoragePersistResultJson
+    , ensurePersistentStorage
     , checkServiceWorkerUpdate
     , rebuildAppCache
     ) where
 
 import           Control.Applicative   ((<|>))
+import           Control.Monad         (join)
 import           Data.Aeson            (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson            as Aeson
 import qualified Data.Aeson.Key        as AesonKey
@@ -199,27 +204,34 @@ data FetchJsMeta = FetchJsMeta
     { method    :: !Text
     , headers   :: ![(Text, Text)]
     , timeoutMs :: !Int
+    , keepalive :: !Bool
     } deriving (Eq)
 
 instance ToJSON FetchJsMeta where
-    toJSON meta = Aeson.object
+    toJSON meta = Aeson.object $
         [ "method"    Aeson..= meta.method
         , "headers"   Aeson..= Aeson.object
             [ AesonKey.fromText k Aeson..= v
             | (k, v) <- meta.headers
             ]
         , "timeoutMs" Aeson..= meta.timeoutMs
-        ]
+        ] <> [ "keepalive" Aeson..= True | meta.keepalive ]
 
 -- | リクエストボディを除いた HTTP メソッド・ヘッダ・タイムアウト設定のみを軽量 JSON へエンコードする。
 -- 数 MB のリクエストボディを JSON 文字列として二重エスケープ・再パースするメモリ負荷を避けるため、
 -- ボディ本体は別引数で直接 JS へ渡す。
 encodeFetchMetaJson :: Text -> [(Text, Text)] -> Int -> Text
 encodeFetchMetaJson methodName reqHeaders timeoutMsVal =
+    encodeFetchMetaJsonWithOptions methodName reqHeaders timeoutMsVal False
+
+-- | 離脱時の @keepalive@ 指定有無を含めて軽量 Fetch メタデータ JSON をエンコードする (M85 P-SYNC-02)。
+encodeFetchMetaJsonWithOptions :: Text -> [(Text, Text)] -> Int -> Bool -> Text
+encodeFetchMetaJsonWithOptions methodName reqHeaders timeoutMsVal useKeepalive =
     TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode FetchJsMeta
         { method    = methodName
         , headers   = reqHeaders
         , timeoutMs = timeoutMsVal
+        , keepalive = useKeepalive
         }
 
 -- | JSFFI から返却される軽量テキストエンベロープ
@@ -280,7 +292,7 @@ normalizeHeaderValue mRaw = case fmap Txt.strip mRaw of
 
 #ifdef WASM
 foreign import javascript safe
-    "(async () => { const meta = JSON.parse($2); const bp = globalThis.__tamatsuzura && globalThis.__tamatsuzura.bootPrefetch; if (meta.method === 'GET' && !$3 && bp && typeof bp.consume === 'function') { try { const prefetched = await bp.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const res = await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); const etag = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('ETag') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK3\\n' + res.status + '\\n' + authUserId + '\\n' + etag + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
+    "(async () => { const meta = JSON.parse($2); const bp = globalThis.__tamatsuzura && globalThis.__tamatsuzura.bootPrefetch; if (meta.method === 'GET' && !$3 && bp && typeof bp.consume === 'function') { try { const prefetched = await bp.consume($1, meta.method, meta.headers); if (typeof prefetched === 'string') { return prefetched; } } catch (_err) {} } const controller = typeof AbortController !== 'undefined' ? new AbortController() : null; const timeoutMs = typeof meta.timeoutMs === 'number' && meta.timeoutMs > 0 ? meta.timeoutMs : 30000; const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null; try { const init = { method: meta.method, headers: meta.headers, credentials: 'same-origin', cache: 'no-store' }; if (controller) { init.signal = controller.signal; } if ($3) { init.body = $4; } const ka = globalThis.__tamatsuzura && globalThis.__tamatsuzura.keepalive; const res = (meta.keepalive && ka && typeof ka.fetchWithFallback === 'function') ? await ka.fetchWithFallback($1, init, { keepalive: true }) : await fetch($1, init); const bodyText = await res.text(); const authUserId = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('X-TamaTsuzura-User-Id') || '') : '').replace(/[\\r\\n]/g, ''); const etag = (res.headers && typeof res.headers.get === 'function' ? (res.headers.get('ETag') || '') : '').replace(/[\\r\\n]/g, ''); return 'OK3\\n' + res.status + '\\n' + authUserId + '\\n' + etag + '\\n' + bodyText; } catch (err) { const isTimeout = Boolean(err && (err.name === 'AbortError' || err.name === 'TimeoutError')); const msg = isTimeout ? ('Request timed out after ' + timeoutMs + 'ms') : ((err && err.message) ? String(err.message) : String(err)); return 'ERR\\n' + msg; } finally { if (timer !== null) { clearTimeout(timer); } } })()"
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
@@ -360,6 +372,10 @@ foreign import javascript safe
     jsReadRuntimeDiagnosticsJson :: IO JSVal
 
 foreign import javascript safe
+    "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.ensurePersistentStorageJson === 'function') { return await d.ensurePersistentStorageJson(); } } catch (_err) {} return '{\"supported\":false,\"persisted\":null,\"requested\":false}'; })()"
+    jsEnsurePersistentStorageJson :: IO JSVal
+
+foreign import javascript safe
     "(async () => { try { const d = globalThis.__tamatsuzura && globalThis.__tamatsuzura.diagnostics; if (d && typeof d.checkServiceWorkerUpdateJson === 'function') { return await d.checkServiceWorkerUpdateJson(); } return '{\"outcome\":\"unsupported\"}'; } catch (err) { const msg = err && err.message ? String(err.message) : String(err || 'Service Worker update check failed'); return JSON.stringify({ outcome: 'error', detail: msg }); } })()"
     jsCheckServiceWorkerUpdateJson :: IO JSVal
 
@@ -373,10 +389,16 @@ foreign import javascript safe
 -- @cache: 'no-store'@ を明示指定して REST API 応答のブラウザ HTTP キャッシュ残留を防ぐ。
 -- ネイティブ GHC ビルド時 (非 Wasm) はテスト用のトランスポート注入を前提とし、明示的な失敗結果を返す。
 fetchRaw :: Text -> Text -> [(Text, Text)] -> Maybe ByteString -> IO RawFetchResult
+fetchRaw url methodName reqHeaders mBodyBytes =
+    fetchRawWithOptions url methodName reqHeaders mBodyBytes False
+
+-- | 離脱時の @keepalive@ 要求有無を指定してブラウザ Fetch API リクエストを実行する (M85 P-SYNC-02)。
+-- JS ブリッジ側の合算 64 KiB 枠を超える場合は自動的に通常 @fetch@ へフォールバックする。
+fetchRawWithOptions :: Text -> Text -> [(Text, Text)] -> Maybe ByteString -> Bool -> IO RawFetchResult
 #ifdef WASM
-fetchRaw url methodName reqHeaders mBodyBytes = do
+fetchRawWithOptions url methodName reqHeaders mBodyBytes useKeepalive = do
     let metaJson :: Text
-        metaJson = encodeFetchMetaJson methodName reqHeaders defaultFetchTimeoutMs
+        metaJson = encodeFetchMetaJsonWithOptions methodName reqHeaders defaultFetchTimeoutMs useKeepalive
 
         hasBody :: Bool
         hasBody = case mBodyBytes of
@@ -394,7 +416,7 @@ fetchRaw url methodName reqHeaders mBodyBytes = do
         Nothing     -> RawFetchFailed "JSFFI fetch returned a non-string value"
         Just rawTxt -> decodeFetchEnvelope rawTxt
 #else
-fetchRaw _url _methodName _reqHeaders _mBodyBytes =
+fetchRawWithOptions _url _methodName _reqHeaders _mBodyBytes _useKeepalive =
     pure (RawFetchFailed "Browser Fetch API is only available in the WebAssembly runtime")
 #endif
 
@@ -883,6 +905,27 @@ readRuntimeDiagnostics = do
     pure (maybe emptyRuntimeDiagnostics decodeRuntimeDiagnosticsJson mRawTxt)
 #else
 readRuntimeDiagnostics = pure emptyRuntimeDiagnostics
+#endif
+
+-- | JS 診断ブリッジが返した @ensurePersistentStorageJson@ 応答から永続化結果 ('Just True' / 'Just False' / 'Nothing') を純粋デコードする (M85 P-SYNC-05)。
+decodeStoragePersistResultJson :: Text -> Maybe Bool
+decodeStoragePersistResultJson rawJson = do
+    val <- Aeson.decodeStrict' (TxtEnc.encodeUtf8 rawJson)
+    join (AesonTypes.parseMaybe parsePersisted val)
+  where
+    parsePersisted :: Aeson.Value -> AesonTypes.Parser (Maybe Bool)
+    parsePersisted = Aeson.withObject "StoragePersistResult" $ \ obj ->
+        obj Aeson..:? "persisted"
+
+-- | @navigator.storage.persisted()@ を確認し、未保護であれば静かに @navigator.storage.persist()@ を 1 回試行する (M85 P-SYNC-05)。
+ensurePersistentStorage :: IO (Maybe Bool)
+#ifdef WASM
+ensurePersistentStorage = do
+    rawVal  <- jsEnsurePersistentStorageJson
+    mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+    pure (mRawTxt >>= decodeStoragePersistResultJson)
+#else
+ensurePersistentStorage = pure Nothing
 #endif
 
 -- | 診断用の所要時間 (ミリ秒) を小数第 1 位までのテキストへ整形する。

@@ -10,6 +10,9 @@ module TamaTsuzura.Client.Update.Core
     , syncBrowserUrl
     , isShowingDocumentUrl
     , currentAppRoute
+    , dozeAuthRetryDelayMs
+    , isDozeRetryableNetworkError
+    , getCurrentUserWithDozeRetry
     , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
     , createLocalOfflineDocument
@@ -86,6 +89,8 @@ module TamaTsuzura.Client.Update.Core
     , ensureSidebarWorkspaceLoaded
     , ensureHealthFetchedForUnauth
     , schedulePostOpenIdleHydration
+    , requestPersistentStorageIfEligible
+    , schedulePersistentStorageCheckAfterIdle
     , loadDocLocalBootstrapWithFallback
     , checkProtectedLocalDataWithFallback
     , formatPrefsPickError
@@ -93,15 +98,18 @@ module TamaTsuzura.Client.Update.Core
 
 import TamaTsuzura.Client.Update.Core.AuthGuard
     ( cacheAuthProfileLocally
+    , dozeAuthRetryDelayMs
     , ensureHealthFetchedForUnauth
     , enterInvalidPublicShareRoute
     , enterPublicShareRoute
     , executeLogout
     , finalizeLocalLogout
+    , getCurrentUserWithDozeRetry
     , guardAuthResponse
     , guardProfileAuthResponse
     , handleAuthUserMismatch
     , handleSessionExpired
+    , isDozeRetryableNetworkError
     , isOfflineLogoutContext
     , triggerRevalidateOfflineAuth
     , withAuthedApi
@@ -179,6 +187,8 @@ import TamaTsuzura.Client.Update.Core.WorkspaceSync
     , reloadDocumentsForCurrentFilter
     , reloadTagsAndFolders
     , requestDocumentBacklinks
+    , requestPersistentStorageIfEligible
+    , schedulePersistentStorageCheckAfterIdle
     , schedulePostOpenIdleHydration
     , scheduleReconnectProbeIfOnline
     , scheduleSyncBackoffRetry

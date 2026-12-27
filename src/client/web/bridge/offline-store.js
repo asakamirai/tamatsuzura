@@ -89,6 +89,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.ownerViewModeClearGen = new Map();
     this.activeCursorContext = null;
     this.isPageUnloading = false;
+    this.isPageFreezing = false;
     this.beforeUnloadResetTimer = null;
 
     this.handleOnline = this.handleOnline.bind(this);
@@ -105,14 +106,19 @@ class TamaTsuzuraOfflineStoreBridge {
     this._onLifecycleVisible = () => {
       this.clearBeforeUnloadResetTimer();
       this.isPageUnloading = false;
+      this.isPageFreezing = false;
       this.emitTabVisible();
     };
     this._onLifecycleFreeze = () => {
+      this.isPageFreezing = true;
+      this.flushPendingCursorPositions();
+      this.emitLiveEditorCursorBeforeHide();
       this.emitPageFreeze();
     };
     this._onLifecycleResume = () => {
       this.clearBeforeUnloadResetTimer();
       this.isPageUnloading = false;
+      this.isPageFreezing = false;
       this.emitPageResume();
     };
 
@@ -172,6 +178,7 @@ class TamaTsuzuraOfflineStoreBridge {
     this.pendingCursorRecords.clear();
     this.clearBeforeUnloadResetTimer();
     this.isPageUnloading = false;
+    this.isPageFreezing = false;
     this.tabHiddenListeners.clear();
     this.pageFreezeListeners.clear();
     this.pageResumeListeners.clear();
@@ -215,6 +222,7 @@ class TamaTsuzuraOfflineStoreBridge {
   handlePageShow() {
     this.clearBeforeUnloadResetTimer();
     this.isPageUnloading = false;
+    this.isPageFreezing = false;
   }
 
   handleBeforeUnload() {
@@ -853,6 +861,7 @@ class TamaTsuzuraOfflineStoreBridge {
 
     const isClosingOrHidden =
       this.isPageUnloading ||
+      this.isPageFreezing ||
       (typeof document !== "undefined" && document.visibilityState === "hidden");
     if (isClosingOrHidden) {
       this.pendingCursorRecords.delete(key);
@@ -923,6 +932,7 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     const isClosingOrHidden =
       this.isPageUnloading ||
+      this.isPageFreezing ||
       (typeof document !== "undefined" && document.visibilityState === "hidden");
     this.cancelPendingCursor(record.ownerId, record.docId);
     this.persistCursorRecords([record], !isClosingOrHidden);

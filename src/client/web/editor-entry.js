@@ -226,6 +226,7 @@ class TamaTsuzuraEditorManager {
       lifecycle.onPageHide(this.handleLifecycleFlush, 10),
       lifecycle.onBeforeUnload(this.handleLifecycleFlush, 10),
       lifecycle.onHidden(this.handleVisibilityChange, 10),
+      lifecycle.onFreeze(this.handleLifecycleFlush, 10),
       lifecycle.onHidden(this.handleBackgroundMemoryRelease, 80),
       lifecycle.onFreeze(this.handleBackgroundMemoryRelease, 80),
     ];
@@ -258,7 +259,10 @@ class TamaTsuzuraEditorManager {
       clearTimeout(this.bodySyncTimer);
       this.bodySyncTimer = null;
     }
-    if (!(this.hasPendingBodySync || this.pendingCompositionSync) || !this.view) {
+    if (
+      !(this.hasPendingBodySync || this.pendingCompositionSync || this.macroReplaySession) ||
+      !this.view
+    ) {
       this.hasPendingBodySync = false;
       this.pendingCompositionSync = false;
       return;

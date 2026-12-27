@@ -1003,4 +1003,61 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       editorMgr.pendingLazyMacroReplay = prevPendingLazy;
     }
   });
+
+  it("flushes active EditContext / IME composition buffer on handleLifecycleFlush (freeze / pagehide) before background release (M85 P-SYNC-01)", () => {
+    const editorMgr = getBridge("editor");
+    const prevStorage = getBridge("storage");
+    const prevView = editorMgr.view;
+    const prevDocId = editorMgr.currentDocId;
+    const prevSyncVer = editorMgr.currentSyncVersion;
+    const prevPendingComp = editorMgr.pendingCompositionSync;
+    const prevPendingBody = editorMgr.hasPendingBodySync;
+
+    const events = [];
+    const listener = (raw) => events.push({ source: "editor", payload: JSON.parse(raw) });
+    editorMgr.listeners.add(listener);
+    let capturedBeforeEmit = null;
+    setBridge("storage", {
+      capturePendingEditorBody() {
+        capturedBeforeEmit = {
+          pendingCompositionSync: editorMgr.pendingCompositionSync,
+          docText: editorMgr.view.state.doc.toString(),
+        };
+        events.push({ source: "storage-capture" });
+      },
+    });
+
+    try {
+      const cmState = EditorState.create({ doc: "漢字変換前のひらがなバッファ" });
+      editorMgr.view = {
+        state: cmState,
+        scrollDOM: { scrollTop: 0 },
+      };
+      editorMgr.currentDocId = "doc-ime-freeze";
+      editorMgr.currentSyncVersion = 5;
+      editorMgr.hasPendingBodySync = false;
+      editorMgr.pendingCompositionSync = true;
+
+      editorMgr.handleLifecycleFlush({ type: "freeze" });
+
+      assert.deepEqual(capturedBeforeEmit, {
+        pendingCompositionSync: true,
+        docText: "漢字変換前のひらがなバッファ",
+      });
+      assert.equal(editorMgr.pendingCompositionSync, false);
+      assert.equal(events[0].source, "storage-capture");
+      const bodyEvt = events.find((e) => e.source === "editor" && e.payload.type === "bodyChanged");
+      assert.ok(bodyEvt, "handleLifecycleFlush must emit bodyChanged for uncommitted composition buffer");
+      assert.equal(bodyEvt.payload.body, "漢字変換前のひらがなバッファ");
+      assert.equal(bodyEvt.payload.docId, "doc-ime-freeze");
+    } finally {
+      editorMgr.listeners.delete(listener);
+      setBridge("storage", prevStorage || null);
+      editorMgr.view = prevView;
+      editorMgr.currentDocId = prevDocId;
+      editorMgr.currentSyncVersion = prevSyncVer;
+      editorMgr.pendingCompositionSync = prevPendingComp;
+      editorMgr.hasPendingBodySync = prevPendingBody;
+    }
+  });
 });

@@ -120,13 +120,14 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
 
         nextDev :: DeviceState
         nextDev = dev
-            { authSessionSeq    = nextSessionSeq dev.authSessionSeq
-            , displaySettings   = nextDisplay
-            , routing           = resetRoutingTransientState dev.routing
-            , editorSyncVersion = dev.editorSyncVersion + 1
-            , lastError         = mErr <|> dev.routing.pendingRouteError
-            , versionInfo       = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
-            , resetCounters     = advanceResetCountersFrom state
+            { authSessionSeq          = nextSessionSeq dev.authSessionSeq
+            , displaySettings         = nextDisplay
+            , routing                 = resetRoutingTransientState dev.routing
+            , editorSyncVersion       = dev.editorSyncVersion + 1
+            , lastError               = mErr <|> dev.routing.pendingRouteError
+            , versionInfo             = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
+            , storagePersistRequested = False
+            , resetCounters           = advanceResetCountersFrom state
             }
     in  setMaybeNotice mNotice ClientState
             { device  = nextDev
@@ -167,14 +168,15 @@ resetForWorkspaceMode nextMode mNextNet isOfflineCache mNotice state =
 
         nextDev :: DeviceState
         nextDev = dev
-            { authSessionSeq    = nextSessionSeq dev.authSessionSeq
-            , displaySettings   = nextDisplay
-            , networkStatus     = fromMaybe dev.networkStatus mNextNet
-            , routing           = resetRoutingTransientState dev.routing
-            , editorSyncVersion = dev.editorSyncVersion + 1
-            , lastError         = dev.routing.pendingRouteError
-            , versionInfo       = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
-            , resetCounters     = nextCounters
+            { authSessionSeq          = nextSessionSeq dev.authSessionSeq
+            , displaySettings         = nextDisplay
+            , networkStatus           = fromMaybe dev.networkStatus mNextNet
+            , routing                 = resetRoutingTransientState dev.routing
+            , editorSyncVersion       = dev.editorSyncVersion + 1
+            , lastError               = dev.routing.pendingRouteError
+            , versionInfo             = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
+            , storagePersistRequested = False
+            , resetCounters           = nextCounters
             }
     in  setMaybeNotice mNotice ClientState
             { device  = nextDev

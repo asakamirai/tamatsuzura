@@ -1565,8 +1565,9 @@ postHookViewCacheSync ::
     -> Effect () () ClientState ClientAction
 postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action = case action of
     -- Background memory release (M84 P-MEM-05): never immediately rebuild cleared derived view caches.
-    LifecycleAct TabBecameHidden  -> pure ()
-    LifecycleAct PageBecameFrozen -> pure ()
+    LifecycleAct TabBecameHidden        -> pure ()
+    LifecycleAct TabHiddenTimestamped{} -> pure ()
+    LifecycleAct PageBecameFrozen       -> pure ()
     _ -> do
         stBeforeViewCache <- get
         let preservePaletteCache :: Bool
@@ -1692,8 +1693,18 @@ handleLifecycleAction env action = case action of
         UpdateAuth.handleTabBecameVisible env
     TabBecameHidden ->
         UpdateAuth.handleTabBecameHidden env
+    TabHiddenTimestamped a1 a2 ->
+        UpdateAuth.handleTabHiddenTimestamped a1 a2
+    VisibilityCheckSkippedOnCooldown a1 ->
+        UpdateAuth.handleVisibilityCheckSkippedOnCooldown a1
     PageBecameFrozen ->
         UpdateAuth.handlePageBecameFrozen env
+    SelectedDocumentNotModified a1 a2 a3 ->
+        UpdateAuth.handleSelectedDocumentNotModified env a1 a2 a3
+    PersistentStorageIdleTimerFired a1 ->
+        UpdateAuth.handlePersistentStorageIdleTimerFired env a1
+    PersistentStorageChecked a1 a2 ->
+        UpdateAuth.handlePersistentStorageChecked a1 a2
     PwaStandaloneDetected a1 ->
         UpdateAuth.handlePwaStandaloneDetected a1
     PwaRestoreTargetLoaded a1 a2 ->

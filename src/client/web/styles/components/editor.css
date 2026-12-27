@@ -31,6 +31,23 @@
     color: var(--tt-surface-muted-text);
   }
 
+  .tt-state-swr-verifying {
+    background: var(--tt-surface-muted);
+    color: var(--tt-surface-muted-text);
+    border: 1px dashed var(--tt-border);
+  }
+
+  .tt-state-unsaved.tt-state-swr-verifying {
+    background: var(--tt-warn-bg);
+    color: var(--tt-warn-text);
+    border: 1px dashed currentColor;
+  }
+
+  .tt-save-btn-queued {
+    border-style: dashed;
+    cursor: progress;
+  }
+
   .tt-title-input:focus {
     outline: 2px solid var(--tt-focus-ring);
     outline-offset: 1px;

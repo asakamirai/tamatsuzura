@@ -111,6 +111,7 @@ import           TamaTsuzura.Client.App
     , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
+    , ConnectionStatus(..)
     , EditorDraft(..)
     , EditorViewMode(..)
     , MacroUiState(..)
@@ -259,6 +260,7 @@ import           TamaTsuzura.Client.Ffi
     , decodeFfiUnit
     , decodeRuntimeDiagnosticsJson
     , decodeServiceWorkerStatusJson
+    , decodeStoragePersistResultJson
     , decodeSwUpdateCheckResultJson
     , emptyBootTimingDiagnostics
     , emptyClientBuildInfo
@@ -270,7 +272,8 @@ import           TamaTsuzura.Client.Ffi
 import           TamaTsuzura.Client.FileTransfer      (FilePickResult(..), FileTransferClient(..))
 import           TamaTsuzura.Client.Ids               (mkJsHandle)
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( EditorToolsUiMessages(..)
+    , UiMessages(..)
     , VersionUiMessages(..)
     , formatApiClientError
     , formatApiErrorReason
@@ -496,6 +499,7 @@ import           TestHelpers
     , isLeftEither
     , withDocBody
     , withDocDeletedAt
+    , withDocRevision
     , expectPureTagSet
     , withDraftTitle
     , withFilterStatus
@@ -1641,6 +1645,7 @@ spec = do
                         { readClientBuildInfo      = pure sampleBuild
                         , readServiceWorkerStatus  = pure sampleSw
                         , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
+                        , ensurePersistentStorage  = pure Nothing
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateUpToDate, status = sampleSw }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-abc123def456"] }
                         }
@@ -1720,6 +1725,7 @@ spec = do
                         { readClientBuildInfo      = pure cliBuild
                         , readServiceWorkerStatus  = pure swBefore
                         , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
+                        , ensurePersistentStorage  = pure Nothing
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swAfter }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildReloaded, unregisteredCount = 1, deletedCaches = ["tamatsuzura-shell-oldcache1234"] }
                         }
@@ -1802,6 +1808,7 @@ spec = do
                         { readClientBuildInfo      = pure emptyClientBuildInfo
                         , readServiceWorkerStatus  = pure swInit
                         , readRuntimeDiagnostics   = pure emptyRuntimeDiagnostics
+                        , ensurePersistentStorage  = pure Nothing
                         , checkServiceWorkerUpdate = pure SwUpdateCheckResult { outcome = SwUpdateAvailable, status = swNewer }
                         , rebuildAppCache          = pure CacheRebuildResult { outcome = CacheRebuildFailed "cache error", unregisteredCount = 0, deletedCaches = [] }
                         }
@@ -4944,3 +4951,190 @@ spec = do
             wsAfterIdle.tools.quickPalette.localRecentLoaded `shouldBe` True
             wsAfterIdle.tools.quickPalette.recentDocIds `shouldBe` [doc.id]
             readIORef recentReadsRef >>= (`shouldBe` 1)
+
+        it "renders ModeSwrPending / swrPendingSave visual indicators, retains ETag across background body release for 304 post-cooldown refresh, and requests persistent storage on idle (M85 Phase 1)" $ do
+            -- 1. Pure decodeStoragePersistResultJson
+            decodeStoragePersistResultJson "{\"supported\":true,\"persisted\":true,\"requested\":true}" `shouldBe` Just True
+            decodeStoragePersistResultJson "{\"supported\":true,\"persisted\":false,\"requested\":true}" `shouldBe` Just False
+            decodeStoragePersistResultJson "{\"supported\":false,\"persisted\":null,\"requested\":false}" `shouldBe` Nothing
+            decodeStoragePersistResultJson "{malformed" `shouldBe` Nothing
+
+            -- 2. ModeSwrPending visual state pill, tooltip on SWR-locked actions, and swrPendingSave queued button state
+            session <- mkSampleAuthSession "user-m85-swr" "alice_swr" (Just "Alice")
+            docV1 <- mkSampleDocument "doc-m85-swr" "SWR 視覚確認"
+            let docV2 :: Document
+                docV2 = withDocBody (DocumentBody "他端末で更新された最新本文") (withDocRevision (nextRevisionNumber docV1.revision) docV1)
+                cap :: CachedAuthProfile
+                cap = CachedAuthProfile session.user sampleUtcTime (Just (addUTCTime 3600 sampleUtcTime))
+                bootSwr :: DocumentLocalBootstrap
+                bootSwr = emptyDocumentLocalBootstrap
+                    { cachedDocument = Just (CachedDocument session.user.id docV1 sampleUtcTime)
+                    }
+            (swrBaseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "pending"))
+            let swrPayload :: SwrBootPayload
+                swrPayload = SwrBootPayload
+                    { cachedProfile  = cap
+                    , targetDocId    = docV1.id
+                    , fromPwaRestore = False
+                    , bootstrap      = bootSwr
+                    }
+            let initSt :: ClientState
+                initSt = initialClientState bundledExtensions
+            (stSwrClean, _) <- runActionQueue swrBaseEnv
+                [ LifecycleAct (SwrBootProbeLoaded initSt.device.authSessionSeq (mkReqSeq 0) Nothing (Just swrPayload)) ]
+                initSt
+            isSwrPending stSwrClean `shouldBe` True
+            let cleanSwrHtml :: Text
+                cleanSwrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSwrClean (viewClient jaMessages stSwrClean)))
+            cleanSwrHtml `shouldSatisfy` Txt.isInfixOf "tt-state-swr-verifying"
+            cleanSwrHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.stateSwrVerifying
+            cleanSwrHtml `shouldSatisfy` Txt.isInfixOf ("data-doc-id=\"" <> toText docV1.id <> "\"")
+
+            -- User edits and presses Save during ModeSwrPending -> swrPendingSave == True renders queued save button
+            (stSwrDirty, _) <- runActionQueue swrBaseEnv
+                [ DocumentsAct (UpdateDraftTitle "SWR 中の編集タイトル")
+                , DocumentsAct SaveCurrentDocument
+                ]
+                stSwrClean
+            wsSwrDirty <- expectWorkspace stSwrDirty
+            wsSwrDirty.account.workspaceLoad.swrPendingSave `shouldBe` True
+            let queuedSwrHtml :: Text
+                queuedSwrHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stSwrDirty (viewClient jaMessages stSwrDirty)))
+            queuedSwrHtml `shouldSatisfy` Txt.isInfixOf "tt-save-btn-queued"
+            queuedSwrHtml `shouldSatisfy` Txt.isInfixOf jaMessages.editorToolsUi.actionSaveSwrQueued
+
+            -- 3. Background memory release drops EtagCache bodyBytes while keeping knownEtags across cursor keepalive PUT,
+            --    enabling 304 Not Modified on post-cooldown visibility resume; 200 OK refreshes clean document; idle requests persistent storage once
+            etagCache <- newEtagCache
+            nowRef <- newIORef sampleUtcTime
+            docRevisionOnServerRef <- newIORef (1 :: Int)
+            persistCallCountRef <- newIORef (0 :: Int)
+            seenHttpReqsRef <- newIORef ([] :: [HttpRequest])
+            let transport :: HttpTransport
+                transport = HttpTransport $ \ req -> do
+                    modifyIORef' seenHttpReqsRef (<> [req])
+                    let mInm :: Maybe Text
+                        mInm = lookup ifNoneMatchHeaderName req.headers
+                        uidHdr :: Maybe Text
+                        uidHdr = Just (toText session.user.id)
+                    case (req.method, req.url) of
+                        (MethodGet, "/api/me") ->
+                            pure (Right (HttpResponse 200 (encodeStrict session) uidHdr Nothing))
+                        (MethodGet, u) | u == "/api/documents/" <> toText docV1.id -> do
+                            curRev <- readIORef docRevisionOnServerRef
+                            if curRev == 1
+                                then if mInm == Just "W/\"doc-v1\""
+                                    then pure (Right (HttpResponse 304 "" uidHdr (Just "W/\"doc-v1\"")))
+                                    else pure (Right (HttpResponse 200 (encodeStrict docV1) uidHdr (Just "W/\"doc-v1\"")))
+                                else if mInm == Just "W/\"doc-v2\""
+                                    then pure (Right (HttpResponse 304 "" uidHdr (Just "W/\"doc-v2\"")))
+                                    else pure (Right (HttpResponse 200 (encodeStrict docV2) uidHdr (Just "W/\"doc-v2\"")))
+                        (MethodPut, "/api/me/cursors") ->
+                            pure (Right (HttpResponse 200 "{\"cursors\":[],\"server_time\":\"2026-12-27T00:00:00Z\"}" uidHdr Nothing))
+                        (MethodGet, "/api/me/cursors") ->
+                            pure (Right (HttpResponse 200 "{\"cursors\":[]}" uidHdr Nothing))
+                        (MethodGet, "/api/me/preferences") ->
+                            pure (Right (HttpResponse 200 "{\"version\":0,\"updated_at\":null,\"preferences\":{}}" uidHdr Nothing))
+                        _ ->
+                            pure (Right (HttpResponse 200 "{}" uidHdr Nothing))
+            (mockBaseEnv, _, _) <- mkMockClientEnv (\ _ -> pure (Left "unused"))
+            let envCond :: ClientEnv
+                envCond = withEnvDiagnostics
+                    noopSystemDiagnosticsClient
+                        { ensurePersistentStorage = do
+                            modifyIORef' persistCallCountRef (+ 1)
+                            pure (Just True)
+                        }
+                    mockBaseEnv
+                        { apiClient         = withEtagCache etagCache (ApiClient defaultApiBaseUrl transport Nothing Nothing)
+                        , getCurrentUtcTime = readIORef nowRef
+                        , router            = mockBaseEnv.router { readPathname = pure ("/documents/" <> toText docV1.id) }
+                        , offlineStore      = mockBaseEnv.offlineStore
+                            { checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                            , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
+                            }
+                        }
+
+            (stOpened, _) <- runActionQueue envCond [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            selectedDocId stOpened `shouldBe` Just docV1.id
+            -- Idle hydration requested persistent storage once and updated runtimeDiagnostics.storagePersisted
+            readIORef persistCallCountRef >>= (`shouldBe` 1)
+            stOpened.device.versionInfo.runtimeDiagnostics.storagePersisted `shouldBe` Just True
+
+            -- Move cursor, then hide tab: PUT /api/me/cursors uses keepalive=True and releaseBackgroundMemory drops EtagCache bodyBytes
+            (stMoved, _) <- runActionQueue envCond
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docV1.id) 4 20 False (Just sampleUtcTime))) ]
+                stOpened
+            writeIORef seenHttpReqsRef []
+            (stHidden, _) <- runActionQueue envCond [LifecycleAct TabBecameHidden] stMoved
+            hiddenReqs <- readIORef seenHttpReqsRef
+            let cursorPutReqs :: [HttpRequest]
+                cursorPutReqs = filter (\ r -> r.method == MethodPut && r.url == "/api/me/cursors") hiddenReqs
+            map (.keepalive) cursorPutReqs `shouldBe` [True]
+
+            -- Resume after 65s (>= 60s cooldown) while server doc is still v1: sends If-None-Match: W/"doc-v1", receives 304,
+            -- restores degraded ConnOnline, and clears noticeOpenedFromCache
+            let stHiddenWithCacheNotice :: ClientState
+                stHiddenWithCacheNotice =
+                    setAutoDismissNotice jaMessages.noticeOpenedFromCache
+                        (withDev (\ d -> d { connectionStatus = ConnError "transient" }) stHidden)
+            writeIORef seenHttpReqsRef []
+            writeIORef nowRef (addUTCTime 65 sampleUtcTime)
+            (stResumed304, _) <- runActionQueue envCond [LifecycleAct TabBecameVisible] stHiddenWithCacheNotice
+            resumed304Reqs <- readIORef seenHttpReqsRef
+            let docGet304 :: [HttpRequest]
+                docGet304 = filter (\ r -> r.method == MethodGet && r.url == "/api/documents/" <> toText docV1.id) resumed304Reqs
+            map (lookup ifNoneMatchHeaderName . (.headers)) docGet304 `shouldBe` [Just "W/\"doc-v1\""]
+            (activeDraftOrEmpty stResumed304).body `shouldBe` docV1.body
+            stResumed304.device.connectionStatus `shouldBe` ConnOnline
+            statusNoticeMessage stResumed304 `shouldBe` Nothing
+
+            -- C-1 regression: non-editor getDocument (e.g. duplicate/export) fetches Rev 2 and updates knownEtags to W/"doc-v2"
+            -- while ed.selectedDoc is still Rev 1; subsequent post-cooldown conditional refresh must NOT send If-None-Match: W/"doc-v2"
+            writeIORef docRevisionOnServerRef 2
+            eSideFetch <- getDocument (withExpectedUserId (Just session.user.id) envCond.apiClient) docV1.id
+            fmap (.body) eSideFetch `shouldBe` Right docV2.body
+            (stHidden2, _) <- runActionQueue envCond [LifecycleAct TabBecameHidden] stResumed304
+            writeIORef seenHttpReqsRef []
+            writeIORef nowRef (addUTCTime 140 sampleUtcTime)
+            (stResumed200, _) <- runActionQueue envCond [LifecycleAct TabBecameVisible] stHidden2
+            resumed200Reqs <- readIORef seenHttpReqsRef
+            let docGet200 :: [HttpRequest]
+                docGet200 = filter (\ r -> r.method == MethodGet && r.url == "/api/documents/" <> toText docV1.id) resumed200Reqs
+            map (lookup ifNoneMatchHeaderName . (.headers)) docGet200 `shouldBe` [Nothing]
+            (activeDraftOrEmpty stResumed200).body `shouldBe` DocumentBody "他端末で更新された最新本文"
+            -- Persistent storage was NOT nagged a second time
+            readIORef persistCallCountRef >>= (`shouldBe` 1)
+
+            -- M-3 regression: if session logs out / resets during the 1.5s list-first idle window before PersistentStorageIdleTimerFired,
+            -- stale timer firing must NOT invoke ensurePersistentStorage while unauthenticated
+            listPersistCountRef <- newIORef (0 :: Int)
+            let envListIdle :: ClientEnv
+                envListIdle = withEnvDiagnostics
+                    noopSystemDiagnosticsClient
+                        { ensurePersistentStorage = do
+                            modifyIORef' listPersistCountRef (+ 1)
+                            pure (Just True)
+                        }
+                    envCond
+                        { router = envCond.router { readPathname = pure "/" }
+                        }
+                holdPersistIdle :: [ClientAction] -> ClientState -> IO (ClientState, [ClientAction])
+                holdPersistIdle = go []
+                  where
+                    go :: [ClientAction] -> [ClientAction] -> ClientState -> IO (ClientState, [ClientAction])
+                    go held [] st = pure (st, reverse held)
+                    go held (act@(LifecycleAct PersistentStorageIdleTimerFired{}) : rest) st =
+                        go (act : held) rest st
+                    go held (act : rest) st = do
+                        (st', nextActs) <- runUpdateStep envListIdle act st
+                        go held (rest <> nextActs) st'
+            (stListBoot, heldPersistTimers) <- holdPersistIdle [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            heldPersistTimers `shouldSatisfy` (not . null)
+            readIORef listPersistCountRef >>= (`shouldBe` 0)
+            stListBoot.device.storagePersistRequested `shouldBe` False
+            let stLoggedOutBeforeTimer :: ClientState
+                stLoggedOutBeforeTimer = resetWorkspaceForUnauthenticated emptyAuthFormState Nothing Nothing stListBoot
+            (stAfterStaleTimer, _) <- runActionQueue envListIdle heldPersistTimers stLoggedOutBeforeTimer
+            readIORef listPersistCountRef >>= (`shouldBe` 0)
+            stAfterStaleTimer.device.storagePersistRequested `shouldBe` False

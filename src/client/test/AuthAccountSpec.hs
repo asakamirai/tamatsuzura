@@ -158,7 +158,13 @@ import           TamaTsuzura.Client.EditorBridge
     , encodeEditorCommandJson
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
-import           TamaTsuzura.Client.Ffi               (RawFetchResult(..), decodeFetchEnvelope, defaultFetchTimeoutMs, encodeFetchMetaJson)
+import           TamaTsuzura.Client.Ffi
+    ( RawFetchResult(..)
+    , decodeFetchEnvelope
+    , defaultFetchTimeoutMs
+    , encodeFetchMetaJson
+    , encodeFetchMetaJsonWithOptions
+    )
 import           TamaTsuzura.Client.FileTransfer
     ( FilePickResult(..)
     , FileTransferClient(..)
@@ -4659,4 +4665,145 @@ spec = do
             asyncReadyMaybe wsPurged.account.accountSettings.storageUsage `shouldBe` Just refreshedUsage
             reqsAfterPurge <- readIORef reqRef
             map (\ r -> (r.method, r.url)) reqsAfterPurge `shouldBe` [(MethodGet, "/api/me/storage-usage")]
+
+        it "skips redundant GET /api/me on short TabBecameHidden -> TabBecameVisible (< 60s) and checks after >= 60s (M85 P-SYNC-02)" $ do
+            aliceSession <- mkSampleAuthSession "user-m85-cool" "alice_cool" (Just "Alice")
+            nowRef <- newIORef sampleUtcTime
+            meCallsRef <- newIORef (0 :: Int)
+            (baseEnv, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/me") -> do
+                    modifyIORef' meCallsRef (+ 1)
+                    pure (Right (mkHttpResponse 200 (encodeStrict aliceSession)))
+                _ ->
+                    pure (Right (mkHttpResponse 200 "{}"))
+            let env :: ClientEnv
+                env = baseEnv { getCurrentUtcTime = readIORef nowRef }
+                stAuthed :: ClientState
+                stAuthed = applyAuthSessionChecked jaMessages (mkSessionSeq 0) (Right aliceSession) (initialClientState [])
+
+            -- Encode keepalive option only when True (backward-compatible default)
+            let metaNoKa :: Text
+                metaNoKa = encodeFetchMetaJsonWithOptions "PUT" [("Accept", "application/json")] 30000 False
+                metaKa :: Text
+                metaKa = encodeFetchMetaJsonWithOptions "PUT" [("Accept", "application/json")] 30000 True
+            metaNoKa `shouldBe` encodeFetchMetaJson "PUT" [("Accept", "application/json")] 30000
+            Txt.isInfixOf "\"keepalive\":true" metaNoKa `shouldBe` False
+            Txt.isInfixOf "\"keepalive\":true" metaKa `shouldBe` True
+
+            -- 1. Hide at t=0, resume at t=15s (< 60s cooldown): zero GET /api/me calls
+            (stHidden1, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stAuthed
+            wsHidden1 <- expectWorkspace stHidden1
+            wsHidden1.ui.lastHiddenAt `shouldBe` Just sampleUtcTime
+            writeIORef reqRef []
+            writeIORef nowRef (addUTCTime 15 sampleUtcTime)
+            (stVisShort, _) <- runActionQueue env [LifecycleAct TabBecameVisible] stHidden1
+            wsVisShort <- expectWorkspace stVisShort
+            wsVisShort.ui.isCheckingVisibilityAuth `shouldBe` False
+            wsVisShort.ui.lastHiddenAt `shouldBe` Nothing
+            readIORef meCallsRef >>= (`shouldBe` 0)
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- 2. Hide at t=15s, resume at t=80s (elapsed 65s >= 60s): triggers GET /api/me and prefs/cursor sync
+            (stHidden2, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stVisShort
+            writeIORef reqRef []
+            writeIORef nowRef (addUTCTime 80 sampleUtcTime)
+            (stVisLong, _) <- runActionQueue env [LifecycleAct TabBecameVisible] stHidden2
+            wsVisLong <- expectWorkspace stVisLong
+            wsVisLong.ui.isCheckingVisibilityAuth `shouldBe` False
+            readIORef meCallsRef >>= (`shouldBe` 1)
+            seenUrls <- map (.url) <$> readIORef reqRef
+            seenUrls `shouldSatisfy` elem "/api/me"
+
+            -- 3. Degraded ConnError bypasses < 60s cooldown on resume and restores ConnOnline
+            let stDegraded :: ClientState
+                stDegraded = withDev (\ d -> d { connectionStatus = ConnError "degraded" }) stVisLong
+            (stHidden3, _) <- runActionQueue env [LifecycleAct TabBecameHidden] stDegraded
+            writeIORef reqRef []
+            writeIORef nowRef (addUTCTime 85 sampleUtcTime)
+            (stVisRecovered, _) <- runActionQueue env [LifecycleAct TabBecameVisible] stHidden3
+            stVisRecovered.device.connectionStatus `shouldBe` ConnOnline
+            readIORef meCallsRef >>= (`shouldBe` 2)
+
+            -- 4. ModeOffline workspace probes isBrowserOnline on TabBecameVisible and revalidates immediately when online
+            let stModeOff :: ClientState
+                stModeOff = resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState [])
+                envOnline :: ClientEnv
+                envOnline = env { offlineStore = env.offlineStore { isBrowserOnline = pure True } }
+            (stModeOffResumed, _) <- runActionQueue envOnline [LifecycleAct TabBecameVisible] stModeOff
+            workspaceModeMaybe stModeOffResumed `shouldBe` Just (ModeOnline aliceSession)
+            readIORef meCallsRef >>= (`shouldBe` 3)
+
+        it "performs 1-shot short Doze retry on transient GET /api/me network error when navigator.onLine is True (M85 P-SYNC-03)" $ do
+            session <- mkSampleAuthSession "user-m85-doze" "alice_doze" (Just "Alice")
+            let cachedProf :: CachedAuthProfile
+                cachedProf = CachedAuthProfile session.user sampleUtcTime (Just (addUTCTime 3600 sampleUtcTime))
+            meAttemptRef <- newIORef (0 :: Int)
+            delaysRef <- newIORef ([] :: [Int])
+            onlineRef <- newIORef True
+            (baseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/me") -> do
+                    attempt <- (+ 1) <$> readIORef meAttemptRef
+                    writeIORef meAttemptRef attempt
+                    if attempt == 1
+                        then pure (Left "ERR_NETWORK_CHANGED (Doze wake)")
+                        else pure (Right (mkHttpResponse 200 (encodeStrict session)))
+                _ ->
+                    pure (Right (mkHttpResponse 200 "{}"))
+            let env :: ClientEnv
+                env = baseEnv
+                    { delayMs      = \ ms -> modifyIORef' delaysRef (<> [ms])
+                    , offlineStore = baseEnv.offlineStore
+                        { isBrowserOnline       = readIORef onlineRef
+                        , loadCachedAuthProfile = pure (Right (Just cachedProf))
+                        }
+                    }
+
+            -- 1. Boot GET /api/me recovers on 2nd attempt after 900ms delay without falling back to ModeOffline toast
+            (stBoot, _) <- runActionQueue env [LifecycleAct Initialize] (initialClientState [])
+            workspaceModeMaybe stBoot `shouldBe` Just (ModeOnline session)
+            statusNoticeMessage stBoot `shouldBe` Nothing
+            readIORef meAttemptRef >>= (`shouldBe` 2)
+            readIORef delaysRef >>= (`shouldSatisfy` elem 900)
+
+            -- 2. Offline revalidation recovers on 2nd attempt when navigator.onLine is True
+            writeIORef meAttemptRef 0
+            writeIORef delaysRef []
+            let stOffline :: ClientState
+                stOffline = resetWorkspaceForOfflineCached session.user Nothing (initialClientState [])
+            (stReval, _) <- runActionQueue env [OfflineSyncAct (NetworkStatusChanged NetworkOnline)] stOffline
+            workspaceModeMaybe stReval `shouldBe` Just (ModeOnline session)
+            readIORef meAttemptRef >>= (`shouldBe` 2)
+            readIORef delaysRef >>= (`shouldBe` [900])
+
+            -- 3. Genuinely offline (isBrowserOnline == False) skips 900ms Doze retry delay and falls back immediately in 1 attempt
+            writeIORef onlineRef False
+            writeIORef meAttemptRef 0
+            writeIORef delaysRef []
+            (stTrueOff, _) <- runActionQueue env [LifecycleAct Initialize] (initialClientState [])
+            workspaceModeMaybe stTrueOff `shouldBe` Just (ModeOffline session.user)
+            readIORef meAttemptRef >>= (`shouldBe` 1)
+            readIORef delaysRef >>= (`shouldSatisfy` notElem 900)
+
+            -- 4. 30-second client timeout is excluded from Doze retry even when isBrowserOnline == True (no 60.9s double wait)
+            timeoutAttemptRef <- newIORef (0 :: Int)
+            timeoutDelaysRef <- newIORef ([] :: [Int])
+            (timeoutBaseEnv, _, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/me") -> do
+                    modifyIORef' timeoutAttemptRef (+ 1)
+                    pure (Left "Request timed out after 30000ms")
+                _ ->
+                    pure (Right (mkHttpResponse 200 "{}"))
+            let timeoutEnv :: ClientEnv
+                timeoutEnv = timeoutBaseEnv
+                    { delayMs      = \ ms -> modifyIORef' timeoutDelaysRef (<> [ms])
+                    , offlineStore = timeoutBaseEnv.offlineStore
+                        { isBrowserOnline       = pure True
+                        , loadCachedAuthProfile = pure (Right (Just cachedProf))
+                        }
+                    }
+            (stTimeoutOff, _) <- runActionQueue timeoutEnv [LifecycleAct Initialize] (initialClientState [])
+            workspaceModeMaybe stTimeoutOff `shouldBe` Just (ModeOffline session.user)
+            readIORef timeoutAttemptRef >>= (`shouldBe` 1)
+            readIORef timeoutDelaysRef >>= (`shouldSatisfy` notElem 900)
+
 

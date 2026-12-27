@@ -14,7 +14,8 @@ import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
 import qualified Data.Text                       as Txt
 import           Miso
-    ( View
+    ( Attribute
+    , View
     , text
     , textProp
     )
@@ -59,6 +60,8 @@ import           TamaTsuzura.Client.State
     , SearchPanelState(..)
     , StatusNotice(..)
     , TagSuggestionItem(..)
+    , WorkspaceLoadState(..)
+    , WsAccountState(..)
     , WsDraftState(..)
     , WsEditorState(..)
     , WsListState(..)
@@ -79,6 +82,7 @@ import           TamaTsuzura.Client.State
     , isDiffModalOpen
     , isMenuOpen
     , isStatsPopoverOpen
+    , selectedDocId
     , selectedDocumentMaybe
     , settingsModalTabMaybe
     , workspaceMaybe
@@ -805,7 +809,7 @@ viewOverflowEditToolsItems lbls state ws doc =
     , H.button_
         ( [ HP.type_ "button"
           , HP.class_ (if isDiffModalOpen state then "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn tt-btn-active" else "tt-btn tt-btn-secondary tt-btn-compact tt-diff-before-save-btn")
-          , HP.title_ lbls.lblActionOpenDiffBeforeSaveTitle
+          , HP.title_ (if isSwrLocked then lbls.lblTooltipSwrVerifying else lbls.lblActionOpenDiffBeforeSaveTitle)
           , HE.onClick (RevisionDiffAct OpenDiffBeforeSaveModal)
           ] <> disabledAttr (isTrashed doc || isToolbarDocBusy ws doc || isSwrLocked || not (isCurrentDocumentDirty state))
         )
@@ -814,7 +818,9 @@ viewOverflowEditToolsItems lbls state ws doc =
         ( [ HP.type_ "button"
           , HP.class_ (ms historyBtnClass)
           , HE.onClick (RevisionDiffAct ToggleRevisionHistory)
-          ] <> disabledAttr (isLocalDocumentId doc.id || isToolbarOfflineAuth state || isSwrLocked)
+          ]
+            <> [ HP.title_ lbls.lblTooltipSwrVerifying | isSwrLocked ]
+            <> disabledAttr (isLocalDocumentId doc.id || isToolbarOfflineAuth state || isSwrLocked)
         )
         [ text lbls.lblActionHistoryToggle ]
     ]
@@ -889,7 +895,9 @@ viewOverflowExportShareItems lbls state ws doc =
         ( [ HP.type_ "button"
           , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-share-btn"
           , HE.onClick (ShareAct ShareOpenModal)
-          ] <> disabledAttr (isTrashed doc || isToolbarDocBusy ws doc || isToolbarOfflineAuth state || isSwrPending state || isLocalDocumentId doc.id)
+          ]
+            <> [ HP.title_ lbls.lblTooltipSwrVerifying | isSwrPending state ]
+            <> disabledAttr (isTrashed doc || isToolbarDocBusy ws doc || isToolbarOfflineAuth state || isSwrPending state || isLocalDocumentId doc.id)
         )
         [ text lbls.lblActionOpenShareModal ]
     ]
@@ -910,7 +918,9 @@ viewOverflowDocActionItems lbls state ws doc
               , HP.class_ (ms pinBtnClass)
               , HP.aria_ "pressed" (if doc.isPinned then "true" else "false")
               , HE.onClick (DocumentsAct (TogglePinDocument doc.id))
-              ] <> disabledAttr pinDisabled
+              ]
+                <> [ HP.title_ lbls.lblTooltipSwrVerifying | isSwrLocked ]
+                <> disabledAttr pinDisabled
             )
             [ viewPinIcon doc.isPinned
             , H.span_ [] [ text pinBtnLabel ]
@@ -919,14 +929,18 @@ viewOverflowDocActionItems lbls state ws doc
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-toolbar-dup-btn"
               , HE.onClick (DocumentsAct (DuplicateDocument doc.id))
-              ] <> disabledAttr dupDisabled
+              ]
+                <> [ HP.title_ lbls.lblTooltipSwrVerifying | isSwrLocked ]
+                <> disabledAttr dupDisabled
             )
             [ text dupBtnLabel ]
         , H.button_
             ( [ HP.type_ "button"
               , HP.class_ "tt-btn tt-btn-danger-ghost tt-btn-compact"
               , HE.onClick (if isLocalDocumentId doc.id then DocumentsAct (RequestPermanentDelete doc.id) else DocumentsAct (SoftDeleteDocument doc.id))
-              ] <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
+              ]
+                <> [ HP.title_ lbls.lblTooltipSwrVerifying | isSwrLocked ]
+                <> disabledAttr (isBusy || isSwrLocked || (isOfflineAuth && not (isLocalDocumentId doc.id)))
             )
             [ text (if isLocalDocumentId doc.id then lbls.lblActionDeleteLocalDoc else lbls.lblActionMoveToTrash) ]
         ]
@@ -995,7 +1009,7 @@ viewSaveOrTrashPrimaryActions msgs lbls state ws doc
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-toolbar-action-btn"
                   , HP.aria_ "label" lbls.lblActionRestore
-                  , HP.title_ lbls.lblActionRestore
+                  , HP.title_ (if isSwrLocked then lbls.lblTooltipSwrVerifying else lbls.lblActionRestore)
                   , HE.onClick (DocumentsAct (RestoreDocument doc.id))
                   ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                 )
@@ -1004,18 +1018,33 @@ viewSaveOrTrashPrimaryActions msgs lbls state ws doc
                 ( [ HP.type_ "button"
                   , HP.class_ "tt-btn tt-btn-danger tt-btn-compact tt-toolbar-action-btn"
                   , HP.aria_ "label" lbls.lblActionPermanentDelete
-                  , HP.title_ lbls.lblActionPermanentDelete
+                  , HP.title_ (if isSwrLocked then lbls.lblTooltipSwrVerifying else lbls.lblActionPermanentDelete)
                   , HE.onClick (DocumentsAct (RequestPermanentDelete doc.id))
                   ] <> disabledAttr (isBusy || isOfflineAuth || isSwrLocked)
                 )
                 (viewStaticAdaptiveLabel lbls.lblActionPermanentDelete lbls.lblActionPermanentDeleteCompact)
             ]
     | otherwise =
-        let saveLabelText :: Text
-            saveLabelText = if isSaving then msgs.actionSaving else msgs.actionSave
+        let isSwrSaveQueued :: Bool
+            isSwrSaveQueued = isSwrLocked && ws.account.workspaceLoad.swrPendingSave
+
+            saveLabelText :: Text
+            saveLabelText
+                | isSwrSaveQueued = msgs.editorToolsUi.actionSaveSwrQueued
+                | isSaving        = msgs.actionSaving
+                | otherwise       = msgs.actionSave
 
             saveLabel :: MisoString
-            saveLabel = if isSaving then lbls.lblActionSaving else lbls.lblActionSave
+            saveLabel
+                | isSwrSaveQueued = lbls.lblActionSaveSwrQueued
+                | isSaving        = lbls.lblActionSaving
+                | otherwise       = lbls.lblActionSave
+
+            saveBtnClass :: Text
+            saveBtnClass =
+                if isSwrSaveQueued
+                    then "tt-btn tt-btn-primary tt-btn-compact tt-save-btn tt-save-btn-queued"
+                    else "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
 
             isJustSaved :: Bool
             isJustSaved = not isDirty && case state.device.statusNotice of
@@ -1024,31 +1053,40 @@ viewSaveOrTrashPrimaryActions msgs lbls state ws doc
 
             stateClass :: Text
             stateClass
-                | isDirty     = "tt-state-pill tt-state-unsaved"
-                | isJustSaved = "tt-state-pill tt-state-saved tt-state-saved-recent"
-                | otherwise   = "tt-state-pill tt-state-saved"
+                | isSwrSaveQueued = "tt-state-pill tt-state-unsaved tt-state-swr-verifying"
+                | isDirty         = "tt-state-pill tt-state-unsaved"
+                | isSwrLocked     = "tt-state-pill tt-state-swr-verifying"
+                | isJustSaved     = "tt-state-pill tt-state-saved tt-state-saved-recent"
+                | otherwise       = "tt-state-pill tt-state-saved"
 
             stateLabel :: MisoString
-            stateLabel =
-                if isDirty
-                    then lbls.lblStateUnsaved
-                    else lbls.lblStateSaved
+            stateLabel
+                | isSwrSaveQueued = lbls.lblStateSwrVerifying
+                | isDirty         = lbls.lblStateUnsaved
+                | isSwrLocked     = lbls.lblStateSwrVerifying
+                | otherwise       = lbls.lblStateSaved
+
+            stateTitle :: MisoString
+            stateTitle =
+                if isSwrLocked
+                    then lbls.lblTooltipSwrVerifying
+                    else stateLabel
         in  H.div_ [ HP.class_ "tt-toolbar-inline" ]
                 [ H.button_
                     ( [ HP.type_ "button"
-                      , HP.class_ "tt-btn tt-btn-primary tt-btn-compact tt-save-btn"
+                      , HP.class_ (ms saveBtnClass)
                       , HP.aria_ "label" saveLabel
                       , HP.title_ (ms (formatTitleWithCustomShortcut state.device.shortcutPlatform ws.tools.customShortcuts saveLabelText ScSave))
                       , textProp "data-keep-editor-focus" "true"
                       , HE.onClick (DocumentsAct SaveCurrentDocument)
-                      ] <> disabledAttr (isSaving || not isDirty)
+                      ] <> disabledAttr (isSaving || isSwrSaveQueued || not isDirty)
                     )
                     [ text saveLabel ]
                 , H.span_
                     [ HP.class_ (ms stateClass)
                     , HP.role_ "status"
                     , HP.aria_ "label" stateLabel
-                    , HP.title_ stateLabel
+                    , HP.title_ stateTitle
                     ]
                     [ H.span_ [ HP.class_ "tt-state-pill-text" ] [ text stateLabel ] ]
                 ]
@@ -1164,22 +1202,28 @@ viewEditorModeButtons msgs lbls state ws =
 
 viewTitleAndMetadata :: StaticUiLabels -> ClientState -> Bool -> View () () ClientState ClientAction
 viewTitleAndMetadata lbls state readOnly =
-    H.div_ [ HP.class_ "tt-doc-header-fields" ]
-        [ H.input_
-            [ HP.type_ "text"
-            , HP.class_ "tt-title-input"
-            , HP.value_ (ms (activeDraftOrEmpty state).titleInput)
-            , HP.placeholder_ lbls.lblFieldTitlePlaceholder
-            , HP.aria_ "label" lbls.lblFieldTitleLabel
-            , HP.readonly_ readOnly
-            , HE.onInput (DocumentsAct . UpdateDraftTitle . toTextFromMiso)
+    let docIdAttrs :: [Attribute ClientState ClientAction]
+        docIdAttrs = maybe [] (\ did -> [ textProp "data-doc-id" (ms (toText did)) ]) (selectedDocId state)
+    in  H.div_ [ HP.class_ "tt-doc-header-fields" ]
+            [ H.input_
+                ( [ HP.type_ "text"
+                  , HP.class_ "tt-title-input"
+                  , HP.value_ (ms (activeDraftOrEmpty state).titleInput)
+                  , HP.placeholder_ lbls.lblFieldTitlePlaceholder
+                  , HP.aria_ "label" lbls.lblFieldTitleLabel
+                  , HP.readonly_ readOnly
+                  , HE.onInput (DocumentsAct . UpdateDraftTitle . toTextFromMiso)
+                  ] <> docIdAttrs
+                )
             ]
-        ]
 
 viewMetadataPanel :: UiMessages -> ClientState -> WorkspaceState -> Bool -> View () () ClientState ClientAction
 viewMetadataPanel msgs state ws readOnly =
     let currentDraft :: EditorDraft
         currentDraft = activeDraftOrEmpty state
+
+        docIdAttrs :: [Attribute ClientState ClientAction]
+        docIdAttrs = maybe [] (\ did -> [ textProp "data-doc-id" (ms (toText did)) ]) (selectedDocId state)
 
         folderSuggestions :: [FolderSuggestionItem]
         folderSuggestions =
@@ -1204,7 +1248,9 @@ viewMetadataPanel msgs state ws readOnly =
                       , HP.class_ "tt-select"
                       , HP.value_ (ms (toText currentDraft.format))
                       , HE.onChange (onFormatChange . toTextFromMiso)
-                      ] <> disabledAttr readOnly
+                      ]
+                        <> docIdAttrs
+                        <> disabledAttr readOnly
                     )
                     [ H.option_
                         [ HP.value_ "markdown"
@@ -1225,15 +1271,16 @@ viewMetadataPanel msgs state ws readOnly =
                     ]
                     [ text (ms msgs.fieldFolderLabel) ]
                 , H.input_
-                    [ HP.id_ "tt-meta-folder-input"
-                    , HP.type_ "text"
-                    , HP.class_ "tt-input"
-                    , HP.autocomplete_ "off"
-                    , HP.value_ (ms currentDraft.folderInput)
-                    , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
-                    , HP.readonly_ readOnly
-                    , HE.onInput (DocumentsAct . UpdateDraftFolder . toTextFromMiso)
-                    ]
+                    ( [ HP.id_ "tt-meta-folder-input"
+                      , HP.type_ "text"
+                      , HP.class_ "tt-input"
+                      , HP.autocomplete_ "off"
+                      , HP.value_ (ms currentDraft.folderInput)
+                      , HP.placeholder_ (ms msgs.fieldFolderPlaceholder)
+                      , HP.readonly_ readOnly
+                      , HE.onInput (DocumentsAct . UpdateDraftFolder . toTextFromMiso)
+                      ] <> docIdAttrs
+                    )
                 , viewFolderSuggestionChips msgs.folderSuggestionsAriaLabel folderSuggestions (DocumentsAct . SelectDraftFolderSuggestion)
                 ]
             , H.div_ [ HP.class_ "tt-field tt-field-wide" ]
@@ -1243,15 +1290,16 @@ viewMetadataPanel msgs state ws readOnly =
                     ]
                     [ text (ms msgs.fieldTagsLabel) ]
                 , H.input_
-                    [ HP.id_ "tt-meta-tag-input"
-                    , HP.type_ "text"
-                    , HP.class_ "tt-input"
-                    , HP.autocomplete_ "off"
-                    , HP.value_ (ms currentDraft.tagsInput)
-                    , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
-                    , HP.readonly_ readOnly
-                    , HE.onInput (DocumentsAct . UpdateDraftTags . toTextFromMiso)
-                    ]
+                    ( [ HP.id_ "tt-meta-tag-input"
+                      , HP.type_ "text"
+                      , HP.class_ "tt-input"
+                      , HP.autocomplete_ "off"
+                      , HP.value_ (ms currentDraft.tagsInput)
+                      , HP.placeholder_ (ms msgs.fieldTagsPlaceholder)
+                      , HP.readonly_ readOnly
+                      , HE.onInput (DocumentsAct . UpdateDraftTags . toTextFromMiso)
+                      ] <> docIdAttrs
+                    )
                 , viewSuggestionGroup
                     "tt-suggestion-list tt-tag-suggestions"
                     msgs.tagSuggestionsAriaLabel

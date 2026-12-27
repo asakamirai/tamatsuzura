@@ -170,8 +170,18 @@ data LifecycleAction
       -- ^ ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
     | TabBecameHidden
       -- ^ ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった (カーソルバッチ同期・メモリ解放トリガ)
+    | TabHiddenTimestamped !SessionSeq !UTCTime
+      -- ^ タブ非表示時刻の記録通知 (短時間離脱クールダウン判定用・派生キャッシュ再構築抑止, M85 P-SYNC-02)
+    | VisibilityCheckSkippedOnCooldown !SessionSeq
+      -- ^ 短時間離脱クールダウン内により @GET /api/me@ を省略した際のチェック中フラグ解除通知 (M85 P-SYNC-02)
     | PageBecameFrozen
       -- ^ ブラウザがページを凍結 (@freeze@) する直前通知 (M84 P-MEM-05 即時メモリ解放トリガ)
+    | SelectedDocumentNotModified !SessionSeq !(ReqSeq DocRefreshTag) !DocumentId
+      -- ^ クリーン文書最新化チェックが @ETag@ (@304 Not Modified@) で未更新と確認された通知 (M85 P-SYNC-03)
+    | PersistentStorageIdleTimerFired !SessionSeq
+      -- ^ 一覧ファースト起動完了後のアイドル猶予タイマー満了による永続ストレージ確認トリガ (認証世代, M85 P-SYNC-05)
+    | PersistentStorageChecked !SessionSeq !(Maybe Bool)
+      -- ^ 認証済みアイドル時の @navigator.storage.persist()@ 静粛要求結果通知 (認証世代, 結果, M85 P-SYNC-05)
     | PwaStandaloneDetected !Bool
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) の起動時判定結果 (M73 Phase 2)
     | PwaRestoreTargetLoaded !SessionSeq !(Maybe DocumentId)

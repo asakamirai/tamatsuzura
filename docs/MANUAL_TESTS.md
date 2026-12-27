@@ -3259,6 +3259,31 @@
 
 ---
 
+### MT-115: 離脱保護（`freeze` 10→20→30 フラッシュ・入力要素同期回収・`EditContext` 変換途中退避）・60 秒短時間離脱クールダウン＆64 KiB `keepalive`・Doze 1 回リトライ／SWR 視覚表示／`ETag` 304 更新検知・永続ストレージ要求（M85 Phase 1）
+
+**目的**: （1）Android Chrome / PWA でアプリ切替や `freeze` が発生した際、優先度 `10 → 20 → 30` で CodeMirror（`EditContext` / IME 変換途中の未確定かなを含む）・タイトル／フォルダ／タグ入力欄の未確定 DOM 値・カーソル位置が同期回収されて IndexedDB へ退避されること、（2）60 秒未満の短時間アプリ切替（コピペ往復等）では復帰時の冗長な `GET /api/me` や再同期リクエストが抑止され、離脱時の `PUT /api/me/cursors` は `keepalive: true` 優先・60 KiB 枠超過の大型 `PUT /api/me/preferences` は通常 `fetch` フォールバックでエラーなく送信されること、（3）Doze 復帰直後の一時通信揺らぎ（`navigator.onLine === true` 下のネットワークエラー）で不要なオフライン降格トースト往復が起きず、`ModeSwrPending` 中の保存予約表示（`確認中…` / `確認後に保存…`）および 60 秒以上離脱復帰時のクリーン文書 `If-None-Match` → `304 Not Modified`／最新版更新が機能すること、（4）認証済みアイドル時に `navigator.storage.persist()` が静かに試行され「アプリ情報」の「永続ストレージ」診断へ反映されることを確認する。
+
+**手順**:
+1. **`freeze` フラッシュ・IME 変換途中（`EditContext`）・タイトル／フォルダ／タグ入力要素の同期退避（`P-SYNC-01`）**:
+   - Android 実機（Gboard 等）または Chrome DevTools で文書を開き、①エディタ本文で日本語かな変換を確定する前（下線付きの変換途中状態）、②タイトル入力欄（`.tt-title-input`）やインスペクタ「整理・リンク」のフォルダ／タグ入力欄に入力した直後に、別アプリへスワイプ切替（または DevTools Console で `document.dispatchEvent(new Event("freeze"))` を実行後、`chrome://discards` で対象タブを `Urgent Discard`）する。
+   - タブまたは PWA を再度開く。
+   - 確認項目: 変換途中だった本文かなおよびタイトル・フォルダ・タグの入力内容が欠損せず未保存ドラフトとして復元され、カーソル・スクロール位置も維持されること。またゴミ箱内の閲覧専用文書（`readonly`）ではドラフトが誤生成されないこと。
+2. **60 秒未満の短時間離脱クールダウンと 60 秒超過後の `ETag` `304`／他端末更新検知（`P-SYNC-02`, `P-SYNC-03`）**:
+   - DevTools の Network タブ（Fetch/XHR）を開き、クリーンな文書を開いた状態でカーソルを移動してから別タブへ切り替え、**10〜20 秒以内**に元のタブへ戻る。
+   - 確認項目: 離脱時に `PUT /api/me/cursors` が送信される一方、60 秒未満の復帰時には `GET /api/me`・`GET /api/me/preferences`・`GET /api/documents/<id>` が一切発火しないこと。また多数のキーボードマクロを登録して設定ペイロードが 64 KiB を超える状態で設定変更直後にタブを切り替えても、`PUT /api/me/preferences` が `TypeError` で失敗せず通常 `fetch` で送信されること。
+   - 続いて別タブへ切り替えて **60 秒以上**経過してから元のタブへ戻る。
+   - 確認項目: 他端末更新がない場合は `GET /api/me` と併せて `GET /api/documents/<id>` に `If-None-Match` が付与され HTTP `304 Not Modified`（本文再転送なし）で完了すること。別ブラウザで同文書を更新・保存していた場合は `200 OK` で最新本文へ静かに更新されること（ローカル未保存変更がある場合は決して上書きされないこと）。
+3. **SWR 先行表示中の視覚フィードバックと Doze 復帰耐性（`P-SYNC-03`）**:
+   - DevTools Network を **Slow 4G** 等に絞った状態でキャッシュ済み文書 URL（`/documents/<id>`）を再読み込みし、`GET /api/me` 完了前の先行表示中にステータス領域と **保存** 操作を確認する。
+   - 確認項目: セッション確認完了前はピルに `確認中…`（英語 UI では `Verifying...`）が表示され、先行表示中に 1 文字編集して `Ctrl+S` / **保存** を押すとボタンが `確認後に保存…`（`Saving after check...`）へ変化し、認証確認完了直後に自動で保存が実行されること。
+4. **永続ストレージ静粛要求と診断表示（`P-SYNC-05`）**:
+   - ログインして数秒アイドル待機した後（カスタムの許可要求ダイアログ等が一切出ないこと）、**設定 → アプリ情報 → パフォーマンス・メモリ診断** を開く。
+   - 確認項目: 「永続ストレージ」欄にブラウザ判定結果（PWA インストール済み等で許可された場合は **保護済み (persisted)**、未許可時は **未永続**）が表示されること。
+
+**再実施が必要になる変更**: `src/client/web/{browser-bridge,editor-entry}.js`、`src/client/web/bridge/{draft-storage,offline-store,keepalive-fetch,diagnostics}.js`、`src/client/web/styles/components/editor.css`、`src/client/src-core/TamaTsuzura/Client/{Api,App,Ffi,State}.hs`、`src/client/src-core/TamaTsuzura/Client/Action/{CoreActions,Classify}.hs`、`src/client/src-core/TamaTsuzura/Client/I18n/{Editor,StaticLabels}.hs`、`src/client/src-core/TamaTsuzura/Client/State/SessionReset.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Nav,PrefsSync}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/Core/{AuthGuard,Monad,WorkspaceSync}.hs`、`src/client/src-core/TamaTsuzura/Client/View/Editor.hs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

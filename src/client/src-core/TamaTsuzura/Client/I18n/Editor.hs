@@ -395,6 +395,12 @@ data EditorToolsUiMessages = EditorToolsUiMessages
       -- ^ マクロ管理モーダル内へ統合された繰り返し再生セクション見出し (M78 RF-UI-02)
     , actionMacroManagerUnified       :: !Text
       -- ^ ツールバーメニューのマクロ管理・繰返再生統一ボタンラベル (M78 RF-UI-02)
+    , actionSaveSwrQueued             :: !Text
+      -- ^ SWR セッション確認完了待ちの保存予約中ボタンラベル (M85 P-SYNC-03)
+    , stateSwrVerifying               :: !Text
+      -- ^ SWR セッション確認中ピルラベル (M85 P-SYNC-03)
+    , tooltipSwrVerifying             :: !Text
+      -- ^ SWR セッション確認中に一時ロックされる操作への補足ツールチップ (M85 P-SYNC-03)
     } deriving (Eq)
 
 -- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
@@ -922,6 +928,9 @@ jaEditorToolsUiMessages = EditorToolsUiMessages
     , inspectorOutlinePlainTextHint   = "アウトラインは Markdown 文書で利用できます。"
     , macroRepeatSectionTitle         = "回数指定・末尾まで繰り返し再生"
     , actionMacroManagerUnified       = "マクロ管理・繰返"
+    , actionSaveSwrQueued             = "確認後に保存…"
+    , stateSwrVerifying               = "確認中…"
+    , tooltipSwrVerifying             = "セッション確認中です（完了後に操作できます）"
     }
 
 -- | 英語のエディタツール UI 文言カタログ。
@@ -1112,6 +1121,9 @@ enEditorToolsUiMessages = EditorToolsUiMessages
     , inspectorOutlinePlainTextHint   = "Outline is available for Markdown documents."
     , macroRepeatSectionTitle         = "Repeat Playback"
     , actionMacroManagerUnified       = "Macros & Repeat"
+    , actionSaveSwrQueued             = "Saving after check..."
+    , stateSwrVerifying               = "Verifying..."
+    , tooltipSwrVerifying             = "Verifying session (available once confirmed)"
     }
 
 -- | 日本語の執筆統計 UI 文言カタログ。

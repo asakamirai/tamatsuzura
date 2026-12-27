@@ -17,7 +17,9 @@ module TamaTsuzura.Client.Update.PrefsSync
     , applyServerPayloadToState
     , reconcileServerUserPreferences
     , pushUserPreferencesToServer
+    , pushUserPreferencesToServerWithKeepalive
     , flushDirtyCursorsToServer
+    , flushDirtyCursorsToServerWithKeepalive
     , renameDocIdInSet
     , mergeLoadedCursorPositions
     , reconcileServerCursorPositions
@@ -52,8 +54,8 @@ import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , fetchUserCursorPositions
     , fetchUserPreferences
-    , updateUserPreferences
-    , upsertUserCursorPositions
+    , updateUserPreferencesWithKeepalive
+    , upsertUserCursorPositionsWithKeepalive
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
@@ -654,7 +656,11 @@ reconcileServerUserPreferences env uid srvResp = do
 
 -- | 現在のローカルユーザー設定を楽観ロック付きでサーバへ保存 (@PUT /api/me/preferences@) する。
 pushUserPreferencesToServer :: ClientEnv -> Effect () () ClientState ClientAction
-pushUserPreferencesToServer env = do
+pushUserPreferencesToServer = pushUserPreferencesToServerWithKeepalive False
+
+-- | 離脱時 @keepalive@ 指定有無を伴って現在のローカルユーザー設定をサーバへ保存 (@PUT /api/me/preferences@) する (M85 P-SYNC-02)。
+pushUserPreferencesToServerWithKeepalive :: Bool -> ClientEnv -> Effect () () ClientState ClientAction
+pushUserPreferencesToServerWithKeepalive useKeepalive env = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
@@ -689,12 +695,16 @@ pushUserPreferencesToServer env = do
                         }
                         }
                     }
-                withAuthedApi env (\ api -> PrefsSyncAct . ServerUserPreferencesSaved authSeq sentMutSeq uid <$> updateUserPreferences api session.csrfToken req)
+                withAuthedApi env (\ api -> PrefsSyncAct . ServerUserPreferencesSaved authSeq sentMutSeq uid <$> updateUserPreferencesWithKeepalive useKeepalive api session.csrfToken req)
         _ -> pure ()
 
 -- | 変更済みの文書カーソル位置をバッチ上限単位でサーバへ送信 (@PUT /api/me/cursors@) する。
 flushDirtyCursorsToServer :: ClientEnv -> Effect () () ClientState ClientAction
-flushDirtyCursorsToServer env = do
+flushDirtyCursorsToServer = flushDirtyCursorsToServerWithKeepalive False
+
+-- | 離脱時 @keepalive@ 指定有無を伴って変更済みの文書カーソル位置をサーバへ送信 (@PUT /api/me/cursors@) する (M85 P-SYNC-02)。
+flushDirtyCursorsToServerWithKeepalive :: Bool -> ClientEnv -> Effect () () ClientState ClientAction
+flushDirtyCursorsToServerWithKeepalive useKeepalive env = do
     st <- get
     case st.session of
         SessionWorkspace mode ws
@@ -755,7 +765,7 @@ flushDirtyCursorsToServer env = do
                                     { cursors = map toSyncedCursorPosition stamped
                                     }
                             PrefsSyncAct . ServerCursorPositionsSaved authSeq uid sentSnapshot
-                                <$> upsertUserCursorPositions api session.csrfToken req
+                                <$> upsertUserCursorPositionsWithKeepalive useKeepalive api session.csrfToken req
         _ -> pure ()
 
 -- | ローカル一時文書 ID のサーバ採番 ID 昇格に伴い、ID 集合内の該当要素を付け替える。

@@ -65,6 +65,7 @@ import {
   TamaTsuzuraDiagnosticsBridge,
   checkServiceWorkerUpdateObject,
   clearAppShellCacheAndServiceWorkers,
+  ensurePersistentStorageObject,
   flushPendingDraftsBestEffort,
   initDiscardTracking,
   isOwnedShellCacheName,
@@ -80,6 +81,14 @@ import {
 } from "./bridge/diagnostics.js";
 import { wasPageDiscarded } from "./bridge/browser-env.js";
 import { TamaTsuzuraDraftStorageBridge } from "./bridge/draft-storage.js";
+import {
+  MAX_KEEPALIVE_INFLIGHT_BYTES,
+  createKeepaliveBudgetTracker,
+  estimateKeepaliveBytes,
+  fetchWithKeepaliveFallback,
+  getInflightKeepaliveBytes,
+  resetKeepaliveBudgetForTest,
+} from "./bridge/keepalive-fetch.js";
 import {
   TamaTsuzuraFileTransferBridge,
   classifyDroppedFiles,
@@ -192,6 +201,11 @@ setBridge(
 );
 setBridge("toast", new TamaTsuzuraToastBridge());
 setBridge("diagnostics", new TamaTsuzuraDiagnosticsBridge());
+setBridge("keepalive", {
+  fetchWithFallback: (url, init, options) => fetchWithKeepaliveFallback(url, init, options),
+  getInflightBytes: () => getInflightKeepaliveBytes(),
+  resetForTest: () => resetKeepaliveBudgetForTest(),
+});
 setBridge("ui", new TamaTsuzuraUiBridge());
 setBridge("pwa", {
   isStandalone: () => isPwaStandaloneMode(),
@@ -235,6 +249,7 @@ export {
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_KEEPALIVE_INFLIGHT_BYTES,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
@@ -274,16 +289,20 @@ export {
   computeVerticalWheelScrollDelta,
   createBootIdbPrefetchController,
   createBootPrefetchController,
+  createKeepaliveBudgetTracker,
   createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
   ensureEffectiveDensityMediaListener,
+  ensurePersistentStorageObject,
   ensureTamatsuzuraNamespace,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
+  estimateKeepaliveBytes,
   eventHasFiles,
   extractPreviewAnchorTargetId,
+  fetchWithKeepaliveFallback,
   ffiError,
   ffiOk,
   findPreviewClickJumpLine,
@@ -291,6 +310,7 @@ export {
   getBridge,
   getCachedPreviewSourceBlocks,
   getConfigValue,
+  getInflightKeepaliveBytes,
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
@@ -334,6 +354,7 @@ export {
   recordBootMark,
   recordFirstEditorReady,
   resetEffectiveDensityListenerForTest,
+  resetKeepaliveBudgetForTest,
   resetLifecycleCoordinatorForTest,
   resetRuntimeDiagnosticsForTest,
   resetSharedDbStateForTest,

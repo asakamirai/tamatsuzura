@@ -215,10 +215,16 @@ data StaticUiLabels = StaticUiLabels
       -- ^ 保存ボタン ('actionSave')
     , lblActionSaving                    :: !MisoString
       -- ^ 保存中ボタン ('actionSaving')
+    , lblActionSaveSwrQueued             :: !MisoString
+      -- ^ SWR セッション確認後保存予約ボタン ('actionSaveSwrQueued')
     , lblStateSaved                      :: !MisoString
       -- ^ 保存済みピル ('stateSavedLabel')
     , lblStateUnsaved                    :: !MisoString
       -- ^ 未保存ピル ('stateUnsavedLabel')
+    , lblStateSwrVerifying               :: !MisoString
+      -- ^ SWR セッション確認中ピル ('stateSwrVerifying')
+    , lblTooltipSwrVerifying             :: !MisoString
+      -- ^ SWR セッション確認中ツールチップ ('tooltipSwrVerifying')
     , lblStateReadOnly                   :: !MisoString
       -- ^ 閲覧専用ピル ('stateReadOnlyLabel')
     , lblActionRestoreCompact            :: !MisoString
@@ -493,8 +499,11 @@ mkStaticUiLabels msgs = StaticUiLabels
     , lblActionRedoCompact               = ms msgs.actionRedoCompact
     , lblActionSave                      = ms msgs.actionSave
     , lblActionSaving                    = ms msgs.actionSaving
+    , lblActionSaveSwrQueued             = ms msgs.editorToolsUi.actionSaveSwrQueued
     , lblStateSaved                      = ms msgs.stateSavedLabel
     , lblStateUnsaved                    = ms msgs.stateUnsavedLabel
+    , lblStateSwrVerifying               = ms msgs.editorToolsUi.stateSwrVerifying
+    , lblTooltipSwrVerifying             = ms msgs.editorToolsUi.tooltipSwrVerifying
     , lblStateReadOnly                   = ms msgs.stateReadOnlyLabel
     , lblActionRestoreCompact            = ms msgs.actionRestoreCompact
     , lblActionPermanentDeleteCompact    = ms msgs.actionPermanentDeleteCompact

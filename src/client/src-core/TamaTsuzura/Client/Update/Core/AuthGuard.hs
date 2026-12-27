@@ -1,10 +1,14 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
 -- | 認証状態ガード・401 失効／ユーザー不一致ハンドリング・ログアウト・公開共有ルート遷移・未認証ヘルス確認。
 module TamaTsuzura.Client.Update.Core.AuthGuard
-    ( cacheAuthProfileLocally
+    ( dozeAuthRetryDelayMs
+    , isDozeRetryableNetworkError
+    , getCurrentUserWithDozeRetry
+    , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
     , handleSessionExpired
     , handleAuthUserMismatch
@@ -25,6 +29,7 @@ import           Data.Foldable                        (for_)
 import qualified Data.Map.Strict                      as Map
 import           Data.Maybe                           (isJust, isNothing)
 import           Data.Text                            (Text)
+import qualified Data.Text                            as Txt
 import           Data.Time.Clock                      (UTCTime)
 import           Miso                                 (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Action
@@ -34,7 +39,7 @@ import           TamaTsuzura.Client.Action
     )
 import           TamaTsuzura.Client.Api
     ( ApiClient
-    , ApiClientError
+    , ApiClientError(..)
     , clearApiClientEtagCache
     , fetchHealth
     , fetchPublicSharedDocument
@@ -133,6 +138,38 @@ import           TamaTsuzura.Common.Document
 import           TamaTsuzura.Common.Share             (ShareToken)
 import           TamaTsuzura.Common.Text              (ToText(..))
 
+-- | Android Doze 復帰直後の一時的なソケット起床遅延 (@navigator.onLine === true@ 下の通信エラー) に備える
+-- 1 回限りの短遅延リトライ待機時間 (ミリ秒, M85 P-SYNC-03)。
+dozeAuthRetryDelayMs :: Int
+dozeAuthRetryDelayMs = 900
+
+-- | @GET /api/me@ の通信失敗が Doze 復帰直後の短遅延リトライ対象かを純粋に判定する (M85 P-SYNC-03)。
+-- クライアント側の 30 秒タイムアウト (@"Request timed out after ..."@) はすでに無線起床猶予を大幅に超えており、
+-- ブラックホール Lie-Fi 下で待ち時間を倍増 (60.9 秒) させないようリトライ対象から除外する。
+isDozeRetryableNetworkError :: ApiClientError -> Bool
+isDozeRetryableNetworkError (ClientNetworkError detail) =
+    not ("Request timed out after " `Txt.isPrefixOf` detail)
+isDozeRetryableNetworkError _ =
+    False
+
+-- | @GET /api/me@ が一時ネットワークエラーで失敗した際、タイムアウト以外かつブラウザがオンライン (@isBrowserOnline == True@) であれば
+-- 'dozeAuthRetryDelayMs' 待機後に 1 回だけ再試行し、不要なオフライン降格／再認証トースト往復を防ぐ (M85 P-SYNC-03)。
+getCurrentUserWithDozeRetry ::
+       ClientEnv
+    -> ApiClient
+    -> IO (Either ApiClientError AuthSessionResponse)
+getCurrentUserWithDozeRetry env client = do
+    eFirst <- getCurrentUser client
+    case eFirst of
+        Left err | isDozeRetryableNetworkError err -> do
+            browserOnline <- env.offlineStore.isBrowserOnline
+            if browserOnline
+                then do
+                    env.delayMs dozeAuthRetryDelayMs
+                    getCurrentUser client
+                else pure (Left err)
+        _ -> pure eFirst
+
 -- | 認証済みユーザープロフィールとオフライン許容期限を IndexedDB へローカルキャッシュする。
 cacheAuthProfileLocally :: ClientEnv -> UserProfile -> Maybe UTCTime -> Effect () () ClientState ClientAction
 cacheAuthProfileLocally env profile mSessionExpiresAt =
@@ -153,7 +190,7 @@ triggerRevalidateOfflineAuth env isManual = do
             let seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
             modifyWorkspaceM (\ w -> w { ui = w.ui { isRevalidatingAuth = True } })
-            io (AuthAct . AuthSessionRevalidated seqNo isManual <$> getCurrentUser env.apiClient)
+            io (AuthAct . AuthSessionRevalidated seqNo isManual <$> getCurrentUserWithDozeRetry env env.apiClient)
         _ -> pure ()
 
 -- | 401 セッション失効を検知した際に同期ロックを解放し、未認証状態へ安全にリセットする。

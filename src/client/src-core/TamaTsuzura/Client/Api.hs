@@ -23,6 +23,7 @@ module TamaTsuzura.Client.Api
     , ifNoneMatchHeaderName
     , HttpMethod(..)
     , HttpRequest(..)
+    , withKeepalive
     , HttpResponse(..)
     , mkHttpResponse
     , HttpTransport(..)
@@ -32,10 +33,12 @@ module TamaTsuzura.Client.Api
     , desktopEtagCacheLimits
     , mobileEtagCacheLimits
     , maxEtagCacheEntries
+    , maxKnownEtagEntries
     , maxEtagCacheEntryBytes
     , maxEtagCacheTotalBytes
     , newEtagCache
     , clearEtagCache
+    , releaseEtagCacheBodies
     , setEtagCacheLimits
     , ApiClient(..)
     , defaultApiClient
@@ -43,6 +46,7 @@ module TamaTsuzura.Client.Api
     , withExpectedUserId
     , withEtagCache
     , clearApiClientEtagCache
+    , releaseApiClientEtagCacheBodies
     , setApiClientEtagCacheLimits
     , withIfNoneMatchHeader
     , ConditionalResponse(..)
@@ -132,8 +136,10 @@ module TamaTsuzura.Client.Api
     , updateTrashRetention
     , fetchUserPreferences
     , updateUserPreferences
+    , updateUserPreferencesWithKeepalive
     , fetchUserCursorPositions
     , upsertUserCursorPositions
+    , upsertUserCursorPositionsWithKeepalive
     , fetchWorkspaceBootstrap
     , batchFetchDocuments
       -- * 文書 REST API クライアント操作
@@ -143,6 +149,7 @@ module TamaTsuzura.Client.Api
     , createDocument
     , createDocumentWithIdempotencyKey
     , getDocument
+    , getDocumentConditional
     , updateDocument
     , setDocumentPinned
     , softDeleteDocument
@@ -200,7 +207,7 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Encoding            as TxtEnc
 import           Data.Word                     (Word8)
-import           TamaTsuzura.Client.Ffi        (RawFetchResult(..), fetchRaw)
+import           TamaTsuzura.Client.Ffi        (RawFetchResult(..), fetchRawWithOptions)
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
@@ -264,7 +271,7 @@ import           TamaTsuzura.Common.Auth
     , validateUpdateTrashRetentionRequest
     )
 import           TamaTsuzura.Common.DocLink    (BacklinksResponse)
-import           TamaTsuzura.Common.Document   (Document, DocumentId, DocumentSummary, RevisionNumber, Tag, mkDocumentId, tagSetToList)
+import           TamaTsuzura.Common.Document   (Document(..), DocumentId, DocumentSummary(..), RevisionNumber, Tag, mkDocumentId, tagSetToList)
 import           TamaTsuzura.Common.Preferences
     ( BatchUpsertCursorsRequest
     , BatchUpsertCursorsResponse
@@ -456,15 +463,31 @@ instance Show HttpMethod where
 
 -- | トランスポート層へ渡す純粋な HTTP リクエスト表現。
 data HttpRequest = HttpRequest
-    { method  :: !HttpMethod
+    { method    :: !HttpMethod
       -- ^ HTTP メソッド
-    , url     :: !Text
+    , url       :: !Text
       -- ^ ベース URL およびクエリ文字列を含むリクエスト先 URL
-    , headers :: ![(Text, Text)]
+    , headers   :: ![(Text, Text)]
       -- ^ HTTP リクエストヘッダ一覧
-    , body    :: !(Maybe ByteString)
+    , body      :: !(Maybe ByteString)
       -- ^ UTF-8 エンコード済みリクエストボディ (GET / DELETE 等では 'Nothing')
+    , keepalive :: !Bool
+      -- ^ 離脱時 (@hidden@ / @pagehide@) の短命リクエスト向けに Fetch @keepalive@ 枠を要求するか (既定 'False', M85 P-SYNC-02)
     } deriving (Eq)
+
+mkStandardHttpRequest :: HttpMethod -> Text -> [(Text, Text)] -> Maybe ByteString -> HttpRequest
+mkStandardHttpRequest m u h b = HttpRequest
+    { method    = m
+    , url       = u
+    , headers   = h
+    , body      = b
+    , keepalive = False
+    }
+
+-- | 既存の 'HttpRequest' に離脱時用の @keepalive = True@ 指定を付与する (M85 P-SYNC-02)。
+-- 実際のブラウザ送信時には合算 64 KiB 枠を超過した場合に通常 @fetch@ へ安全フォールバックする。
+withKeepalive :: HttpRequest -> HttpRequest
+withKeepalive req = req { keepalive = True }
 
 -- | トランスポート層から返却される生 HTTP レスポンス。
 data HttpResponse = HttpResponse
@@ -513,10 +536,10 @@ newtype HttpTransport = HttpTransport
       -- ^ 単一 HTTP リクエストを送信し、ネットワークエラーまたは生レスポンスを返す
     }
 
--- | ブラウザの Fetch API ('TamaTsuzura.Client.Ffi.fetchRaw') を用いる標準トランスポート。
+-- | ブラウザの Fetch API ('TamaTsuzura.Client.Ffi.fetchRawWithOptions') を用いる標準トランスポート。
 browserFetchTransport :: HttpTransport
 browserFetchTransport = HttpTransport $ \ req -> do
-    rawRes <- fetchRaw req.url (toText req.method) req.headers req.body
+    rawRes <- fetchRawWithOptions req.url (toText req.method) req.headers req.body req.keepalive
     pure $ case rawRes of
         RawFetchOk code mAuthUid mEtag bytes -> Right HttpResponse
             { statusCode = code
@@ -556,6 +579,11 @@ mobileEtagCacheLimits = EtagCacheLimits
 maxEtagCacheEntries :: Int
 maxEtagCacheEntries = 32
 
+-- | バックグラウンド退避で生ボディを解放した後も @If-None-Match@ → @304 Not Modified@ 検証に利用できる
+-- 軽量 ETag 文字列辞書の上限件数 (64 件 × 数十バイト < 4 KiB, M85 P-SYNC-03)。
+maxKnownEtagEntries :: Int
+maxKnownEtagEntries = 64
+
 -- | 単一レスポンス本文を ETag キャッシュに格納する上限バイト数 (512 KiB)。
 -- 巨大文書 (数 MiB) はキャッシュせず、通常の一覧・bootstrap・中規模文書のみ条件付き GET 化する。
 maxEtagCacheEntryBytes :: Int
@@ -572,8 +600,15 @@ data EtagCacheEntry = EtagCacheEntry
     , lastUsedSeq :: !Int
     }
 
+data KnownDocEtagEntry = KnownDocEtagEntry
+    { knownEtagValue   :: !Text
+    , knownDocSummary  :: !DocumentSummary
+    , knownLastUsedSeq :: !Int
+    }
+
 data EtagCacheState = EtagCacheState
     { entries    :: !(Map (UserId, Text) EtagCacheEntry)
+    , knownEtags :: !(Map (UserId, Text) KnownDocEtagEntry)
     , totalBytes :: !Int
     , accessSeq  :: !Int
     , limits     :: !EtagCacheLimits
@@ -582,6 +617,7 @@ data EtagCacheState = EtagCacheState
 emptyEtagCacheState :: EtagCacheLimits -> EtagCacheState
 emptyEtagCacheState lim = EtagCacheState
     { entries    = Map.empty
+    , knownEtags = Map.empty
     , totalBytes = 0
     , accessSeq  = 0
     , limits     = lim
@@ -596,10 +632,22 @@ newtype EtagCache = EtagCache (IORef EtagCacheState)
 newEtagCache :: IO EtagCache
 newEtagCache = EtagCache <$> newIORef (emptyEtagCacheState desktopEtagCacheLimits)
 
--- | 'EtagCache' の全エントリを即時破棄する (ログアウト・セッション失効・アカウント切替時、上限設定は維持)。
+-- | 'EtagCache' の全エントリおよび既知 ETag 辞書を即時破棄する (ログアウト・セッション失効・アカウント切替・状態更新時、上限設定は維持)。
 clearEtagCache :: EtagCache -> IO ()
 clearEtagCache (EtagCache ref) =
     atomicModifyIORef' ref (\ st -> (emptyEtagCacheState st.limits, ()))
+
+-- | バックグラウンド退避 (@hidden@ / @freeze@) 時にキャッシュ済みレスポンス本文 ('bodyBytes') のみを 100% 解放しつつ、
+-- 復帰後のクリーン文書 @If-None-Match@ (@304 Not Modified@) 検証用に軽量 ETag 文字列辞書を保持する (M84 P-MEM-05 / M85 P-SYNC-03)。
+releaseEtagCacheBodies :: EtagCache -> IO ()
+releaseEtagCacheBodies (EtagCache ref) =
+    atomicModifyIORef' ref $ \ st ->
+        ( st
+            { entries    = Map.empty
+            , totalBytes = 0
+            }
+        , ()
+        )
 
 -- | 'EtagCache' の上限設定を更新し、超過している既存エントリを古い順に即座に追い出す (M84 P-MEM-03)。
 setEtagCacheLimits :: EtagCache -> EtagCacheLimits -> IO ()
@@ -657,6 +705,10 @@ withEtagCache cache client = client { etagCache = Just cache }
 -- | 'ApiClient' に装着された 'EtagCache' を全消去する (未装着時は無操作)。
 clearApiClientEtagCache :: ApiClient -> IO ()
 clearApiClientEtagCache client = maybe (pure ()) clearEtagCache client.etagCache
+
+-- | 'ApiClient' に装着された 'EtagCache' のレスポンス本文のみを解放し、軽量 ETag 辞書を維持する (未装着時は無操作, M85 P-SYNC-03)。
+releaseApiClientEtagCacheBodies :: ApiClient -> IO ()
+releaseApiClientEtagCacheBodies client = maybe (pure ()) releaseEtagCacheBodies client.etagCache
 
 -- | 'ApiClient' に装着された 'EtagCache' の上限設定を更新する (未装着時は無操作)。
 setApiClientEtagCacheLimits :: ApiClient -> EtagCacheLimits -> IO ()
@@ -795,21 +847,13 @@ buildDocumentListQueryString query =
 
 -- | @GET /api/health@ のリクエストを構築する。
 buildHealthRequest :: ApiBaseUrl -> HttpRequest
-buildHealthRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/health"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildHealthRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/health") acceptJsonHeaders Nothing
 
 -- | サーバのビルド・デプロイバージョン情報取得 (@GET /api/system/version@) リクエストを構築する。
 buildGetSystemVersionRequest :: ApiBaseUrl -> HttpRequest
-buildGetSystemVersionRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/system/version"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetSystemVersionRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/system/version") acceptJsonHeaders Nothing
 
 -- | @POST /api/auth/register@ のリクエストをドメイン検証付きで構築する。
 buildRegisterRequest ::
@@ -818,48 +862,27 @@ buildRegisterRequest ::
     -> Either ValidationError HttpRequest
 buildRegisterRequest base req = do
     _ <- validateRegisterRequest req
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/auth/register"
-        , headers = jsonBodyHeaders
-        , body    = Just (encodeJsonBody req)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/auth/register") jsonBodyHeaders (Just (encodeJsonBody req)))
 
 -- | @POST /api/auth/login@ のリクエストを構築する。
 buildLoginRequest :: ApiBaseUrl -> LoginRequest -> HttpRequest
-buildLoginRequest base req = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/auth/login"
-    , headers = jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildLoginRequest base req =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/auth/login") jsonBodyHeaders (Just (encodeJsonBody req))
 
 -- | @POST /api/auth/logout@ のリクエストを CSRF ヘッダ付きで構築する。
 buildLogoutRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
-buildLogoutRequest base csrf = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/auth/logout"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildLogoutRequest base csrf =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/auth/logout") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @GET /api/me@ のリクエストを構築する。
 buildGetCurrentUserRequest :: ApiBaseUrl -> HttpRequest
-buildGetCurrentUserRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/me"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetCurrentUserRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/me") acceptJsonHeaders Nothing
 
 -- | @PUT /api/me/profile@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpdateProfileRequest :: ApiBaseUrl -> CsrfToken -> UpdateProfileRequest -> HttpRequest
-buildUpdateProfileRequest base csrf req = HttpRequest
-    { method  = MethodPut
-    , url     = endpointUrl base "/api/me/profile"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUpdateProfileRequest base csrf req =
+    mkStandardHttpRequest MethodPut (endpointUrl base "/api/me/profile") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @PUT /api/me/password@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildChangePasswordRequest ::
@@ -869,66 +892,37 @@ buildChangePasswordRequest ::
     -> Either ValidationError HttpRequest
 buildChangePasswordRequest base csrf req = do
     _ <- validateChangePasswordRequest req
-    Right HttpRequest
-        { method  = MethodPut
-        , url     = endpointUrl base "/api/me/password"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody req)
-        }
+    Right (mkStandardHttpRequest MethodPut (endpointUrl base "/api/me/password") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req)))
 
 -- | @GET /api/auth/sessions@ のリクエストを構築する。
 buildListActiveSessionsRequest :: ApiBaseUrl -> HttpRequest
-buildListActiveSessionsRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/auth/sessions"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListActiveSessionsRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/auth/sessions") acceptJsonHeaders Nothing
 
 -- | @DELETE /api/auth/sessions/{sessionId}@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRevokeSessionByIdRequest :: ApiBaseUrl -> CsrfToken -> SessionId -> HttpRequest
-buildRevokeSessionByIdRequest base csrf sid = HttpRequest
-    { method  = MethodDelete
-    , url     = endpointUrl base ("/api/auth/sessions/" <> toText sid)
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildRevokeSessionByIdRequest base csrf sid =
+    mkStandardHttpRequest MethodDelete (endpointUrl base ("/api/auth/sessions/" <> toText sid)) (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @POST /api/auth/sessions/revoke-others@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRevokeOtherSessionsRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
-buildRevokeOtherSessionsRequest base csrf = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/auth/sessions/revoke-others"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildRevokeOtherSessionsRequest base csrf =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/auth/sessions/revoke-others") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @POST /api/auth/sessions/revoke-all@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRevokeAllSessionsRequest :: ApiBaseUrl -> CsrfToken -> HttpRequest
-buildRevokeAllSessionsRequest base csrf = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/auth/sessions/revoke-all"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildRevokeAllSessionsRequest base csrf =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/auth/sessions/revoke-all") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @POST /api/me/delete@ のリクエストを CSRF ヘッダ付きで構築する。
 buildDeleteAccountRequest :: ApiBaseUrl -> CsrfToken -> DeleteAccountRequest -> HttpRequest
-buildDeleteAccountRequest base csrf req = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/me/delete"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildDeleteAccountRequest base csrf req =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/me/delete") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @GET /api/me/storage-usage@ のリクエストを構築する。
 buildGetStorageUsageRequest :: ApiBaseUrl -> HttpRequest
-buildGetStorageUsageRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/me/storage-usage"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetStorageUsageRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/me/storage-usage") acceptJsonHeaders Nothing
 
 -- | @PUT /api/me/trash-retention@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildUpdateTrashRetentionRequest ::
@@ -938,21 +932,12 @@ buildUpdateTrashRetentionRequest ::
     -> Either ValidationError HttpRequest
 buildUpdateTrashRetentionRequest base csrf req = do
     _ <- validateUpdateTrashRetentionRequest req
-    Right HttpRequest
-        { method  = MethodPut
-        , url     = endpointUrl base "/api/me/trash-retention"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody req)
-        }
+    Right (mkStandardHttpRequest MethodPut (endpointUrl base "/api/me/trash-retention") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req)))
 
 -- | @GET /api/me/preferences@ のリクエストを構築する。
 buildGetUserPreferencesRequest :: ApiBaseUrl -> HttpRequest
-buildGetUserPreferencesRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/me/preferences"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetUserPreferencesRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/me/preferences") acceptJsonHeaders Nothing
 
 -- | @PUT /api/me/preferences@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpdateUserPreferencesRequest ::
@@ -960,21 +945,13 @@ buildUpdateUserPreferencesRequest ::
     -> CsrfToken
     -> UpdateUserPreferencesRequest
     -> HttpRequest
-buildUpdateUserPreferencesRequest base csrf req = HttpRequest
-    { method  = MethodPut
-    , url     = endpointUrl base "/api/me/preferences"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUpdateUserPreferencesRequest base csrf req =
+    mkStandardHttpRequest MethodPut (endpointUrl base "/api/me/preferences") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @GET /api/me/cursors@ のリクエストを構築する。
 buildListUserCursorPositionsRequest :: ApiBaseUrl -> HttpRequest
-buildListUserCursorPositionsRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/me/cursors"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListUserCursorPositionsRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/me/cursors") acceptJsonHeaders Nothing
 
 -- | @PUT /api/me/cursors@ のリクエストを CSRF ヘッダ付きで構築する。
 buildUpsertUserCursorPositionsRequest ::
@@ -982,12 +959,8 @@ buildUpsertUserCursorPositionsRequest ::
     -> CsrfToken
     -> BatchUpsertCursorsRequest
     -> HttpRequest
-buildUpsertUserCursorPositionsRequest base csrf req = HttpRequest
-    { method  = MethodPut
-    , url     = endpointUrl base "/api/me/cursors"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUpsertUserCursorPositionsRequest base csrf req =
+    mkStandardHttpRequest MethodPut (endpointUrl base "/api/me/cursors") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @GET /api/workspace/bootstrap@ の統合ブートストラップリクエストを構築する (M77 RF-API-04)。
 buildWorkspaceBootstrapRequest ::
@@ -1021,12 +994,7 @@ buildWorkspaceBootstrapRequest base sections mStatus mLimit =
             [] -> ""
             ps -> "?" <> Txt.intercalate "&"
                 (map (\ (k, v) -> percentEncodeQueryComponent k <> "=" <> percentEncodeQueryComponent v) ps)
-    in  HttpRequest
-            { method  = MethodGet
-            , url     = endpointUrl base ("/api/workspace/bootstrap" <> qs)
-            , headers = acceptJsonHeaders
-            , body    = Nothing
-            }
+    in  mkStandardHttpRequest MethodGet (endpointUrl base ("/api/workspace/bootstrap" <> qs)) acceptJsonHeaders Nothing
 
 -- | @POST /api/documents/batch-fetch@ の一括文書取得リクエストを CSRF ヘッダ付きで構築する (M77 RF-API-04)。
 buildBatchFetchDocumentsRequest ::
@@ -1034,21 +1002,13 @@ buildBatchFetchDocumentsRequest ::
     -> CsrfToken
     -> BatchFetchDocumentsRequest
     -> HttpRequest
-buildBatchFetchDocumentsRequest base csrf req = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/documents/batch-fetch"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildBatchFetchDocumentsRequest base csrf req =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/documents/batch-fetch") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @GET /api/documents@ のリクエストを構築する。
 buildListDocumentsRequest :: ApiBaseUrl -> DocumentListQuery -> HttpRequest
-buildListDocumentsRequest base query = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base ("/api/documents" <> buildDocumentListQueryString query)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListDocumentsRequest base query =
+    mkStandardHttpRequest MethodGet (endpointUrl base ("/api/documents" <> buildDocumentListQueryString query)) acceptJsonHeaders Nothing
 
 -- | @POST /api/documents@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildCreateDocumentRequest ::
@@ -1071,21 +1031,12 @@ buildCreateDocumentRequestWithKey base csrf mIdempotencyKey req = do
         extraHeaders = case mIdempotencyKey of
             Just key | not (Txt.null (Txt.strip key)) -> [("Idempotency-Key", Txt.strip key)]
             _                                         -> []
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/documents"
-        , headers = withCsrfHeader csrf (jsonBodyHeaders <> extraHeaders)
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/documents") (withCsrfHeader csrf (jsonBodyHeaders <> extraHeaders)) (Just (encodeJsonBody validated)))
 
 -- | @GET /api/documents/{id}@ のリクエストを構築する。
 buildGetDocumentRequest :: ApiBaseUrl -> DocumentId -> HttpRequest
-buildGetDocumentRequest base docId = HttpRequest
-    { method  = MethodGet
-    , url     = documentEndpointUrl base docId ""
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetDocumentRequest base docId =
+    mkStandardHttpRequest MethodGet (documentEndpointUrl base docId "") acceptJsonHeaders Nothing
 
 -- | @PUT /api/documents/{id}@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildUpdateDocumentRequest ::
@@ -1096,12 +1047,7 @@ buildUpdateDocumentRequest ::
     -> Either ValidationError HttpRequest
 buildUpdateDocumentRequest base csrf docId req = do
     validated <- validateUpdateDocumentRequest req
-    Right HttpRequest
-        { method  = MethodPut
-        , url     = documentEndpointUrl base docId ""
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPut (documentEndpointUrl base docId "") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @PUT /api/documents/{id}/pin@ (軽量ピン留め切替) のリクエストを CSRF ヘッダ付きで構築する。
 buildSetDocumentPinnedRequest ::
@@ -1110,39 +1056,23 @@ buildSetDocumentPinnedRequest ::
     -> DocumentId
     -> Bool
     -> HttpRequest
-buildSetDocumentPinnedRequest base csrf docId nextPinned = HttpRequest
-    { method  = MethodPut
-    , url     = documentEndpointUrl base docId "/pin"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody UpdateDocumentPinRequest { isPinned = nextPinned })
-    }
+buildSetDocumentPinnedRequest base csrf docId nextPinned =
+    mkStandardHttpRequest MethodPut (documentEndpointUrl base docId "/pin") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody UpdateDocumentPinRequest { isPinned = nextPinned }))
 
 -- | @DELETE /api/documents/{id}@ (論理削除・ゴミ箱移動) のリクエストを CSRF ヘッダ付きで構築する。
 buildSoftDeleteDocumentRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
-buildSoftDeleteDocumentRequest base csrf docId = HttpRequest
-    { method  = MethodDelete
-    , url     = documentEndpointUrl base docId ""
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildSoftDeleteDocumentRequest base csrf docId =
+    mkStandardHttpRequest MethodDelete (documentEndpointUrl base docId "") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @POST /api/documents/{id}/restore@ (ゴミ箱からの復元) のリクエストを CSRF ヘッダ付きで構築する。
 buildRestoreDocumentRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
-buildRestoreDocumentRequest base csrf docId = HttpRequest
-    { method  = MethodPost
-    , url     = documentEndpointUrl base docId "/restore"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildRestoreDocumentRequest base csrf docId =
+    mkStandardHttpRequest MethodPost (documentEndpointUrl base docId "/restore") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @DELETE /api/documents/{id}/permanent@ (完全削除) のリクエストを CSRF ヘッダ付きで構築する。
 buildPermanentDeleteDocumentRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
-buildPermanentDeleteDocumentRequest base csrf docId = HttpRequest
-    { method  = MethodDelete
-    , url     = documentEndpointUrl base docId "/permanent"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildPermanentDeleteDocumentRequest base csrf docId =
+    mkStandardHttpRequest MethodDelete (documentEndpointUrl base docId "/permanent") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @POST /api/documents/batch@ (文書一括操作) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
 buildBatchMutateDocumentsRequest ::
@@ -1152,12 +1082,7 @@ buildBatchMutateDocumentsRequest ::
     -> Either ValidationError HttpRequest
 buildBatchMutateDocumentsRequest base csrf rawReq = do
     validated <- validateDocumentBatchRequest rawReq
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/documents/batch"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/documents/batch") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @GET /api/tags@ (稼働中文書対象) のリクエストを構築する。
 buildListTagsRequest :: ApiBaseUrl -> HttpRequest
@@ -1171,12 +1096,7 @@ buildListTagsRequestWithStatus base statusFilter =
         suffix = case statusFilter of
             StatusActive -> ""
             other        -> "?status=" <> percentEncodeQueryComponent (toText other)
-    in  HttpRequest
-            { method  = MethodGet
-            , url     = endpointUrl base ("/api/tags" <> suffix)
-            , headers = acceptJsonHeaders
-            , body    = Nothing
-            }
+    in  mkStandardHttpRequest MethodGet (endpointUrl base ("/api/tags" <> suffix)) acceptJsonHeaders Nothing
 
 -- | @POST /api/tags/rename@ (タグ一括リネーム／統合) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
 buildRenameTagRequest ::
@@ -1186,23 +1106,14 @@ buildRenameTagRequest ::
     -> Either ValidationError HttpRequest
 buildRenameTagRequest base csrf rawReq = do
     validated <- validateRenameTagRequest rawReq
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/tags/rename"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/tags/rename") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @POST /api/tags/delete@ (タグ一括削除) のリクエストを CSRF ヘッダ・JSON ボディ付きで構築する (M66 / M80 RF-API-05)。
 -- @POST /api/folders/delete@ と対称な JSON ボディ指定とすることで、@/@・@\\@・@.@・@..@ を含む
 -- タグ名も Apache CGI 環境で安全に削除できる。
 buildDeleteTagRequest :: ApiBaseUrl -> CsrfToken -> Tag -> HttpRequest
-buildDeleteTagRequest base csrf targetTag = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/tags/delete"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody DeleteTagRequest { tag = targetTag })
-    }
+buildDeleteTagRequest base csrf targetTag =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/tags/delete") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody DeleteTagRequest { tag = targetTag }))
 
 -- | @GET /api/folders@ (稼働中文書対象) のリクエストを構築する。
 buildListFoldersRequest :: ApiBaseUrl -> HttpRequest
@@ -1216,12 +1127,7 @@ buildListFoldersRequestWithStatus base statusFilter =
         suffix = case statusFilter of
             StatusActive -> ""
             other        -> "?status=" <> percentEncodeQueryComponent (toText other)
-    in  HttpRequest
-            { method  = MethodGet
-            , url     = endpointUrl base ("/api/folders" <> suffix)
-            , headers = acceptJsonHeaders
-            , body    = Nothing
-            }
+    in  mkStandardHttpRequest MethodGet (endpointUrl base ("/api/folders" <> suffix)) acceptJsonHeaders Nothing
 
 -- | @POST /api/folders/rename@ (フォルダ一括リネーム) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66)。
 buildRenameFolderRequest ::
@@ -1231,93 +1137,52 @@ buildRenameFolderRequest ::
     -> Either ValidationError HttpRequest
 buildRenameFolderRequest base csrf rawReq = do
     validated <- validateRenameFolderRequest rawReq
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/folders/rename"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/folders/rename") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @POST /api/folders/delete@ (フォルダ削除) のリクエストを CSRF ヘッダ付きで構築する (M66)。
 buildDeleteFolderRequest :: ApiBaseUrl -> CsrfToken -> DeleteFolderRequest -> HttpRequest
-buildDeleteFolderRequest base csrf req = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base "/api/folders/delete"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildDeleteFolderRequest base csrf req =
+    mkStandardHttpRequest MethodPost (endpointUrl base "/api/folders/delete") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @GET /api/documents/{id}/backlinks@ (バックリンク一覧取得) のリクエストを構築する (M67 Phase 3)。
 buildGetDocumentBacklinksRequest :: ApiBaseUrl -> DocumentId -> HttpRequest
-buildGetDocumentBacklinksRequest base docId = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base ("/api/documents/" <> percentEncodeQueryComponent (toText docId) <> "/backlinks")
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetDocumentBacklinksRequest base docId =
+    mkStandardHttpRequest MethodGet (endpointUrl base ("/api/documents/" <> percentEncodeQueryComponent (toText docId) <> "/backlinks")) acceptJsonHeaders Nothing
 
 -- | @GET /api/documents/{id}/share@ (公開共有ステータス取得) のリクエストを構築する (M71 Phase 3)。
 buildGetDocumentShareRequest :: ApiBaseUrl -> DocumentId -> HttpRequest
-buildGetDocumentShareRequest base docId = HttpRequest
-    { method  = MethodGet
-    , url     = documentEndpointUrl base docId "/share"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetDocumentShareRequest base docId =
+    mkStandardHttpRequest MethodGet (documentEndpointUrl base docId "/share") acceptJsonHeaders Nothing
 
 -- | @PUT /api/documents/{id}/share@ (公開共有リンク作成・更新・トークン再発行) のリクエストを構築する (M71 Phase 3 / M80 RF-API-05)。
 buildUpsertDocumentShareRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> UpsertDocumentShareRequest -> HttpRequest
-buildUpsertDocumentShareRequest base csrf docId req = HttpRequest
-    { method  = MethodPut
-    , url     = documentEndpointUrl base docId "/share"
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUpsertDocumentShareRequest base csrf docId req =
+    mkStandardHttpRequest MethodPut (documentEndpointUrl base docId "/share") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody req))
 
 -- | @DELETE /api/documents/{id}/share@ (公開共有停止) のリクエストを構築する (M71 Phase 3)。
 buildDeleteDocumentShareRequest :: ApiBaseUrl -> CsrfToken -> DocumentId -> HttpRequest
-buildDeleteDocumentShareRequest base csrf docId = HttpRequest
-    { method  = MethodDelete
-    , url     = documentEndpointUrl base docId "/share"
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildDeleteDocumentShareRequest base csrf docId =
+    mkStandardHttpRequest MethodDelete (documentEndpointUrl base docId "/share") (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | @GET /api/public/shared/{token}@ (未認証読み取り専用公開文書取得) のリクエストを構築する (M71 Phase 3)。
 buildGetPublicSharedDocumentRequest :: ApiBaseUrl -> ShareToken -> HttpRequest
-buildGetPublicSharedDocumentRequest base token = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base ("/api/public/shared/" <> toText token)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetPublicSharedDocumentRequest base token =
+    mkStandardHttpRequest MethodGet (endpointUrl base ("/api/public/shared/" <> toText token)) acceptJsonHeaders Nothing
 
 -- | @POST /api/public/shared/{token}/unlock@ (パスコード保護付き公開文書の閲覧解除) のリクエストを構築する (M71 Phase 3)。
 buildUnlockPublicSharedDocumentRequest :: ApiBaseUrl -> ShareToken -> UnlockSharedDocumentRequest -> HttpRequest
-buildUnlockPublicSharedDocumentRequest base token req = HttpRequest
-    { method  = MethodPost
-    , url     = endpointUrl base ("/api/public/shared/" <> toText token <> "/unlock")
-    , headers = jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUnlockPublicSharedDocumentRequest base token req =
+    mkStandardHttpRequest MethodPost (endpointUrl base ("/api/public/shared/" <> toText token <> "/unlock")) jsonBodyHeaders (Just (encodeJsonBody req))
 
 -- | @GET /api/templates@ (文書テンプレート一覧取得) のリクエストを構築する (M66 Phase 3)。
 buildListTemplatesRequest :: ApiBaseUrl -> HttpRequest
-buildListTemplatesRequest base = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base "/api/templates"
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListTemplatesRequest base =
+    mkStandardHttpRequest MethodGet (endpointUrl base "/api/templates") acceptJsonHeaders Nothing
 
 -- | @GET /api/templates/{id}@ (単一文書テンプレート取得) のリクエストを構築する (M80 RF-API-05)。
 buildGetTemplateRequest :: ApiBaseUrl -> TemplateId -> HttpRequest
-buildGetTemplateRequest base tplId = HttpRequest
-    { method  = MethodGet
-    , url     = endpointUrl base ("/api/templates/" <> toText tplId)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildGetTemplateRequest base tplId =
+    mkStandardHttpRequest MethodGet (endpointUrl base ("/api/templates/" <> toText tplId)) acceptJsonHeaders Nothing
 
 -- | @POST /api/templates@ (文書テンプレート新規作成) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66 Phase 3)。
 buildCreateTemplateRequest ::
@@ -1327,12 +1192,7 @@ buildCreateTemplateRequest ::
     -> Either ValidationError HttpRequest
 buildCreateTemplateRequest base csrf rawReq = do
     validated <- validateUpsertTemplateRequest rawReq
-    Right HttpRequest
-        { method  = MethodPost
-        , url     = endpointUrl base "/api/templates"
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPost (endpointUrl base "/api/templates") (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @PUT /api/templates/{id}@ (文書テンプレート更新) のリクエストをドメイン検証・CSRF ヘッダ付きで構築する (M66 Phase 3)。
 buildUpdateTemplateRequest ::
@@ -1343,21 +1203,12 @@ buildUpdateTemplateRequest ::
     -> Either ValidationError HttpRequest
 buildUpdateTemplateRequest base csrf tplId rawReq = do
     validated <- validateUpsertTemplateRequest rawReq
-    Right HttpRequest
-        { method  = MethodPut
-        , url     = endpointUrl base ("/api/templates/" <> toText tplId)
-        , headers = withCsrfHeader csrf jsonBodyHeaders
-        , body    = Just (encodeJsonBody validated)
-        }
+    Right (mkStandardHttpRequest MethodPut (endpointUrl base ("/api/templates/" <> toText tplId)) (withCsrfHeader csrf jsonBodyHeaders) (Just (encodeJsonBody validated)))
 
 -- | @DELETE /api/templates/{id}@ (文書テンプレート削除) のリクエストを CSRF ヘッダ付きで構築する (M66 Phase 3)。
 buildDeleteTemplateRequest :: ApiBaseUrl -> CsrfToken -> TemplateId -> HttpRequest
-buildDeleteTemplateRequest base csrf tplId = HttpRequest
-    { method  = MethodDelete
-    , url     = endpointUrl base ("/api/templates/" <> toText tplId)
-    , headers = withCsrfHeader csrf acceptJsonHeaders
-    , body    = Nothing
-    }
+buildDeleteTemplateRequest base csrf tplId =
+    mkStandardHttpRequest MethodDelete (endpointUrl base ("/api/templates/" <> toText tplId)) (withCsrfHeader csrf acceptJsonHeaders) Nothing
 
 -- | リビジョン一覧取得用のクエリ文字列を構築する (指定なしまたは既定値のみなら空文字)。
 buildRevisionListQueryString :: Maybe ListLimit -> Maybe ListOffset -> Text
@@ -1419,12 +1270,12 @@ buildListRevisionsRequestWithFilter ::
     -> Maybe ListOffset
     -> Maybe ListCursor
     -> HttpRequest
-buildListRevisionsRequestWithFilter base docId namedOnly mQuery mLimit mOffset mCursor = HttpRequest
-    { method  = MethodGet
-    , url     = documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset mCursor)
-    , headers = acceptJsonHeaders
-    , body    = Nothing
-    }
+buildListRevisionsRequestWithFilter base docId namedOnly mQuery mLimit mOffset mCursor =
+    mkStandardHttpRequest
+        MethodGet
+        (documentEndpointUrl base docId ("/revisions" <> buildRevisionListQueryStringWithFilter namedOnly mQuery mLimit mOffset mCursor))
+        acceptJsonHeaders
+        Nothing
 
 -- | @GET /api/documents/{id}/revisions/{revision}@ のリクエストを構築する。
 buildGetRevisionRequest :: ApiBaseUrl -> DocumentId -> RevisionNumber -> HttpRequest
@@ -1443,12 +1294,11 @@ buildGetRevisionRequestWithContext base docId revNo mContext =
         contextSuffix = case mContext of
             Nothing  -> ""
             Just ctx -> "?context=" <> Txt.pack (show ctx)
-    in  HttpRequest
-            { method  = MethodGet
-            , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo <> contextSuffix)
-            , headers = acceptJsonHeaders
-            , body    = Nothing
-            }
+    in  mkStandardHttpRequest
+            MethodGet
+            (documentEndpointUrl base docId ("/revisions/" <> toText revNo <> contextSuffix))
+            acceptJsonHeaders
+            Nothing
 
 -- | @PUT /api/documents/{id}/revisions/{revision}/metadata@ のリクエストを CSRF ヘッダ付きで構築する (M68 Phase 1)。
 buildUpdateRevisionMetadataRequest ::
@@ -1458,12 +1308,12 @@ buildUpdateRevisionMetadataRequest ::
     -> RevisionNumber
     -> UpdateRevisionMetadataRequest
     -> HttpRequest
-buildUpdateRevisionMetadataRequest base csrf docId revNo req = HttpRequest
-    { method  = MethodPut
-    , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo <> "/metadata")
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildUpdateRevisionMetadataRequest base csrf docId revNo req =
+    mkStandardHttpRequest
+        MethodPut
+        (documentEndpointUrl base docId ("/revisions/" <> toText revNo <> "/metadata"))
+        (withCsrfHeader csrf jsonBodyHeaders)
+        (Just (encodeJsonBody req))
 
 -- | @GET /api/documents/{id}/revisions/compare?from={r1}&to={r2}@ のリクエストを構築する。
 buildCompareRevisionsRequest ::
@@ -1488,15 +1338,11 @@ buildCompareRevisionsRequestWithContext base docId fromRev toRev mContext =
         contextSuffix = case mContext of
             Nothing  -> ""
             Just ctx -> "&context=" <> Txt.pack (show ctx)
-    in  HttpRequest
-            { method  = MethodGet
-            , url     = documentEndpointUrl
-                base
-                docId
-                ("/revisions/compare?from=" <> toText fromRev <> "&to=" <> toText toRev <> contextSuffix)
-            , headers = acceptJsonHeaders
-            , body    = Nothing
-            }
+    in  mkStandardHttpRequest
+            MethodGet
+            (documentEndpointUrl base docId ("/revisions/compare?from=" <> toText fromRev <> "&to=" <> toText toRev <> contextSuffix))
+            acceptJsonHeaders
+            Nothing
 
 -- | @POST /api/documents/{id}/revisions/{revision}/restore@ のリクエストを CSRF ヘッダ付きで構築する。
 buildRestoreRevisionRequest ::
@@ -1506,17 +1352,23 @@ buildRestoreRevisionRequest ::
     -> RevisionNumber
     -> RestoreRevisionRequest
     -> HttpRequest
-buildRestoreRevisionRequest base csrf docId revNo req = HttpRequest
-    { method  = MethodPost
-    , url     = documentEndpointUrl base docId ("/revisions/" <> toText revNo <> "/restore")
-    , headers = withCsrfHeader csrf jsonBodyHeaders
-    , body    = Just (encodeJsonBody req)
-    }
+buildRestoreRevisionRequest base csrf docId revNo req =
+    mkStandardHttpRequest
+        MethodPost
+        (documentEndpointUrl base docId ("/revisions/" <> toText revNo <> "/restore"))
+        (withCsrfHeader csrf jsonBodyHeaders)
+        (Just (encodeJsonBody req))
 
 -- | 期待する HTTP ステータスコードの JSON レスポンスを解析する。
 -- 4xx/5xx の場合は構造化 'ApiError' としてのデコードを優先し、非 JSON 応答は 'ClientHttpError' へフォールバックする。
 parseJsonResponse :: FromJSON a => Int -> HttpResponse -> Either ApiClientError a
 parseJsonResponse expectedStatus = parseJsonResponseStatuses [expectedStatus]
+
+parseJsonResponseWithEtag :: FromJSON a => Int -> HttpResponse -> Either ApiClientError (a, Maybe Text)
+parseJsonResponseWithEtag expectedStatus res =
+    case parseJsonResponse expectedStatus res of
+        Left err  -> Left err
+        Right val -> Right (val, res.etag)
 
 parseJsonResponseStatuses :: FromJSON a => [Int] -> HttpResponse -> Either ApiClientError a
 parseJsonResponseStatuses expectedStatuses res
@@ -1634,8 +1486,22 @@ updateUserPreferences ::
     -> CsrfToken
     -> UpdateUserPreferencesRequest
     -> IO (Either ApiClientError UserPreferencesResponse)
-updateUserPreferences client csrf req =
-    executeRequest client (buildUpdateUserPreferencesRequest client.baseUrl csrf req) (parseJsonResponse 200)
+updateUserPreferences = updateUserPreferencesWithKeepalive False
+
+-- | 離脱時 @keepalive@ 指定有無を伴ってユーザー設定をサーバへ保存 (@PUT /api/me/preferences@) する (M85 P-SYNC-02)。
+updateUserPreferencesWithKeepalive ::
+       Bool
+    -> ApiClient
+    -> CsrfToken
+    -> UpdateUserPreferencesRequest
+    -> IO (Either ApiClientError UserPreferencesResponse)
+updateUserPreferencesWithKeepalive useKeepalive client csrf req =
+    let baseReq :: HttpRequest
+        baseReq = buildUpdateUserPreferencesRequest client.baseUrl csrf req
+
+        httpReq :: HttpRequest
+        httpReq = if useKeepalive then withKeepalive baseReq else baseReq
+    in  executeRequest client httpReq (parseJsonResponse 200)
 
 -- | サーバ同期済みカーソル位置一覧 (@GET /api/me/cursors@) を取得する。
 fetchUserCursorPositions :: ApiClient -> IO (Either ApiClientError CursorPositionsResponse)
@@ -1648,8 +1514,22 @@ upsertUserCursorPositions ::
     -> CsrfToken
     -> BatchUpsertCursorsRequest
     -> IO (Either ApiClientError BatchUpsertCursorsResponse)
-upsertUserCursorPositions client csrf req =
-    executeRequest client (buildUpsertUserCursorPositionsRequest client.baseUrl csrf req) (parseJsonResponse 200)
+upsertUserCursorPositions = upsertUserCursorPositionsWithKeepalive False
+
+-- | 離脱時 @keepalive@ 指定有無を伴って文書別カーソル位置バッチをサーバへ保存 (@PUT /api/me/cursors@) する (M85 P-SYNC-02)。
+upsertUserCursorPositionsWithKeepalive ::
+       Bool
+    -> ApiClient
+    -> CsrfToken
+    -> BatchUpsertCursorsRequest
+    -> IO (Either ApiClientError BatchUpsertCursorsResponse)
+upsertUserCursorPositionsWithKeepalive useKeepalive client csrf req =
+    let baseReq :: HttpRequest
+        baseReq = buildUpsertUserCursorPositionsRequest client.baseUrl csrf req
+
+        httpReq :: HttpRequest
+        httpReq = if useKeepalive then withKeepalive baseReq else baseReq
+    in  executeRequest client httpReq (parseJsonResponse 200)
 
 -- | ヘルスチェック (@GET /api/health@) を実行する。
 fetchHealth :: ApiClient -> IO (Either ApiClientError HealthStatus)
@@ -1685,8 +1565,85 @@ createDocumentWithIdempotencyKey client csrf mIdempotencyKey req =
 
 -- | 単一文書 (@GET /api/documents/{id}@) を取得する。
 getDocument :: ApiClient -> DocumentId -> IO (Either ApiClientError Document)
-getDocument client docId =
-    executeRequest client (buildGetDocumentRequest client.baseUrl docId) (parseJsonResponse 200)
+getDocument client docId = do
+    let req :: HttpRequest
+        req = buildGetDocumentRequest client.baseUrl docId
+    eRes <- executeRequest client req (parseJsonResponseWithEtag 200)
+    case eRes of
+        Left err -> pure (Left err)
+        Right (doc, mEtag) -> do
+            case (client.etagCache, client.expectedUserId, mEtag) of
+                (Just cache, Just uid, Just etagVal) ->
+                    recordKnownDocEtag cache uid req.url etagVal doc.summary
+                _ -> pure ()
+            pure (Right doc)
+
+-- | 現在エディタが保持している 'DocumentSummary' と一致する既知 @ETag@ (@If-None-Match@) のみを用いて
+-- 単一文書 (@GET /api/documents/{id}@) を条件付き取得する (M85 P-SYNC-03)。
+-- バックグラウンド退避 ('releaseApiClientEtagCacheBodies') による本文解放後や単体上限超の大規模文書でも
+-- 軽量 ETag 辞書から @If-None-Match@ を付与し、未更新時は本文転送・JSON デコードなしの 'ConditionalNotModified' を返す。
+-- 別経路の 'getDocument' (複製・一括出力等) や編集中破棄された再取得で既知 ETag がエディタ保持分より先に進んでいる場合は
+-- @If-None-Match@ を付与せず無条件 GET へフォールバックし、古いリビジョンでの固着を防ぐ。
+getDocumentConditional ::
+       ApiClient
+    -> DocumentSummary
+    -> IO (Either ApiClientError (ConditionalResponse Document))
+getDocumentConditional client expectedSummary = do
+    let baseReq :: HttpRequest
+        baseReq = buildGetDocumentRequest client.baseUrl expectedSummary.id
+    case (client.etagCache, client.expectedUserId) of
+        (Just cache, Just uid) -> do
+            mKnownEtag <- lookupMatchingKnownDocEtag cache uid baseReq.url expectedSummary
+            let outgoingReq :: HttpRequest
+                outgoingReq = maybe baseReq (`withIfNoneMatchHeader` baseReq) mKnownEtag
+            eRaw <- client.transport.sendRequest outgoingReq
+            case eRaw of
+                Left netErr -> pure (Left (ClientNetworkError netErr))
+                Right res -> case verifyResponseAuthOwner client.expectedUserId res of
+                    Left mismatchErr -> do
+                        clearEtagCache cache
+                        pure (Left mismatchErr)
+                    Right () -> case res.statusCode of
+                        304 | Just prevEtag <- mKnownEtag -> do
+                            let refreshedEtag :: Text
+                                refreshedEtag = fromMaybe prevEtag res.etag
+                            touchEtagCache cache uid baseReq.url refreshedEtag
+                            recordKnownDocEtag cache uid baseReq.url refreshedEtag expectedSummary
+                            pure (Right ConditionalNotModified)
+                        200 -> do
+                            let parsed :: Either ApiClientError (ConditionalResponse Document)
+                                parsed = parseConditionalJsonResponse 200 res
+                            case res.etag of
+                                Just newEtag -> do
+                                    storeEtagCache cache uid baseReq.url newEtag res.body res.authUserId
+                                    case parsed of
+                                        Right (ConditionalModified freshDoc _) ->
+                                            recordKnownDocEtag cache uid baseReq.url newEtag freshDoc.summary
+                                        _ ->
+                                            deleteKnownDocEtag cache uid baseReq.url
+                                Nothing ->
+                                    deleteEtagCacheEntry cache uid baseReq.url
+                            pure parsed
+                        401 -> do
+                            clearEtagCache cache
+                            pure (parseConditionalJsonResponse 200 res)
+                        sc | sc == 404 || sc == 403 -> do
+                            deleteEtagCacheEntry cache uid baseReq.url
+                            pure (parseConditionalJsonResponse 200 res)
+                        _ ->
+                            pure (parseConditionalJsonResponse 200 res)
+        _ -> do
+            eRaw <- client.transport.sendRequest baseReq
+            case eRaw of
+                Left netErr -> pure (Left (ClientNetworkError netErr))
+                Right res -> case verifyResponseAuthOwner client.expectedUserId res of
+                    Left mismatchErr -> do
+                        maybe (pure ()) clearEtagCache client.etagCache
+                        pure (Left mismatchErr)
+                    Right () -> do
+                        when (res.statusCode == 401) $
+                            maybe (pure ()) clearEtagCache client.etagCache
+                        pure (parseConditionalJsonResponse 200 res)
 
 -- | 稼働中文書を更新 (@PUT /api/documents/{id}@) する。
 updateDocument ::
@@ -2061,6 +2018,13 @@ executeRequest client httpReq parser = do
         isReadOnlyPost =
             httpReq.method == MethodPost
                 && "/api/documents/batch-fetch" `Txt.isSuffixOf` httpReq.url
+
+        isPrefsOrCursorsMutation :: Bool
+        isPrefsOrCursorsMutation =
+            httpReq.method == MethodPut
+                && ( "/api/me/cursors" `Txt.isSuffixOf` httpReq.url
+                        || "/api/me/preferences" `Txt.isSuffixOf` httpReq.url
+                   )
     case (httpReq.method, client.etagCache, client.expectedUserId) of
         (MethodGet, Just cache, Just uid) | not hasExplicitIfNoneMatch -> do
             mCached <- lookupEtagCache cache uid httpReq.url
@@ -2069,7 +2033,7 @@ executeRequest client httpReq parser = do
             eRaw <- client.transport.sendRequest outgoingReq
             case eRaw of
                 Left netErr -> pure (Left (ClientNetworkError netErr))
-                Right res -> case checkResponseAuthOwner client.expectedUserId res of
+                Right res -> case verifyResponseAuthOwner client.expectedUserId res of
                     Left mismatchErr -> do
                         clearEtagCache cache
                         pure (Left mismatchErr)
@@ -2105,10 +2069,12 @@ executeRequest client httpReq parser = do
         _ -> do
             eRaw <- client.transport.sendRequest httpReq
             when (httpReq.method /= MethodGet && not isReadOnlyPost) $
-                maybe (pure ()) clearEtagCache client.etagCache
+                if isPrefsOrCursorsMutation
+                    then maybe (pure ()) invalidateNonDocumentEtags client.etagCache
+                    else maybe (pure ()) clearEtagCache client.etagCache
             case eRaw of
                 Left netErr -> pure (Left (ClientNetworkError netErr))
-                Right res -> case checkResponseAuthOwner client.expectedUserId res of
+                Right res -> case verifyResponseAuthOwner client.expectedUserId res of
                     Left mismatchErr -> do
                         maybe (pure ()) clearEtagCache client.etagCache
                         pure (Left mismatchErr)
@@ -2116,20 +2082,53 @@ executeRequest client httpReq parser = do
                         when (res.statusCode == 401) $
                             maybe (pure ()) clearEtagCache client.etagCache
                         pure (parser res)
-  where
-    checkResponseAuthOwner :: Maybe UserId -> HttpResponse -> Either ApiClientError ()
-    checkResponseAuthOwner (Just expectedUid) res
-        | (res.statusCode >= 200 && res.statusCode < 300) || res.statusCode == 304 =
-            case fmap Txt.strip res.authUserId of
-                Just actualUid | not (Txt.null actualUid) && actualUid /= toText expectedUid ->
-                    Left (ClientAuthMismatch actualUid)
-                _ -> Right ()
-    checkResponseAuthOwner _ _ = Right ()
+
+verifyResponseAuthOwner :: Maybe UserId -> HttpResponse -> Either ApiClientError ()
+verifyResponseAuthOwner (Just expectedUid) res
+    | (res.statusCode >= 200 && res.statusCode < 300) || res.statusCode == 304 =
+        case fmap Txt.strip res.authUserId of
+            Just actualUid | not (Txt.null actualUid) && actualUid /= toText expectedUid ->
+                Left (ClientAuthMismatch actualUid)
+            _ -> Right ()
+verifyResponseAuthOwner _ _ = Right ()
+
+invalidateNonDocumentEtags :: EtagCache -> IO ()
+invalidateNonDocumentEtags = releaseEtagCacheBodies
 
 lookupEtagCache :: EtagCache -> UserId -> Text -> IO (Maybe EtagCacheEntry)
 lookupEtagCache (EtagCache ref) uid url = do
     st <- readIORef ref
     pure (Map.lookup (uid, url) st.entries)
+
+lookupMatchingKnownDocEtag :: EtagCache -> UserId -> Text -> DocumentSummary -> IO (Maybe Text)
+lookupMatchingKnownDocEtag (EtagCache ref) uid url expectedSummary = do
+    st <- readIORef ref
+    pure $ case Map.lookup (uid, url) st.knownEtags of
+        Just entry | entry.knownDocSummary == expectedSummary -> Just entry.knownEtagValue
+        _                                                     -> Nothing
+
+recordKnownDocEtag :: EtagCache -> UserId -> Text -> Text -> DocumentSummary -> IO ()
+recordKnownDocEtag (EtagCache ref) uid url etagVal summary =
+    atomicModifyIORef' ref $ \ st ->
+        let nextSeq :: Int
+            nextSeq = st.accessSeq + 1
+
+            entry :: KnownDocEtagEntry
+            entry = KnownDocEtagEntry
+                { knownEtagValue   = etagVal
+                , knownDocSummary  = summary
+                , knownLastUsedSeq = nextSeq
+                }
+        in  ( evictKnownEtags st
+                { knownEtags = Map.insert (uid, url) entry st.knownEtags
+                , accessSeq  = nextSeq
+                }
+            , ()
+            )
+
+deleteKnownDocEtag :: EtagCache -> UserId -> Text -> IO ()
+deleteKnownDocEtag (EtagCache ref) uid url =
+    atomicModifyIORef' ref (\ st -> (st { knownEtags = Map.delete (uid, url) st.knownEtags }, ()))
 
 touchEtagCache :: EtagCache -> UserId -> Text -> Text -> IO ()
 touchEtagCache (EtagCache ref) uid url refreshedEtag =
@@ -2150,10 +2149,14 @@ deleteEtagCacheEntry :: EtagCache -> UserId -> Text -> IO ()
 deleteEtagCacheEntry (EtagCache ref) uid url =
     atomicModifyIORef' ref $ \ st ->
         case Map.lookup (uid, url) st.entries of
-            Nothing -> (st, ())
+            Nothing ->
+                ( st { knownEtags = Map.delete (uid, url) st.knownEtags }
+                , ()
+                )
             Just old ->
                 ( st
                     { entries    = Map.delete (uid, url) st.entries
+                    , knownEtags = Map.delete (uid, url) st.knownEtags
                     , totalBytes = max 0 (st.totalBytes - BS.length old.bodyBytes)
                     }
                 , ()
@@ -2162,39 +2165,60 @@ deleteEtagCacheEntry (EtagCache ref) uid url =
 storeEtagCache :: EtagCache -> UserId -> Text -> Text -> ByteString -> Maybe Text -> IO ()
 storeEtagCache (EtagCache ref) uid url newEtag bodyBs mAuthUid =
     atomicModifyIORef' ref $ \ st ->
-        if BS.length bodyBs > st.limits.maxEntryBytes
-            then case Map.lookup (uid, url) st.entries of
-                Nothing -> (st, ())
-                Just old ->
-                    ( st
-                        { entries    = Map.delete (uid, url) st.entries
-                        , totalBytes = max 0 (st.totalBytes - BS.length old.bodyBytes)
-                        }
-                    , ()
-                    )
-            else
-                let nextSeq :: Int
-                    nextSeq = st.accessSeq + 1
+        let nextSeq :: Int
+            nextSeq = st.accessSeq + 1
+        in  if BS.length bodyBs > st.limits.maxEntryBytes
+                then
+                    let trimmed :: EtagCacheState
+                        trimmed = case Map.lookup (uid, url) st.entries of
+                            Nothing -> st
+                                { accessSeq = nextSeq
+                                }
+                            Just old -> st
+                                { entries    = Map.delete (uid, url) st.entries
+                                , totalBytes = max 0 (st.totalBytes - BS.length old.bodyBytes)
+                                , accessSeq  = nextSeq
+                                }
+                    in  (trimmed, ())
+                else
+                    let oldBytes :: Int
+                        oldBytes = maybe 0 (BS.length . (.bodyBytes)) (Map.lookup (uid, url) st.entries)
 
-                    oldBytes :: Int
-                    oldBytes = maybe 0 (BS.length . (.bodyBytes)) (Map.lookup (uid, url) st.entries)
+                        newEntry :: EtagCacheEntry
+                        newEntry = EtagCacheEntry
+                            { etagValue   = newEtag
+                            , bodyBytes   = bodyBs
+                            , authUserId  = mAuthUid
+                            , lastUsedSeq = nextSeq
+                            }
 
-                    newEntry :: EtagCacheEntry
-                    newEntry = EtagCacheEntry
-                        { etagValue   = newEtag
-                        , bodyBytes   = bodyBs
-                        , authUserId  = mAuthUid
-                        , lastUsedSeq = nextSeq
-                        }
+                        inserted :: EtagCacheState
+                        inserted = EtagCacheState
+                            { entries    = Map.insert (uid, url) newEntry st.entries
+                            , knownEtags = st.knownEtags
+                            , totalBytes = max 0 (st.totalBytes - oldBytes) + BS.length bodyBs
+                            , accessSeq  = nextSeq
+                            , limits     = st.limits
+                            }
+                    in  (evictEtagCache inserted, ())
 
-                    inserted :: EtagCacheState
-                    inserted = EtagCacheState
-                        { entries    = Map.insert (uid, url) newEntry st.entries
-                        , totalBytes = max 0 (st.totalBytes - oldBytes) + BS.length bodyBs
-                        , accessSeq  = nextSeq
-                        , limits     = st.limits
-                        }
-                in  (evictEtagCache inserted, ())
+evictKnownEtags :: EtagCacheState -> EtagCacheState
+evictKnownEtags st
+    | Map.size st.knownEtags <= maxKnownEtagEntries = st
+    | otherwise =
+        case Map.foldlWithKey' pickOlder Nothing st.knownEtags of
+            Nothing             -> st
+            Just (victimKey, _) -> evictKnownEtags (st { knownEtags = Map.delete victimKey st.knownEtags })
+  where
+    pickOlder ::
+           Maybe ((UserId, Text), Int)
+        -> (UserId, Text)
+        -> KnownDocEtagEntry
+        -> Maybe ((UserId, Text), Int)
+    pickOlder Nothing k entry = Just (k, entry.knownLastUsedSeq)
+    pickOlder best@(Just (_, prevSeq)) k entry
+        | entry.knownLastUsedSeq < prevSeq = Just (k, entry.knownLastUsedSeq)
+        | otherwise                        = best
 
 evictEtagCache :: EtagCacheState -> EtagCacheState
 evictEtagCache st

@@ -67,10 +67,16 @@ module TamaTsuzura.Client.Update.Auth
     , handleCancelDeleteAccount
     , handleConfirmDeleteAccount
     , handleAccountDeleted
+    , shortVisibilityCooldownSeconds
     , handleTabBecameVisible
+    , handleTabHiddenTimestamped
+    , handleVisibilityCheckSkippedOnCooldown
     , handleVisibilityAuthChecked
     , handleTabBecameHidden
     , handlePageBecameFrozen
+    , handleSelectedDocumentNotModified
+    , handlePersistentStorageIdleTimerFired
+    , handlePersistentStorageChecked
     , handleBootCachedAuthScrubChecked
     , handlePwaStandaloneDetected
     , handlePwaRestoreTargetLoaded
@@ -84,8 +90,8 @@ import           Data.Maybe                      (isJust, isNothing)
 import           Data.Set                        (Set)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
-import           Data.Time.Clock                 (UTCTime)
-import           Miso                            (Effect, io, io_, modify)
+import           Data.Time.Clock                 (NominalDiffTime, UTCTime, diffUTCTime)
+import           Miso                            (Effect, io, io_, modify, withSink)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , changeUserPassword
@@ -93,7 +99,6 @@ import           TamaTsuzura.Client.Api
     , deleteAccount
     , fetchActiveSessions
     , fetchStorageUsage
-    , getCurrentUser
     , isAuthMismatchError
     , isUnauthorizedError
     , loginUser
@@ -110,6 +115,7 @@ import           TamaTsuzura.Client.DraftStorage
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     )
+import qualified TamaTsuzura.Client.Ffi          as Ffi
 import           TamaTsuzura.Client.I18n
     ( AccountStorageUiMessages(..)
     , UiMessages(..)
@@ -120,7 +126,8 @@ import           TamaTsuzura.Client.I18n
     , parseBrowserLocale
     )
 import           TamaTsuzura.Client.Ids
-    ( ReqSeq
+    ( DocRefreshTag
+    , ReqSeq
     , SessionSeq
     , SessionsFetchTag
     , initialReqSeq
@@ -195,6 +202,7 @@ import           TamaTsuzura.Client.Action
     , AccountSettingsAction(..)
     , AuthAction(..)
     , LifecycleAction(..)
+    , OfflineSyncAction(..)
     )
 import           TamaTsuzura.Client.Logic
     ( applyAuthSessionChecked
@@ -209,6 +217,7 @@ import           TamaTsuzura.Client.State
     , AuthFormState(..)
     , emptyAuthFormState
     , AccountSettingsState(..)
+    , ActiveEditor(..)
     , ActiveMenu(..)
     , AsyncData(..)
     , ConfirmDialog(..)
@@ -216,6 +225,7 @@ import           TamaTsuzura.Client.State
     , LruCache(..)
     , SecretText(..)
     , ShortcutEditorState(..)
+    , StatusNotice(..)
     , asyncReadyMaybe
     , selectedDocId
     , selectedDocumentMaybe
@@ -229,6 +239,7 @@ import           TamaTsuzura.Client.State
     , startAsyncLoad
     , isAccountSettingsBusy
     , SettingsTab(..)
+    , VersionInfoModalState(..)
     , PriorSessionAuth(..)
     , WorkspaceAuthMode(..)
     , DeviceState(..)
@@ -292,6 +303,7 @@ import           TamaTsuzura.Client.Update.Core
     , knownExtensionCommandKeys
     , syncBrowserUrl
     , currentAppRoute
+    , getCurrentUserWithDozeRetry
     , cacheAuthProfileLocally
     , triggerRevalidateOfflineAuth
     , syncDisplaySettingsToDomAndEditor
@@ -318,6 +330,7 @@ import           TamaTsuzura.Client.Update.Core
     , ensureSidebarWorkspaceLoaded
     , ensureFullOfflineStoreLoaded
     , ensureHealthFetchedForUnauth
+    , requestPersistentStorageIfEligible
     , checkProtectedLocalDataWithFallback
     , modifyDeviceM
     , modifyWorkspaceM
@@ -325,8 +338,8 @@ import           TamaTsuzura.Client.Update.Core
     )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( triggerPreferencesAndCursorsSync
-    , pushUserPreferencesToServer
-    , flushDirtyCursorsToServer
+    , pushUserPreferencesToServerWithKeepalive
+    , flushDirtyCursorsToServerWithKeepalive
     , flushSelectedCursorPosition
     )
 import           TamaTsuzura.Client.Update.Nav
@@ -2461,6 +2474,11 @@ handleAccountDeleted env seqNo eRes =
                         stCur <- get
                         finalizeLocalLogout env (currentUserId stCur) NoticeSticky env.messages.accountStorageUi.noticeAccountDeleted
 
+-- | タブ非表示から復帰までの経過時間がこの秒数未満の場合は、短時間アプリ切替 (コピペ往復等) とみなして
+-- 冗長な @GET /api/me@・設定／カーソル再同期・文書条件付き GET をクールダウン抑止する (M85 P-SYNC-02)。
+shortVisibilityCooldownSeconds :: NominalDiffTime
+shortVisibilityCooldownSeconds = 60
+
 -- | 'TabBecameVisible' アクションを処理する: ブラウザタブがフォアグラウンドへ復帰した (@visibilitychange: visible@)
 handleTabBecameVisible :: ClientEnv -> Effect () () ClientState ClientAction
 handleTabBecameVisible env = do
@@ -2468,14 +2486,99 @@ handleTabBecameVisible env = do
     case st.session of
         SessionWorkspace mode ws
             | isJust (authModeSession mode)
-            , st.device.networkStatus == NetworkOnline
-                && not ws.ui.isLoggingOut
-                && not ws.ui.isCheckingVisibilityAuth -> do
-                let seqNo :: SessionSeq
-                    seqNo = st.device.authSessionSeq
-                modifyWorkspaceM (\ w -> w { ui = w.ui { isCheckingVisibilityAuth = True } })
-                withAuthedApi env (fmap (AuthAct . VisibilityAuthChecked seqNo) . getCurrentUser)
+            , not ws.ui.isLoggingOut ->
+                if st.device.networkStatus == NetworkOffline
+                    then do
+                        modifyWorkspaceM $ \ w -> w
+                            { ui = w.ui
+                                { pendingHiddenTimestamp = False
+                                , lastHiddenAt           = Nothing
+                                }
+                            }
+                        probeOnlineRecovery
+                    else unless ws.ui.isCheckingVisibilityAuth $ do
+                        let isDegradedConn :: Bool
+                            isDegradedConn = case st.device.connectionStatus of
+                                ConnError{} -> True
+                                _           -> False
+
+                            needsImmediateRecovery :: Bool
+                            needsImmediateRecovery =
+                                isDegradedConn || not (Map.null ws.sync.pendingSaves)
+                        if ws.ui.pendingHiddenTimestamp && not needsImmediateRecovery
+                            then modifyWorkspaceM $ \ w -> w
+                                { ui = w.ui
+                                    { pendingHiddenTimestamp = False
+                                    , lastHiddenAt           = Nothing
+                                    }
+                                }
+                            else do
+                                let seqNo :: SessionSeq
+                                    seqNo = st.device.authSessionSeq
+
+                                    mHiddenAt :: Maybe UTCTime
+                                    mHiddenAt = ws.ui.lastHiddenAt
+                                modifyWorkspaceM $ \ w -> w
+                                    { ui = w.ui
+                                        { isCheckingVisibilityAuth = True
+                                        , pendingHiddenTimestamp   = False
+                                        , lastHiddenAt             = Nothing
+                                        }
+                                    }
+                                case mHiddenAt of
+                                    Just hiddenAt | not needsImmediateRecovery ->
+                                        withAuthedApi env $ \ api -> do
+                                            now <- env.getCurrentUtcTime
+                                            let elapsed :: NominalDiffTime
+                                                elapsed = diffUTCTime now hiddenAt
+                                            if elapsed >= 0 && elapsed < shortVisibilityCooldownSeconds
+                                                then pure (LifecycleAct (VisibilityCheckSkippedOnCooldown seqNo))
+                                                else AuthAct . VisibilityAuthChecked seqNo <$> getCurrentUserWithDozeRetry env api
+                                    _ ->
+                                        withAuthedApi env (fmap (AuthAct . VisibilityAuthChecked seqNo) . getCurrentUserWithDozeRetry env)
+            | ModeOffline{} <- mode
+            , not ws.ui.isLoggingOut && not ws.ui.isRevalidatingAuth -> do
+                modifyWorkspaceM $ \ w -> w
+                    { ui = w.ui
+                        { pendingHiddenTimestamp = False
+                        , lastHiddenAt           = Nothing
+                        }
+                    }
+                probeOnlineRecovery
+            | otherwise ->
+                modifyWorkspaceM $ \ w -> w
+                    { ui = w.ui
+                        { pendingHiddenTimestamp = False
+                        , lastHiddenAt           = Nothing
+                        }
+                    }
         _ -> pure ()
+  where
+    probeOnlineRecovery :: Effect () () ClientState ClientAction
+    probeOnlineRecovery =
+        withSink $ \ sink -> do
+            browserOnline <- env.offlineStore.isBrowserOnline
+            when browserOnline $
+                sink (OfflineSyncAct (NetworkStatusChanged NetworkOnline))
+
+-- | 'TabHiddenTimestamped' アクションを処理する: 非表示離脱時刻を記録する (派生キャッシュは再構築しない, M85 P-SYNC-02)。
+handleTabHiddenTimestamped :: SessionSeq -> UTCTime -> Effect () () ClientState ClientAction
+handleTabHiddenTimestamped seqNo hiddenAt = do
+    st <- get
+    when (seqNo == st.device.authSessionSeq) $
+        modifyWorkspaceM $ \ w -> w
+            { ui = w.ui
+                { lastHiddenAt           = if w.ui.pendingHiddenTimestamp then Just hiddenAt else w.ui.lastHiddenAt
+                , pendingHiddenTimestamp = False
+                }
+            }
+
+-- | 'VisibilityCheckSkippedOnCooldown' アクションを処理する: 短時間離脱クールダウンにより @GET /api/me@ を省略した後にフラグを戻す (M85 P-SYNC-02)。
+handleVisibilityCheckSkippedOnCooldown :: SessionSeq -> Effect () () ClientState ClientAction
+handleVisibilityCheckSkippedOnCooldown seqNo = do
+    st <- get
+    when (seqNo == st.device.authSessionSeq) $
+        modifyWorkspaceM (\ w -> w { ui = w.ui { isCheckingVisibilityAuth = False } })
 
 -- | 'VisibilityAuthChecked' アクションを処理する: タブ復帰時の軽量 @GET /api/me@ 認証整合チェック結果 (認証世代, 結果)
 handleVisibilityAuthChecked ::
@@ -2496,10 +2599,14 @@ handleVisibilityAuthChecked env seqNo eSession = do
                         let refreshOnlineMode :: WorkspaceAuthMode -> WorkspaceAuthMode
                             refreshOnlineMode (ModeOnlineRevalidating _ docId) = ModeOnlineRevalidating serverSession docId
                             refreshOnlineMode _                                = ModeOnline serverSession
-                        modify (modifyWorkspaceMode refreshOnlineMode)
+                        modify (modifyDevice (\ d -> d { connectionStatus = ConnOnline }) . modifyWorkspaceMode refreshOnlineMode)
                         cacheAuthProfileLocally env serverSession.user serverSession.sessionExpiresAt
-                        when (stBefore.device.networkStatus == NetworkOnline) $
+                        stAfter <- get
+                        when (stAfter.device.networkStatus == NetworkOnline) $ do
+                            for_ (workspaceMaybe stAfter) $ \ wsAfter ->
+                                unless (Map.null wsAfter.sync.pendingSaves) (triggerSyncNext env)
                             triggerPreferencesAndCursorsSync env
+                            refreshSelectedDocumentIfClean env
                 Left err
                     | isUnauthorizedError err -> handleSessionExpired env
                     | isAuthMismatchError err -> handleAuthUserMismatch env
@@ -2507,10 +2614,16 @@ handleVisibilityAuthChecked env seqNo eSession = do
             _ -> pure ()
 
 -- | 'TabBecameHidden' アクションを処理する: ブラウザタブが非表示または離脱 (@visibilitychange: hidden@ / @pagehide@) になった際に
--- カーソル・設定のバッチ同期を試行し、その後再構築可能な派生キャッシュを解放する (M84 P-MEM-05)。
+-- 合算 64 KiB @keepalive@ 優先順 (カーソル先 → 設定後) でバッチ同期を試行し、その後再構築可能な派生キャッシュを解放する (M84 P-MEM-05 / M85 P-SYNC-02)。
 handleTabBecameHidden :: ClientEnv -> Effect () () ClientState ClientAction
 handleTabBecameHidden env = do
-    flushDirtyCursorsToServer env
+    stInit <- get
+    for_ (workspaceMaybe stInit) $ \ _ -> do
+        let seqNo :: SessionSeq
+            seqNo = stInit.device.authSessionSeq
+        modifyWorkspaceM (\ w -> w { ui = w.ui { pendingHiddenTimestamp = True } })
+        io (LifecycleAct . TabHiddenTimestamped seqNo <$> env.getCurrentUtcTime)
+    flushDirtyCursorsToServerWithKeepalive True env
     stNow <- get
     for_ (workspaceWithMode stNow) $ \ (modeNow, wsNow) -> do
         let isErrorStatus :: Bool
@@ -2524,12 +2637,57 @@ handleTabBecameHidden env = do
                 && wsNow.account.prefsSync.prefsServerLoaded
                 && stNow.device.networkStatus == NetworkOnline
                 && isJust (authModeSession modeNow)) $
-            pushUserPreferencesToServer env
+            pushUserPreferencesToServerWithKeepalive True env
     releaseBackgroundMemory env
 
 -- | 'PageBecameFrozen' アクションを処理する: ブラウザ凍結 (@freeze@) 直前に再構築可能な派生キャッシュを即時解放する (M84 P-MEM-05)。
 handlePageBecameFrozen :: ClientEnv -> Effect () () ClientState ClientAction
 handlePageBecameFrozen = releaseBackgroundMemory
+
+-- | 'SelectedDocumentNotModified' アクションを処理する: @If-None-Match@ → @304 Not Modified@ により
+-- 選択中のクリーン文書が最新と確認された場合、接続状態を正常化しキャッシュ先行トーストを消去する (M85 P-SYNC-03)。
+handleSelectedDocumentNotModified ::
+       ClientEnv
+    -> SessionSeq
+    -> ReqSeq DocRefreshTag
+    -> DocumentId
+    -> Effect () () ClientState ClientAction
+handleSelectedDocumentNotModified env seqNo refreshSeq docId = do
+    st <- get
+    for_ (workspaceMaybe st) $ \ ws ->
+        when (seqNo == st.device.authSessionSeq
+                && ws.editor.selectedRefreshSeq == refreshSeq
+                && fmap (\ ed -> ed.selectedDoc.id) ws.editor.activeEditor == Just docId) $
+            modifyDeviceM $ \ d -> d
+                { connectionStatus = ConnOnline
+                , networkStatus    = NetworkOnline
+                , statusNotice     = case d.statusNotice of
+                    Just n | n.message == env.messages.noticeOpenedFromCache -> Nothing
+                    _                                                        -> d.statusNotice
+                }
+
+-- | 'PersistentStorageIdleTimerFired' アクションを処理する: 一覧ファースト起動後のアイドル猶予満了時に、
+-- 認証世代が変わっていなければ静粛に永続ストレージ要求を発火する (M85 P-SYNC-05)。
+handlePersistentStorageIdleTimerFired :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
+handlePersistentStorageIdleTimerFired env seqNo = do
+    st <- get
+    when (seqNo == st.device.authSessionSeq) $
+        requestPersistentStorageIfEligible env
+
+-- | 'PersistentStorageChecked' アクションを処理する: @navigator.storage.persist()@ の結果を世代検証付きで診断キャッシュへ静かに反映する (M85 P-SYNC-05)。
+handlePersistentStorageChecked :: SessionSeq -> Maybe Bool -> Effect () () ClientState ClientAction
+handlePersistentStorageChecked _     Nothing          = pure ()
+handlePersistentStorageChecked seqNo (Just persisted) = do
+    st <- get
+    when (seqNo == st.device.authSessionSeq) $
+        modifyDeviceM $ \ d ->
+            let curDiag :: Ffi.RuntimeDiagnostics
+                curDiag = d.versionInfo.runtimeDiagnostics
+            in  d
+                    { versionInfo = d.versionInfo
+                        { runtimeDiagnostics = curDiag { Ffi.storagePersisted = Just persisted }
+                        }
+                    }
 
 -- | 'BootCachedAuthScrubChecked' アクションを処理する: 起動時 401 または別ユーザー認証時にキャッシュ済み前回ユーザーを検知し、
 -- 残留表示設定をゲスト基準へ戻すとともに PWA スタンドアロン復元対象文書 ID を引き継ぐ (認証世代, 前回キャッシュ所有者, PWA 復元対象文書 ID)

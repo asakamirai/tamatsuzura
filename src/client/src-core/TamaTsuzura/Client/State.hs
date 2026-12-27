@@ -722,6 +722,8 @@ data SystemDiagnosticsClient = SystemDiagnosticsClient
       -- ^ ブラウザの Service Worker 登録・制御・キャッシュ状態を取得する
     , readRuntimeDiagnostics   :: !(IO Ffi.RuntimeDiagnostics)
       -- ^ 起動内訳・Wasm/JS メモリ水位・ページ破棄復帰・永続ストレージ診断を取得する (M83 P-PWA-05)
+    , ensurePersistentStorage  :: !(IO (Maybe Bool))
+      -- ^ アイドル時に静かに @navigator.storage.persist()@ を確認・要求する (M85 P-SYNC-05)
     , checkServiceWorkerUpdate :: !(IO Ffi.SwUpdateCheckResult)
       -- ^ 手動で @registration.update()@ を実行して更新有無を判定する
     , rebuildAppCache          :: !(IO Ffi.CacheRebuildResult)
@@ -734,6 +736,7 @@ noopSystemDiagnosticsClient = SystemDiagnosticsClient
     { readClientBuildInfo      = pure Ffi.emptyClientBuildInfo
     , readServiceWorkerStatus  = pure Ffi.emptyServiceWorkerStatus
     , readRuntimeDiagnostics   = pure Ffi.emptyRuntimeDiagnostics
+    , ensurePersistentStorage  = pure Nothing
     , checkServiceWorkerUpdate =
         pure Ffi.SwUpdateCheckResult
             { outcome = Ffi.SwUpdateUnsupported
@@ -753,6 +756,7 @@ browserSystemDiagnosticsClient = SystemDiagnosticsClient
     { readClientBuildInfo      = Ffi.readClientBuildInfo
     , readServiceWorkerStatus  = Ffi.readServiceWorkerStatus
     , readRuntimeDiagnostics   = Ffi.readRuntimeDiagnostics
+    , ensurePersistentStorage  = Ffi.ensurePersistentStorage
     , checkServiceWorkerUpdate = Ffi.checkServiceWorkerUpdate
     , rebuildAppCache          = Ffi.rebuildAppCache
     }
@@ -2776,6 +2780,8 @@ data DeviceState = DeviceState
       -- ^ PWA スタンドアロンモード (@display-mode: standalone@ / @navigator.standalone@) で起動しているか (M73 Phase 2)
     , wasPageDiscarded        :: !Bool
       -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動か (M83 P-SYNC-04 / P-BOOT-03)
+    , storagePersistRequested :: !Bool
+      -- ^ 現ページセッション内で @navigator.storage.persist()@ の静粛確認を要求済みか (M85 P-SYNC-05)
     , pwaRestoreDocId         :: !(Maybe DocumentId)
       -- ^ PWA スタンドアロンモードでルート (@/@) 起動した際に復元対象として読み取った前回閲覧文書 ID
     , resetCounters           :: !SessionResetCounters
@@ -2960,6 +2966,10 @@ data WsUiState = WsUiState
       -- ^ オフラインキャッシュ認証からの @GET /api/auth/me@ 再認証実行中フラグ (二重送信防止)
     , isCheckingVisibilityAuth  :: !Bool
       -- ^ タブフォアグラウンド復帰時 (@visibilitychange: visible@) の認証整合チェック実行中フラグ (二重送信防止)
+    , lastHiddenAt              :: !(Maybe UTCTime)
+      -- ^ 直近のタブ非表示 (@TabBecameHidden@) 時刻 (短時間離脱クールダウン判定用, M85 P-SYNC-02)
+    , pendingHiddenTimestamp    :: !Bool
+      -- ^ @TabBecameHidden@ 発生から非同期時刻記録完了までの同一ティック内離脱フラグ (M85 P-SYNC-02)
     , activeModal               :: !(Maybe ActiveModal)
       -- ^ 現在表示中の排他モーダルダイアログ (M79 RF-CLH-03)
     , activeConfirm             :: !(Maybe ConfirmDialog)
@@ -3201,6 +3211,8 @@ freshWorkspaceState catalog counters hasPendingDeepLink isOfflineCache docCacheC
         { isLoggingOut              = False
         , isRevalidatingAuth        = False
         , isCheckingVisibilityAuth  = False
+        , lastHiddenAt              = Nothing
+        , pendingHiddenTimestamp    = False
         , activeModal               = Nothing
         , activeConfirm             = Nothing
         , activeMenu                = Nothing
@@ -3286,6 +3298,7 @@ initialClientStateWithBase initBasePath exts =
                 , healthFetched           = False
                 , pwaStandaloneMode       = False
                 , wasPageDiscarded        = False
+                , storagePersistRequested = False
                 , pwaRestoreDocId         = Nothing
                 , resetCounters           = initialSessionResetCounters
                 }

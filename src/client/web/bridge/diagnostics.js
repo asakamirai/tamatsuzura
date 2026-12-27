@@ -53,6 +53,8 @@ function createEmptyRuntimeState() {
     wasmMemory: null,
     discardTrackedKey: null,
     discardCount: 0,
+    storagePersistAttempted: false,
+    lastStoragePersisted: null,
   };
 }
 
@@ -154,15 +156,72 @@ function computeDeltaMs(marks, startKey, endKey) {
 }
 
 async function readStoragePersistedSafe(nav) {
+  if (!nav || !nav.storage || typeof nav.storage.persisted !== "function") {
+    return null;
+  }
   try {
-    if (nav && nav.storage && typeof nav.storage.persisted === "function") {
-      const persisted = await nav.storage.persisted();
-      return Boolean(persisted);
-    }
+    const persisted = Boolean(await nav.storage.persisted());
+    runtimeDiagState.lastStoragePersisted = persisted;
+    return persisted;
   } catch (_err) {
     // Ignore restricted storage API errors
+    return runtimeDiagState.lastStoragePersisted;
   }
-  return null;
+}
+
+// Quietly check navigator.storage.persisted() and request navigator.storage.persist() once per
+// authenticated idle session without showing custom prompts or throwing on unsupported browsers
+// (M85 P-SYNC-05).
+async function ensurePersistentStorageObject(env = {}) {
+  const nav = env.nav !== undefined ? env.nav : typeof navigator !== "undefined" ? navigator : null;
+  const force = Boolean(env.force);
+  try {
+    if (!nav || !nav.storage || typeof nav.storage.persisted !== "function") {
+      return {
+        supported: false,
+        persisted: null,
+        requested: false,
+      };
+    }
+    const alreadyPersisted = Boolean(await nav.storage.persisted());
+    runtimeDiagState.lastStoragePersisted = alreadyPersisted;
+    if (alreadyPersisted) {
+      runtimeDiagState.storagePersistAttempted = true;
+      return {
+        supported: true,
+        persisted: true,
+        requested: false,
+      };
+    }
+    if (runtimeDiagState.storagePersistAttempted && !force) {
+      return {
+        supported: true,
+        persisted: false,
+        requested: false,
+      };
+    }
+    runtimeDiagState.storagePersistAttempted = true;
+    if (typeof nav.storage.persist !== "function") {
+      return {
+        supported: true,
+        persisted: false,
+        requested: false,
+      };
+    }
+    const granted = Boolean(await nav.storage.persist());
+    runtimeDiagState.lastStoragePersisted = granted;
+    return {
+      supported: true,
+      persisted: granted,
+      requested: true,
+    };
+  } catch (_err) {
+    return {
+      supported: false,
+      persisted: runtimeDiagState.lastStoragePersisted,
+      requested: false,
+    };
+  }
 }
 
 async function readRuntimeDiagnosticsObject(env = {}) {
@@ -722,6 +781,15 @@ class TamaTsuzuraDiagnosticsBridge {
     }
   }
 
+  async ensurePersistentStorageJson() {
+    try {
+      const res = await ensurePersistentStorageObject();
+      return JSON.stringify(res);
+    } catch (_err) {
+      return JSON.stringify({ supported: false, persisted: null, requested: false });
+    }
+  }
+
   async checkServiceWorkerUpdateJson() {
     try {
       const result = await checkServiceWorkerUpdateObject();
@@ -748,6 +816,7 @@ export {
   TamaTsuzuraDiagnosticsBridge,
   checkServiceWorkerUpdateObject,
   clearAppShellCacheAndServiceWorkers,
+  ensurePersistentStorageObject,
   flushPendingDraftsBestEffort,
   initDiscardTracking,
   isOwnedShellCacheName,

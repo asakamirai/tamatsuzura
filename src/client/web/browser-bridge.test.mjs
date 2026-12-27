@@ -24,6 +24,7 @@ import {
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_KEEPALIVE_INFLIGHT_BYTES,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
@@ -57,16 +58,21 @@ import {
   computeVerticalWheelScrollDelta,
   createBootIdbPrefetchController,
   createBootPrefetchController,
+  createKeepaliveBudgetTracker,
   createScrollSyncGuard,
   deriveAppBaseFromLocationPathname,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
   ensureEffectiveDensityMediaListener,
+  ensurePersistentStorageObject,
   estimateCachedDocBytes,
+  estimateKeepaliveBytes,
   extractPreviewAnchorTargetId,
+  fetchWithKeepaliveFallback,
   findPreviewClickJumpLine,
   getBridge,
   getCachedPreviewSourceBlocks,
+  getInflightKeepaliveBytes,
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
@@ -98,6 +104,7 @@ import {
   recordBootMark,
   recordFirstEditorReady,
   resetEffectiveDensityListenerForTest,
+  resetKeepaliveBudgetForTest,
   resetLifecycleCoordinatorForTest,
   resetRuntimeDiagnosticsForTest,
   resetSharedDbStateForTest,
@@ -6305,6 +6312,405 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       } else {
         delete globalThis.navigator;
       }
+    }
+  });
+
+  it("M85 Phase 1 (P-SYNC-01): flushes editor EditContext composition, DOM metadata inputs, and cursor positions in 10 -> 20 -> 30 order on freeze", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    const prevDoc = globalThis.document;
+    const prevEditor = getBridge("editor");
+    globalThis.indexedDB = createFakeIndexedDb();
+    resetSharedDbStateForTest();
+
+    const orderLog = [];
+    const controls = new Map();
+    const fakeDocTargets = new EventTarget();
+    globalThis.document = {
+      visibilityState: "hidden",
+      addEventListener: fakeDocTargets.addEventListener.bind(fakeDocTargets),
+      removeEventListener: fakeDocTargets.removeEventListener.bind(fakeDocTargets),
+      dispatchEvent: fakeDocTargets.dispatchEvent.bind(fakeDocTargets),
+      querySelector: (sel) => controls.get(sel) || null,
+    };
+    const fakeWin = new EventTarget();
+    const lifecycle = new TamaTsuzuraLifecycleCoordinator({
+      win: fakeWin,
+      doc: globalThis.document,
+    });
+    const draftBridge = new TamaTsuzuraDraftStorageBridge({ lifecycle });
+    const offlineBridge = new TamaTsuzuraOfflineStoreBridge({
+      lifecycle,
+      draftStorageBridge: draftBridge,
+    });
+
+    try {
+      await openTamatsuzuraDb();
+      // Register priority 10 editor freeze listener and priority 80 release listener to verify ordering
+      const fakeEditor = {
+        currentDocId: "doc-freeze-1",
+        hasPendingBodySync: false,
+        pendingCompositionSync: true,
+        hasUserPositionDirty: true,
+        view: {
+          state: {
+            doc: { toString: () => "# 本文\nあいうえお変換途中" },
+            selection: { main: { head: 14 } },
+          },
+          scrollDOM: { scrollTop: 240 },
+        },
+        getLiveCursorState(docId) {
+          if (docId !== this.currentDocId) {
+            return null;
+          }
+          return { cursorOffset: 14, scrollTop: 240 };
+        },
+        emitLiveCursorPosition(immediate) {
+          orderLog.push(`editor.emitLiveCursorPosition:${immediate}`);
+        },
+      };
+      setBridge("editor", fakeEditor);
+      const unsub10 = lifecycle.onFreeze(() => {
+        orderLog.push("p10:editor");
+        draftBridge.capturePendingEditorBody();
+        fakeEditor.pendingCompositionSync = false;
+      }, 10);
+      const origFlush = draftBridge.flushPending.bind(draftBridge);
+      draftBridge.flushPending = () => {
+        orderLog.push("p20:draft");
+        return origFlush();
+      };
+      offlineBridge.subscribePageFreeze(() => {
+        orderLog.push("p30:offline-freeze-emitted");
+      });
+      const unsub80 = lifecycle.onFreeze(() => {
+        orderLog.push("p80:memory-release");
+      }, 80);
+
+      draftBridge.setActiveDraftContext(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-freeze-1",
+          titleInput: "旧タイトル",
+          format: "markdown",
+          folderInput: "旧フォルダ",
+          tagsInput: "tag1",
+          baseUpdatedAt: "2026-12-27T00:00:00Z",
+          savedAt: "2026-12-27T00:00:00Z",
+        })
+      );
+      offlineBridge.setActiveCursorContext("user-alice", "doc-freeze-1");
+
+      // Uncommitted DOM input edits matching doc-freeze-1, plus a mismatched input that must be ignored
+      controls.set(".tt-title-input", {
+        value: "未確定タイトル変換中",
+        readOnly: false,
+        disabled: false,
+        getAttribute: (attr) => (attr === "data-doc-id" ? "doc-freeze-1" : null),
+      });
+      controls.set("#tt-meta-folder-input", {
+        value: "novel/ch1",
+        readOnly: false,
+        disabled: false,
+        getAttribute: (attr) => (attr === "data-doc-id" ? "doc-freeze-1" : null),
+      });
+      controls.set("#tt-meta-tag-input", {
+        value: "別文書のタグ",
+        readOnly: false,
+        disabled: false,
+        getAttribute: (attr) => (attr === "data-doc-id" ? "doc-other" : null),
+      });
+
+      globalThis.document.dispatchEvent(new Event("freeze"));
+      assert.deepEqual(orderLog, [
+        "p10:editor",
+        "p20:draft",
+        "editor.emitLiveCursorPosition:true",
+        "p30:offline-freeze-emitted",
+        "p80:memory-release",
+      ]);
+
+      // Simulate a late microtask body save AND metadata save / context sync from Wasm carrying older
+      // Haskell metadata while frozen (even after #tt-meta-folder-input unmounted from DOM):
+      // DOM-captured titleInput & folderInput must NOT be overwritten!
+      controls.delete("#tt-meta-folder-input");
+      draftBridge.setActiveDraftContext(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-freeze-1",
+          titleInput: "旧タイトル",
+          format: "markdown",
+          folderInput: "旧フォルダ",
+          tagsInput: "tag1",
+          baseUpdatedAt: "2026-12-27T00:00:00Z",
+          savedAt: "2026-12-27T00:00:01Z",
+        })
+      );
+      draftBridge.scheduleSaveWithBody(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-freeze-1",
+          titleInput: "旧タイトル",
+          format: "markdown",
+          folderInput: "旧フォルダ",
+          tagsInput: "tag1",
+          baseUpdatedAt: "2026-12-27T00:00:00Z",
+          savedAt: "2026-12-27T00:00:01Z",
+        }),
+        "# 本文\nあいうえお変換途中",
+        400
+      );
+      draftBridge.scheduleSaveMeta(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-freeze-1",
+          titleInput: "旧タイトル",
+          format: "markdown",
+          folderInput: "旧フォルダ",
+          tagsInput: "tag1",
+          baseUpdatedAt: "2026-12-27T00:00:00Z",
+          savedAt: "2026-12-27T00:00:01Z",
+        }),
+        400
+      );
+      await new Promise((r) => setTimeout(r, 10));
+
+      const savedDraftEnv = JSON.parse(await draftBridge.getDraft("user-alice", "doc-freeze-1"));
+      assert.equal(savedDraftEnv.ok, true);
+      assert.equal(savedDraftEnv.data.titleInput, "未確定タイトル変換中");
+      assert.equal(savedDraftEnv.data.folderInput, "novel/ch1");
+      assert.equal(savedDraftEnv.data.tagsInput, "tag1");
+      assert.equal(savedDraftEnv.data.body, "# 本文\nあいうえお変換途中");
+
+      const savedCursorsEnv = JSON.parse(await offlineBridge.listCursorPositions("user-alice"));
+      assert.equal(savedCursorsEnv.ok, true);
+      assert.equal(savedCursorsEnv.data.length, 1);
+      assert.equal(savedCursorsEnv.data[0].docId, "doc-freeze-1");
+      assert.equal(savedCursorsEnv.data[0].cursorOffset, 14);
+      assert.equal(savedCursorsEnv.data[0].scrollTop, 240);
+
+      // Preview-only mode (editor.view === null) metadata input capture looks up body from cached_doc_bodies
+      globalThis.document.dispatchEvent(new Event("resume"));
+      const putCachedRes = JSON.parse(
+        await offlineBridge.putCachedDocument(
+          JSON.stringify({
+            ownerId: "user-alice",
+            docId: "doc-preview-meta",
+            cachedAt: "2026-12-27T00:00:00Z",
+            document: {
+              id: "doc-preview-meta",
+              title: "プレビュー文書",
+              body: "プレビューモード保持本文",
+              format: "markdown",
+              folder: null,
+              tags: [],
+              is_pinned: false,
+              revision: 1,
+              created_at: "2026-12-27T00:00:00Z",
+              updated_at: "2026-12-27T00:00:00Z",
+              deleted_at: null,
+            },
+          })
+        )
+      );
+      assert.equal(putCachedRes.ok, true);
+      setBridge("editor", { currentDocId: null, view: null });
+      draftBridge.setActiveDraftContext(
+        JSON.stringify({
+          ownerId: "user-alice",
+          docId: "doc-preview-meta",
+          titleInput: "プレビュー文書",
+          format: "markdown",
+          folderInput: "",
+          tagsInput: "",
+          baseUpdatedAt: "2026-12-27T00:00:00Z",
+          savedAt: "2026-12-27T00:00:00Z",
+        })
+      );
+      controls.clear();
+      controls.set(".tt-title-input", {
+        value: "プレビュー中に変更したタイトル",
+        readOnly: false,
+        disabled: false,
+        getAttribute: (attr) => (attr === "data-doc-id" ? "doc-preview-meta" : null),
+      });
+      await draftBridge.flushPending();
+      await new Promise((r) => setTimeout(r, 10));
+      const previewDraftEnv = JSON.parse(await draftBridge.getDraft("user-alice", "doc-preview-meta"));
+      assert.equal(previewDraftEnv.ok, true);
+      assert.equal(previewDraftEnv.data.titleInput, "プレビュー中に変更したタイトル");
+      assert.equal(previewDraftEnv.data.body, "プレビューモード保持本文");
+
+      // Read-only (trashed) input must never be scraped
+      controls.set(".tt-title-input", {
+        value: "ゴミ箱読み取り専用",
+        readOnly: true,
+        disabled: false,
+        getAttribute: (attr) => (attr === "data-doc-id" ? "doc-preview-meta" : null),
+      });
+      assert.equal(draftBridge.capturePendingMetadataInputs(), false);
+
+      unsub10();
+      unsub80();
+    } finally {
+      offlineBridge.dispose();
+      draftBridge.dispose();
+      lifecycle.dispose();
+      setBridge("editor", prevEditor || null);
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
+      globalThis.document = prevDoc;
+    }
+  });
+
+  it("M85 Phase 1 (P-SYNC-02): enforces cumulative 60 KiB keepalive budget, prioritizing cursors and falling back to regular fetch for large preferences", async () => {
+    resetKeepaliveBudgetForTest();
+    const seenCalls = [];
+    let releaseFirstFetch;
+    const firstGate = new Promise((resolve) => {
+      releaseFirstFetch = resolve;
+    });
+    const fakeFetch = async (url, init) => {
+      seenCalls.push({ url, keepalive: Boolean(init && init.keepalive) });
+      if (url === "/api/me/cursors") {
+        await firstGate;
+      }
+      return { status: 200, text: async () => "{}" };
+    };
+
+    try {
+      const cursorBody = JSON.stringify({
+        cursors: [{ document_id: "doc-1", cursor_offset: 120, scroll_top: 400 }],
+      });
+      const largePrefsBody = JSON.stringify({
+        base_version: 3,
+        preferences: { padding: "x".repeat(90 * 1024) },
+      });
+      assert.ok(estimateKeepaliveBytes("/api/me/cursors", "PUT", {}, cursorBody) < 1024);
+      assert.ok(
+        estimateKeepaliveBytes("/api/me/preferences", "PUT", {}, largePrefsBody) >
+          MAX_KEEPALIVE_INFLIGHT_BYTES
+      );
+
+      // Fire PUT /api/me/cursors first (in-flight), then concurrent 90 KiB PUT /api/me/preferences
+      const pCursors = fetchWithKeepaliveFallback(
+        "/api/me/cursors",
+        { method: "PUT", headers: { "Content-Type": "application/json" }, body: cursorBody },
+        { keepalive: true, fetchFn: fakeFetch }
+      );
+      assert.ok(getInflightKeepaliveBytes() > 0);
+
+      const pPrefs = fetchWithKeepaliveFallback(
+        "/api/me/preferences",
+        { method: "PUT", headers: { "Content-Type": "application/json" }, body: largePrefsBody },
+        { keepalive: true, fetchFn: fakeFetch }
+      );
+      await pPrefs;
+      releaseFirstFetch();
+      await pCursors;
+
+      assert.deepEqual(seenCalls, [
+        { url: "/api/me/cursors", keepalive: true },
+        { url: "/api/me/preferences", keepalive: false },
+      ]);
+      assert.equal(getInflightKeepaliveBytes(), 0);
+
+      // Cumulative limit across two medium concurrent requests (35 KiB + 35 KiB > 60 KiB)
+      const tracker = createKeepaliveBudgetTracker(60 * 1024);
+      const mediumBody = "a".repeat(35 * 1024);
+      let releaseMed1;
+      const med1Gate = new Promise((r) => {
+        releaseMed1 = r;
+      });
+      const medCalls = [];
+      const medFetch = async (url, init) => {
+        medCalls.push({ url, keepalive: Boolean(init && init.keepalive) });
+        if (url === "/req-1") {
+          await med1Gate;
+        }
+        return { status: 200 };
+      };
+      const m1 = fetchWithKeepaliveFallback(
+        "/req-1",
+        { method: "PUT", body: mediumBody },
+        { keepalive: true, tracker, fetchFn: medFetch }
+      );
+      const m2 = fetchWithKeepaliveFallback(
+        "/req-2",
+        { method: "PUT", body: mediumBody },
+        { keepalive: true, tracker, fetchFn: medFetch }
+      );
+      await m2;
+      releaseMed1();
+      await m1;
+      assert.deepEqual(medCalls, [
+        { url: "/req-1", keepalive: true },
+        { url: "/req-2", keepalive: false },
+      ]);
+      assert.equal(tracker.getInflightBytes(), 0);
+    } finally {
+      resetKeepaliveBudgetForTest();
+    }
+  });
+
+  it("M85 Phase 1 (P-SYNC-05): ensurePersistentStorageObject requests navigator.storage.persist() quietly once per idle session and syncs diagnostics", async () => {
+    resetRuntimeDiagnosticsForTest();
+    try {
+      let persistedState = false;
+      let persistCalls = 0;
+      const fakeNav = {
+        storage: {
+          persisted: async () => persistedState,
+          persist: async () => {
+            persistCalls += 1;
+            persistedState = true;
+            return true;
+          },
+        },
+      };
+
+      const first = await ensurePersistentStorageObject({ nav: fakeNav });
+      assert.deepEqual(first, { supported: true, persisted: true, requested: true });
+      assert.equal(persistCalls, 1);
+
+      // Subsequent call when already persisted does not re-invoke persist()
+      const second = await ensurePersistentStorageObject({ nav: fakeNav });
+      assert.deepEqual(second, { supported: true, persisted: true, requested: false });
+      assert.equal(persistCalls, 1);
+
+      const diag = await readRuntimeDiagnosticsObject({
+        doc: { wasDiscarded: false },
+        sessionStorage: null,
+        derivedAppBase: "/",
+        pwaStandalone: true,
+        nav: fakeNav,
+        performance: {},
+      });
+      assert.equal(diag.storagePersisted, true);
+
+      // Denied persist() is not nagged repeatedly within the same session
+      resetRuntimeDiagnosticsForTest();
+      let deniedPersistCalls = 0;
+      const deniedNav = {
+        storage: {
+          persisted: async () => false,
+          persist: async () => {
+            deniedPersistCalls += 1;
+            return false;
+          },
+        },
+      };
+      const denied1 = await ensurePersistentStorageObject({ nav: deniedNav });
+      const denied2 = await ensurePersistentStorageObject({ nav: deniedNav });
+      assert.deepEqual(denied1, { supported: true, persisted: false, requested: true });
+      assert.deepEqual(denied2, { supported: true, persisted: false, requested: false });
+      assert.equal(deniedPersistCalls, 1);
+
+      // Unsupported browser degrades silently
+      resetRuntimeDiagnosticsForTest();
+      const unsup = await ensurePersistentStorageObject({ nav: {} });
+      assert.deepEqual(unsup, { supported: false, persisted: null, requested: false });
+    } finally {
+      resetRuntimeDiagnosticsForTest();
     }
   });
 });

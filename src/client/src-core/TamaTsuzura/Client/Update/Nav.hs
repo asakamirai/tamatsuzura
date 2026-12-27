@@ -40,7 +40,6 @@ import           TamaTsuzura.Client.Api
     , fetchStorageUsage
     , fetchUserCursorPositions
     , fetchWorkspaceBootstrap
-    , getCurrentUser
     , getDocument
     )
 import           TamaTsuzura.Client.DraftStorage
@@ -211,6 +210,7 @@ import           TamaTsuzura.Client.Update.Core
     ( enterPublicShareRoute
     , syncBrowserUrl
     , currentAppRoute
+    , getCurrentUserWithDozeRetry
     , enterInvalidPublicShareRoute
     , createLocalOfflineDocumentWithFolder
     , executeCreateFromTemplate
@@ -231,6 +231,8 @@ import           TamaTsuzura.Client.Update.Core
     , ensureSidebarWorkspaceLoaded
     , ensureFullOfflineStoreLoaded
     , schedulePostOpenIdleHydration
+    , requestPersistentStorageIfEligible
+    , schedulePersistentStorageCheckAfterIdle
     , loadDocLocalBootstrapWithFallback
     , checkProtectedLocalDataWithFallback
     , modifyDeviceM
@@ -270,7 +272,7 @@ triggerSessionBootstrapWithNetworkCheck env checkNetwork = do
         io $ do
             online <- env.offlineStore.isBrowserOnline
             pure (OfflineSyncAct (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline)))
-    io (AuthAct . AuthSessionChecked nextAuthSeq <$> getCurrentUser env.apiClient)
+    io (AuthAct . AuthSessionChecked nextAuthSeq <$> getCurrentUserWithDozeRetry env env.apiClient)
 
 -- | オンライン認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
 -- 起動時オープン優先順位: 明示的 @/documents/\<id\>@ URL > PWA スタンドアロン最終閲覧文書 > 通常一覧＆ドラフト自動復元。
@@ -627,6 +629,7 @@ handlePostOpenIdleHydrationFired env seqNo = do
                 io (PrefsSyncAct . CachedTemplatesLoaded seqNo uid <$> env.offlineStore.loadCachedTemplates uid)
             unless ws.tools.quickPalette.localRecentLoaded $
                 io (PrefsSyncAct . RecentDocIdsLoaded seqNo uid <$> env.offlineStore.loadRecentDocIds uid)
+            requestPersistentStorageIfEligible env
             when (not ws.account.workspaceLoad.fullOfflineStoreLoaded && not ws.account.workspaceLoad.fullOfflineStoreLoading) $
                 io (LifecycleAct . BackgroundProtectedDataChecked seqNo <$> checkProtectedLocalDataWithFallback env uid)
 
@@ -1017,6 +1020,7 @@ finalizeFullOfflineStoreConvergence env seqNo = do
             when (stFinal.device.networkStatus == NetworkOnline && not (Map.null wsFinal.sync.pendingSaves)) $
                 triggerSyncNext env
         resolvePendingWikiLinkAfterFullOfflineLoad env
+        schedulePersistentStorageCheckAfterIdle env
 
 -- | 全件オフラインストア読込完了後に、保留中の @[[文書タイトル]]@ リンク遷移があれば解決して開く (M73 Phase 1)。
 -- 未保存変更がある場合は確認ダイアログ ('NavOpenDocument') を経由し、ビジー／モーダル表示中は安全に抑止する。

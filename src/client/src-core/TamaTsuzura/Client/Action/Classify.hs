@@ -215,7 +215,12 @@ classifyLifecycle act = case act of
     BrowserLocaleDetected{}                        -> docTimestampEffects { affectWritingStats = True }
     TabBecameVisible                               -> workspaceMutationEffects
     TabBecameHidden                                -> docTimestampEffects
+    TabHiddenTimestamped{}                         -> noSideEffects
+    VisibilityCheckSkippedOnCooldown{}             -> noSideEffects
     PageBecameFrozen                               -> docTimestampEffects
+    SelectedDocumentNotModified{}                  -> noSideEffects
+    PersistentStorageIdleTimerFired{}              -> noSideEffects
+    PersistentStorageChecked{}                     -> noSideEffects
     PwaStandaloneDetected{}                        -> docTimestampEffects
     PwaRestoreTargetLoaded{}                       -> docTimestampEffects
     BootCachedAuthScrubChecked{}                   -> docTimestampEffects { affectWritingStats = True }

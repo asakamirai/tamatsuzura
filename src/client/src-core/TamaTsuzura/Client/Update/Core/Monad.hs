@@ -61,9 +61,9 @@ import           TamaTsuzura.Client.Action
     )
 import           TamaTsuzura.Client.Api
     ( EtagCacheLimits
-    , clearApiClientEtagCache
     , desktopEtagCacheLimits
     , mobileEtagCacheLimits
+    , releaseApiClientEtagCacheBodies
     , setApiClientEtagCacheLimits
     )
 import           TamaTsuzura.Client.BackupZip     (ParsedZipArchive(..))
@@ -395,11 +395,11 @@ syncMemoryLimitsForDevice env = do
     io_ (setApiClientEtagCacheLimits env.apiClient nextLim)
 
 -- | バックグラウンド退避 (@visibilitychange: hidden@ / @freeze@) 時に再構築可能な Haskell キャッシュと
--- 'EtagCache' を解放し、Wasm 環境ではメジャー GC を促して JSVal ファイナライゼーションを早める (M84 P-MEM-05)。
+-- 'EtagCache' の生レスポンス本文を解放し、Wasm 環境ではメジャー GC を促して JSVal ファイナライゼーションを早める (M84 P-MEM-05 / M85 P-SYNC-03)。
 releaseBackgroundMemory :: ClientEnv -> Effect () () ClientState ClientAction
 releaseBackgroundMemory env = do
     modify releaseWorkspaceBackgroundMemory
-    io_ (clearApiClientEtagCache env.apiClient >> performBackgroundGc)
+    io_ (releaseApiClientEtagCacheBodies env.apiClient >> performBackgroundGc)
   where
     performBackgroundGc :: IO ()
 #ifdef WASM

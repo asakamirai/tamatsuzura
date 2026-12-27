@@ -24,6 +24,8 @@ module TamaTsuzura.Client.Update.Core.WorkspaceSync
     , ensureTemplatesLoaded
     , ensureSidebarWorkspaceLoaded
     , schedulePostOpenIdleHydration
+    , requestPersistentStorageIfEligible
+    , schedulePersistentStorageCheckAfterIdle
     , loadDocLocalBootstrapWithFallback
     , checkProtectedLocalDataWithFallback
     , loadUserTemplatesFromServer
@@ -57,13 +59,14 @@ import           TamaTsuzura.Client.Action
     , VersionInfoAction(..)
     )
 import           TamaTsuzura.Client.Api
-    ( createDocumentWithIdempotencyKey
+    ( ConditionalResponse(..)
+    , createDocumentWithIdempotencyKey
     , fetchActiveSessions
     , fetchHealth
     , fetchStorageUsage
     , fetchSystemVersion
     , fetchWorkspaceBootstrap
-    , getDocument
+    , getDocumentConditional
     , getDocumentBacklinks
     , listDocumentRevisionsFiltered
     , listDocuments
@@ -152,6 +155,7 @@ import           TamaTsuzura.Client.State
     , WorkspaceState(..)
     , activeDraftOrEmpty
     , asyncReadyMaybe
+    , authModeIsSwrPending
     , authModeSession
     , authModeUserId
     , authModeUserProfile
@@ -218,7 +222,7 @@ import           TamaTsuzura.Common.Auth
     )
 import           TamaTsuzura.Common.DocLink               (BacklinksResponse(..))
 import           TamaTsuzura.Common.Document
-    ( Document
+    ( Document(..)
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary
@@ -300,10 +304,21 @@ refreshSelectedDocumentIfClean env = do
                 let doc :: Document
                     doc = ed.selectedDoc
 
+                    authSeq :: SessionSeq
+                    authSeq = st.device.authSessionSeq
+
                     nextRefreshSeq :: ReqSeq DocRefreshTag
                     nextRefreshSeq = nextReqSeq ws.editor.selectedRefreshSeq
                 modifyWorkspaceM (\ w -> w { editor = w.editor { selectedRefreshSeq = nextRefreshSeq } })
-                withAuthedApi env (\ api -> DocumentsAct . SelectedDocumentRefreshed st.device.authSessionSeq nextRefreshSeq doc.id <$> getDocument api doc.id)
+                withAuthedApi env $ \ api -> do
+                    eCond <- getDocumentConditional api doc.summary
+                    pure $ case eCond of
+                        Right ConditionalNotModified ->
+                            LifecycleAct (SelectedDocumentNotModified authSeq nextRefreshSeq doc.id)
+                        Right (ConditionalModified freshDoc _) ->
+                            DocumentsAct (SelectedDocumentRefreshed authSeq nextRefreshSeq doc.id (Right freshDoc))
+                        Left err ->
+                            DocumentsAct (SelectedDocumentRefreshed authSeq nextRefreshSeq doc.id (Left err))
         _ -> pure ()
 
 -- | 現在のステータスフィルタに合わせてタグ一覧とフォルダ一覧をサーバから再取得する。
@@ -703,6 +718,34 @@ executeSyncNextItem env = do
 -- 編集開始直後の初期クリティカルパスと競合させずに設定同期や軽量キュー確認を行うための遅延値。
 postOpenIdleHydrationDelayMs :: Int
 postOpenIdleHydrationDelayMs = 1500
+
+-- | 認証済みワークスペースのアイドル到達時に、まだ現セッションで未実行であれば静かに
+-- @navigator.storage.persist()@ を 1 回だけ確認・要求する (M85 P-SYNC-05)。
+requestPersistentStorageIfEligible :: ClientEnv -> Effect () () ClientState ClientAction
+requestPersistentStorageIfEligible env = do
+    st <- get
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
+        when (not st.device.storagePersistRequested
+                && not (authModeIsSwrPending mode)
+                && not ws.ui.isLoggingOut) $ do
+            let seqNo :: SessionSeq
+                seqNo = st.device.authSessionSeq
+            modifyDeviceM (\ d -> d { storagePersistRequested = True })
+            io (LifecycleAct . PersistentStorageChecked seqNo <$> env.diagnostics.ensurePersistentStorage)
+
+-- | 一覧ファースト起動完了後、初期描画クリティカルパスを避けてアイドル猶予後に認証世代検証付きの永続ストレージ確認を発火する (M85 P-SYNC-05)。
+schedulePersistentStorageCheckAfterIdle :: ClientEnv -> Effect () () ClientState ClientAction
+schedulePersistentStorageCheckAfterIdle env = do
+    st <- get
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
+        when (not st.device.storagePersistRequested
+                && not (authModeIsSwrPending mode)
+                && not ws.ui.isLoggingOut) $ do
+            let seqNo :: SessionSeq
+                seqNo = st.device.authSessionSeq
+            io $ do
+                env.delayMs postOpenIdleHydrationDelayMs
+                pure (LifecycleAct (PersistentStorageIdleTimerFired seqNo))
 
 -- | 全件オフラインストア (サマリ・ドラフト・未同期キュー・競合・カーソル・表示モード・ユーザー設定) が
 -- 未読込であればオンデマンドで読み込みを開始する。

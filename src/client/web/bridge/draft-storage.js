@@ -21,12 +21,16 @@ class TamaTsuzuraDraftStorageBridge {
     this.listeners = new Set();
     this.pendingTimers = new Map();
     this.pendingRecords = new Map();
+    this.domCapturedMetaPatches = new Map();
     this.docWriteGen = new Map();
     this.ownerClearGen = new Map();
     this.activeDraftContext = null;
     this.shouldGuardUnload = false;
+    this.isPageFreezing = false;
 
     this.handleLifecycleFlush = this.handleLifecycleFlush.bind(this);
+    this.handleFreezeFlush = this.handleFreezeFlush.bind(this);
+    this.handleLifecycleResume = this.handleLifecycleResume.bind(this);
     this.handleBeforeUnload = this.handleBeforeUnload.bind(this);
     this.handleVisibilityChange = this.handleVisibilityChange.bind(this);
 
@@ -34,8 +38,12 @@ class TamaTsuzuraDraftStorageBridge {
       options && options.lifecycle ? options.lifecycle : getLifecycleCoordinator();
     this._lifecycleUnsubs = [
       lifecycle.onPageHide(this.handleLifecycleFlush, 20),
+      lifecycle.onPageShow(this.handleLifecycleResume, 20),
       lifecycle.onBeforeUnload(this.handleBeforeUnload, 20),
       lifecycle.onHidden(this.handleLifecycleFlush, 20),
+      lifecycle.onVisible(this.handleLifecycleResume, 20),
+      lifecycle.onFreeze(this.handleFreezeFlush, 20),
+      lifecycle.onResume(this.handleLifecycleResume, 20),
     ];
   }
 
@@ -44,6 +52,8 @@ class TamaTsuzuraDraftStorageBridge {
       unsub();
     }
     this._lifecycleUnsubs = [];
+    this.isPageFreezing = false;
+    this.domCapturedMetaPatches.clear();
   }
 
   getOwnerClearGen(ownerId) {
@@ -70,10 +80,22 @@ class TamaTsuzuraDraftStorageBridge {
       return;
     }
     try {
-      const record = JSON.parse(draftMetaJson);
+      let record = JSON.parse(draftMetaJson);
       if (record && isNonEmptyString(record.ownerId) && isNonEmptyString(record.docId)) {
         if (typeof rawBody === "string") {
           record.body = rawBody;
+        }
+        const key = compositeDocKey(record.ownerId, record.docId);
+        const domPatch = this.domCapturedMetaPatches.get(key);
+        if (domPatch) {
+          if (this.isClosingOrHidden()) {
+            record = {
+              ...record,
+              ...domPatch,
+            };
+          } else {
+            this.domCapturedMetaPatches.delete(key);
+          }
         }
         this.activeDraftContext = record;
       } else {
@@ -84,14 +106,22 @@ class TamaTsuzuraDraftStorageBridge {
     }
   }
 
-  // Synchronously pull any unsent CodeMirror 6 body (within the 180ms editor debounce window)
-  // directly into pendingRecords so pagehide/beforeunload/visibilitychange can flush it to
-  // IndexedDB in the same synchronous turn without waiting for an async JS -> Wasm -> JS roundtrip.
+  isClosingOrHidden() {
+    return (
+      this.isPageFreezing ||
+      (typeof document !== "undefined" && document.visibilityState === "hidden")
+    );
+  }
+
+  // Synchronously pull any unsent CodeMirror 6 body (within the 180ms editor debounce window,
+  // active EditContext / IME composition buffer, or mid-chunk macro replay) directly into
+  // pendingRecords so pagehide/beforeunload/visibilitychange/freeze can flush it to IndexedDB
+  // in the same synchronous turn without waiting for an async JS -> Wasm -> JS roundtrip.
   capturePendingEditorBody() {
     const editor = getBridge("editor");
     if (
       !editor ||
-      !(editor.hasPendingBodySync || editor.pendingCompositionSync) ||
+      !(editor.hasPendingBodySync || editor.pendingCompositionSync || editor.macroReplaySession) ||
       !editor.view ||
       typeof editor.currentDocId !== "string" ||
       editor.currentDocId.length === 0
@@ -114,20 +144,150 @@ class TamaTsuzuraDraftStorageBridge {
     }
     try {
       const liveBody = editor.view.state.doc.toString();
-      this.pendingRecords.set(key, {
+      const nextRecord = {
         ...baseRecord,
         ownerId,
         docId,
         body: liveBody,
         savedAt: new Date().toISOString(),
-      });
+      };
+      delete nextRecord.__needsBodyLookup;
+      this.pendingRecords.set(key, nextRecord);
     } catch (err) {
       console.error("[tamatsuzura] Failed to capture pending editor body:", err);
     }
   }
 
+  // Synchronously scrape live uncommitted values from title / folder / tag / format inputs
+  // matching the active document ID (`data-doc-id`) so IME composition or unpropagated input
+  // edits survive sudden tab hide / Android freeze / LMK termination (M85 P-SYNC-01).
+  capturePendingMetadataInputs(doc = typeof document !== "undefined" ? document : null) {
+    if (
+      !doc ||
+      typeof doc.querySelector !== "function" ||
+      !this.activeDraftContext ||
+      !isNonEmptyString(this.activeDraftContext.ownerId) ||
+      !isNonEmptyString(this.activeDraftContext.docId)
+    ) {
+      return false;
+    }
+    const { ownerId, docId } = this.activeDraftContext;
+    const key = compositeDocKey(ownerId, docId);
+    const baseRecord = this.pendingRecords.get(key) || this.activeDraftContext;
+    if (!baseRecord) {
+      return false;
+    }
+
+    const readMatchingControl = (selector, allowSelect = false) => {
+      let el = null;
+      try {
+        el = doc.querySelector(selector);
+      } catch (_err) {
+        return null;
+      }
+      if (!el || Boolean(el.disabled) || (!allowSelect && Boolean(el.readOnly))) {
+        return null;
+      }
+      const attrDocId =
+        typeof el.getAttribute === "function"
+          ? el.getAttribute("data-doc-id")
+          : el.dataset && typeof el.dataset.docId === "string"
+            ? el.dataset.docId
+            : null;
+      if (attrDocId !== docId) {
+        return null;
+      }
+      return typeof el.value === "string" ? el.value : null;
+    };
+
+    const patch = {};
+    let changed = false;
+
+    const liveTitle = readMatchingControl(".tt-title-input");
+    if (liveTitle !== null && liveTitle !== baseRecord.titleInput) {
+      patch.titleInput = liveTitle;
+      changed = true;
+    }
+
+    const liveFolder = readMatchingControl("#tt-meta-folder-input");
+    if (liveFolder !== null && liveFolder !== baseRecord.folderInput) {
+      patch.folderInput = liveFolder;
+      changed = true;
+    }
+
+    const liveTags = readMatchingControl("#tt-meta-tag-input");
+    if (liveTags !== null && liveTags !== baseRecord.tagsInput) {
+      patch.tagsInput = liveTags;
+      changed = true;
+    }
+
+    const liveFormat = readMatchingControl("#tt-meta-format-select", true);
+    if (
+      (liveFormat === "markdown" || liveFormat === "plain_text") &&
+      liveFormat !== baseRecord.format
+    ) {
+      patch.format = liveFormat;
+      changed = true;
+    }
+
+    if (!changed) {
+      return false;
+    }
+
+    const savedAt = new Date().toISOString();
+    const existingPending = this.pendingRecords.get(key);
+    let bodyVal = "";
+    let needsBodyLookup = true;
+    if (
+      existingPending &&
+      !existingPending.__needsBodyLookup &&
+      typeof existingPending.body === "string"
+    ) {
+      bodyVal = existingPending.body;
+      needsBodyLookup = false;
+    } else {
+      const resolvedBody = this.resolveBodyForMetaSave(ownerId, docId);
+      if (resolvedBody !== null) {
+        bodyVal = resolvedBody;
+        needsBodyLookup = false;
+      }
+    }
+
+    this.activeDraftContext = {
+      ...this.activeDraftContext,
+      ...patch,
+    };
+    const prevPatch = this.domCapturedMetaPatches.get(key) || {};
+    this.domCapturedMetaPatches.set(key, { ...prevPatch, ...patch, savedAt });
+
+    const nextRecord = {
+      ...baseRecord,
+      ...patch,
+      ownerId,
+      docId,
+      body: bodyVal,
+      savedAt,
+      __needsBodyLookup: needsBodyLookup,
+    };
+    if (!needsBodyLookup) {
+      delete nextRecord.__needsBodyLookup;
+    }
+    this.pendingRecords.set(key, nextRecord);
+    return true;
+  }
+
   handleLifecycleFlush() {
     this.flushPending();
+  }
+
+  handleFreezeFlush() {
+    this.isPageFreezing = true;
+    this.flushPending();
+  }
+
+  handleLifecycleResume() {
+    this.isPageFreezing = false;
+    this.domCapturedMetaPatches.clear();
   }
 
   handleBeforeUnload(event) {
@@ -199,6 +359,11 @@ class TamaTsuzuraDraftStorageBridge {
         this.bumpDocWriteGen(key);
       }
     }
+    for (const key of Array.from(this.domCapturedMetaPatches.keys())) {
+      if (key.startsWith(prefix)) {
+        this.domCapturedMetaPatches.delete(key);
+      }
+    }
     for (const key of Array.from(this.docWriteGen.keys())) {
       if (key.startsWith(prefix)) {
         this.bumpDocWriteGen(key);
@@ -250,6 +415,19 @@ class TamaTsuzuraDraftStorageBridge {
     if (ownerMatchesActiveContext && editor && editor.view && editor.currentDocId === docId) {
       try {
         return editor.view.state.doc.toString();
+      } catch (_err) {
+        // Fall through to preservedMountState / pendingSync
+      }
+    }
+    if (
+      ownerMatchesActiveContext &&
+      editor &&
+      editor.preservedMountState &&
+      editor.preservedMountState.docId === docId &&
+      editor.preservedMountState.state
+    ) {
+      try {
+        return editor.preservedMountState.state.doc.toString();
       } catch (_err) {
         // Fall through to pendingSync
       }
@@ -335,6 +513,18 @@ class TamaTsuzuraDraftStorageBridge {
     const ownerId = meta.ownerId;
     const docId = meta.docId;
     const key = compositeDocKey(ownerId, docId);
+    const closingOrHidden = this.isClosingOrHidden();
+    const domPatch = this.domCapturedMetaPatches.get(key);
+    if (domPatch) {
+      if (closingOrHidden) {
+        meta = {
+          ...meta,
+          ...domPatch,
+        };
+      } else {
+        this.domCapturedMetaPatches.delete(key);
+      }
+    }
     const myOwnerGen = this.getOwnerClearGen(ownerId);
     const myGen = this.bumpDocWriteGen(key);
     const resolvedBody = this.resolveBodyForMetaSave(ownerId, docId);
@@ -358,8 +548,10 @@ class TamaTsuzuraDraftStorageBridge {
     this.cancelPending(ownerId, docId);
     this.pendingRecords.set(key, record);
 
-    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const delay =
+      !closingOrHidden && typeof debounceMs === "number" && debounceMs > 0
+        ? debounceMs
+        : 0;
     const executeWrite = () => {
       this.pendingTimers.delete(key);
       const latest = this.pendingRecords.get(key);
@@ -471,13 +663,25 @@ class TamaTsuzuraDraftStorageBridge {
     const ownerId = record.ownerId;
     const docId = record.docId;
     const key = compositeDocKey(ownerId, docId);
+    const closingOrHidden = this.isClosingOrHidden();
+    const domPatch = this.domCapturedMetaPatches.get(key);
+    if (domPatch) {
+      if (closingOrHidden) {
+        record = {
+          ...record,
+          ...domPatch,
+        };
+      } else {
+        this.domCapturedMetaPatches.delete(key);
+      }
+    }
     const myOwnerGen = this.getOwnerClearGen(ownerId);
     const myGen = this.bumpDocWriteGen(key);
     this.cancelPending(ownerId, docId);
     this.pendingRecords.set(key, record);
 
-    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
-    const delay = !isHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
+    const delay =
+      !closingOrHidden && typeof debounceMs === "number" && debounceMs > 0 ? debounceMs : 0;
     const executeWrite = () => {
       this.pendingTimers.delete(key);
       const latest = this.pendingRecords.get(key);
@@ -532,6 +736,7 @@ class TamaTsuzuraDraftStorageBridge {
 
   flushPending() {
     this.capturePendingEditorBody();
+    this.capturePendingMetadataInputs();
     if (this.pendingRecords.size === 0) {
       return Promise.resolve(true);
     }
@@ -703,6 +908,7 @@ class TamaTsuzuraDraftStorageBridge {
       return Promise.resolve();
     }
     const key = compositeDocKey(ownerId, docId);
+    this.domCapturedMetaPatches.delete(key);
     this.bumpDocWriteGen(key);
     this.cancelPending(ownerId, docId);
     return this.openDb()
