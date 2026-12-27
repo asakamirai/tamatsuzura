@@ -429,12 +429,18 @@ export const commandDispatchMethods = {
         const nextCtx = {
           isAuthenticated: Boolean(cmd.isAuthenticated),
           hasActiveModal: Boolean(cmd.hasActiveModal),
+          hasBaseModal:
+            typeof cmd.hasBaseModal === "boolean"
+              ? cmd.hasBaseModal
+              : Boolean(cmd.hasActiveModal && !cmd.hasConfirmDialog),
+          hasConfirmDialog: Boolean(cmd.hasConfirmDialog),
           hasShortcutsModal: Boolean(cmd.hasShortcutsModal),
           hasCommandPalette: Boolean(cmd.hasCommandPalette),
           hasMergeModal: Boolean(cmd.hasMergeModal),
           hasVisibleEditorShell: Boolean(cmd.hasVisibleEditorShell),
           isPreviewOnlyMode: Boolean(cmd.isPreviewOnlyMode),
           hasSidePanelOpen: Boolean(cmd.hasSidePanelOpen),
+          hasInspectorOpen: Boolean(cmd.hasInspectorOpen),
           hasSearchPanel: Boolean(cmd.hasSearchPanel),
           hasActiveMenu: Boolean(cmd.hasActiveMenu),
           hasDismissibleModal: Boolean(cmd.hasDismissibleModal),
@@ -443,6 +449,10 @@ export const commandDispatchMethods = {
         };
         this.keyContext = nextCtx;
         setBridge("keyContext", nextCtx);
+        const pwaNav = getBridge("pwaNav");
+        if (pwaNav && typeof pwaNav.syncCloseWatcher === "function") {
+          pwaNav.syncCloseWatcher(nextCtx);
+        }
         if (nextCtx.hasActiveModal && typeof this.dismissResumeTypingChip === "function") {
           this.dismissResumeTypingChip();
         }

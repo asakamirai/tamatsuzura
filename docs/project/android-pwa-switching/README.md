@@ -24,7 +24,7 @@ TamaTsuzura では既に **M73** において文書ダイレクト起動の高�
 | 2〜3 | **M82** | M81 の全 28 観点について実現可能性・具体的手法・メリット・デメリットを実測・根拠付きで評価し、ユーザー合意のもとで採用 26 観点を **M83〜M86** として起票（2 観点＋`P-BOOT-05` 案 B 保留、`wizer` 不採用） | [evaluation.md](./evaluation.md) / [milestones.md](../milestones.md) | 完了 |
 | 4 | **M83** | 起動即効高速化・SW Static Routing バイパス・Page Lifecycle 基盤・実機診断画面（6 観点＋JS バンドル削減） | [M83 完了記録](../history/M83.md) | **完了** |
 | 4 | **M84** | Wasm バイナリ＆メモリフットプリント抜本削減・LMK 耐性強化（6 観点） | [M84 完了記録](../history/M84.md) | **完了** |
-| 4 | **M85** | 切替同期・状態連続性・Android モバイル操作性・`launch_handler`（11 観点） | 実装・テスト・[M85 定義](../milestones.md) | 進行中 |
+| 4 | **M85** | 切替同期・状態連続性・Android モバイル操作性・`launch_handler`（11 観点） | [M85 完了記録](../history/M85.md) | **完了** |
 | 4 | **M86** | 0.2 秒即時閲覧シェル（案 A）・有界 Undo 履歴永続化・PWA App Shortcuts（3 観点） | 実装・テスト・[M86 定義](../milestones.md) | 未着手 |
 
 ### 実測進捗サマリ（M80 ベースライン → M83 / M84 完了時点）

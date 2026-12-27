@@ -10,6 +10,7 @@ module TamaTsuzura.Client.Update.Auth
     , handleBootDeviceSnapshotLoaded
     , handleInitialRouteLoaded
     , handleBrowserPopState
+    , handleLaunchQueueRouteReceived
     , handleRefreshAll
     , handleHealthChecked
     , handleAuthSessionChecked
@@ -807,66 +808,200 @@ handleBrowserPopState env rawPath = do
                             modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Just docId } })
                         _ ->
                             modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
-  where
-    exitPublicShareToPrior ::
-           ClientEnv
-        -> PriorSessionAuth
-        -> Maybe DocumentId
-        -> Maybe Text
-        -> Effect () () ClientState ClientAction
-    exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
-        PriorOnline session -> do
-            modify $ \ s ->
-                modifyDevice
-                    (\ d -> d
-                        { routing = d.routing
-                            { pendingDeepLinkDocId         = mTargetDoc
-                            , suppressInitialDraftAutoOpen = False
+
+-- | 'LaunchQueueRouteReceived' アクションを処理する: Web App Launch Handler (@window.launchQueue@) により
+-- 生存中の既存 PWA クライアントへ外部リンク等から配信された遷移先パスを、フルリロードせず
+-- 'PendingNavigation' 未保存変更保護付きの SPA ルーティングへ接続する (M85 P-PWA-01)。
+handleLaunchQueueRouteReceived :: ClientEnv -> Text -> Effect () () ClientState ClientAction
+handleLaunchQueueRouteReceived env rawPath = do
+    st <- get
+    unless (isSettingsModalBusy st) $
+        case parseAppRoute env.router.appBasePath rawPath of
+            InvalidDocumentRoute{} -> case st.session of
+                SessionWorkspace{} | isCurrentDocumentDirty st ->
+                    modifyDeviceM (\ d -> d { lastError = Just env.messages.errInvalidDocumentUrl })
+                SessionPublicShare _ prior _ -> do
+                    exitPublicShareToPrior env prior Nothing (Just env.messages.errInvalidDocumentUrl)
+                    reconcileFailedDeepLinkRoute env
+                _ -> do
+                    modify $ \ s ->
+                        modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId = Nothing
+                                    , pendingRouteError    =
+                                        if isBootingSession s
+                                            then Just env.messages.errInvalidDocumentUrl
+                                            else Nothing
+                                    }
+                                , lastError = Just env.messages.errInvalidDocumentUrl
+                                }
+                            )
+                            s
+                    reconcileFailedDeepLinkRoute env
+            InvalidSharedRoute{} -> case st.session of
+                SessionWorkspace{} | isCurrentDocumentDirty st ->
+                    modify $ \ s ->
+                        modifyWorkspace
+                            (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavLaunchQueueInvalidShared rawPath)) } })
+                            (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                SessionWorkspace{} -> do
+                    flushSelectedCursorPosition env
+                    resetEditorForDocumentLeave env
+                    enterInvalidPublicShareRoute env
+                    io_ (env.router.updateBrowserPath HistoryPush rawPath)
+                _ -> do
+                    enterInvalidPublicShareRoute env
+                    io_ (env.router.updateBrowserPath HistoryPush rawPath)
+            ParsedRoute (RouteShared tok) -> case st.session of
+                SessionPublicShare pv _ _ | pv.token == Just tok ->
+                    pure ()
+                SessionWorkspace{} | isCurrentDocumentDirty st ->
+                    modify $ \ s ->
+                        modifyWorkspace
+                            (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavLaunchQueueRoute (RouteShared tok))) } })
+                            (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                SessionWorkspace{} -> do
+                    flushSelectedCursorPosition env
+                    resetEditorForDocumentLeave env
+                    enterPublicShareRoute env tok
+                    syncBrowserUrl env HistoryPush (RouteShared tok)
+                _ -> do
+                    enterPublicShareRoute env tok
+                    syncBrowserUrl env HistoryPush (RouteShared tok)
+            ParsedRoute targetRoute -> case st.session of
+                SessionPublicShare _ prior _ ->
+                    let mTargetDoc :: Maybe DocumentId
+                        mTargetDoc = case targetRoute of
+                            RouteDocument docId -> Just docId
+                            _                   -> Nothing
+                    in  exitPublicShareToPrior env prior mTargetDoc Nothing
+                SessionWorkspace mode ws -> case targetRoute of
+                    RouteDocument docId
+                        | selectedDocId st == Just docId -> do
+                            when (ws.editor.mobilePane == PaneList) $ do
+                                modifyWorkspaceWithDeviceM $ \ d w ->
+                                    ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
+                                    , w { editor = w.editor { mobilePane = PaneEditor } }
+                                    )
+                                syncBrowserUrl env HistoryPush (RouteDocument docId)
+                            refreshSelectedDocumentIfClean env
+                        | isCurrentDocumentDirty st ->
+                            modify $ \ s ->
+                                modifyWorkspace
+                                    (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavOpenDocument docId)) } })
+                                    (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                        | otherwise -> do
+                            modify $ \ s ->
+                                modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
+                                    (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                            openDocumentWithMode env (Just HistoryPush) True docId
+                    RouteHome
+                        | isNothing ws.editor.activeEditor && ws.editor.mobilePane == PaneList ->
+                            pure ()
+                        | isCurrentDocumentDirty st ->
+                            modify $ \ s ->
+                                modifyWorkspace
+                                    (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavLaunchQueueRoute RouteHome)) } })
+                                    (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                        | otherwise -> do
+                            flushSelectedCursorPosition env
+                            io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                            modify $ \ s ->
+                                modifyWorkspaceWithDevice
+                                    (\ d w ->
+                                        ( d
+                                            { routing = d.routing
+                                                { pendingDeepLinkDocId = Nothing
+                                                , openingHistoryMode   = Nothing
+                                                , openingFromDeepLink  = False
+                                                }
+                                            }
+                                        , w
+                                            { editor = w.editor
+                                                { openingDocumentId  = Nothing
+                                                , autoOpeningDraftId = Nothing
+                                                , mobilePane         = PaneList
+                                                }
+                                            }
+                                        )
+                                    )
+                                    (clearSelectedDocumentState (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s)))
+                            resetEditorForDocumentLeave env
+                            syncBrowserUrl env HistoryPush RouteHome
+                            ensureSidebarWorkspaceLoaded env
+                _ -> case targetRoute of
+                    RouteDocument docId -> do
+                        modifyDeviceM $ \ d -> d
+                            { routing = d.routing
+                                { pendingDeepLinkDocId         = Just docId
+                                , suppressInitialDraftAutoOpen = False
+                                }
                             }
-                        , lastError = mErr
-                        }
-                    )
-                    (resetWorkspaceForAuthenticated session Nothing s)
-            bootstrapAuthenticatedWorkspace clientEnv
-        PriorOffline profile -> do
-            modify $ \ s ->
-                modifyDevice
-                    (\ d -> d
-                        { routing = d.routing
-                            { pendingDeepLinkDocId         = mTargetDoc
-                            , suppressInitialDraftAutoOpen = False
-                            }
-                        , lastError = mErr
-                        }
-                    )
-                    (resetWorkspaceForOfflineCached profile Nothing s)
-            bootstrapOfflineWorkspace clientEnv
-        PriorBooting -> do
-            modify $ \ s -> ClientState
-                { device = s.device
-                    { routing = s.device.routing
+                        syncBrowserUrl env HistoryPush (RouteDocument docId)
+                    _ -> do
+                        modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
+                        syncBrowserUrl env HistoryPush RouteHome
+
+exitPublicShareToPrior ::
+       ClientEnv
+    -> PriorSessionAuth
+    -> Maybe DocumentId
+    -> Maybe Text
+    -> Effect () () ClientState ClientAction
+exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
+    PriorOnline session -> do
+        modify $ \ s ->
+            modifyDevice
+                (\ d -> d
+                    { routing = d.routing
                         { pendingDeepLinkDocId         = mTargetDoc
                         , suppressInitialDraftAutoOpen = False
-                        , pendingRouteError            = mErr
                         }
-                    , lastError     = mErr
-                    , resetCounters = advanceResetCountersFrom s
+                    , lastError = mErr
                     }
-                , session = SessionBooting
-                }
-            triggerSessionBootstrap clientEnv
-        PriorUnauthenticated form ->
-            modify $ \ s -> ClientState
-                { device = s.device
-                    { routing = s.device.routing
+                )
+                (resetWorkspaceForAuthenticated session Nothing s)
+        bootstrapAuthenticatedWorkspace clientEnv
+    PriorOffline profile -> do
+        modify $ \ s ->
+            modifyDevice
+                (\ d -> d
+                    { routing = d.routing
                         { pendingDeepLinkDocId         = mTargetDoc
                         , suppressInitialDraftAutoOpen = False
                         }
-                    , lastError     = mErr
-                    , resetCounters = advanceResetCountersFrom s
+                    , lastError = mErr
                     }
-                , session = SessionUnauthenticated form Nothing False
+                )
+                (resetWorkspaceForOfflineCached profile Nothing s)
+        bootstrapOfflineWorkspace clientEnv
+    PriorBooting -> do
+        modify $ \ s -> ClientState
+            { device = s.device
+                { routing = s.device.routing
+                    { pendingDeepLinkDocId         = mTargetDoc
+                    , suppressInitialDraftAutoOpen = False
+                    , pendingRouteError            = mErr
+                    }
+                , lastError     = mErr
+                , resetCounters = advanceResetCountersFrom s
                 }
+            , session = SessionBooting
+            }
+        triggerSessionBootstrap clientEnv
+    PriorUnauthenticated form ->
+        modify $ \ s -> ClientState
+            { device = s.device
+                { routing = s.device.routing
+                    { pendingDeepLinkDocId         = mTargetDoc
+                    , suppressInitialDraftAutoOpen = False
+                    }
+                , lastError     = mErr
+                , resetCounters = advanceResetCountersFrom s
+                }
+            , session = SessionUnauthenticated form Nothing False
+            }
 
 -- | 'RefreshAll' アクションを処理する: 認証済み時は一覧・タグ・フォルダ再取得、未認証時は接続・セッション再確認
 handleRefreshAll :: ClientEnv -> Effect () () ClientState ClientAction

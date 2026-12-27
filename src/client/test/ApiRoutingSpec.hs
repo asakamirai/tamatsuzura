@@ -225,6 +225,7 @@ import           TamaTsuzura.Client.App
     , lruSize
     , lruTouch
     , mkSecretText
+    , resolveCloseWatcherAction
     , resolveEscapeAction
     , resolveMergeShortcutAction
     , setAutoDismissNotice
@@ -5531,3 +5532,194 @@ spec = do
                     }
             _ <- runActionQueue remote404SwrEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
             readIORef deletedDocUiRef >>= (`shouldSatisfy` elem (toText defaultAppBasePath, toText sessionAlice.user.id, toText docMainBody.id))
+
+        it "resolves CloseWatcher 5-tier cascade, arms HistoryReplaceWithPwaBackBase only on PWA standalone '/' restore, and guards LaunchQueueRouteReceived (M85 Phase 3)" $ do
+            -- 1. CloseWatcher codec, UiKeyContext.hasInspectorOpen, and 5-tier priority cascade
+            decodeEditorEventJson "{\"type\":\"closeWatcher\"}" `shouldBe` Right EvtCloseWatcherTriggered
+
+            sessionAlice <- mkSampleAuthSession "user-alice-m85-p3" "alice_p3" (Just "Alice")
+            docA         <- mkSampleDocument "doc-m85-p3-a" "文書 A"
+            docB         <- mkSampleDocument "doc-m85-p3-b" "文書 B"
+            let stBaseDoc :: ClientState
+                stBaseDoc = setAutoDismissNotice "保存しました"
+                    $ withWs
+                        (\ ws -> ws
+                            { editor = ws.editor
+                                { activeEditor   = Just (mkCleanActiveEditor docA)
+                                , editorViewMode = ModeEdit
+                                , searchPanel    = ws.editor.searchPanel { isOpen = True, query = "検索" }
+                                }
+                            , ui     = ws.ui
+                                { activeConfirm = Just (DlgSoftDelete docA.id)
+                                , activeModal   = Just (ModalSettings SettingsTabDisplay)
+                                , activeMenu    = Just MenuEditorToolbar
+                                , inspectorTab  = Just InspectorOutline
+                                , zenModeActive = True
+                                }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
+
+            (buildUiKeyContext stBaseDoc).hasInspectorOpen `shouldBe` True
+            (buildUiKeyContext stBaseDoc).hasBaseModal `shouldBe` True
+            (buildUiKeyContext stBaseDoc).hasConfirmDialog `shouldBe` True
+            encodeEditorCommandJson (CmdSyncKeyContext (buildUiKeyContext stBaseDoc))
+                `shouldSatisfy` Txt.isInfixOf "\"hasInspectorOpen\":true"
+            encodeEditorCommandJson (CmdSyncKeyContext (buildUiKeyContext stBaseDoc))
+                `shouldSatisfy` Txt.isInfixOf "\"hasConfirmDialog\":true"
+
+            -- Busy modal blocks CloseWatcher fallthrough completely
+            let stBusyShare :: ClientState
+                stBusyShare = withWs
+                    (\ ws -> ws
+                        { ui       = ws.ui
+                            { activeConfirm = Nothing
+                            , activeModal   = Just ModalShare
+                            }
+                        , transfer = ws.transfer { shareModal = ws.transfer.shareModal { submitting = True } }
+                        }
+                    )
+                    stBaseDoc
+            resolveCloseWatcherAction stBusyShare `shouldBe` Nothing
+
+            (cwEnv, _, cwCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            -- Back #1: closes ConfirmDialog while keeping hasBaseModal=True and flipping hasConfirmDialog=False
+            (stAfterCw1, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stBaseDoc
+            wsCw1 <- expectWorkspace stAfterCw1
+            wsCw1.ui.activeConfirm `shouldBe` Nothing
+            wsCw1.ui.activeModal `shouldBe` Just (ModalSettings SettingsTabDisplay)
+            (buildUiKeyContext stAfterCw1).hasBaseModal `shouldBe` True
+            (buildUiKeyContext stAfterCw1).hasConfirmDialog `shouldBe` False
+
+            -- Back #2: closes ActiveModal
+            (stAfterCw2, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stAfterCw1
+            wsCw2 <- expectWorkspace stAfterCw2
+            wsCw2.ui.activeModal `shouldBe` Nothing
+            wsCw2.ui.activeMenu `shouldBe` Just MenuEditorToolbar
+
+            -- Back #3: closes ActiveMenu
+            (stAfterCw3, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stAfterCw2
+            wsCw3 <- expectWorkspace stAfterCw3
+            wsCw3.ui.activeMenu `shouldBe` Nothing
+            wsCw3.editor.searchPanel.isOpen `shouldBe` True
+
+            -- Back #4: closes searchPanel WITHOUT CmdFocus (no unwanted soft-keyboard pop on Android Back!)
+            writeIORef cwCmdRef []
+            (stAfterCw4, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stAfterCw3
+            wsCw4 <- expectWorkspace stAfterCw4
+            wsCw4.editor.searchPanel.isOpen `shouldBe` False
+            wsCw4.ui.inspectorTab `shouldBe` Just InspectorOutline
+            cwSearchCmds <- readIORef cwCmdRef
+            cwSearchCmds `shouldSatisfy` elem CmdClearSearch
+            cwSearchCmds `shouldNotSatisfy` elem CmdFocus
+
+            -- Back #5: closes inspectorTab (CloseInspector)
+            (stAfterCw5, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stAfterCw4
+            wsCw5 <- expectWorkspace stAfterCw5
+            wsCw5.ui.inspectorTab `shouldBe` Nothing
+            wsCw5.ui.zenModeActive `shouldBe` True
+            (buildUiKeyContext stAfterCw5).hasInspectorOpen `shouldBe` False
+
+            -- Back #6: exits Zen mode; passive auto-dismiss toast is untouched and never hijacks Back
+            (stAfterCw6, _) <- runActionQueue cwEnv [EditorAct (EditorEventReceived EvtCloseWatcherTriggered)] stAfterCw5
+            wsCw6 <- expectWorkspace stAfterCw6
+            wsCw6.ui.zenModeActive `shouldBe` False
+            statusNoticeMessage stAfterCw6 `shouldBe` Just "保存しました"
+            resolveCloseWatcherAction stAfterCw6 `shouldBe` Nothing
+
+            -- 2. HistoryReplaceWithPwaBackBase arms ONLY on PWA standalone '/' restore (NOT explicit deep link or browser tab)
+            subBase <- case parseAppBasePath "/editor" of
+                Just b  -> pure b
+                Nothing -> expectationFailure "Failed to parse /editor" >> fail "unreachable"
+            navLogRef <- newIORef ([] :: [(HistoryMode, Text)])
+            (baseP3Env, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                    (MethodGet, u) | u == "/api/documents/" <> toText docA.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, u) | u == "/api/documents/" <> toText docB.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docB)))
+                    (MethodGet, u) | "/api/workspace/bootstrap" `Txt.isPrefixOf` u ->
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                            { documents   = Just (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docB] 2)
+                            , tags        = Just emptyTagListResponse
+                            , folders     = Just emptyFolderListResponse
+                            , templates   = Just (TemplateListResponse [])
+                            , preferences = Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                            , cursors     = Just (CursorPositionsResponse [])
+                            }
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            let mkP3Env :: Bool -> Text -> Maybe DocumentId -> ClientEnv
+                mkP3Env standalone initPath mPwaDoc = baseP3Env
+                    { router = BrowserRouter
+                        { appBasePath       = subBase
+                        , readPathname      = pure initPath
+                        , updateBrowserPath = \ mode p -> modifyIORef' navLogRef (<> [(mode, p)])
+                        }
+                    , offlineStore = noopOfflineStore
+                        { isViewportNarrow           = pure True
+                        , isPwaStandalone            = pure standalone
+                        , loadPwaLastOpenedDoc       = \ _ _ -> pure (if standalone then mPwaDoc else Nothing)
+                        , loadDocumentLocalBootstrap = Just (\ _ _ -> pure (Right emptyDocumentLocalBootstrap))
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+
+            -- 2a. PWA standalone '/editor/' restoring docA -> emits HistoryReplaceWithPwaBackBase "/editor/"
+            writeIORef navLogRef []
+            (stPwaRestored, _) <- runActionQueue (mkP3Env True "/editor/" (Just docA.id)) [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            selectedDocId stPwaRestored `shouldBe` Just docA.id
+            readIORef navLogRef >>= (`shouldBe` [(HistoryReplaceWithPwaBackBase "/editor/", "/editor/documents/" <> toText docA.id)])
+
+            -- 2b. PWA standalone explicit deep link '/editor/documents/<docB>' -> emits plain HistoryReplace (NO depth-2 arm!)
+            writeIORef navLogRef []
+            (stPwaExplicit, _) <- runActionQueue (mkP3Env True ("/editor/documents/" <> toText docB.id) (Just docA.id)) [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            selectedDocId stPwaExplicit `shouldBe` Just docB.id
+            readIORef navLogRef >>= (`shouldBe` [(HistoryReplace, "/editor/documents/" <> toText docB.id)])
+
+            -- 2c. Normal browser tab '/editor/' -> opens list, emits no HistoryReplaceWithPwaBackBase
+            writeIORef navLogRef []
+            (stBrowserList, _) <- runActionQueue (mkP3Env False "/editor/" (Just docA.id)) [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            selectedDocumentMaybe stBrowserList `shouldBe` Nothing
+            readIORef navLogRef >>= (`shouldNotSatisfy` any (\ (m, _) -> m == HistoryReplaceWithPwaBackBase "/editor/"))
+
+            -- 3. LaunchQueueRouteReceived SPA routing: same-doc no-op, clean switch pushes history, dirty switch guards via PendingNavigation
+            let launchEnv :: ClientEnv
+                launchEnv = mkP3Env True "/editor/" (Just docA.id)
+            writeIORef navLogRef []
+            (stSameLaunch, _) <- runActionQueue launchEnv
+                [ LifecycleAct (LaunchQueueRouteReceived ("/editor/documents/" <> toText docA.id)) ]
+                stPwaRestored
+            selectedDocId stSameLaunch `shouldBe` Just docA.id
+            pendingNavigationMaybe stSameLaunch `shouldBe` Nothing
+
+            -- Dirty edit on docA -> LaunchQueueRouteReceived for docB opens DlgPendingNav (NavOpenDocument docB.id) without mutating URL
+            (stDirtyA, _) <- runActionQueue launchEnv [DocumentsAct (UpdateDraftTitle "未保存変更中")] stSameLaunch
+            writeIORef navLogRef []
+            (stGuardedLaunch, _) <- runActionQueue launchEnv
+                [ LifecycleAct (LaunchQueueRouteReceived ("/editor/documents/" <> toText docB.id)) ]
+                stDirtyA
+            selectedDocId stGuardedLaunch `shouldBe` Just docA.id
+            pendingNavigationMaybe stGuardedLaunch `shouldBe` Just (NavOpenDocument docB.id)
+            readIORef navLogRef >>= (`shouldBe` [])
+
+            -- Confirming discard opens docB and pushes '/editor/documents/<docB>'
+            (stConfirmedLaunchB, _) <- runActionQueue launchEnv [DocumentsAct ConfirmDiscardNavigation] stGuardedLaunch
+            selectedDocId stConfirmedLaunchB `shouldBe` Just docB.id
+            readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/documents/" <> toText docB.id)])
+
+            -- Dirty edit on docB -> LaunchQueueRouteReceived for '/editor/' opens NavLaunchQueueRoute RouteHome and pushes HistoryPush on confirm
+            (stDirtyB, _) <- runActionQueue launchEnv [DocumentsAct (UpdateDraftTitle "一覧遷移前の未保存変更")] stConfirmedLaunchB
+            writeIORef navLogRef []
+            (stGuardedHomeLaunch, _) <- runActionQueue launchEnv
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/") ]
+                stDirtyB
+            pendingNavigationMaybe stGuardedHomeLaunch `shouldBe` Just (NavLaunchQueueRoute RouteHome)
+            (stConfirmedHomeLaunch, _) <- runActionQueue launchEnv [DocumentsAct ConfirmDiscardNavigation] stGuardedHomeLaunch
+            selectedDocumentMaybe stConfirmedHomeLaunch `shouldBe` Nothing
+            readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/")])

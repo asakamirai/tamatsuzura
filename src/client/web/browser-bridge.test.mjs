@@ -11,6 +11,7 @@ import {
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
   CACHED_TEMPLATES_STORE,
+  CLOSE_WATCHER_TIERS,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   DB_NAME,
@@ -51,6 +52,7 @@ import {
   clearAppShellCacheAndServiceWorkers,
   clearPwaLastOpenedDoc,
   clearSessionUiState,
+  computeActiveCloseTiers,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
@@ -60,9 +62,13 @@ import {
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
   computeVerticalWheelScrollDelta,
+  computeViewportKeyboardMetrics,
   createBootIdbPrefetchController,
   createBootPrefetchController,
+  createCloseWatcherController,
   createKeepaliveBudgetTracker,
+  createLaunchQueueBridge,
+  createPwaDeferredBackHistoryController,
   createScrollSyncGuard,
   deleteSessionDocUiState,
   deriveAppBaseFromLocationPathname,
@@ -125,6 +131,7 @@ import {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
+  resolveLaunchQueueTargetPathname,
   savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
   scrollPreviewToAnchorById,
@@ -7100,5 +7107,510 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
     } finally {
       globalThis.requestAnimationFrame = prevRaf;
     }
+  });
+});
+
+describe("M85 Phase 3: CloseWatcher UI cascade, deferred PWA history depth-2, split-screen viewport metrics, and launch_handler", () => {
+  it("manages stacked CloseWatcher instances across UI tiers, destroys quietly on UI close, guards busy modals, and upgrades boot-restored tiers on user activation (P-STATE-06)", () => {
+    assert.deepEqual(CLOSE_WATCHER_TIERS, [
+      "zen",
+      "inspector",
+      "search",
+      "menu",
+      "modal",
+      "confirm",
+    ]);
+    assert.deepEqual(
+      computeActiveCloseTiers({
+        hasDismissibleToast: true,
+        isZenModeActive: true,
+        hasInspectorOpen: true,
+        hasSearchPanel: true,
+        hasActiveMenu: false,
+        hasActiveModal: true,
+        hasBaseModal: true,
+        hasConfirmDialog: true,
+      }),
+      ["zen", "inspector", "search", "modal", "confirm"],
+      "ConfirmDialog stacked over ActiveModal produces distinct tiers while passive toasts are excluded"
+    );
+
+    const createdWatchers = [];
+    class FakeCloseWatcher {
+      constructor() {
+        this.destroyed = false;
+        this.oncancel = null;
+        this.onclose = null;
+        createdWatchers.push(this);
+      }
+      destroy() {
+        this.destroyed = true;
+      }
+      triggerBack(cancelable = true) {
+        if (this.destroyed) {
+          return false;
+        }
+        let prevented = false;
+        if (typeof this.oncancel === "function") {
+          this.oncancel({
+            cancelable,
+            preventDefault() {
+              if (cancelable) {
+                prevented = true;
+              }
+            },
+          });
+        }
+        if (prevented) {
+          return false;
+        }
+        if (typeof this.onclose === "function") {
+          this.onclose();
+        }
+        return true;
+      }
+    }
+
+    const docListeners = new Map();
+    const fakeDoc = {
+      addEventListener(type, fn) {
+        if (!docListeners.has(type)) {
+          docListeners.set(type, new Set());
+        }
+        docListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        docListeners.get(type)?.delete(fn);
+      },
+      dispatch(type, extra = {}) {
+        for (const fn of Array.from(docListeners.get(type) || [])) {
+          fn({ type, ...extra });
+        }
+      },
+    };
+
+    let activationActive = false;
+    const triggeredTiers = [];
+    const ctrl = createCloseWatcherController({
+      CloseWatcher: FakeCloseWatcher,
+      document: fakeDoc,
+      hasUserActivation: () => activationActive,
+      onCloseTriggered: (tier) => triggeredTiers.push(tier),
+    });
+
+    // 1. Boot restores inspector + search simultaneously without user activation:
+    //    only 1 free ungrouped CloseWatcher is created up front; user tap upgrades the second tier.
+    ctrl.syncContext({
+      hasInspectorOpen: true,
+      hasSearchPanel: true,
+      hasActiveMenu: false,
+      hasActiveModal: false,
+      hasDismissibleModal: false,
+      isZenModeActive: false,
+    });
+    assert.equal(createdWatchers.length, 1);
+    assert.equal(ctrl.getArmedTiers().length, 1);
+
+    activationActive = true;
+    fakeDoc.dispatch("pointerup", { pointerType: "touch" });
+    assert.equal(createdWatchers.length, 2);
+    assert.deepEqual(ctrl.getArmedTiers(), ["inspector", "search"]);
+
+    // 2. User taps Settings button (with user activation) -> stacks modal watcher on top
+    ctrl.syncContext({
+      hasInspectorOpen: true,
+      hasSearchPanel: true,
+      hasActiveMenu: false,
+      hasActiveModal: true,
+      hasDismissibleModal: false, // Busy modal initially
+      isZenModeActive: false,
+    });
+    assert.equal(createdWatchers.length, 3);
+    const modalWatcher = createdWatchers[2];
+
+    // Busy modal prevents cancelable CloseWatcher close
+    assert.equal(modalWatcher.triggerBack(true), false);
+    assert.equal(triggeredTiers.length, 0);
+
+    // Once modal becomes dismissible, normal UI button close calls destroy() WITHOUT firing onclose
+    ctrl.syncContext({
+      hasInspectorOpen: true,
+      hasSearchPanel: true,
+      hasActiveMenu: false,
+      hasActiveModal: false,
+      hasDismissibleModal: false,
+      isZenModeActive: false,
+    });
+    assert.equal(modalWatcher.destroyed, true);
+    assert.equal(triggeredTiers.length, 0);
+
+    // Android Back #1 closes search watcher; Android Back #2 closes inspector watcher
+    const searchWatcher = createdWatchers[1];
+    const inspectorWatcher = createdWatchers[0];
+    assert.equal(searchWatcher.triggerBack(true), true);
+    assert.deepEqual(triggeredTiers, ["search"]);
+    ctrl.syncContext({
+      hasInspectorOpen: true,
+      hasSearchPanel: false,
+      hasActiveMenu: false,
+      hasActiveModal: false,
+      hasDismissibleModal: false,
+      isZenModeActive: false,
+    });
+    assert.equal(inspectorWatcher.triggerBack(true), true);
+    assert.deepEqual(triggeredTiers, ["search", "inspector"]);
+
+    // 3. Stacked ConfirmDialog over ActiveModal: opening ConfirmDialog creates a 2nd watcher;
+    //    Back #1 dismisses ConfirmDialog and leaves ActiveModal's watcher armed for Back #2!
+    ctrl.destroyAll();
+    createdWatchers.length = 0;
+    triggeredTiers.length = 0;
+    activationActive = true;
+    ctrl.syncContext({
+      hasActiveModal: true,
+      hasBaseModal: true,
+      hasConfirmDialog: false,
+      hasDismissibleModal: true,
+    });
+    assert.equal(ctrl.getArmedCount(), 1);
+    ctrl.syncContext({
+      hasActiveModal: true,
+      hasBaseModal: true,
+      hasConfirmDialog: true,
+      hasDismissibleModal: true,
+    });
+    assert.equal(ctrl.getArmedCount(), 2);
+    assert.equal(createdWatchers[1].triggerBack(true), true);
+    ctrl.syncContext({
+      hasActiveModal: true,
+      hasBaseModal: true,
+      hasConfirmDialog: false,
+      hasDismissibleModal: true,
+    });
+    assert.equal(ctrl.getArmedCount(), 1, "ActiveModal must retain 1 armed CloseWatcher after ConfirmDialog closes");
+    assert.equal(createdWatchers[0].destroyed, false);
+    assert.equal(createdWatchers[0].triggerBack(true), true);
+
+    // 4. Out-of-order opening (zen -> search -> inspector -> Back) keeps 2 watchers alive without double-destroying
+    ctrl.destroyAll();
+    createdWatchers.length = 0;
+    ctrl.syncContext({ isZenModeActive: true });
+    ctrl.syncContext({ isZenModeActive: true, hasSearchPanel: true });
+    ctrl.syncContext({ isZenModeActive: true, hasSearchPanel: true, hasInspectorOpen: true });
+    assert.equal(ctrl.getArmedCount(), 3);
+    // Chromium pops the top watcher; Haskell closes higher-priority searchPanel -> 2 layers remain
+    assert.equal(createdWatchers[2].triggerBack(true), true);
+    ctrl.syncContext({ isZenModeActive: true, hasSearchPanel: false, hasInspectorOpen: true });
+    assert.equal(ctrl.getArmedCount(), 2, "must not destroy a second watcher when out-of-order priority closes search");
+    ctrl.destroyAll();
+
+    // Unsupported browser (CloseWatcher undefined) is a safe no-op
+    const fallbackCtrl = createCloseWatcherController({ CloseWatcher: undefined, document: fakeDoc });
+    fallbackCtrl.syncContext({ hasActiveModal: true, hasDismissibleModal: true });
+    assert.deepEqual(fallbackCtrl.getArmedTiers(), []);
+  });
+
+  it("completes history depth-2 on first user activation for PWA standalone '/' restore only, tracks local-* promotion, and disarms on navigation (P-STATE-06)", () => {
+    const historyOps = [];
+    let currentPathname = "/editor/documents/local-1";
+    let currentHash = "#tt-md-h-intro";
+    let activationActive = true;
+    const docListeners = new Map();
+    const timers = [];
+    const fakeWin = {
+      location: {
+        get pathname() {
+          return currentPathname;
+        },
+        get hash() {
+          return currentHash;
+        },
+      },
+      history: {
+        replaceState(_st, _title, url) {
+          currentPathname = url.split("#")[0];
+          historyOps.push(["replace", url]);
+        },
+        pushState(_st, _title, url) {
+          currentPathname = url.split("#")[0];
+          historyOps.push(["push", url]);
+        },
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const fakeDoc = {
+      addEventListener(type, fn) {
+        docListeners.set(type, fn);
+      },
+      removeEventListener(type) {
+        docListeners.delete(type);
+      },
+      dispatch(type, extra = {}) {
+        const fn = docListeners.get(type);
+        if (fn) {
+          fn({ type, ...extra });
+        }
+      },
+    };
+
+    const ctrl = createPwaDeferredBackHistoryController({
+      window: fakeWin,
+      document: fakeDoc,
+      hasUserActivation: () => activationActive,
+      setTimeoutFn: (fn) => {
+        timers.push(fn);
+        return timers.length;
+      },
+      clearTimeoutFn: () => {
+        timers.length = 0;
+      },
+    });
+
+    // Arm on PWA '/' restore of local-1, then promote local-1 -> doc-server-9 before user touches screen
+    assert.equal(ctrl.arm("/editor/", "/editor/documents/local-1"), true);
+    assert.equal(ctrl.isArmed(), true);
+    currentPathname = "/editor/documents/doc-server-9";
+    ctrl.onHistoryUpdate("replace", "/editor/documents/doc-server-9");
+    assert.deepEqual(ctrl.getArmedPaths(), {
+      homePath: "/editor/",
+      docPath: "/editor/documents/doc-server-9",
+    });
+
+    // Escape, modifier keys, untrusted synthetic events, and unactivated events stay armed without pushing
+    fakeDoc.dispatch("keydown", { key: "Escape" });
+    fakeDoc.dispatch("keydown", { key: "Shift" });
+    fakeDoc.dispatch("pointerup", { pointerType: "touch", isTrusted: false });
+    activationActive = false;
+    fakeDoc.dispatch("pointerup", { pointerType: "touch", isTrusted: true });
+    assert.equal(timers.length, 0);
+    assert.equal(ctrl.isArmed(), true);
+
+    // Genuine user-activated touch pointerup commits depth-2 and preserves location.hash
+    activationActive = true;
+    fakeDoc.dispatch("pointerup", { pointerType: "touch", isTrusted: true });
+    assert.equal(timers.length, 1);
+    timers.shift()();
+
+    assert.equal(ctrl.isArmed(), false);
+    assert.deepEqual(historyOps, [
+      ["replace", "/editor/"],
+      ["push", "/editor/documents/doc-server-9#tt-md-h-intro"],
+    ]);
+
+    // If user's very first click is ReturnToList (HistoryPush '/editor/'), controller disarms before timer runs
+    historyOps.length = 0;
+    currentPathname = "/editor/documents/doc-2";
+    ctrl.arm("/editor/", "/editor/documents/doc-2");
+    fakeDoc.dispatch("pointerup", { pointerType: "touch" });
+    assert.equal(timers.length, 1);
+    // Synchronous Miso click navigates to /editor/
+    currentPathname = "/editor/";
+    ctrl.onHistoryUpdate("push", "/editor/");
+    assert.equal(ctrl.isArmed(), false);
+    assert.equal(timers.length, 0);
+    assert.deepEqual(historyOps, []);
+  });
+
+  it("recalibrates split-screen baselineHeights when window loses OS focus or layout shrinks while preserving iOS Safari visualViewport offsets (P-STATE-07)", () => {
+    // 1. Full-screen Android portrait unfocused -> baseline 800
+    let m = computeViewportKeyboardMetrics({
+      innerWidth: 412,
+      innerHeight: 800,
+      vvHeight: 800,
+      vvPageTop: 0,
+      orientationKey: "portrait",
+      activeEditable: false,
+      docHasFocus: true,
+      isEditorTarget: false,
+      baselineHeights: { portrait: 0, landscape: 0 },
+    });
+    assert.equal(m.baselineHeights.portrait, 800);
+    assert.equal(m.keyboardOpen, false);
+
+    // 2. Full-screen Android resizes-content keyboard open -> innerHeight & vvHeight both drop to 460
+    m = computeViewportKeyboardMetrics({
+      innerWidth: 412,
+      innerHeight: 460,
+      vvHeight: 460,
+      vvPageTop: 0,
+      orientationKey: "portrait",
+      activeEditable: true,
+      docHasFocus: true,
+      isEditorTarget: true,
+      baselineHeights: m.baselineHeights,
+    });
+    assert.equal(m.baselineHeights.portrait, 800);
+    assert.equal(m.keyboardOpen, true);
+    assert.equal(m.keyboardTarget, "editor");
+
+    // 3. Entering Android split-screen (380px): .cm-content is STILL document.activeElement,
+    //    but SystemUI / other pane holds focus (docHasFocus: false) -> baseline recalibrates to 380!
+    m = computeViewportKeyboardMetrics({
+      innerWidth: 412,
+      innerHeight: 380,
+      vvHeight: 380,
+      vvPageTop: 0,
+      orientationKey: "portrait",
+      activeEditable: true,
+      docHasFocus: false,
+      isEditorTarget: true,
+      baselineHeights: m.baselineHeights,
+    });
+    assert.equal(m.baselineHeights.portrait, 380);
+    assert.equal(m.keyboardOpen, false);
+
+    // 4. Re-focusing TamaTsuzura in 380px split-screen WITHOUT soft keyboard must NOT falsely set keyboardOpen
+    m = computeViewportKeyboardMetrics({
+      innerWidth: 412,
+      innerHeight: 380,
+      vvHeight: 380,
+      vvPageTop: 0,
+      orientationKey: "portrait",
+      activeEditable: true,
+      docHasFocus: true,
+      isEditorTarget: true,
+      baselineHeights: m.baselineHeights,
+    });
+    assert.equal(m.keyboardOpen, false);
+
+    // 5. Opening soft keyboard inside 380px split-screen (drops to 220px) detects keyboardOpen = true
+    m = computeViewportKeyboardMetrics({
+      innerWidth: 412,
+      innerHeight: 220,
+      vvHeight: 220,
+      vvPageTop: 0,
+      orientationKey: "portrait",
+      activeEditable: true,
+      docHasFocus: true,
+      isEditorTarget: true,
+      baselineHeights: m.baselineHeights,
+    });
+    assert.equal(m.keyboardOpen, true);
+    assert.equal(m.viewportHeightPx, 220);
+
+    // 6. iOS Safari visual viewport pan (innerHeight stays 844, vvHeight 360, vvPageTop 120) stays 100% intact
+    const ios = computeViewportKeyboardMetrics({
+      innerWidth: 390,
+      innerHeight: 844,
+      vvHeight: 360,
+      vvPageTop: 120,
+      orientationKey: "portrait",
+      activeEditable: true,
+      docHasFocus: true,
+      isEditorTarget: true,
+      baselineHeights: { portrait: 844, landscape: 0 },
+    });
+    assert.equal(ios.baselineHeights.portrait, 844);
+    assert.equal(ios.vvOffset, true);
+    assert.equal(ios.offsetTopPx, 120);
+    assert.equal(ios.keyboardOpen, true);
+    assert.equal(ios.keyboardTarget, "editor");
+  });
+
+  it("validates manifest launch_handler, ultra-short <360px CSS rules, and launchQueue SPA consumer (P-PWA-01 / P-STATE-07)", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const manifest = JSON.parse(fs.readFileSync(path.join(webDir, "manifest.webmanifest"), "utf8"));
+    assert.deepEqual(manifest.launch_handler, {
+      client_mode: ["focus-existing", "auto"],
+    });
+
+    const editorCss = fs.readFileSync(path.join(webDir, "styles/components/editor.css"), "utf8");
+    const layoutCss = fs.readFileSync(path.join(webDir, "styles/layout.css"), "utf8");
+    assert.ok(editorCss.includes("@media (max-height: 359px)"));
+    assert.ok(layoutCss.includes("@media (max-height: 359px)"));
+
+    // Cross-origin, out-of-scope subdirectory, initial matching cold launch, and bare home-screen icon tap return null
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://evil.example/documents/doc-1", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/documents/doc-a",
+        appBasePath: "",
+        isInitialLaunch: false,
+      }),
+      null
+    );
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://notes.example/other/documents/doc-1", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/editor/documents/doc-a",
+        appBasePath: "/editor",
+        isInitialLaunch: false,
+      }),
+      null
+    );
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://notes.example/editor/", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/editor/documents/doc-a",
+        appBasePath: "/editor",
+        isInitialLaunch: false,
+      }),
+      null,
+      "tapping home-screen icon on focus-existing sends bare start_url and must not reset open document"
+    );
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://notes.example/editor/?utm_source=webapk", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/editor/documents/doc-a",
+        appBasePath: "/editor",
+        isInitialLaunch: false,
+      }),
+      null,
+      "start_url with tracking/WebAPK query params must still be a no-op rather than resetting open doc"
+    );
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://notes.example/editor/documents/doc-a?from=intent", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/editor/documents/doc-a",
+        appBasePath: "/editor",
+        isInitialLaunch: true,
+      }),
+      null,
+      "initial cold launch matching window.location.pathname (with or without query) is handled by InitialRouteLoaded"
+    );
+    assert.equal(
+      resolveLaunchQueueTargetPathname("https://notes.example/editor/documents/doc-b?from=intent#top", {
+        currentOrigin: "https://notes.example",
+        currentPathname: "/editor/documents/doc-a",
+        appBasePath: "/editor",
+        isInitialLaunch: false,
+      }),
+      "/editor/documents/doc-b"
+    );
+
+    // createLaunchQueueBridge skips initial cold launch and delivers subsequent focus-existing deep links
+    let registeredConsumer = null;
+    const fakeWin = {
+      location: {
+        origin: "https://notes.example",
+        pathname: "/editor/documents/doc-a",
+      },
+      launchQueue: {
+        setConsumer(fn) {
+          registeredConsumer = fn;
+        },
+      },
+    };
+    const bridge = createLaunchQueueBridge({
+      window: fakeWin,
+      resolveAppBasePath: () => "/editor/",
+    });
+    assert.equal(typeof registeredConsumer, "function");
+    const received = [];
+    const unsub = bridge.subscribe((p) => received.push(p));
+
+    // Initial cold launch
+    registeredConsumer({ targetURL: "https://notes.example/editor/documents/doc-a" });
+    assert.deepEqual(received, []);
+
+    // Home-screen icon tap while doc-a is open
+    registeredConsumer({ targetURL: "https://notes.example/editor/" });
+    assert.deepEqual(received, []);
+
+    // External deep link while doc-a is open
+    registeredConsumer({ targetURL: "https://notes.example/editor/documents/doc-target-2" });
+    assert.deepEqual(received, ["/editor/documents/doc-target-2"]);
+    unsub();
   });
 });

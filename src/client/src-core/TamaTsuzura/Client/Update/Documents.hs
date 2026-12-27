@@ -2032,9 +2032,11 @@ handleConfirmDiscardNavigation env = do
                             Just NavRecoverConflictAsNew{}  -> True
                             Just NavSaveMergedAsNew         -> True
                             Just NavLogout                  -> True
-                            Just NavPopStateRoute{}         -> True
-                            Just NavPopStateInvalidShared{} -> True
-                            _                               -> False
+                            Just NavPopStateRoute{}            -> True
+                            Just NavPopStateInvalidShared{}    -> True
+                            Just NavLaunchQueueRoute{}         -> True
+                            Just NavLaunchQueueInvalidShared{} -> True
+                            _                                  -> False
                     modify $ \ s ->
                         let base :: ClientState
                             base = clearConfirmIf isConfirmPendingNav $ modifyWorkspace

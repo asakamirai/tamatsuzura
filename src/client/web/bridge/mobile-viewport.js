@@ -17,6 +17,7 @@ import {
   syncVerticalWheelListener,
   updateThemeColorMeta,
 } from "./layout-scroll.js";
+import { getLifecycleCoordinator } from "./lifecycle.js";
 import { getBridge, setBridge } from "./namespace.js";
 import {
   computeRovingTabIndex,
@@ -171,6 +172,109 @@ function computeModalIdentityKey(backdrop) {
   return `${ariaLabelledBy}|${ariaLabel}|${modalTypeClass}|${titleFallback}`;
 }
 
+/**
+ * Pure visual-viewport + soft-keyboard + split-screen baseline calculation (M70 / M85 P-STATE-07).
+ * Separates multi-window / split-screen container resizes (including when `.cm-content` remains
+ * `document.activeElement` while `document.hasFocus()` is false, or when `innerHeight` shrinks
+ * while `visualViewport.height` is further inset) from soft-keyboard appearance, while preserving
+ * all iOS Safari `visualViewport.pageTop` / `offsetTop` and pinch-zoom workarounds.
+ */
+function computeViewportKeyboardMetrics({
+  innerWidth = 0,
+  innerHeight = 0,
+  vvHeight = null,
+  vvPageTop = null,
+  vvOffsetTop = null,
+  vvScale = 1,
+  screenWidth = 0,
+  screenHeight = 0,
+  orientationKey = "portrait",
+  activeEditable = false,
+  docHasFocus = true,
+  isEditorTarget = false,
+  baselineHeights = { portrait: 0, landscape: 0 },
+} = {}) {
+  const nextBaselines = {
+    portrait: baselineHeights && Number.isFinite(baselineHeights.portrait) ? baselineHeights.portrait : 0,
+    landscape: baselineHeights && Number.isFinite(baselineHeights.landscape) ? baselineHeights.landscape : 0,
+  };
+  const isPinchZoomed = typeof vvScale === "number" && Number.isFinite(vvScale) && vvScale > 1.05;
+  const isNarrow = innerWidth < 900;
+  if (isPinchZoomed) {
+    return {
+      isPinchZoomed: true,
+      viewportHeightPx: null,
+      offsetTopPx: 0,
+      vvOffset: false,
+      keyboardOpen: false,
+      keyboardTarget: null,
+      baselineHeights: nextBaselines,
+    };
+  }
+
+  const height =
+    typeof vvHeight === "number" && Number.isFinite(vvHeight) && vvHeight > 0
+      ? Math.round(vvHeight)
+      : Math.round(innerHeight || 0);
+  const rawTop =
+    typeof vvPageTop === "number" && Number.isFinite(vvPageTop)
+      ? Math.round(vvPageTop)
+      : typeof vvOffsetTop === "number" && Number.isFinite(vvOffsetTop)
+        ? Math.round(vvOffsetTop)
+        : 0;
+  const offsetTop = rawTop > 0 ? rawTop : 0;
+
+  const editableFocused = Boolean(activeEditable && docHasFocus);
+  const safeInnerHeight = Math.round(innerHeight || 0);
+  const candidateFullHeight = Math.max(safeInnerHeight, height);
+  // When visualViewport.height is inset by >= 80px below window.innerHeight (e.g. iOS Safari or
+  // visual-viewport keyboard mode inside a resized multi-window container), window.innerHeight
+  // directly reflects the true unfocused container height even while editableFocused is true.
+  const hasDistinctLayoutBaseline = safeInnerHeight > 100 && safeInnerHeight - height >= 80;
+
+  if (!editableFocused && offsetTop === 0) {
+    nextBaselines[orientationKey] = candidateFullHeight;
+  } else if (hasDistinctLayoutBaseline && offsetTop === 0) {
+    nextBaselines[orientationKey] = safeInnerHeight;
+  } else if (nextBaselines[orientationKey] > 0 && candidateFullHeight > nextBaselines[orientationKey]) {
+    nextBaselines[orientationKey] = candidateFullHeight;
+  }
+
+  const recordedBaseline = nextBaselines[orientationKey];
+  let keyboardLikelyOpen = false;
+  if (isNarrow && editableFocused) {
+    if (recordedBaseline > 0) {
+      const heightDrop = recordedBaseline - height;
+      const dropThreshold = recordedBaseline < 480 ? 80 : 120;
+      keyboardLikelyOpen =
+        heightDrop >= dropThreshold ||
+        (height > 100 && height < 480 && recordedBaseline >= 540);
+    } else {
+      const innerDrop = safeInnerHeight - height;
+      const screenOrientationHeight =
+        orientationKey === "landscape"
+          ? Math.min(screenWidth || 0, screenHeight || 0)
+          : Math.max(screenWidth || 0, screenHeight || 0);
+      const screenDrop = screenOrientationHeight - height;
+      keyboardLikelyOpen =
+        innerDrop >= 120 ||
+        (orientationKey === "landscape"
+          ? height > 80 && screenOrientationHeight > 0 && screenDrop >= 120
+          : height > 100 && height < 480 && screenOrientationHeight >= 540 && screenDrop >= 160);
+    }
+  }
+
+  return {
+    isPinchZoomed: false,
+    viewportHeightPx: height > 100 ? height : null,
+    offsetTopPx: offsetTop,
+    vvOffset: offsetTop > 0 && isNarrow,
+    keyboardOpen: keyboardLikelyOpen,
+    keyboardTarget: keyboardLikelyOpen ? (isEditorTarget ? "editor" : "other") : null,
+    baselineHeights: nextBaselines,
+  };
+}
+
 function initMobileViewportAndFocusBridge() {
   if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
     try {
@@ -247,10 +351,30 @@ function initMobileViewportAndFocusBridge() {
     const syncViewportMetrics = () => {
       viewportSyncRaf = 0;
       const vv = window.visualViewport;
-      const isPinchZoomed = Boolean(vv && typeof vv.scale === "number" && Number.isFinite(vv.scale) && vv.scale > 1.05);
-      const isNarrow = window.innerWidth < 900;
+      const activeEl = document.activeElement;
+      const docHasFocus =
+        typeof document.hasFocus === "function" ? Boolean(document.hasFocus()) : true;
+      const screenW = window.screen ? (window.screen.availWidth || window.screen.width || 0) : 0;
+      const screenH = window.screen ? (window.screen.availHeight || window.screen.height || 0) : 0;
+      const metrics = computeViewportKeyboardMetrics({
+        innerWidth: window.innerWidth || 0,
+        innerHeight: window.innerHeight || 0,
+        vvHeight: vv && typeof vv.height === "number" ? vv.height : null,
+        vvPageTop: vv && typeof vv.pageTop === "number" ? vv.pageTop : null,
+        vvOffsetTop: vv && typeof vv.offsetTop === "number" ? vv.offsetTop : null,
+        vvScale: vv && typeof vv.scale === "number" ? vv.scale : 1,
+        screenWidth: screenW,
+        screenHeight: screenH,
+        orientationKey: getOrientationKey(),
+        activeEditable: isEditableElement(activeEl),
+        docHasFocus,
+        isEditorTarget: isCodeMirrorEditorElement(activeEl),
+        baselineHeights,
+      });
+      baselineHeights.portrait = metrics.baselineHeights.portrait;
+      baselineHeights.landscape = metrics.baselineHeights.landscape;
 
-      if (isPinchZoomed) {
+      if (metrics.isPinchZoomed) {
         rootEl.style.removeProperty("--tt-viewport-height");
         rootEl.style.setProperty("--tt-viewport-offset-top", "0px");
         delete rootEl.dataset.vvOffset;
@@ -259,59 +383,19 @@ function initMobileViewportAndFocusBridge() {
         return;
       }
 
-      const height = vv && typeof vv.height === "number" && vv.height > 0 ? Math.round(vv.height) : window.innerHeight;
-      const rawTop = vv && typeof vv.pageTop === "number" && Number.isFinite(vv.pageTop)
-        ? Math.round(vv.pageTop)
-        : (vv && typeof vv.offsetTop === "number" && Number.isFinite(vv.offsetTop) ? Math.round(vv.offsetTop) : 0);
-      const offsetTop = rawTop > 0 ? rawTop : 0;
-
-      if (height > 100) {
-        rootEl.style.setProperty("--tt-viewport-height", `${height}px`);
+      if (metrics.viewportHeightPx !== null) {
+        rootEl.style.setProperty("--tt-viewport-height", `${metrics.viewportHeightPx}px`);
       }
-      rootEl.style.setProperty("--tt-viewport-offset-top", `${offsetTop}px`);
-      if (offsetTop > 0 && isNarrow) {
+      rootEl.style.setProperty("--tt-viewport-offset-top", `${metrics.offsetTopPx}px`);
+      if (metrics.vvOffset) {
         rootEl.dataset.vvOffset = "true";
       } else {
         delete rootEl.dataset.vvOffset;
       }
 
-      const orientationKey = getOrientationKey();
-      const editableFocused = isEditableElement(document.activeElement);
-      const candidateFullHeight = Math.max(window.innerHeight || 0, height || 0);
-      if (!editableFocused && offsetTop === 0) {
-        baselineHeights[orientationKey] = candidateFullHeight;
-      } else if (baselineHeights[orientationKey] > 0 && candidateFullHeight > baselineHeights[orientationKey]) {
-        baselineHeights[orientationKey] = candidateFullHeight;
-      }
-
-      const recordedBaseline = baselineHeights[orientationKey];
-      let keyboardLikelyOpen = false;
-      if (isNarrow && editableFocused) {
-        if (recordedBaseline > 0) {
-          const heightDrop = recordedBaseline - height;
-          keyboardLikelyOpen =
-            heightDrop >= 120 || (height > 100 && height < 480 && recordedBaseline >= 540);
-        } else {
-          // Focus held across orientation change before an unfocused baseline was measured:
-          // do not record the shrunk height as baseline; infer keyboard state from innerHeight/screen.
-          const innerDrop = (window.innerHeight || 0) - height;
-          const screenW = window.screen ? (window.screen.availWidth || window.screen.width || 0) : 0;
-          const screenH = window.screen ? (window.screen.availHeight || window.screen.height || 0) : 0;
-          const screenOrientationHeight = orientationKey === "landscape"
-            ? Math.min(screenW, screenH)
-            : Math.max(screenW, screenH);
-          const screenDrop = screenOrientationHeight - height;
-          keyboardLikelyOpen =
-            innerDrop >= 120 ||
-            (orientationKey === "landscape"
-              ? (height > 80 && screenOrientationHeight > 0 && screenDrop >= 120)
-              : (height > 100 && height < 480 && screenOrientationHeight >= 540 && screenDrop >= 160));
-        }
-      }
-
-      if (keyboardLikelyOpen) {
+      if (metrics.keyboardOpen) {
         rootEl.dataset.keyboardOpen = "true";
-        rootEl.dataset.keyboardTarget = isCodeMirrorEditorElement(document.activeElement) ? "editor" : "other";
+        rootEl.dataset.keyboardTarget = metrics.keyboardTarget || "other";
       } else {
         delete rootEl.dataset.keyboardOpen;
         delete rootEl.dataset.keyboardTarget;
@@ -365,6 +449,23 @@ function initMobileViewportAndFocusBridge() {
     document.addEventListener("focusout", () => {
       window.setTimeout(scheduleViewportSync, 80);
     }, true);
+    window.addEventListener("focus", scheduleViewportSync);
+    window.addEventListener("blur", () => {
+      window.setTimeout(scheduleViewportSync, 40);
+    });
+    const resyncOnForegroundReturn = () => {
+      scheduleViewportSync();
+      window.setTimeout(scheduleViewportSync, 150);
+    };
+    const lifecycle = getLifecycleCoordinator();
+    if (lifecycle) {
+      if (typeof lifecycle.onVisible === "function") {
+        lifecycle.onVisible(resyncOnForegroundReturn);
+      }
+      if (typeof lifecycle.onPageShow === "function") {
+        lifecycle.onPageShow(resyncOnForegroundReturn);
+      }
+    }
   }
 
   // Keep CodeMirror editor focused (prevent soft keyboard collapse) on Undo/Redo and MD helper taps
@@ -1004,6 +1105,7 @@ function initMobileViewportAndFocusBridge() {
 export {
   computeModalIdentityKey,
   computeModalTabTarget,
+  computeViewportKeyboardMetrics,
   initMobileViewportAndFocusBridge,
   isTextEntryElement,
   selectInitialModalFocusTarget,

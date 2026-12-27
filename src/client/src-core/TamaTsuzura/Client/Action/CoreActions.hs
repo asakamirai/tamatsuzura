@@ -153,6 +153,8 @@ data LifecycleAction
       -- ^ 起動時に読み取ったブラウザ初期パス (@window.location.pathname@)
     | BrowserPopState !Text
       -- ^ ブラウザの戻る／進む (@popstate@) イベントで通知された遷移先パス
+    | LaunchQueueRouteReceived !Text
+      -- ^ Web App Launch Handler (@window.launchQueue@) により既存 PWA クライアントへ配信された遷移先パス (M85 P-PWA-01)
     | ClientPreferencesLoaded !Int !DisplaySettings
       -- ^ 起動時のローカルタイムゾーンオフセットと表示設定の読み込み完了
     | GuestDisplaySettingsLoaded !DisplaySettings

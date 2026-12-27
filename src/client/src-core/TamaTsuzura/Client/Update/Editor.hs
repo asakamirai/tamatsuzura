@@ -303,6 +303,7 @@ import           TamaTsuzura.Client.Action
     , isExtensionCommandDisabled
     , isMacroBasicCommandDisabled
     , isMacroSlotCommandDisabled
+    , resolveCloseWatcherAction
     , resolveEscapeAction
     , resolveMergeShortcutAction
     , resolvePaletteCommandCandidates
@@ -968,18 +969,10 @@ handleEditorEventReceived dispatch env evt = case evt of
                             Just (pers, msg) -> setStatusNotice pers msg cleared
     EvtEscapePressed toastFocused inSearchContext plainEscape -> do
         st <- get
-        case resolveEscapeAction toastFocused inSearchContext plainEscape st of
-            Nothing ->
-                pure ()
-            Just (EscapeDispatch act) ->
-                dispatch.runAction act
-            Just (EscapeCloseMenu target) -> do
-                modify closeAllMenus
-                io_ (env.sendEditorCmd (CmdRestoreMenuTriggerFocus target))
-            Just (EscapeCloseSearch shouldFocusEditor) -> do
-                handleCloseSearchPanel env
-                when shouldFocusEditor $
-                    io_ (env.sendEditorCmd CmdFocus)
+        executeEscapeResolution env dispatch (resolveEscapeAction toastFocused inSearchContext plainEscape st)
+    EvtCloseWatcherTriggered -> do
+        st <- get
+        executeEscapeResolution env dispatch (resolveCloseWatcherAction st)
     EvtMergeShortcut key -> do
         st <- get
         for_ (resolveMergeShortcutAction key st) dispatch.runAction
@@ -1007,6 +1000,24 @@ handleEditorEventReceived dispatch env evt = case evt of
                         modify (stepPreviewSearchMatch forward)
                         io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
             _                -> pure ()
+  where
+    executeEscapeResolution ::
+           ClientEnv
+        -> UpdateDispatch
+        -> Maybe EscapeResolution
+        -> Effect () () ClientState ClientAction
+    executeEscapeResolution clientEnv disp mRes = case mRes of
+        Nothing ->
+            pure ()
+        Just (EscapeDispatch act) ->
+            disp.runAction act
+        Just (EscapeCloseMenu target) -> do
+            modify closeAllMenus
+            io_ (clientEnv.sendEditorCmd (CmdRestoreMenuTriggerFocus target))
+        Just (EscapeCloseSearch shouldFocusEditor) -> do
+            handleCloseSearchPanel clientEnv
+            when shouldFocusEditor $
+                io_ (clientEnv.sendEditorCmd CmdFocus)
 
 -- | 'PendingBodySynced' アクションを処理する: 保存・切替・拡張等の直前に CodeMirror 6 のデバウンス待ち本文を回収した結果と継続アクション
 handlePendingBodySynced ::

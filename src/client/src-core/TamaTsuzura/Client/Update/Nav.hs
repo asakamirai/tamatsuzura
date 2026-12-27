@@ -92,6 +92,7 @@ import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
     , HistoryMode(..)
+    , formatAppRoute
     )
 import           TamaTsuzura.Common.Api
     ( BootstrapSection(..)
@@ -304,15 +305,15 @@ bootstrapAuthenticatedWorkspace env = do
         unless (st.device.routing.initialRoutePending
                 || ws.account.workspaceLoad.bootAuthScrubPending
                 || ws.account.workspaceLoad.workspaceBootstrapped) $ do
-            let mTargetDoc :: Maybe DocumentId
+            let mTargetDoc :: Maybe (DocumentId, Bool)
                 mTargetDoc = resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
                 ( d { pwaRestoreDocId = Nothing }
                 , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
             case mTargetDoc of
-                Just targetId -> loadDocumentFirstWorkspace env targetId
-                Nothing       -> loadAuthenticatedWorkspace env
+                Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
+                Nothing                             -> loadAuthenticatedWorkspace env
 
 -- | オフラインキャッシュ認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
 bootstrapOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
@@ -322,29 +323,34 @@ bootstrapOfflineWorkspace env = do
         unless (st.device.routing.initialRoutePending
                 || ws.account.workspaceLoad.bootAuthScrubPending
                 || ws.account.workspaceLoad.workspaceBootstrapped) $ do
-            let mTargetDoc :: Maybe DocumentId
+            let mTargetDoc :: Maybe (DocumentId, Bool)
                 mTargetDoc = resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
                 ( d { pwaRestoreDocId = Nothing }
                 , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
             case mTargetDoc of
-                Just targetId -> loadDocumentFirstWorkspace env targetId
-                Nothing       -> loadOfflineWorkspace env
+                Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
+                Nothing                             -> loadOfflineWorkspace env
 
-resolveBootDocumentTarget :: ClientState -> Maybe DocumentId
+resolveBootDocumentTarget :: ClientState -> Maybe (DocumentId, Bool)
 resolveBootDocumentTarget st = case st.device.routing.pendingDeepLinkDocId of
-    Just explicitDocId -> Just explicitDocId
+    Just explicitDocId -> Just (explicitDocId, False)
     Nothing
         | st.device.pwaStandaloneMode && not st.device.routing.suppressInitialDraftAutoOpen ->
-            st.device.pwaRestoreDocId
+            case st.device.pwaRestoreDocId of
+                Just docId -> Just (docId, True)
+                Nothing    -> Nothing
         | otherwise -> Nothing
 
 -- | 個別文書 URL (@/documents/<docId>@) 向けの文書ファースト起動パス (M73 Phase 1)。
 -- 一覧系 API (@documents@ / @tags@ / @folders@ / @templates@ / @preferences@ / @cursors@ / @storage-usage@) および
 -- IndexedDB 全件走査を一切発行せず、対象文書 1 件の単一キーポイント読込と (オンライン時) @GET /api/documents/<docId>@ のみを最優先並列発火する。
 loadDocumentFirstWorkspace :: ClientEnv -> DocumentId -> Effect () () ClientState ClientAction
-loadDocumentFirstWorkspace env docId = do
+loadDocumentFirstWorkspace env = loadDocumentFirstWorkspaceWithOrigin env False
+
+loadDocumentFirstWorkspaceWithOrigin :: ClientEnv -> Bool -> DocumentId -> Effect () () ClientState ClientAction
+loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore docId = do
     st <- get
     for_ (workspaceWithMode st) $ \ (mode, ws) -> do
         let uid :: UserId
@@ -361,11 +367,18 @@ loadDocumentFirstWorkspace env docId = do
                 isJust (authModeSession mode)
                     && st.device.networkStatus == NetworkOnline
                     && not (isLocalDocumentId docId)
+
+            initialHistoryMode :: HistoryMode
+            initialHistoryMode
+                | fromPwaHomeRestore && st.device.pwaStandaloneMode =
+                    HistoryReplaceWithPwaBackBase (formatAppRoute env.router.appBasePath RouteHome)
+                | otherwise =
+                    HistoryReplace
         modifyWorkspaceWithDeviceM $ \ d w ->
             ( d
                 { routing = d.routing
                     { pendingDeepLinkDocId = Nothing
-                    , openingHistoryMode   = Just HistoryReplace
+                    , openingHistoryMode   = Just initialHistoryMode
                     , openingFromDeepLink  = True
                     }
                 , lastError = Nothing
@@ -1562,7 +1575,17 @@ executeNavigation env nav = case nav of
             _ -> pure ()
     NavLogout ->
         executeLogout env
-    NavPopStateRoute targetRoute -> do
+    NavPopStateRoute targetRoute ->
+        executeRouteTransitionWithMode HistoryReplace targetRoute
+    NavPopStateInvalidShared rawPath ->
+        executeInvalidSharedTransitionWithMode HistoryReplace rawPath
+    NavLaunchQueueRoute targetRoute ->
+        executeRouteTransitionWithMode HistoryPush targetRoute
+    NavLaunchQueueInvalidShared rawPath ->
+        executeInvalidSharedTransitionWithMode HistoryPush rawPath
+  where
+    executeRouteTransitionWithMode :: HistoryMode -> AppRoute -> Effect () () ClientState ClientAction
+    executeRouteTransitionWithMode histMode targetRoute = do
         modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
         case targetRoute of
             RouteHome -> do
@@ -1591,21 +1614,23 @@ executeNavigation env nav = case nav of
                         )
                         (clearSelectedDocumentState s)
                 resetEditorForDocumentLeave env
-                syncBrowserUrl env HistoryReplace RouteHome
+                syncBrowserUrl env histMode RouteHome
                 ensureSidebarWorkspaceLoaded env
             RouteDocument docId ->
-                openDocumentWithMode env (Just HistoryReplace) True docId
+                openDocumentWithMode env (Just histMode) True docId
             RouteShared tok -> do
                 flushSelectedCursorPosition env
                 resetEditorForDocumentLeave env
                 enterPublicShareRoute env tok
-                syncBrowserUrl env HistoryReplace (RouteShared tok)
-    NavPopStateInvalidShared rawPath -> do
+                syncBrowserUrl env histMode (RouteShared tok)
+
+    executeInvalidSharedTransitionWithMode :: HistoryMode -> Text -> Effect () () ClientState ClientAction
+    executeInvalidSharedTransitionWithMode histMode rawPath = do
         flushSelectedCursorPosition env
         resetEditorForDocumentLeave env
         enterInvalidPublicShareRoute env
-        io_ (env.router.updateBrowserPath HistoryReplace rawPath)
-  where
+        io_ (env.router.updateBrowserPath histMode rawPath)
+
     executeCreateDocument :: ClientEnv -> Maybe FolderPath -> Effect () () ClientState ClientAction
     executeCreateDocument clientEnv mTargetFolder = do
         st <- get

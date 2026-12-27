@@ -150,6 +150,7 @@ classifyEditorEvent evt = case evt of
     EvtMacroReplayFinished{}        -> docTimestampEffects { affectWritingStats = True }
     EvtBuiltinShortcut scId         -> classifyBuiltinShortcut scId
     EvtEscapePressed{}              -> noSideEffects
+    EvtCloseWatcherTriggered        -> noSideEffects
     EvtMergeShortcut{}              -> noSideEffects
 
 classifyBuiltinShortcut :: ShortcutId -> ActionEffects
@@ -206,6 +207,7 @@ classifyLifecycle act = case act of
     BootDeviceSnapshotLoaded{}                     -> workspaceMutationEffects
     InitialRouteLoaded{}                           -> workspaceMutationEffects { affectPreview = False }
     BrowserPopState{}                              -> workspaceMutationEffects { flushPendingBody = True, closeOverflowMenus = True }
+    LaunchQueueRouteReceived{}                     -> workspaceMutationEffects { flushPendingBody = True, closeOverflowMenus = True }
     ClientPreferencesLoaded{}                      -> workspaceMutationEffects
     GuestDisplaySettingsLoaded{}                   -> docTimestampEffects { affectWritingStats = True }
     ViewportNarrowChanged{}                        -> workspaceMutationEffects { mayChangeDocument = False }

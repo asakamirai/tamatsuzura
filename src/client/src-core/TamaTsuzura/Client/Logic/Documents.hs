@@ -1427,5 +1427,7 @@ applyEditorEvent evt state = case evt of
         state
     EvtEscapePressed{} ->
         state
+    EvtCloseWatcherTriggered ->
+        state
     EvtMergeShortcut{} ->
         state

@@ -1385,6 +1385,10 @@ data PendingNavigation
       -- ^ ブラウザの戻る／進む (@popstate@) によるルート遷移を確認後に続行する
     | NavPopStateInvalidShared !Text
       -- ^ ブラウザの戻る／進む (@popstate@) による不正な公開共有ルート遷移を確認後に続行する (M71 Phase 3)
+    | NavLaunchQueueRoute !AppRoute
+      -- ^ Web App Launch Handler (@window.launchQueue@) によるルート遷移を確認後に @HistoryPush@ で続行する (M85 P-PWA-01)
+    | NavLaunchQueueInvalidShared !Text
+      -- ^ Web App Launch Handler (@window.launchQueue@) による不正な公開共有ルート遷移を確認後に @HistoryPush@ で続行する (M85 P-PWA-01)
     deriving (Eq)
 
 -- | 保留中の 'PendingNavigation' に JS 側マルチファイルインポートセッションハンドルが含まれている場合に取り出す。

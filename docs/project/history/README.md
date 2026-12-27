@@ -1,6 +1,6 @@
 # 完了済みマイルストーン履歴一覧
 
-TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M83）の索引です。
+TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M85）の索引です。
 現在の進行状況と未着手マイルストーンは [../../PROJECT.md](../../PROJECT.md)、各マイルストーンの詳細定義は [../milestones.md](../milestones.md) を参照してください。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
@@ -90,3 +90,4 @@ TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M83
 | M82 | Android PWA アプリ切替 UX 改善の技術評価・採否決定および実装マイルストーン（M83〜M86）起票 | **完了** | [M82.md](./M82.md) |
 | M83 | Android PWA 起動即効高速化・SW Static Routing バイパス・Page Lifecycle／実機診断基盤（CPU 4x 228 KiB: 1,623→825 ms） | **完了** | [M83.md](./M83.md) |
 | M84 | Android PWA Wasm バイナリ＆メモリフットプリント抜本削減・LMK 耐性強化（Wasm 19.25→12.71 MiB / リニアメモリ -27〜-31% / `hidden`・`freeze` 解放） | **完了** | [M84.md](./M84.md) |
+| M85 | Android PWA 切替同期・状態連続性・モバイル操作性・`launch_handler`（離脱保護・クールダウン＆合算 64 KiB `keepalive`・Doze/SWR/304・選択/スクロール/検索/折りたたみ/一覧復元・`CloseWatcher`＋遅延履歴深さ 2・分割画面計測・`focus-existing`） | **完了** | [M85.md](./M85.md) |

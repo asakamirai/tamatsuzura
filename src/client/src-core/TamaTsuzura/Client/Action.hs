@@ -55,6 +55,7 @@ module TamaTsuzura.Client.Action
     , EscapeResolution(..)
     , resolveEscapeModalAction
     , resolveEscapeAction
+    , resolveCloseWatcherAction
     , resolveMergeShortcutAction
     , buildUiKeyContext
     ) where
@@ -1024,6 +1025,15 @@ activeMenuFocusTarget st = case st.session of
         Just FocusHeaderOverflowTrigger
     _ -> Nothing
 
+-- | 画面上に現在可視の共通文書インスペクタドロワーが開いているかを判定する (M85 P-STATE-06)。
+isInspectorDrawerVisible :: ClientState -> Bool
+isInspectorDrawerVisible st =
+    withWorkspaceOr
+        False
+        (\ ws -> isJust ws.editor.activeEditor && isJust ws.ui.inspectorTab && not ws.tools.revisionHistory.isOpen)
+        st
+        && isEditorPaneVisible st
+
 -- | 画面上に現在可視の検索パネルが開いているかを判定する。
 isSearchPanelVisible :: ClientState -> Bool
 isSearchPanelVisible st =
@@ -1058,6 +1068,28 @@ resolveEscapeAction toastFocused inSearchContext plainEscape st
     | hasVisibleNoticeToast st =
         Just (EscapeDispatch (DisplayAct DismissNotice))
     | plainEscape, withWorkspaceOr False (.ui.zenModeActive) st =
+        Just (EscapeDispatch (DisplayAct ExitZenMode))
+    | otherwise =
+        Nothing
+
+-- | Android「戻る」ジェスチャ等の @CloseWatcher@ クローズ要求に対する UI 階層優先順位状態機械 (M85 P-STATE-06)。
+-- 自動消去通知トーストでは「戻る」を横取りせず、以下の優先順で UI レイヤを 1 段ずつ閉じる:
+--   1. 最前面の確認ダイアログ／モーダル（ビジー抑止中は 'Nothing' を返し背後のレイヤへフォールスルーしない）
+--   2. 執筆統計ポップオーバー／オーバーフロー／文書行メニュー
+--   3. 可視のエディタ／プレビュー内検索パネル（ソフトキーボード再起動を防ぐためエディタ自動フォーカスは行わない）
+--   4. 可視の共通文書インスペクタドロワー ('CloseInspector')
+--   5. 集中（Zen）モード解除 ('ExitZenMode')
+resolveCloseWatcherAction :: ClientState -> Maybe EscapeResolution
+resolveCloseWatcherAction st
+    | hasAnyConfirmOrModalOpen st =
+        fmap EscapeDispatch (resolveEscapeModalAction st)
+    | Just target <- activeMenuFocusTarget st =
+        Just (EscapeCloseMenu target)
+    | isSearchPanelVisible st =
+        Just (EscapeCloseSearch False)
+    | isInspectorDrawerVisible st =
+        Just (EscapeDispatch (DisplayAct CloseInspector))
+    | withWorkspaceOr False (.ui.zenModeActive) st =
         Just (EscapeDispatch (DisplayAct ExitZenMode))
     | otherwise =
         Nothing
@@ -1107,15 +1139,25 @@ buildUiKeyContext :: ClientState -> UiKeyContext
 buildUiKeyContext st =
     let hasConfirm :: Bool
         hasConfirm = withWorkspaceOr False (isJust . (.ui.activeConfirm)) st
+
+        hasBase :: Bool
+        hasBase = case st.session of
+            SessionWorkspace _ ws         -> isJust ws.ui.activeModal
+            SessionUnauthenticated _ mT _ -> isJust mT
+            SessionPublicShare _ _ mT     -> isJust mT
+            SessionBooting                -> False
     in  UiKeyContext
             { isAuthenticated       = isWorkspaceSession st
-            , hasActiveModal        = hasAnyConfirmOrModalOpen st
+            , hasActiveModal        = hasConfirm || hasBase
+            , hasBaseModal          = hasBase
+            , hasConfirmDialog      = hasConfirm
             , hasShortcutsModal     = not hasConfirm && isSettingsTabOpen SettingsTabShortcuts st
             , hasCommandPalette     = not hasConfirm && isCommandPaletteOpen st
             , hasMergeModal         = isJust (resolveMergeShortcutAction MergeShortcutNext st)
             , hasVisibleEditorShell = withWorkspaceOr False (isJust . (.editor.activeEditor)) st && isEditorPaneVisible st
             , isPreviewOnlyMode     = withWorkspaceOr False (\ ws -> isJust ws.editor.activeEditor && ws.editor.editorViewMode == ModePreview) st && isEditorPaneVisible st
             , hasSidePanelOpen      = withWorkspaceOr False (.tools.revisionHistory.isOpen) st
+            , hasInspectorOpen      = isInspectorDrawerVisible st
             , hasSearchPanel        = isSearchPanelVisible st
             , hasActiveMenu         = isJust (activeMenuFocusTarget st)
             , hasDismissibleModal   = isJust (resolveEscapeModalAction st)

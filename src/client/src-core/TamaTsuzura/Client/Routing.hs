@@ -17,6 +17,7 @@ module TamaTsuzura.Client.Routing
     , noopBrowserRouter
     , browserRouter
     , popStateSub
+    , launchQueueSub
     ) where
 
 import           Data.Maybe                  (fromMaybe)
@@ -59,6 +60,8 @@ data HistoryMode
       -- ^ 通常の画面遷移としてブラウザ履歴を 1 件追加する (@history.pushState@)
     | HistoryReplace
       -- ^ 現在の履歴エントリを置換する (@history.replaceState@: ID 昇格・起動時自動復元・不正 URL 復帰等)
+    | HistoryReplaceWithPwaBackBase !Text
+      -- ^ PWA スタンドアロン @/@ 復元時限定: 現在の履歴エントリを置換しつつ、初回ユーザー操作後に指定ホームパスを基底とする履歴深さ 2 を遅延補完する (M85 P-STATE-06)
     deriving (Eq)
 
 -- | 同一オリジンの 'AppBasePath' と論理ルート 'AppRoute' から、
@@ -166,14 +169,19 @@ browserRouter base = BrowserRouter
     { appBasePath       = base
     , readPathname      = Ffi.readLocationPathname
     , updateBrowserPath = \ mode targetPath -> case mode of
-        HistoryPush    -> Ffi.pushBrowserPath targetPath
-        HistoryReplace -> Ffi.replaceBrowserPath targetPath
+        HistoryPush                           -> Ffi.pushBrowserPath targetPath
+        HistoryReplace                        -> Ffi.replaceBrowserPath targetPath
+        HistoryReplaceWithPwaBackBase homeUrl -> Ffi.replaceAndArmPwaBackPath homeUrl targetPath
     }
 
 #ifdef WASM
 foreign import javascript unsafe
     "(() => { if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') { window.addEventListener('popstate', () => { if (window.location && typeof window.location.pathname === 'string') { $1(window.location.pathname); } }); } })()"
     jsSubscribePopState :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.subscribeLaunchQueue === 'function') { pwaNav.subscribeLaunchQueue($1); } })()"
+    jsSubscribeLaunchQueue :: JSVal -> IO ()
 #endif
 
 -- | ブラウザの @popstate@ イベント (戻る／進む操作) を購読し、遷移後の @window.location.pathname@ を
@@ -190,6 +198,22 @@ popStateSub toAction sink _getModel = do
     jsSubscribePopState cb
 #else
 popStateSub _toAction _sink _getModel = pure ()
+#endif
+
+-- | Web App Launch Handler (@window.launchQueue.setConsumer@) により既存 PWA クライアントへ配信された
+-- 同一オリジン遷移先パスを購読するサブスクリプション (M85 P-PWA-01)。
+-- 非 Wasm (ネイティブテスト) 環境では何も登録せず、単体テストから直接アクションを投入して検証する。
+launchQueueSub :: (Text -> action) -> Sub model action
+#ifdef WASM
+launchQueueSub toAction sink _getModel = do
+    cb <- asyncCallback1 $ \ rawVal -> do
+        mPath <- fromJSVal rawVal :: IO (Maybe Text)
+        case mPath of
+            Just pathname -> sink (toAction pathname)
+            Nothing       -> pure ()
+    jsSubscribeLaunchQueue cb
+#else
+launchQueueSub _toAction _sink _getModel = pure ()
 #endif
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。

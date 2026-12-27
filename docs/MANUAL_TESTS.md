@@ -3307,6 +3307,28 @@
 
 **再実施が必要になる変更**: `src/client/web/{browser-bridge,editor-entry}.js`、`src/client/web/bridge/{constants,db,idb-repo,layout-scroll,mobile-viewport,offline-store,session-ui-state,ui-bridge}.js`、`src/client/web/editor/{commands,extensions,scroll-cursor}.js`、`src/client/web/styles/components/editor.css`、`src/client/src-core/TamaTsuzura/Client/{Action/CoreActions,App,EditorBridge,I18n/Editor,OfflineSync,State}.hs`、`src/client/src-core/TamaTsuzura/Client/OfflineSync/{BrowserEnv,PrefsStorage,Settings,Store}.hs`、`src/client/src-core/TamaTsuzura/Client/State/{Helpers,SessionReset,SubStates,UiHelpers}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Core,Documents,Editor,Nav,OfflineSync,PrefsSync,Swr}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/Core/{AuthGuard,Monad,WorkspaceSync}.hs` の変更時。
 
+### MT-117: Android PWA「戻る」ジェスチャ（`CloseWatcher`＋初回操作後履歴深さ 2）・分割画面ビューポート整合・`launch_handler` 再利用（M85 Phase 3: `P-STATE-06`, `P-STATE-07`, `P-PWA-01`）
+
+**対象環境**: Android 実機（Chrome 126+・ホーム画面にインストール済みの TamaTsuzura PWA スタンドアロンモード）および iOS Safari 16.4+（無回帰確認）。
+
+**確認手順**:
+1. **`CloseWatcher` による UI 階層クローズと PWA `/` 復元後の「戻る」→ 一覧遷移（`P-STATE-06`・Android 実機検証ゲート）**:
+   - Android PWA で文書を開いた状態で、**インスペクタ**（「アウトライン」等）→ **検索パネル** → **設定モーダル** の順に重ねて開く。
+   - Android の画面端スワイプ「戻る」ジェスチャを 1 回ずつ実行し、**設定モーダル閉鎖 → 検索パネル閉鎖（ソフトキーボードが勝手に再ポップアップしないこと）→ インスペクタ閉鎖** の順に 1 段ずつ閉じ、PWA が即終了しないことを確認する。また、通常の **閉じる (`×`)** ボタンでモーダルを閉じた後に端スワイプ「戻る」を行っても二重閉鎖が起きないこと、および自動消去トースト（「保存しました」）表示中に端スワイプ「戻る」を行った場合はトーストに横取りされず画面遷移が働くことを確認する。
+   - 文書を開いたまま PWA を一度タスク終了（または `chrome://discards` で破棄）し、ホーム画面アイコンから再起動して前回文書がダイレクト復元された直後に、画面を 1 回タップ（例: 本文タップまたは **続きを入力** チップタップで transient user activation を発生）してから Android の端スワイプ「戻る」を実行し、**PWA が終了せず文書一覧画面（`/`）へ戻る**ことを確認する（未保存変更がある場合は未保存確認ダイアログが開き、そのダイアログも「戻る」でキャンセル閉鎖できること）。
+   - 対照確認として、通常ブラウザタブで `/` や `/documents/<docId>` を開いた場合には余分な履歴エントリが挿入されないことを確認する。
+2. **Android 分割画面（マルチウィンドウ）移行・復帰時のビューポート／キーボード計測と極小縦幅レイアウト（`P-STATE-07`）**:
+   - Android PWA で文書本文（CodeMirror）にフォーカスしてソフトキーボードを開いた状態から、Android の分割画面（マルチウィンドウ）モードへ移行して他アプリ（ブラウザ・辞書等）と上下 2 分割で並べる。
+   - 確認項目:
+     - 他アプリ側を操作中や分割バー調整後、ソフトキーボードが閉じている状態で `<html>` に `data-keyboard-open="true"` が誤残留せず、ツールバー／ヘッダが正常表示されること。
+     - 分割画面のまま TamaTsuzura 側の本文をタップしてソフトキーボードを展開した際（縦幅 `< 360px` の極小領域）、`data-keyboard-open="true"` が正しく付与されて 1 行アクセサリバーへ集約され、CodeMirror 編集領域が `0px` に潰れたり画面外へ押し出されたりせずカーソル行を入力・スクロールできること。
+     - 横画面アプリやバックグラウンドから復帰した直後に `--tt-viewport-height` が即座に再同期されること。また iOS Safari で本文フォーカス時のソフトキーボード展開・下部ドック追従（`data-vv-offset`）が従来通り崩れないこと。
+3. **`launch_handler`（`focus-existing`）による生存中 PWA クライアント再利用と未保存変更保護（`P-PWA-01`）**:
+   - Android PWA で文書 A を開き、未保存のテキストを入力した状態でホーム画面へ戻り（プロセス生存中）、**ホーム画面の TamaTsuzura アイコン**をタップして復帰する。フルリロードや一覧画面へのリセット・不要な未保存確認ダイアログが発生せず、文書 A の編集画面がそのまま前面復帰することを確認する。
+   - 同じく文書 A に未保存変更がある状態で、外部アプリ（メモ・ブラウザ等）から同一オリジンの別文書 URL（`<origin><base>/documents/<docB>`）を開いて PWA へ遷移させた際、フルリロードせず既存の未保存確認ダイアログが表示され、「キャンセル」で文書 A を維持、「変更を破棄」で文書 B へ SPA 遷移することを確認する。
+
+**再実施が必要になる変更**: `src/client/web/manifest.webmanifest`、`src/client/web/{browser-bridge,shortcut-keymap}.js`、`src/client/web/bridge/{mobile-viewport,pwa-navigation}.js`、`src/client/web/editor/commands.js`、`src/client/web/styles/layout.css`、`src/client/web/styles/components/editor.css`、`src/client/src-core/TamaTsuzura/Client/{Action,Action/Classify,Action/CoreActions,App,EditorBridge,Ffi,Logic/Documents,Routing,State}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Documents,Editor,Nav,Swr}.hs` の変更時。
+
 ---
 
 ## 実施記録

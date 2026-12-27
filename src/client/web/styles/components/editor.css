@@ -1574,6 +1574,26 @@
       padding: 0.48rem 0.55rem;
     }
   }
+
+  /* Android split-screen / multi-window + soft keyboard ultra-short viewport (< 360px, M85 P-STATE-07) */
+  @media (max-height: 359px) {
+    .tt-cm-pane,
+    .tt-cm-host,
+    .tt-cm-inner {
+      min-height: 96px;
+    }
+
+    .tt-statusbar {
+      padding: 0.22rem 0.55rem;
+      font-size: 0.74rem;
+    }
+
+    .tt-resume-typing-chip {
+      min-height: 34px;
+      padding: 0.28rem 0.75rem;
+      bottom: calc(0.45rem + env(safe-area-inset-bottom, 0px));
+    }
+  }
 }
 
 @layer utilities {

@@ -546,6 +546,7 @@ module TamaTsuzura.Client.App
     , EscapeResolution(..)
     , resolveEscapeModalAction
     , resolveEscapeAction
+    , resolveCloseWatcherAction
     , resolveMergeShortcutAction
     , buildUiKeyContext
       -- * Miso MVU 更新ロジック
@@ -612,6 +613,7 @@ import           TamaTsuzura.Client.OfflineSync
     )
 import           TamaTsuzura.Client.Routing
     ( BrowserRouter(..)
+    , launchQueueSub
     , popStateSub
     )
 import           TamaTsuzura.Common.Api
@@ -678,6 +680,7 @@ import           TamaTsuzura.Client.Action
     , EscapeResolution(..)
     , resolveEscapeModalAction
     , resolveEscapeAction
+    , resolveCloseWatcherAction
     , resolveMergeShortcutAction
     , buildUiKeyContext
     )
@@ -1219,6 +1222,10 @@ updateClient rawEnv action = do
             case resolveEscapeAction toastFocused inSearchContext plainEscape st0 of
                 Just (EscapeDispatch delegated) -> updateClient rawEnv delegated
                 _                               -> runUpdateClient rawEnv st0 action
+        EditorAct (EditorEventReceived EvtCloseWatcherTriggered) ->
+            case resolveCloseWatcherAction st0 of
+                Just (EscapeDispatch delegated) -> updateClient rawEnv delegated
+                _                               -> runUpdateClient rawEnv st0 action
         EditorAct (EditorEventReceived (EvtMergeShortcut key)) ->
             for_ (resolveMergeShortcutAction key st0) (updateClient rawEnv)
         _ ->
@@ -1691,6 +1698,8 @@ handleLifecycleAction env action = case action of
         UpdateAuth.handleInitialRouteLoaded env a1
     BrowserPopState a1 ->
         UpdateAuth.handleBrowserPopState env a1
+    LaunchQueueRouteReceived a1 ->
+        UpdateAuth.handleLaunchQueueRouteReceived env a1
     ClientPreferencesLoaded a1 a2 ->
         UpdateDisplay.handleClientPreferencesLoaded env a1 a2
     GuestDisplaySettingsLoaded a1 ->
@@ -1892,6 +1901,7 @@ mkClientComponent env renderView =
             , viewportCompactSub (LifecycleAct . ViewportCompactChanged)
             , coarsePointerSub (LifecycleAct . CoarsePointerChanged)
             , popStateSub (LifecycleAct . BrowserPopState)
+            , launchQueueSub (LifecycleAct . LaunchQueueRouteReceived)
             , Ffi.noticeEventsSub (DisplayAct . NoticeAutoDismissExpired . mkReqSeq)
             , fileDropSub (BackupZipAct . FileDropped)
             ]

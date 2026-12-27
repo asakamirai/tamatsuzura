@@ -1442,6 +1442,10 @@ data UiKeyContext = UiKeyContext
       -- ^ 認証済みワークスペース画面 (@SessionWorkspace@) がアクティブか
     , hasActiveModal        :: !Bool
       -- ^ 任意のモーダルまたは確認ダイアログが表示中か
+    , hasBaseModal          :: !Bool
+      -- ^ 確認ダイアログを除いた基底モーダル ('ActiveModal' / 未認証・共有設定モーダル) が表示中か (M85 P-STATE-06)
+    , hasConfirmDialog      :: !Bool
+      -- ^ 最前面の確認ダイアログ ('ConfirmDialog') が表示中か (モーダル上の二段重ね @CloseWatcher@ 識別用、M85 P-STATE-06)
     , hasShortcutsModal     :: !Bool
       -- ^ 統合設定モーダルのショートカットタブが表示中か（確認ダイアログ未表示時）
     , hasCommandPalette     :: !Bool
@@ -1454,6 +1458,8 @@ data UiKeyContext = UiKeyContext
       -- ^ 文書選択済みかつプレビュー専用モード (@ModePreview@) が画面上に可視表示されているか
     , hasSidePanelOpen      :: !Bool
       -- ^ リビジョン履歴サイドパネルが開いているか
+    , hasInspectorOpen      :: !Bool
+      -- ^ 共通文書インスペクタドロワーが画面上に開いているか (M85 P-STATE-06)
     , hasSearchPanel        :: !Bool
       -- ^ エディタ／プレビュー内検索パネルが開いているか
     , hasActiveMenu         :: !Bool
@@ -1471,12 +1477,15 @@ defaultUiKeyContext :: UiKeyContext
 defaultUiKeyContext = UiKeyContext
     { isAuthenticated       = False
     , hasActiveModal        = False
+    , hasBaseModal          = False
+    , hasConfirmDialog      = False
     , hasShortcutsModal     = False
     , hasCommandPalette     = False
     , hasMergeModal         = False
     , hasVisibleEditorShell = False
     , isPreviewOnlyMode     = False
     , hasSidePanelOpen      = False
+    , hasInspectorOpen      = False
     , hasSearchPanel        = False
     , hasActiveMenu         = False
     , hasDismissibleModal   = False
@@ -1895,12 +1904,15 @@ instance ToJSON EditorCommand where
         [ "type"                  Aeson..= ("syncKeyContext" :: Text)
         , "isAuthenticated"       Aeson..= ctx.isAuthenticated
         , "hasActiveModal"        Aeson..= ctx.hasActiveModal
+        , "hasBaseModal"          Aeson..= ctx.hasBaseModal
+        , "hasConfirmDialog"      Aeson..= ctx.hasConfirmDialog
         , "hasShortcutsModal"     Aeson..= ctx.hasShortcutsModal
         , "hasCommandPalette"     Aeson..= ctx.hasCommandPalette
         , "hasMergeModal"         Aeson..= ctx.hasMergeModal
         , "hasVisibleEditorShell" Aeson..= ctx.hasVisibleEditorShell
         , "isPreviewOnlyMode"     Aeson..= ctx.isPreviewOnlyMode
         , "hasSidePanelOpen"      Aeson..= ctx.hasSidePanelOpen
+        , "hasInspectorOpen"      Aeson..= ctx.hasInspectorOpen
         , "hasSearchPanel"        Aeson..= ctx.hasSearchPanel
         , "hasActiveMenu"         Aeson..= ctx.hasActiveMenu
         , "hasDismissibleModal"   Aeson..= ctx.hasDismissibleModal
@@ -1976,6 +1988,8 @@ data EditorEvent
       -- ^ マクロ再生の完了または安全停止通知
     | EvtEscapePressed !Bool !Bool !Bool
       -- ^ 正規化 Escape キー押下通知 (トースト内フォーカス中か, 検索パネル／エディタ／プレビュー検索文脈内か, 修飾キーなしの単独 Escape か, M79 RF-WEB-03)
+    | EvtCloseWatcherTriggered
+      -- ^ Android「戻る」ジェスチャ等の @CloseWatcher@ クローズ要求通知 (M85 P-STATE-06)
     | EvtMergeShortcut !MergeShortcutKey
       -- ^ 3-way 競合マージモーダル内の正規化ショートカット押下通知 (M79 RF-WEB-03)
     deriving (Eq)
@@ -2107,6 +2121,8 @@ instance FromJSON EditorEvent where
                     <$> obj Aeson..:? "toastFocused"    Aeson..!= False
                     <*> obj Aeson..:? "inSearchContext" Aeson..!= False
                     <*> obj Aeson..:? "plainEscape"     Aeson..!= True
+            "closeWatcher" ->
+                pure EvtCloseWatcherTriggered
             "mergeShortcut" -> do
                 rawKey <- obj Aeson..: "shortcut" :: Parser Text
                 case mergeShortcutKeyFromText rawKey of

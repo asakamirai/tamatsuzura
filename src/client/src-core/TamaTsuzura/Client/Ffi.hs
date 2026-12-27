@@ -28,6 +28,7 @@ module TamaTsuzura.Client.Ffi
     , readLocationOrigin
     , pushBrowserPath
     , replaceBrowserPath
+    , replaceAndArmPwaBackPath
     , setDocumentTitle
     , delayMs
     , scrollElementIntoViewById
@@ -320,12 +321,16 @@ foreign import javascript unsafe
     jsReadLocationOrigin :: IO JSVal
 
 foreign import javascript unsafe
-    "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.pushState(null, '', $1); } } catch (_err) {} })()"
+    "(() => { try { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.onHistoryUpdate === 'function') { pwaNav.onHistoryUpdate('push', $1); } if (typeof window !== 'undefined' && window.history && typeof window.history.pushState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.pushState(null, '', $1); } } catch (_err) {} })()"
     jsPushBrowserPath :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
+    "(() => { try { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.onHistoryUpdate === 'function') { pwaNav.onHistoryUpdate('replace', $1); } if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
     jsReplaceBrowserPath :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { try { if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location && window.location.pathname !== $2) { window.history.replaceState(null, '', $2); } const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.armDeferredBackToList === 'function') { pwaNav.armDeferredBackToList($1, $2); } } catch (_err) {} })()"
+    jsReplaceAndArmPwaBackPath :: JSVal -> JSVal -> IO ()
 
 foreign import javascript unsafe
     "(() => { try { if (typeof document !== 'undefined' && document.title !== $1) { document.title = $1; } } catch (_err) {} })()"
@@ -522,6 +527,20 @@ replaceBrowserPath targetPath = do
     jsReplaceBrowserPath pathVal
 #else
 replaceBrowserPath _targetPath = pure ()
+#endif
+
+-- | PWA スタンドアロンモードのルート (@/@) からの最終閲覧文書自動復元時に、
+-- 現在パスを @targetPath@ へ @history.replaceState@ で置換したうえで、
+-- 初回のユーザー操作 (transient user activation) 発生時に @homePath@ + @targetPath@ の
+-- 履歴深さ 2 を遅延補完するよう予約する (M85 P-STATE-06)。
+replaceAndArmPwaBackPath :: Text -> Text -> IO ()
+#ifdef WASM
+replaceAndArmPwaBackPath homePath targetPath = do
+    homeVal   <- toJSVal homePath
+    targetVal <- toJSVal targetPath
+    jsReplaceAndArmPwaBackPath homeVal targetVal
+#else
+replaceAndArmPwaBackPath _homePath _targetPath = pure ()
 #endif
 
 -- | ブラウザのタブタイトル (@document.title@) を更新する。

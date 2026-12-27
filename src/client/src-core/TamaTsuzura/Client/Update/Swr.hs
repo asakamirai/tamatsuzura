@@ -66,6 +66,7 @@ import           TamaTsuzura.Client.Routing
     , BrowserRouter(..)
     , HistoryMode(..)
     , RouteParseResult(..)
+    , formatAppRoute
     , parseAppRoute
     )
 import           TamaTsuzura.Common.Auth
@@ -324,6 +325,12 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                         (Nothing, Just p)  -> Just (documentFromPendingSave p)
                         (Nothing, Nothing) -> Nothing
                 for_ mEffectiveDoc $ \ effectiveDoc -> do
+                    let bootHistoryMode :: HistoryMode
+                        bootHistoryMode
+                            | payload.fromPwaRestore && stNow.device.pwaStandaloneMode && isNothing stNow.device.routing.pendingDeepLinkDocId =
+                                HistoryReplaceWithPwaBackBase (formatAppRoute env.router.appBasePath RouteHome)
+                            | otherwise =
+                                HistoryReplace
                     modify $ \ s ->
                         let baseWs :: WorkspaceState
                             baseWs = freshWorkspaceState
@@ -339,7 +346,7 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                                     { connectionStatus = ConnChecking
                                     , routing          = s.device.routing
                                         { pendingDeepLinkDocId = Nothing
-                                        , openingHistoryMode   = Just HistoryReplace
+                                        , openingHistoryMode   = Just bootHistoryMode
                                         , openingFromDeepLink  = True
                                         }
                                     , pwaRestoreDocId  =
@@ -424,7 +431,7 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
                     unless boot.deferredMeta $ do
                         io (pure (PrefsSyncAct (CachedTemplatesLoaded seqNo uid (Right boot.cachedTemplates))))
                         io (pure (PrefsSyncAct (RecentDocIdsLoaded seqNo uid (Right boot.recentDocIds))))
-                    syncBrowserUrl env HistoryReplace (RouteDocument effectiveDoc.id)
+                    syncBrowserUrl env bootHistoryMode (RouteDocument effectiveDoc.id)
                     syncEditorForOpen env False
 
 -- | SWR 先行表示中に @GET /api/auth/me@ が同一ユーザーで成功した際の非破壊昇格。

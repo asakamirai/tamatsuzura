@@ -968,4 +968,37 @@
       padding-right: 0.32rem;
     }
   }
+
+  /* Android split-screen / multi-window + soft keyboard ultra-short height (< 360px, M85 P-STATE-07) */
+  @media (max-height: 359px) {
+    .tt-workspace,
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-workspace {
+      flex: 1 0 96px;
+      min-height: 96px;
+    }
+
+    .tt-cm-pane,
+    .tt-preview-pane,
+    .tt-cm-host,
+    .tt-cm-inner,
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-cm-pane,
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-preview-pane,
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-cm-host,
+    :root[data-keyboard-open="true"] .tt-pane-editor .tt-cm-inner {
+      min-height: 96px;
+    }
+
+    .tt-workspace-split {
+      flex: 1 0 144px;
+      min-height: 144px;
+    }
+
+    .tt-workspace-split .tt-cm-pane,
+    .tt-workspace-split .tt-preview-pane,
+    .tt-workspace-split .tt-cm-host,
+    .tt-workspace-split .tt-cm-inner {
+      flex: 1 0 72px;
+      min-height: 72px;
+    }
+  }
 }

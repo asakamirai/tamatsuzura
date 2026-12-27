@@ -163,11 +163,20 @@ import {
 import {
   computeModalIdentityKey,
   computeModalTabTarget,
+  computeViewportKeyboardMetrics,
   initMobileViewportAndFocusBridge,
   isTextEntryElement,
   selectInitialModalFocusTarget,
   shouldSuppressTouchModalTextFocus,
 } from "./bridge/mobile-viewport.js";
+import {
+  CLOSE_WATCHER_TIERS,
+  computeActiveCloseTiers,
+  createCloseWatcherController,
+  createLaunchQueueBridge,
+  createPwaDeferredBackHistoryController,
+  resolveLaunchQueueTargetPathname,
+} from "./bridge/pwa-navigation.js";
 import {
   ensureTamatsuzuraNamespace,
   getBridge,
@@ -247,6 +256,30 @@ setBridge("pwa", {
   promoteLastOpenedDoc: (appBase, ownerId, oldDocId, newDocId) =>
     promotePwaLastOpenedDoc(appBase, ownerId, oldDocId, newDocId),
 });
+{
+  const closeWatcherCtrl = createCloseWatcherController({
+    onCloseTriggered: () => {
+      const editor = getBridge("editor");
+      if (editor && typeof editor.emit === "function") {
+        editor.emit({ type: "closeWatcher" });
+      }
+    },
+  });
+  const deferredBackCtrl = createPwaDeferredBackHistoryController();
+  const launchQueueBridge = createLaunchQueueBridge({
+    resolveAppBasePath: () =>
+      getConfigValue("appBase", "__TAMATSUZURA_APP_BASE__") ||
+      getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") ||
+      "",
+  });
+  setBridge("pwaNav", {
+    syncCloseWatcher: (ctx) => closeWatcherCtrl.syncContext(ctx),
+    armDeferredBackToList: (homePath, docPath) => deferredBackCtrl.arm(homePath, docPath),
+    disarmDeferredBackToList: () => deferredBackCtrl.disarm(),
+    onHistoryUpdate: (mode, targetPath) => deferredBackCtrl.onHistoryUpdate(mode, targetPath),
+    subscribeLaunchQueue: (listener) => launchQueueBridge.subscribe(listener),
+  });
+}
 setBridge("preview", {
   scrollToAnchor: (targetId) =>
     scrollPreviewToAnchorById(targetId, {
@@ -267,6 +300,7 @@ export {
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
   CACHED_TEMPLATES_STORE,
+  CLOSE_WATCHER_TIERS,
   COMPOSITE_DOC_STORES,
   CURSOR_POSITIONS_STORE,
   DB_NAME,
@@ -321,6 +355,7 @@ export {
   clearSessionUiState,
   clearSessionUiStateForOwner,
   compositeDocKey,
+  computeActiveCloseTiers,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
@@ -331,9 +366,13 @@ export {
   computeTreeKeyboardAction,
   computeVerticalPreviewSourceLine,
   computeVerticalWheelScrollDelta,
+  computeViewportKeyboardMetrics,
   createBootIdbPrefetchController,
   createBootPrefetchController,
+  createCloseWatcherController,
   createKeepaliveBudgetTracker,
+  createLaunchQueueBridge,
+  createPwaDeferredBackHistoryController,
   createScrollSyncGuard,
   deleteSessionDocUiForOwner,
   deleteSessionDocUiState,
@@ -420,6 +459,7 @@ export {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
+  resolveLaunchQueueTargetPathname,
   restoreSessionListScroll,
   saveDisplaySettingsSectionsToStorage,
   saveGuestDisplaySettingsToStorage,
