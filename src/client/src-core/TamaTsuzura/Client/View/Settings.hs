@@ -1868,18 +1868,19 @@ viewAboutTabContent msgs state =
                     [ H.summary_ [ HP.class_ "tt-version-details-summary" ]
                         [ text (ms vui.versionSectionRuntimeDiag) ]
                     , H.dl_ [ HP.class_ "tt-version-dl" ]
-                        [ renderField vui.versionFieldWasmStreaming    wasmStreamingLabel                                 False
-                        , renderField vui.versionFieldWasmCompile      (fmap formatDiagnosticsMs rtBoot.wasmInstantiateMs) False
-                        , renderField vui.versionFieldEditorBridgeLoad (fmap formatDiagnosticsMs rtBoot.editorBridgeLoadMs) False
-                        , renderField vui.versionFieldWasiInit         (fmap formatDiagnosticsMs rtBoot.wasiInitMs)        False
-                        , renderField vui.versionFieldBootIdbPrefetch  (fmap formatDiagnosticsMs rtBoot.bootIdbPrefetchMs) False
-                        , renderField vui.versionFieldHsStart          (fmap formatDiagnosticsMs rtBoot.hsStartAtMs)       False
-                        , renderField vui.versionFieldFirstEditorReady (fmap formatDiagnosticsMs rtBoot.firstEditorReadyMs) False
-                        , renderField vui.versionFieldWasmMemory       (fmap formatDiagnosticsBytes rtDiag.wasmLinearMemoryBytes) False
-                        , renderField vui.versionFieldJsHeap           jsHeapDisplay                             False
-                        , renderField vui.versionFieldPageDiscard      (Just discardDisplay)                     False
-                        , renderField vui.versionFieldPwaMode          (Just pwaModeDisplay)                     False
-                        , renderField vui.versionFieldStoragePersist   storagePersistedDisplay                   False
+                        [ renderField vui.versionFieldWasmStreaming     wasmStreamingLabel                                         False
+                        , renderField vui.versionFieldWasmCompile       (fmap formatDiagnosticsMs rtBoot.wasmInstantiateMs)        False
+                        , renderField vui.versionFieldEditorBridgeLoad  (fmap formatDiagnosticsMs rtBoot.editorBridgeLoadMs)       False
+                        , renderField vui.versionFieldWasiInit          (fmap formatDiagnosticsMs rtBoot.wasiInitMs)               False
+                        , renderField vui.versionFieldBootIdbPrefetch   (fmap formatDiagnosticsMs rtBoot.bootIdbPrefetchMs)        False
+                        , renderField vui.versionFieldInstantShellReady (fmap formatDiagnosticsMs rtBoot.instantShellReadyMs)      False
+                        , renderField vui.versionFieldHsStart           (fmap formatDiagnosticsMs rtBoot.hsStartAtMs)              False
+                        , renderField vui.versionFieldFirstEditorReady  (fmap formatDiagnosticsMs rtBoot.firstEditorReadyMs)       False
+                        , renderField vui.versionFieldWasmMemory        (fmap formatDiagnosticsBytes rtDiag.wasmLinearMemoryBytes) False
+                        , renderField vui.versionFieldJsHeap            jsHeapDisplay                                              False
+                        , renderField vui.versionFieldPageDiscard       (Just discardDisplay)                                      False
+                        , renderField vui.versionFieldPwaMode           (Just pwaModeDisplay)                                      False
+                        , renderField vui.versionFieldStoragePersist    storagePersistedDisplay                                    False
                         ]
                     , H.div_ [ HP.class_ "tt-version-diag-actions" ]
                         [ H.button_

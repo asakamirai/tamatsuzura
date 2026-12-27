@@ -84,10 +84,22 @@ import {
   rebuildAppCacheAndReloadObject,
   recordBootMark,
   recordFirstEditorReady,
+  recordInstantShellReady,
   resetRuntimeDiagnosticsForTest,
   setBootFlag,
   setWasmMemory,
 } from "./bridge/diagnostics.js";
+import {
+  INSTANT_SHELL_ELEMENT_ID,
+  MAX_INSTANT_FULL_BODY_CHARS,
+  computeInstantShellScrollTop,
+  createInstantResumeShellController,
+  isAuthProfileValidForInstantShell,
+  resolveInstantResumeSnapshot,
+  shouldAutoDismissForTerminalBodyScreen,
+  shouldSuppressInstantShellForQuery,
+  sliceInstantBodyWindow,
+} from "./bridge/instant-shell.js";
 import { wasPageDiscarded } from "./bridge/browser-env.js";
 import { TamaTsuzuraDraftStorageBridge } from "./bridge/draft-storage.js";
 import {
@@ -241,6 +253,7 @@ setBridge(
 );
 setBridge("toast", new TamaTsuzuraToastBridge());
 setBridge("diagnostics", new TamaTsuzuraDiagnosticsBridge());
+setBridge("instantShell", createInstantResumeShellController());
 setBridge("keepalive", {
   fetchWithFallback: (url, init, options) => fetchWithKeepaliveFallback(url, init, options),
   getInflightBytes: () => getInflightKeepaliveBytes(),
@@ -315,8 +328,10 @@ export {
   EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
+  INSTANT_SHELL_ELEMENT_ID,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_FOLDED_RANGES_COUNT,
+  MAX_INSTANT_FULL_BODY_CHARS,
   MAX_KEEPALIVE_INFLIGHT_BYTES,
   MAX_SESSION_DOC_UI_ENTRIES,
   MAX_SESSION_SEARCH_TEXT_LEN,
@@ -357,6 +372,7 @@ export {
   compositeDocKey,
   computeActiveCloseTiers,
   computeEditorLineForPreviewScrollTop,
+  computeInstantShellScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
   computeModalTabTarget,
@@ -370,6 +386,7 @@ export {
   createBootIdbPrefetchController,
   createBootPrefetchController,
   createCloseWatcherController,
+  createInstantResumeShellController,
   createKeepaliveBudgetTracker,
   createLaunchQueueBridge,
   createPwaDeferredBackHistoryController,
@@ -403,6 +420,7 @@ export {
   hasTextImportExtension,
   initDiscardTracking,
   invalidatePreviewBlockCache,
+  isAuthProfileValidForInstantShell,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
   isPwaStandaloneMode,
@@ -449,6 +467,7 @@ export {
   reconstructCachedDocument,
   recordBootMark,
   recordFirstEditorReady,
+  recordInstantShellReady,
   resetEffectiveDensityListenerForTest,
   resetKeepaliveBudgetForTest,
   resetLifecycleCoordinatorForTest,
@@ -459,6 +478,7 @@ export {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
+  resolveInstantResumeSnapshot,
   resolveLaunchQueueTargetPathname,
   restoreSessionListScroll,
   saveDisplaySettingsSectionsToStorage,
@@ -474,7 +494,10 @@ export {
   setBridge,
   setConfigValue,
   setWasmMemory,
+  shouldAutoDismissForTerminalBodyScreen,
+  shouldSuppressInstantShellForQuery,
   shouldSuppressTouchModalTextFocus,
+  sliceInstantBodyWindow,
   splitCachedDocumentRecord,
   startBootIdbPrefetch,
   startBootPrefetch,

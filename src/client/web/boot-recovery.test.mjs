@@ -12,6 +12,11 @@ import {
   getBootMessages,
   resolveEffectiveLocale,
 } from "./messages.js";
+import {
+  INSTANT_SHELL_ELEMENT_ID,
+  createInstantResumeShellController,
+  shouldSuppressInstantShellForQuery,
+} from "./bridge/instant-shell.js";
 
 const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
@@ -191,6 +196,7 @@ function loadIndexBootHelpers({
   clearCacheStub,
   isPwaStandaloneModeStub,
   readPwaLastDocStub,
+  instantShellImpl,
 } = {}) {
   const stripped = INDEX_JS_SOURCE.replace(/^import\s+[\s\S]*?;\s*$/gm, "")
     .replace(/const APP_BASE_URL = new URL\("\.\/", import\.meta\.url\);/, 'const APP_BASE_URL = new URL("https://example.com/");')
@@ -235,6 +241,7 @@ function loadIndexBootHelpers({
       clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
     startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     startBootIdbPrefetch: () => ({ started: false, skipReason: "test-stub" }),
+    shouldSuppressInstantShellForQuery,
     isPwaStandaloneMode: isPwaStandaloneModeStub || (() => false),
     readPwaLastOpenedDocRecordForIdbPrefetch: readPwaLastDocStub || (() => null),
     flushPendingDraftsBestEffort: async (storageBridge) => {
@@ -251,6 +258,7 @@ function loadIndexBootHelpers({
     ghcWasmJsffi: () => ({}),
     __tamatsuzura: {
       config: {},
+      instantShell: instantShellImpl || createInstantResumeShellController({ doc, win }),
       diagnostics: {
         initDiscardTracking: (base) => {
           discardInitBases.push(base);
@@ -1067,5 +1075,111 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
       readPwaLastDocStub: () => ({ ownerId: "u1", docId: "doc-42" }),
     });
     assert.equal(pwaSharedCtx.detectResumeBootContext({ doc: docPwaShared }), false);
+  });
+
+  it("M86 P-BOOT-05 Option A: boot() mounts instant read-only shell as soon as IDB preread settles while Wasm is still compiling, survives body clear without 1-frame flash, and dismisses on boot error", async () => {
+    const doc = createFakeDocument({ withBootStatus: true });
+    const ctx = loadIndexBootHelpers({ doc });
+    const instantShell = ctx.sandbox.__tamatsuzura.instantShell;
+
+    let releaseWasm;
+    const wasmGate = new Promise((resolve) => {
+      releaseWasm = resolve;
+    });
+    let resolveIdbSettled;
+    const idbSettledPromise = new Promise((resolve) => {
+      resolveIdbSettled = resolve;
+    });
+
+    const fixedSnapshot = {
+      authProfile: {
+        user: { id: "u-1", username: "alice", display_name: "Alice" },
+        cachedAt: new Date(Date.now() - 60000).toISOString(),
+        sessionExpiresAt: new Date(Date.now() + 3600000).toISOString(),
+      },
+      ownerId: "u-1",
+      docId: "doc-boot-1",
+      bootstrapData: {
+        cachedDocument: {
+          ownerId: "u-1",
+          docId: "doc-boot-1",
+          document: {
+            id: "doc-boot-1",
+            title: "Cached Old",
+            body: "Old body",
+            format: "markdown",
+            updated_at: "2026-12-25T00:00:00Z",
+          },
+        },
+        storedDraft: {
+          ownerId: "u-1",
+          docId: "doc-boot-1",
+          titleInput: "Instant Draft Title",
+          body: "Instant unsaved draft text",
+          format: "markdown",
+          baseUpdatedAt: "2026-12-25T00:00:00Z",
+          savedAt: "2026-12-25T00:01:00Z",
+        },
+      },
+    };
+
+    let shellStillMountedDuringHsStart = false;
+    const bootPromise = ctx.boot({
+      isResumeBoot: true,
+      startBootIdbPrefetchImpl: () => ({
+        started: true,
+        controller: {
+          whenSettled: () => idbSettledPromise,
+          peekInstantSnapshot: () => fixedSnapshot,
+        },
+      }),
+      instantiateWasmImpl: async () => {
+        await wasmGate;
+        return {
+          instance: {
+            exports: {
+              hs_start: async () => {
+                // At hs_start(), index.js has already run `document.body.textContent = ""`!
+                // Verify #tt-instant-shell on <html> is still intact with zero 1-frame flash,
+                // then simulate CodeMirror mount dismissing it seamlessly.
+                shellStillMountedDuringHsStart = Boolean(
+                  doc.getElementById(INSTANT_SHELL_ELEMENT_ID)
+                );
+                instantShell.dismiss("editor-mounted");
+              },
+            },
+          },
+        };
+      },
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+
+    // IDB preread settles at ~0.2s while Wasm is still gated
+    resolveIdbSettled();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const mountedEl = doc.getElementById(INSTANT_SHELL_ELEMENT_ID);
+    assert.ok(mountedEl, "instant shell must be mounted before Wasm compilation finishes");
+    assert.equal(mountedEl.getAttribute("data-doc-id"), "doc-boot-1");
+    assert.equal(mountedEl.getAttribute("data-snapshot-source"), "storedDraft");
+
+    releaseWasm();
+    await bootPromise;
+
+    assert.equal(
+      shellStillMountedDuringHsStart,
+      true,
+      "instant shell must remain visible across document.body.textContent='' until CodeMirror mounts"
+    );
+    assert.equal(doc.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
+
+    // Boot error dismisses any mounted instant shell before rendering recovery UI
+    const docErr = createFakeDocument({ withBootStatus: true });
+    const errCtx = loadIndexBootHelpers({ doc: docErr });
+    errCtx.sandbox.__tamatsuzura.instantShell.mountFromSettledPreread(fixedSnapshot);
+    assert.ok(docErr.getElementById(INSTANT_SHELL_ELEMENT_ID));
+    errCtx.renderRecoveryUi(new Error("boom"), { isCrash: false });
+    assert.equal(docErr.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
   });
 });

@@ -8,6 +8,7 @@ import {
   readPwaLastOpenedDocRecordForIdbPrefetch,
   setBridge,
   setConfigValue,
+  shouldSuppressInstantShellForQuery,
   startBootIdbPrefetch,
   startBootPrefetch,
 } from "./browser-bridge.js";
@@ -60,6 +61,14 @@ function detectResumeBootContext({
     return true;
   }
   if (isPublicSharedPathname(win, derivedAppBase)) {
+    return false;
+  }
+  const locationSearch =
+    win && win.location && typeof win.location.search === "string" ? win.location.search : "";
+  if (
+    typeof shouldSuppressInstantShellForQuery === "function" &&
+    shouldSuppressInstantShellForQuery(locationSearch)
+  ) {
     return false;
   }
   const standalone = isPwaStandaloneMode(win, nav);
@@ -300,6 +309,14 @@ function resetRecoveryUiStateForTest() {
 function renderRecoveryUi(error, options = {}) {
   if (typeof document === "undefined") {
     return null;
+  }
+  const instantShell = getBridge("instantShell");
+  if (instantShell && typeof instantShell.dismiss === "function") {
+    try {
+      instantShell.dismiss("recovery-ui");
+    } catch (_err) {
+      // Non-fatal cleanup before mounting recovery UI
+    }
   }
   const isCrash = Boolean(options.isCrash);
   if (recoveryScreenMounted && !options.force) {
@@ -1149,14 +1166,53 @@ async function boot(options = {}) {
         : startBootIdbPrefetch;
 
     // Kick off same-origin auth (+ target document) HTTP prefetch and single-Tx IndexedDB
-    // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83).
+    // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83 / M86).
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.resetForBoot === "function") {
+      try {
+        instantShell.resetForBoot();
+      } catch (_err) {
+        // Non-fatal reset
+      }
+    }
     try {
       startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
     } catch (_err) {
       // Prefetch is strictly opportunistic; never block boot.
     }
     try {
-      startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+      const idbPrefetchRes = startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
+      if (
+        idbPrefetchRes &&
+        idbPrefetchRes.started &&
+        idbPrefetchRes.controller &&
+        typeof idbPrefetchRes.controller.whenSettled === "function" &&
+        typeof idbPrefetchRes.controller.peekInstantSnapshot === "function" &&
+        instantShell &&
+        typeof instantShell.mountFromSettledPreread === "function"
+      ) {
+        const idbCtrl = idbPrefetchRes.controller;
+        const locationSearch =
+          typeof window !== "undefined" && window.location && typeof window.location.search === "string"
+            ? window.location.search
+            : "";
+        idbCtrl
+          .whenSettled()
+          .then(() => {
+            const settled = idbCtrl.peekInstantSnapshot();
+            if (!settled) {
+              return;
+            }
+            const mounted = instantShell.mountFromSettledPreread(settled, {
+              locationSearch,
+              messages: getBootMessages(),
+            });
+            if (mounted) {
+              cancelResumeProgressDelay();
+            }
+          })
+          .catch(() => {});
+      }
     } catch (_err) {
       // IDB preread is strictly opportunistic; never block boot.
     }

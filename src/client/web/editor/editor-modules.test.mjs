@@ -1329,4 +1329,22 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       globalThis.document = prevDoc;
     }
   });
+
+  it("M86 P-BOOT-05 Option A: resetEditor() immediately dismisses any active instantShell bridge", () => {
+    const editorMgr = getBridge("editor");
+    assert.ok(editorMgr);
+    const prevInstantShell = getBridge("instantShell");
+    const dismissReasons = [];
+    setBridge("instantShell", {
+      dismiss(reason) {
+        dismissReasons.push(reason);
+      },
+    });
+    try {
+      editorMgr.resetEditor();
+      assert.deepEqual(dismissReasons, ["editor-reset"]);
+    } finally {
+      setBridge("instantShell", prevInstantShell);
+    }
+  });
 });

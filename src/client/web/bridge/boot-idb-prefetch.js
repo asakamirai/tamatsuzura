@@ -30,6 +30,7 @@ import {
   openTamatsuzuraDb,
   reconstructCachedDocument,
 } from "./db.js";
+import { shouldSuppressInstantShellForQuery } from "./instant-shell.js";
 import { getBridge } from "./namespace.js";
 import {
   isPwaStandaloneMode,
@@ -193,6 +194,7 @@ function hasDisallowedPathChar(str) {
 
 export function resolveBootIdbPrefetchTarget({
   locationPathname = "/",
+  locationSearch = "",
   configuredAppBase = "",
   derivedAppBase = "",
   standalone = false,
@@ -228,6 +230,9 @@ export function resolveBootIdbPrefetchTarget({
   }
 
   if (relPath === "" || relPath === "/" || relPath === "/index.html") {
+    if (shouldSuppressInstantShellForQuery(locationSearch)) {
+      return { skipReason: "app-shortcut" };
+    }
     if (
       standalone === true &&
       pwaLastDocRecord &&
@@ -291,6 +296,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
   let bootstrapReleased = false;
   let authUpdatedOwnerId = null;
   let settledRef = null;
+  let instantSnapshotRef = null;
   let controller = null;
 
   recordDiagMark("bootIdbPrefetchStart");
@@ -456,10 +462,21 @@ export function createBootIdbPrefetchController(target, options = {}) {
       if (discarded || (authUpdatedOwnerId && settled.ownerId !== authUpdatedOwnerId)) {
         settled.authProfile = null;
         settled.bootstrapData = null;
+        instantSnapshotRef = null;
         if (controller) {
           controller.discardAll();
         }
         return null;
+      }
+      if (settled.bootstrapData && settled.authProfile && isNonEmptyString(settled.ownerId)) {
+        instantSnapshotRef = {
+          authProfile: settled.authProfile,
+          ownerId: settled.ownerId,
+          docId: settled.docId,
+          expectedOwnerId: target.expectedOwnerId || null,
+          fromPwaRestore: Boolean(target.fromPwaRestore),
+          bootstrapData: settled.bootstrapData,
+        };
       }
       if (authReleased) {
         settled.authProfile = null;
@@ -487,6 +504,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
   );
 
   const releaseAllState = () => {
+    instantSnapshotRef = null;
     if (settledRef) {
       settledRef.authProfile = null;
       settledRef.bootstrapData = null;
@@ -512,6 +530,25 @@ export function createBootIdbPrefetchController(target, options = {}) {
     target,
     whenSettled() {
       return settledSignal;
+    },
+    peekInstantSnapshot() {
+      if (discarded || !instantSnapshotRef) {
+        return null;
+      }
+      const nowMs = nowImpl();
+      if (nowMs - createdAt > ttlMs) {
+        return null;
+      }
+      if (!isCachedAuthProfileValidForPreread(instantSnapshotRef.authProfile, nowMs)) {
+        return null;
+      }
+      if (authUpdatedOwnerId && instantSnapshotRef.ownerId !== authUpdatedOwnerId) {
+        return null;
+      }
+      if (target.expectedOwnerId && instantSnapshotRef.ownerId !== target.expectedOwnerId) {
+        return null;
+      }
+      return instantSnapshotRef;
     },
     hasPendingAuth() {
       return !discarded && !authClaimed;
@@ -655,6 +692,12 @@ export function startBootIdbPrefetch(options = {}) {
       : win && win.location && typeof win.location.pathname === "string"
         ? win.location.pathname
         : "";
+  const locationSearch =
+    typeof options.locationSearch === "string"
+      ? options.locationSearch
+      : win && win.location && typeof win.location.search === "string"
+        ? win.location.search
+        : "";
   const cfg = g && g.__tamatsuzura && g.__tamatsuzura.config ? g.__tamatsuzura.config : null;
   const configuredAppBase =
     typeof options.configuredAppBase === "string"
@@ -694,6 +737,7 @@ export function startBootIdbPrefetch(options = {}) {
 
   const target = resolveBootIdbPrefetchTarget({
     locationPathname,
+    locationSearch,
     configuredAppBase,
     derivedAppBase,
     standalone,

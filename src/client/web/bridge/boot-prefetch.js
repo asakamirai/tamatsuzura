@@ -8,6 +8,8 @@ import {
   DEFAULT_BOOT_PREFETCH_TTL_MS,
   SHARE_TOKEN_PATTERN,
 } from "./constants.js";
+import { shouldSuppressInstantShellForQuery } from "./instant-shell.js";
+import { getBridge } from "./namespace.js";
 import {
   isPwaStandaloneMode,
   isValidPwaDocId,
@@ -92,6 +94,7 @@ function resolveSameOriginApiBasePath(configuredApiBase, appBase, locationOrigin
 
 export function resolveBootPrefetchTarget({
   locationPathname = "/",
+  locationSearch = "",
   locationOrigin = "",
   configuredAppBase = "",
   derivedAppBase = "",
@@ -156,6 +159,7 @@ export function resolveBootPrefetchTarget({
     let fromPwaRestore = false;
     if (
       standalone === true &&
+      !shouldSuppressInstantShellForQuery(locationSearch) &&
       pwaLastDocRecord &&
       typeof pwaLastDocRecord.ownerId === "string" &&
       pwaLastDocRecord.ownerId.length > 0 &&
@@ -259,6 +263,7 @@ function extractUserIdFromAuthBody(bodyText) {
 export function createBootPrefetchController(target, options = {}) {
   const fetchImpl = typeof options.fetchImpl === "function" ? options.fetchImpl : fetch;
   const nowImpl = typeof options.nowImpl === "function" ? options.nowImpl : () => Date.now();
+  const onAuthOutcome = typeof options.onAuthOutcome === "function" ? options.onAuthOutcome : null;
   const timeoutMs =
     typeof options.timeoutMs === "number" && options.timeoutMs > 0
       ? options.timeoutMs
@@ -364,6 +369,23 @@ export function createBootPrefetchController(target, options = {}) {
             for (const [k, other] of Array.from(entries.entries())) {
               if (other.kind === "doc" && other.expectedOwnerId && other.expectedOwnerId !== resolvedUid) {
                 discardEntry(k);
+              }
+            }
+          }
+          if (!entry.invalidated && !discarded) {
+            if (onAuthOutcome) {
+              try {
+                onAuthOutcome(authOutcome);
+              } catch (_err) {
+                // Non-fatal auth outcome hook
+              }
+            }
+            const instantShell = getBridge("instantShell");
+            if (instantShell && typeof instantShell.onServerAuthOutcome === "function") {
+              try {
+                instantShell.onServerAuthOutcome(authOutcome);
+              } catch (_err) {
+                // Non-fatal instant shell invalidation hook
               }
             }
           }
@@ -542,6 +564,12 @@ export function startBootPrefetch(options = {}) {
       : win && win.location && typeof win.location.pathname === "string"
         ? win.location.pathname
         : "";
+  const locationSearch =
+    typeof options.locationSearch === "string"
+      ? options.locationSearch
+      : win && win.location && typeof win.location.search === "string"
+        ? win.location.search
+        : "";
   const locationOrigin =
     typeof options.locationOrigin === "string"
       ? options.locationOrigin
@@ -599,6 +627,7 @@ export function startBootPrefetch(options = {}) {
 
   const target = resolveBootPrefetchTarget({
     locationPathname,
+    locationSearch,
     locationOrigin,
     configuredAppBase,
     derivedAppBase,
@@ -618,6 +647,7 @@ export function startBootPrefetch(options = {}) {
     timeoutMs: options.timeoutMs,
     ttlMs: options.ttlMs,
     locationOrigin,
+    onAuthOutcome: options.onAuthOutcome,
   });
 
   if (g) {

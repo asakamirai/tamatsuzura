@@ -1322,6 +1322,17 @@ class TamaTsuzuraEditorManager {
     } else if (canReusePreserved && preserved.hadFocus) {
       this.view.focus();
     }
+
+    // Dismiss the pre-Wasm read-only instant resume shell in the exact synchronous turn
+    // CodeMirror 6 finishes mounting and restoring initial scroll/selection (M86 P-BOOT-05 Option A).
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.dismiss === "function") {
+      try {
+        instantShell.dismiss("editor-mounted");
+      } catch (_err) {
+        // Non-fatal handoff cleanup
+      }
+    }
   }
 
   unmount(hostElement) {
@@ -1406,6 +1417,14 @@ class TamaTsuzuraEditorManager {
   }
 
   resetEditor() {
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.dismiss === "function") {
+      try {
+        instantShell.dismiss("editor-reset");
+      } catch (_err) {
+        // Non-fatal reset cleanup
+      }
+    }
     this.clearBlurFocusTimer();
     this.dismissResumeTypingChip();
     this.clearResumeLineHighlight();

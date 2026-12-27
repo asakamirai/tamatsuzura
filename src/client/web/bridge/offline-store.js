@@ -731,6 +731,16 @@ class TamaTsuzuraOfflineStoreBridge {
 
   clearUserCachedDocs(ownerId) {
     discardBootIdbPrefetch();
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
+      const mountedOwner =
+        typeof instantShell.getMountedOwnerId === "function"
+          ? instantShell.getMountedOwnerId()
+          : null;
+      if (!mountedOwner || !isNonEmptyString(ownerId) || mountedOwner === ownerId) {
+        instantShell.invalidateForAuthFailure("user-cache-cleared");
+      }
+    }
     if (isNonEmptyString(ownerId)) {
       clearSessionUiStateForOwner(ownerId);
     }
@@ -743,6 +753,16 @@ class TamaTsuzuraOfflineStoreBridge {
 
   async clearUserOfflineData(ownerId) {
     discardBootIdbPrefetch();
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
+      const mountedOwner =
+        typeof instantShell.getMountedOwnerId === "function"
+          ? instantShell.getMountedOwnerId()
+          : null;
+      if (!mountedOwner || !isNonEmptyString(ownerId) || mountedOwner === ownerId) {
+        instantShell.invalidateForAuthFailure("user-offline-cleared");
+      }
+    }
     if (!isNonEmptyString(ownerId)) {
       return ffiOk();
     }
@@ -751,26 +771,31 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   putAuthProfile(jsonStr) {
+    let parsedOwnerId = null;
+    try {
+      const parsed = JSON.parse(jsonStr);
+      parsedOwnerId =
+        parsed &&
+        typeof parsed === "object" &&
+        !Array.isArray(parsed) &&
+        parsed.user &&
+        typeof parsed.user === "object" &&
+        !Array.isArray(parsed.user) &&
+        isNonEmptyString(parsed.user.id)
+          ? parsed.user.id
+          : null;
+    } catch (_err) {
+      parsedOwnerId = null;
+    }
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.onOwnerUpdated === "function") {
+      instantShell.onOwnerUpdated(parsedOwnerId);
+    }
     const bp = getBridge("bootIdbPrefetch");
     if (bp && typeof bp.invalidateAuthForOwner === "function") {
-      try {
-        const parsed = JSON.parse(jsonStr);
-        const ownerId =
-          parsed &&
-          typeof parsed === "object" &&
-          !Array.isArray(parsed) &&
-          parsed.user &&
-          typeof parsed.user === "object" &&
-          !Array.isArray(parsed.user) &&
-          isNonEmptyString(parsed.user.id)
-            ? parsed.user.id
-            : null;
-        if (ownerId) {
-          bp.invalidateAuthForOwner(ownerId);
-        } else {
-          discardBootIdbPrefetch();
-        }
-      } catch (_err) {
+      if (parsedOwnerId) {
+        bp.invalidateAuthForOwner(parsedOwnerId);
+      } else {
         discardBootIdbPrefetch();
       }
     } else {
@@ -781,6 +806,10 @@ class TamaTsuzuraOfflineStoreBridge {
 
   deleteAuthProfile() {
     discardBootIdbPrefetch();
+    const instantShell = getBridge("instantShell");
+    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
+      instantShell.invalidateForAuthFailure("auth-deleted");
+    }
     this.activeSessionOwnerId = null;
     clearAllSessionUiStates();
     return deleteAuthProfile();

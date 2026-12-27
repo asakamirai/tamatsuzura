@@ -3331,6 +3331,27 @@
 
 ---
 
+### MT-118: Wasm 起動前 0.2 秒即時閲覧シェル（案 A：未保存ドラフト優先・M33 境界厳守・無縫合差し替え）（M86 Phase 1: `P-BOOT-05` 案 A）
+
+**目的**: （1）Wasm バイナリのコンパイル・インスタンス化と並列に走る単一トランザクション IndexedDB プリリード完了時点（CPU 4x で約 150〜250 ms）で、有効期限内 `CachedAuthProfile` と所有者一致文書が存在する場合に、Wasm 完了を待たず実エディタと同一の配色テーマ・フォント・行間・余白・直前スクロール位置および控えめな起動中インジケータ（`起動中…` / `Starting…`）でタイトル＋最新本文（`storedDraft` > `pendingSave` > `cached_doc_bodies`）が即座に読み取り専用 DOM 描画（`#tt-instant-shell`）されること、（2）`<html>` 側マウントにより `index.js` の `document.body.textContent = ""` および Miso `SessionBooting` 初回描画を跨いでも 1 フレームの白画面／ちらつきが発生せず、CodeMirror 6 マウント完了の同一フレームで無縫合に本エディタへ差し替わること、（3）期限切れ `CachedAuthProfile`・別ユーザー・`GET /api/me` の `401`／ユーザー不一致検知時に即時非表示・破棄（M33 セキュリティ境界厳守）され、**設定 → アプリ情報 → パフォーマンス・メモリ診断** で `即時閲覧シェル表示`（`boot.instantShellReadyMs`）を確認できることを検証する。
+
+**手順**:
+1. **CPU 4x 下での 0.2 秒即時閲覧シェル表示・未保存ドラフト優先・無縫合差し替え**:
+   - ログイン後に長文文書を開き、中盤までスクロールしたうえで本文末尾や現在行へ**未保存の数行**を追記する（表示設定でダークまたはセピアテーマ、フォント・文字サイズを変更しておくと一致確認しやすい）。
+   - Chrome DevTools → Performance タブで **CPU: 4x slowdown** を有効化（または Android 実機 PWA で `chrome://discards` から破棄）し、`<base>/documents/<id>`（PWA スタンドアロンでは `/`）をリロードする。
+   - 確認項目:
+     - リロード直後の約 0.2 秒時点で、保存前の旧本文ではなく**未保存ドラフトの最新タイトル・本文**と直前のスクロール位置、選択中テーマ／フォント／余白、およびヘッダの控えめな `起動中…` ピルが即座に表示されること。
+     - Wasm 起動完了・CodeMirror 6 マウント時に「認証状態を確認しています...」や白画面の 1 フレームちらつきを挟まず、そのまま編集可能な本エディタへ無縫合に切り替わること。
+     - **設定 → アプリ情報 → パフォーマンス・メモリ診断** を展開し、`即時閲覧シェル表示`（例: `150〜250 ms` 前後）が `初回編集可能到達` より大幅に早い時刻として記録されていること。
+2. **M33 セキュリティ境界（`401` 失効・期限切れ・別ユーザー時の即時消去／非表示）**:
+   - 別ブラウザまたは管理 CLI / セッション管理から当該セッションを失効させた状態（ローカル IndexedDB にはまだキャッシュが残っている状態）で、CPU 4x または Network スロットリング下で `<base>/documents/<id>` をリロードする。
+   - 確認項目: 並列 `GET /api/me` が `401` を返した瞬間に `#tt-instant-shell` が即座に消去され（Wasm 完了前であっても残留せず）、ログイン画面へ遷移してローカル文書キャッシュがスクラブされること。
+   - DevTools → Application → IndexedDB → `tamatsuzura` → `auth_profile` の `sessionExpiresAt` を過去日時に書き換えてリロードした場合、1 フレームたりとも `#tt-instant-shell` が描画されないことを確認する。
+
+**再実施が必要になる変更**: `src/client/web/bridge/{instant-shell,boot-idb-prefetch,boot-prefetch,offline-store,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base}.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n/Settings,View/Settings}.hs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |
