@@ -19,6 +19,7 @@ import {
   MAX_CACHED_DOCS_COUNT,
   MAX_CURSOR_POSITIONS_COUNT,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_FOLDED_RANGES_COUNT,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
@@ -38,6 +39,71 @@ function clampNonNegativeCursorInt(val) {
   return Math.min(100000000, Math.round(num));
 }
 
+function clampOptionalNonNegativeCursorInt(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") {
+    return null;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  return Math.max(0, Math.min(100000000, Math.round(num)));
+}
+
+function clampOptionalSignedCursorInt(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") {
+    return null;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num)) {
+    return null;
+  }
+  return Math.max(-100000000, Math.min(100000000, Math.round(num)));
+}
+
+function clampOptionalCursorLineFloat(val) {
+  if (val === null || val === undefined || typeof val === "boolean" || val === "") {
+    return null;
+  }
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 1) {
+    return null;
+  }
+  const clamped = Math.min(10000000, num);
+  return Math.round(clamped * 10000) / 10000;
+}
+
+function normalizeFoldedRanges(rawRanges) {
+  if (!Array.isArray(rawRanges) || rawRanges.length === 0) {
+    return [];
+  }
+  const byStart = new Map();
+  for (const item of rawRanges) {
+    if (!Array.isArray(item) || item.length < 2) {
+      continue;
+    }
+    const rawStart = Number(item[0]);
+    const rawEnd = Number(item[1]);
+    if (!Number.isFinite(rawStart) || !Number.isFinite(rawEnd)) {
+      continue;
+    }
+    const startLine = Math.trunc(rawStart);
+    const endLine = Math.trunc(rawEnd);
+    if (startLine < 1 || endLine <= startLine || endLine > 10000000) {
+      continue;
+    }
+    if (!byStart.has(startLine)) {
+      byStart.set(startLine, endLine);
+      if (byStart.size >= MAX_FOLDED_RANGES_COUNT) {
+        break;
+      }
+    }
+  }
+  return Array.from(byStart.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([s, e]) => [s, e]);
+}
+
 function normalizeCursorRecord(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
@@ -49,13 +115,38 @@ function normalizeCursorRecord(raw) {
   const updatedAt = Number.isFinite(parsedMs)
     ? new Date(parsedMs).toISOString()
     : new Date().toISOString();
-  return {
+  const record = {
     ownerId: raw.ownerId,
     docId: raw.docId,
     cursorOffset: clampNonNegativeCursorInt(raw.cursorOffset),
     scrollTop: clampNonNegativeCursorInt(raw.scrollTop),
     updatedAt,
   };
+  const selectionAnchor = clampOptionalNonNegativeCursorInt(raw.selectionAnchor);
+  if (selectionAnchor !== null && selectionAnchor !== record.cursorOffset) {
+    record.selectionAnchor = selectionAnchor;
+  }
+  const topVisibleLine = clampOptionalCursorLineFloat(raw.topVisibleLine);
+  if (topVisibleLine !== null) {
+    record.topVisibleLine = topVisibleLine;
+  }
+  const previewScrollTop = clampOptionalNonNegativeCursorInt(raw.previewScrollTop);
+  if (previewScrollTop !== null) {
+    record.previewScrollTop = previewScrollTop;
+  }
+  const previewScrollLeft = clampOptionalSignedCursorInt(raw.previewScrollLeft);
+  if (previewScrollLeft !== null) {
+    record.previewScrollLeft = previewScrollLeft;
+  }
+  const previewSourceLine = clampOptionalCursorLineFloat(raw.previewSourceLine);
+  if (previewSourceLine !== null) {
+    record.previewSourceLine = previewSourceLine;
+  }
+  const foldedRanges = normalizeFoldedRanges(raw.foldedRanges);
+  if (foldedRanges.length > 0) {
+    record.foldedRanges = foldedRanges;
+  }
+  return record;
 }
 
 function normalizeDocViewModeRecord(raw) {
@@ -527,11 +618,15 @@ export {
   MAX_CACHED_DOCS_COUNT,
   MAX_CURSOR_POSITIONS_COUNT,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_FOLDED_RANGES_COUNT,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
   clampNonNegativeCursorInt,
+  clampOptionalCursorLineFloat,
+  clampOptionalNonNegativeCursorInt,
+  clampOptionalSignedCursorInt,
   compositeDocKey,
   estimateCachedDocBodyBytes,
   estimateCachedDocBytes,
@@ -541,6 +636,7 @@ export {
   normalizeCompositeStoreRecord,
   normalizeCursorRecord,
   normalizeDocViewModeRecord,
+  normalizeFoldedRanges,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   reconstructCachedDocument,

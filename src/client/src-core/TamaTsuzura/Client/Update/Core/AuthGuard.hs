@@ -74,6 +74,8 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncedDisplaySettings(..)
     , TabSyncEvent(..)
     , clampCursorOffsetToBody
+    , clampLocalCursorContinuityToBody
+    , emptyLocalCursorContinuity
     , normalizeScrollTop
     )
 import           TamaTsuzura.Client.Routing
@@ -228,15 +230,18 @@ handleSessionExpired env = do
                                     }
                         _ -> ed.draft
                 now <- env.getCurrentUtcTime
-                let (fallbackOffset, fallbackScroll) = case Map.lookup doc.id ws.cursorState.cursorPositions of
-                        Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
-                        _                             -> (ed.editorStats.selectionEnd, 0)
+                let (fallbackOffset, fallbackScroll, fallbackCont) = case Map.lookup doc.id ws.cursorState.cursorPositions of
+                        Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop, pos.continuity)
+                        _                             -> (ed.editorStats.selectionEnd, 0, emptyLocalCursorContinuity)
+                    clampedHead :: Int
+                    clampedHead = clampCursorOffsetToBody (toText finalDraft.body) fallbackOffset
                 env.offlineStore.flushCursorPosition DocumentCursorPosition
                     { ownerId      = uid
                     , docId        = doc.id
-                    , cursorOffset = clampCursorOffsetToBody (toText finalDraft.body) fallbackOffset
+                    , cursorOffset = clampedHead
                     , scrollTop    = normalizeScrollTop fallbackScroll
                     , updatedAt    = now
+                    , continuity   = clampLocalCursorContinuityToBody (toText finalDraft.body) clampedHead fallbackCont
                     }
                 when (not (isTrashed doc) && isDraftDirty doc finalDraft) $
                     env.draftStorage.saveDraftImmediately (toStoredDraft uid doc finalDraft now)
@@ -245,6 +250,7 @@ handleSessionExpired env = do
                 env.offlineStore.deleteCachedAuthProfile
                 env.offlineStore.clearUserCachedDocs uid
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) Nothing Nothing
+                env.offlineStore.clearSessionUiState (toText st.device.routing.appBasePath) Nothing
                 env.discardBootPrefetch
                 clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
@@ -260,6 +266,7 @@ handleSessionExpired env = do
                 env.offlineStore.deleteCachedAuthProfile
                 for_ (currentUserId st) env.offlineStore.clearUserCachedDocs
                 env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) Nothing Nothing
+                env.offlineStore.clearSessionUiState (toText st.device.routing.appBasePath) Nothing
                 env.discardBootPrefetch
                 clearApiClientEtagCache env.apiClient
                 env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)
@@ -290,6 +297,7 @@ handleAuthUserMismatch env = do
         env.draftStorage.setActiveDraftContext Nothing
         env.offlineStore.setActiveCursorContext Nothing
         env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) Nothing Nothing
+        env.offlineStore.clearSessionUiState (toText st.device.routing.appBasePath) Nothing
         env.discardBootPrefetch
         clearApiClientEtagCache env.apiClient
         env.sendEditorCmd CmdResetEditor
@@ -375,6 +383,7 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
             env.offlineStore.clearUserOfflineData
             mPrevUid
         env.offlineStore.clearPwaLastOpenedDoc (toText stCur.device.routing.appBasePath) Nothing Nothing
+        env.offlineStore.clearSessionUiState (toText stCur.device.routing.appBasePath) Nothing
         env.discardBootPrefetch
         clearApiClientEtagCache env.apiClient
         env.offlineStore.broadcastTabEvent (TabAuthStateChanged Nothing)

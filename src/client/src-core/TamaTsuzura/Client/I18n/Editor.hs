@@ -401,6 +401,8 @@ data EditorToolsUiMessages = EditorToolsUiMessages
       -- ^ SWR セッション確認中ピルラベル (M85 P-SYNC-03)
     , tooltipSwrVerifying             :: !Text
       -- ^ SWR セッション確認中に一時ロックされる操作への補足ツールチップ (M85 P-SYNC-03)
+    , actionResumeTyping              :: !Text
+      -- ^ メモリ破棄復帰後に前回フォーカス済みエディタへ 1 タップで入力を再開するフローティングチップラベル (M85 P-STATE-05)
     } deriving (Eq)
 
 -- | 執筆統計詳細ポップオーバー・選択文字数・原稿用紙換算・目標進捗 UI 用の独立文言レコード。
@@ -931,6 +933,7 @@ jaEditorToolsUiMessages = EditorToolsUiMessages
     , actionSaveSwrQueued             = "確認後に保存…"
     , stateSwrVerifying               = "確認中…"
     , tooltipSwrVerifying             = "セッション確認中です（完了後に操作できます）"
+    , actionResumeTyping              = "続きを入力"
     }
 
 -- | 英語のエディタツール UI 文言カタログ。
@@ -1124,6 +1127,7 @@ enEditorToolsUiMessages = EditorToolsUiMessages
     , actionSaveSwrQueued             = "Saving after check..."
     , stateSwrVerifying               = "Verifying..."
     , tooltipSwrVerifying             = "Verifying session (available once confirmed)"
+    , actionResumeTyping              = "Continue typing"
     }
 
 -- | 日本語の執筆統計 UI 文言カタログ。

@@ -474,8 +474,19 @@ handleDocumentsLoaded env seqNo reqSeq eDocs =
         modify (applyDocumentsResult env.messages reqSeq eDocs)
         stAfter <- get
         for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
-            when (isRight eDocs && reqSeq == wsAfter.list.listRequestSeq) $
-                modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { listDataLoaded = True } } })
+            when (isRight eDocs && reqSeq == wsAfter.list.listRequestSeq) $ do
+                let mRestoreScroll :: Maybe (Int, Int)
+                    mRestoreScroll = wsAfter.account.workspaceLoad.pendingListScrollRestore
+                modifyWorkspaceM $ \ w -> w
+                    { account = w.account
+                        { workspaceLoad = w.account.workspaceLoad
+                            { listDataLoaded           = True
+                            , pendingListScrollRestore = Nothing
+                            }
+                        }
+                    }
+                for_ mRestoreScroll $ \ (listTop, sideTop) ->
+                    io_ (env.offlineStore.restoreSessionListScroll listTop sideTop)
             when (wsAfter.cache.isServingOfflineCache && reqSeq == wsAfter.list.listRequestSeq) $
                 let uid :: UserId
                     uid = authModeUserId modeAfter
@@ -1671,7 +1682,9 @@ handleSelectedDocumentRefreshed env seqNo refreshSeq docId eDoc =
                                     io_ $ do
                                         env.offlineStore.deleteCachedDocument uid docId
                                         env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just uid) (Just docId)
-                                        when (isNothing mOrphanDraft) (env.draftStorage.deleteStoredDraft uid docId)
+                                        when (isNothing mOrphanDraft) $ do
+                                            env.draftStorage.deleteStoredDraft uid docId
+                                            env.offlineStore.deleteSessionDocUiState (toText st.device.routing.appBasePath) uid docId
                                     resetEditorForDocumentLeave env
                                     syncBrowserUrl env HistoryReplace RouteHome
                                 | otherwise ->
@@ -1756,8 +1769,18 @@ handleDocumentLoaded env seqNo docId eDoc =
                                 wasAutoOpen = wsBefore.editor.autoOpeningDraftId == Just docId
                             in  io (OfflineSyncAct . CachedDocumentLoaded seqNo docId wasAutoOpen (Just err) <$> env.offlineStore.getCachedDocument uid docId)
                         | otherwise -> do
-                            when (isNotFoundError err) $
-                                io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) (Just uid) (Just docId))
+                            when (isNotFoundError err) $ do
+                                let appBase :: Text
+                                    appBase = toText stBefore.device.routing.appBasePath
+
+                                    hasLocalPendingOrDraft :: Bool
+                                    hasLocalPendingOrDraft =
+                                        Map.member docId wsBefore.sync.pendingSaves
+                                            || Map.member docId wsBefore.drafts.storedDrafts
+                                io_ $ do
+                                    env.offlineStore.clearPwaLastOpenedDoc appBase (Just uid) (Just docId)
+                                    unless hasLocalPendingOrDraft $
+                                        env.offlineStore.deleteSessionDocUiState appBase uid docId
                             modify (applyDocumentLoaded env.messages docId (Left err))
                             if isCurrentOpen && wasDeepLink
                                 then reconcileFailedDeepLinkRoute env
@@ -2453,7 +2476,8 @@ handleDocumentSaved env seqNo docId eDoc =
                                         env.draftStorage.deleteStoredDraft uid docId
                                         env.offlineStore.renameCursorPosition uid docId doc.id
                                         env.offlineStore.renameDocViewMode uid docId doc.id
-                                        when idChanged $
+                                        when idChanged $ do
+                                            env.offlineStore.promoteSessionDocUiState (toText stAfter.device.routing.appBasePath) uid docId doc.id
                                             env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id
                                     for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                     when (selectedDocId stBefore == Just docId) $
@@ -2551,6 +2575,7 @@ handleDocumentSaved env seqNo docId eDoc =
                                             env.draftStorage.deleteStoredDraft uid docId
                                             env.offlineStore.renameCursorPosition uid docId doc.id
                                             env.offlineStore.renameDocViewMode uid docId doc.id
+                                            env.offlineStore.promoteSessionDocUiState (toText stAfter.device.routing.appBasePath) uid docId doc.id
                                             env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id
                                     for_ mMigratedDraft env.draftStorage.scheduleSaveDraft
                                 when (idChanged && Map.member docId wsBefore.editor.writingStats.writingGoals) $ do
@@ -2883,6 +2908,7 @@ handleDocumentPermanentlyDeleted env seqNo docId eUnit =
                     io_ (env.draftStorage.deleteStoredDraft uid docId)
                     io_ (env.offlineStore.deleteCursorPosition uid docId)
                     io_ (env.offlineStore.deleteDocViewMode uid docId)
+                    io_ (env.offlineStore.deleteSessionDocUiState (toText stBefore.device.routing.appBasePath) uid docId)
                     io_ (env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) (Just uid) (Just docId))
                     io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete))
                     when wasSelected $ do
@@ -4125,6 +4151,7 @@ cleanupPermanentlyDeletedDocs env affectedIds = do
             io_ (env.draftStorage.deleteStoredDraft uid did)
             io_ (env.offlineStore.deleteCursorPosition uid did)
             io_ (env.offlineStore.deleteDocViewMode uid did)
+            io_ (env.offlineStore.deleteSessionDocUiState (toText st.device.routing.appBasePath) uid did)
             io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just uid) (Just did))
             io_ (env.offlineStore.broadcastTabEvent (TabDocDeleted uid did TabPermanentDelete))
         when clearSelected $ do

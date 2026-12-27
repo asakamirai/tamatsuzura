@@ -35,6 +35,8 @@ import           TamaTsuzura.Client.OfflineSync.BrowserEnv
 import           TamaTsuzura.Client.OfflineSync.PrefsStorage
     ( DocumentCursorPosition
     , DocumentViewMode
+    , SessionUiSnapshot
+    , SessionUiSyncPayload
     , UserExtensionPrefs
 #ifdef WASM
     , decodeCachedTemplatesJson
@@ -259,6 +261,18 @@ data OfflineStore = OfflineStore
       -- ^ PWA スタンドアロン最終閲覧文書記憶を消去する (引数両方 'Nothing' でセッション終了時無条件消去、所有者のみ指定で PWA 内一覧遷移消去、文書 ID 指定で対象一致時のみ消去)
     , promotePwaLastOpenedDoc          :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
       -- ^ オフライン仮 ID (@local-*@) の同期昇格時に PWA 最終閲覧文書記憶の文書 ID を追従更新する
+    , loadSessionUiSnapshot            :: !(Text -> Maybe UserId -> IO (Maybe SessionUiSnapshot))
+      -- ^ @sessionStorage@ から @(appBasePath, ownerId)@ 単位の UI 継続スナップショットを読み取る (M85)
+    , saveSessionUiSnapshot            :: !(SessionUiSyncPayload -> IO ())
+      -- ^ @sessionStorage@ へ現在文書・一覧画面の UI 継続スナップショットを保存する (M85)
+    , clearSessionUiState              :: !(Text -> Maybe UserId -> IO ())
+      -- ^ @sessionStorage@ の UI 継続スナップショットを即時消去する (M85 / M33)
+    , deleteSessionDocUiState          :: !(Text -> UserId -> DocumentId -> IO ())
+      -- ^ 完全削除された文書の UI 継続エントリを @sessionStorage@ から除去する (M85)
+    , promoteSessionDocUiState         :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン仮 ID (@local-*@) の昇格時に @sessionStorage@ の文書 UI キーを移行する (M85)
+    , restoreSessionListScroll         :: !(Int -> Int -> IO ())
+      -- ^ 一覧ファースト復元完了後に @.tt-doc-list-wrap@ と @#tt-doc-sidebar@ のスクロール位置を復元する (M85)
     }
 
 -- | 'OfflineStore' からブラウザ環境ポート ('BrowserEnvPort') を抽出する。
@@ -279,6 +293,12 @@ offlineStoreBrowserEnv store = BrowserEnvPort
     , savePwaLastOpenedDoc     = store.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc    = store.clearPwaLastOpenedDoc
     , promotePwaLastOpenedDoc  = store.promotePwaLastOpenedDoc
+    , loadSessionUiSnapshot    = store.loadSessionUiSnapshot
+    , saveSessionUiSnapshot    = store.saveSessionUiSnapshot
+    , clearSessionUiState      = store.clearSessionUiState
+    , deleteSessionDocUiState  = store.deleteSessionDocUiState
+    , promoteSessionDocUiState = store.promoteSessionDocUiState
+    , restoreSessionListScroll = store.restoreSessionListScroll
     }
 
 -- | 'OfflineStore' から表示設定永続化ポート ('DisplayPrefsPort') を抽出する。
@@ -363,6 +383,12 @@ noopOfflineStore = OfflineStore
     , savePwaLastOpenedDoc             = noopBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = noopBrowserEnvPort.clearPwaLastOpenedDoc
     , promotePwaLastOpenedDoc          = noopBrowserEnvPort.promotePwaLastOpenedDoc
+    , loadSessionUiSnapshot            = noopBrowserEnvPort.loadSessionUiSnapshot
+    , saveSessionUiSnapshot            = noopBrowserEnvPort.saveSessionUiSnapshot
+    , clearSessionUiState              = noopBrowserEnvPort.clearSessionUiState
+    , deleteSessionDocUiState          = noopBrowserEnvPort.deleteSessionDocUiState
+    , promoteSessionDocUiState         = noopBrowserEnvPort.promoteSessionDocUiState
+    , restoreSessionListScroll         = noopBrowserEnvPort.restoreSessionListScroll
     }
 
 #ifdef WASM
@@ -614,6 +640,12 @@ browserOfflineStore = OfflineStore
     , savePwaLastOpenedDoc             = browserBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = browserBrowserEnvPort.clearPwaLastOpenedDoc
     , promotePwaLastOpenedDoc          = browserBrowserEnvPort.promotePwaLastOpenedDoc
+    , loadSessionUiSnapshot            = browserBrowserEnvPort.loadSessionUiSnapshot
+    , saveSessionUiSnapshot            = browserBrowserEnvPort.saveSessionUiSnapshot
+    , clearSessionUiState              = browserBrowserEnvPort.clearSessionUiState
+    , deleteSessionDocUiState          = browserBrowserEnvPort.deleteSessionDocUiState
+    , promoteSessionDocUiState         = browserBrowserEnvPort.promoteSessionDocUiState
+    , restoreSessionListScroll         = browserBrowserEnvPort.restoreSessionListScroll
     }
   where
     listDocViewModesBrowser :: UserId -> IO (Either Text [DocumentViewMode])

@@ -36,7 +36,6 @@ module TamaTsuzura.Client.Update.Core.Monad
     , syncLocalDraftForCurrentState
     , syncLocalDraftMetaForCurrentState
     , syncEditorFromCurrentState
-    , syncEditorForOpen
     , applyPendingSearchJumpIfMatched
     , syncEditorWithSelection
     , persistExplicitDocViewMode
@@ -99,6 +98,10 @@ import           TamaTsuzura.Client.OfflineSync
     , TabSyncEvent(..)
     , collectCachedTagsByStatus
     )
+import qualified TamaTsuzura.Client.OfflineSync   as OS
+    ( DocumentCursorPosition(..)
+    , LocalCursorContinuity(..)
+    )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
@@ -139,6 +142,7 @@ import           TamaTsuzura.Client.State
     , VersionInfoModalState(..)
     , WorkspaceAuthMode
     , WsCacheState(..)
+    , WsCursorState(..)
     , WsDraftState(..)
     , WsEditorState(..)
     , WsListState(..)
@@ -169,8 +173,7 @@ import           TamaTsuzura.Client.State
     , workspaceWithMode
     )
 import           TamaTsuzura.Client.State.Helpers
-    ( buildEditorSyncPayloadForOpen
-    , buildEditorSyncPayloadWithSelection
+    ( buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
     , closeSettingsModalStateIfIdle
     , filterOfflineSummariesForState
@@ -532,20 +535,6 @@ syncEditorFromCurrentState :: ClientEnv -> Bool -> Effect () () ClientState Clie
 syncEditorFromCurrentState env shouldResetHistory =
     syncEditorWithSelection env shouldResetHistory Nothing
 
--- | 文書オープン時に保存済みカーソル位置・スクロール位置を復元しつつ CodeMirror エディタを同期する。
--- 'ModePreview' で開かれた場合は、前文書の CodeMirror 側検索ハイライト残留を防ぐため
--- @CmdSyncDocument@ の直前に @CmdClearSearch@ を送出する。
--- サイドバー検索結果クリック経由 ('pendingSearchJump') で開いた場合は、文書同期後にエディタ内検索連携と先頭ヒット行ジャンプを行う。
-syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
-syncEditorForOpen env shouldResetHistory = do
-    st <- get
-    when (withWorkspaceOr False (\ ws -> ws.editor.editorViewMode == ModePreview) st) $
-        io_ (env.sendEditorCmd CmdClearSearch)
-    case buildEditorSyncPayloadForOpen env.messages shouldResetHistory st of
-        Nothing      -> pure ()
-        Just payload -> io_ (env.sendEditorCmd (CmdSyncDocument payload))
-    applyPendingSearchJumpIfMatched env
-
 -- | 保留中の検索結果ジャンプ ('pendingSearchJump') が現在選択中の文書と一致する場合、
 -- エディタ内検索パネルへ検索語を自動投入してハイライトし、本文先頭一致行へジャンプする。
 applyPendingSearchJumpIfMatched :: ClientEnv -> Effect () () ClientState ClientAction
@@ -611,12 +600,24 @@ applyPendingSearchJumpIfMatched env = do
                 syncSearchAfterPlainOpen
   where
     syncSearchAfterPlainOpen :: Effect () () ClientState ClientAction
-    syncSearchAfterPlainOpen = do
-        stNow <- get
-        for_ (workspaceMaybe stNow) $ \ wsNow ->
+    syncSearchAfterPlainOpen =
+        withWorkspaceWithModeM $ \ mode wsNow ->
             if wsNow.editor.editorViewMode == ModePreview
-                then when (wsNow.editor.searchPanel.isOpen && not (Txt.null wsNow.editor.searchPanel.query)) $
-                    io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
+                then do
+                    let uid :: UserId
+                        uid = authModeUserId mode
+
+                        hasSavedPreviewScroll :: Bool
+                        hasSavedPreviewScroll = case wsNow.editor.activeEditor of
+                            Just ed -> case Map.lookup ed.selectedDoc.id wsNow.cursorState.cursorPositions of
+                                Just cp | cp.ownerId == uid ->
+                                    isJust cp.continuity.previewScrollTop
+                                        || isJust cp.continuity.previewScrollLeft
+                                        || isJust cp.continuity.previewSourceLine
+                                _ -> False
+                            Nothing -> False
+                    when (wsNow.editor.searchPanel.isOpen && not (Txt.null wsNow.editor.searchPanel.query) && not hasSavedPreviewScroll) $
+                        io_ (env.sendEditorCmd CmdScrollActivePreviewMatch)
                 else when wsNow.editor.searchPanel.isOpen $
                     let sp :: SearchPanelState
                         sp = wsNow.editor.searchPanel

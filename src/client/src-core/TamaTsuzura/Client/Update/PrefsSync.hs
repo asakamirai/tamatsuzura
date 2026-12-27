@@ -72,6 +72,7 @@ import           TamaTsuzura.Client.OfflineSync
     ( DeviceLayoutPrefs(..)
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
+    , LocalCursorContinuity
     , NetworkStatus(..)
     , OfflineStore(..)
     , SyncedDisplayPrefs
@@ -79,6 +80,8 @@ import           TamaTsuzura.Client.OfflineSync
     , UserExtensionPrefs(..)
     , applySyncedDisplaySettings
     , clampCursorOffsetToBody
+    , clampLocalCursorContinuityToBody
+    , emptyLocalCursorContinuity
     , extractSyncedDisplaySettings
     , isConflictError
     , isLocalDocumentId
@@ -751,6 +754,7 @@ flushDirtyCursorsToServerWithKeepalive useKeepalive env = do
                                             if Set.member pos.docId needsStampSet
                                                 then max pos.updatedAt now
                                                 else pos.updatedAt
+                                        , continuity   = pos.continuity
                                         })
                                     candidates
 
@@ -853,17 +857,21 @@ flushSelectedCursorPosition env = do
                 docId :: DocumentId
                 docId = ed.selectedDoc.id
 
-                (fallbackOffset, fallbackScroll) = case Map.lookup docId ws.cursorState.cursorPositions of
-                    Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop)
-                    _                             -> (ed.editorStats.selectionEnd, 0)
+                (fallbackOffset, fallbackScroll, fallbackCont) = case Map.lookup docId ws.cursorState.cursorPositions of
+                    Just pos | pos.ownerId == uid -> (pos.cursorOffset, pos.scrollTop, pos.continuity)
+                    _                             -> (ed.editorStats.selectionEnd, 0, emptyLocalCursorContinuity)
+
+                clampedHead :: Int
+                clampedHead = clampCursorOffsetToBody (toText ed.draft.body) fallbackOffset
             in  io_ $ do
                     now <- env.getCurrentUtcTime
                     env.offlineStore.flushCursorPosition DocumentCursorPosition
                         { ownerId      = uid
                         , docId        = docId
-                        , cursorOffset = clampCursorOffsetToBody (toText ed.draft.body) fallbackOffset
+                        , cursorOffset = clampedHead
                         , scrollTop    = normalizeScrollTop fallbackScroll
                         , updatedAt    = now
+                        , continuity   = clampLocalCursorContinuityToBody (toText ed.draft.body) clampedHead fallbackCont
                         }
         _ -> pure ()
     flushDirtyCursorsToServer env
@@ -1037,6 +1045,7 @@ handleServerCursorPositionsSaved env seqNo uid sentSnapshot eRes =
                                                     , cursorOffset = curPos.cursorOffset
                                                     , scrollTop    = curPos.scrollTop
                                                     , updatedAt    = max curPos.updatedAt sentAt
+                                                    , continuity   = curPos.continuity
                                                     }
                                             in  ( Set.delete docId dirtyAcc
                                                 , Set.delete docId stampAcc
@@ -1078,23 +1087,25 @@ handleTriggerSyncPreferencesNow env = do
                 triggerPreferencesAndCursorsSync env
         _ -> pure ()
 
--- | 'CursorPositionTimestamped' アクションを処理する: タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 移動 UTC 日時)
+-- | 'CursorPositionTimestamped' アクションを処理する: タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 継続状態, 移動 UTC 日時)
 handleCursorPositionTimestamped ::
        SessionSeq
     -> UserId
     -> DocumentId
     -> Int
     -> Int
+    -> LocalCursorContinuity
     -> UTCTime
     -> Effect () () ClientState ClientAction
-handleCursorPositionTimestamped seqNo uid docId off scr movedAt = do
+handleCursorPositionTimestamped seqNo uid docId off scr cont movedAt = do
     st <- get
     when (seqNo == st.device.authSessionSeq && currentUserId st == Just uid) $
         modifyWorkspaceM $ \ w -> case Map.lookup docId w.cursorState.cursorPositions of
             Just curPos
                 | curPos.ownerId == uid
                     && curPos.cursorOffset == off
-                    && curPos.scrollTop == scr ->
+                    && curPos.scrollTop == scr
+                    && curPos.continuity == cont ->
                     w
                         { cursorState = w.cursorState
                             { cursorPositions  = Map.insert docId DocumentCursorPosition
@@ -1103,6 +1114,7 @@ handleCursorPositionTimestamped seqNo uid docId off scr movedAt = do
                             , cursorOffset = curPos.cursorOffset
                             , scrollTop    = curPos.scrollTop
                             , updatedAt    = max curPos.updatedAt movedAt
+                            , continuity   = curPos.continuity
                             }
                             w.cursorState.cursorPositions
                             , cursorNeedsStamp = Set.delete docId w.cursorState.cursorNeedsStamp
@@ -1399,5 +1411,5 @@ handlePrefsSyncAction env action = case action of
         handleServerCursorPositionsSaved env a1 a2 a3 a4
     TriggerSyncPreferencesNow ->
         handleTriggerSyncPreferencesNow env
-    CursorPositionTimestamped a1 a2 a3 a4 a5 a6 ->
-        handleCursorPositionTimestamped a1 a2 a3 a4 a5 a6
+    CursorPositionTimestamped a1 a2 a3 a4 a5 a6 a7 ->
+        handleCursorPositionTimestamped a1 a2 a3 a4 a5 a6 a7

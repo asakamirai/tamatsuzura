@@ -567,6 +567,7 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
         -- putCachedAuthProfile で単一キー "current" を原子的に上書きするため、非同期 delete との競合を避ける。
         when transitionToUnauth env.offlineStore.deleteCachedAuthProfile
         env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) Nothing Nothing
+        env.offlineStore.clearSessionUiState (toText st.device.routing.appBasePath) Nothing
         env.sendEditorCmd CmdResetEditor
         env.sendEditorCmd (CmdSetShortcutRecording False)
     if transitionToUnauth
@@ -768,6 +769,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                                     ensureSidebarWorkspaceLoaded env
                                                     schedulePostOpenIdleHydration env
                                                 else do
+                                                    io_ (env.offlineStore.deleteSessionDocUiState appBase uid docId)
                                                     modify $ \ s ->
                                                         modifyWorkspaceWithDevice
                                                             (\ d w ->

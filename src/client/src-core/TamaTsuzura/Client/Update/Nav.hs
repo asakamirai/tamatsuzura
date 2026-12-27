@@ -30,9 +30,10 @@ import           Data.Foldable                   (for_)
 import           Data.Function                   ((&))
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
-import           Data.Maybe                      (isJust, isNothing)
+import           Data.Maybe                      (fromMaybe, isJust, isNothing)
 import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError
@@ -41,6 +42,7 @@ import           TamaTsuzura.Client.Api
     , fetchUserCursorPositions
     , fetchWorkspaceBootstrap
     , getDocument
+    , listDocuments
     )
 import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
@@ -80,6 +82,9 @@ import           TamaTsuzura.Client.OfflineSync
     , mergeLoadedPendingSaves
     , toCachedDocumentSummary
     )
+import qualified TamaTsuzura.Client.OfflineSync  as OS
+    ( SessionUiSnapshot(..)
+    )
 import           TamaTsuzura.Client.QuickPalette
     ( removeMruItem
     )
@@ -91,10 +96,12 @@ import           TamaTsuzura.Client.Routing
 import           TamaTsuzura.Common.Api
     ( BootstrapSection(..)
     , CreateDocumentRequest(..)
+    , DocumentListQuery
     , DocumentStatusFilter(..)
     , FolderListResponse(..)
     , allBootstrapSections
     )
+import           TamaTsuzura.Common.Search       (SearchMatchInfo)
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , UserId
@@ -150,8 +157,11 @@ import           TamaTsuzura.Client.State
     , authModeSession
     , authModeUserId
     , authModeIsSwrPending
+    , asyncReadyMaybe
+    , defaultFilterState
     , workspaceMaybe
     , workspaceWithMode
+    , withWorkspaceOr
     , modifyWorkspace
     , modifyWorkspaceWithDevice
     , advanceResetCountersFrom
@@ -161,11 +171,15 @@ import           TamaTsuzura.Client.State
     , PendingNavigation(..)
     , ConfirmDialog(..)
     , ActiveModal(..)
+    , BacklinksData(..)
+    , BacklinksState(..)
+    , InspectorTab(..)
     , closeDiffBeforeSaveModal
     , closeModalIf
     , ActiveEditor(..)
     , FilterState(..)
     , selectedDocId
+    , selectedDocumentMaybe
     , lruDelete
     , lruLookup
     , DraftReconcileResult(..)
@@ -194,6 +208,9 @@ import           TamaTsuzura.Client.State.Helpers
     , insertCachedDocWithLru
     , touchCachedDoc
     , filterOfflineSummariesForState
+    , computeOfflineSearchMatchesForState
+    , buildListQueryFromFilter
+    , sessionListUiToFilterContext
     , isCurrentDocumentDirty
     , closeSettingsModalStateIfIdle
     , hasBlockingModalOpen
@@ -228,9 +245,11 @@ import           TamaTsuzura.Client.Update.Core
     , triggerSyncNext
     , syncEditorFromCurrentState
     , syncEditorForOpen
+    , ensureTagsAndFoldersLoaded
     , ensureSidebarWorkspaceLoaded
     , ensureFullOfflineStoreLoaded
     , schedulePostOpenIdleHydration
+    , requestDocumentBacklinks
     , requestPersistentStorageIfEligible
     , schedulePersistentStorageCheckAfterIdle
     , loadDocLocalBootstrapWithFallback
@@ -625,6 +644,15 @@ handlePostOpenIdleHydrationFired env seqNo = do
                             <$> fetchWorkspaceBootstrap api sections Nothing Nothing
                 unless shouldPullPrefs $
                     withAuthedApi env (fmap (PrefsSyncAct . ServerCursorPositionsLoaded seqNo uid) . fetchUserCursorPositions)
+            when (ws.ui.inspectorTab == Just InspectorOrganize) $ do
+                ensureTagsAndFoldersLoaded env
+                for_ (selectedDocumentMaybe st) $ \ doc ->
+                    when (ws.drafts.backlinksState.backlinksDocId /= Just doc.id
+                            || (maybe False (.fromCache) (asyncReadyMaybe ws.drafts.backlinksState.backlinksData)
+                                    && st.device.networkStatus == NetworkOnline
+                                    && isJust (authModeSession mode)
+                                    && not (isLocalDocumentId doc.id))) $
+                        requestDocumentBacklinks env doc
             when (not ws.tools.templateModal.serverLoaded && null ws.tools.templates) $
                 io (PrefsSyncAct . CachedTemplatesLoaded seqNo uid <$> env.offlineStore.loadCachedTemplates uid)
             unless ws.tools.quickPalette.localRecentLoaded $
@@ -652,6 +680,17 @@ handleBackgroundProtectedDataChecked env seqNo eSummary = do
                     ensureFullOfflineStoreLoaded env
                 _ -> pure ()
 
+-- | @sessionStorage@ スナップショットから当該ユーザーの起動時一覧フィルタ・開閉オーバーライド・スクロール復元値を解決する (M85 P-STATE-04)。
+resolveBootListUiForUser ::
+       UserId
+    -> ClientState
+    -> Maybe (FilterState, Maybe Bool, Maybe (Int, Int), Bool)
+resolveBootListUiForUser uid st = do
+    snap <- st.device.bootSessionUi
+    if snap.ownerId == uid
+        then fmap sessionListUiToFilterContext snap.listState
+        else Nothing
+
 -- | オフライン起動時にキャッシュ済みサマリ・ドラフト・未同期キュー・カーソル位置・設定を IndexedDB から読み込む。
 loadOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 loadOfflineWorkspace env = do
@@ -662,23 +701,40 @@ loadOfflineWorkspace env = do
 
             authSeq :: SessionSeq
             authSeq = st.device.authSessionSeq
-        modifyWorkspaceM $ \ w -> w
-            { drafts  = w.drafts { draftsLoading = True }
-            , cache   = w.cache
-                { offlineStoreLoading = True
-                , docViewModesLoading = True
+
+            (effFilter, mExpOverride, mPendingScroll, hasNonDefaultCtx) =
+                fromMaybe
+                    (ws.list.filterState, ws.organize.listFiltersExpandedOverride, Nothing, False)
+                    (resolveBootListUiForUser uid st)
+        modifyWorkspaceWithDeviceM $ \ d w ->
+            ( d
+                { routing = d.routing
+                    { suppressInitialDraftAutoOpen =
+                        d.routing.suppressInitialDraftAutoOpen
+                            || (d.wasPageDiscarded && hasNonDefaultCtx)
+                    }
                 }
-            , cursorState = w.cursorState { cursorPositionsLoading = True }
-            , account = w.account
-                { prefsSync     = w.account.prefsSync { prefsLocalLoading = True }
-                , workspaceLoad = w.account.workspaceLoad
-                { workspaceBootstrapped   = True
-                , listDataRequested       = True
-                , tagsFoldersRequested    = True
-                , fullOfflineStoreLoading = True
+            , w
+                { list     = w.list { filterState = effFilter }
+                , organize = w.organize { listFiltersExpandedOverride = mExpOverride }
+                , drafts   = w.drafts { draftsLoading = True }
+                , cache    = w.cache
+                    { offlineStoreLoading = True
+                    , docViewModesLoading = True
+                    }
+                , cursorState = w.cursorState { cursorPositionsLoading = True }
+                , account  = w.account
+                    { prefsSync     = w.account.prefsSync { prefsLocalLoading = True }
+                    , workspaceLoad = w.account.workspaceLoad
+                        { workspaceBootstrapped    = True
+                        , listDataRequested        = True
+                        , tagsFoldersRequested     = True
+                        , fullOfflineStoreLoading  = True
+                        , pendingListScrollRestore = mPendingScroll
+                        }
+                    }
                 }
-                }
-            }
+            )
         io $ do
             eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
             ePending   <- env.offlineStore.listPendingSaves uid
@@ -857,7 +913,7 @@ maybeOpenInitialDocument :: ClientEnv -> SessionSeq -> Effect () () ClientState 
 maybeOpenInitialDocument env seqNo = do
     stMid <- get
     for_ (workspaceMaybe stMid) $ \ wsMid ->
-        unless stMid.device.routing.initialRoutePending $
+        unless stMid.device.routing.initialRoutePending $ do
             if stMid.device.routing.suppressInitialDraftAutoOpen
                 then do
                     modifyDeviceM (\ d -> d { routing = d.routing { suppressInitialDraftAutoOpen = False } })
@@ -875,6 +931,15 @@ maybeOpenInitialDocument env seqNo = do
                             modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
                     Nothing ->
                         maybeAutoOpenLatestDraft env seqNo
+            stEnd <- get
+            when (withWorkspaceOr False (\ w -> isNothing w.editor.activeEditor && isNothing w.editor.openingDocumentId) stEnd) $
+                modifyWorkspaceM $ \ w -> w
+                    { account = w.account
+                        { workspaceLoad = w.account.workspaceLoad
+                            { initialDocUiRestorePending = False
+                            }
+                        }
+                    }
 
 maybeAutoOpenLatestDraft :: ClientEnv -> SessionSeq -> Effect () () ClientState ClientAction
 maybeAutoOpenLatestDraft env seqNo = do
@@ -972,22 +1037,51 @@ postOfflineStoreLoaded env seqNo = do
     modifyWorkspaceM (\ w -> w { cache = w.cache { offlineStoreLoading = False } })
     stAfter <- get
     for_ (workspaceWithMode stAfter) $ \ (modeAfter, wsAfter) -> do
-        when wsAfter.cache.isServingOfflineCache $
-            let cachedSummaries :: [DocumentSummary]
-                cachedSummaries = filterOfflineSummariesForState (authModeUserId modeAfter) stAfter
-            in  modifyWorkspaceWithDeviceM $ \ d w ->
-                    let keepError :: Bool
-                        keepError = case d.connectionStatus of
-                            ConnError{} -> True
-                            _           -> isStickyRouteError env.messages d.lastError
-                    in  ( d { lastError = if null cachedSummaries || keepError then d.lastError else Nothing }
-                        , w
-                            { list = w.list
-                                { documentSummaries = cachedSummaries
-                                , totalDocuments    = length cachedSummaries
+        when wsAfter.cache.isServingOfflineCache $ do
+            let uid :: UserId
+                uid = authModeUserId modeAfter
+
+                cachedSummaries :: [DocumentSummary]
+                cachedSummaries = filterOfflineSummariesForState uid stAfter
+
+                cachedMatches :: Map DocumentId SearchMatchInfo
+                cachedMatches = computeOfflineSearchMatchesForState uid stAfter
+
+                searchQuery :: Text
+                searchQuery = Txt.strip wsAfter.list.filterState.searchInput
+
+                mImmediateScroll :: Maybe (Int, Int)
+                mImmediateScroll
+                    | Txt.null searchQuery = wsAfter.account.workspaceLoad.pendingListScrollRestore
+                    | otherwise            = Nothing
+            modifyWorkspaceWithDeviceM $ \ d w ->
+                let keepError :: Bool
+                    keepError = case d.connectionStatus of
+                        ConnError{} -> True
+                        _           -> isStickyRouteError env.messages d.lastError
+                in  ( d { lastError = if null cachedSummaries || keepError then d.lastError else Nothing }
+                    , w
+                        { list     = w.list
+                            { documentSummaries = cachedSummaries
+                            , totalDocuments    = length cachedSummaries
+                            }
+                        , organize = w.organize
+                            { savedSearch = w.organize.savedSearch { listSearchMatches = cachedMatches }
+                            }
+                        , account  = w.account
+                            { workspaceLoad = w.account.workspaceLoad
+                                { pendingListScrollRestore =
+                                    if Txt.null searchQuery
+                                        then Nothing
+                                        else w.account.workspaceLoad.pendingListScrollRestore
                                 }
                             }
-                        )
+                        }
+                    )
+            for_ mImmediateScroll $ \ (listTop, sideTop) ->
+                io_ (env.offlineStore.restoreSessionListScroll listTop sideTop)
+            unless (Txt.null searchQuery) $
+                io (OfflineSyncAct . OfflineBodySearchFinished seqNo wsAfter.list.listRequestSeq <$> env.offlineStore.searchCachedDocumentsWithMatches uid searchQuery)
         stMid <- get
         for_ (workspaceMaybe stMid) $ \ wsMid ->
             -- 起動ブートストラップ中は DraftsLoaded・CursorPositionsLoaded・DocViewModesLoaded と合流してから
@@ -1167,6 +1261,7 @@ discardLocalUnsyncedDocument env docId = do
             env.draftStorage.deleteStoredDraft uid docId
             env.offlineStore.deleteCursorPosition uid docId
             env.offlineStore.deleteDocViewMode uid docId
+            env.offlineStore.deleteSessionDocUiState (toText stBefore.device.routing.appBasePath) uid docId
             env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) (Just uid) (Just docId)
             env.offlineStore.broadcastTabEvent (TabDocDeleted uid docId TabPermanentDelete)
         when wasSelected $ do
@@ -1195,46 +1290,79 @@ loadAuthenticatedWorkspace env = do
                 isOnline :: Bool
                 isOnline = st.device.networkStatus == NetworkOnline
 
+                (effFilter, mExpOverride, mPendingScroll, hasNonDefaultCtx) =
+                    fromMaybe
+                        (ws.list.filterState, ws.organize.listFiltersExpandedOverride, Nothing, False)
+                        (resolveBootListUiForUser uid st)
+
+                needsCustomDocsQuery :: Bool
+                needsCustomDocsQuery =
+                    isOnline && effFilter /= (defaultFilterState { status = effFilter.status })
+
+                mCustomDocsQuery :: Maybe DocumentListQuery
+                mCustomDocsQuery
+                    | needsCustomDocsQuery = case buildListQueryFromFilter effFilter of
+                        Right q -> Just q
+                        Left _  -> Nothing
+                    | otherwise = Nothing
+
                 sections :: Set.Set BootstrapSection
                 sections
-                    | isOnline  = allBootstrapSections
-                    | otherwise = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
-            modifyWorkspaceM $ \ w -> w
-                { list    = w.list
-                    { listRequestSeq     = nextListSeq
-                    , isLoadingDocuments = True
+                    | isOnline && isJust mCustomDocsQuery = Set.delete BootstrapDocuments allBootstrapSections
+                    | isOnline                            = allBootstrapSections
+                    | otherwise                           = Set.fromList [BootstrapDocuments, BootstrapTags, BootstrapFolders]
+            modifyWorkspaceWithDeviceM $ \ d w ->
+                ( d
+                    { routing = d.routing
+                        { suppressInitialDraftAutoOpen =
+                            d.routing.suppressInitialDraftAutoOpen
+                                || (d.wasPageDiscarded && hasNonDefaultCtx)
+                        }
                     }
-                , drafts  = w.drafts { draftsLoading = True }
-                , cache   = w.cache
-                    { offlineStoreLoading = True
-                    , docViewModesLoading = True
+                , w
+                    { list     = w.list
+                        { filterState        = effFilter
+                        , listRequestSeq     = nextListSeq
+                        , isLoadingDocuments = True
+                        }
+                    , organize = w.organize
+                        { listFiltersExpandedOverride = mExpOverride
+                        }
+                    , drafts   = w.drafts { draftsLoading = True }
+                    , cache    = w.cache
+                        { offlineStoreLoading = True
+                        , docViewModesLoading = True
+                        }
+                    , cursorState = w.cursorState { cursorPositionsLoading = True }
+                    , tools    = w.tools
+                        { templateModal = if isOnline
+                            then w.tools.templateModal { loading = True, requestSeq = nextTplSeq }
+                            else w.tools.templateModal
+                        }
+                    , account  = w.account
+                        { prefsSync     = w.account.prefsSync
+                            { prefsLocalLoading = True
+                            , prefsSyncStatus   = if isOnline then PrefsSyncSyncing else w.account.prefsSync.prefsSyncStatus
+                            }
+                        , workspaceLoad = w.account.workspaceLoad
+                            { workspaceBootstrapped    = True
+                            , listDataRequested        = True
+                            , tagsFoldersRequested     = True
+                            , templatesRequested       = isOnline || w.account.workspaceLoad.templatesRequested
+                            , fullOfflineStoreLoading  = True
+                            , serverPrefsSyncRequested = isOnline || w.account.workspaceLoad.serverPrefsSyncRequested
+                            , bgHydrationScheduled     = True
+                            , pendingListScrollRestore = mPendingScroll
+                            }
+                        }
                     }
-                , cursorState = w.cursorState { cursorPositionsLoading = True }
-                , tools   = w.tools
-                    { templateModal = if isOnline
-                        then w.tools.templateModal { loading = True, requestSeq = nextTplSeq }
-                        else w.tools.templateModal
-                    }
-                , account = w.account
-                    { prefsSync     = w.account.prefsSync
-                    { prefsLocalLoading = True
-                    , prefsSyncStatus   = if isOnline then PrefsSyncSyncing else w.account.prefsSync.prefsSyncStatus
-                    }
-                    , workspaceLoad = w.account.workspaceLoad
-                    { workspaceBootstrapped    = True
-                    , listDataRequested        = True
-                    , tagsFoldersRequested     = True
-                    , templatesRequested       = isOnline || w.account.workspaceLoad.templatesRequested
-                    , fullOfflineStoreLoading  = True
-                    , serverPrefsSyncRequested = isOnline || w.account.workspaceLoad.serverPrefsSyncRequested
-                    , bgHydrationScheduled     = True
-                    }
-                    }
-                }
+                )
             withAuthedApi env $ \ api -> do
                 now <- env.getCurrentUtcTime
-                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid ws.list.filterState.status sections now
-                    <$> fetchWorkspaceBootstrap api sections (Just ws.list.filterState.status) Nothing
+                LifecycleAct . WorkspaceBootstrapLoaded authSeq nextListSeq nextTplSeq uid effFilter.status sections now
+                    <$> fetchWorkspaceBootstrap api sections (Just effFilter.status) Nothing
+            for_ mCustomDocsQuery $ \ customQuery ->
+                withAuthedApi env (\ api -> DocumentsAct . DocumentsLoaded authSeq nextListSeq <$> listDocuments api customQuery)
             io $ do
                 eSummaries <- env.offlineStore.listCachedDocumentSummaries uid
                 ePending   <- env.offlineStore.listPendingSaves uid

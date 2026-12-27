@@ -26,13 +26,17 @@ module TamaTsuzura.Client.State.UiHelpers
     , resolveStateMessages
     , canCustomizeShortcuts
     , safeIndexList
-      -- * エディタ／ショートカット同期ペイロードと自動フォーカス
+      -- * エディタ／ショートカット同期ペイロードと自動フォーカス・セッション UI 継続
     , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorRecord
     , lookupClampedCursorPosition
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
+    , buildSessionUiSyncPayload
+    , sessionListUiToFilterContext
       -- * クイックスイッチャー／見出しパレット候補
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
@@ -88,7 +92,8 @@ import           TamaTsuzura.Client.FolderTree
     ( FolderSelection(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( ResolvedLocale
+    ( EditorToolsUiMessages(..)
+    , ResolvedLocale
     , UiMessages(..)
     )
 import           TamaTsuzura.Client.I18n.En          (resolveUiMessages)
@@ -113,11 +118,16 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentCursorPosition(..)
     , ExtQuickBarMode(..)
     , LayoutDensity(..)
+    , LocalCursorContinuity(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
+    , SessionActiveDocSync(..)
+    , SessionListSync(..)
+    , SessionListUiState(..)
+    , SessionSearchUiState(..)
+    , SessionUiSyncPayload(..)
     , SyncedDisplaySettings(..)
-    , clampCursorOffsetToBody
-    , normalizeScrollTop
+    , clampCursorPositionToBody
     , resolveUiLocale
     )
 import           TamaTsuzura.Client.QuickPalette
@@ -164,6 +174,7 @@ import           TamaTsuzura.Client.State
     , StatusNotice(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
+    , WorkspaceLoadState(..)
     , WsAccountState(..)
     , WsToolsState(..)
     , WsUiState(..)
@@ -182,9 +193,14 @@ import           TamaTsuzura.Client.State
     , authModeUserId
     , closeAllMenus
     , closeOverflowMenusOnly
+    , defaultFilterState
     , emptyAccountSettingsState
+    , filterSelectedTags
+    , filterTagFilterMode
+    , filterUntaggedOnly
     , isAccountSettingsBusy
     , isBlockingActiveModal
+    , mkTagFilterFromList
     , modifyDevice
     , modifyWorkspace
     , publicShareDocumentMaybe
@@ -196,7 +212,9 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.DocHelpers (isCurrentDocumentDirty)
 import           TamaTsuzura.Common.Api
-    ( TagFilter(..)
+    ( DocumentSortOrder(..)
+    , DocumentStatusFilter(..)
+    , TagFilter(..)
     , defaultDocumentSortOrder
     )
 import           TamaTsuzura.Common.Auth             (UserId)
@@ -205,7 +223,10 @@ import           TamaTsuzura.Common.Document
     , DocumentFormat(..)
     , DocumentId
     , DocumentSummary(..)
+    , Tag
     , isTrashed
+    , mkFolderPath
+    , mkTag
     , toDocumentSummary
     )
 import           TamaTsuzura.Common.InlineDiff       (DiffDisplayMode(..))
@@ -450,15 +471,21 @@ shouldAutoFocusEditorOnOpen state = withWorkspaceOr False checkWs state
                 && isNothing ws.ui.activeModal
                 && isNothing ws.ui.activeConfirm
 
--- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
--- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
-lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
-lookupClampedCursorPosition docId bodyText state = do
+-- | 指定文書の記憶済みカーソル・選択・スクロール・折りたたみレコードを現在ユーザー所有分で参照し、
+-- 現在の本文長・総行数へ安全にクランプした 'DocumentCursorPosition' を返す (M85 P-STATE-01 / P-STATE-04)。
+lookupClampedCursorRecord :: DocumentId -> Text -> ClientState -> Maybe DocumentCursorPosition
+lookupClampedCursorRecord docId bodyText state = do
     (mode, ws) <- workspaceWithMode state
     pos <- Map.lookup docId ws.cursorState.cursorPositions
     if pos.ownerId == authModeUserId mode
-        then Just (clampCursorOffsetToBody bodyText pos.cursorOffset, normalizeScrollTop pos.scrollTop)
+        then Just (clampCursorPositionToBody bodyText pos)
         else Nothing
+
+-- | 指定文書の記憶済みカーソル・スクロール位置を現在ユーザー所有分で参照し、
+-- 現在の本文長へ安全にクランプした @(cursorOffset, scrollTop)@ を返す。
+lookupClampedCursorPosition :: DocumentId -> Text -> ClientState -> Maybe (Int, Int)
+lookupClampedCursorPosition docId bodyText state =
+    fmap (\ pos -> (pos.cursorOffset, pos.scrollTop)) (lookupClampedCursorRecord docId bodyText state)
 
 -- | 現在のクライアント状態から CodeMirror 6 同期ペイロードを構築する (非オープン更新向け、自動フォーカスなし)。
 buildEditorSyncPayload :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
@@ -468,7 +495,19 @@ buildEditorSyncPayload msgs shouldResetHistory =
 -- | 文書オープン／再オープン向けに、記憶済みカーソル・スクロール位置の復元および
 -- 環境別の自動フォーカス判定を組み込んだ CodeMirror 6 同期ペイロードを構築する。
 buildEditorSyncPayloadForOpen :: UiMessages -> Bool -> ClientState -> Maybe EditorSyncPayload
-buildEditorSyncPayloadForOpen msgs shouldResetHistory state = do
+buildEditorSyncPayloadForOpen msgs shouldResetHistory =
+    buildEditorSyncPayloadForOpenWithResume msgs shouldResetHistory False False
+
+-- | メモリ破棄復帰時のカーソル行ハイライトおよび 1 タップ入力再開チップ指定を伴って
+-- 文書オープン用 CodeMirror 6 同期ペイロードを構築する (M85 P-STATE-01 / P-STATE-04 / P-STATE-05)。
+buildEditorSyncPayloadForOpenWithResume ::
+       UiMessages
+    -> Bool
+    -> Bool
+    -> Bool
+    -> ClientState
+    -> Maybe EditorSyncPayload
+buildEditorSyncPayloadForOpenWithResume msgs shouldResetHistory resumeHighlightFlag showResumeChipFlag state = do
     ws <- workspaceMaybe state
     ed <- ws.editor.activeEditor
     let doc :: Document
@@ -477,20 +516,39 @@ buildEditorSyncPayloadForOpen msgs shouldResetHistory state = do
         bodyText :: Text
         bodyText = toText ed.draft.body
 
-        mRestored :: Maybe (Int, Int)
-        mRestored = lookupClampedCursorPosition doc.id bodyText state
+        mRestored :: Maybe DocumentCursorPosition
+        mRestored = lookupClampedCursorRecord doc.id bodyText state
+
+        readOnlyDoc :: Bool
+        readOnlyDoc = isTrashed doc
+
+        effMsgs :: UiMessages
+        effMsgs = resolveStateMessages state
     Just EditorSyncPayload
-        { docId               = toText doc.id
-        , version             = state.device.editorSyncVersion
-        , body                = bodyText
-        , format              = ed.draft.format
-        , readOnly            = isTrashed doc
-        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
-        , resetHistory        = shouldResetHistory
-        , selection           = Nothing
-        , initialCursorOffset = fmap fst mRestored
-        , initialScrollTop    = fmap snd mRestored
-        , autoFocus           = shouldAutoFocusEditorOnOpen state
+        { docId                    = toText doc.id
+        , version                  = state.device.editorSyncVersion
+        , body                     = bodyText
+        , format                   = ed.draft.format
+        , readOnly                 = readOnlyDoc
+        , placeholder              = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
+        , resetHistory             = shouldResetHistory
+        , selection                = Nothing
+        , initialCursorOffset      = fmap (.cursorOffset) mRestored
+        , initialSelectionAnchor   = mRestored >>= (.continuity.selectionAnchor)
+        , initialScrollTop         = fmap (.scrollTop) mRestored
+        , initialTopVisibleLine    = mRestored >>= (.continuity.topVisibleLine)
+        , initialPreviewScrollTop  = mRestored >>= (.continuity.previewScrollTop)
+        , initialPreviewScrollLeft = mRestored >>= (.continuity.previewScrollLeft)
+        , initialPreviewSourceLine = mRestored >>= (.continuity.previewSourceLine)
+        , initialFoldedRanges      =
+            if ed.draft.format == FormatMarkdown
+                then maybe [] (.continuity.foldedRanges) mRestored
+                else []
+        , autoFocus                = shouldAutoFocusEditorOnOpen state
+        , isPreviewOnlyMode        = ws.editor.editorViewMode == ModePreview
+        , resumeHighlight          = resumeHighlightFlag
+        , showResumeFocusChip      = showResumeChipFlag && not readOnlyDoc
+        , resumeChipLabel          = effMsgs.editorToolsUi.actionResumeTyping
         }
 
 -- | 任意の選択範囲指定付きで CodeMirror 6 同期ペイロードを構築する。
@@ -504,18 +562,154 @@ buildEditorSyncPayloadWithSelection msgs shouldResetHistory mSel state = do
     ws <- workspaceMaybe state
     ed <- ws.editor.activeEditor
     Just EditorSyncPayload
-        { docId               = toText ed.selectedDoc.id
-        , version             = state.device.editorSyncVersion
-        , body                = toText ed.draft.body
-        , format              = ed.draft.format
-        , readOnly            = isTrashed ed.selectedDoc
-        , placeholder         = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
-        , resetHistory        = shouldResetHistory
-        , selection           = mSel
-        , initialCursorOffset = Nothing
-        , initialScrollTop    = Nothing
-        , autoFocus           = False
+        { docId                    = toText ed.selectedDoc.id
+        , version                  = state.device.editorSyncVersion
+        , body                     = toText ed.draft.body
+        , format                   = ed.draft.format
+        , readOnly                 = isTrashed ed.selectedDoc
+        , placeholder              = formatEditorPlaceholderWithCustom msgs state.device.shortcutPlatform ws.tools.customShortcuts
+        , resetHistory             = shouldResetHistory
+        , selection                = mSel
+        , initialCursorOffset      = Nothing
+        , initialSelectionAnchor   = Nothing
+        , initialScrollTop         = Nothing
+        , initialTopVisibleLine    = Nothing
+        , initialPreviewScrollTop  = Nothing
+        , initialPreviewScrollLeft = Nothing
+        , initialPreviewSourceLine = Nothing
+        , initialFoldedRanges      = []
+        , autoFocus                = False
+        , isPreviewOnlyMode        = ws.editor.editorViewMode == ModePreview
+        , resumeHighlight          = False
+        , showResumeFocusChip      = False
+        , resumeChipLabel          = ""
         }
+
+-- | 現在のクライアント状態から @sessionStorage@ UI 継続ストアへ同期すべきペイロードを純粋に構築する (M85 P-STATE-03 / P-STATE-04)。
+-- 初回文書 UI 復元完了前 ('initialDocUiRestorePending') は @activeDoc@ を省略し、
+-- 文書ダイレクト起動で一覧未要求の間は @listState@ を省略して既存の @sessionStorage@ 記録を保護する。
+buildSessionUiSyncPayload :: ClientState -> Maybe SessionUiSyncPayload
+buildSessionUiSyncPayload state = case state.session of
+    SessionWorkspace mode ws | not ws.ui.isLoggingOut ->
+        let uid :: UserId
+            uid = authModeUserId mode
+
+            appBase :: Text
+            appBase = toText state.device.routing.appBasePath
+
+            mActiveDoc :: Maybe SessionActiveDocSync
+            mActiveDoc
+                | ws.account.workspaceLoad.initialDocUiRestorePending = Nothing
+                | otherwise = fmap
+                    (\ ed -> SessionActiveDocSync
+                        { docId        = ed.selectedDoc.id
+                        , searchPanel  = SessionSearchUiState
+                            { isOpen        = ws.editor.searchPanel.isOpen
+                            , showReplace   = ws.editor.searchPanel.showReplace
+                            , query         = ws.editor.searchPanel.query
+                            , replacement   = ws.editor.searchPanel.replacement
+                            , caseSensitive = ws.editor.searchPanel.caseSensitive
+                            , wholeWord     = ws.editor.searchPanel.wholeWord
+                            , useRegex      = ws.editor.searchPanel.useRegex
+                            }
+                        , inspectorTab = ws.ui.inspectorTab
+                        }
+                    )
+                    ws.editor.activeEditor
+
+            mListSync :: Maybe SessionListSync
+            mListSync
+                | ws.account.workspaceLoad.listDataRequested || ws.cache.isServingOfflineCache =
+                    let flt :: FilterState
+                        flt = ws.list.filterState
+
+                        (mFolderTxt, isUnfoldered) = case flt.folderSelection of
+                            FolderSelectAll     -> (Nothing, False)
+                            FolderSelectRoot    -> (Nothing, True)
+                            FolderSelectPath fp -> (Just (toText fp), False)
+                    in  Just SessionListSync
+                            { status            = flt.status
+                            , searchInput       = flt.searchInput
+                            , tags              = map toText (filterSelectedTags flt)
+                            , tagMode           = filterTagFilterMode flt
+                            , untagged          = filterUntaggedOnly flt
+                            , folder            = mFolderTxt
+                            , unfoldered        = isUnfoldered
+                            , includeSubfolders = flt.includeSubfolders
+                            , selectedFormat    = flt.selectedFormat
+                            , onlyPinned        = flt.onlyPinned
+                            , sortOrder         = flt.sortOrder
+                            , filtersExpanded   = ws.organize.listFiltersExpandedOverride
+                            }
+                | otherwise = Nothing
+        in  if isJust mActiveDoc || isJust mListSync
+                then Just SessionUiSyncPayload
+                    { appBasePath = appBase
+                    , ownerId     = uid
+                    , activeDoc   = mActiveDoc
+                    , listState   = mListSync
+                    }
+                else Nothing
+    _ -> Nothing
+
+-- | @sessionStorage@ から読み取った 'SessionListUiState' を検証済みの 'FilterState'・
+-- 詳細フィルタ開閉オーバーライド・一覧スクロール復元値・非既定コンテキスト有無へ純粋に変換する (M85 P-STATE-04)。
+sessionListUiToFilterContext ::
+       SessionListUiState
+    -> (FilterState, Maybe Bool, Maybe (Int, Int), Bool)
+sessionListUiToFilterContext listUi =
+    let parsedTags :: [Tag]
+        parsedTags =
+            [ tg
+            | rawTag <- listUi.tags
+            , Right tg <- [mkTag rawTag]
+            ]
+
+        tagSel :: TagFilter
+        tagSel
+            | listUi.untagged = TagFilterUntagged
+            | otherwise       = mkTagFilterFromList parsedTags listUi.tagMode
+
+        folderSel :: FolderSelection
+        folderSel
+            | listUi.unfoldered = FolderSelectRoot
+            | otherwise =
+                maybe
+                    FolderSelectAll
+                    FolderSelectPath
+                    (listUi.folder >>= (either (const Nothing) Just . mkFolderPath))
+
+        effSort :: DocumentSortOrder
+        effSort = case (listUi.status, listUi.sortOrder) of
+            (StatusTrashed, ord) -> ord
+            (_, SortDeletedDesc) -> defaultDocumentSortOrder
+            (_, SortDeletedAsc)  -> defaultDocumentSortOrder
+            (_, ord)             -> ord
+
+        restoredFilter :: FilterState
+        restoredFilter = FilterState
+            { status            = listUi.status
+            , searchInput       = listUi.searchInput
+            , tagSelection      = tagSel
+            , selectedFormat    = listUi.selectedFormat
+            , onlyPinned        = listUi.onlyPinned
+            , folderSelection   = folderSel
+            , includeSubfolders = listUi.includeSubfolders
+            , sortOrder         = effSort
+            }
+
+        mScroll :: Maybe (Int, Int)
+        mScroll =
+            if listUi.listScrollTop > 0 || listUi.sidebarScrollTop > 0
+                then Just (max 0 listUi.listScrollTop, max 0 listUi.sidebarScrollTop)
+                else Nothing
+
+        hasNonDefault :: Bool
+        hasNonDefault =
+            restoredFilter /= defaultFilterState
+                || isJust listUi.filtersExpanded
+                || isJust mScroll
+    in  (restoredFilter, listUi.filtersExpanded, mScroll, hasNonDefault)
 
 -- | 現在のプラットフォーム・有効拡張・非空マクロスロット・カスタムショートカットから JS 側ディスパッチ同期ペイロードを構築する。
 buildShortcutSyncPayload :: UiMessages -> ClientState -> ShortcutSyncPayload

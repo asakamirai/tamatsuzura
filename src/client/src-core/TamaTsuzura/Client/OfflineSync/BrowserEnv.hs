@@ -1,4 +1,7 @@
 {-# LANGUAGE CPP                   #-}
+#ifdef WASM
+{-# LANGUAGE OverloadedRecordDot   #-}
+#endif
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -26,31 +29,40 @@ module TamaTsuzura.Client.OfflineSync.BrowserEnv
     , coarsePointerSub
     ) where
 
-import           Data.Aeson                               (FromJSON(..))
-import qualified Data.Aeson                               as Aeson
-import           Data.Text                                (Text)
-import qualified Data.Text.Encoding                       as TxtEnc
-import           Miso.Effect                              (Sub)
+import           Data.Aeson                                  (FromJSON(..))
+import qualified Data.Aeson                                  as Aeson
+import qualified Data.Aeson.Types                            as AesonTypes
+import           Data.Text                                   (Text)
+import qualified Data.Text.Encoding                          as TxtEnc
+import           Miso.Effect                                 (Sub)
+import           TamaTsuzura.Client.OfflineSync.PrefsStorage
+    ( SessionUiSnapshot(..)
+    , SessionUiSyncPayload
+#ifdef WASM
+    , decodeSessionUiSnapshotJson
+    , encodeSessionUiSyncPayloadJson
+#endif
+    )
 import           TamaTsuzura.Client.OfflineSync.Settings
     ( DisplaySettings(..)
     , defaultDisplaySettings
     )
-import           TamaTsuzura.Common.Auth                  (UserId)
+import           TamaTsuzura.Common.Auth                     (UserId)
 #ifdef WASM
-import           Data.Maybe                               (fromMaybe)
-import qualified Data.Text                                as Txt
-import           GHC.Wasm.Prim                            (JSVal)
-import           Miso.DSL                                 (asyncCallback1, fromJSVal, toJSVal)
+import           Data.Maybe                                  (fromMaybe)
+import qualified Data.Text                                   as Txt
+import           GHC.Wasm.Prim                               (JSVal)
+import           Miso.DSL                                    (asyncCallback1, fromJSVal, toJSVal)
 import           TamaTsuzura.Client.OfflineSync.SyncModel
     ( NetworkStatus(..)
     , TabSyncEvent
     , decodeTabSyncEventJson
     )
-import           TamaTsuzura.Common.Document              (DocumentId, mkDocumentId)
-import           TamaTsuzura.Common.Text                  (ToText(..))
+import           TamaTsuzura.Common.Document                 (DocumentId, mkDocumentId)
+import           TamaTsuzura.Common.Text                     (ToText(..))
 #else
-import           TamaTsuzura.Client.OfflineSync.SyncModel (NetworkStatus, TabSyncEvent)
-import           TamaTsuzura.Common.Document              (DocumentId)
+import           TamaTsuzura.Client.OfflineSync.SyncModel    (NetworkStatus, TabSyncEvent)
+import           TamaTsuzura.Common.Document                 (DocumentId)
 #endif
 
 -- | 起動時にブラウザから同期取得できる端末・表示設定・ビューポート・ルート情報の一括スナップショット (M83 P-BOOT-03)。
@@ -80,6 +92,8 @@ data BootDeviceSnapshot = BootDeviceSnapshot
       -- ^ 起動時の @navigator.onLine@ 状態
     , snapInitialPathname      :: !Text
       -- ^ 起動時の @window.location.pathname@
+    , snapSessionUiState       :: !(Maybe SessionUiSnapshot)
+      -- ^ 起動時に @sessionStorage@ から同期読み取りした UI 継続スナップショット (M85 P-STATE-03 / P-STATE-04 / P-STATE-05)
     } deriving (Eq)
 
 #ifndef WASM
@@ -101,6 +115,7 @@ instance FromJSON BootDeviceSnapshot where
             <*> obj Aeson..:? "wasPageDiscarded"     Aeson..!= False
             <*> obj Aeson..:? "isBrowserOnline"      Aeson..!= True
             <*> obj Aeson..:? "initialPathname"      Aeson..!= ""
+            <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "sessionUiState")
 
 -- | JS 側の @readBootDeviceSnapshotJson()@ が返した JSON 文字列から 'BootDeviceSnapshot' を純粋にデコードする。
 decodeBootDeviceSnapshotJson :: Text -> Maybe BootDeviceSnapshot
@@ -139,6 +154,18 @@ data BrowserEnvPort = BrowserEnvPort
       -- ^ PWA スタンドアロン最終閲覧文書記憶を消去する (引数両方 'Nothing' でセッション終了時無条件消去、所有者のみ指定で PWA 内一覧遷移消去、文書 ID 指定で対象一致時のみ消去)
     , promotePwaLastOpenedDoc  :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
       -- ^ オフライン仮 ID (@local-*@) の同期昇格時に PWA 最終閲覧文書記憶の文書 ID を追従更新する
+    , loadSessionUiSnapshot    :: !(Text -> Maybe UserId -> IO (Maybe SessionUiSnapshot))
+      -- ^ @sessionStorage@ から @(appBasePath, ownerId)@ 単位の UI 継続スナップショットを読み取る (M85)
+    , saveSessionUiSnapshot    :: !(SessionUiSyncPayload -> IO ())
+      -- ^ @sessionStorage@ へ現在文書・一覧画面の UI 継続スナップショットを保存する (M85)
+    , clearSessionUiState      :: !(Text -> Maybe UserId -> IO ())
+      -- ^ @sessionStorage@ の UI 継続スナップショットを即時消去する (ログアウト・401・アカウント切替時の M33 防御)
+    , deleteSessionDocUiState  :: !(Text -> UserId -> DocumentId -> IO ())
+      -- ^ 完全削除された文書の UI 継続エントリを @sessionStorage@ から除去する (M85)
+    , promoteSessionDocUiState :: !(Text -> UserId -> DocumentId -> DocumentId -> IO ())
+      -- ^ オフライン仮 ID (@local-*@) の昇格時に @sessionStorage@ の文書 UI キーを移行する (M85)
+    , restoreSessionListScroll :: !(Int -> Int -> IO ())
+      -- ^ 一覧ファースト復元完了後に @.tt-doc-list-wrap@ と @#tt-doc-sidebar@ のスクロール位置を復元する (M85)
     }
 
 -- | 何もしない既定の 'BrowserEnvPort' (テストや非 Wasm ビルド用)。
@@ -159,6 +186,12 @@ noopBrowserEnvPort = BrowserEnvPort
     , savePwaLastOpenedDoc     = \ _ _ _ -> pure ()
     , clearPwaLastOpenedDoc    = \ _ _ _ -> pure ()
     , promotePwaLastOpenedDoc  = \ _ _ _ _ -> pure ()
+    , loadSessionUiSnapshot    = \ _ _ -> pure Nothing
+    , saveSessionUiSnapshot    = \ _ -> pure ()
+    , clearSessionUiState      = \ _ _ -> pure ()
+    , deleteSessionDocUiState  = \ _ _ _ -> pure ()
+    , promoteSessionDocUiState = \ _ _ _ _ -> pure ()
+    , restoreSessionListScroll = \ _ _ -> pure ()
     }
 
 #ifdef WASM
@@ -257,6 +290,30 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "(() => { const p = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwa; if (p && typeof p.promoteLastOpenedDoc === 'function') { p.promoteLastOpenedDoc($1, $2, $3, $4); } })()"
     jsPromotePwaLastOpenedDoc :: JSVal -> JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.loadSessionUiSnapshotJson === 'function') ? String(o.loadSessionUiSnapshotJson($1) || '') : ''; })()"
+    jsLoadSessionUiSnapshotJson :: JSVal -> IO JSVal
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.saveSessionUiSnapshot === 'function') { o.saveSessionUiSnapshot($1); } })()"
+    jsSaveSessionUiSnapshot :: JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.clearSessionUiState === 'function') { o.clearSessionUiState($1, $2); } })()"
+    jsClearSessionUiState :: JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.deleteSessionDocUiState === 'function') { o.deleteSessionDocUiState($1, $2, $3); } })()"
+    jsDeleteSessionDocUiState :: JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.promoteSessionDocUiState === 'function') { o.promoteSessionDocUiState($1, $2, $3, $4); } })()"
+    jsPromoteSessionDocUiState :: JSVal -> JSVal -> JSVal -> JSVal -> IO ()
+
+foreign import javascript unsafe
+    "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.restoreSessionListScroll === 'function') { o.restoreSessionListScroll($1, $2); } })()"
+    jsRestoreSessionListScroll :: Int -> Int -> IO ()
 #endif
 
 -- | ブラウザの JSFFI ブリッジを用いる標準 'BrowserEnvPort'。
@@ -279,6 +336,12 @@ browserBrowserEnvPort = BrowserEnvPort
     , savePwaLastOpenedDoc     = savePwaLastOpenedDocBrowser
     , clearPwaLastOpenedDoc    = clearPwaLastOpenedDocBrowser
     , promotePwaLastOpenedDoc  = promotePwaLastOpenedDocBrowser
+    , loadSessionUiSnapshot    = loadSessionUiSnapshotBrowser
+    , saveSessionUiSnapshot    = saveSessionUiSnapshotBrowser
+    , clearSessionUiState      = clearSessionUiStateBrowser
+    , deleteSessionDocUiState  = deleteSessionDocUiStateBrowser
+    , promoteSessionDocUiState = promoteSessionDocUiStateBrowser
+    , restoreSessionListScroll = jsRestoreSessionListScroll
     }
   where
     readBootDeviceSnapshotBrowser :: IO (Maybe BootDeviceSnapshot)
@@ -324,6 +387,41 @@ browserBrowserEnvPort = BrowserEnvPort
         oldVal  <- toJSVal (toText oldId)
         newVal  <- toJSVal (toText newId)
         jsPromotePwaLastOpenedDoc baseVal uidVal oldVal newVal
+
+    loadSessionUiSnapshotBrowser :: Text -> Maybe UserId -> IO (Maybe SessionUiSnapshot)
+    loadSessionUiSnapshotBrowser appBase mExpectedUid = do
+        baseVal <- toJSVal appBase
+        rawVal  <- jsLoadSessionUiSnapshotJson baseVal
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt >>= decodeSessionUiSnapshotJson of
+            Just snap | maybe True (== snap.ownerId) mExpectedUid -> Just snap
+            _                                                     -> Nothing
+
+    saveSessionUiSnapshotBrowser :: SessionUiSyncPayload -> IO ()
+    saveSessionUiSnapshotBrowser payload = do
+        val <- toJSVal (encodeSessionUiSyncPayloadJson payload)
+        jsSaveSessionUiSnapshot val
+
+    clearSessionUiStateBrowser :: Text -> Maybe UserId -> IO ()
+    clearSessionUiStateBrowser appBase mUid = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (maybe "" toText mUid)
+        jsClearSessionUiState baseVal uidVal
+
+    deleteSessionDocUiStateBrowser :: Text -> UserId -> DocumentId -> IO ()
+    deleteSessionDocUiStateBrowser appBase uid docId = do
+        baseVal  <- toJSVal appBase
+        uidVal   <- toJSVal (toText uid)
+        docIdVal <- toJSVal (toText docId)
+        jsDeleteSessionDocUiState baseVal uidVal docIdVal
+
+    promoteSessionDocUiStateBrowser :: Text -> UserId -> DocumentId -> DocumentId -> IO ()
+    promoteSessionDocUiStateBrowser appBase uid oldId newId = do
+        baseVal <- toJSVal appBase
+        uidVal  <- toJSVal (toText uid)
+        oldVal  <- toJSVal (toText oldId)
+        newVal  <- toJSVal (toText newId)
+        jsPromoteSessionDocUiState baseVal uidVal oldVal newVal
 #else
 browserBrowserEnvPort = noopBrowserEnvPort
 #endif

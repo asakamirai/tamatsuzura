@@ -319,6 +319,7 @@ import           TamaTsuzura.Client.State
     , WritingStatsState(..)
     , PrefsSyncState(..)
     , RoutingState(..)
+    , WorkspaceLoadState(..)
     , SavedSearchState(..)
     , QuickPaletteState(..)
     , ExtensionRuntimeState(..)
@@ -1175,7 +1176,8 @@ handleTabEventReceived env ev = do
                             io_ $ do
                                 env.offlineStore.renameCursorPosition curUid oldId newDocId
                                 env.offlineStore.renameDocViewMode curUid oldId newDocId
-                                when (oldId /= newDocId) $
+                                when (oldId /= newDocId) $ do
+                                    env.offlineStore.promoteSessionDocUiState (toText st.device.routing.appBasePath) curUid oldId newDocId
                                     env.offlineStore.promotePwaLastOpenedDoc (toText st.device.routing.appBasePath) curUid oldId newDocId
                         when promotedSelected $
                             for_ mOldId $ \ oldId -> do
@@ -1354,6 +1356,7 @@ handleTabEventReceived env ev = do
                             io_ $ do
                                 env.offlineStore.deleteCursorPosition curUid docId
                                 env.offlineStore.deleteDocViewMode curUid docId
+                                env.offlineStore.deleteSessionDocUiState (toText st.device.routing.appBasePath) curUid docId
                         when shouldClearLocalSelected $ do
                             resetEditorForDocumentLeave env
                             syncBrowserUrl env HistoryReplace RouteHome
@@ -1465,6 +1468,7 @@ handleTabDocReloaded env seqNo docId fromDelete eDoc =
                             io_ $ do
                                 env.offlineStore.deleteCursorPosition uid docId
                                 env.offlineStore.deleteDocViewMode uid docId
+                                env.offlineStore.deleteSessionDocUiState (toText st.device.routing.appBasePath) uid docId
                         resetEditorForDocumentLeave env
                         syncBrowserUrl env HistoryReplace RouteHome
                     Left _ -> pure ()
@@ -1572,84 +1576,110 @@ handleTabPendingReloaded env seqNo eSummaries ePending eConflicts = do
 
 -- | 'OfflineBodySearchFinished' アクションを処理する: オフライン検索時に IndexedDB カーソル走査で見つかった本文一致文書 ID 一覧とスニペットマップ (認証世代, 一覧世代, 結果)
 handleOfflineBodySearchFinished ::
-       SessionSeq
+       ClientEnv
+    -> SessionSeq
     -> ReqSeq DocsListTag
     -> Either Text OfflineBodySearchResult
     -> Effect () () ClientState ClientAction
-handleOfflineBodySearchFinished seqNo reqSeq eSearchRes = do
+handleOfflineBodySearchFinished env seqNo reqSeq eSearchRes = do
     st <- get
     case (st.session, eSearchRes) of
         (SessionWorkspace mode ws, Right searchRes)
             | seqNo == st.device.authSessionSeq
                 && reqSeq == ws.list.listRequestSeq
-                && ws.cache.isServingOfflineCache ->
+                && ws.cache.isServingOfflineCache -> do
                 let uid :: UserId
                     uid = authModeUserId mode
-                in  modifyWorkspaceM $ \ w ->
-                        let matchedIds :: [DocumentId]
-                            matchedIds = searchRes.docIds
 
-                            matchedSet :: Set DocumentId
-                            matchedSet = Set.fromList matchedIds
+                    mRestoreScroll :: Maybe (Int, Int)
+                    mRestoreScroll = ws.account.workspaceLoad.pendingListScrollRestore
+                modifyWorkspaceM $ \ w ->
+                    let matchedIds :: [DocumentId]
+                        matchedIds = searchRes.docIds
 
-                            -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
-                            -- 除外語 (-term) がある場合はメモリ上に本文がない文書のうち本文に除外語を含む偽陽性を排除するため、
-                            -- メモリ上本文キャッシュの厳密結果と IndexedDB 全文検索の一致集合で再構築する。
-                            offlineFlt :: OfflineDocumentFilter
-                            offlineFlt = filterStateToOfflineFilter w.list.filterState
+                        matchedSet :: Set DocumentId
+                        matchedSet = Set.fromList matchedIds
 
-                            offlineFltNoSearch :: OfflineDocumentFilter
-                            offlineFltNoSearch = offlineFlt { rawSearch = "" }
+                        -- ステータス・タグ・フォルダ・形式・ピン留め条件を維持しつつ、IndexedDB 本文検索結果を合成する。
+                        -- 除外語 (-term) がある場合はメモリ上に本文がない文書のうち本文に除外語を含む偽陽性を排除するため、
+                        -- メモリ上本文キャッシュの厳密結果と IndexedDB 全文検索の一致集合で再構築する。
+                        offlineFlt :: OfflineDocumentFilter
+                        offlineFlt = filterStateToOfflineFilter w.list.filterState
 
-                            parsedSearch :: ParsedSearchQuery
-                            parsedSearch = parseSearchQueryText (Txt.strip w.list.filterState.searchInput)
+                        offlineFltNoSearch :: OfflineDocumentFilter
+                        offlineFltNoSearch = offlineFlt { rawSearch = "" }
 
-                            candidateSummaries :: [CachedDocumentSummary]
-                            candidateSummaries =
-                                [ cs
-                                | (docId, cs) <- Map.toList w.cache.cachedDocSummaries
-                                , Set.member docId matchedSet
-                                , not (lruMember docId w.cache.cachedDocLru)
-                                ]
+                        parsedSearch :: ParsedSearchQuery
+                        parsedSearch = parseSearchQueryText (Txt.strip w.list.filterState.searchInput)
 
-                            bodyMatchedSummaries :: [DocumentSummary]
-                            bodyMatchedSummaries = filterCachedSummariesByFilter
-                                uid
-                                offlineFltNoSearch
-                                candidateSummaries
+                        candidateSummaries :: [CachedDocumentSummary]
+                        candidateSummaries =
+                            [ cs
+                            | (docId, cs) <- Map.toList w.cache.cachedDocSummaries
+                            , Set.member docId matchedSet
+                            , not (lruMember docId w.cache.cachedDocLru)
+                            ]
 
-                            combinedMap :: Map DocumentId DocumentSummary
-                            combinedMap
-                                | not (null parsedSearch.excludeTerms) =
-                                    let memMatched :: [DocumentSummary]
-                                        memMatched = filterCachedDocumentsByFilter uid offlineFlt (lruElems w.cache.cachedDocLru)
-                                    in  Map.fromList [ (item.id, item) | item <- bodyMatchedSummaries <> memMatched ]
-                                | otherwise =
-                                    Map.fromList [ (item.id, item) | item <- w.list.documentSummaries <> bodyMatchedSummaries ]
+                        bodyMatchedSummaries :: [DocumentSummary]
+                        bodyMatchedSummaries = filterCachedSummariesByFilter
+                            uid
+                            offlineFltNoSearch
+                            candidateSummaries
 
-                            merged :: [DocumentSummary]
-                            merged = sortDocumentSummaries w.list.filterState.sortOrder (Map.elems combinedMap)
+                        combinedMap :: Map DocumentId DocumentSummary
+                        combinedMap
+                            | not (null parsedSearch.excludeTerms) =
+                                let memMatched :: [DocumentSummary]
+                                    memMatched = filterCachedDocumentsByFilter uid offlineFlt (lruElems w.cache.cachedDocLru)
+                                in  Map.fromList [ (item.id, item) | item <- bodyMatchedSummaries <> memMatched ]
+                            | otherwise =
+                                Map.fromList [ (item.id, item) | item <- w.list.documentSummaries <> bodyMatchedSummaries ]
 
-                            mergedIds :: Set DocumentId
-                            mergedIds = Map.keysSet combinedMap
+                        merged :: [DocumentSummary]
+                        merged = sortDocumentSummaries w.list.filterState.sortOrder (Map.elems combinedMap)
 
-                            memMatches :: Map DocumentId SearchMatchInfo
-                            memMatches = computeOfflineSearchMatches uid offlineFlt (lruElems w.cache.cachedDocLru)
+                        mergedIds :: Set DocumentId
+                        mergedIds = Map.keysSet combinedMap
 
-                            idbMatches :: Map DocumentId SearchMatchInfo
-                            idbMatches = Map.filterWithKey
-                                (\ did _ -> Set.member did mergedIds && not (lruMember did w.cache.cachedDocLru))
-                                searchRes.matches
+                        memMatches :: Map DocumentId SearchMatchInfo
+                        memMatches = computeOfflineSearchMatches uid offlineFlt (lruElems w.cache.cachedDocLru)
 
-                            mergedMatches :: Map DocumentId SearchMatchInfo
-                            mergedMatches = Map.union memMatches idbMatches
-                        in  w
-                            { list     = w.list
-                                { documentSummaries = merged
-                                , totalDocuments    = length merged
-                                }
-                            , organize = w.organize { savedSearch = w.organize.savedSearch { listSearchMatches = mergedMatches } }
+                        idbMatches :: Map DocumentId SearchMatchInfo
+                        idbMatches = Map.filterWithKey
+                            (\ did _ -> Set.member did mergedIds && not (lruMember did w.cache.cachedDocLru))
+                            searchRes.matches
+
+                        mergedMatches :: Map DocumentId SearchMatchInfo
+                        mergedMatches = Map.union memMatches idbMatches
+                    in  w
+                        { list     = w.list
+                            { documentSummaries = merged
+                            , totalDocuments    = length merged
                             }
+                        , organize = w.organize { savedSearch = w.organize.savedSearch { listSearchMatches = mergedMatches } }
+                        , account  = w.account
+                            { workspaceLoad = w.account.workspaceLoad
+                                { pendingListScrollRestore = Nothing
+                                }
+                            }
+                        }
+                for_ mRestoreScroll $ \ (listTop, sideTop) ->
+                    io_ (env.offlineStore.restoreSessionListScroll listTop sideTop)
+        (SessionWorkspace _ ws, Left _)
+            | seqNo == st.device.authSessionSeq
+                && reqSeq == ws.list.listRequestSeq
+                && ws.cache.isServingOfflineCache -> do
+                let mRestoreScroll :: Maybe (Int, Int)
+                    mRestoreScroll = ws.account.workspaceLoad.pendingListScrollRestore
+                modifyWorkspaceM $ \ w -> w
+                    { account = w.account
+                        { workspaceLoad = w.account.workspaceLoad
+                            { pendingListScrollRestore = Nothing
+                            }
+                        }
+                    }
+                for_ mRestoreScroll $ \ (listTop, sideTop) ->
+                    io_ (env.offlineStore.restoreSessionListScroll listTop sideTop)
         _ -> pure ()
 
 -- | 'StoredDraftProbed' アクションを処理する: 起動時の複数孤立ドラフト検出用バックグラウンド GET 応答 (認証世代, 文書 ID, 結果)
@@ -1988,7 +2018,9 @@ handleSyncItemCompleted env seqNo docId eDoc =
                         let uid :: UserId
                             uid = authModeUserId modeAfter
                         when idChanged $
-                            io_ (env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id)
+                            io_ $ do
+                                env.offlineStore.promoteSessionDocUiState (toText stAfter.device.routing.appBasePath) uid docId doc.id
+                                env.offlineStore.promotePwaLastOpenedDoc (toText stAfter.device.routing.appBasePath) uid docId doc.id
                         io_ (env.offlineStore.broadcastTabEvent (TabDocSaved uid (if idChanged then Just docId else Nothing) doc.id doc.revision))
                         flushDirtyCursorsToServer env
                         if Map.null wsAfter.sync.pendingSaves
@@ -3278,7 +3310,7 @@ handleOfflineSyncAction env action = case action of
     TabPendingReloaded a1 a2 a3 a4 ->
         handleTabPendingReloaded env a1 a2 a3 a4
     OfflineBodySearchFinished a1 a2 a3 ->
-        handleOfflineBodySearchFinished a1 a2 a3
+        handleOfflineBodySearchFinished env a1 a2 a3
     StoredDraftProbed a1 a2 a3 ->
         handleStoredDraftProbed env a1 a2 a3
     SyncConflictPersisted a1 a2 a3 ->

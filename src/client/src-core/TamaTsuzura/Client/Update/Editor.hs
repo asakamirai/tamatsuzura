@@ -204,14 +204,17 @@ import           TamaTsuzura.Client.OfflineSync
     , SyncedDisplaySettings(..)
     , DocumentCursorPosition(..)
     , LayoutDensity(..)
+    , LocalCursorContinuity
     , NetworkStatus(..)
     , OfflineStore(..)
     , PreviewWritingDirection(..)
     , UiLocale(..)
     , clampCursorOffsetToBody
+    , clampLocalCursorContinuityToBodyWithLineCount
     , clampSplitRatioPercent
     , isLocalDocumentId
     , normalizeScrollTop
+    , sanitizeLocalCursorContinuity
     , upsertWritingGoal
     )
 import           TamaTsuzura.Client.PrefsTransfer
@@ -491,7 +494,7 @@ handleEditorEventReceived ::
     -> EditorEvent
     -> Effect () () ClientState ClientAction
 handleEditorEventReceived dispatch env evt = case evt of
-    EvtCursorPositionChanged rawDocId rawOffset rawScroll isImmediate mMovedAt -> do
+    EvtCursorPositionChanged rawDocId rawOffset rawScroll rawContinuity isImmediate mMovedAt -> do
         st <- get
         -- 選択文書が解放済み (完全削除・ログアウト・別ユーザー切替等) の後に
         -- アンマウント経由で届く遅延イベントによる削除レコード復活やユーザー間漏洩を遮断する。
@@ -506,15 +509,32 @@ handleEditorEventReceived dispatch env evt = case evt of
                     authSeq :: SessionSeq
                     authSeq = st.device.authSessionSeq
 
-                    clampedOffset :: Int
-                    clampedOffset
+                    mKnownBody :: Maybe Text
+                    mKnownBody
                         | curDoc.id == docId =
-                            clampCursorOffsetToBody (toText ed.draft.body) rawOffset
+                            Just (toText ed.draft.body)
                         | otherwise = case lruLookup docId ws.cache.cachedDocLru of
                             Just cached | cached.ownerId == uid ->
-                                clampCursorOffsetToBody (toText cached.document.body) rawOffset
+                                Just (toText cached.document.body)
                             _ ->
-                                max 0 rawOffset
+                                Nothing
+
+                    mKnownLineCount :: Maybe Int
+                    mKnownLineCount
+                        | curDoc.id == docId && not ed.hasPendingEditorBody =
+                            Just ed.editorStats.lineCount
+                        | otherwise =
+                            Nothing
+
+                    clampedOffset :: Int
+                    clampedOffset = case mKnownBody of
+                        Just bodyTxt -> clampCursorOffsetToBody bodyTxt rawOffset
+                        Nothing      -> max 0 rawOffset
+
+                    clampedContinuity :: LocalCursorContinuity
+                    clampedContinuity = case mKnownBody of
+                        Just bodyTxt -> clampLocalCursorContinuityToBodyWithLineCount mKnownLineCount bodyTxt clampedOffset rawContinuity
+                        Nothing      -> sanitizeLocalCursorContinuity rawContinuity
 
                     clampedScroll :: Int
                     clampedScroll = normalizeScrollTop rawScroll
@@ -534,6 +554,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                         , cursorOffset = clampedOffset
                         , scrollTop    = clampedScroll
                         , updatedAt    = inMemoryUpdatedAt
+                        , continuity   = clampedContinuity
                         }
                 modifyWorkspaceM $ \ w -> w
                     { cursorState = w.cursorState
@@ -557,6 +578,7 @@ handleEditorEventReceived dispatch env evt = case evt of
                                     , cursorOffset = clampedOffset
                                     , scrollTop    = clampedScroll
                                     , updatedAt    = movedAt
+                                    , continuity   = clampedContinuity
                                     }
                             if isImmediate
                                 then env.offlineStore.flushCursorPosition persistedPos
@@ -571,11 +593,12 @@ handleEditorEventReceived dispatch env evt = case evt of
                                     , cursorOffset = clampedOffset
                                     , scrollTop    = clampedScroll
                                     , updatedAt    = now
+                                    , continuity   = clampedContinuity
                                     }
                             if isImmediate
                                 then env.offlineStore.flushCursorPosition persistedPos
                                 else env.offlineStore.putCursorPosition persistedPos
-                            pure (PrefsSyncAct (CursorPositionTimestamped authSeq uid docId clampedOffset clampedScroll now))
+                            pure (PrefsSyncAct (CursorPositionTimestamped authSeq uid docId clampedOffset clampedScroll clampedContinuity now))
             _ -> pure ()
     EvtPaletteKeyNav navKey -> case navKey of
         "next"    -> dispatch.runAction (PaletteAct (PaletteMoveSelection 1))

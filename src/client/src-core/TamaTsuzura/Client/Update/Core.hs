@@ -160,7 +160,6 @@ import TamaTsuzura.Client.Update.Core.Monad
     , syncBrowserUrl
     , syncDisplaySettingsToDomAndEditor
     , syncMemoryLimitsForDevice
-    , syncEditorForOpen
     , syncEditorFromCurrentState
     , syncEditorShortcuts
     , syncEditorWithSelection
@@ -192,6 +191,7 @@ import TamaTsuzura.Client.Update.Core.WorkspaceSync
     , schedulePostOpenIdleHydration
     , scheduleReconnectProbeIfOnline
     , scheduleSyncBackoffRetry
+    , syncEditorForOpen
     , toggleSettingsTab
     , triggerRefreshWorkspace
     , triggerSyncNext

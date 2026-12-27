@@ -42,10 +42,14 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , resetSyncedDisplayToBaseline
     )
+import qualified TamaTsuzura.Client.OfflineSync          as OS
+    ( SessionUiSnapshot(..)
+    )
 import           TamaTsuzura.Client.State
     ( ActiveMenu(..)
     , ActiveModal(..)
     , AuthFormState
+    , BridgeSyncState(..)
     , ClientState(..)
     , DeviceState(..)
     , DiffRenderSlot(..)
@@ -123,10 +127,12 @@ resetWorkspaceForUnauthenticated nextForm mErr mNotice state =
             { authSessionSeq          = nextSessionSeq dev.authSessionSeq
             , displaySettings         = nextDisplay
             , routing                 = resetRoutingTransientState dev.routing
+            , bridgeSync              = dev.bridgeSync { lastSyncedSessionUi = Nothing }
             , editorSyncVersion       = dev.editorSyncVersion + 1
             , lastError               = mErr <|> dev.routing.pendingRouteError
             , versionInfo             = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
             , storagePersistRequested = False
+            , bootSessionUi           = Nothing
             , resetCounters           = advanceResetCountersFrom state
             }
     in  setMaybeNotice mNotice ClientState
@@ -166,16 +172,23 @@ resetForWorkspaceMode nextMode mNextNet isOfflineCache mNotice state =
             isOfflineCache
             (effectiveCachedDocCap dev)
 
+        nextBootSessionUi :: Maybe OS.SessionUiSnapshot
+        nextBootSessionUi = case dev.bootSessionUi of
+            Just snap | snap.ownerId == nextUid -> Just snap
+            _                                   -> Nothing
+
         nextDev :: DeviceState
         nextDev = dev
             { authSessionSeq          = nextSessionSeq dev.authSessionSeq
             , displaySettings         = nextDisplay
             , networkStatus           = fromMaybe dev.networkStatus mNextNet
             , routing                 = resetRoutingTransientState dev.routing
+            , bridgeSync              = dev.bridgeSync { lastSyncedSessionUi = Nothing }
             , editorSyncVersion       = dev.editorSyncVersion + 1
             , lastError               = dev.routing.pendingRouteError
             , versionInfo             = emptyVersionInfoModalState { fetchSeq = nextReqSeq dev.versionInfo.fetchSeq }
             , storagePersistRequested = False
+            , bootSessionUi           = nextBootSessionUi
             , resetCounters           = nextCounters
             }
     in  setMaybeNotice mNotice ClientState

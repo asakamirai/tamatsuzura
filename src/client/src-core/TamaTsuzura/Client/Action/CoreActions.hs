@@ -72,6 +72,7 @@ import           TamaTsuzura.Client.OfflineSync
     , EditorLineHeight(..)
     , IdleAutoSaveInterval(..)
     , LayoutDensity(..)
+    , LocalCursorContinuity(..)
     , LocalProtectedDataSummary(..)
     , MobileToolbarPosition(..)
     , NetworkStatus(..)
@@ -774,8 +775,8 @@ data PrefsSyncAction
       -- ^ @PUT /api/auth/preferences/cursors@ の応答受信 (認証世代, ユーザー ID, 送信スナップショット, 結果)
     | TriggerSyncPreferencesNow
       -- ^ ユーザー設定・カーソル位置のサーバ同期を手動トリガする
-    | CursorPositionTimestamped !SessionSeq !UserId !DocumentId !Int !Int !UTCTime
-      -- ^ タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 移動 UTC 日時)
+    | CursorPositionTimestamped !SessionSeq !UserId !DocumentId !Int !Int !LocalCursorContinuity !UTCTime
+      -- ^ タイムスタンプ未添付の 'EvtCursorPositionChanged' に対する移動時刻確定通知 (認証世代, 所有者, 文書 ID, オフセット, スクロール, 継続状態, 移動 UTC 日時)
     deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。

@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns          #-}
 {-# LANGUAGE CPP                   #-}
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
@@ -31,7 +32,14 @@ module TamaTsuzura.Client.OfflineSync.PrefsStorage
     , decodeCachedTemplatesValue
     , UserExtPrefsRecord(..)
     , userExtPrefsRecordToPrefs
-      -- * 文書別カーソル・スクロール位置記憶
+      -- * 文書別カーソル・スクロール・折りたたみ位置記憶
+    , LocalCursorContinuity(..)
+    , emptyLocalCursorContinuity
+    , maxFoldedRangesCount
+    , sanitizeLocalCursorContinuity
+    , countLogicalLinesFast
+    , clampLocalCursorContinuityToBodyWithLineCount
+    , clampLocalCursorContinuityToBody
     , DocumentCursorPosition(..)
     , maxStoredCursorPositions
     , toSyncedCursorPosition
@@ -45,6 +53,19 @@ module TamaTsuzura.Client.OfflineSync.PrefsStorage
     , encodeDocumentCursorPositionJson
     , encodeDocumentCursorPositionListJson
     , decodeDocumentCursorPositionListJson
+      -- * セッション内 UI 状態記憶 (M85 P-STATE-03 / P-STATE-04 / P-STATE-05)
+    , maxSessionDocUiEntries
+    , maxSessionSearchTextLength
+    , SessionSearchUiState(..)
+    , emptySessionSearchUiState
+    , SessionDocUiState(..)
+    , SessionListUiState(..)
+    , SessionUiSnapshot(..)
+    , SessionActiveDocSync(..)
+    , SessionListSync(..)
+    , SessionUiSyncPayload(..)
+    , encodeSessionUiSyncPayloadJson
+    , decodeSessionUiSnapshotJson
       -- * 文書別 Markdown 表示モード記憶
     , DocumentViewMode(..)
     , maxStoredDocViewModes
@@ -67,6 +88,7 @@ import qualified Data.ByteString.Lazy                    as LazyBS
 import qualified Data.Char                               as Char
 import           Data.Map.Strict                         (Map)
 import qualified Data.Map.Strict                         as Map
+import           Data.Maybe                              (fromMaybe, isJust)
 import           Data.Set                                (Set)
 import qualified Data.Set                                as Set
 import           Data.Text                               (Text)
@@ -74,7 +96,13 @@ import qualified Data.Text                               as Txt
 import qualified Data.Text.Encoding                      as TxtEnc
 import           Data.Time.Clock                         (UTCTime)
 import           TamaTsuzura.Client.EditorBridge
-    ( maxStoredWritingGoals
+    ( LocalCursorContinuity(..)
+    , emptyLocalCursorContinuity
+    , localCursorContinuityJsonPairs
+    , maxFoldedRangesCount
+    , maxStoredWritingGoals
+    , parseLocalCursorContinuityObject
+    , sanitizeLocalCursorContinuity
     , sanitizeWritingGoal
     )
 import           TamaTsuzura.Client.Ffi                  (decodeFfiEnvelopeWithLegacy)
@@ -85,7 +113,10 @@ import           TamaTsuzura.Client.Macro
     , parseMacroStoreValue
     , sanitizeMacroStore
     )
-import           TamaTsuzura.Client.OfflineSync.Settings (EditorViewMode)
+import           TamaTsuzura.Client.OfflineSync.Settings
+    ( EditorViewMode
+    , InspectorTab
+    )
 import           TamaTsuzura.Client.QuickPalette         (maxRecentDocuments)
 import           TamaTsuzura.Client.Shortcuts
     ( CustomShortcutMap
@@ -96,10 +127,17 @@ import           TamaTsuzura.Client.Shortcuts
     , parseKeyChord
     , parseShortcutTarget
     )
-import           TamaTsuzura.Common.Api                  (TagFilter(..))
+import           TamaTsuzura.Common.Api
+    ( DocumentSortOrder
+    , DocumentStatusFilter(..)
+    , TagFilter(..)
+    , TagFilterMode(..)
+    , defaultDocumentSortOrder
+    )
 import           TamaTsuzura.Common.Auth                 (UserId)
 import           TamaTsuzura.Common.Document
-    ( DocumentId
+    ( DocumentFormat
+    , DocumentId
     , mkDocumentId
     , tagSetSize
     )
@@ -636,9 +674,11 @@ fromSyncedCursorPosition uid pos = DocumentCursorPosition
     , cursorOffset = min maxCursorOffsetValue (max 0 pos.cursorOffset)
     , scrollTop    = min maxScrollTopValue (max 0 pos.scrollTop)
     , updatedAt    = pos.updatedAt
+    , continuity   = emptyLocalCursorContinuity
     }
 
 -- | サーバから取得したカーソル位置一覧をローカルマップへ LWW (@updatedAt@) でマージする。
+-- 同一オフセット・スクロール位置に対するサーバ時刻更新時は端末ローカル専用の 'LocalCursorContinuity' を保護する。
 -- 戻り値は @(マージ後マップ, ローカルより新しく IndexedDB へ書き戻すべき重複排除済みエントリ一覧)@。
 mergeServerCursorPositions ::
        UserId
@@ -659,6 +699,15 @@ mergeServerCursorPositions uid serverList localMap =
         in  case Map.lookup srvPos.documentId accMap of
                 Just existing | existing.updatedAt >= incoming.updatedAt ->
                     (accMap, updatedAcc)
+                Just existing
+                    | existing.ownerId == uid
+                        && existing.cursorOffset == incoming.cursorOffset
+                        && existing.scrollTop == incoming.scrollTop ->
+                        let mergedSamePos :: DocumentCursorPosition
+                            mergedSamePos = incoming { continuity = existing.continuity }
+                        in  ( Map.insert srvPos.documentId mergedSamePos accMap
+                            , Map.insert srvPos.documentId mergedSamePos updatedAcc
+                            )
                 _ ->
                     ( Map.insert srvPos.documentId incoming accMap
                     , Map.insert srvPos.documentId incoming updatedAcc
@@ -669,7 +718,7 @@ mergeServerCursorPositions uid serverList localMap =
 maxStoredCursorPositions :: Int
 maxStoredCursorPositions = 500
 
--- | 文書ごとの最後のカーソル位置およびエディタ内スクロール位置。
+-- | 文書ごとの最後のカーソル位置・選択範囲・エディタ／プレビュースクロール位置・コード折りたたみ範囲。
 -- 同一ブラウザ上の別ユーザーへの情報漏洩および @local-*@ 仮 ID 衝突を防ぐため、
 -- 所有者 ID ('ownerId') と文書 ID ('docId') の組で識別する。
 data DocumentCursorPosition = DocumentCursorPosition
@@ -683,16 +732,22 @@ data DocumentCursorPosition = DocumentCursorPosition
       -- ^ エディタ内スクロール位置 (px、0 以上)
     , updatedAt    :: !UTCTime
       -- ^ 最終更新日時 (UTC、LRU 上限整理用)
+    , continuity   :: !LocalCursorContinuity
+      -- ^ 端末ローカル専用の選択アンカー・小数可視行・プレビュースクロール・折りたたみ範囲 (M85)
     } deriving (Eq)
 
 instance ToJSON DocumentCursorPosition where
-    toJSON pos = Aeson.object
-        [ "ownerId"      Aeson..= pos.ownerId
-        , "docId"        Aeson..= pos.docId
-        , "cursorOffset" Aeson..= max 0 pos.cursorOffset
-        , "scrollTop"    Aeson..= max 0 pos.scrollTop
-        , "updatedAt"    Aeson..= pos.updatedAt
-        ]
+    toJSON pos =
+        let clampedHead :: Int
+            clampedHead = max 0 pos.cursorOffset
+        in  Aeson.object
+                ( [ "ownerId"      Aeson..= pos.ownerId
+                  , "docId"        Aeson..= pos.docId
+                  , "cursorOffset" Aeson..= clampedHead
+                  , "scrollTop"    Aeson..= max 0 pos.scrollTop
+                  , "updatedAt"    Aeson..= pos.updatedAt
+                  ] <> localCursorContinuityJsonPairs clampedHead pos.continuity
+                )
 
 parseNonNegativeIntField :: Aeson.Object -> Aeson.Key -> AesonTypes.Parser Int
 parseNonNegativeIntField obj key = do
@@ -715,10 +770,86 @@ instance FromJSON DocumentCursorPosition where
             <*> parseNonNegativeIntField obj "cursorOffset"
             <*> parseNonNegativeIntField obj "scrollTop"
             <*> obj Aeson..: "updatedAt"
+            <*> parseLocalCursorContinuityObject obj
 
 -- | エディタ内スクロール位置 (px) を 0 以上へ正規化する。
 normalizeScrollTop :: Int -> Int
 normalizeScrollTop = max 0
+
+data LineScanAcc = LineScanAcc !Int !Bool
+
+-- | 生テキストの論理行数 (@\r\n@, @\n@, 単独 @\r@ を各 1 改行として計上、常に 1 以上) を
+-- 中間 'Text' 割り当てなしの O(N) 単一走査で算出する (M85)。
+countLogicalLinesFast :: Text -> Int
+countLogicalLinesFast =
+    extractLines . Txt.foldl' step (LineScanAcc 1 False)
+  where
+    extractLines :: LineScanAcc -> Int
+    extractLines (LineScanAcc n _) = n
+
+    step :: LineScanAcc -> Char -> LineScanAcc
+    step (LineScanAcc !n !prevCr) ch
+        | ch == '\r' = LineScanAcc (n + 1) True
+        | ch == '\n' = LineScanAcc (if prevCr then n else n + 1) False
+        | otherwise  = LineScanAcc n False
+
+-- | 既知の総行数 ('Just' の場合は O(1) で再利用、'Nothing' の場合は行情報フィールドが存在するときのみ
+-- 'countLogicalLinesFast' で単一走査算出) を用いて 'LocalCursorContinuity' を現在の本文へ安全にクランプする。
+clampLocalCursorContinuityToBodyWithLineCount ::
+       Maybe Int
+    -> Text
+    -> Int
+    -> LocalCursorContinuity
+    -> LocalCursorContinuity
+clampLocalCursorContinuityToBodyWithLineCount mKnownLines body clampedHead rawCont =
+    let norm :: LocalCursorContinuity
+        norm = sanitizeLocalCursorContinuity rawCont
+
+        needsLineCount :: Bool
+        needsLineCount =
+            isJust norm.topVisibleLine
+                || isJust norm.previewSourceLine
+                || not (null norm.foldedRanges)
+
+        totalLines :: Int
+        totalLines
+            | not needsLineCount        = 1
+            | Just known <- mKnownLines = max 1 known
+            | otherwise                 = max 1 (countLogicalLinesFast body)
+
+        maxLineFloat :: Double
+        maxLineFloat = fromIntegral totalLines + 1.0
+
+        clampedAnchor :: Maybe Int
+        clampedAnchor = case norm.selectionAnchor of
+            Just rawAnc ->
+                let anc :: Int
+                    anc = clampCursorOffsetToBody body rawAnc
+                in  if anc == clampedHead then Nothing else Just anc
+            Nothing -> Nothing
+
+        clampLine :: Double -> Double
+        clampLine d = max 1.0 (min maxLineFloat d)
+
+        clampedFolds :: [(Int, Int)]
+        clampedFolds =
+            [ (s, e)
+            | (s, e) <- norm.foldedRanges
+            , s >= 1 && s < e && e <= totalLines
+            ]
+    in  LocalCursorContinuity
+            { selectionAnchor   = clampedAnchor
+            , topVisibleLine    = fmap clampLine norm.topVisibleLine
+            , previewScrollTop  = norm.previewScrollTop
+            , previewScrollLeft = norm.previewScrollLeft
+            , previewSourceLine = fmap clampLine norm.previewSourceLine
+            , foldedRanges      = clampedFolds
+            }
+
+-- | 'LocalCursorContinuity' の選択アンカー・小数行・折りたたみ範囲を現在の本文長および総行数へ安全にクランプする。
+clampLocalCursorContinuityToBody :: Text -> Int -> LocalCursorContinuity -> LocalCursorContinuity
+clampLocalCursorContinuityToBody =
+    clampLocalCursorContinuityToBodyWithLineCount Nothing
 
 -- | 指定された UTF-16 オフセットを文書本文の範囲 @[0, doc.length]@ へ安全にクランプする。
 -- CodeMirror 6 と同様に改行コード (@CRLF@ / @CR@) を @LF@ 1 単位として扱い、
@@ -746,15 +877,19 @@ clampCursorOffsetToBody body rawOffset
                         then acc
                         else go (acc + unitWidth) rest
 
--- | 保存済みカーソル・スクロール位置を現在の本文長へ安全にクランプ・正規化する。
+-- | 保存済みカーソル・スクロール・継続位置を現在の本文長へ安全にクランプ・正規化する。
 clampCursorPositionToBody :: Text -> DocumentCursorPosition -> DocumentCursorPosition
-clampCursorPositionToBody body pos = DocumentCursorPosition
-    { ownerId      = pos.ownerId
-    , docId        = pos.docId
-    , cursorOffset = clampCursorOffsetToBody body pos.cursorOffset
-    , scrollTop    = normalizeScrollTop pos.scrollTop
-    , updatedAt    = pos.updatedAt
-    }
+clampCursorPositionToBody body pos =
+    let clampedHead :: Int
+        clampedHead = clampCursorOffsetToBody body pos.cursorOffset
+    in  DocumentCursorPosition
+            { ownerId      = pos.ownerId
+            , docId        = pos.docId
+            , cursorOffset = clampedHead
+            , scrollTop    = normalizeScrollTop pos.scrollTop
+            , updatedAt    = pos.updatedAt
+            , continuity   = clampLocalCursorContinuityToBody body clampedHead pos.continuity
+            }
 
 -- | 読み込んだカーソル位置レコード一覧から指定ユーザーの所有分のみを抽出し、
 -- 文書 ID マップへ変換する (同一文書が重複していた場合は 'updatedAt' が新しい方を優先する)。
@@ -774,6 +909,7 @@ filterCursorPositionsForUser uid =
             , cursorOffset = max 0 pos.cursorOffset
             , scrollTop    = normalizeScrollTop pos.scrollTop
             , updatedAt    = pos.updatedAt
+            , continuity   = sanitizeLocalCursorContinuity pos.continuity
             }
 
         pickNewer :: DocumentCursorPosition -> DocumentCursorPosition -> DocumentCursorPosition
@@ -799,6 +935,7 @@ renameCursorPositionInMap uid oldDocId newDocId cursorMap
                     , cursorOffset = pos.cursorOffset
                     , scrollTop    = pos.scrollTop
                     , updatedAt    = pos.updatedAt
+                    , continuity   = pos.continuity
                     }
             in  Map.insert newDocId migrated (Map.delete oldDocId cursorMap)
         _ ->
@@ -894,9 +1031,286 @@ encodeDocumentViewModeJson =
 decodeDocumentViewModeListJson :: Text -> Either Text [DocumentViewMode]
 decodeDocumentViewModeListJson = decodeStoreListJson "doc_view_modes"
 
+-- | @sessionStorage@ 内に保持する文書別 UI 状態の最大 MRU 件数 (M85 P-STATE-03 / P-STATE-04)。
+maxSessionDocUiEntries :: Int
+maxSessionDocUiEntries = 24
+
+-- | @sessionStorage@ 内に保持する検索／置換文字列の最大文字数 (M85 P-STATE-03 / P-STATE-04)。
+maxSessionSearchTextLength :: Int
+maxSessionSearchTextLength = 1024
+
+-- | @sessionStorage@ へ保持する文書内検索・置換パネルの設定スナップショット (M85 P-STATE-03)。
+data SessionSearchUiState = SessionSearchUiState
+    { isOpen        :: !Bool
+      -- ^ 検索バーを展開中か
+    , showReplace   :: !Bool
+      -- ^ 置換入力行を展開中か
+    , query         :: !Text
+      -- ^ 検索文字列または正規表現
+    , replacement   :: !Text
+      -- ^ 置換後文字列
+    , caseSensitive :: !Bool
+      -- ^ 大文字・小文字を区別するか
+    , wholeWord     :: !Bool
+      -- ^ 単語単位で一致させるか
+    , useRegex      :: !Bool
+      -- ^ 正規表現モードを有効にするか
+    } deriving (Eq)
+
+-- | 既定の閉じた 'SessionSearchUiState'。
+emptySessionSearchUiState :: SessionSearchUiState
+emptySessionSearchUiState = SessionSearchUiState
+    { isOpen        = False
+    , showReplace   = False
+    , query         = ""
+    , replacement   = ""
+    , caseSensitive = False
+    , wholeWord     = False
+    , useRegex      = False
+    }
+
+instance ToJSON SessionSearchUiState where
+    toJSON sp = Aeson.object
+        [ "isOpen"        Aeson..= sp.isOpen
+        , "showReplace"   Aeson..= sp.showReplace
+        , "query"         Aeson..= Txt.take maxSessionSearchTextLength sp.query
+        , "replacement"   Aeson..= Txt.take maxSessionSearchTextLength sp.replacement
+        , "caseSensitive" Aeson..= sp.caseSensitive
+        , "wholeWord"     Aeson..= sp.wholeWord
+        , "useRegex"      Aeson..= sp.useRegex
+        ]
+
+instance FromJSON SessionSearchUiState where
+    parseJSON = Aeson.withObject "SessionSearchUiState" $ \ obj ->
+        SessionSearchUiState
+            <$> obj Aeson..:? "isOpen"        Aeson..!= False
+            <*> obj Aeson..:? "showReplace"   Aeson..!= False
+            <*> (Txt.take maxSessionSearchTextLength <$> (obj Aeson..:? "query"       Aeson..!= ""))
+            <*> (Txt.take maxSessionSearchTextLength <$> (obj Aeson..:? "replacement" Aeson..!= ""))
+            <*> obj Aeson..:? "caseSensitive" Aeson..!= False
+            <*> obj Aeson..:? "wholeWord"     Aeson..!= False
+            <*> obj Aeson..:? "useRegex"      Aeson..!= False
+
+-- | @sessionStorage@ から復元する文書 1 件分のセッション UI コンテキスト (M85 P-STATE-03 / P-STATE-04 / P-STATE-05)。
+data SessionDocUiState = SessionDocUiState
+    { searchPanel      :: !SessionSearchUiState
+      -- ^ 文書内検索・置換パネル状態
+    , inspectorTab     :: !(Maybe InspectorTab)
+      -- ^ 共通文書インスペクタの展開タブ ('Nothing' で閉鎖)
+    , wasEditorFocused :: !Bool
+      -- ^ タブ非表示・破棄直前に CodeMirror 本文へフォーカスしていたか (M85 P-STATE-05)
+    } deriving (Eq)
+
+instance FromJSON SessionDocUiState where
+    parseJSON = Aeson.withObject "SessionDocUiState" $ \ obj ->
+        SessionDocUiState
+            <$> obj Aeson..:? "searchPanel"      Aeson..!= emptySessionSearchUiState
+            <*> ((>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "inspectorTab")
+            <*> obj Aeson..:? "wasEditorFocused" Aeson..!= False
+
+-- | @sessionStorage@ から復元する文書一覧画面のフィルタ・ソート・スクロール状態 (M85 P-STATE-04)。
+data SessionListUiState = SessionListUiState
+    { status            :: !DocumentStatusFilter
+      -- ^ 稼働中 / ゴミ箱 / すべて
+    , searchInput       :: !Text
+      -- ^ サイドバー検索入力文字列
+    , tags              :: ![Text]
+      -- ^ 選択中タグ文字列一覧
+    , tagMode           :: !TagFilterMode
+      -- ^ タグ絞り込み結合モード (AND / OR)
+    , untagged          :: !Bool
+      -- ^ タグなし文書のみ絞り込みか
+    , folder            :: !(Maybe Text)
+      -- ^ 指定フォルダパス ('Nothing' は全フォルダまたは未分類)
+    , unfoldered        :: !Bool
+      -- ^ 未分類ルート文書のみ絞り込みか
+    , includeSubfolders :: !Bool
+      -- ^ サブフォルダを含めるか
+    , selectedFormat    :: !(Maybe DocumentFormat)
+      -- ^ フォーマット絞り込み
+    , onlyPinned        :: !Bool
+      -- ^ ピン留め文書のみか
+    , sortOrder         :: !DocumentSortOrder
+      -- ^ 一覧ソート順
+    , filtersExpanded   :: !(Maybe Bool)
+      -- ^ 詳細フィルタ領域の開閉オーバーライド
+    , listScrollTop     :: !Int
+      -- ^ @.tt-doc-list-wrap@ のスクロール位置 (px)
+    , sidebarScrollTop  :: !Int
+      -- ^ @#tt-doc-sidebar@ のスクロール位置 (px)
+    } deriving (Eq)
+
+instance FromJSON SessionListUiState where
+    parseJSON = Aeson.withObject "SessionListUiState" $ \ obj -> do
+        stFilter   <- fromMaybe StatusActive . (>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "status"
+        qInput     <- Txt.take maxSessionSearchTextLength <$> (obj Aeson..:? "searchInput" Aeson..!= "")
+        rawTags    <- take 32 . filter (\ t -> not (Txt.null t) && Txt.length t <= 64) <$> (obj Aeson..:? "tags" Aeson..!= [])
+        tMode      <- fromMaybe TagModeAnd . (>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "tagMode"
+        isUntagged <- obj Aeson..:? "untagged"          Aeson..!= False
+        isUnfolder <- obj Aeson..:? "unfoldered"        Aeson..!= False
+        mRawFolder <- obj Aeson..:? "folder"
+        let cleanFolder :: Maybe Text
+            cleanFolder = case mRawFolder of
+                Just f | not isUnfolder && not (Txt.null f) && Txt.length f <= 256 -> Just f
+                _                                                                  -> Nothing
+        incSub     <- obj Aeson..:? "includeSubfolders" Aeson..!= True
+        mFmt       <- (>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "selectedFormat"
+        pinnedOnly <- obj Aeson..:? "onlyPinned"        Aeson..!= False
+        sOrder     <- fromMaybe defaultDocumentSortOrder . (>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "sortOrder"
+        mExp       <- obj Aeson..:? "filtersExpanded"
+        lScroll    <- parseNonNegativeIntField obj "listScrollTop"
+        sScroll    <- parseNonNegativeIntField obj "sidebarScrollTop"
+        pure SessionListUiState
+            { status            = stFilter
+            , searchInput       = qInput
+            , tags              = if isUntagged then [] else rawTags
+            , tagMode           = tMode
+            , untagged          = isUntagged
+            , folder            = cleanFolder
+            , unfoldered        = isUnfolder
+            , includeSubfolders = incSub
+            , selectedFormat    = mFmt
+            , onlyPinned        = pinnedOnly
+            , sortOrder         = sOrder
+            , filtersExpanded   = mExp
+            , listScrollTop     = lScroll
+            , sidebarScrollTop  = sScroll
+            }
+
+-- | @(appBasePath, ownerId)@ 単位で @sessionStorage@ から起動時に読み取る UI 継続スナップショット全体。
+data SessionUiSnapshot = SessionUiSnapshot
+    { ownerId   :: !UserId
+      -- ^ スナップショットの所有者ユーザー ID (M33 照合必須)
+    , docs      :: !(Map DocumentId SessionDocUiState)
+      -- ^ 文書別の検索パネル・インスペクタ・直前フォーカス状態マップ
+    , listState :: !(Maybe SessionListUiState)
+      -- ^ 一覧画面のフィルタ・ソート・スクロール状態
+    } deriving (Eq)
+
+instance FromJSON SessionUiSnapshot where
+    parseJSON = Aeson.withObject "SessionUiSnapshot" $ \ obj -> do
+        uid     <- obj Aeson..:  "ownerId"
+        rawDocs <- obj Aeson..:? "docs" Aeson..!= AesonKeyMap.empty
+        mList   <- (>>= AesonTypes.parseMaybe parseJSON) <$> obj Aeson..:? "listState"
+        let parsedDocs :: Map DocumentId SessionDocUiState
+            parsedDocs = Map.fromList
+                ( take maxSessionDocUiEntries
+                    [ (did, entry)
+                    | (k, v) <- AesonKeyMap.toList rawDocs
+                    , Right did <- [mkDocumentId (AesonKey.toText k)]
+                    , Just entry <- [AesonTypes.parseMaybe parseJSON v]
+                    ]
+                )
+        pure SessionUiSnapshot
+            { ownerId   = uid
+            , docs      = parsedDocs
+            , listState = mList
+            }
+
+-- | Haskell 状態から @sessionStorage@ へ差分同期する現在選択中文書の UI パッチ。
+-- @wasEditorFocused@ は CodeMirror のライブ DOM フォーカス追跡値を保護するため意図的に含めない。
+data SessionActiveDocSync = SessionActiveDocSync
+    { docId        :: !DocumentId
+      -- ^ 現在開いている文書 ID
+    , searchPanel  :: !SessionSearchUiState
+      -- ^ 検索・置換パネル設定
+    , inspectorTab :: !(Maybe InspectorTab)
+      -- ^ 共通文書インスペクタの展開タブ
+    } deriving (Eq)
+
+instance ToJSON SessionActiveDocSync where
+    toJSON d = Aeson.object
+        [ "docId"        Aeson..= d.docId
+        , "searchPanel"  Aeson..= d.searchPanel
+        , "inspectorTab" Aeson..= d.inspectorTab
+        ]
+
+-- | Haskell 状態から @sessionStorage@ へ差分同期する一覧フィルタ・ソート設定パッチ。
+-- @listScrollTop@ / @sidebarScrollTop@ は条件一致時に JS 側のライブスクロール値を保護するため省略する。
+data SessionListSync = SessionListSync
+    { status            :: !DocumentStatusFilter
+      -- ^ 稼働中 / ゴミ箱 / すべて
+    , searchInput       :: !Text
+      -- ^ 検索入力欄
+    , tags              :: ![Text]
+      -- ^ 選択タグ文字列一覧
+    , tagMode           :: !TagFilterMode
+      -- ^ タグ結合モード
+    , untagged          :: !Bool
+      -- ^ タグなしのみか
+    , folder            :: !(Maybe Text)
+      -- ^ 指定フォルダパス
+    , unfoldered        :: !Bool
+      -- ^ 未分類ルートのみか
+    , includeSubfolders :: !Bool
+      -- ^ サブフォルダを含めるか
+    , selectedFormat    :: !(Maybe DocumentFormat)
+      -- ^ 形式絞り込み
+    , onlyPinned        :: !Bool
+      -- ^ ピン留めのみか
+    , sortOrder         :: !DocumentSortOrder
+      -- ^ ソート順
+    , filtersExpanded   :: !(Maybe Bool)
+      -- ^ 詳細フィルタ開閉オーバーライド
+    } deriving (Eq)
+
+instance ToJSON SessionListSync where
+    toJSON ls = Aeson.object
+        [ "status"            Aeson..= ls.status
+        , "searchInput"       Aeson..= Txt.take maxSessionSearchTextLength ls.searchInput
+        , "tags"              Aeson..= ls.tags
+        , "tagMode"           Aeson..= ls.tagMode
+        , "untagged"          Aeson..= ls.untagged
+        , "folder"            Aeson..= ls.folder
+        , "unfoldered"        Aeson..= ls.unfoldered
+        , "includeSubfolders" Aeson..= ls.includeSubfolders
+        , "selectedFormat"    Aeson..= ls.selectedFormat
+        , "onlyPinned"        Aeson..= ls.onlyPinned
+        , "sortOrder"         Aeson..= ls.sortOrder
+        , "filtersExpanded"   Aeson..= ls.filtersExpanded
+        ]
+
+-- | Haskell MVU ポストフックから JS @saveSessionUiSnapshot@ へ送る統合同期ペイロード。
+data SessionUiSyncPayload = SessionUiSyncPayload
+    { appBasePath :: !Text
+      -- ^ アプリベースパス
+    , ownerId     :: !UserId
+      -- ^ 現在認証中のユーザー ID
+    , activeDoc   :: !(Maybe SessionActiveDocSync)
+      -- ^ 現在文書の UI パッチ (初期復元前または未選択時は 'Nothing')
+    , listState   :: !(Maybe SessionListSync)
+      -- ^ 一覧画面の UI パッチ (文書ダイレクト起動の一覧未要求時は 'Nothing')
+    } deriving (Eq)
+
+instance ToJSON SessionUiSyncPayload where
+    toJSON p = Aeson.object
+        [ "appBasePath" Aeson..= p.appBasePath
+        , "ownerId"     Aeson..= p.ownerId
+        , "activeDoc"   Aeson..= p.activeDoc
+        , "listState"   Aeson..= p.listState
+        ]
+
+-- | 'SessionUiSyncPayload' を JSFFI 送信用 JSON 文字列へエンコードする。
+encodeSessionUiSyncPayloadJson :: SessionUiSyncPayload -> Text
+encodeSessionUiSyncPayloadJson =
+    TxtEnc.decodeUtf8Lenient . LazyBS.toStrict . Aeson.encode
+
+-- | JSFFI から返却された JSON 文字列を 'SessionUiSnapshot' へ安全にデコードする (空文字・不正時は 'Nothing')。
+decodeSessionUiSnapshotJson :: Text -> Maybe SessionUiSnapshot
+decodeSessionUiSnapshotJson rawJson
+    | Txt.null (Txt.strip rawJson) = Nothing
+    | otherwise                    = Aeson.decodeStrict' (TxtEnc.encodeUtf8 rawJson)
+
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show UserExtensionPrefs
 deriving instance Show DocumentCursorPosition
 deriving instance Show DocumentViewMode
+deriving instance Show SessionSearchUiState
+deriving instance Show SessionDocUiState
+deriving instance Show SessionListUiState
+deriving instance Show SessionUiSnapshot
+deriving instance Show SessionActiveDocSync
+deriving instance Show SessionListSync
+deriving instance Show SessionUiSyncPayload
 #endif

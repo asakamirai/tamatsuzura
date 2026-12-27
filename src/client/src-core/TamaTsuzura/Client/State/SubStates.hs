@@ -129,6 +129,7 @@ import           TamaTsuzura.Client.Markdown
     )
 import           TamaTsuzura.Client.OfflineSync
     ( PendingSyncSave
+    , SessionUiSyncPayload
     )
 import           TamaTsuzura.Client.QuickPalette
     ( PaletteCommandKey(..)
@@ -248,6 +249,8 @@ data BridgeSyncState = BridgeSyncState
       -- ^ 直近 CodeMirror 補完ブリッジへ同期した @[[文書タイトル]]@ 候補一覧 (M67 Phase 3)
     , lastSyncedKeyContext        :: !(Maybe UiKeyContext)
       -- ^ 直近 JS キーハンドラへ同期した UI 文脈スナップショット (M79 RF-WEB-03)
+    , lastSyncedSessionUi         :: !(Maybe SessionUiSyncPayload)
+      -- ^ 直近 @sessionStorage@ UI 継続ブリッジへ同期したスナップショット (M85 P-STATE-03 / P-STATE-04)
     } deriving (Eq)
 
 -- | 初期状態の 'BridgeSyncState'。
@@ -259,6 +262,7 @@ emptyBridgeSyncState = BridgeSyncState
     , lastSyncedDocumentTitle     = Nothing
     , lastSyncedDocLinkCandidates = []
     , lastSyncedKeyContext        = Nothing
+    , lastSyncedSessionUi         = Nothing
     }
 
 -- | 全文書 JSON 一括エクスポートの進捗・ストリーミングハンドル・オプション状態。
@@ -678,65 +682,71 @@ initialSessionResetCounters = SessionResetCounters
 -- @pwaStandaloneMode@ / @pwaRestoreDocId@) は 'DeviceState' 側へ分離し、
 -- SWR 稼働状態は 'WorkspaceAuthMode' へ統合している。
 data WorkspaceLoadState = WorkspaceLoadState
-    { swrPendingSave           :: !Bool
+    { swrPendingSave             :: !Bool
       -- ^ SWR 認証確認完了前 (@ModeSwrPending@) に押下された保存要求を認証確定後に自動実行するための待機フラグ
-    , bootAuthScrubPending     :: !Bool
+    , bootAuthScrubPending       :: !Bool
       -- ^ 起動時 @GET /api/auth/me@ 成功後の別ユーザーキャッシュ・表示設定スクラブ ('BootCachedAuthScrubChecked') 待ち中か
-    , workspaceBootstrapped    :: !Bool
+    , workspaceBootstrapped      :: !Bool
       -- ^ 現認証セッションで初回ワークスペースブートストラップ (文書ファーストまたは一覧起動) を既に開始済みか
-    , isDocumentFirstBoot      :: !Bool
+    , isDocumentFirstBoot        :: !Bool
       -- ^ 現認証セッションが文書ファースト起動 ('loadDocumentFirstWorkspace') で開始し、一覧・全件 IDB を遅延中か
-    , pendingDocBootstrapId    :: !(Maybe DocumentId)
+    , pendingDocBootstrapId      :: !(Maybe DocumentId)
       -- ^ 文書ファースト起動で単一キー IDB 読込 ('DocumentLocalBootstrapLoaded') 完了待ち中の対象文書 ID
-    , deferredDocLoadResp      :: !(Maybe (SessionSeq, DocumentId, Either ApiClientError Document))
+    , deferredDocLoadResp        :: !(Maybe (SessionSeq, DocumentId, Either ApiClientError Document))
       -- ^ 単一キー IDB 読込完了より先に到着した @GET /api/documents/\<id\>@ 応答の一時バッファ (到着順逆転レース防止)
-    , listDataRequested        :: !Bool
+    , listDataRequested          :: !Bool
       -- ^ 現認証セッションで文書一覧 ('documentSummaries') の初回取得を要求済みか
-    , listDataLoaded           :: !Bool
+    , listDataLoaded             :: !Bool
       -- ^ 現認証セッションで文書一覧の初回取得が完了したか
-    , tagsFoldersRequested     :: !Bool
+    , tagsFoldersRequested       :: !Bool
       -- ^ 現認証セッションでタグ・フォルダ一覧の初回取得を要求済みか
-    , templatesRequested       :: !Bool
+    , templatesRequested         :: !Bool
       -- ^ 現認証セッションでテンプレート一覧の初回取得を要求済みか
-    , fullOfflineStoreLoading  :: !Bool
+    , fullOfflineStoreLoading    :: !Bool
       -- ^ 現認証セッションで全件オフラインストアの読込が進行中か
-    , fullOfflineStoreLoaded   :: !Bool
+    , fullOfflineStoreLoaded     :: !Bool
       -- ^ 現認証セッションで全件オフラインストア (サマリ・ドラフト・カーソル・表示モード) の読込が完了したか
-    , serverPrefsSyncRequested :: !Bool
+    , serverPrefsSyncRequested   :: !Bool
       -- ^ 現認証セッションでサーバ設定 (@GET /api/auth/preferences@) 等のバックグラウンド同期を開始済みか
-    , bgHydrationScheduled     :: !Bool
+    , bgHydrationScheduled       :: !Bool
       -- ^ 文書ダイレクト起動後のアイドル／バックグラウンド補完が予約済みか
-    , pendingLogoutAfterCheck  :: !Bool
+    , pendingLogoutAfterCheck    :: !Bool
       -- ^ 全オフラインストア未読込状態での 'RequestLogout' により、保護対象ローカルデータの IDB 確認待ち中か
-    , logoutProtectedWarning   :: !Bool
+    , logoutProtectedWarning     :: !Bool
       -- ^ 未読込ログアウト保護確認で保護対象データ検出または IDB 確認失敗となり、危険警告モーダル表示を強制中か
-    , pendingWikiLinkTitle     :: !(Maybe Text)
+    , pendingWikiLinkTitle       :: !(Maybe Text)
       -- ^ 一覧未読込状態でプレビュー内 @[[文書タイトル]]@ がクリックされた際の解決待ち生タイトル
-    , wikiLinkLookupSeq        :: !(ReqSeq WikiLinkLookupTag)
+    , wikiLinkLookupSeq          :: !(ReqSeq WikiLinkLookupTag)
       -- ^ オンデマンド @[[文書タイトル]]@ 検索リクエストの世代番号
+    , initialDocUiRestorePending :: !Bool
+      -- ^ 現認証セッションの初回文書オープン時に @bootSessionUi@ 復元および破棄復帰 UX ('P-STATE-05') を未消費か (M85)
+    , pendingListScrollRestore   :: !(Maybe (Int, Int))
+      -- ^ 一覧ファースト起動で初回一覧描画完了後に復元すべき @(listScrollTop, sidebarScrollTop)@ (M85 P-STATE-04)
     } deriving (Eq)
 
 -- | 既定の初期 'WorkspaceLoadState'。
 initialWorkspaceLoadState :: WorkspaceLoadState
 initialWorkspaceLoadState = WorkspaceLoadState
-    { swrPendingSave           = False
-    , bootAuthScrubPending     = False
-    , workspaceBootstrapped    = False
-    , isDocumentFirstBoot      = False
-    , pendingDocBootstrapId    = Nothing
-    , deferredDocLoadResp      = Nothing
-    , listDataRequested        = False
-    , listDataLoaded           = False
-    , tagsFoldersRequested     = False
-    , templatesRequested       = False
-    , fullOfflineStoreLoading  = False
-    , fullOfflineStoreLoaded   = False
-    , serverPrefsSyncRequested = False
-    , bgHydrationScheduled     = False
-    , pendingLogoutAfterCheck  = False
-    , logoutProtectedWarning   = False
-    , pendingWikiLinkTitle     = Nothing
-    , wikiLinkLookupSeq        = initialReqSeq
+    { swrPendingSave              = False
+    , bootAuthScrubPending        = False
+    , workspaceBootstrapped       = False
+    , isDocumentFirstBoot         = False
+    , pendingDocBootstrapId       = Nothing
+    , deferredDocLoadResp         = Nothing
+    , listDataRequested           = False
+    , listDataLoaded              = False
+    , tagsFoldersRequested        = False
+    , templatesRequested          = False
+    , fullOfflineStoreLoading     = False
+    , fullOfflineStoreLoaded      = False
+    , serverPrefsSyncRequested    = False
+    , bgHydrationScheduled        = False
+    , pendingLogoutAfterCheck     = False
+    , logoutProtectedWarning      = False
+    , pendingWikiLinkTitle        = Nothing
+    , wikiLinkLookupSeq           = initialReqSeq
+    , initialDocUiRestorePending  = True
+    , pendingListScrollRestore    = Nothing
     }
 
 -- | 世代番号を進めてセッション固有の遅延ロード状態を初期化する。

@@ -729,6 +729,99 @@ function collectPreviewSourceBlocks(previewPane) {
   return blocks;
 }
 
+function computeVerticalPreviewSourceLine(previewPane) {
+  if (
+    !previewPane ||
+    typeof previewPane.getBoundingClientRect !== "function" ||
+    typeof previewPane.querySelectorAll !== "function"
+  ) {
+    return 1;
+  }
+  const scrollLeft = Number(previewPane.scrollLeft || 0);
+  if (Math.abs(scrollLeft) <= 1) {
+    return 1;
+  }
+  const paneRect = previewPane.getBoundingClientRect();
+  if (!paneRect || !Number.isFinite(paneRect.right)) {
+    return 1;
+  }
+  const nodes = previewPane.querySelectorAll(".tt-md-preview [data-source-line]");
+  let lastValidEnd = 1;
+  for (const node of nodes) {
+    const startLine = Number.parseInt(node.getAttribute("data-source-line") || "", 10);
+    if (!Number.isFinite(startLine) || startLine < 1) {
+      continue;
+    }
+    const rawEnd = Number.parseInt(node.getAttribute("data-source-line-end") || "", 10);
+    const endLine = Number.isFinite(rawEnd) && rawEnd >= startLine ? rawEnd : startLine;
+    lastValidEnd = Math.max(lastValidEnd, endLine + 1);
+    const rect = node.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.left) || !Number.isFinite(rect.right)) {
+      continue;
+    }
+    // In vertical-rl, blocks already scrolled past sit strictly to the right of paneRect.right.
+    if (rect.left >= paneRect.right - 1) {
+      continue;
+    }
+    const curEndExcl = Math.max(startLine, endLine) + 1;
+    const width = rect.right - rect.left;
+    const frac =
+      width > 0 && rect.right > paneRect.right
+        ? clampUnitInterval((rect.right - paneRect.right) / width)
+        : 0;
+    const line = startLine + Math.max(1, curEndExcl - startLine) * frac;
+    return Math.round(Math.max(1, line) * 10000) / 10000;
+  }
+  return lastValidEnd;
+}
+
+function readLivePreviewScrollMetrics(previewPane, totalLinesHint = 1) {
+  const pane =
+    previewPane ||
+    (typeof document !== "undefined" && typeof document.querySelector === "function"
+      ? document.querySelector(".tt-preview-pane")
+      : null);
+  if (!pane || pane.offsetParent === null) {
+    return null;
+  }
+  if (typeof pane.closest === "function" && pane.closest(".tt-workspace-edit")) {
+    return null;
+  }
+  const isVertical = Boolean(
+    typeof document !== "undefined" &&
+      document.documentElement &&
+      document.documentElement.dataset &&
+      document.documentElement.dataset.previewWriting === "vertical"
+  );
+  const previewScrollTop = Math.max(0, Math.round(Number(pane.scrollTop) || 0));
+  const previewScrollLeft = Math.round(Number(pane.scrollLeft) || 0);
+  let previewSourceLine = 1;
+  if (isVertical) {
+    previewSourceLine = computeVerticalPreviewSourceLine(pane);
+  } else {
+    const blocks = getCachedPreviewSourceBlocks(pane);
+    const lastBlockEnd =
+      blocks.length > 0 ? Math.max(blocks[blocks.length - 1].startLine, blocks[blocks.length - 1].endLine) : 1;
+    const effectiveTotalLines = Math.max(
+      Number.isFinite(totalLinesHint) && totalLinesHint >= 1 ? Math.round(totalLinesHint) : 1,
+      lastBlockEnd
+    );
+    const maxScrollTop = Math.max(0, (pane.scrollHeight || 0) - (pane.clientHeight || 0));
+    const rawLine = computeEditorLineForPreviewScrollTop(
+      previewScrollTop,
+      blocks,
+      effectiveTotalLines,
+      maxScrollTop
+    );
+    previewSourceLine = Math.round(Math.max(1, rawLine) * 10000) / 10000;
+  }
+  return {
+    previewScrollTop,
+    previewScrollLeft,
+    previewSourceLine,
+  };
+}
+
 function getCachedPreviewSourceBlocks(previewPane) {
   if (!previewPane || typeof previewPane.querySelectorAll !== "function") {
     return [];
@@ -949,6 +1042,7 @@ export {
   computeKeyboardSplitRatio,
   computePreviewScrollTopForEditorLine,
   computeSplitRatioFromPointer,
+  computeVerticalPreviewSourceLine,
   computeVerticalWheelScrollDelta,
   createScrollSyncGuard,
   emitSplitRatioChanged,
@@ -977,6 +1071,7 @@ export {
   readGuestDisplaySettingsFromStorage,
   readGuestDisplaySettingsSectionsFromStorage,
   readGuestSyncedDisplayPrefsFromStorage,
+  readLivePreviewScrollMetrics,
   readSyncedDisplayPrefsFromStorage,
   resetEffectiveDensityListenerForTest,
   resetVerticalWheelListenerForTest,

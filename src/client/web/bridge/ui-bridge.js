@@ -1,6 +1,10 @@
 // Non-editor DOM UI bridge extracted from editor-entry.js / editor/commands.js:
 // modal/input focus helpers, palette scrolling, printing, preview scrolling, and element reveal.
 
+import {
+  computePreviewScrollTopForEditorLine,
+  getCachedPreviewSourceBlocks,
+} from "./layout-scroll.js";
 import { getBridge } from "./namespace.js";
 
 class TamaTsuzuraUiBridge {
@@ -8,6 +12,7 @@ class TamaTsuzuraUiBridge {
     this.previewScrollRafOuter = 0;
     this.previewScrollRafInner = 0;
     this.paletteFocusRequestSeq = 0;
+    this.isRestoringPreviewScroll = false;
   }
 
   isTouchTextFocusSuppressed() {
@@ -211,6 +216,147 @@ class TamaTsuzuraUiBridge {
     } else {
       scrollPreviewLine();
     }
+  }
+
+  restorePreviewScroll(options = {}) {
+    if (typeof document === "undefined" || !options || typeof options !== "object") {
+      return false;
+    }
+    const hasTop =
+      typeof options.previewScrollTop === "number" && Number.isFinite(options.previewScrollTop);
+    const hasLeft =
+      typeof options.previewScrollLeft === "number" && Number.isFinite(options.previewScrollLeft);
+    const hasSourceLine =
+      typeof options.previewSourceLine === "number" &&
+      Number.isFinite(options.previewSourceLine) &&
+      options.previewSourceLine >= 1;
+    if (!hasTop && !hasLeft && !hasSourceLine) {
+      return false;
+    }
+
+    const applyRestore = (allowExpandRetry) => {
+      this.previewScrollRafOuter = 0;
+      this.previewScrollRafInner = 0;
+      const previewPane =
+        typeof document.querySelector === "function"
+          ? document.querySelector(".tt-preview-pane")
+          : null;
+      if (
+        !previewPane ||
+        previewPane.offsetParent === null ||
+        (typeof previewPane.closest === "function" && previewPane.closest(".tt-workspace-edit"))
+      ) {
+        return;
+      }
+      const blocks =
+        typeof previewPane.querySelectorAll === "function"
+          ? previewPane.querySelectorAll(".tt-md-preview [data-source-line]")
+          : [];
+      if (allowExpandRetry && hasSourceLine && blocks && blocks.length > 0) {
+        const lastEl = blocks[blocks.length - 1];
+        const rawEnd = Number.parseInt(
+          lastEl.getAttribute("data-source-line-end") || lastEl.getAttribute("data-source-line") || "",
+          10
+        );
+        if (Number.isFinite(rawEnd) && options.previewSourceLine > rawEnd + 1) {
+          const expandBtn =
+            typeof previewPane.querySelector === "function"
+              ? previewPane.querySelector('[data-preview-expand-all="true"]')
+              : null;
+          if (expandBtn && typeof expandBtn.click === "function") {
+            expandBtn.click();
+            if (typeof requestAnimationFrame === "function") {
+              this.previewScrollRafInner = requestAnimationFrame(() => applyRestore(false));
+              return;
+            }
+          }
+        }
+      }
+
+      const preview = getBridge("preview");
+      if (preview && typeof preview.suppressScrollSync === "function") {
+        preview.suppressScrollSync(250);
+      }
+      const isVertical = Boolean(
+        document.documentElement &&
+          document.documentElement.dataset &&
+          document.documentElement.dataset.previewWriting === "vertical"
+      );
+
+      const scrollToSourceLineFallback = () => {
+        if (!hasSourceLine || !blocks || blocks.length === 0) {
+          return;
+        }
+        const targetLine = Math.max(1, options.previewSourceLine);
+        if (!isVertical) {
+          const cachedBlocks = getCachedPreviewSourceBlocks(previewPane);
+          const maxScrollTop = Math.max(
+            0,
+            (previewPane.scrollHeight || 0) - (previewPane.clientHeight || 0)
+          );
+          if (cachedBlocks.length > 0 && maxScrollTop > 0) {
+            previewPane.scrollTop = computePreviewScrollTopForEditorLine(
+              targetLine,
+              cachedBlocks,
+              maxScrollTop,
+              0
+            );
+            return;
+          }
+        }
+        let bestBlock = blocks[0];
+        const targetInt = Math.floor(targetLine);
+        for (const el of blocks) {
+          const rawStart = Number.parseInt(el.getAttribute("data-source-line") || "", 10);
+          if (Number.isFinite(rawStart) && rawStart <= targetInt) {
+            bestBlock = el;
+          } else if (Number.isFinite(rawStart) && rawStart > targetInt) {
+            break;
+          }
+        }
+        if (bestBlock && typeof bestBlock.scrollIntoView === "function") {
+          if (isVertical) {
+            bestBlock.scrollIntoView({ block: "start", inline: "start" });
+          } else {
+            bestBlock.scrollIntoView({ block: "start" });
+          }
+        }
+      };
+
+      this.isRestoringPreviewScroll = true;
+      try {
+        if (isVertical) {
+          if (hasLeft && (options.previewScrollLeft !== 0 || !(hasSourceLine && options.previewSourceLine > 1.05))) {
+            previewPane.scrollLeft = Math.round(options.previewScrollLeft);
+          } else {
+            scrollToSourceLineFallback();
+          }
+        } else if (hasTop && (options.previewScrollTop > 0 || !(hasSourceLine && options.previewSourceLine > 1.05))) {
+          previewPane.scrollTop = Math.max(0, Math.round(options.previewScrollTop));
+        } else {
+          scrollToSourceLineFallback();
+        }
+      } finally {
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            this.isRestoringPreviewScroll = false;
+          });
+        } else {
+          this.isRestoringPreviewScroll = false;
+        }
+      }
+    };
+
+    this.cancelPendingPreviewScroll();
+    if (typeof requestAnimationFrame === "function") {
+      this.previewScrollRafOuter = requestAnimationFrame(() => {
+        this.previewScrollRafOuter = 0;
+        this.previewScrollRafInner = requestAnimationFrame(() => applyRestore(true));
+      });
+    } else {
+      applyRestore(true);
+    }
+    return true;
   }
 
   scrollPreviewToAnchor(anchorId) {

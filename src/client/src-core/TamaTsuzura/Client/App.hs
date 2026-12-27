@@ -436,6 +436,7 @@ module TamaTsuzura.Client.App
     , isSettingsModalBusy
     , availableSettingsTabs
     , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorRecord
     , lookupClampedCursorPosition
     , currentDocWritingGoal
     , syncWritingStatsCache
@@ -443,7 +444,10 @@ module TamaTsuzura.Client.App
     , hasActiveFilters
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildShortcutSyncPayload
+    , buildSessionUiSyncPayload
+    , sessionListUiToFilterContext
     , canCustomizeShortcuts
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
@@ -1124,10 +1128,14 @@ import           TamaTsuzura.Client.State.Helpers
     , buildListQueryFromFilter
     , hasActiveFilters
     , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorRecord
     , lookupClampedCursorPosition
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildShortcutSyncPayload
+    , buildSessionUiSyncPayload
+    , sessionListUiToFilterContext
     , canCustomizeShortcuts
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
@@ -1554,6 +1562,14 @@ postHookBridgeAndViewCacheSync env st0 prevLocale action = do
     when (stFinal.device.bridgeSync.lastSyncedKeyContext /= Just nextKeyCtx) $ do
         UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedKeyContext = Just nextKeyCtx } })
         io_ (env.syncKeyContext nextKeyCtx)
+    case buildSessionUiSyncPayload stFinal of
+        Just nextSessionUi ->
+            when (stFinal.device.bridgeSync.lastSyncedSessionUi /= Just nextSessionUi) $ do
+                UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedSessionUi = Just nextSessionUi } })
+                io_ (env.offlineStore.saveSessionUiSnapshot nextSessionUi)
+        Nothing ->
+            when (isNothing (currentUserId stFinal) && isJust stFinal.device.bridgeSync.lastSyncedSessionUi) $
+                UpdateCore.modifyDeviceM (\ d -> d { bridgeSync = d.bridgeSync { lastSyncedSessionUi = Nothing } })
     postHookViewCacheSync st0 prevLocale nextLocale nextMsgs action
 
 postHookViewCacheSync ::

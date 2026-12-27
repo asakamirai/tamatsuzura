@@ -4,7 +4,17 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { commandDispatchMethods } from "./commands.js";
-import { buildMarkdownLanguageExt, deleteMarkupBackward, insertNewlineContinueMarkup } from "./extensions.js";
+import {
+  buildFoldingExt,
+  buildInitialFoldEffects,
+  buildInitialSelection,
+  buildMarkdownLanguageExt,
+  deleteMarkupBackward,
+  extractFoldedLineRanges,
+  insertNewlineContinueMarkup,
+  resumeHighlightField,
+  setResumeHighlightEffect,
+} from "./extensions.js";
 import { EditorState } from "@codemirror/state";
 import { keymap } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
@@ -1058,6 +1068,265 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       editorMgr.currentSyncVersion = prevSyncVer;
       editorMgr.pendingCompositionSync = prevPendingComp;
       editorMgr.hasPendingBodySync = prevPendingBody;
+    }
+  });
+
+  it("restores selectionAnchor, structural Markdown code folds, ModePreview deferred editor restore, resume line highlight, and Continue typing chip (M85 Phase 2)", () => {
+    // 1. buildInitialSelection restores forward & backward [anchor, head] selection ranges safely
+    const docSample = "0123456789\n# Chapter 1\nBody A\nBody B\n```js\nconst x = 1;\n```\n# Chapter 2\nEnd";
+    const mdBaseState = EditorState.create({
+      doc: docSample,
+      selection: { anchor: docSample.length },
+      extensions: [buildMarkdownLanguageExt(true), buildFoldingExt("markdown"), resumeHighlightField],
+    });
+    const forwardSel = buildInitialSelection(mdBaseState.doc, {
+      initialCursorOffset: 18,
+      initialSelectionAnchor: 11,
+    });
+    assert.deepEqual(forwardSel, { anchor: 11, head: 18 });
+    const backwardSel = buildInitialSelection(mdBaseState.doc, {
+      initialCursorOffset: 4,
+      initialSelectionAnchor: 9,
+    });
+    assert.deepEqual(backwardSel, { anchor: 9, head: 4 });
+
+    // 2. buildInitialFoldEffects validates structural heading/fence bounds and skips folds containing restored cursor
+    // In docSample:
+    // Line 1: "0123456789"
+    // Line 2: "# Chapter 1" (fold range 2..7 up to before "# Chapter 2")
+    // Line 5..7: ```js ... ``` (fold range 5..7)
+    // Line 8..9: "# Chapter 2\nEnd" (fold range 8..9)
+    const validEffects = buildInitialFoldEffects(
+      mdBaseState,
+      [
+        [2, 7], // valid Chapter 1 fold (cursor is at end of line 9, outside 2..7)
+        [3, 4], // stale/non-foldable range -> rejected
+        [8, 9], // contains restored cursor at end of line 9 -> skipped so caret is not hidden
+      ],
+      "markdown"
+    );
+    assert.equal(validEffects.length, 1);
+    const foldedState = mdBaseState.update({ effects: validEffects }).state;
+    assert.deepEqual(extractFoldedLineRanges(foldedState), [[2, 7]]);
+
+    // 3. resumeHighlightField applies .tt-cm-resume-highlight at cursor line and clears on null
+    const highlightedState = foldedState.update({
+      effects: setResumeHighlightEffect.of(0),
+    }).state;
+    const decoSet = highlightedState.field(resumeHighlightField);
+    assert.ok(decoSet.size > 0, "resumeHighlightField must produce line decoration");
+    const clearedHighlightState = highlightedState.update({
+      effects: setResumeHighlightEffect.of(null),
+    }).state;
+    assert.equal(clearedHighlightState.field(resumeHighlightField).size, 0);
+
+    // 4. ModePreview defers applyRestoredScrollAndFocus onto deferredHiddenRestorePayload, and Continue typing chip focuses editor without inline styles
+    const editorMgr = getBridge("editor");
+    const prevDoc = globalThis.document;
+    const prevView = editorMgr.view;
+    const prevDocId = editorMgr.currentDocId;
+    const prevReadOnly = editorMgr.currentReadOnly;
+    const prevKeyCtx = editorMgr.keyContext;
+    const prevDeferred = editorMgr.deferredHiddenRestorePayload;
+
+    let focusCalls = 0;
+    const appendedChildren = [];
+    const fakeContainer = {
+      appendChild: (el) => {
+        el.parentNode = fakeContainer;
+        appendedChildren.push(el);
+      },
+      removeChild: (el) => {
+        const idx = appendedChildren.indexOf(el);
+        if (idx >= 0) {
+          appendedChildren.splice(idx, 1);
+        }
+        el.parentNode = null;
+      },
+    };
+    globalThis.document = {
+      createElement: (tag) => {
+        const listeners = new Map();
+        return {
+          tagName: tag.toUpperCase(),
+          type: "",
+          className: "",
+          textContent: "",
+          parentNode: null,
+          addEventListener: (ev, fn) => listeners.set(ev, fn),
+          click() {
+            const fn = listeners.get("click");
+            if (fn) {
+              fn({ preventDefault: () => {}, stopPropagation: () => {} });
+            }
+          },
+          remove() {
+            if (this.parentNode) {
+              this.parentNode.removeChild(this);
+            }
+          },
+        };
+      },
+    };
+
+    try {
+      editorMgr.currentDocId = "doc-resume-chip";
+      editorMgr.currentReadOnly = false;
+      editorMgr.view = {
+        state: mdBaseState,
+        dom: { parentElement: fakeContainer },
+        scrollDOM: { scrollTop: 180, clientHeight: 400 },
+        focus: () => { focusCalls += 1; },
+        dispatch: () => {},
+        lineBlockAt: () => ({ top: 0, height: 24 }),
+      };
+
+      // ModePreview deferral preserves scrollTop and stashes restore payload
+      editorMgr.keyContext = { ...(prevKeyCtx || {}), isPreviewOnlyMode: true, hasActiveModal: false };
+      editorMgr.deferredHiddenRestorePayload = null;
+      const previewRestorePayload = {
+        docId: "doc-resume-chip",
+        initialScrollTop: 420,
+        initialTopVisibleLine: null,
+        initialCursorOffset: 10,
+        autoFocus: false,
+        resumeHighlight: true,
+        showResumeFocusChip: false,
+        resumeChipLabel: "",
+      };
+      editorMgr.applyRestoredScrollAndFocus(previewRestorePayload);
+      assert.equal(editorMgr.deferredHiddenRestorePayload?.docId, "doc-resume-chip");
+      assert.equal(editorMgr.deferredHiddenRestorePayload?.initialScrollTop, 420);
+      assert.equal(editorMgr.view.scrollDOM.scrollTop, 180);
+
+      // Leaving ModePreview via dispatchCommand("syncKeyContext") applies deferred restore
+      editorMgr.dispatchCommand(
+        JSON.stringify({
+          ...(prevKeyCtx || {}),
+          type: "syncKeyContext",
+          isPreviewOnlyMode: false,
+          hasActiveModal: false,
+        })
+      );
+      assert.equal(editorMgr.deferredHiddenRestorePayload, null);
+      assert.equal(editorMgr.view.scrollDOM.scrollTop, 420);
+
+      // Direct ModeEdit discard-resume shows the floating Continue typing chip without inline styles
+      editorMgr.applyRestoredScrollAndFocus({
+        docId: "doc-resume-chip",
+        initialScrollTop: 310,
+        initialTopVisibleLine: null,
+        initialCursorOffset: 10,
+        autoFocus: false,
+        resumeHighlight: true,
+        showResumeFocusChip: true,
+        resumeChipLabel: "続きを入力",
+      });
+      assert.equal(editorMgr.view.scrollDOM.scrollTop, 310);
+      assert.equal(appendedChildren.length, 1);
+      const chip = appendedChildren[0];
+      assert.equal(chip.className, "tt-resume-typing-chip");
+      assert.equal(chip.textContent, "続きを入力");
+      assert.equal("style" in chip, false, "resume chip must use CSS classes only (zero inline styles)");
+
+      // Tapping the chip focuses CodeMirror and dismisses the chip immediately
+      chip.click();
+      assert.equal(focusCalls, 1);
+      assert.equal(appendedChildren.length, 0);
+      assert.equal(editorMgr.resumeChipEl, null);
+
+      // Cross-mode switch race #1: ModeEdit Doc A -> ModePreview Doc B when syncDocument runs BEFORE syncKeyContext
+      editorMgr.keyContext = { ...(prevKeyCtx || {}), isPreviewOnlyMode: false, hasActiveModal: false };
+      editorMgr.view.scrollDOM.scrollTop = 260;
+      editorMgr.syncPayloadPreviewMode({ docId: "doc-preview-b", isPreviewOnlyMode: true });
+      editorMgr.currentDocId = "doc-preview-b";
+      editorMgr.applyRestoredScrollAndFocus({
+        docId: "doc-preview-b",
+        isPreviewOnlyMode: true,
+        initialScrollTop: 480,
+        initialTopVisibleLine: null,
+        initialCursorOffset: 4,
+        autoFocus: false,
+        resumeHighlight: false,
+        showResumeFocusChip: false,
+        resumeChipLabel: "",
+      });
+      assert.equal(editorMgr.keyContext.isPreviewOnlyMode, true);
+      assert.equal(editorMgr.deferredHiddenRestorePayload?.docId, "doc-preview-b");
+      assert.equal(editorMgr.deferredHiddenRestorePayload?.initialScrollTop, 480);
+      assert.equal(editorMgr.view.scrollDOM.scrollTop, 260);
+
+      // Cross-mode switch race #2: ModePreview Doc B -> ModeEdit Doc C while .tt-cm-pane is still display:none (offsetParent === null)
+      const prevWindow = globalThis.window;
+      const rafQueue = [];
+      globalThis.window = {
+        ...(prevWindow || {}),
+        matchMedia: () => ({ matches: false }),
+        requestAnimationFrame: (cb) => {
+          rafQueue.push(cb);
+          return rafQueue.length;
+        },
+        cancelAnimationFrame: () => {},
+      };
+      try {
+        focusCalls = 0;
+        const hiddenDom = { parentElement: fakeContainer, offsetParent: null };
+        editorMgr.view.dom = hiddenDom;
+        editorMgr.view.scrollDOM = {
+          _top: 0,
+          clientHeight: 0,
+          get scrollTop() {
+            return hiddenDom.offsetParent === null ? 0 : this._top;
+          },
+          set scrollTop(v) {
+            if (hiddenDom.offsetParent !== null) {
+              this._top = v;
+            }
+          },
+        };
+        editorMgr.syncPayloadPreviewMode({ docId: "doc-edit-c", isPreviewOnlyMode: false });
+        editorMgr.currentDocId = "doc-edit-c";
+        editorMgr.applyRestoredScrollAndFocus({
+          docId: "doc-edit-c",
+          isPreviewOnlyMode: false,
+          initialScrollTop: 520,
+          initialTopVisibleLine: null,
+          initialCursorOffset: 6,
+          readOnly: false,
+          autoFocus: true,
+          resumeHighlight: false,
+          showResumeFocusChip: false,
+          resumeChipLabel: "",
+        });
+        assert.equal(editorMgr.keyContext.isPreviewOnlyMode, false);
+        assert.equal(focusCalls, 0, "must not focus while .tt-cm-pane still has offsetParent === null");
+        assert.equal(editorMgr.view.scrollDOM.scrollTop, 0);
+
+        // Simulate Miso VDOM revealing .tt-cm-pane on the next animation frame
+        hiddenDom.offsetParent = fakeContainer;
+        editorMgr.view.scrollDOM.clientHeight = 400;
+        while (rafQueue.length > 0) {
+          const batch = rafQueue.splice(0, rafQueue.length);
+          for (const fn of batch) {
+            fn();
+          }
+        }
+        assert.equal(focusCalls, 1, "focuses once .tt-cm-pane becomes visible");
+        assert.equal(editorMgr.view.scrollDOM.scrollTop, 520, "restores scrollTop once .tt-cm-pane becomes visible");
+      } finally {
+        globalThis.window = prevWindow;
+      }
+    } finally {
+      editorMgr.cancelPendingRestore();
+      editorMgr.clearResumeLineHighlight();
+      editorMgr.dismissResumeTypingChip();
+      editorMgr.view = prevView;
+      editorMgr.currentDocId = prevDocId;
+      editorMgr.currentReadOnly = prevReadOnly;
+      editorMgr.keyContext = prevKeyCtx;
+      setBridge("keyContext", prevKeyCtx || null);
+      editorMgr.deferredHiddenRestorePayload = prevDeferred;
+      globalThis.document = prevDoc;
     }
   });
 });

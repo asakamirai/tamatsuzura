@@ -287,6 +287,44 @@
     min-height: 360px;
   }
 
+  .tt-cm-inner {
+    position: relative;
+  }
+
+  .tt-resume-typing-chip {
+    position: absolute;
+    right: 0.85rem;
+    bottom: calc(0.85rem + env(safe-area-inset-bottom, 0px));
+    z-index: var(--tt-z-sticky);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 40px;
+    padding: 0.42rem 0.9rem;
+    border: 1px solid var(--tt-primary-border);
+    border-radius: 999px;
+    background: var(--tt-primary);
+    color: #ffffff;
+    font: inherit;
+    font-size: 0.84rem;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    box-shadow: 0 6px 18px rgba(15, 23, 42, 0.24);
+    cursor: pointer;
+    transition: transform 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  .tt-resume-typing-chip:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 8px 22px rgba(15, 23, 42, 0.3);
+  }
+
+  .tt-resume-typing-chip:focus-visible {
+    outline: 2px solid var(--tt-focus-ring);
+    outline-offset: 2px;
+  }
+
   .tt-statusbar {
     display: flex;
     flex-wrap: wrap;
@@ -979,7 +1017,8 @@
     }
 
     .tt-search-field,
-    .tt-title-input {
+    .tt-title-input,
+    .tt-resume-typing-chip {
       min-height: 44px;
     }
   }
@@ -1557,6 +1596,13 @@
     .tt-wikilink-option-active .tt-wikilink-option-folder {
       color: HighlightText;
     }
+
+    .tt-resume-typing-chip {
+      background: ButtonFace;
+      color: ButtonText;
+      border: 2px solid ButtonText;
+      box-shadow: none;
+    }
   }
 }
 
@@ -1596,6 +1642,37 @@
 .cm-foldPlaceholder.tt-fold-placeholder:focus-visible {
   outline: 2px solid var(--tt-focus-ring);
   outline-offset: 1px;
+}
+
+@keyframes tt-cm-resume-line-pulse {
+  0% {
+    background-color: color-mix(in srgb, var(--tt-primary) 26%, transparent);
+    box-shadow: inset 3px 0 0 var(--tt-primary);
+  }
+  70% {
+    background-color: color-mix(in srgb, var(--tt-primary) 16%, transparent);
+    box-shadow: inset 3px 0 0 var(--tt-primary);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 3px 0 0 transparent;
+  }
+}
+
+.cm-line.tt-cm-resume-highlight {
+  animation: tt-cm-resume-line-pulse 1.6s ease-out forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cm-line.tt-cm-resume-highlight {
+    animation: none;
+    background-color: color-mix(in srgb, var(--tt-primary) 16%, transparent);
+    box-shadow: inset 3px 0 0 var(--tt-primary);
+  }
+
+  .tt-resume-typing-chip {
+    transition: none;
+  }
 }
 
 :root[data-content-width="readable"]:not([data-line-wrap="false"]) .cm-content {

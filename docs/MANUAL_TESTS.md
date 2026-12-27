@@ -3284,6 +3284,31 @@
 
 ---
 
+### MT-116: 選択範囲・小数先頭表示行・プレビュースクロール（縦書き負 `scrollLeft` 含む）・コード折りたたみ・検索／置換パネル・インスペクタ・一覧フィルタ／スクロール復元と破棄復帰ハイライト＆「続きを入力」再開チップ（M85 Phase 2）
+
+**目的**: （1）Android PWA / Chrome のバックグラウンドメモリ破棄（`chrome://discards` の `Urgent Discard`）またはページ再読み込み後に、文字列の選択範囲（`selectionAnchor`〜`cursorOffset`）・カーソル位置と独立した閲覧スクロール先頭行（`topVisibleLine`）・横書きおよび縦書き（`vertical-rl` の負 `scrollLeft`）プレビュースクロール位置が `DB_VERSION = 9` 後方互換のまま正確に復元されること、（2）Markdown 見出し／フェンスコードブロックの折りたたみ状態・検索／置換パネルのクエリ／オプション・インスペクタタブ・一覧画面のフィルタ／ソート／スクロール位置が `(appBasePath, ownerId)` 単位で復元され、ログアウト・401・別ユーザー切替・文書完全削除時に即時消去されること、（3）メモリ破棄からの復帰時（`document.wasDiscarded`）に復元カーソル行が穏やかにハイライト（`.tt-cm-resume-highlight`）され、破棄直前にエディタ本文へフォーカスしていた場合はモバイルでソフトキーボードを勝手に自動展開せずワンタップの「続きを入力」（英語 UI: `Continue typing`）チップ（`.tt-resume-typing-chip`）から即座に入力再開できることを確認する。
+
+**手順**:
+1. **選択範囲・閲覧先頭行・コード折りたたみ・検索／置換パネル・インスペクタ復元と破棄復帰 UX（`P-STATE-01`, `P-STATE-03`, `P-STATE-04`, `P-STATE-05`）**:
+   - Android 実機 PWA（または Chrome DevTools モバイルエミュレーション＋タッチ有効）で見出しとフェンスコードブロックを複数含む長文 Markdown 文書を開く。
+   - ①いずれかの見出しまたはコードブロックをガターから折りたたみ、②文書内検索・置換パネル（`Ctrl+H` またはツールバー検索）を開いて検索語・置換語・大文字小文字区別を入力し、③インスペクタ「整理・リンク」（または「アウトライン」）を開き、④本文中の語句を範囲選択したまま（かつ本文にフォーカスがある状態で）別タブの `chrome://discards` から当該タブを **Urgent Discard** して再アクティブ化する。
+   - 確認項目:
+     - 折りたたんでいた見出し／コードブロック、検索・置換パネルの開閉とクエリ／オプション、インスペクタタブ（「整理・リンク」ではバックリンク一覧含む）、および本文の選択範囲・スクロール位置がそのまま復元されること（ゴミ箱文書やプレビュー専用モードでは置換欄が自動抑止されること）。
+     - 復元直後にソフトキーボードが勝手にポップアップして画面半分を覆うことがなく、復元カーソル行が約 1.6 秒間穏やかにハイライト（`prefers-reduced-motion: reduce` 時は点滅なしの静的強調）され、エディタ下部に **続きを入力**（`Continue typing`）チップが表示されること。
+     - **続きを入力** チップを 1 回タップするとチップが消え、復元された選択範囲／カーソル位置のままソフトキーボードが開いて直ちに入力を再開できること。
+   - また、カーソルを 1 行目に置いたまま本文だけを下部（例: 80 行目付近）までスクロールして閲覧中にリロード／破棄復帰した際、1 行目のカーソルへ強制ジャンプせず閲覧していた 80 行目付近の先頭表示行が維持されることを確認する。
+2. **横書き・縦書き（`vertical-rl`）および長文 250 ブロック超プレビューのスクロール復元（`P-STATE-01`）**:
+   - 300 ブロック超の長文 Markdown 文書を **プレビュー**（`ModePreview`）または **分割**（`ModeSplit`）モードで開き、「全文を表示」展開後の中盤〜終盤までスクロールしてリロード／破棄復帰する。続けて表示設定でプレビュー書字方向を **縦書き**（`vertical-rl`）へ切り替え、左方向（負の `scrollLeft`）へスクロールしてからリロード／破棄復帰する。
+   - 確認項目: 横書き（`scrollTop`）・250 ブロック超の自動全文展開・縦書き（負の `scrollLeft`）のいずれでも元の閲覧位置付近へ復元されること。また `ModePreview` で再起動した後に `ModeEdit` へ切り替えた際も、エディタ側の保存済みスクロール位置が `0` に潰れず復元されること。
+3. **一覧画面フィルタ／スクロール復元と M33 アカウント境界消去（`P-STATE-04`, `P-STATE-03`）**:
+   - 文書一覧画面（`/`、PWA で前回文書自動復元が働く場合は一度「一覧へ戻る」を押した一覧状態）で検索語・タグ／フォルダ／ピン留め／並び順フィルタを設定し、一覧を途中までスクロールしてから `chrome://discards` で破棄復帰（またはリロード）する。
+   - 確認項目: フィルタ条件・詳細フィルタ開閉状態・一覧スクロール位置がそのまま復元され、破棄復帰時に無関係な古い未保存下書きが勝手に自動オープンして一覧画面を奪わないこと。また `/documents/<docId>` を直接開いた際に、保存済みだった一覧フィルタ状態が初期化上書きされないこと。
+   - ログアウト（または別ユーザーへの切替・文書の完全削除）を実行し、DevTools → Application → Session Storage の `tamatsuzura_session_ui_v1:*` から前ユーザー／削除文書の検索語やフィルタ状態が即座に消去されていることを確認する。
+
+**再実施が必要になる変更**: `src/client/web/{browser-bridge,editor-entry}.js`、`src/client/web/bridge/{constants,db,idb-repo,layout-scroll,mobile-viewport,offline-store,session-ui-state,ui-bridge}.js`、`src/client/web/editor/{commands,extensions,scroll-cursor}.js`、`src/client/web/styles/components/editor.css`、`src/client/src-core/TamaTsuzura/Client/{Action/CoreActions,App,EditorBridge,I18n/Editor,OfflineSync,State}.hs`、`src/client/src-core/TamaTsuzura/Client/OfflineSync/{BrowserEnv,PrefsStorage,Settings,Store}.hs`、`src/client/src-core/TamaTsuzura/Client/State/{Helpers,SessionReset,SubStates,UiHelpers}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Core,Documents,Editor,Nav,OfflineSync,PrefsSync,Swr}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/Core/{AuthGuard,Monad,WorkspaceSync}.hs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

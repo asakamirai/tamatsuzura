@@ -3,6 +3,10 @@
 
 import { discardBootIdbPrefetch } from "./boot-idb-prefetch.js";
 import {
+  deriveAppBaseFromLocationPathname,
+  parseSameOriginAppBase,
+} from "./boot-prefetch.js";
+import {
   CURSOR_POSITIONS_STORE,
   CURSOR_SAVE_DEBOUNCE_MS,
   DOC_VIEW_MODES_STORE,
@@ -69,10 +73,60 @@ import {
   runStoreWriteTxSyncFirst,
 } from "./idb-repo.js";
 import { getLifecycleCoordinator } from "./lifecycle.js";
-import { getBridge } from "./namespace.js";
-import { isPwaStandaloneMode } from "./pwa-restore.js";
+import { getBridge, getConfigValue } from "./namespace.js";
+import { isPwaStandaloneMode, normalizePwaAppBasePath } from "./pwa-restore.js";
 import { searchCachedDocumentsInDb } from "./offline-search.js";
+import {
+  clearAllSessionUiStates,
+  clearSessionUiState,
+  clearSessionUiStateForOwner,
+  deleteSessionDocUiForOwner,
+  deleteSessionDocUiState,
+  promoteSessionDocUiForOwner,
+  promoteSessionDocUiState,
+  readSessionUiSnapshot,
+  restoreSessionListScroll,
+  saveSessionUiSnapshot,
+  updateSessionEditorFocus,
+  updateSessionListScroll,
+} from "./session-ui-state.js";
 import { TabSyncCoordinator } from "./tab-sync.js";
+
+function mergeLiveCursorIntoRaw(baseRaw, live, nowIso) {
+  const merged = {
+    ...baseRaw,
+    cursorOffset: live.cursorOffset,
+    scrollTop: live.scrollTop,
+    updatedAt: nowIso,
+  };
+  if (live.selectionAnchor !== undefined) {
+    if (live.selectionAnchor === null) {
+      delete merged.selectionAnchor;
+    } else {
+      merged.selectionAnchor = live.selectionAnchor;
+    }
+  }
+  if (live.topVisibleLine !== undefined) {
+    if (live.topVisibleLine === null) {
+      delete merged.topVisibleLine;
+    } else {
+      merged.topVisibleLine = live.topVisibleLine;
+    }
+  }
+  if (live.previewScrollTop !== undefined && live.previewScrollTop !== null) {
+    merged.previewScrollTop = live.previewScrollTop;
+  }
+  if (live.previewScrollLeft !== undefined && live.previewScrollLeft !== null) {
+    merged.previewScrollLeft = live.previewScrollLeft;
+  }
+  if (live.previewSourceLine !== undefined && live.previewSourceLine !== null) {
+    merged.previewSourceLine = live.previewSourceLine;
+  }
+  if (Array.isArray(live.foldedRanges)) {
+    merged.foldedRanges = live.foldedRanges;
+  }
+  return merged;
+}
 
 class TamaTsuzuraOfflineStoreBridge {
   constructor(options) {
@@ -88,6 +142,8 @@ class TamaTsuzuraOfflineStoreBridge {
     this.ownerCursorClearGen = new Map();
     this.ownerViewModeClearGen = new Map();
     this.activeCursorContext = null;
+    this.activeAppBasePath = "";
+    this.activeSessionOwnerId = null;
     this.isPageUnloading = false;
     this.isPageFreezing = false;
     this.beforeUnloadResetTimer = null;
@@ -343,6 +399,10 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
     this.bumpOwnerViewModeClearGen(ownerId);
+    clearSessionUiStateForOwner(ownerId);
+    if (this.activeSessionOwnerId === ownerId) {
+      this.activeSessionOwnerId = null;
+    }
     scrubSyncedDisplaySettingsToGuest();
   }
 
@@ -441,6 +501,29 @@ class TamaTsuzuraOfflineStoreBridge {
     return readBrowserLocaleSafe();
   }
 
+  resolveActiveAppBasePath(pathnameHint = "") {
+    if (typeof this.activeAppBasePath === "string" && this.activeAppBasePath.length > 0) {
+      return this.activeAppBasePath;
+    }
+    const configured = parseSameOriginAppBase(getConfigValue("appBase") || "");
+    if (configured !== null) {
+      return normalizePwaAppBasePath(configured);
+    }
+    const derivedCfg = parseSameOriginAppBase(getConfigValue("derivedAppBase") || "");
+    if (derivedCfg !== null) {
+      return normalizePwaAppBasePath(derivedCfg);
+    }
+    const rawPath =
+      typeof pathnameHint === "string" && pathnameHint.length > 0
+        ? pathnameHint
+        : typeof window !== "undefined" &&
+            window.location &&
+            typeof window.location.pathname === "string"
+          ? window.location.pathname
+          : "";
+    return normalizePwaAppBasePath(deriveAppBaseFromLocationPathname(rawPath));
+  }
+
   readBootDeviceSnapshotJson() {
     const displaySections = readDisplaySettingsSectionsFromStorage();
     applyDisplaySettingsToDom(displaySections);
@@ -451,6 +534,8 @@ class TamaTsuzuraOfflineStoreBridge {
       typeof window.location.pathname === "string"
         ? window.location.pathname
         : "";
+    const resolvedAppBase = this.resolveActiveAppBasePath(initialPathname);
+    const sessionUiState = readSessionUiSnapshot(resolvedAppBase);
     return JSON.stringify({
       tzOffsetMinutes: getTimezoneOffsetMinutes(),
       displaySettings: displaySections,
@@ -464,7 +549,80 @@ class TamaTsuzuraOfflineStoreBridge {
       wasPageDiscarded: wasPageDiscarded(),
       isBrowserOnline: isOnline(),
       initialPathname,
+      sessionUiState,
     });
+  }
+
+  loadSessionUiSnapshotJson(appBase) {
+    const normalizedBase = normalizePwaAppBasePath(appBase);
+    this.activeAppBasePath = normalizedBase;
+    const snap = readSessionUiSnapshot(normalizedBase);
+    return snap ? JSON.stringify(snap) : "";
+  }
+
+  saveSessionUiSnapshot(jsonStr) {
+    try {
+      const parsed = JSON.parse(jsonStr);
+      if (!parsed || typeof parsed !== "object") {
+        return;
+      }
+      this.activeAppBasePath = normalizePwaAppBasePath(parsed.appBasePath || "");
+      if (isNonEmptyString(parsed.ownerId)) {
+        this.activeSessionOwnerId = parsed.ownerId;
+      }
+      saveSessionUiSnapshot(parsed);
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to save session UI snapshot:", err);
+    }
+  }
+
+  clearSessionUiState(appBase, ownerId) {
+    const normalizedOwner = isNonEmptyString(ownerId) ? ownerId : null;
+    if (!normalizedOwner || this.activeSessionOwnerId === normalizedOwner) {
+      this.activeSessionOwnerId = null;
+    }
+    clearSessionUiState(appBase, normalizedOwner);
+  }
+
+  deleteSessionDocUiState(appBase, ownerId, docId) {
+    deleteSessionDocUiState(appBase, ownerId, docId);
+  }
+
+  promoteSessionDocUiState(appBase, ownerId, oldDocId, newDocId) {
+    promoteSessionDocUiState(appBase, ownerId, oldDocId, newDocId);
+  }
+
+  restoreSessionListScroll(listScrollTop, sidebarScrollTop) {
+    restoreSessionListScroll(listScrollTop, sidebarScrollTop);
+  }
+
+  notifyEditorFocusChanged(docId, focused) {
+    const ownerId =
+      (this.activeCursorContext && this.activeCursorContext.ownerId) || this.activeSessionOwnerId;
+    if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+      return;
+    }
+    updateSessionEditorFocus(this.resolveActiveAppBasePath(), ownerId, docId, Boolean(focused));
+  }
+
+  handleListContainerScroll(target) {
+    if (!target) {
+      return;
+    }
+    const ownerId =
+      this.activeSessionOwnerId || (this.activeCursorContext && this.activeCursorContext.ownerId);
+    if (!isNonEmptyString(ownerId)) {
+      return;
+    }
+    const isListWrap = Boolean(target.classList && target.classList.contains("tt-doc-list-wrap"));
+    const isSidebar = target.id === "tt-doc-sidebar";
+    if (!isListWrap && !isSidebar) {
+      return;
+    }
+    const patch = isListWrap
+      ? { listScrollTop: target.scrollTop || 0 }
+      : { sidebarScrollTop: target.scrollTop || 0 };
+    updateSessionListScroll(this.resolveActiveAppBasePath(), ownerId, patch);
   }
 
   loadDisplaySettings() {
@@ -573,6 +731,9 @@ class TamaTsuzuraOfflineStoreBridge {
 
   clearUserCachedDocs(ownerId) {
     discardBootIdbPrefetch();
+    if (isNonEmptyString(ownerId)) {
+      clearSessionUiStateForOwner(ownerId);
+    }
     return clearUserCachedDocs(ownerId);
   }
 
@@ -620,6 +781,8 @@ class TamaTsuzuraOfflineStoreBridge {
 
   deleteAuthProfile() {
     discardBootIdbPrefetch();
+    this.activeSessionOwnerId = null;
+    clearAllSessionUiStates();
     return deleteAuthProfile();
   }
 
@@ -666,6 +829,9 @@ class TamaTsuzuraOfflineStoreBridge {
   }
 
   setActiveCursorContext(ownerId, docId) {
+    if (isNonEmptyString(ownerId)) {
+      this.activeSessionOwnerId = ownerId;
+    }
     if (isNonEmptyString(ownerId) && isNonEmptyString(docId)) {
       this.activeCursorContext = { ownerId, docId };
     } else {
@@ -689,6 +855,7 @@ class TamaTsuzuraOfflineStoreBridge {
       } else if (editor.view && editor.currentDocId === docId) {
         live = {
           cursorOffset: editor.view.state.selection.main.head,
+          selectionAnchor: editor.view.state.selection.main.anchor,
           scrollTop: editor.view.scrollDOM ? editor.view.scrollDOM.scrollTop : 0,
         };
       } else if (
@@ -698,21 +865,20 @@ class TamaTsuzuraOfflineStoreBridge {
       ) {
         live = {
           cursorOffset: editor.preservedMountState.state.selection.main.head,
+          selectionAnchor: editor.preservedMountState.state.selection.main.anchor,
           scrollTop: editor.preservedMountState.scrollTop || 0,
         };
       }
       if (!live) {
         return;
       }
-      const record = normalizeCursorRecord({
-        ownerId,
-        docId,
-        cursorOffset: live.cursorOffset,
-        scrollTop: live.scrollTop,
-        updatedAt: new Date().toISOString(),
-      });
+      const key = compositeDocKey(ownerId, docId);
+      const existingPending = this.pendingCursorRecords.get(key) || { ownerId, docId };
+      const record = normalizeCursorRecord(
+        mergeLiveCursorIntoRaw(existingPending, live, new Date().toISOString())
+      );
       if (record) {
-        this.pendingCursorRecords.set(compositeDocKey(ownerId, docId), record);
+        this.pendingCursorRecords.set(key, record);
       }
     } catch (err) {
       console.error("[tamatsuzura] Failed to capture live editor cursor position:", err);
@@ -913,7 +1079,7 @@ class TamaTsuzuraOfflineStoreBridge {
     } catch (_err) {
       return;
     }
-    const record = normalizeCursorRecord(parsed);
+    let record = normalizeCursorRecord(parsed);
     if (!record) {
       return;
     }
@@ -922,9 +1088,12 @@ class TamaTsuzuraOfflineStoreBridge {
       try {
         const live = editor.getLiveCursorState(record.docId);
         if (live) {
-          record.cursorOffset = clampNonNegativeCursorInt(live.cursorOffset);
-          record.scrollTop = clampNonNegativeCursorInt(live.scrollTop);
-          record.updatedAt = new Date().toISOString();
+          const mergedRecord = normalizeCursorRecord(
+            mergeLiveCursorIntoRaw(record, live, new Date().toISOString())
+          );
+          if (mergedRecord) {
+            record = mergedRecord;
+          }
         }
       } catch (_liveErr) {
         // Fall back to Haskell-provided record
@@ -962,6 +1131,7 @@ class TamaTsuzuraOfflineStoreBridge {
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return ffiOk();
     }
+    deleteSessionDocUiForOwner(ownerId, docId);
     this.cancelPendingCursor(ownerId, docId);
     if (
       this.activeCursorContext &&
@@ -992,6 +1162,7 @@ class TamaTsuzuraOfflineStoreBridge {
     ) {
       return ffiOk();
     }
+    promoteSessionDocUiForOwner(ownerId, oldDocId, newDocId);
     const oldKey = compositeDocKey(ownerId, oldDocId);
     const newKey = compositeDocKey(ownerId, newDocId);
     const pendingOld = this.pendingCursorRecords.get(oldKey) || null;

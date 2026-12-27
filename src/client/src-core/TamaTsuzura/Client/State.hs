@@ -545,12 +545,14 @@ import           TamaTsuzura.Client.OfflineSync
     , DisplaySettings(..)
     , DocumentCursorPosition(..)
     , EditorViewMode(..)
+    , InspectorTab(..)
     , LocalCacheUsage(..)
     , NetworkStatus(..)
     , OfflineDocumentFilter(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
     , PreviewWritingDirection(..)
+    , SessionUiSnapshot
     , SyncConflict(..)
     , browserOfflineStore
     , defaultDisplaySettings
@@ -891,17 +893,6 @@ data SettingsTab
       -- ^ アカウント設定・マルチ端末設定同期・ストレージ使用量・セッション管理・退会
     | SettingsTabAbout
       -- ^ アプリ情報・ビルドバージョン・Service Worker 診断・キャッシュ再構築
-    deriving (Eq, Ord, Enum, Bounded)
-
--- | 共通文書インスペクタドロワー（M78 RF-UI-03）のタブ識別子。
--- 3 系統の文書コンテキスト補助 UI を単一 @Maybe InspectorTab@ へ排他統合する。
-data InspectorTab
-    = InspectorOutline
-      -- ^ ライブアウトライン（Markdown 見出し一覧・章別文字数・現在位置強調）
-    | InspectorOrganize
-      -- ^ 整理・バックリンク（形式・フォルダ・タグ候補チップ・バックリンク一覧）
-    | InspectorDiagnostics
-      -- ^ 校正診断（診断結果一覧・ジャンプ・個別／一括 Quick Fix）
     deriving (Eq, Ord, Enum, Bounded)
 
 -- | アカウント設定タブ (表示名変更・パスワード変更・全端末セッション失効) の状態。
@@ -2784,6 +2775,8 @@ data DeviceState = DeviceState
       -- ^ 現ページセッション内で @navigator.storage.persist()@ の静粛確認を要求済みか (M85 P-SYNC-05)
     , pwaRestoreDocId         :: !(Maybe DocumentId)
       -- ^ PWA スタンドアロンモードでルート (@/@) 起動した際に復元対象として読み取った前回閲覧文書 ID
+    , bootSessionUi           :: !(Maybe SessionUiSnapshot)
+      -- ^ 起動時に @sessionStorage@ から読み取った一時 UI 継続スナップショット (M85 P-STATE-03 / P-STATE-04 / P-STATE-05)
     , resetCounters           :: !SessionResetCounters
       -- ^ セッション横断で単調増加を維持する非 @authSessionSeq@ ガード世代カウンタ群
     } deriving (Eq)
@@ -3300,6 +3293,7 @@ initialClientStateWithBase initBasePath exts =
                 , wasPageDiscarded        = False
                 , storagePersistRequested = False
                 , pwaRestoreDocId         = Nothing
+                , bootSessionUi           = Nothing
                 , resetCounters           = initialSessionResetCounters
                 }
             , session = SessionBooting
@@ -3664,7 +3658,6 @@ deriving instance Show StatusNotice
 deriving instance Show ConnectionStatus
 deriving instance Show AuthFormMode
 deriving instance Show SettingsTab
-deriving instance Show InspectorTab
 deriving instance Show ServerVersionLoadState
 deriving instance Show VersionComparison
 deriving instance Show VersionInfoModalState

@@ -11,8 +11,11 @@ import {
   ParseContext,
   StreamLanguage,
   codeFolding,
+  foldEffect,
   foldGutter,
   foldService,
+  foldedRanges,
+  unfoldEffect,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import {
@@ -53,7 +56,10 @@ import {
 } from "../editor-extensions.js";
 import { shouldExcludeBuiltInBinding } from "../shortcut-keymap.js";
 import { countCodePointsFromIter } from "../text-utils.js";
-import { isMacPlatform as detectMacPlatform } from "../bridge/constants.js";
+import {
+  MAX_FOLDED_RANGES_COUNT,
+  isMacPlatform as detectMacPlatform,
+} from "../bridge/constants.js";
 
 const CODE_LANGUAGES = buildCodeLanguageDescriptions(
   StreamLanguage,
@@ -141,9 +147,14 @@ function buildInitialSelection(doc, payload) {
       head: clampUtf16Offset(doc, payload.selection[1]),
     };
   }
-  if (typeof payload.initialCursorOffset === "number" && Number.isFinite(payload.initialCursorOffset)) {
-    const pos = clampUtf16Offset(doc, payload.initialCursorOffset);
-    return { anchor: pos, head: pos };
+  const hasHead =
+    typeof payload.initialCursorOffset === "number" && Number.isFinite(payload.initialCursorOffset);
+  const hasAnchor =
+    typeof payload.initialSelectionAnchor === "number" && Number.isFinite(payload.initialSelectionAnchor);
+  if (hasHead) {
+    const head = clampUtf16Offset(doc, payload.initialCursorOffset);
+    const anchor = hasAnchor ? clampUtf16Offset(doc, payload.initialSelectionAnchor) : head;
+    return { anchor, head };
   }
   return undefined;
 }
@@ -177,6 +188,104 @@ const markdownFoldService = foldService.of((state, lineStart) => {
   const idx = getMarkdownFoldIndex(doc);
   return computeMarkdownFoldRange(doc, lineNum, idx);
 });
+
+function extractFoldedLineRanges(state) {
+  if (!state || !state.doc) {
+    return [];
+  }
+  const doc = state.doc;
+  const foldedSet = foldedRanges(state);
+  if (!foldedSet || foldedSet.size === 0) {
+    return [];
+  }
+  const pairs = [];
+  foldedSet.between(0, doc.length, (from, to) => {
+    if (pairs.length >= MAX_FOLDED_RANGES_COUNT) {
+      return false;
+    }
+    const startLine = doc.lineAt(Math.max(0, Math.min(doc.length, from))).number;
+    const endLine = doc.lineAt(Math.max(0, Math.min(doc.length, to))).number;
+    if (endLine > startLine) {
+      pairs.push([startLine, endLine]);
+    }
+    return undefined;
+  });
+  return pairs;
+}
+
+function buildInitialFoldEffects(state, rawFoldedRanges, format) {
+  if (
+    format !== "markdown" ||
+    !state ||
+    !state.doc ||
+    !Array.isArray(rawFoldedRanges) ||
+    rawFoldedRanges.length === 0
+  ) {
+    return [];
+  }
+  const doc = state.doc;
+  const idx = getMarkdownFoldIndex(doc);
+  if (!idx) {
+    return [];
+  }
+  const sel = state.selection ? state.selection.main : null;
+  const seenStarts = new Set();
+  const effects = [];
+  for (const pair of rawFoldedRanges) {
+    if (effects.length >= MAX_FOLDED_RANGES_COUNT) {
+      break;
+    }
+    if (!Array.isArray(pair) || pair.length < 2) {
+      continue;
+    }
+    const startLine = Math.trunc(Number(pair[0]));
+    const endLine = Math.trunc(Number(pair[1]));
+    if (
+      !Number.isFinite(startLine) ||
+      !Number.isFinite(endLine) ||
+      startLine < 1 ||
+      startLine > doc.lines ||
+      endLine <= startLine ||
+      seenStarts.has(startLine)
+    ) {
+      continue;
+    }
+    const range = computeMarkdownFoldRange(doc, startLine, idx);
+    if (!range || range.to <= range.from) {
+      continue;
+    }
+    if (doc.lineAt(range.to).number !== endLine) {
+      continue;
+    }
+    if (
+      sel &&
+      ((sel.head > range.from && sel.head <= range.to) ||
+        (sel.anchor > range.from && sel.anchor <= range.to))
+    ) {
+      continue;
+    }
+    seenStarts.add(startLine);
+    effects.push(foldEffect.of({ from: range.from, to: range.to }));
+  }
+  return effects;
+}
+
+function hasFoldStateEffect(transactions) {
+  if (!Array.isArray(transactions) || transactions.length === 0) {
+    return false;
+  }
+  for (const tr of transactions) {
+    if (!tr || !Array.isArray(tr.effects)) {
+      continue;
+    }
+    for (const eff of tr.effects) {
+      if (eff.is(foldEffect) || eff.is(unfoldEffect)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function getCurrentEditorLocale() {
   return typeof document !== "undefined" &&
@@ -506,6 +615,38 @@ const lintDiagnosticsField = StateField.define({
     for (const eff of tr.effects) {
       if (eff.is(setLintDiagnosticsEffect)) {
         next = buildLintDiagnosticDecorationSet(tr.state.doc, eff.value);
+      }
+    }
+    return next;
+  },
+  provide: (field) => EditorView.decorations.from(field),
+});
+
+// =============================================================================
+// Discarded-Resume Line Highlight Decoration (M85 Phase 2: P-STATE-05)
+// =============================================================================
+
+const setResumeHighlightEffect = StateEffect.define();
+const resumeLineDecoration = Decoration.line({ class: "tt-cm-resume-highlight" });
+
+const resumeHighlightField = StateField.define({
+  create() {
+    return Decoration.none;
+  },
+  update(decos, tr) {
+    if (tr.docChanged) {
+      return Decoration.none;
+    }
+    let next = decos;
+    for (const eff of tr.effects) {
+      if (eff.is(setResumeHighlightEffect)) {
+        if (typeof eff.value === "number" && Number.isFinite(eff.value)) {
+          const pos = clampUtf16Offset(tr.state.doc, eff.value);
+          const line = tr.state.doc.lineAt(pos);
+          next = Decoration.set([resumeLineDecoration.range(line.from)]);
+        } else {
+          next = Decoration.none;
+        }
       }
     }
     return next;
@@ -1275,6 +1416,7 @@ export {
   autoCloseAnnotation,
   buildAutoCloseBracketsExtension,
   buildFoldingExt,
+  buildInitialFoldEffects,
   buildInitialSelection,
   buildInvisiblesExt,
   buildMarkdownAssistKeymap,
@@ -1290,12 +1432,14 @@ export {
   createCursorMovedThrottle,
   cssVarHighlightStyle,
   deleteMarkupBackward,
+  extractFoldedLineRanges,
   filteredDefaultKeymap,
   filteredHistoryKeymap,
   filteredSearchKeymap,
   findMatchIndexBinarySearch,
   getCurrentEditorLocale,
   getMarkdownFoldIndex,
+  hasFoldStateEffect,
   insertNewlineContinueMarkup,
   isImeComposing,
   isMacPlatform,
@@ -1303,6 +1447,8 @@ export {
   lintDiagnosticsField,
   macroReplayAnnotation,
   markdownLanguage,
+  resumeHighlightField,
   setLintDiagnosticsEffect,
+  setResumeHighlightEffect,
   suppressNativeHistoryKeymap,
 };

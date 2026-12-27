@@ -23,6 +23,7 @@ module TamaTsuzura.Client.OfflineSync
     , TabDeleteKind(..)
     , TabSyncEvent(..)
     , EditorViewMode(..)
+    , InspectorTab(..)
     , ThemeMode(..)
     , UiLocale(..)
     , resolveUiLocale
@@ -63,6 +64,13 @@ module TamaTsuzura.Client.OfflineSync
     , sanitizeWritingGoalsMap
     , upsertWritingGoal
     , renameWritingGoalInMap
+    , LocalCursorContinuity(..)
+    , emptyLocalCursorContinuity
+    , maxFoldedRangesCount
+    , sanitizeLocalCursorContinuity
+    , countLogicalLinesFast
+    , clampLocalCursorContinuityToBodyWithLineCount
+    , clampLocalCursorContinuityToBody
     , DocumentCursorPosition(..)
     , toSyncedCursorPosition
     , fromSyncedCursorPosition
@@ -73,6 +81,16 @@ module TamaTsuzura.Client.OfflineSync
     , clampCursorPositionToBody
     , filterCursorPositionsForUser
     , renameCursorPositionInMap
+    , maxSessionDocUiEntries
+    , maxSessionSearchTextLength
+    , SessionSearchUiState(..)
+    , emptySessionSearchUiState
+    , SessionDocUiState(..)
+    , SessionListUiState(..)
+    , SessionUiSnapshot(..)
+    , SessionActiveDocSync(..)
+    , SessionListSync(..)
+    , SessionUiSyncPayload(..)
     , DocumentViewMode(..)
     , maxStoredDocViewModes
     , filterDocViewModesForUser
@@ -109,6 +127,8 @@ module TamaTsuzura.Client.OfflineSync
     , decodeDocumentCursorPositionListJson
     , encodeDocumentViewModeJson
     , decodeDocumentViewModeListJson
+    , encodeSessionUiSyncPayloadJson
+    , decodeSessionUiSnapshotJson
     , encodeCachedAuthProfileJson
     , decodeCachedAuthProfileJson
     , encodeCachedDocumentJson
@@ -196,24 +216,42 @@ import           TamaTsuzura.Client.OfflineSync.BrowserEnv
 import           TamaTsuzura.Client.OfflineSync.PrefsStorage
     ( DocumentCursorPosition(..)
     , DocumentViewMode(..)
+    , LocalCursorContinuity(..)
+    , SessionActiveDocSync(..)
+    , SessionDocUiState(..)
+    , SessionListSync(..)
+    , SessionListUiState(..)
+    , SessionSearchUiState(..)
+    , SessionUiSnapshot(..)
+    , SessionUiSyncPayload(..)
     , UserExtensionPrefs(..)
     , clampCursorOffsetToBody
     , clampCursorPositionToBody
+    , clampLocalCursorContinuityToBody
+    , clampLocalCursorContinuityToBodyWithLineCount
+    , countLogicalLinesFast
     , decodeCachedTemplatesJson
     , decodeDocumentCursorPositionListJson
     , decodeDocumentViewModeListJson
+    , decodeSessionUiSnapshotJson
     , decodeUserExtensionPrefsJson
     , decodeUserLocalStateJson
     , defaultUserExtensionPrefs
+    , emptyLocalCursorContinuity
+    , emptySessionSearchUiState
     , encodeCachedTemplatesJson
     , encodeDocumentCursorPositionJson
     , encodeDocumentCursorPositionListJson
     , encodeDocumentViewModeJson
+    , encodeSessionUiSyncPayloadJson
     , encodeUserExtensionPrefsJson
     , encodeUserLocalStateJson
     , filterCursorPositionsForUser
     , filterDocViewModesForUser
     , fromSyncedCursorPosition
+    , maxFoldedRangesCount
+    , maxSessionDocUiEntries
+    , maxSessionSearchTextLength
     , maxStoredCursorPositions
     , maxStoredDocViewModes
     , mergeServerCursorPositions
@@ -221,6 +259,7 @@ import           TamaTsuzura.Client.OfflineSync.PrefsStorage
     , renameCursorPositionInMap
     , renameDocViewModeInMap
     , renameWritingGoalInMap
+    , sanitizeLocalCursorContinuity
     , sanitizePinnedQuickCommands
     , sanitizeRecentDocIds
     , sanitizeSaveHookCommands
@@ -251,6 +290,7 @@ import           TamaTsuzura.Client.OfflineSync.Settings
     , EditorViewMode(..)
     , ExtQuickBarMode(..)
     , IdleAutoSaveInterval(..)
+    , InspectorTab(..)
     , LayoutDensity(..)
     , MobileToolbarPosition(..)
     , PreviewWritingDirection(..)

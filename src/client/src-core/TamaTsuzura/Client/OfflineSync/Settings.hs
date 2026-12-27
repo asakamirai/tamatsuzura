@@ -10,8 +10,9 @@
 -- サーバ同期対象の端末共通 12 項目 ('SyncedDisplayPrefs') と端末固有 13 項目 ('DeviceLayoutPrefs') を
 -- 型レベルで分離し、ログアウト時のゲスト基準復元やマルチ端末設定同期を安全に扱う。
 module TamaTsuzura.Client.OfflineSync.Settings
-    ( -- * エディタ表示・レイアウト・自動保存設定型
+    ( -- * エディタ表示・インスペクタ・レイアウト・自動保存設定型
       EditorViewMode(..)
+    , InspectorTab(..)
     , LayoutDensity(..)
     , ExtQuickBarMode(..)
     , MobileToolbarPosition(..)
@@ -110,6 +111,29 @@ instance FromJSON EditorViewMode where
         "split"   -> pure ModeSplit
         "preview" -> pure ModePreview
         other     -> fail ("Unknown EditorViewMode: " <> Txt.unpack other)
+
+-- | 共通文書インスペクタドロワー（M78 RF-UI-03）のタブ識別子。
+-- 3 系統の文書コンテキスト補助 UI を単一 @Maybe InspectorTab@ へ排他統合する。
+data InspectorTab
+    = InspectorOutline
+      -- ^ ライブアウトライン（Markdown 見出し一覧・章別文字数・現在位置強調）
+    | InspectorOrganize
+      -- ^ 整理・バックリンク（形式・フォルダ・タグ候補チップ・バックリンク一覧）
+    | InspectorDiagnostics
+      -- ^ 校正診断（診断結果一覧・ジャンプ・個別／一括 Quick Fix）
+    deriving (Eq, Ord, Enum, Bounded)
+
+instance ToJSON InspectorTab where
+    toJSON InspectorOutline     = Aeson.String "outline"
+    toJSON InspectorOrganize    = Aeson.String "organize"
+    toJSON InspectorDiagnostics = Aeson.String "diagnostics"
+
+instance FromJSON InspectorTab where
+    parseJSON = Aeson.withText "InspectorTab" $ \case
+        "outline"     -> pure InspectorOutline
+        "organize"    -> pure InspectorOrganize
+        "diagnostics" -> pure InspectorDiagnostics
+        other         -> fail ("Unknown InspectorTab: " <> Txt.unpack other)
 
 -- | UI レイアウト密度設定 (小型画面向け上部メニューのコンパクト化制御)。
 data LayoutDensity
@@ -451,6 +475,7 @@ decodeDisplaySettingsJson rawJson =
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
 #ifndef WASM
 deriving instance Show EditorViewMode
+deriving instance Show InspectorTab
 deriving instance Show LayoutDensity
 deriving instance Show ExtQuickBarMode
 deriving instance Show MobileToolbarPosition

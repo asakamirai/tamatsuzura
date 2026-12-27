@@ -140,6 +140,7 @@ import           TamaTsuzura.Client.EditorBridge
     , PendingEditorBody(..)
     , computeTextStats
     , emptyEditorStats
+    , emptyLocalCursorContinuity
     )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.FileTransfer
@@ -2624,7 +2625,7 @@ spec = do
 
             -- 4. LWW cursor merge
             let localPosNewer :: DocumentCursorPosition
-                localPosNewer = DocumentCursorPosition uidAlice docSrv 100 300 sampleLaterUtcTime
+                localPosNewer = DocumentCursorPosition uidAlice docSrv 100 300 sampleLaterUtcTime emptyLocalCursorContinuity
                 srvPosOlder :: Prefs.SyncedCursorPosition
                 srvPosOlder = Prefs.SyncedCursorPosition docSrv 20 50 sampleUtcTime
                 (keptLocal, updatedNone) = mergeServerCursorPositions uidAlice [srvPosOlder] (Map.singleton docSrv localPosNewer)
@@ -3030,7 +3031,7 @@ spec = do
                 stDoc1 = applyDocumentCreated jaMessages (Right doc1Long) stReady
             -- Moving cursor marks doc1 dirty & touched
             (stMoved, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText doc1Long.id) 25 120 False (Just sampleUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText doc1Long.id) 25 120 emptyLocalCursorContinuity False (Just sampleUtcTime))) ]
                 stDoc1
             wsMoved <- expectWorkspace stMoved
             Set.member doc1Long.id wsMoved.cursorState.dirtyCursorDocIds `shouldBe` True
@@ -3047,7 +3048,7 @@ spec = do
             let stLocalDoc :: ClientState
                 stLocalDoc = applyDocumentCreated jaMessages (Right localDoc) stReady
             (stLocalMoved, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText localDoc.id) 4 0 False (Just sampleUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText localDoc.id) 4 0 emptyLocalCursorContinuity False (Just sampleUtcTime))) ]
                 stLocalDoc
             wsLocalMoved <- expectWorkspace stLocalMoved
             Set.member localDoc.id wsLocalMoved.cursorState.dirtyCursorDocIds `shouldBe` False
@@ -3094,7 +3095,7 @@ spec = do
 
             -- 1. Pure helpers: toSyncedCursorPosition clamps upper bounds & mergeServerCursorPositions dedupes duplicate docIds
             let hugePos :: DocumentCursorPosition
-                hugePos = DocumentCursorPosition uidAlice docA.id 999999999 999999999 sampleUtcTime
+                hugePos = DocumentCursorPosition uidAlice docA.id 999999999 999999999 sampleUtcTime emptyLocalCursorContinuity
                 clampedSynced :: Prefs.SyncedCursorPosition
                 clampedSynced = toSyncedCursorPosition hugePos
             clampedSynced.cursorOffset `shouldBe` Prefs.maxCursorOffsetValue
@@ -3530,7 +3531,7 @@ spec = do
                     $ withDev (\ dev -> dev { networkStatus = NetworkOffline })
                         (mkAuthenticatedStateFor sessionAlice)
             (stMoved1000, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 15 90 False (Just sampleUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 15 90 emptyLocalCursorContinuity False (Just sampleUtcTime))) ]
                 stCurOffline
             (stReconnFlush, _) <- runActionQueue env [LifecycleAct TabBecameHidden] (withDev (\ dev -> dev { networkStatus = NetworkOnline }) stMoved1000)
             wsReconnFlush <- expectWorkspace stReconnFlush
@@ -3569,7 +3570,7 @@ spec = do
             manyIds <- mapM (\ i -> expectRight (mkDocumentId ("doc-m54-batch-" <> Txt.pack (show i)))) ([1 .. 55] :: [Int])
             let manyPositions :: Map.Map DocumentId DocumentCursorPosition
                 manyPositions = Map.fromList
-                    [ (did, DocumentCursorPosition uidAlice did i (i * 10) (addUTCTime (fromIntegral i) sampleUtcTime))
+                    [ (did, DocumentCursorPosition uidAlice did i (i * 10) (addUTCTime (fromIntegral i) sampleUtcTime) emptyLocalCursorContinuity)
                     | (i, did) <- zip [1 ..] manyIds
                     ]
                 stManyDirty :: ClientState
@@ -3603,13 +3604,13 @@ spec = do
             let stCurStart :: ClientState
                 stCurStart = applyDocumentCreated jaMessages (Right docALong) (mkAuthenticatedStateFor sessionAlice)
             (stCurM1, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 5 10 False (Just sampleUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 5 10 emptyLocalCursorContinuity False (Just sampleUtcTime))) ]
                 stCurStart
             (stCurInFlight, emittedCur1) <- runUpdateStep env (LifecycleAct TabBecameHidden) stCurM1
             wsCurInFlight <- expectWorkspace stCurInFlight
             wsCurInFlight.cursorState.cursorPushInFlight `shouldBe` True
             (stCurM2, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 20 80 False (Just sampleLaterUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docALong.id) 20 80 emptyLocalCursorContinuity False (Just sampleLaterUtcTime))) ]
                 stCurInFlight
             (stCurFinal, _) <- runActionQueue env emittedCur1 stCurM2
             wsCurFinal <- expectWorkspace stCurFinal
@@ -3624,7 +3625,7 @@ spec = do
                     (\ ws -> ws
                         { editor  = ws.editor { activeSave = Just (mkActiveSaveOp localDoc (draftFromDocument localDoc)) }
                         , cursorState = ws.cursorState
-                            { cursorPositions        = Map.singleton localDoc.id (DocumentCursorPosition uidAlice localDoc.id 3 40 sampleUtcTime)
+                            { cursorPositions        = Map.singleton localDoc.id (DocumentCursorPosition uidAlice localDoc.id 3 40 sampleUtcTime emptyLocalCursorContinuity)
                             , cursorTouchedInSession = Set.singleton localDoc.id
                             }
                         }
@@ -3661,7 +3662,7 @@ spec = do
             let staleSrvCur :: Prefs.SyncedCursorPosition
                 staleSrvCur = Prefs.SyncedCursorPosition docA.id 1736 200 sampleUtcTime
                 newerIdbCur :: DocumentCursorPosition
-                newerIdbCur = DocumentCursorPosition uidAlice docA.id 2084 400 (addUTCTime 30 sampleUtcTime)
+                newerIdbCur = DocumentCursorPosition uidAlice docA.id 2084 400 (addUTCTime 30 sampleUtcTime) emptyLocalCursorContinuity
                 stBootCurLoading :: ClientState
                 stBootCurLoading = withWs
                     (\ ws -> ws

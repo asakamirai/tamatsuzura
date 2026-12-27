@@ -29,6 +29,12 @@ module TamaTsuzura.Client.EditorBridge
     , sanitizeWritingGoal
     , parseWritingGoalInput
     , computeGoalProgressPercent
+    , maxFoldedRangesCount
+    , LocalCursorContinuity(..)
+    , emptyLocalCursorContinuity
+    , sanitizeLocalCursorContinuity
+    , localCursorContinuityJsonPairs
+    , parseLocalCursorContinuityObject
     , DocLinkCandidate(..)
     , EditorSyncPayload(..)
     , EditorSearchParams(..)
@@ -65,7 +71,7 @@ module TamaTsuzura.Client.EditorBridge
 
 import           Data.Aeson                              (FromJSON(..), ToJSON(..))
 import qualified Data.Aeson                              as Aeson
-import           Data.Aeson.Types                        (Parser, parseMaybe)
+import           Data.Aeson.Types                        (KeyValue, Parser, parseMaybe)
 import qualified Data.ByteString.Lazy                    as LazyBS
 import qualified Data.Char                               as Char
 import qualified Data.IntMap.Strict                      as IntMap
@@ -1103,30 +1109,195 @@ data DocLinkCandidate = DocLinkCandidate
       -- ^ フォルダパス (ルート文書は 'Nothing')
     } deriving (Eq)
 
+-- | 文書ごとに保持する折りたたみ行範囲ペアの最大件数 (M85 P-STATE-04)。
+maxFoldedRangesCount :: Int
+maxFoldedRangesCount = 256
+
+-- | IndexedDB (@doc_cursor_positions@) および CodeMirror 6 ↔ Wasm イベントに保持する
+-- 端末ローカル専用の拡張カーソル・プレビュースクロール・コード折りたたみ状態 (M85 P-STATE-01 / P-STATE-04)。
+-- サーバ同期 DTO ('TamaTsuzura.Common.Preferences.SyncedCursorPosition') は変更せず、
+-- 空・未設定フィールドは JSON 出力から省略して既存レコードとの後方互換性を保つ。
+data LocalCursorContinuity = LocalCursorContinuity
+    { selectionAnchor   :: !(Maybe Int)
+      -- ^ 選択範囲のアンカー側 UTF-16 オフセット ('Nothing' または @cursorOffset@ と同値なら単一キャレット)
+    , topVisibleLine    :: !(Maybe Double)
+      -- ^ エディタ可視領域上端の 1 始まり小数行番号 (折り返し・画面幅変化を跨ぐ読書位置復元用)
+    , previewScrollTop  :: !(Maybe Int)
+      -- ^ 横書きプレビューペインの縦スクロール位置 (px, 0 以上)
+    , previewScrollLeft :: !(Maybe Int)
+      -- ^ 縦書き (@vertical-rl@) プレビューペインの横スクロール位置 (px, 負値座標対応)
+    , previewSourceLine :: !(Maybe Double)
+      -- ^ プレビューペイン可視領域先頭に対応する 1 始まり小数ソース行番号 (@[data-source-line]@ フォールバック用)
+    , foldedRanges      :: ![(Int, Int)]
+      -- ^ Markdown エディタで折りたたみ中の @(startLine, endLine)@ 1 始まり行番号ペア一覧 (最大 'maxFoldedRangesCount' 件)
+    } deriving (Eq)
+
+-- | 拡張フィールドを一切持たない空の 'LocalCursorContinuity'。
+emptyLocalCursorContinuity :: LocalCursorContinuity
+emptyLocalCursorContinuity = LocalCursorContinuity
+    { selectionAnchor   = Nothing
+    , topVisibleLine    = Nothing
+    , previewScrollTop  = Nothing
+    , previewScrollLeft = Nothing
+    , previewSourceLine = Nothing
+    , foldedRanges      = []
+    }
+
+-- | 'LocalCursorContinuity' の各数値・折りたたみ範囲を安全な境界へ正規化する。
+sanitizeLocalCursorContinuity :: LocalCursorContinuity -> LocalCursorContinuity
+sanitizeLocalCursorContinuity cont = LocalCursorContinuity
+    { selectionAnchor   = fmap (min 100000000 . max 0) cont.selectionAnchor
+    , topVisibleLine    = cont.topVisibleLine >>= sanitizeLineFloat
+    , previewScrollTop  = fmap (min 100000000 . max 0) cont.previewScrollTop
+    , previewScrollLeft = fmap (min 100000000 . max (-100000000)) cont.previewScrollLeft
+    , previewSourceLine = cont.previewSourceLine >>= sanitizeLineFloat
+    , foldedRanges      = sanitizeFoldPairs cont.foldedRanges
+    }
+  where
+    sanitizeLineFloat :: Double -> Maybe Double
+    sanitizeLineFloat d
+        | isNaN d || isInfinite d || d < 1.0 = Nothing
+        | otherwise                          = Just (min 1.0e7 d)
+
+    sanitizeFoldPairs :: [(Int, Int)] -> [(Int, Int)]
+    sanitizeFoldPairs = take maxFoldedRangesCount . dedupStarts IntSet.empty
+      where
+        dedupStarts :: IntSet.IntSet -> [(Int, Int)] -> [(Int, Int)]
+        dedupStarts _    []              = []
+        dedupStarts seen ((s, e) : rest)
+            | s < 1 || s > 10000000 || e <= s || e > 10000000 || IntSet.member s seen =
+                dedupStarts seen rest
+            | otherwise =
+                (s, e) : dedupStarts (IntSet.insert s seen) rest
+
+-- | 'LocalCursorContinuity' の非空フィールドのみを JSON キー・バリュー対として出力する。
+-- 単一キャレット (@selectionAnchor == Just headOffset@) や未設定項目はキー自体を省略し、
+-- 旧形式の @doc_cursor_positions@ JSON と完全互換に保つ。
+localCursorContinuityJsonPairs :: KeyValue e kv => Int -> LocalCursorContinuity -> [kv]
+localCursorContinuityJsonPairs headOffset rawCont =
+    let cont :: LocalCursorContinuity
+        cont = sanitizeLocalCursorContinuity rawCont
+    in  concat
+            [ case cont.selectionAnchor of
+                Just anc | anc /= max 0 headOffset -> ["selectionAnchor" Aeson..= anc]
+                _                                  -> []
+            , maybe [] (\ ln -> ["topVisibleLine"    Aeson..= ln]) cont.topVisibleLine
+            , maybe [] (\ pt -> ["previewScrollTop"  Aeson..= pt]) cont.previewScrollTop
+            , maybe [] (\ pl -> ["previewScrollLeft" Aeson..= pl]) cont.previewScrollLeft
+            , maybe [] (\ ps -> ["previewSourceLine" Aeson..= ps]) cont.previewSourceLine
+            , [ "foldedRanges" Aeson..= map (\ (s, e) -> [s, e]) cont.foldedRanges
+              | not (null cont.foldedRanges)
+              ]
+            ]
+
+-- | JSON オブジェクトから 'LocalCursorContinuity' の任意フィールド群を安全に読み取る (破損要素は個別無視)。
+parseLocalCursorContinuityObject :: Aeson.Object -> Parser LocalCursorContinuity
+parseLocalCursorContinuityObject obj = do
+    mAnc   <- parseOptNonNegInt "selectionAnchor"
+    mTopLn <- parseOptLineFloat "topVisibleLine"
+    mPTop  <- parseOptNonNegInt "previewScrollTop"
+    mPLeft <- parseOptSignedInt "previewScrollLeft"
+    mPLine <- parseOptLineFloat "previewSourceLine"
+    mFolds <- obj Aeson..:? "foldedRanges" :: Parser (Maybe [Aeson.Value])
+    let parsedFolds :: [(Int, Int)]
+        parsedFolds = maybe [] (mapMaybe decodeFoldPair) mFolds
+    pure $ sanitizeLocalCursorContinuity LocalCursorContinuity
+        { selectionAnchor   = mAnc
+        , topVisibleLine    = mTopLn
+        , previewScrollTop  = mPTop
+        , previewScrollLeft = mPLeft
+        , previewSourceLine = mPLine
+        , foldedRanges      = parsedFolds
+        }
+  where
+    parseOptNonNegInt :: Aeson.Key -> Parser (Maybe Int)
+    parseOptNonNegInt key = do
+        mVal <- obj Aeson..:? key
+        pure $ case mVal of
+            Just val -> case Aeson.fromJSON val of
+                Aeson.Success (d :: Double)
+                    | isNaN d || isInfinite d -> Nothing
+                    | d <= 0                  -> Just 0
+                    | d >= 1.0e8              -> Just 100000000
+                    | otherwise               -> Just (round d)
+                Aeson.Error _ -> Nothing
+            Nothing -> Nothing
+
+    parseOptSignedInt :: Aeson.Key -> Parser (Maybe Int)
+    parseOptSignedInt key = do
+        mVal <- obj Aeson..:? key
+        pure $ case mVal of
+            Just val -> case Aeson.fromJSON val of
+                Aeson.Success (d :: Double)
+                    | isNaN d || isInfinite d -> Nothing
+                    | d <= -1.0e8             -> Just (-100000000)
+                    | d >= 1.0e8              -> Just 100000000
+                    | otherwise               -> Just (round d)
+                Aeson.Error _ -> Nothing
+            Nothing -> Nothing
+
+    parseOptLineFloat :: Aeson.Key -> Parser (Maybe Double)
+    parseOptLineFloat key = do
+        mVal <- obj Aeson..:? key
+        pure $ case mVal of
+            Just val -> case Aeson.fromJSON val of
+                Aeson.Success (d :: Double)
+                    | isNaN d || isInfinite d || d < 1.0 -> Nothing
+                    | otherwise                          -> Just (min 1.0e7 d)
+                Aeson.Error _ -> Nothing
+            Nothing -> Nothing
+
+    decodeFoldPair :: Aeson.Value -> Maybe (Int, Int)
+    decodeFoldPair val = case parseMaybe parseJSON val :: Maybe [Double] of
+        Just (s : e : _)
+            | not (isNaN s || isInfinite s || isNaN e || isInfinite e) ->
+                Just (truncate s, truncate e)
+        _ -> Nothing
+
 -- | CodeMirror 6 へ文書状態を一括同期するためのペイロード。
 data EditorSyncPayload = EditorSyncPayload
-    { docId               :: !Text
+    { docId                    :: !Text
       -- ^ 開いている文書 ID (切替時に CodeMirror の Undo 履歴をリセットするためのキー)
-    , version             :: !Int
+    , version                  :: !Int
       -- ^ 外部からの本文置換 (拡張適用・再読込等) を識別するための単調増加バージョン番号
-    , body                :: !Text
+    , body                     :: !Text
       -- ^ 同期する文書本文
-    , format              :: !DocumentFormat
+    , format                   :: !DocumentFormat
       -- ^ シンタックスハイライト切替用のフォーマット種別
-    , readOnly            :: !Bool
+    , readOnly                 :: !Bool
       -- ^ 読み取り専用フラグ (ゴミ箱内文書閲覧時は 'True')
-    , placeholder         :: !Text
+    , placeholder              :: !Text
       -- ^ 本文が空のときに表示するプレースホルダー文言
-    , resetHistory        :: !Bool
+    , resetHistory             :: !Bool
       -- ^ 同一文書であっても EditorState ごと再構築して Undo/Redo 履歴を破棄するか
-    , selection           :: !(Maybe (Int, Int))
+    , selection                :: !(Maybe (Int, Int))
       -- ^ 同期後に適用する任意の選択範囲 @(anchor, head)@ ('Nothing' の場合は元のカーソル位置を維持)
-    , initialCursorOffset :: !(Maybe Int)
+    , initialCursorOffset      :: !(Maybe Int)
       -- ^ 文書オープン時に復元する保存済みカーソル位置 (UTF-16 オフセット、'selection' 指定時は 'selection' 優先)
-    , initialScrollTop    :: !(Maybe Int)
+    , initialSelectionAnchor   :: !(Maybe Int)
+      -- ^ 文書オープン時に復元する保存済み選択アンカー位置 (UTF-16 オフセット、M85 P-STATE-01)
+    , initialScrollTop         :: !(Maybe Int)
       -- ^ 文書オープン時に復元する保存済みエディタ内スクロール位置 (px)
-    , autoFocus           :: !Bool
+    , initialTopVisibleLine    :: !(Maybe Double)
+      -- ^ 文書オープン時に優先復元するエディタ可視上端の小数行番号 (M85 P-STATE-01)
+    , initialPreviewScrollTop  :: !(Maybe Int)
+      -- ^ 文書オープン時に復元する横書きプレビュースクロール位置 (px, M85 P-STATE-01)
+    , initialPreviewScrollLeft :: !(Maybe Int)
+      -- ^ 文書オープン時に復元する縦書き (@vertical-rl@) プレビュー横スクロール位置 (px, M85 P-STATE-01)
+    , initialPreviewSourceLine :: !(Maybe Double)
+      -- ^ 文書オープン時に復元するプレビュー先頭ソース行番号 (M85 P-STATE-01)
+    , initialFoldedRanges      :: ![(Int, Int)]
+      -- ^ 文書オープン時に復元する Markdown コード折りたたみ行ペア一覧 (M85 P-STATE-04)
+    , autoFocus                :: !Bool
       -- ^ 文書オープン時にエディタへ自動フォーカスするか (PC 広幅・非タッチ・編集可能時のみ 'True')
+    , isPreviewOnlyMode        :: !Bool
+      -- ^ 文書同期時点の表示モードがプレビュー専用 ('ModePreview') か ('CmdSyncKeyContext' 到着前の非表示ペイン保護・復元遅延用、M85)
+    , resumeHighlight          :: !Bool
+      -- ^ メモリ破棄復帰時にカーソル行のフェードアウト強調を実行するか (M85 P-STATE-05)
+    , showResumeFocusChip      :: !Bool
+      -- ^ メモリ破棄前にエディタフォーカス中だった場合、1 タップ入力再開チップを表示するか (M85 P-STATE-05)
+    , resumeChipLabel          :: !Text
+      -- ^ 1 タップ入力再開チップの表示ラベル (M85 P-STATE-05)
     } deriving (Eq)
 
 -- | CodeMirror 6 検索・置換パネルへ渡す検索条件。
@@ -1488,18 +1659,28 @@ data EditorCommand
 
 instance ToJSON EditorCommand where
     toJSON (CmdSyncDocument payload) = Aeson.object
-        [ "type"                Aeson..= ("syncDocument" :: Text)
-        , "docId"               Aeson..= payload.docId
-        , "version"             Aeson..= payload.version
-        , "body"                Aeson..= payload.body
-        , "format"              Aeson..= toText payload.format
-        , "readOnly"            Aeson..= payload.readOnly
-        , "placeholder"         Aeson..= payload.placeholder
-        , "resetHistory"        Aeson..= payload.resetHistory
-        , "selection"           Aeson..= payload.selection
-        , "initialCursorOffset" Aeson..= payload.initialCursorOffset
-        , "initialScrollTop"    Aeson..= payload.initialScrollTop
-        , "autoFocus"           Aeson..= payload.autoFocus
+        [ "type"                     Aeson..= ("syncDocument" :: Text)
+        , "docId"                    Aeson..= payload.docId
+        , "version"                  Aeson..= payload.version
+        , "body"                     Aeson..= payload.body
+        , "format"                   Aeson..= toText payload.format
+        , "readOnly"                 Aeson..= payload.readOnly
+        , "placeholder"              Aeson..= payload.placeholder
+        , "resetHistory"             Aeson..= payload.resetHistory
+        , "selection"                Aeson..= payload.selection
+        , "initialCursorOffset"      Aeson..= payload.initialCursorOffset
+        , "initialSelectionAnchor"   Aeson..= payload.initialSelectionAnchor
+        , "initialScrollTop"         Aeson..= payload.initialScrollTop
+        , "initialTopVisibleLine"    Aeson..= payload.initialTopVisibleLine
+        , "initialPreviewScrollTop"  Aeson..= payload.initialPreviewScrollTop
+        , "initialPreviewScrollLeft" Aeson..= payload.initialPreviewScrollLeft
+        , "initialPreviewSourceLine" Aeson..= payload.initialPreviewSourceLine
+        , "initialFoldedRanges"      Aeson..= map (\ (s, e) -> [s, e]) payload.initialFoldedRanges
+        , "autoFocus"                Aeson..= payload.autoFocus
+        , "isPreviewOnlyMode"        Aeson..= payload.isPreviewOnlyMode
+        , "resumeHighlight"          Aeson..= payload.resumeHighlight
+        , "showResumeFocusChip"      Aeson..= payload.showResumeFocusChip
+        , "resumeChipLabel"          Aeson..= payload.resumeChipLabel
         ]
     toJSON (CmdRenameDocumentId oldId newId) = Aeson.object
         [ "type"     Aeson..= ("renameDocumentId" :: Text)
@@ -1755,8 +1936,8 @@ data EditorEvent
       -- ^ エディタ本文が変更された (更新後本文, 最新統計, 文書 ID, 同期バージョン)
     | EvtCursorMoved !EditorStats
       -- ^ カーソル・選択範囲が移動した
-    | EvtCursorPositionChanged !Text !Int !Int !Bool !(Maybe UTCTime)
-      -- ^ 文書ごとのカーソル・スクロール位置が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, 即時フラッシュか, 移動発生 UTC 日時)
+    | EvtCursorPositionChanged !Text !Int !Int !LocalCursorContinuity !Bool !(Maybe UTCTime)
+      -- ^ 文書ごとのカーソル・選択・スクロール・折りたたみ状態が更新された (文書 ID, UTF-16 カーソルオフセット, スクロール位置 px, ローカル継続情報, 即時フラッシュか, 移動発生 UTC 日時)
     | EvtOpenSearch !Bool !(Maybe Text)
       -- ^ 検索 (@Ctrl+F@) または置換 (@Ctrl+H@) ショートカットが押された (置換欄展開フラグ, 選択語からの初期検索語)
     | EvtCloseSearch
@@ -1803,6 +1984,7 @@ data EditorEvent
 #ifndef WASM
 deriving instance Show EditorStats
 deriving instance Show WritingStats
+deriving instance Show LocalCursorContinuity
 deriving instance Show DocLinkCandidate
 deriving instance Show EditorSyncPayload
 deriving instance Show EditorSearchParams
@@ -1838,13 +2020,14 @@ instance FromJSON EditorEvent where
             "cursorMoved" ->
                 EvtCursorMoved
                     <$> obj Aeson..: "stats"
-            "cursorPositionChanged" ->
-                EvtCursorPositionChanged
-                    <$> obj Aeson..:  "docId"
-                    <*> obj Aeson..:  "cursorOffset"
-                    <*> obj Aeson..:  "scrollTop"
-                    <*> obj Aeson..:? "immediate" Aeson..!= False
-                    <*> ((>>= parseMaybe parseJSON) <$> obj Aeson..:? "updatedAt")
+            "cursorPositionChanged" -> do
+                docIdTxt   <- obj Aeson..:  "docId"
+                curOff     <- obj Aeson..:  "cursorOffset"
+                scrTop     <- obj Aeson..:  "scrollTop"
+                continuity <- parseLocalCursorContinuityObject obj
+                immediate  <- obj Aeson..:? "immediate" Aeson..!= False
+                mUpdated   <- (>>= parseMaybe parseJSON) <$> obj Aeson..:? "updatedAt"
+                pure (EvtCursorPositionChanged docIdTxt curOff scrTop continuity immediate mUpdated)
             "openSearch" ->
                 EvtOpenSearch
                     <$> obj Aeson..:? "showReplace" Aeson..!= False

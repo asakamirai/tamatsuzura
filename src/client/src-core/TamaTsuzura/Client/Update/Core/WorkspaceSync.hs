@@ -13,6 +13,7 @@ module TamaTsuzura.Client.Update.Core.WorkspaceSync
     , openOrSwitchSettingsTab
     , toggleSettingsTab
     , openOrToggleInspectorTab
+    , syncEditorForOpen
     , scheduleReconnectProbeIfOnline
     , scheduleSyncBackoffRetry
     , triggerSyncNext
@@ -45,7 +46,7 @@ import           Data.Set                                 (Set)
 import qualified Data.Set                                 as Set
 import           Data.Text                                (Text)
 import qualified Data.Text                                as Txt
-import           Miso                                     (Effect, io, modify, withSink)
+import           Miso                                     (Effect, io, io_, modify, withSink)
 import           TamaTsuzura.Client.Action
     ( AccountSettingsAction(..)
     , AuthAction(..)
@@ -79,6 +80,10 @@ import           TamaTsuzura.Client.DraftStorage
     ( DraftStorage(..)
     , StoredDraft(..)
     )
+import           TamaTsuzura.Client.EditorBridge
+    ( EditorCommand(..)
+    , EditorSyncPayload
+    )
 import           TamaTsuzura.Client.FolderTree            (collectFolderListFromSummaries)
 import           TamaTsuzura.Client.I18n                  (formatValidationError)
 import           TamaTsuzura.Client.Ids
@@ -99,6 +104,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentCursorPosition(..)
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
+    , EditorViewMode(..)
     , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
@@ -115,6 +121,11 @@ import           TamaTsuzura.Client.OfflineSync
     , maxSyncRetryAttempts
     , nextPendingSyncSaveExcluding
     , syncRetryDelayMs
+    )
+import qualified TamaTsuzura.Client.OfflineSync           as OS
+    ( SessionDocUiState(..)
+    , SessionSearchUiState(..)
+    , SessionUiSnapshot(..)
     )
 import           TamaTsuzura.Client.State
     ( AccountSettingsState(..)
@@ -133,6 +144,7 @@ import           TamaTsuzura.Client.State
     , QuickPaletteState(..)
     , RevisionHistoryState(..)
     , SavedSearchState(..)
+    , SearchPanelState(..)
     , ServerVersionLoadState(..)
     , SessionState(..)
     , SettingsTab(..)
@@ -178,6 +190,8 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( availableSettingsTabs
+    , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildListQueryFromFilter
     , computeOfflineBacklinksForState
     , computeOfflineSearchMatchesForState
@@ -193,13 +207,15 @@ import           TamaTsuzura.Client.State.Helpers
     , isStickyRouteError
     , isSwrPending
     , shouldRenderListPane
+    , syncPreviewSearchStatus
     )
 import           TamaTsuzura.Client.Update.Core.AuthGuard
     ( triggerRevalidateOfflineAuth
     , withAuthedApi
     )
 import           TamaTsuzura.Client.Update.Core.Monad
-    ( closeInspectorState
+    ( applyPendingSearchJumpIfMatched
+    , closeInspectorState
     , closeSettingsModalIfIdle
     , closeVersionInfoIfIdle
     , determineServerVersionState
@@ -227,6 +243,7 @@ import           TamaTsuzura.Common.Document
     , DocumentId
     , DocumentSummary
     , Tag
+    , isTrashed
     )
 import           TamaTsuzura.Common.Quantity              (nonNegativeIntValue)
 import           TamaTsuzura.Common.Search                (SearchMatchInfo)
@@ -336,7 +353,10 @@ reloadTagsAndFolders env = do
 -- 再取得開始時に進行中の検索入力デバウンス世代を進めることで、他フィルタ操作直後の二重リロードを防ぐ。
 reloadDocumentsForCurrentFilter :: ClientEnv -> Effect () () ClientState ClientAction
 reloadDocumentsForCurrentFilter env = do
-    modifyWorkspaceM (\ w -> w { list = w.list { listSearchDebounceSeq = nextReqSeq w.list.listSearchDebounceSeq } })
+    modifyWorkspaceM $ \ w -> w
+        { list    = w.list { listSearchDebounceSeq = nextReqSeq w.list.listSearchDebounceSeq }
+        , account = w.account { workspaceLoad = w.account.workspaceLoad { pendingListScrollRestore = Nothing } }
+        }
     st <- get
     case st.session of
         SessionWorkspace mode ws ->
@@ -596,6 +616,114 @@ openOrToggleInspectorTab env targetTab toggleIfSame = do
                                                     && isJust (authModeSession modeNow)
                                                     && not (isLocalDocumentId doc.id))
                                 when needsFetch (requestDocumentBacklinks env doc)
+
+-- | 文書オープン時に保存済みカーソル・選択範囲・スクロール・折りたたみ位置および
+-- セッション初回オープン時の検索パネル／インスペクタ状態・破棄復帰 UX ('P-STATE-03'〜'P-STATE-05') を復元しつつ
+-- CodeMirror エディタを同期する。
+syncEditorForOpen :: ClientEnv -> Bool -> Effect () () ClientState ClientAction
+syncEditorForOpen env shouldResetHistory = do
+    st0 <- get
+    (resumeHighlight, showResumeChip, mRestoredOrgDoc) <- case st0.session of
+        SessionWorkspace mode ws
+            | ws.account.workspaceLoad.initialDocUiRestorePending
+            , Just ed <- ws.editor.activeEditor -> do
+                let uid :: UserId
+                    uid = authModeUserId mode
+
+                    doc :: Document
+                    doc = ed.selectedDoc
+
+                    mDocUi :: Maybe OS.SessionDocUiState
+                    mDocUi = do
+                        snap <- st0.device.bootSessionUi
+                        if snap.ownerId == uid
+                            then Map.lookup doc.id snap.docs
+                            else Nothing
+
+                    allowSearchRestore :: Bool
+                    allowSearchRestore = isNothing ws.organize.savedSearch.pendingSearchJump
+
+                    restoredInspector :: Maybe InspectorTab
+                    restoredInspector = case mDocUi >>= (.inspectorTab) of
+                        Just tab
+                            | isNothing ws.ui.activeModal
+                                && not ws.tools.revisionHistory.isOpen
+                                && (tab /= InspectorOutline || ed.draft.format == FormatMarkdown) ->
+                                Just tab
+                        _ -> Nothing
+
+                    wasDiscarded :: Bool
+                    wasDiscarded = st0.device.wasPageDiscarded
+
+                    shouldShowChip :: Bool
+                    shouldShowChip =
+                        wasDiscarded
+                            && maybe False (.wasEditorFocused) mDocUi
+                            && not (isTrashed doc)
+                modify $ \ s ->
+                    let updated :: ClientState
+                        updated = modifyWorkspace
+                            (\ w ->
+                                let nextSearch :: SearchPanelState
+                                    nextSearch = case mDocUi of
+                                        Just docUi | allowSearchRestore ->
+                                            let sp :: OS.SessionSearchUiState
+                                                sp = docUi.searchPanel
+
+                                                allowReplace :: Bool
+                                                allowReplace = not (isTrashed doc) && w.editor.editorViewMode /= ModePreview
+                                            in  w.editor.searchPanel
+                                                { isOpen        = sp.isOpen
+                                                , showReplace   = sp.showReplace && allowReplace
+                                                , query         = sp.query
+                                                , replacement   = sp.replacement
+                                                , caseSensitive = sp.caseSensitive
+                                                , wholeWord     = sp.wholeWord
+                                                , useRegex      = sp.useRegex
+                                                , regexError    = Nothing
+                                                }
+                                        _ -> w.editor.searchPanel
+
+                                    nextUi :: WsUiState
+                                    nextUi = case restoredInspector of
+                                        Just tab -> w.ui
+                                            { inspectorTab     = Just tab
+                                            , lastInspectorTab = tab
+                                            }
+                                        Nothing -> w.ui
+                                in  w
+                                    { editor  = w.editor { searchPanel = nextSearch }
+                                    , ui      = nextUi
+                                    , account = w.account
+                                        { workspaceLoad = w.account.workspaceLoad { initialDocUiRestorePending = False }
+                                        }
+                                    }
+                            )
+                            s
+                    in  if withWorkspaceOr False (\ w -> w.editor.editorViewMode == ModePreview && w.editor.searchPanel.isOpen) updated
+                            then syncPreviewSearchStatus Nothing updated
+                            else updated
+                let mOrgDoc :: Maybe Document
+                    mOrgDoc =
+                        if restoredInspector == Just InspectorOrganize && not (authModeIsSwrPending mode)
+                            then Just doc
+                            else Nothing
+                pure (wasDiscarded, shouldShowChip, mOrgDoc)
+        _ ->
+            pure (False, False, Nothing)
+    st <- get
+    when (withWorkspaceOr False (\ ws -> ws.editor.editorViewMode == ModePreview) st) $
+        io_ (env.sendEditorCmd CmdClearSearch)
+    let mPayload :: Maybe EditorSyncPayload
+        mPayload =
+            if resumeHighlight || showResumeChip
+                then buildEditorSyncPayloadForOpenWithResume env.messages shouldResetHistory resumeHighlight showResumeChip st
+                else buildEditorSyncPayloadForOpen env.messages shouldResetHistory st
+    for_ mPayload (io_ . env.sendEditorCmd . CmdSyncDocument)
+    applyPendingSearchJumpIfMatched env
+    for_ mRestoredOrgDoc $ \ orgDoc -> do
+        ensureTagsAndFoldersLoaded env
+        requestDocumentBacklinks env orgDoc
 
 -- | 一時通信エラー時に 'NetworkOffline' へ遷移した後、ブラウザがオンライン (@navigator.onLine === true@) のまま
 -- オフライン表示へ固着しないよう指数バックオフ付きの再接続ヘルスプローブを予約する。

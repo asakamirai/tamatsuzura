@@ -425,6 +425,7 @@ export const commandDispatchMethods = {
         resolveUiBridge().scrollActivePreviewMatch();
         break;
       case "syncKeyContext": {
+        const prevPreviewOnly = Boolean(this.keyContext && this.keyContext.isPreviewOnlyMode);
         const nextCtx = {
           isAuthenticated: Boolean(cmd.isAuthenticated),
           hasActiveModal: Boolean(cmd.hasActiveModal),
@@ -442,6 +443,20 @@ export const commandDispatchMethods = {
         };
         this.keyContext = nextCtx;
         setBridge("keyContext", nextCtx);
+        if (nextCtx.hasActiveModal && typeof this.dismissResumeTypingChip === "function") {
+          this.dismissResumeTypingChip();
+        }
+        if (
+          prevPreviewOnly &&
+          !nextCtx.isPreviewOnlyMode &&
+          this.deferredHiddenRestorePayload &&
+          this.deferredHiddenRestorePayload.docId === this.currentDocId &&
+          typeof this.applyRestoredScrollAndFocus === "function"
+        ) {
+          const deferred = this.deferredHiddenRestorePayload;
+          this.deferredHiddenRestorePayload = null;
+          this.applyRestoredScrollAndFocus(deferred);
+        }
         break;
       }
       case "restoreMenuTriggerFocus":

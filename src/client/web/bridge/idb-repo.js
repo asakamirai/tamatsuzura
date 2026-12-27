@@ -23,12 +23,16 @@ import {
 } from "./constants.js";
 import {
   clampNonNegativeCursorInt,
+  clampOptionalCursorLineFloat,
+  clampOptionalNonNegativeCursorInt,
+  clampOptionalSignedCursorInt,
   compositeDocKey,
   estimateCachedDocBytes,
   getResolvedDb,
   invalidateSharedDb,
   normalizeCursorRecord,
   normalizeDocViewModeRecord,
+  normalizeFoldedRanges,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   reconstructCachedDocument,
@@ -1151,6 +1155,9 @@ async function hasAnyProtectedLocalData(ownerId) {
 
 export {
   clampNonNegativeCursorInt,
+  clampOptionalCursorLineFloat,
+  clampOptionalNonNegativeCursorInt,
+  clampOptionalSignedCursorInt,
   clearUserCachedDocs,
   clearUserStoresInDb,
   deleteAuthProfile,
@@ -1172,6 +1179,7 @@ export {
   loadUserLocalState,
   normalizeCursorRecord,
   normalizeDocViewModeRecord,
+  normalizeFoldedRanges,
   putAuthProfile,
   putCachedDocument,
   putCachedTemplates,

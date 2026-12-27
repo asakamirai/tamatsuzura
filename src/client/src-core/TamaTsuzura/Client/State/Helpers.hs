@@ -99,11 +99,15 @@ module TamaTsuzura.Client.State.Helpers
     , resolveStateLocale
     , resolveStateMessages
     , shouldAutoFocusEditorOnOpen
+    , lookupClampedCursorRecord
     , lookupClampedCursorPosition
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildEditorSyncPayloadWithSelection
     , buildShortcutSyncPayload
+    , buildSessionUiSyncPayload
+    , sessionListUiToFilterContext
     , canCustomizeShortcuts
     , safeIndexList
     , buildQuickDocCandidates
@@ -254,9 +258,11 @@ import TamaTsuzura.Client.State.UiHelpers
     , availableSettingsTabs
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , buildEditorSyncPayloadWithSelection
     , buildQuickDocCandidates
     , buildQuickHeadingCandidates
+    , buildSessionUiSyncPayload
     , buildShortcutSyncPayload
     , canCustomizeShortcuts
     , canFoldMarkdownEditor
@@ -290,12 +296,14 @@ import TamaTsuzura.Client.State.UiHelpers
     , knownSaveHookCommandKeys
     , listSearchDebounceMs
     , lookupClampedCursorPosition
+    , lookupClampedCursorRecord
     , nextEditorViewModeForToggle
     , quickSwitcherSearchDebounceMs
     , resetQuickSwitcherSearchState
     , resolveStateLocale
     , resolveStateMessages
     , safeIndexList
+    , sessionListUiToFilterContext
     , setAutoDismissNotice
     , setAutoDismissNoticeIfEmpty
     , setMaybeNotice

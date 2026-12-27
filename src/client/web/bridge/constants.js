@@ -37,6 +37,7 @@ export const SYNC_LOCK_STORAGE_PREFIX = "tamatsuzura_sync_lock_";
 export const SYNC_LOCK_LEASE_MS = 30000;
 export const SYNC_LOCK_HEARTBEAT_MS = Math.floor(SYNC_LOCK_LEASE_MS / 3);
 export const PWA_LAST_DOC_STORAGE_PREFIX = "tamatsuzura_pwa_last_doc:";
+export const SESSION_UI_STATE_STORAGE_PREFIX = "tamatsuzura_session_ui_v1:";
 export const SHELL_CACHE_PREFIX = "tamatsuzura-shell-";
 
 // Storage & transfer limits
@@ -44,6 +45,9 @@ export const MAX_CACHED_DOCS_COUNT = 200;
 export const MAX_CACHED_DOCS_BYTES = 24 * 1024 * 1024;
 export const MAX_CURSOR_POSITIONS_COUNT = 500;
 export const MAX_DOC_VIEW_MODES_COUNT = 500;
+export const MAX_FOLDED_RANGES_COUNT = 256;
+export const MAX_SESSION_DOC_UI_ENTRIES = 24;
+export const MAX_SESSION_SEARCH_TEXT_LEN = 1024;
 export const CURSOR_SAVE_DEBOUNCE_MS = 350;
 export const MAX_SEARCH_TERMS = 16;
 export const DEFAULT_MAX_DOC_BYTES = 5 * 1024 * 1024;

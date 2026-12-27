@@ -391,14 +391,30 @@ function initMobileViewportAndFocusBridge() {
     // Support Split-mode preview click-to-jump to the corresponding source line in CodeMirror.
     document.addEventListener("click", handlePreviewBlockClick, false);
 
-    // Bidirectional Split-pane scroll sync: listen to .tt-preview-pane scroll in capture phase
-    // (scroll does not bubble) and direct user interactions for instant driver handoff.
+    // Bidirectional Split-pane scroll sync, preview scroll persistence (P-STATE-01),
+    // and list/sidebar scroll tracking (P-STATE-04) in capture phase (scroll does not bubble).
     document.addEventListener(
       "scroll",
       (event) => {
         const target = event.target;
-        if (target && target.classList && target.classList.contains("tt-preview-pane")) {
+        if (!target) {
+          return;
+        }
+        if (target.classList && target.classList.contains("tt-preview-pane")) {
           schedulePreviewToEditorScrollSync(target);
+          const editor = getBridge("editor");
+          if (editor && typeof editor.handlePreviewPaneScroll === "function") {
+            editor.handlePreviewPaneScroll(target);
+          }
+          return;
+        }
+        const isListWrap = Boolean(target.classList && target.classList.contains("tt-doc-list-wrap"));
+        const isSidebar = target.id === "tt-doc-sidebar";
+        if (isListWrap || isSidebar) {
+          const offline = getBridge("offline");
+          if (offline && typeof offline.handleListContainerScroll === "function") {
+            offline.handleListContainerScroll(target);
+          }
         }
       },
       { capture: true, passive: true }

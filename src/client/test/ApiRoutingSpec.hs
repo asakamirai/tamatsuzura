@@ -14,6 +14,7 @@ import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
 import           Data.IORef                           (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
+import           Data.Maybe                           (isNothing)
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
@@ -114,6 +115,8 @@ import           TamaTsuzura.Client.App
     , ConnectionStatus(..)
     , EditorDraft(..)
     , EditorViewMode(..)
+    , FilterState(..)
+    , InspectorTab(..)
     , MacroUiState(..)
     , MobilePane(..)
     , PendingNavigation(..)
@@ -139,6 +142,7 @@ import           TamaTsuzura.Client.App
     , VersionInfoModalState(..)
     , compareClientAndServerVersion
     , draftFromDocument
+    , defaultFilterState
     , emptyAuthFormState
     , initialClientState
     , ReqSeq
@@ -151,6 +155,7 @@ import           TamaTsuzura.Client.App
     , mkClientComponent
     , resetWorkspaceForOfflineCached
     , resetWorkspaceForUnauthenticated
+    , BacklinksState(..)
     , BridgeSyncState(..)
     , RoutingState(..)
     , PreviewCacheState(..)
@@ -231,6 +236,7 @@ import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredD
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorEvent(..)
+    , EditorSyncPayload(..)
     , MenuFocusTarget(..)
     , MergeShortcutKey(..)
     , PendingEditorBody(..)
@@ -294,6 +300,7 @@ import           TamaTsuzura.Client.OfflineSync
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
     , IdleAutoSaveInterval(..)
+    , LocalCursorContinuity(..)
     , LocalProtectedDataSummary(..)
     , NetworkStatus(..)
     , OfflineStore(..)
@@ -305,12 +312,19 @@ import           TamaTsuzura.Client.OfflineSync
     , decodeDocumentLocalBootstrapEnvelope
     , decodeDocumentLocalBootstrapJson
     , decodeLocalProtectedDataSummaryJson
+    , decodeSessionUiSnapshotJson
     , defaultDisplaySettings
     , emptyDocumentLocalBootstrap
+    , emptyLocalCursorContinuity
     , emptyLocalProtectedDataSummary
+    , encodeSessionUiSyncPayloadJson
     , isDocumentInTrashError
     , noopOfflineStore
     , toCachedDocumentSummary
+    )
+import qualified TamaTsuzura.Client.OfflineSync       as OS
+    ( SessionUiSnapshot(..)
+    , SessionUiSyncPayload(..)
     )
 import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..))
 import           TamaTsuzura.Client.Routing
@@ -414,6 +428,7 @@ import           TamaTsuzura.Common.Share
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
+    , TemplateListResponse(..)
     , emptyTemplateBody
     , emptyTemplateTitlePattern
     , mkTemplateId
@@ -2625,7 +2640,7 @@ spec = do
                 bumpFullScan = modifyIORef' fullScanCountRef (+ 1)
 
                 savedCursor :: DocumentCursorPosition
-                savedCursor = DocumentCursorPosition session.user.id docFast.id 7 45 sampleUtcTime
+                savedCursor = DocumentCursorPosition session.user.id docFast.id 7 45 sampleUtcTime emptyLocalCursorContinuity
 
                 savedVm :: DocumentViewMode
                 savedVm = DocumentViewMode session.user.id docFast.id ModePreview sampleUtcTime
@@ -5063,7 +5078,7 @@ spec = do
 
             -- Move cursor, then hide tab: PUT /api/me/cursors uses keepalive=True and releaseBackgroundMemory drops EtagCache bodyBytes
             (stMoved, _) <- runActionQueue envCond
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docV1.id) 4 20 False (Just sampleUtcTime))) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docV1.id) 4 20 emptyLocalCursorContinuity False (Just sampleUtcTime))) ]
                 stOpened
             writeIORef seenHttpReqsRef []
             (stHidden, _) <- runActionQueue envCond [LifecycleAct TabBecameHidden] stMoved
@@ -5138,3 +5153,381 @@ spec = do
             (stAfterStaleTimer, _) <- runActionQueue envListIdle heldPersistTimers stLoggedOutBeforeTimer
             readIORef listPersistCountRef >>= (`shouldBe` 0)
             stAfterStaleTimer.device.storagePersistRequested `shouldBe` False
+
+        it "restores per-doc searchPanel & inspectorTab, list-first FilterState & scroll without clobbering on direct-doc open, and enforces M33 session UI scrubbing (M85 Phase 2)" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice_p2" (Just "Alice")
+            sessionBob   <- mkSampleAuthSession "user-m85-p2-bob" "bob_p2" (Just "Bob")
+            docMain      <- mkSampleDocument "doc-m85-p2-main" "連続性テスト文書"
+            docTrashed0  <- mkSampleDocument "doc-m85-p2-trash" "ゴミ箱文書"
+            localDoc     <- mkSampleDocument "local-m85-p2-1" "未同期文書"
+            promotedDoc  <- mkSampleDocument "doc-m85-p2-promoted" "昇格後文書"
+            let docMainBody :: Document
+                docMainBody = withDocBody (DocumentBody "# 見出し 1\n検索対象の本文\n## 見出し 2\n末尾の段落") docMain
+                docTrashed :: Document
+                docTrashed = withDocDeletedAt (Just sampleUtcTime) docTrashed0
+                savedCont :: LocalCursorContinuity
+                savedCont = LocalCursorContinuity
+                    { selectionAnchor   = Just 2
+                    , topVisibleLine    = Just 2.0
+                    , previewScrollTop  = Just 160
+                    , previewScrollLeft = Just (-200)
+                    , previewSourceLine = Just 2.5
+                    , foldedRanges      = [(1, 2)]
+                    }
+                savedCur :: DocumentCursorPosition
+                savedCur = DocumentCursorPosition sessionAlice.user.id docMainBody.id 8 120 sampleUtcTime savedCont
+                aliceSessionSnapJson :: Text
+                aliceSessionSnapJson =
+                    "{\"ownerId\":\"" <> toText sessionAlice.user.id <> "\","
+                    <> "\"docs\":{\"" <> toText docMainBody.id <> "\":{"
+                    <> "\"searchPanel\":{\"isOpen\":true,\"showReplace\":true,\"query\":\"検索対象\",\"replacement\":\"置換後\",\"caseSensitive\":true,\"wholeWord\":false,\"useRegex\":false},"
+                    <> "\"inspectorTab\":\"organize\",\"wasEditorFocused\":true},"
+                    <> "\"" <> toText docTrashed.id <> "\":{"
+                    <> "\"searchPanel\":{\"isOpen\":true,\"showReplace\":true,\"query\":\"ゴミ箱\",\"replacement\":\"不可\",\"caseSensitive\":false,\"wholeWord\":false,\"useRegex\":false},"
+                    <> "\"inspectorTab\":\"diagnostics\",\"wasEditorFocused\":true}},"
+                    <> "\"listState\":{\"status\":\"trashed\",\"searchInput\":\"ゴミ箱\",\"tags\":[\"小説\"],\"tagMode\":\"or\",\"untagged\":false,"
+                    <> "\"folder\":\"archive\",\"untaggedOnly\":false,\"unfoldered\":false,\"includeSubfolders\":false,\"selectedFormat\":\"markdown\",\"onlyPinned\":true,"
+                    <> "\"sortOrder\":\"title_asc\",\"filtersExpanded\":true,\"listScrollTop\":280,\"sidebarScrollTop\":95}}"
+                bootSnapJsonFor :: Text -> Text -> Text
+                bootSnapJsonFor initPath rawSessionUi =
+                    "{\"tzOffsetMinutes\":540,\"displaySettings\":{\"synced\":{\"theme\":\"light\"},\"device\":{\"sidebarCollapsed\":true}},"
+                    <> "\"guestDisplaySettings\":{\"synced\":{},\"device\":{}},\"isViewportNarrow\":true,\"isViewportCompact\":true,"
+                    <> "\"isCoarsePointer\":true,\"isMacPlatform\":false,\"browserLocale\":\"ja\",\"isPwaStandalone\":true,"
+                    <> "\"wasPageDiscarded\":true,\"isBrowserOnline\":true,\"initialPathname\":\"" <> initPath <> "\","
+                    <> "\"sessionUiState\":" <> rawSessionUi <> "}"
+
+            -- 1. Document-first discarded boot restores searchPanel, inspectorTab=InspectorOrganize (fetching tags/folders/backlinks),
+            --    continuity + resume chip, and NEVER clobbers listState in saveSessionUiSnapshot while listDataRequested == False
+            savedUiPayloadsRef <- newIORef ([] :: [OS.SessionUiSyncPayload])
+            clearedUiRef       <- newIORef ([] :: [(Text, Maybe Text)])
+            deletedDocUiRef    <- newIORef ([] :: [(Text, Text, Text)])
+            promotedDocUiRef   <- newIORef ([] :: [(Text, Text, Text, Text)])
+            restoredScrollRef  <- newIORef ([] :: [(Int, Int)])
+            (baseEnv, reqRef, cmdRef, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodGet, "/api/me") ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                    (MethodGet, u) | u == "/api/documents/" <> toText docMainBody.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docMainBody)))
+                    (MethodGet, u) | u == "/api/documents/" <> toText docMainBody.id <> "/backlinks" ->
+                        pure (Right (mkHttpResponse 200 "{\"backlinks\":[],\"returned_count\":0,\"truncated\":false}"))
+                    (MethodGet, u) | "/api/documents" `Txt.isPrefixOf` u ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docTrashed] 1))))
+                    (MethodGet, u) | "/api/tags" `Txt.isPrefixOf` u ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+                    (MethodGet, u) | "/api/folders" `Txt.isPrefixOf` u ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict emptyFolderListResponse)))
+                    (MethodGet, u) | "/api/workspace/bootstrap" `Txt.isPrefixOf` u ->
+                        pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                            { tags         = Just emptyTagListResponse
+                            , folders      = Just emptyFolderListResponse
+                            , templates    = Just (TemplateListResponse [])
+                            , preferences  = Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                            , cursors      = Just (CursorPositionsResponse [])
+                            }
+                    (MethodPost, "/api/documents") ->
+                        pure (Right (mkHttpResponse 201 (encodeStrict promotedDoc)))
+                    (MethodDelete, _) ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    (MethodPost, "/api/auth/logout") ->
+                        pure (Right (mkHttpResponse 204 ""))
+                    _ ->
+                        pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+
+            docFirstSnap <- case decodeBootDeviceSnapshotJson (bootSnapJsonFor ("/documents/" <> toText docMainBody.id) aliceSessionSnapJson) of
+                Just s  -> pure s
+                Nothing -> expectationFailure "Expected BootDeviceSnapshot with sessionUiState" >> fail "unreachable"
+
+            let mkContinuityEnv :: BootDeviceSnapshot -> ClientEnv
+                mkContinuityEnv snap = baseEnv
+                    { offlineStore = noopOfflineStore
+                        { readBootDeviceSnapshot     = pure (Just snap)
+                        , loadDocumentLocalBootstrap = Just $ \ _ reqDocId ->
+                            if reqDocId == docMainBody.id
+                                then pure (Right emptyDocumentLocalBootstrap { cursorPosition = Just savedCur })
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        , saveSessionUiSnapshot      = \ p -> modifyIORef' savedUiPayloadsRef (<> [p])
+                        , clearSessionUiState        = \ b mU -> modifyIORef' clearedUiRef (<> [(b, fmap toText mU)])
+                        , deleteSessionDocUiState    = \ b u d -> modifyIORef' deletedDocUiRef (<> [(b, toText u, toText d)])
+                        , promoteSessionDocUiState   = \ b u o n -> modifyIORef' promotedDocUiRef (<> [(b, toText u, toText o, toText n)])
+                        , restoreSessionListScroll   = \ lt st -> modifyIORef' restoredScrollRef (<> [(lt, st)])
+                        }
+                    }
+
+                docFirstEnv :: ClientEnv
+                docFirstEnv = mkContinuityEnv docFirstSnap
+
+            (stDocFirst, _) <- runActionQueue docFirstEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsDocFirst <- expectWorkspace stDocFirst
+            selectedDocId stDocFirst `shouldBe` Just docMainBody.id
+            wsDocFirst.editor.searchPanel.isOpen `shouldBe` True
+            wsDocFirst.editor.searchPanel.showReplace `shouldBe` True
+            wsDocFirst.editor.searchPanel.query `shouldBe` "検索対象"
+            wsDocFirst.editor.searchPanel.replacement `shouldBe` "置換後"
+            wsDocFirst.editor.searchPanel.caseSensitive `shouldBe` True
+            wsDocFirst.ui.inspectorTab `shouldBe` Just InspectorOrganize
+            wsDocFirst.account.workspaceLoad.initialDocUiRestorePending `shouldBe` False
+
+            -- InspectorOrganize restoration fetched tags, folders, and backlinks for docMainBody
+            seenDocFirstUrls <- map (.url) <$> readIORef reqRef
+            seenDocFirstUrls `shouldSatisfy` any ("/api/tags" `Txt.isPrefixOf`)
+            seenDocFirstUrls `shouldSatisfy` any ("/api/folders" `Txt.isPrefixOf`)
+            seenDocFirstUrls `shouldSatisfy` elem ("/api/documents/" <> toText docMainBody.id <> "/backlinks")
+
+            -- EditorSyncPayload received continuity + discard-resume highlight & Continue typing chip
+            docFirstCmds <- readIORef cmdRef
+            case [ p | CmdSyncDocument p <- docFirstCmds, p.docId == toText docMainBody.id ] of
+                (p : _) -> do
+                    p.initialSelectionAnchor `shouldBe` Just 2
+                    p.initialTopVisibleLine `shouldBe` Just 2.0
+                    p.initialPreviewScrollLeft `shouldBe` Just (-200)
+                    p.initialFoldedRanges `shouldBe` [(1, 2)]
+                    p.resumeHighlight `shouldBe` True
+                    p.showResumeFocusChip `shouldBe` True
+                    p.resumeChipLabel `shouldBe` jaMessages.editorToolsUi.actionResumeTyping
+                [] -> expectationFailure "Expected CmdSyncDocument for docMainBody"
+
+            -- Direct-doc boot must NOT overwrite saved listState (listState == Nothing in every saveSessionUiSnapshot call)
+            docFirstUiSaves <- readIORef savedUiPayloadsRef
+            docFirstUiSaves `shouldSatisfy` (not . null)
+            all (isNothing . (.listState)) docFirstUiSaves `shouldBe` True
+            case docFirstUiSaves of
+                (firstSave : _) ->
+                    encodeSessionUiSyncPayloadJson firstSave `shouldSatisfy` Txt.isInfixOf "\"inspectorTab\":\"organize\""
+                [] -> expectationFailure "Expected at least one SessionUiSyncPayload"
+            fmap (.ownerId) (decodeSessionUiSnapshotJson aliceSessionSnapJson) `shouldBe` Just sessionAlice.user.id
+
+            -- Read-only trashed document suppresses showReplace even when sessionStorage had showReplace=true
+            trashedSnap <- case decodeBootDeviceSnapshotJson (bootSnapJsonFor ("/documents/" <> toText docTrashed.id) aliceSessionSnapJson) of
+                Just s  -> pure s
+                Nothing -> expectationFailure "Expected trashed BootDeviceSnapshot" >> fail "unreachable"
+            let trashedEnv :: ClientEnv
+                trashedEnv = (mkContinuityEnv trashedSnap)
+                    { apiClient = baseEnv.apiClient
+                        { transport = HttpTransport $ \ req -> case (req.method, req.url) of
+                            (MethodGet, "/api/me") ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                            (MethodGet, u) | u == "/api/documents/" <> toText docTrashed.id ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict docTrashed)))
+                            _ ->
+                                pure (Right (mkHttpResponse 200 "{}"))
+                        }
+                    }
+            (stTrashedOpen, _) <- runActionQueue trashedEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsTrashedOpen <- expectWorkspace stTrashedOpen
+            wsTrashedOpen.editor.searchPanel.isOpen `shouldBe` True
+            wsTrashedOpen.editor.searchPanel.showReplace `shouldBe` False
+            wsTrashedOpen.ui.inspectorTab `shouldBe` Just InspectorDiagnostics
+
+            -- 2. List-first discarded boot restores FilterState, omits BootstrapDocuments for custom filtered listDocuments,
+            --    suppresses unrelated draft auto-open on wasPageDiscarded, and restores list/sidebar scroll positions
+            writeIORef reqRef []
+            writeIORef restoredScrollRef []
+            listFirstSnap <- case decodeBootDeviceSnapshotJson (bootSnapJsonFor "/" aliceSessionSnapJson) of
+                Just s  -> pure s
+                Nothing -> expectationFailure "Expected list-first BootDeviceSnapshot" >> fail "unreachable"
+            let unrelatedDraft :: StoredDraft
+                unrelatedDraft = StoredDraft
+                    { docId         = docMainBody.id
+                    , ownerId       = Just sessionAlice.user.id
+                    , titleInput    = "古い未保存下書き"
+                    , body          = DocumentBody "一覧復元を奪わない下書き"
+                    , format        = docMainBody.format
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = sampleUtcTime
+                    , savedAt       = sampleLaterUtcTime
+                    }
+                baseListEnv :: ClientEnv
+                baseListEnv = mkContinuityEnv listFirstSnap
+                listFirstEnv :: ClientEnv
+                listFirstEnv = baseListEnv
+                    { draftStorage = baseEnv.draftStorage
+                        { listStoredDrafts = \ _ -> pure (Right [unrelatedDraft])
+                        }
+                    , offlineStore = baseListEnv.offlineStore
+                        { isPwaStandalone = pure False
+                        }
+                    }
+            (stListFirst, _) <- runActionQueue listFirstEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsListFirst <- expectWorkspace stListFirst
+            -- Unrelated draft did NOT hijack the restored filtered list screen on discarded resume
+            selectedDocumentMaybe stListFirst `shouldBe` Nothing
+            wsListFirst.list.filterState.status `shouldBe` StatusTrashed
+            wsListFirst.list.filterState.searchInput `shouldBe` "ゴミ箱"
+            wsListFirst.list.filterState.onlyPinned `shouldBe` True
+            wsListFirst.list.filterState.includeSubfolders `shouldBe` False
+            wsListFirst.list.filterState.sortOrder `shouldBe` SortTitleAsc
+            wsListFirst.organize.listFiltersExpandedOverride `shouldBe` Just True
+            listFirstUrls <- map (.url) <$> readIORef reqRef
+            listFirstUrls `shouldSatisfy` any (\ u -> "/api/workspace/bootstrap?" `Txt.isPrefixOf` u && not (Txt.isInfixOf "documents" u))
+            listFirstUrls `shouldSatisfy` any (\ u -> "/api/documents?" `Txt.isPrefixOf` u && Txt.isInfixOf "status=trashed" u && Txt.isInfixOf "sort=title_asc" u)
+            readIORef restoredScrollRef >>= (`shouldBe` [(280, 95)])
+
+            -- 3. M33 cross-user sessionUiState rejection + local-* promotion / permanent delete / logout cleanup
+            let bobCrossEnv :: ClientEnv
+                bobCrossEnv = (mkContinuityEnv listFirstSnap)
+                    { apiClient = baseEnv.apiClient
+                        { transport = HttpTransport $ \ req -> case (req.method, req.url) of
+                            (MethodGet, "/api/me") ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict sessionBob)))
+                            (MethodGet, u) | "/api/workspace/bootstrap" `Txt.isPrefixOf` u ->
+                                pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                                    { documents   = Just (mkDocumentListResponse [] 0)
+                                    , tags        = Just emptyTagListResponse
+                                    , folders     = Just emptyFolderListResponse
+                                    , templates   = Just (TemplateListResponse [])
+                                    , preferences = Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                                    , cursors     = Just (CursorPositionsResponse [])
+                                    }
+                            _ -> pure (Right (mkHttpResponse 200 "{}"))
+                        }
+                    }
+            writeIORef restoredScrollRef []
+            (stBobBoot, _) <- runActionQueue bobCrossEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsBobBoot <- expectWorkspace stBobBoot
+            stBobBoot.device.bootSessionUi `shouldBe` Nothing
+            wsBobBoot.list.filterState `shouldBe` defaultFilterState
+            readIORef restoredScrollRef >>= (`shouldBe` [])
+
+            -- Promotion, permanent delete, and logout invoke session-ui cleanup ports
+            writeIORef promotedDocUiRef []
+            writeIORef deletedDocUiRef []
+            writeIORef clearedUiRef []
+            let stLocalOpen :: ClientState
+                stLocalOpen = applyDocumentCreated jaMessages (Right localDoc) stDocFirst
+            (stPromoted, _) <- runActionQueue docFirstEnv
+                [ OfflineSyncAct (TabEventReceived (TabDocSaved sessionAlice.user.id (Just localDoc.id) promotedDoc.id promotedDoc.revision)) ]
+                stLocalOpen
+            readIORef promotedDocUiRef >>= (`shouldBe` [(toText defaultAppBasePath, toText sessionAlice.user.id, toText localDoc.id, toText promotedDoc.id)])
+
+            (stDeleted, _) <- runActionQueue docFirstEnv
+                [ DocumentsAct (DocumentPermanentlyDeleted stPromoted.device.authSessionSeq promotedDoc.id (Right ())) ]
+                stPromoted
+            readIORef deletedDocUiRef >>= (`shouldBe` [(toText defaultAppBasePath, toText sessionAlice.user.id, toText promotedDoc.id)])
+
+            _ <- runActionQueue docFirstEnv [AuthAct (LoggedOut stDeleted.device.authSessionSeq (Right ()))] stDeleted
+            clearedCalls <- readIORef clearedUiRef
+            clearedCalls `shouldSatisfy` elem (toText defaultAppBasePath, Nothing)
+
+            -- 4. ModePreview open with restored searchPanel + saved previewScroll suppresses CmdScrollActivePreviewMatch,
+            --    whereas ModePreview open without saved previewScroll still scrolls to active preview match
+            writeIORef cmdRef []
+            let previewSavedViewMode :: DocumentViewMode
+                previewSavedViewMode = DocumentViewMode sessionAlice.user.id docMainBody.id ModePreview sampleUtcTime
+                previewWithSavedScrollEnv :: ClientEnv
+                previewWithSavedScrollEnv = (mkContinuityEnv docFirstSnap)
+                    { offlineStore = (mkContinuityEnv docFirstSnap).offlineStore
+                        { loadDocumentLocalBootstrap = Just $ \ _ reqDocId ->
+                            if reqDocId == docMainBody.id
+                                then pure $ Right emptyDocumentLocalBootstrap
+                                    { cursorPosition = Just savedCur
+                                    , docViewMode    = Just previewSavedViewMode
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        }
+                    }
+            (stPreviewWithScroll, _) <- runActionQueue previewWithSavedScrollEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsPreviewWithScroll <- expectWorkspace stPreviewWithScroll
+            wsPreviewWithScroll.editor.editorViewMode `shouldBe` ModePreview
+            wsPreviewWithScroll.editor.searchPanel.isOpen `shouldBe` True
+            cmdsPreviewWithScroll <- readIORef cmdRef
+            cmdsPreviewWithScroll `shouldNotSatisfy` elem CmdScrollActivePreviewMatch
+            case [ p | CmdSyncDocument p <- cmdsPreviewWithScroll, p.docId == toText docMainBody.id ] of
+                (p : _) -> p.isPreviewOnlyMode `shouldBe` True
+                []      -> expectationFailure "Expected CmdSyncDocument for ModePreview docMainBody"
+
+            writeIORef cmdRef []
+            let curWithoutPreviewScroll :: DocumentCursorPosition
+                curWithoutPreviewScroll = savedCur
+                    { continuity = emptyLocalCursorContinuity
+                    }
+                previewNoSavedScrollEnv :: ClientEnv
+                previewNoSavedScrollEnv = (mkContinuityEnv docFirstSnap)
+                    { offlineStore = (mkContinuityEnv docFirstSnap).offlineStore
+                        { loadDocumentLocalBootstrap = Just $ \ _ reqDocId ->
+                            if reqDocId == docMainBody.id
+                                then pure $ Right emptyDocumentLocalBootstrap
+                                    { cursorPosition = Just curWithoutPreviewScroll
+                                    , docViewMode    = Just previewSavedViewMode
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        }
+                    }
+            _ <- runActionQueue previewNoSavedScrollEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            cmdsPreviewNoScroll <- readIORef cmdRef
+            cmdsPreviewNoScroll `shouldSatisfy` elem CmdScrollActivePreviewMatch
+
+            -- 5. Offline SWR direct-doc boot with restored InspectorOrganize hydrates offline tags/folders and local backlinks,
+            --    and remote 404 without pending draft cleans up per-doc session UI state
+            let cachedProfileAlice :: CachedAuthProfile
+                cachedProfileAlice = CachedAuthProfile
+                    { user             = sessionAlice.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime 86400 sampleUtcTime)
+                    }
+                cachedDocMain :: CachedDocument
+                cachedDocMain = CachedDocument sessionAlice.user.id docMainBody sampleUtcTime
+                offlineOrgSnapJson :: Text
+                offlineOrgSnapJson =
+                    "{\"tzOffsetMinutes\":540,\"displaySettings\":{\"synced\":{\"theme\":\"light\"},\"device\":{\"sidebarCollapsed\":true}},"
+                    <> "\"guestDisplaySettings\":{\"synced\":{},\"device\":{}},\"isViewportNarrow\":true,\"isViewportCompact\":true,"
+                    <> "\"isCoarsePointer\":true,\"isMacPlatform\":false,\"browserLocale\":\"ja\",\"isPwaStandalone\":true,"
+                    <> "\"wasPageDiscarded\":true,\"isBrowserOnline\":false,\"initialPathname\":\"/documents/" <> toText docMainBody.id <> "\","
+                    <> "\"sessionUiState\":" <> aliceSessionSnapJson <> "}"
+            offlineOrgSnap <- case decodeBootDeviceSnapshotJson offlineOrgSnapJson of
+                Just s  -> pure s
+                Nothing -> expectationFailure "Expected offline BootDeviceSnapshot" >> fail "unreachable"
+            let offlineOrgEnv :: ClientEnv
+                offlineOrgEnv = (mkContinuityEnv offlineOrgSnap)
+                    { apiClient = baseEnv.apiClient
+                        { transport = HttpTransport (\ _ -> pure (Left "offline"))
+                        }
+                    , offlineStore = (mkContinuityEnv offlineOrgSnap).offlineStore
+                        { isBrowserOnline            = pure False
+                        , loadCachedAuthProfile      = pure (Right (Just cachedProfileAlice))
+                        , listCachedDocuments        = \ _ -> pure (Right [cachedDocMain])
+                        , listCachedDocumentSummaries = \ _ -> pure (Right [toCachedDocumentSummary cachedDocMain])
+                        , loadDocumentLocalBootstrap = Just $ \ _ reqDocId ->
+                            if reqDocId == docMainBody.id
+                                then pure $ Right emptyDocumentLocalBootstrap
+                                    { cachedDocument = Just cachedDocMain
+                                    , cursorPosition = Just savedCur
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        }
+                    }
+            (stOfflineOrg, _) <- runActionQueue offlineOrgEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsOfflineOrg <- expectWorkspace stOfflineOrg
+            wsOfflineOrg.ui.inspectorTab `shouldBe` Just InspectorOrganize
+            wsOfflineOrg.account.workspaceLoad.tagsFoldersRequested `shouldBe` True
+            wsOfflineOrg.drafts.backlinksState.backlinksDocId `shouldBe` Just docMainBody.id
+
+            writeIORef deletedDocUiRef []
+            let remote404SwrEnv :: ClientEnv
+                remote404SwrEnv = (mkContinuityEnv docFirstSnap)
+                    { apiClient = baseEnv.apiClient
+                        { transport = HttpTransport $ \ req -> case (req.method, req.url) of
+                            (MethodGet, "/api/me") ->
+                                pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                            (MethodGet, u) | u == "/api/documents/" <> toText docMainBody.id ->
+                                pure (Right (mkHttpResponse 404 (encodeStrict (mkApiError ErrNotFound "deleted remotely" Nothing))))
+                            _ ->
+                                pure (Right (mkHttpResponse 200 "{}"))
+                        }
+                    , offlineStore = (mkContinuityEnv docFirstSnap).offlineStore
+                        { loadCachedAuthProfile      = pure (Right (Just cachedProfileAlice))
+                        , loadDocumentLocalBootstrap = Just $ \ _ reqDocId ->
+                            if reqDocId == docMainBody.id
+                                then pure $ Right emptyDocumentLocalBootstrap
+                                    { cachedDocument = Just cachedDocMain
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        }
+                    }
+            _ <- runActionQueue remote404SwrEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            readIORef deletedDocUiRef >>= (`shouldSatisfy` elem (toText defaultAppBasePath, toText sessionAlice.user.id, toText docMainBody.id))

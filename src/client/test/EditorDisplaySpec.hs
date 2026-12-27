@@ -59,6 +59,7 @@ import           TamaTsuzura.Client.App
     , applyExtensionCommand
     , buildEditorSyncPayload
     , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , defaultFilterState
     , defaultNoticeAutoDismissMs
     , dismissNotice
@@ -119,6 +120,7 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , LocalCursorContinuity(..)
     , PendingEditorBody(..)
     , ShortcutSyncPayload(..)
     , WritingStats(..)
@@ -128,6 +130,7 @@ import           TamaTsuzura.Client.EditorBridge
     , countCodePointsInUtf16Range
     , decodeEditorEventJson
     , emptyEditorStats
+    , emptyLocalCursorContinuity
     , emptyWritingStats
     , encodeEditorCommandJson
     , maxStoredWritingGoals
@@ -233,7 +236,9 @@ import           TamaTsuzura.Client.OfflineSync
     , applySyncedDisplaySettings
     , clampCursorOffsetToBody
     , clampCursorPositionToBody
+    , clampLocalCursorContinuityToBodyWithLineCount
     , clampSplitRatioPercent
+    , countLogicalLinesFast
     , decodeDisplaySettingsJson
     , decodeDocumentCursorPositionListJson
     , decodeDocumentViewModeListJson
@@ -255,9 +260,11 @@ import           TamaTsuzura.Client.OfflineSync
     , maxStoredCursorPositions
     , maxStoredDocViewModes
     , maxSyncRetryAttempts
+    , mergeServerCursorPositions
     , noopOfflineStore
     , normalizeScrollTop
     , renameCursorPositionInMap
+    , toSyncedCursorPosition
     , renameDocViewModeInMap
     , renameWritingGoalInMap
     , resetSyncedDisplayToBaseline
@@ -463,17 +470,27 @@ spec = do
         it "encodes sync, reset, search, and editing commands to valid JSON" $ do
             let syncCmd :: EditorCommand
                 syncCmd = CmdSyncDocument EditorSyncPayload
-                    { docId               = "doc-1"
-                    , version             = 3
-                    , body                = "こんにちは\n世界"
-                    , format              = FormatMarkdown
-                    , readOnly            = False
-                    , placeholder         = "入力"
-                    , resetHistory        = True
-                    , selection           = Nothing
-                    , initialCursorOffset = Nothing
-                    , initialScrollTop    = Nothing
-                    , autoFocus           = False
+                    { docId                    = "doc-1"
+                    , version                  = 3
+                    , body                     = "こんにちは\n世界"
+                    , format                   = FormatMarkdown
+                    , readOnly                 = False
+                    , placeholder              = "入力"
+                    , resetHistory             = True
+                    , selection                = Nothing
+                    , initialCursorOffset      = Nothing
+                    , initialSelectionAnchor   = Nothing
+                    , initialScrollTop         = Nothing
+                    , initialTopVisibleLine    = Nothing
+                    , initialPreviewScrollTop  = Nothing
+                    , initialPreviewScrollLeft = Nothing
+                    , initialPreviewSourceLine = Nothing
+                    , initialFoldedRanges      = []
+                    , autoFocus                = False
+                    , isPreviewOnlyMode        = False
+                    , resumeHighlight          = False
+                    , showResumeFocusChip      = False
+                    , resumeChipLabel          = ""
                     }
 
                 searchCmd :: EditorCommand
@@ -534,6 +551,7 @@ spec = do
                     , cursorOffset = 128
                     , scrollTop    = 420
                     , updatedAt    = sampleUtcTime
+                    , continuity   = emptyLocalCursorContinuity
                     }
                 encoded :: Text
                 encoded = encodeDocumentCursorPositionJson pos
@@ -590,6 +608,7 @@ spec = do
                     , cursorOffset = 2
                     , scrollTop    = -40
                     , updatedAt    = sampleUtcTime
+                    , continuity   = emptyLocalCursorContinuity
                     }
                 clamped :: DocumentCursorPosition
                 clamped = clampCursorPositionToBody "a\x1F600\&b" rawPos
@@ -603,11 +622,11 @@ spec = do
             localId  <- expectRight (mkDocumentId "local-shared-1")
             serverId <- expectRight (mkDocumentId "doc-server-99")
             let aliceOld :: DocumentCursorPosition
-                aliceOld = DocumentCursorPosition uidAlice localId 10 100 sampleUtcTime
+                aliceOld = DocumentCursorPosition uidAlice localId 10 100 sampleUtcTime emptyLocalCursorContinuity
                 aliceNew :: DocumentCursorPosition
-                aliceNew = DocumentCursorPosition uidAlice localId 45 250 sampleLaterUtcTime
+                aliceNew = DocumentCursorPosition uidAlice localId 45 250 sampleLaterUtcTime emptyLocalCursorContinuity
                 bobSameId :: DocumentCursorPosition
-                bobSameId = DocumentCursorPosition uidBob localId 99 500 sampleLaterUtcTime
+                bobSameId = DocumentCursorPosition uidBob localId 99 500 sampleLaterUtcTime emptyLocalCursorContinuity
 
                 aliceMap :: Map.Map DocumentId DocumentCursorPosition
                 aliceMap = filterCursorPositionsForUser uidAlice [aliceOld, bobSameId, aliceNew]
@@ -634,17 +653,27 @@ spec = do
         it "encodes cursor restore fields in CmdSyncDocument and decodes EvtCursorPositionChanged" $ do
             let syncCmd :: EditorCommand
                 syncCmd = CmdSyncDocument EditorSyncPayload
-                    { docId               = "doc-restore"
-                    , version             = 5
-                    , body                = "line1\nline2"
-                    , format              = FormatMarkdown
-                    , readOnly            = False
-                    , placeholder         = ""
-                    , resetHistory        = False
-                    , selection           = Nothing
-                    , initialCursorOffset = Just 7
-                    , initialScrollTop    = Just 180
-                    , autoFocus           = True
+                    { docId                    = "doc-restore"
+                    , version                  = 5
+                    , body                     = "line1\nline2"
+                    , format                   = FormatMarkdown
+                    , readOnly                 = False
+                    , placeholder              = ""
+                    , resetHistory             = False
+                    , selection                = Nothing
+                    , initialCursorOffset      = Just 7
+                    , initialSelectionAnchor   = Nothing
+                    , initialScrollTop         = Just 180
+                    , initialTopVisibleLine    = Nothing
+                    , initialPreviewScrollTop  = Nothing
+                    , initialPreviewScrollLeft = Nothing
+                    , initialPreviewSourceLine = Nothing
+                    , initialFoldedRanges      = []
+                    , autoFocus                = True
+                    , isPreviewOnlyMode        = False
+                    , resumeHighlight          = False
+                    , showResumeFocusChip      = False
+                    , resumeChipLabel          = ""
                     }
                 encoded :: Text
                 encoded = encodeEditorCommandJson syncCmd
@@ -653,9 +682,9 @@ spec = do
             Txt.isInfixOf "\"autoFocus\":true" encoded `shouldBe` True
 
             decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310}"
-                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 False Nothing)
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 emptyLocalCursorContinuity False Nothing)
             decodeEditorEventJson "{\"type\":\"cursorPositionChanged\",\"docId\":\"doc-restore\",\"cursorOffset\":42,\"scrollTop\":310,\"immediate\":true,\"updatedAt\":\"2026-11-20T09:30:00Z\"}"
-                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 True (Just sampleUtcTime))
+                `shouldBe` Right (EvtCursorPositionChanged "doc-restore" 42 310 emptyLocalCursorContinuity True (Just sampleUtcTime))
 
         it "evaluates shouldAutoFocusEditorOnOpen and buildEditorSyncPayloadForOpen across PC, mobile, read-only, preview, and modal states" $ do
             sessionAlice <- mkSampleAuthSession "user-alice-focus" "alice_focus" Nothing
@@ -665,9 +694,9 @@ spec = do
             let shortBodyDoc :: Document
                 shortBodyDoc = withDocBody (DocumentBody "a\x1F600\&b") doc
                 posSaved :: DocumentCursorPosition
-                posSaved = DocumentCursorPosition userAlice.id shortBodyDoc.id 2 240 sampleUtcTime
+                posSaved = DocumentCursorPosition userAlice.id shortBodyDoc.id 2 240 sampleUtcTime emptyLocalCursorContinuity
                 posOtherOwner :: DocumentCursorPosition
-                posOtherOwner = DocumentCursorPosition uidBob shortBodyDoc.id 3 999 sampleUtcTime
+                posOtherOwner = DocumentCursorPosition uidBob shortBodyDoc.id 3 999 sampleUtcTime emptyLocalCursorContinuity
                 baseState :: ClientState
                 baseState = withWs
                     (\ ws -> ws
@@ -716,7 +745,7 @@ spec = do
             let longDoc :: Document
                 longDoc = withDocBody (DocumentBody "0123456789\nabcdefghij\nklmnopqrst") docDeep
                 savedPos :: DocumentCursorPosition
-                savedPos = DocumentCursorPosition userAlice.id longDoc.id 15 320 sampleUtcTime
+                savedPos = DocumentCursorPosition userAlice.id longDoc.id 15 320 sampleUtcTime emptyLocalCursorContinuity
                 cachedRec :: CachedDocument
                 cachedRec = CachedDocument userAlice.id longDoc sampleUtcTime
             (baseEnv, _, cmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 (encodeStrict longDoc))))
@@ -800,7 +829,7 @@ spec = do
                     (mkAuthenticatedStateFor sessionAlice)
             -- Debounced cursor move persists via putCursorPosition and registers activeCursorContext
             (sMoved, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 False Nothing)) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 5 120 emptyLocalCursorContinuity False Nothing)) ]
                 startState
             wsMoved <- expectWorkspace sMoved
             fmap (\ p -> (p.cursorOffset, p.scrollTop)) (Map.lookup docB.id wsMoved.cursorState.cursorPositions)
@@ -812,7 +841,7 @@ spec = do
 
             -- Immediate cursor move persists via flushCursorPosition
             (sFlushed, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 True Nothing)) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docB.id) 6 140 emptyLocalCursorContinuity True Nothing)) ]
                 sMoved
             flushes <- readIORef flushesRef
             map (\ p -> (p.docId, p.cursorOffset, p.scrollTop)) flushes `shouldBe` [(docB.id, 6, 140)]
@@ -849,7 +878,7 @@ spec = do
             let clearedState :: ClientState
                 clearedState = withWs (\ ws -> ws { editor = ws.editor { activeEditor = Nothing } }) sPermDeleted
             (sAfterStray, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 True Nothing)) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText serverDoc.id) 6 140 emptyLocalCursorContinuity True Nothing)) ]
                 clearedState
             wsField (Map.member serverDoc.id . (.cursorState.cursorPositions)) sAfterStray `shouldBe` Just False
 
@@ -863,7 +892,7 @@ spec = do
             let docA = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3") rawDocA
                 docB = withDocBody (DocumentBody "# Heading B\nsecond document body") rawDocB
                 docAV2 = withDocBody (DocumentBody "# Heading A\n0123456789\nline 3 updated") docA
-                savedPosA = DocumentCursorPosition userAlice.id docA.id 16 210 sampleUtcTime
+                savedPosA = DocumentCursorPosition userAlice.id docA.id 16 210 sampleUtcTime emptyLocalCursorContinuity
                 cachedA = CachedDocument userAlice.id docA sampleUtcTime
             renamesRef <- newIORef ([] :: [(UserId, DocumentId, DocumentId)])
             deletesRef <- newIORef ([] :: [(UserId, DocumentId)])
@@ -917,7 +946,7 @@ spec = do
             let sOnlineA = withDev (\ d -> d { networkStatus = NetworkOnline })
                     $ withWs (\ ws -> ws { editor = ws.editor { editorViewMode = ModeEdit } }) sSplitOpened
             (sMovedA, _) <- runActionQueue env
-                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 False Nothing)) ]
+                [ EditorAct (EditorEventReceived (EvtCursorPositionChanged (toText docA.id) 18 260 emptyLocalCursorContinuity False Nothing)) ]
                 sOnlineA
             (sOpenedB, _) <- runActionQueue env [DocumentsAct (RequestOpenDocument docB.id)] sMovedA
             selectedDocId sOpenedB `shouldBe` Just docB.id
@@ -945,8 +974,8 @@ spec = do
             (activeDraftOrEmpty sRefreshed).body `shouldBe` docAV2.body
 
             -- 4. Direct permanent delete and bulk empty trash remove cursorPositions and call deleteCursorPosition
-            let posLocal = DocumentCursorPosition userAlice.id rawLocal.id 4 50 sampleUtcTime
-                posDocB  = DocumentCursorPosition userAlice.id docB.id 7 90 sampleUtcTime
+            let posLocal = DocumentCursorPosition userAlice.id rawLocal.id 4 50 sampleUtcTime emptyLocalCursorContinuity
+                posDocB  = DocumentCursorPosition userAlice.id docB.id 7 90 sampleUtcTime emptyLocalCursorContinuity
                 sWithMany = withWs
                     (\ ws -> ws
                         { cursorState  = ws.cursorState
@@ -4620,4 +4649,163 @@ spec = do
 
             checkStaticParity jaMessages
             checkStaticParity enMessages
+
+    describe "M85 Phase 2: LocalCursorContinuity persistence, clamping, LWW continuity preservation, and resume UX payload" $ do
+        it "round-trips LocalCursorContinuity JSON, omits default fields, clamps against body/lines, preserves continuity on same-offset server merge, and emits resume UX flags" $ do
+            uidAlice <- expectRight (mkUserId "user-alice-m85-cont")
+            docId1   <- expectRight (mkDocumentId "doc-m85-cont-1")
+            let richCont :: LocalCursorContinuity
+                richCont = LocalCursorContinuity
+                    { selectionAnchor   = Just 3
+                    , topVisibleLine    = Just 2.5
+                    , previewScrollTop  = Just 410
+                    , previewScrollLeft = Just (-380)
+                    , previewSourceLine = Just 3.25
+                    , foldedRanges      = [(1, 2), (3, 4)]
+                    }
+                richPos :: DocumentCursorPosition
+                richPos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 14
+                    , scrollTop    = 190
+                    , updatedAt    = sampleUtcTime
+                    , continuity   = richCont
+                    }
+                encodedRich :: Text
+                encodedRich = encodeDocumentCursorPositionJson richPos
+            encodedRich `shouldSatisfy` Txt.isInfixOf "\"selectionAnchor\":3"
+            encodedRich `shouldSatisfy` Txt.isInfixOf "\"previewScrollLeft\":-380"
+            encodedRich `shouldSatisfy` Txt.isInfixOf "\"foldedRanges\":[[1,2],[3,4]]"
+            decodeDocumentCursorPositionListJson ("{\"ok\":true,\"items\":[" <> encodedRich <> "]}")
+                `shouldBe` Right [richPos]
+
+            -- Empty continuity omits all optional keys
+            let plainPos :: DocumentCursorPosition
+                plainPos = richPos { continuity = emptyLocalCursorContinuity }
+                encodedPlain :: Text
+                encodedPlain = encodeDocumentCursorPositionJson plainPos
+            encodedPlain `shouldNotSatisfy` Txt.isInfixOf "selectionAnchor"
+            encodedPlain `shouldNotSatisfy` Txt.isInfixOf "foldedRanges"
+
+            -- Clamping against a 3-line body with surrogate-pair emoji ("a😀b\n# H\nend")
+            -- Line 1: "a😀b" (UTF-16 len 4), '\n' at 4, Line 2: "# H" (5..8), '\n' at 8, Line 3: "end" (9..12)
+            let sampleBody :: Text
+                sampleBody = "a\x1F600\&b\n# H\nend"
+                outOfBoundsPos :: DocumentCursorPosition
+                outOfBoundsPos = DocumentCursorPosition
+                    { ownerId      = uidAlice
+                    , docId        = docId1
+                    , cursorOffset = 99
+                    , scrollTop    = 120
+                    , updatedAt    = sampleUtcTime
+                    , continuity   = LocalCursorContinuity
+                        { selectionAnchor   = Just 2 -- middle of surrogate pair -> clamps to 1
+                        , topVisibleLine    = Just 25.0 -- > 3 lines -> clamps to 3.0
+                        , previewScrollTop  = Just 80
+                        , previewScrollLeft = Just (-240)
+                        , previewSourceLine = Just 12.0 -- > 3 lines -> clamps to 3.0
+                        , foldedRanges      = [(2, 3), (2, 10), (5, 8)]
+                        }
+                    }
+                clampedPos :: DocumentCursorPosition
+                clampedPos = clampCursorPositionToBody sampleBody outOfBoundsPos
+            clampedPos.cursorOffset `shouldBe` 12
+            clampedPos.continuity.selectionAnchor `shouldBe` Just 1
+            clampedPos.continuity.topVisibleLine `shouldBe` Just 4.0
+            clampedPos.continuity.previewScrollLeft `shouldBe` Just (-240)
+            clampedPos.continuity.previewSourceLine `shouldBe` Just 4.0
+            clampedPos.continuity.foldedRanges `shouldBe` [(2, 3)]
+
+            -- LWW merge: same (cursorOffset, scrollTop) from server preserves local continuity; different position resets continuity
+            let localWithCont :: Map.Map DocumentId DocumentCursorPosition
+                localWithCont = Map.singleton docId1 richPos
+                (mergedSame, _) =
+                    mergeServerCursorPositions
+                        uidAlice
+                        [toSyncedCursorPosition (DocumentCursorPosition uidAlice docId1 14 190 sampleLaterUtcTime emptyLocalCursorContinuity)]
+                        localWithCont
+            fmap (.continuity) (Map.lookup docId1 mergedSame) `shouldBe` Just richCont
+
+            -- Discard-resume open payload injects continuity + localized resume chip when editor was focused before discard on mobile
+            sessionAlice <- mkSampleAuthSession "user-alice-m85-cont" "alice_cont" Nothing
+            rawDoc <- mkSampleDocument "doc-m85-cont-1" "Resume UX Doc"
+            let docWithBody :: Document
+                docWithBody = withDocBody (DocumentBody sampleBody) rawDoc
+                mobileDiscardedSt :: ClientState
+                mobileDiscardedSt = withDev
+                    (\ d -> d
+                        { isNarrowViewport = True
+                        , hasCoarsePointer = True
+                        , wasPageDiscarded = True
+                        }
+                    )
+                    $ withWs
+                        (\ ws -> ws
+                            { editor      = ws.editor { activeEditor = Just (mkCleanActiveEditor docWithBody) }
+                            , cursorState = ws.cursorState { cursorPositions = Map.singleton docWithBody.id clampedPos }
+                            }
+                        )
+                        (mkAuthenticatedStateFor sessionAlice)
+            case buildEditorSyncPayloadForOpenWithResume jaMessages False True True mobileDiscardedSt of
+                Just pJa -> do
+                    pJa.autoFocus `shouldBe` False
+                    pJa.initialCursorOffset `shouldBe` Just 12
+                    pJa.initialSelectionAnchor `shouldBe` Just 1
+                    pJa.initialTopVisibleLine `shouldBe` Just 4.0
+                    pJa.initialPreviewScrollLeft `shouldBe` Just (-240)
+                    pJa.initialFoldedRanges `shouldBe` [(2, 3)]
+                    pJa.resumeHighlight `shouldBe` True
+                    pJa.showResumeFocusChip `shouldBe` True
+                    pJa.resumeChipLabel `shouldBe` "続きを入力"
+                    let cmdJson :: Text
+                        cmdJson = encodeEditorCommandJson (CmdSyncDocument pJa)
+                    cmdJson `shouldSatisfy` Txt.isInfixOf "\"initialSelectionAnchor\":1"
+                    cmdJson `shouldSatisfy` Txt.isInfixOf "\"initialFoldedRanges\":[[2,3]]"
+                    cmdJson `shouldSatisfy` Txt.isInfixOf "\"resumeHighlight\":true"
+                    cmdJson `shouldSatisfy` Txt.isInfixOf "\"showResumeFocusChip\":true"
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload for JA discard resume"
+            let mobileEnSt :: ClientState
+                mobileEnSt = withDev
+                    (\ d -> d { browserLocale = ResolvedLocaleEn })
+                    mobileDiscardedSt
+            case buildEditorSyncPayloadForOpenWithResume enMessages False True True mobileEnSt of
+                Just pEn -> pEn.resumeChipLabel `shouldBe` "Continue typing"
+                Nothing  -> expectationFailure "Expected Just EditorSyncPayload for EN discard resume"
+
+            -- ModePreview open sets isPreviewOnlyMode=True directly on CmdSyncDocument so JS defers hidden scroll before syncKeyContext
+            let mobilePreviewSt :: ClientState
+                mobilePreviewSt = withWs
+                    (\ ws -> ws { editor = ws.editor { editorViewMode = ModePreview } })
+                    mobileDiscardedSt
+            case buildEditorSyncPayloadForOpenWithResume jaMessages False True False mobilePreviewSt of
+                Just pPrev -> do
+                    pPrev.isPreviewOnlyMode `shouldBe` True
+                    encodeEditorCommandJson (CmdSyncDocument pPrev) `shouldSatisfy` Txt.isInfixOf "\"isPreviewOnlyMode\":true"
+                Nothing -> expectationFailure "Expected Just EditorSyncPayload for ModePreview discard resume"
+
+        it "satisfies QuickCheck parity between countLogicalLinesFast and computeTextStats across arbitrary CR/LF/CRLF inputs" $
+            property $ \ (rawStr :: String) (rawHead :: Int) (rawTop :: Double) ->
+                let body :: Text
+                    body = Txt.pack rawStr
+
+                    expectedLines :: Int
+                    expectedLines = (computeTextStats body).lineCount
+
+                    fastLines :: Int
+                    fastLines = countLogicalLinesFast body
+
+                    clampedHead :: Int
+                    clampedHead = clampCursorOffsetToBody body rawHead
+
+                    cont :: LocalCursorContinuity
+                    cont = emptyLocalCursorContinuity
+                        { topVisibleLine    = Just (max 1.0 (min 5000.0 (abs rawTop + 1.0)))
+                        , previewSourceLine = Just 9999.0
+                        , foldedRanges      = [(1, 2), (1, max 2 expectedLines)]
+                        }
+                in  fastLines == expectedLines
+                        && clampLocalCursorContinuityToBodyWithLineCount (Just expectedLines) body clampedHead cont
+                            == clampLocalCursorContinuityToBodyWithLineCount Nothing body clampedHead cont
+
 

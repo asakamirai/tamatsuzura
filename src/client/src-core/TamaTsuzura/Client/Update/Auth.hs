@@ -151,6 +151,9 @@ import           TamaTsuzura.Client.OfflineSync
     , isNetworkError
     , resetSyncedDisplayToBaseline
     )
+import qualified TamaTsuzura.Client.OfflineSync           as OS
+    ( SessionUiSnapshot(..)
+    )
 import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
@@ -389,6 +392,7 @@ handleInitialize env = do
         discarded  <- clientEnv.offlineStore.wasPageDiscarded
         online     <- clientEnv.offlineStore.isBrowserOnline
         pathname   <- clientEnv.router.readPathname
+        sessionUi  <- clientEnv.offlineStore.loadSessionUiSnapshot (toText clientEnv.router.appBasePath) Nothing
         pure BootDeviceSnapshot
             { snapTzOffsetMinutes      = tzOff
             , snapDisplaySettings      = ds
@@ -402,6 +406,7 @@ handleInitialize env = do
             , snapWasPageDiscarded     = discarded
             , snapIsBrowserOnline      = online
             , snapInitialPathname      = pathname
+            , snapSessionUiState       = sessionUi
             }
 
 -- | 'BootDeviceSnapshotLoaded' アクションを処理する: 起動時に一括取得した端末・表示設定・ビューポート・
@@ -435,6 +440,13 @@ handleBootDeviceSnapshotLoaded env snap = do
             knownCmdKeys :: Set (ExtensionId, CommandId)
             knownCmdKeys = knownExtensionCommandKeys st
 
+            resolvedBootSessionUi :: Maybe OS.SessionUiSnapshot
+            resolvedBootSessionUi = case currentUserId st of
+                Just curUid -> case snap.snapSessionUiState of
+                    Just s | s.ownerId == curUid -> Just s
+                    _                            -> Nothing
+                Nothing -> snap.snapSessionUiState
+
             nextDev :: DeviceState
             nextDev = st.device
                 { tzOffsetMinutes         = snap.snapTzOffsetMinutes
@@ -450,6 +462,7 @@ handleBootDeviceSnapshotLoaded env snap = do
                 , browserLocale           = parseBrowserLocale snap.snapBrowserLocale
                 , pwaStandaloneMode       = snap.snapIsPwaStandalone
                 , wasPageDiscarded        = snap.snapWasPageDiscarded
+                , bootSessionUi           = resolvedBootSessionUi
                 , networkStatus           = nextNetwork
                 }
 
@@ -951,6 +964,7 @@ handleAuthSessionChecked env seqNo eSession = do
                         env.discardBootPrefetch
                         clearApiClientEtagCache env.apiClient
                         env.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
+                        env.offlineStore.clearSessionUiState appBase Nothing
                         eCached <- env.offlineStore.loadCachedAuthProfile
                         env.offlineStore.deleteCachedAuthProfile
                         case eCached of
@@ -1003,6 +1017,7 @@ handleAuthSessionChecked env seqNo eSession = do
                     clientEnv.discardBootPrefetch
                     clearApiClientEtagCache clientEnv.apiClient
                     clientEnv.offlineStore.clearPwaLastOpenedDoc appBase Nothing Nothing
+                    clientEnv.offlineStore.clearSessionUiState appBase Nothing
                     clientEnv.offlineStore.clearUserCachedDocs prevCap.user.id
                     pure (LifecycleAct (BootCachedAuthScrubChecked nextAuthSeq (Just prevCap.user.id) Nothing))
                 _ -> do
@@ -1043,6 +1058,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                         env.discardBootPrefetch
                         clearApiClientEtagCache env.apiClient
                         env.offlineStore.clearPwaLastOpenedDoc (toText stBefore.device.routing.appBasePath) Nothing Nothing
+                        env.offlineStore.clearSessionUiState (toText stBefore.device.routing.appBasePath) Nothing
                         env.offlineStore.deleteCachedAuthProfile
                         env.offlineStore.clearUserCachedDocs cached.user.id
                         env.sendEditorCmd CmdResetEditor
@@ -1155,6 +1171,7 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         env.discardBootPrefetch
                         clearApiClientEtagCache env.apiClient
                         env.offlineStore.clearPwaLastOpenedDoc (toText stCur.device.routing.appBasePath) Nothing Nothing
+                        env.offlineStore.clearSessionUiState (toText stCur.device.routing.appBasePath) Nothing
                         env.offlineStore.clearUserCachedDocs cachedUser.id
                     modify $ \ s ->
                         modifyDevice

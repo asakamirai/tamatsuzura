@@ -24,12 +24,15 @@ import {
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_FOLDED_RANGES_COUNT,
   MAX_KEEPALIVE_INFLIGHT_BYTES,
+  MAX_SESSION_DOC_UI_ENTRIES,
   MAX_SPLIT_RATIO_PERCENT,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   PWA_LAST_DOC_STORAGE_PREFIX,
+  SESSION_UI_STATE_STORAGE_PREFIX,
   SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   SYNC_CONFLICTS_STORE,
   TamaTsuzuraDiagnosticsBridge,
@@ -47,6 +50,7 @@ import {
   classifyDocumentLinkClick,
   clearAppShellCacheAndServiceWorkers,
   clearPwaLastOpenedDoc,
+  clearSessionUiState,
   computeEditorLineForPreviewScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
@@ -60,6 +64,7 @@ import {
   createBootPrefetchController,
   createKeepaliveBudgetTracker,
   createScrollSyncGuard,
+  deleteSessionDocUiState,
   deriveAppBaseFromLocationPathname,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
@@ -86,8 +91,15 @@ import {
   isValidPwaDocId,
   isVerticalWheelListenerAttached,
   openTamatsuzuraDb,
+  normalizeCursorRecord,
   normalizeDisplaySettings,
   normalizePwaAppBasePath,
+  promoteSessionDocUiState,
+  readSessionUiSnapshot,
+  restoreSessionListScroll,
+  saveSessionUiSnapshot,
+  updateSessionEditorFocus,
+  updateSessionListScroll,
   ownerDocKeyRange,
   parseSameOriginAppBase,
   promotePwaLastOpenedDoc,
@@ -6711,6 +6723,382 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       assert.deepEqual(unsup, { supported: false, persisted: null, requested: false });
     } finally {
       resetRuntimeDiagnosticsForTest();
+    }
+  });
+
+  it("M85 Phase 2 (P-STATE-01): normalizeCursorRecord & restorePreviewScroll support selectionAnchor, topVisibleLine, horizontal & vertical-rl signed previewScrollLeft, 250-block expand button, and backward compatibility", () => {
+    // 1. Legacy record omits optional continuity fields cleanly (backward compatible, no DB_VERSION bump)
+    const legacy = normalizeCursorRecord({
+      ownerId: "user-alice",
+      docId: "doc-legacy",
+      cursorOffset: 42,
+      scrollTop: 120,
+      updatedAt: "2026-12-27T01:00:00.000Z",
+    });
+    assert.deepEqual(legacy, {
+      ownerId: "user-alice",
+      docId: "doc-legacy",
+      cursorOffset: 42,
+      scrollTop: 120,
+      updatedAt: "2026-12-27T01:00:00.000Z",
+    });
+    assert.equal(DB_VERSION, 9);
+
+    // Collapsed selectionAnchor === cursorOffset and empty foldedRanges are omitted
+    const collapsed = normalizeCursorRecord({
+      ownerId: "user-alice",
+      docId: "doc-collapsed",
+      cursorOffset: 42,
+      selectionAnchor: 42,
+      scrollTop: 0,
+      foldedRanges: [],
+      updatedAt: "2026-12-27T01:00:00.000Z",
+    });
+    assert.equal("selectionAnchor" in collapsed, false);
+    assert.equal("foldedRanges" in collapsed, false);
+
+    // Rich continuity record preserves selectionAnchor, fractional topVisibleLine, signed vertical-rl previewScrollLeft, and sorted/deduped folds
+    const rich = normalizeCursorRecord({
+      ownerId: "user-alice",
+      docId: "doc-rich",
+      cursorOffset: 80,
+      selectionAnchor: 25,
+      scrollTop: 340,
+      topVisibleLine: 18.375,
+      previewScrollTop: 512,
+      previewScrollLeft: -640,
+      previewSourceLine: 19.5,
+      foldedRanges: [
+        [20, 28],
+        [3, 8],
+        [3, 8],
+        [15, 10], // invalid start > end dropped
+      ],
+      updatedAt: "2026-12-27T01:05:00.000Z",
+    });
+    assert.equal(rich.selectionAnchor, 25);
+    assert.equal(rich.topVisibleLine, 18.375);
+    assert.equal(rich.previewScrollTop, 512);
+    assert.equal(rich.previewScrollLeft, -640);
+    assert.equal(rich.previewSourceLine, 19.5);
+    assert.deepEqual(rich.foldedRanges, [
+      [3, 8],
+      [20, 28],
+    ]);
+
+    // Capped at MAX_FOLDED_RANGES_COUNT
+    const hugeFolds = [];
+    for (let i = 0; i < MAX_FOLDED_RANGES_COUNT + 20; i += 1) {
+      hugeFolds.push([i * 2 + 1, i * 2 + 2]);
+    }
+    const capped = normalizeCursorRecord({
+      ownerId: "user-alice",
+      docId: "doc-folds",
+      cursorOffset: 0,
+      scrollTop: 0,
+      foldedRanges: hugeFolds,
+      updatedAt: "2026-12-27T01:06:00.000Z",
+    });
+    assert.equal(capped.foldedRanges.length, MAX_FOLDED_RANGES_COUNT);
+
+    // 2. restorePreviewScroll across 2x requestAnimationFrame (horizontal, vertical-rl negative scrollLeft, and 250-block expand retry)
+    const prevDoc = globalThis.document;
+    const prevRaf = globalThis.requestAnimationFrame;
+    const prevCancelRaf = globalThis.cancelAnimationFrame;
+    const prevPreviewBridge = getBridge("preview");
+    const rafQueue = [];
+    let rafIdSeq = 1;
+    globalThis.requestAnimationFrame = (cb) => {
+      const id = rafIdSeq++;
+      rafQueue.push({ id, cb });
+      return id;
+    };
+    globalThis.cancelAnimationFrame = (id) => {
+      const idx = rafQueue.findIndex((item) => item.id === id);
+      if (idx >= 0) {
+        rafQueue.splice(idx, 1);
+      }
+    };
+    const flushRafs = () => {
+      let guard = 0;
+      while (rafQueue.length > 0 && guard < 10) {
+        const batch = rafQueue.splice(0, rafQueue.length);
+        for (const item of batch) {
+          item.cb();
+        }
+        guard += 1;
+      }
+    };
+
+    try {
+      let expandClicks = 0;
+      let blocks = [
+        {
+          getAttribute: (attr) => (attr === "data-source-line" ? "1" : attr === "data-source-line-end" ? "250" : null),
+          scrollIntoView: () => {},
+        },
+      ];
+      const expandBtn = {
+        click: () => {
+          expandClicks += 1;
+          blocks = [
+            ...blocks,
+            {
+              getAttribute: (attr) =>
+                attr === "data-source-line" ? "251" : attr === "data-source-line-end" ? "420" : null,
+              scrollIntoView: () => {},
+            },
+          ];
+        },
+      };
+      const fakePreviewPane = {
+        offsetParent: {},
+        scrollTop: 0,
+        scrollLeft: 0,
+        scrollHeight: 2400,
+        clientHeight: 600,
+        scrollWidth: 3000,
+        clientWidth: 800,
+        closest: () => null,
+        querySelectorAll: () => blocks,
+        querySelector: (sel) => (sel === '[data-preview-expand-all="true"]' ? expandBtn : null),
+      };
+      const docDataset = {};
+      globalThis.document = {
+        documentElement: { dataset: docDataset },
+        querySelector: (sel) => (sel === ".tt-preview-pane" ? fakePreviewPane : null),
+      };
+      setBridge("preview", { suppressScrollSync: () => {} });
+
+      const ui = new TamaTsuzuraUiBridge();
+      // Target source line 340 > 250 triggers auto-expand click, then restores horizontal scrollTop = 780
+      assert.equal(
+        ui.restorePreviewScroll({
+          previewScrollTop: 780,
+          previewScrollLeft: 0,
+          previewSourceLine: 340,
+        }),
+        true
+      );
+      flushRafs();
+      assert.equal(expandClicks, 1);
+      assert.equal(fakePreviewPane.scrollTop, 780);
+      assert.equal(ui.isRestoringPreviewScroll, false);
+
+      // vertical-rl mode restores negative scrollLeft
+      docDataset.previewWriting = "vertical";
+      fakePreviewPane.scrollLeft = 0;
+      assert.equal(
+        ui.restorePreviewScroll({
+          previewScrollTop: 0,
+          previewScrollLeft: -520,
+          previewSourceLine: 45,
+        }),
+        true
+      );
+      flushRafs();
+      assert.equal(fakePreviewPane.scrollLeft, -520);
+    } finally {
+      setBridge("preview", prevPreviewBridge || null);
+      globalThis.document = prevDoc;
+      globalThis.requestAnimationFrame = prevRaf;
+      globalThis.cancelAnimationFrame = prevCancelRaf;
+    }
+  });
+
+  it("M85 Phase 2 (P-STATE-03 / P-STATE-04 / P-STATE-05): session-ui-state enforces (appBasePath, ownerId) isolation, 24-doc MRU cap, passive list scroll preservation, and M33 cleanup", async () => {
+    const storeMap = new Map();
+    const fakeSessionStorage = {
+      getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+      setItem: (k, v) => { storeMap.set(k, String(v)); },
+      removeItem: (k) => { storeMap.delete(k); },
+      key: (i) => Array.from(storeMap.keys())[i] || null,
+      get length() { return storeMap.size; },
+    };
+    const opts = { sessionStorage: fakeSessionStorage };
+
+    // 1. Save Alice's search panel, inspectorTab, editor focus, and list state under /editor/
+    assert.equal(
+      saveSessionUiSnapshot(
+        {
+          appBasePath: "/editor/",
+          ownerId: "user-alice",
+          activeDoc: {
+            docId: "local-draft-1",
+            searchPanel: {
+              isOpen: true,
+              showReplace: true,
+              query: "第1章",
+              replacement: "第一章",
+              caseSensitive: true,
+              wholeWord: false,
+              useRegex: false,
+            },
+            inspectorTab: "organize",
+          },
+          listState: {
+            status: "active",
+            searchInput: "構想",
+            tags: ["小説"],
+            tagMode: "and",
+            untagged: false,
+            folder: "novel",
+            unfoldered: false,
+            includeSubfolders: true,
+            selectedFormat: "markdown",
+            onlyPinned: true,
+            sortOrder: "title_asc",
+            filtersExpanded: true,
+          },
+        },
+        opts
+      ),
+      true
+    );
+    assert.equal(storeMap.has(`${SESSION_UI_STATE_STORAGE_PREFIX}/editor`), true);
+    assert.equal(readSessionUiSnapshot("/", "user-alice", opts), null);
+
+    // Track passive focus and list scroll, then verify subsequent Haskell sync preserves both when filter criteria match
+    assert.equal(updateSessionEditorFocus("/editor/", "user-alice", "local-draft-1", true, opts), true);
+    assert.equal(
+      updateSessionListScroll("/editor/", "user-alice", { listScrollTop: 320, sidebarScrollTop: 110 }, opts),
+      true
+    );
+    saveSessionUiSnapshot(
+      {
+        appBasePath: "/editor/",
+        ownerId: "user-alice",
+        activeDoc: {
+          docId: "local-draft-1",
+          searchPanel: {
+            isOpen: true,
+            showReplace: false,
+            query: "第1章",
+            replacement: "第一章",
+            caseSensitive: true,
+            wholeWord: false,
+            useRegex: false,
+          },
+          inspectorTab: "outline",
+        },
+        listState: {
+          status: "active",
+          searchInput: "構想",
+          tags: ["小説"],
+          tagMode: "and",
+          untagged: false,
+          folder: "novel",
+          unfoldered: false,
+          includeSubfolders: true,
+          selectedFormat: "markdown",
+          onlyPinned: true,
+          sortOrder: "title_asc",
+          filtersExpanded: true,
+        },
+      },
+      opts
+    );
+    const snapPreserved = readSessionUiSnapshot("/editor/", "user-alice", opts);
+    assert.equal(snapPreserved.docs["local-draft-1"].wasEditorFocused, true);
+    assert.equal(snapPreserved.docs["local-draft-1"].inspectorTab, "outline");
+    assert.equal(snapPreserved.listState.listScrollTop, 320);
+    assert.equal(snapPreserved.listState.sidebarScrollTop, 110);
+
+    // Changing filter criteria resets passive scroll offsets to 0
+    saveSessionUiSnapshot(
+      {
+        appBasePath: "/editor/",
+        ownerId: "user-alice",
+        listState: {
+          status: "trashed",
+          searchInput: "",
+          tags: [],
+          tagMode: "and",
+          untagged: false,
+          folder: null,
+          unfoldered: false,
+          includeSubfolders: true,
+          selectedFormat: null,
+          onlyPinned: false,
+          sortOrder: "updated_desc",
+          filtersExpanded: null,
+        },
+      },
+      opts
+    );
+    assert.equal(readSessionUiSnapshot("/editor/", "user-alice", opts).listState.listScrollTop, 0);
+
+    // 2. M33 cross-user guard, local-* promotion, doc deletion, and 24-doc MRU cap
+    assert.equal(readSessionUiSnapshot("/editor/", "user-bob", opts), null);
+    assert.equal(promoteSessionDocUiState("/editor/", "user-alice", "local-draft-1", "doc-srv-1", opts), true);
+    const afterPromote = readSessionUiSnapshot("/editor/", "user-alice", opts);
+    assert.equal("local-draft-1" in afterPromote.docs, false);
+    assert.equal(afterPromote.docs["doc-srv-1"].wasEditorFocused, true);
+
+    for (let i = 0; i < MAX_SESSION_DOC_UI_ENTRIES + 5; i += 1) {
+      saveSessionUiSnapshot(
+        {
+          appBasePath: "/editor/",
+          ownerId: "user-alice",
+          activeDoc: {
+            docId: `doc-mru-${String(i).padStart(2, "0")}`,
+            searchPanel: { isOpen: false },
+            inspectorTab: null,
+          },
+        },
+        { ...opts, nowIso: new Date(Date.parse("2026-12-27T02:00:00Z") + i * 1000).toISOString() }
+      );
+    }
+    const afterMru = readSessionUiSnapshot("/editor/", "user-alice", opts);
+    assert.equal(Object.keys(afterMru.docs).length, MAX_SESSION_DOC_UI_ENTRIES);
+    assert.equal("doc-mru-00" in afterMru.docs, false);
+    assert.equal(`doc-mru-${String(MAX_SESSION_DOC_UI_ENTRIES + 4).padStart(2, "0")}` in afterMru.docs, true);
+
+    const targetDeleteId = `doc-mru-${String(MAX_SESSION_DOC_UI_ENTRIES + 4).padStart(2, "0")}`;
+    assert.equal(deleteSessionDocUiState("/editor/", "user-alice", targetDeleteId, opts), true);
+    assert.equal(targetDeleteId in readSessionUiSnapshot("/editor/", "user-alice", opts).docs, false);
+
+    // Owner switch in saveSessionUiSnapshot discards Alice's entries completely
+    saveSessionUiSnapshot(
+      {
+        appBasePath: "/editor/",
+        ownerId: "user-bob",
+        activeDoc: {
+          docId: "doc-bob-1",
+          searchPanel: { isOpen: true, query: "bob-only" },
+          inspectorTab: null,
+        },
+      },
+      opts
+    );
+    const bobSnap = readSessionUiSnapshot("/editor/", "user-bob", opts);
+    assert.deepEqual(Object.keys(bobSnap.docs), ["doc-bob-1"]);
+    assert.equal(bobSnap.listState, null);
+    assert.equal(clearSessionUiState("/editor/", "user-bob", opts), true);
+    assert.equal(readSessionUiSnapshot("/editor/", null, opts), null);
+
+    // 3. restoreSessionListScroll applies scrollTop across 2x requestAnimationFrame
+    const prevRaf = globalThis.requestAnimationFrame;
+    const listWrap = { scrollTop: 0 };
+    const sidebar = { scrollTop: 0 };
+    const fakeDoc = {
+      querySelector: (sel) => (sel === ".tt-doc-list-wrap" ? listWrap : null),
+      getElementById: (id) => (id === "tt-doc-sidebar" ? sidebar : null),
+    };
+    const q = [];
+    globalThis.requestAnimationFrame = (cb) => {
+      q.push(cb);
+      return q.length;
+    };
+    try {
+      assert.equal(restoreSessionListScroll(245, 88, { doc: fakeDoc }), true);
+      while (q.length > 0) {
+        q.shift()();
+      }
+      assert.equal(listWrap.scrollTop, 245);
+      assert.equal(sidebar.scrollTop, 88);
+    } finally {
+      globalThis.requestAnimationFrame = prevRaf;
     }
   });
 });
