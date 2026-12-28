@@ -93,8 +93,8 @@ async function waitForCachedDocAndAuthProfile(page, docId) {
     .toBe(true);
 }
 
-test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), Bounded Undo/Redo Persistence & PWA App Shortcuts', () => {
-  test('renders pre-Wasm instant shell with draft priority & instantShellReadyMs, persists bounded Undo+Redo across reload & ModePreview, rejects >256 KiB single step, and purges on remote mismatch / delete / logout', async ({
+test.describe('MT-118 / MT-119 / MT-120: M87 Single-Paint Boot Unification (No Instant Shell), M86 Bounded Undo/Redo Persistence & PWA App Shortcuts', () => {
+  test('renders Edit / Split / Preview modes in a single paint without #tt-instant-shell or auth-checking flash, persists bounded Undo+Redo across reload & ModePreview, rejects >256 KiB single step, and purges on remote mismatch / delete / logout', async ({
     browser,
   }) => {
     test.setTimeout(180_000);
@@ -107,23 +107,54 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
     const page = await context.newPage();
     await page.addInitScript(() => {
       globalThis.__ttObservedInstantShellSnapshots = [];
-      const checkNode = (node) => {
+      globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff = 0;
+      globalThis.__ttObservedHandoffRemovedBeforeTerminal = 0;
+      globalThis.__ttObservedBootHandoffCount = 0;
+      const containsNodeId = (node, id) =>
+        Boolean(
+          node &&
+            node.nodeType === 1 &&
+            (node.id === id || (typeof node.querySelector === 'function' && node.querySelector(`#${id}`)))
+        );
+      const checkAddedNode = (node) => {
         if (!node || node.nodeType !== 1) return;
-        const target =
+        const instantEl =
           node.id === 'tt-instant-shell'
             ? node
             : typeof node.querySelector === 'function'
               ? node.querySelector('#tt-instant-shell')
               : null;
-        if (target) {
-          globalThis.__ttObservedInstantShellSnapshots.push(target.textContent || '');
+        if (instantEl) {
+          globalThis.__ttObservedInstantShellSnapshots.push(instantEl.textContent || '');
+        }
+        if (containsNodeId(node, 'tt-boot-handoff')) {
+          globalThis.__ttObservedBootHandoffCount += 1;
+        }
+        const checkingEl =
+          node.classList && node.classList.contains('tt-auth-checking')
+            ? node
+            : typeof node.querySelector === 'function'
+              ? node.querySelector('.tt-auth-checking')
+              : null;
+        if (checkingEl && !document.getElementById('tt-boot-handoff')) {
+          const style = typeof getComputedStyle === 'function' ? getComputedStyle(checkingEl) : null;
+          if (!style || Number.parseFloat(style.opacity || '1') > 0.01) {
+            globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff += 1;
+          }
         }
       };
       const obs = new MutationObserver((records) => {
         for (const rec of records) {
           if (rec.addedNodes) {
             for (const n of rec.addedNodes) {
-              checkNode(n);
+              checkAddedNode(n);
+            }
+          }
+          if (rec.removedNodes) {
+            for (const n of rec.removedNodes) {
+              if (containsNodeId(n, 'tt-boot-handoff') && document.body?.querySelector('.tt-auth-checking')) {
+                globalThis.__ttObservedHandoffRemovedBeforeTerminal += 1;
+              }
             }
           }
         }
@@ -252,23 +283,27 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
         )
         .toBe('初期行A\n追記ステップ1');
 
-      // 3. Reload on /documents/<id> with simulated 200ms mobile Wasm compile time:
-      //    single-Tx IDB preread mounts #tt-instant-shell on <html> with the unsaved draft text before
-      //    CodeMirror 6 mounts and dismisses it; verify observed DOM snapshot + bootPhases.instantShellReadyMs
-      //    + Phase 2 Undo & Redo restoration!
+      // 3. Reload on /documents/<id> in ModeEdit with simulated 200ms mobile Wasm compile time:
+      //    M87 guarantees #tt-instant-shell never mounts, #tt-boot-handoff bridges SessionBooting
+      //    without auth-checking flash, firstEditorReadyMs is recorded without instantShellReadyMs,
+      //    and Phase 2 Undo & Redo restoration remains intact.
       await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '200'));
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
       await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
 
-      // Instant shell must be dismissed as soon as CodeMirror 6 mounts, and MutationObserver captured its exact draft-priority render
       await expect(page.locator('#tt-instant-shell')).toHaveCount(0);
-      const observedSnapshots = await page.evaluate(
-        () => globalThis.__ttObservedInstantShellSnapshots || []
-      );
-      expect(observedSnapshots.length).toBeGreaterThan(0);
-      expect(observedSnapshots[0]).toContain(`M86 Undo検証 ${runTag}`);
-      expect(observedSnapshots[0]).toContain('追記ステップ1');
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
+      const editBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+      }));
+      expect(editBootObs.instantSnapshots).toEqual([]);
+      expect(editBootObs.authCheckingFlash).toBe(0);
+      expect(editBootObs.earlyHandoffRemovals).toBe(0);
+      expect(editBootObs.handoffMounts).toBeGreaterThan(0);
 
       const diagAfterReload = await page.evaluate(async () => {
         const d = globalThis.__tamatsuzura?.diagnostics;
@@ -277,8 +312,9 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
           : null;
       });
       expect(diagAfterReload).toBeTruthy();
-      expect(typeof diagAfterReload.bootPhases?.instantShellReadyMs).toBe('number');
-      expect(diagAfterReload.bootPhases.instantShellReadyMs).toBeGreaterThanOrEqual(0);
+      expect(diagAfterReload.bootPhases?.instantShellReadyMs).toBeUndefined();
+      expect(typeof diagAfterReload.bootPhases?.firstEditorReadyMs).toBe('number');
+      expect(diagAfterReload.bootPhases.firstEditorReadyMs).toBeGreaterThan(0);
 
       // Verify restored body, Redo (Ctrl+Y -> 追記ステップ2), and two Undos (Ctrl+Z x2 -> 初期行A)
       await expect.poll(() => getEditorBody(page), { timeout: 10_000 }).toBe('初期行A\n追記ステップ1');
@@ -306,13 +342,52 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       }
       await expect.poll(() => getEditorBody(page), { timeout: 5_000 }).toBe('初期行A\n追記ステップ1');
 
-      // Save via UI, switch to ModePreview (unmounting CodeMirror), reload, switch back to Edit -> Undo still works!
+      // Save via UI, verify ModeSplit single-paint reload, then switch to ModePreview (unmounting CodeMirror),
+      // reload in ModePreview (verifying single-paint Markdown HTML without raw <pre> instant shell), and switch back to Edit -> Undo still works!
       await saveDocumentViaUi(page);
+      await page.getByRole('tab', { name: '分割' }).click();
+      await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('.cm-content')).toBeVisible({ timeout: 10_000 });
+      await expect(page.locator('.tt-preview-pane')).toContainText('追記ステップ1', { timeout: 10_000 });
+
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await expect(page.locator('.tt-workspace-split')).toBeVisible({ timeout: 25_000 });
+      await expect(page.locator('.cm-content')).toBeVisible({ timeout: 25_000 });
+      await expect(page.locator('.tt-preview-pane')).toContainText('追記ステップ1', { timeout: 25_000 });
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
+      const splitBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+      }));
+      expect(splitBootObs.instantSnapshots).toEqual([]);
+      expect(splitBootObs.authCheckingFlash).toBe(0);
+      expect(splitBootObs.earlyHandoffRemovals).toBe(0);
+      expect(splitBootObs.handoffMounts).toBeGreaterThan(0);
+
       await page.getByRole('tab', { name: 'プレビュー' }).click();
       await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 10_000 });
 
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
       await page.reload({ waitUntil: 'domcontentloaded' });
       await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 25_000 });
+      await expect(page.locator('.tt-workspace-preview')).toContainText('追記ステップ1');
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
+      const previewBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+      }));
+      expect(previewBootObs.instantSnapshots).toEqual([]);
+      expect(previewBootObs.authCheckingFlash).toBe(0);
+      expect(previewBootObs.earlyHandoffRemovals).toBe(0);
+      expect(previewBootObs.handoffMounts).toBeGreaterThan(0);
+
       await page.getByRole('tab', { name: '編集' }).click();
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
       await expect(undoBtn).toBeEnabled({ timeout: 5_000 });
@@ -444,7 +519,8 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       );
       expect(stagedCountAfterTrash).toBe(0);
 
-      // 6. Expired CachedAuthProfile in IndexedDB must NEVER render #tt-instant-shell for even 1 microtask (M33 boundary)
+      // 6. Expired CachedAuthProfile in IndexedDB must fail closed (never leak cached body pre-Wasm)
+      //    and recover cleanly via live server session without auth-checking flash or handoff residue (M33 / M87)
       await page.goto(`${baseUrl}/documents/${doc.id}`, { waitUntil: 'domcontentloaded' });
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 20_000 });
       await waitForCachedDocAndAuthProfile(page, doc.id);
@@ -481,17 +557,24 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       await page.reload({ waitUntil: 'domcontentloaded' });
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
       await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
-      const expiredSnapshots = await page.evaluate(
-        () => globalThis.__ttObservedInstantShellSnapshots || []
-      );
-      expect(expiredSnapshots).toEqual([]);
+      const expiredBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+      }));
+      expect(expiredBootObs.instantSnapshots).toEqual([]);
+      expect(expiredBootObs.authCheckingFlash).toBe(0);
+      expect(expiredBootObs.earlyHandoffRemovals).toBe(0);
+      expect(expiredBootObs.handoffMounts).toBeGreaterThan(0);
       const diagExpiredBoot = await page.evaluate(async () => {
         const d = globalThis.__tamatsuzura?.diagnostics;
         return d && typeof d.readRuntimeDiagnosticsJson === 'function'
           ? JSON.parse(await d.readRuntimeDiagnosticsJson())
           : null;
       });
-      expect(diagExpiredBoot?.bootPhases?.instantShellReadyMs ?? null).toBeNull();
+      expect(diagExpiredBoot?.bootPhases?.instantShellReadyMs).toBeUndefined();
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
 
       // 7. Explicit logout wipes all remaining doc_undo_histories records in IndexedDB
       await page.locator('.tt-header').getByRole('button', { name: 'ログアウト' }).click();
@@ -517,7 +600,7 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
     }
   });
 
-  test('MT-120: supports PWA App Shortcuts (?action=new & ?action=list) across manifest, cold boot (suppressing instant shell & pwaLastDoc), live launchQueue with PendingNavigation guard, and offline SW boot', async ({
+  test('MT-120: supports PWA App Shortcuts (?action=new & ?action=list) across manifest, cold boot (suppressing resume boot & pwaLastDoc), live launchQueue with PendingNavigation guard, and offline SW boot', async ({
     browser,
   }) => {
     test.setTimeout(180_000);
@@ -573,8 +656,18 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
         activeConsumer({ targetURL });
       };
 
-      // 3. Observe any #tt-instant-shell mount on <html>
+      // 3. Observe any #tt-instant-shell mount, auth-checking flash, handoff lifecycle, or resume boot presentation
       globalThis.__ttObservedInstantShellSnapshots = [];
+      globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff = 0;
+      globalThis.__ttObservedHandoffRemovedBeforeTerminal = 0;
+      globalThis.__ttObservedBootHandoffCount = 0;
+      globalThis.__ttObservedResumeBootModes = [];
+      const containsNodeId = (node, id) =>
+        Boolean(
+          node &&
+            node.nodeType === 1 &&
+            (node.id === id || (typeof node.querySelector === 'function' && node.querySelector(`#${id}`)))
+        );
       const checkNode = (node) => {
         if (!node || node.nodeType !== 1) return;
         const target =
@@ -586,17 +679,58 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
         if (target) {
           globalThis.__ttObservedInstantShellSnapshots.push(target.textContent || '');
         }
+        if (containsNodeId(node, 'tt-boot-handoff')) {
+          globalThis.__ttObservedBootHandoffCount += 1;
+        }
+        const bootEl =
+          node.id === 'tt-boot-status'
+            ? node
+            : typeof node.querySelector === 'function'
+              ? node.querySelector('#tt-boot-status')
+              : null;
+        if (bootEl && bootEl.getAttribute('data-boot-mode') === 'resume') {
+          globalThis.__ttObservedResumeBootModes.push('resume');
+        }
+        const checkingEl =
+          node.classList && node.classList.contains('tt-auth-checking')
+            ? node
+            : typeof node.querySelector === 'function'
+              ? node.querySelector('.tt-auth-checking')
+              : null;
+        if (checkingEl && !document.getElementById('tt-boot-handoff')) {
+          const style = typeof getComputedStyle === 'function' ? getComputedStyle(checkingEl) : null;
+          if (!style || Number.parseFloat(style.opacity || '1') > 0.01) {
+            globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff += 1;
+          }
+        }
       };
       const obs = new MutationObserver((records) => {
         for (const rec of records) {
+          if (rec.type === 'attributes' && rec.target && rec.target.id === 'tt-boot-status') {
+            if (rec.target.getAttribute('data-boot-mode') === 'resume') {
+              globalThis.__ttObservedResumeBootModes.push('resume');
+            }
+          }
           if (rec.addedNodes) {
             for (const n of rec.addedNodes) {
               checkNode(n);
             }
           }
+          if (rec.removedNodes) {
+            for (const n of rec.removedNodes) {
+              if (containsNodeId(n, 'tt-boot-handoff') && document.body?.querySelector('.tt-auth-checking')) {
+                globalThis.__ttObservedHandoffRemovedBeforeTerminal += 1;
+              }
+            }
+          }
         }
       });
-      obs.observe(document, { childList: true, subtree: true });
+      obs.observe(document, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['data-boot-mode'],
+      });
 
       try {
         const delayMs = Number(sessionStorage.getItem('__ttSimulateWasmDelayMs') || '0');
@@ -605,6 +739,14 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
             const origStream = WebAssembly.instantiateStreaming.bind(WebAssembly);
             WebAssembly.instantiateStreaming = async (...args) => {
               const res = await origStream(...args);
+              await new Promise((r) => setTimeout(r, delayMs));
+              return res;
+            };
+          }
+          if (typeof WebAssembly.instantiate === 'function') {
+            const origInst = WebAssembly.instantiate.bind(WebAssembly);
+            WebAssembly.instantiate = async (...args) => {
+              const res = await origInst(...args);
               await new Promise((r) => setTimeout(r, delayMs));
               return res;
             };
@@ -662,16 +804,74 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       await expect(page.locator('.tt-title-input')).toHaveValue(`M86 Shortcut既存文書 ${runTag}`, { timeout: 25_000 });
       await waitForCachedDocAndAuthProfile(page, seedDoc.id);
 
+      // 1b. M87: Cold PWA standalone resume on `/` (Edit mode and Preview mode) transitions cleanly
+      //     from calm resume skeleton straight to the real screen without #tt-instant-shell or auth-checking flash
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
+      await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M86 Shortcut既存文書 ${runTag}`, { timeout: 25_000 });
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+      await expect(page.locator('#tt-instant-shell')).toHaveCount(0);
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
+      const pwaEditObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+        resumeModes: globalThis.__ttObservedResumeBootModes || [],
+      }));
+      expect(pwaEditObs.instantSnapshots).toEqual([]);
+      expect(pwaEditObs.authCheckingFlash).toBe(0);
+      expect(pwaEditObs.earlyHandoffRemovals).toBe(0);
+      expect(pwaEditObs.handoffMounts).toBeGreaterThan(0);
+      expect(pwaEditObs.resumeModes.length).toBeGreaterThan(0);
+
+      // Switch to ModePreview on mobile standalone PWA, then cold-resume `/` -> real Markdown HTML in one paint
+      await page.getByRole('tab', { name: 'プレビュー' }).click();
+      await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 10_000 });
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
+      await page.goto(`${baseUrl}/`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 25_000 });
+      await expect(page.locator('.tt-workspace-preview')).toContainText('既存本文スナップショット');
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+      await expect(page.locator('#tt-instant-shell')).toHaveCount(0);
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
+      const pwaPreviewObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+        handoffMounts: globalThis.__ttObservedBootHandoffCount || 0,
+        resumeModes: globalThis.__ttObservedResumeBootModes || [],
+      }));
+      expect(pwaPreviewObs.instantSnapshots).toEqual([]);
+      expect(pwaPreviewObs.authCheckingFlash).toBe(0);
+      expect(pwaPreviewObs.earlyHandoffRemovals).toBe(0);
+      expect(pwaPreviewObs.handoffMounts).toBeGreaterThan(0);
+      expect(pwaPreviewObs.resumeModes.length).toBeGreaterThan(0);
+
+      // Restore Edit mode before App Shortcut checks
+      await page.getByRole('tab', { name: '編集' }).click();
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 10_000 });
+
       // 2. Cold boot via App Shortcut `/?action=list`:
-      //    suppresses #tt-instant-shell & pwaLastDoc, scrubs `?action=list`, and opens mobile document list
+      //    suppresses resume boot & pwaLastDoc, scrubs `?action=list`, and opens mobile document list
       await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
       await page.goto(`${baseUrl}/?action=list`, { waitUntil: 'domcontentloaded' });
       await expect(page.locator('aside.tt-sidebar')).toBeVisible({ timeout: 25_000 });
       await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
       await expect(page.locator('.tt-title-input')).toHaveCount(0);
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
       expect(new URL(page.url()).search).toBe('');
-      const listSnapshots = await page.evaluate(() => globalThis.__ttObservedInstantShellSnapshots || []);
-      expect(listSnapshots).toEqual([]);
+      const listBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        resumeModes: globalThis.__ttObservedResumeBootModes || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+      }));
+      expect(listBootObs.instantSnapshots).toEqual([]);
+      expect(listBootObs.resumeModes).toEqual([]);
+      expect(listBootObs.authCheckingFlash).toBe(0);
+      expect(listBootObs.earlyHandoffRemovals).toBe(0);
 
       // Re-open seedDoc to re-seed pwaLastDoc, then cold boot via App Shortcut `/?action=new`
       await page.goto(`${baseUrl}/documents/${seedDoc.id}`, { waitUntil: 'domcontentloaded' });
@@ -685,8 +885,9 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
       await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
 
-      // Verify URL is `/documents/<newId>` (not seedDoc.id, no `?action=new`), instant shell was suppressed,
-      // and cold-boot launchQueue deduplication created strictly ONE document!
+      // Verify URL is `/documents/<newId>` (not seedDoc.id, no `?action=new`), resume boot & instant shell
+      // were suppressed, and cold-boot launchQueue deduplication created strictly ONE document!
+      await expect(page.locator('#tt-boot-handoff')).toHaveCount(0);
       await expect
         .poll(() => {
           const u = new URL(page.url());
@@ -697,8 +898,16 @@ test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), 
       expect(firstCreatedId).toBeTruthy();
       createdIds.push(firstCreatedId);
 
-      const newSnapshots = await page.evaluate(() => globalThis.__ttObservedInstantShellSnapshots || []);
-      expect(newSnapshots).toEqual([]);
+      const newBootObs = await page.evaluate(() => ({
+        instantSnapshots: globalThis.__ttObservedInstantShellSnapshots || [],
+        resumeModes: globalThis.__ttObservedResumeBootModes || [],
+        authCheckingFlash: globalThis.__ttObservedAuthCheckingVisibleWithoutHandoff || 0,
+        earlyHandoffRemovals: globalThis.__ttObservedHandoffRemovedBeforeTerminal || 0,
+      }));
+      expect(newBootObs.instantSnapshots).toEqual([]);
+      expect(newBootObs.resumeModes).toEqual([]);
+      expect(newBootObs.authCheckingFlash).toBe(0);
+      expect(newBootObs.earlyHandoffRemovals).toBe(0);
 
       const docsAfterNewRes = await api.request('GET', '/api/documents');
       expect(docsAfterNewRes.json?.total).toBe(countBeforeNew + 1);

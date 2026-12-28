@@ -3331,24 +3331,22 @@
 
 ---
 
-### MT-118: Wasm 起動前 0.2 秒即時閲覧シェル（案 A：未保存ドラフト優先・M33 境界厳守・無縫合差し替え）（M86 Phase 1: `P-BOOT-05` 案 A）
+### MT-118: 文書ダイレクト起動・PWA 復元における本画面 1 回描画統一（即時閲覧シェル廃止・中間ちらつきゼロ確認）（M87）
 
-**目的**: （1）Wasm バイナリのコンパイル・インスタンス化と並列に走る単一トランザクション IndexedDB プリリード完了時点（CPU 4x で約 150〜250 ms）で、有効期限内 `CachedAuthProfile` と所有者一致文書が存在する場合に、Wasm 完了を待たず実エディタと同一の配色テーマ・フォント・行間・余白・直前スクロール位置および控えめな起動中インジケータ（`起動中…` / `Starting…`）でタイトル＋最新本文（`storedDraft` > `pendingSave` > `cached_doc_bodies`）が即座に読み取り専用 DOM 描画（`#tt-instant-shell`）されること、（2）`<html>` 側マウントにより `index.js` の `document.body.textContent = ""` および Miso `SessionBooting` 初回描画を跨いでも 1 フレームの白画面／ちらつきが発生せず、CodeMirror 6 マウント完了の同一フレームで無縫合に本エディタへ差し替わること、（3）期限切れ `CachedAuthProfile`・別ユーザー・`GET /api/me` の `401`／ユーザー不一致検知時に即時非表示・破棄（M33 セキュリティ境界厳守）され、**設定 → アプリ情報 → パフォーマンス・メモリ診断** で `即時閲覧シェル表示`（`bootPhases.instantShellReadyMs`）を確認できることを検証する。
+**目的**: （1）`/documents/<id>` ダイレクト起動および PWA スタンドアロン `/` 前回閲覧文書復元において、M86 の即時閲覧シェル（`#tt-instant-shell`）による仮の生 `<pre>` テキスト表示が一切出現せず、編集（`ModeEdit`）・分割（`ModeSplit`）・プレビュー単体（`ModePreview`）の全表示モードで本画面（フル UI＋CodeMirror 6 またはレンダリング済み Markdown HTML）が 1 回で描画されること、（2）`index.js` の `#tt-boot-handoff` および `Client/View.hs` の `.tt-app-booting` / `.tt-auth-checking` 遅延表示により、Wasm 起動演出（レジューム時は穏やかなスケルトン＋280 ms 遅延進捗）から本画面への切り替わり境界で「ログイン状態を確認しています...」認証確認カードの一瞬露出や白画面フラッシュが発生しないこと、（3）**設定 → アプリ情報 → パフォーマンス・メモリ診断** から旧 `即時閲覧シェル表示` 項目が撤去され、`初回編集可能到達`（`bootPhases.firstEditorReadyMs`）が無回帰に記録されていること、ならびに並列 `GET /api/me` の 401/403・別ユーザー不一致・期限切れ `CachedAuthProfile` で `bootIdbPrefetch` が即時破棄される（M33 セキュリティ境界）ことを確認する。
 
 **手順**:
-1. **CPU 4x 下での 0.2 秒即時閲覧シェル表示・未保存ドラフト優先・無縫合差し替え**:
-   - ログイン後に長文文書を開き、中盤までスクロールしたうえで本文末尾や現在行へ**未保存の数行**を追記する（表示設定でダークまたはセピアテーマ、フォント・文字サイズを変更しておくと一致確認しやすい）。
-   - Chrome DevTools → Performance タブで **CPU: 4x slowdown** を有効化（または Android 実機 PWA で `chrome://discards` から破棄）し、`<base>/documents/<id>`（PWA スタンドアロンでは `/`）をリロードする。
+1. **CPU 4x 下での編集・分割・プレビュー単体 3 モードの本画面 1 回描画確認**:
+   - ログイン後に見出し・箇条書き等を含む Markdown 文書を開き、未保存の数行を追記した状態で Chrome DevTools → Performance タブの **CPU: 4x slowdown** を有効化（または Android 実機 PWA で `chrome://discards` から破棄）し、`<base>/documents/<id>`（PWA スタンドアロンでは `/`）をリロードする。
    - 確認項目:
-     - リロード直後の約 0.2 秒時点で、保存前の旧本文ではなく**未保存ドラフトの最新タイトル・本文**と直前のスクロール位置、選択中テーマ／フォント／余白、およびヘッダの控えめな `起動中…` ピルが即座に表示されること。
-     - Wasm 起動完了・CodeMirror 6 マウント時に「認証状態を確認しています...」や白画面の 1 フレームちらつきを挟まず、そのまま編集可能な本エディタへ無縫合に切り替わること。
-     - **設定 → アプリ情報 → パフォーマンス・メモリ診断** を展開し、`即時閲覧シェル表示`（例: `150〜250 ms` 前後）が `初回編集可能到達` より大幅に早い時刻として記録されていること。
-2. **M33 セキュリティ境界（`401` 失効・期限切れ・別ユーザー時の即時消去／非表示）**:
-   - 別ブラウザまたは管理 CLI / セッション管理から当該セッションを失効させた状態（ローカル IndexedDB にはまだキャッシュが残っている状態）で、CPU 4x または Network スロットリング下で `<base>/documents/<id>` をリロードする。
-   - 確認項目: 並列 `GET /api/me` が `401` を返した瞬間に `#tt-instant-shell` が即座に消去され（Wasm 完了前であっても残留せず）、ログイン画面へ遷移してローカル文書キャッシュがスクラブされること。
-   - DevTools → Application → IndexedDB → `tamatsuzura` → `auth_profile` の `sessionExpiresAt` を過去日時に書き換えてリロードした場合、1 フレームたりとも `#tt-instant-shell` が描画されないことを確認する。
+     - 編集モード（`ModeEdit`）：起動画面（PWA 復元時は穏やかなスケルトン＋280 ms 遅延進捗）から、仮の生テキスト枠（`#tt-instant-shell`）や「ログイン状態を確認しています...」カード、白画面フラッシュを挟まず、未保存ドラフト反映済みの本エディタ（CodeMirror 6）へ 1 回で遷移すること。
+     - 分割モード（`ModeSplit`）およびプレビュー単体モード（`ModePreview`）：それぞれタブ切替後に同様にリロードし、仮の Markdown 生テキスト表示を挟まずに分割画面またはレンダリング済み Markdown プレビュー HTML が 1 回で描画されること。
+     - **設定 → アプリ情報 → パフォーマンス・メモリ診断** を展開し、旧 `即時閲覧シェル表示` 項目が存在せず、`並列 IDB 先読`・`アプリ開始 (hs_start)`・`初回編集可能到達` が正常に表示されること。
+2. **M33 セキュリティ境界（401 失効・期限切れ・別ユーザー時の即時破棄）**:
+   - セッション失効状態（または DevTools → Application → IndexedDB → `tamatsuzura` → `auth_profile` の `sessionExpiresAt` を過去日時に書き換えた状態）で `<base>/documents/<id>` をリロードする。
+   - 確認項目: 仮のキャッシュ本文が一瞬たりとも表示されず、`#tt-boot-handoff` が終端画面（ログイン画面または再認証後の本画面）到達時に確実に除去されて残留しないこと。
 
-**再実施が必要になる変更**: `src/client/web/bridge/{instant-shell,boot-idb-prefetch,boot-prefetch,offline-store,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base}.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n/Settings,View/Settings}.hs` の変更時。
+**再実施が必要になる変更**: `src/client/web/bridge/{boot-idb-prefetch,boot-prefetch,pwa-restore,offline-store,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base,components/header}.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n/Settings,View,View/Settings}.hs` の変更時。
 
 ---
 
@@ -3375,13 +3373,13 @@
 
 ### MT-120: PWA App Shortcuts（`./?action=new` / `./?action=list`・初回起動＆`launchQueue` 対応・即時 `replaceState` 掃除・未保存変更保護）（M86 Phase 3: `P-PWA-04`）
 
-**目的**: （1）`manifest.webmanifest` の `shortcuts`（「新規文書を作成」`./?action=new`・「文書一覧を開く」`./?action=list`、`./icons/icon-192.png`）により、Android ホーム画面アイコンの長押しメニューからルート配置・サブディレクトリ配置（`/editor/` 等）・オフライン状態のすべてで直接新規作成／文書一覧を起動できること、（2）ショートカット起動時は M86 Phase 1 の直前文書即時閲覧シェル（`#tt-instant-shell`）および M73 の `pwaLastOpenedDoc` / 最新ドラフト自動オープンが抑止され、かつブラウザ URL から `?action=...` クエリが即座に `history.replaceState` で除去されてリロード・戻る操作での二重実行が発生しないこと（コールド起動時の `window.location` と `window.launchQueue` の重複発火も単回実行へ排除されること）、（3）生存中 PWA（`launch_handler: focus-existing`）への `launchQueue` 配信時に現在文書へ未保存変更がある場合は既存の `PendingNavigation` 確認ダイアログで保護されることを確認する。
+**目的**: （1）`manifest.webmanifest` の `shortcuts`（「新規文書を作成」`./?action=new`・「文書一覧を開く」`./?action=list`、`./icons/icon-192.png`）により、Android ホーム画面アイコンの長押しメニューからルート配置・サブディレクトリ配置（`/editor/` 等）・オフライン状態のすべてで直接新規作成／文書一覧を起動できること、（2）ショートカット起動時はレジューム起動画面および M73 の `pwaLastOpenedDoc` / 最新ドラフト自動オープンが抑止され、かつブラウザ URL から `?action=...` クエリが即座に `history.replaceState` で除去されてリロード・戻る操作での二重実行が発生しないこと（コールド起動時の `window.location` と `window.launchQueue` の重複発火も単回実行へ排除されること）、（3）生存中 PWA（`launch_handler: focus-existing`）への `launchQueue` 配信時に現在文書へ未保存変更がある場合は既存の `PendingNavigation` 確認ダイアログで保護されることを確認する。
 
 **手順**:
 1. **ホーム画面アイコン長押しからのコールド起動（プロセス破棄後／タスク終了後）**:
    - Android 実機 Chrome でホーム画面にインストール済みの TamaTsuzura PWA（既存 WebAPK の場合は `manifest.webmanifest` 更新後の再ミントまたは再インストール済み状態）で文書 A を開いたあと、PWA をタスク終了（または `chrome://discards` で破棄）する。
    - ホーム画面の TamaTsuzura アイコンを**長押し**し、ショートカットメニューに **新規作成**（`新規文書を作成`）と **文書一覧**（`文書一覧を開く`）の 2 項目がアイコン付きで表示されることを確認する。
-   - **文書一覧** をタップして起動し、文書 A の即時閲覧シェル（`#tt-instant-shell`）や自動復元が発火せず直接文書一覧画面が開き、URL に `?action=list` が残っていないことを確認する。
+   - **文書一覧** をタップして起動し、文書 A のレジューム起動や自動復元が発火せず直接文書一覧画面が開き、URL に `?action=list` が残っていないことを確認する。
    - 再度文書 A を開いてタスク終了したあと、今度はアイコン長押しから **新規作成** をタップして起動する。
    - 確認項目:
      - 文書 A ではなく**新しい空の文書が 1 件だけ**作成されて編集画面が開き、URL が `<base>/documents/<newDocId>`（`?action=new` なし）になっていること。
@@ -3391,7 +3389,7 @@
    - 確認項目: フルリロードせず既存の未保存変更確認ダイアログが表示され、「キャンセル」で編集中文書と未保存テキストがそのまま維持され、「変更を破棄」（または「保存して移動」）で新規文書作成（または文書一覧遷移）が実行されること。
    - 端末を機内モード（オフライン）にした状態でアイコン長押しから **新規作成** をタップし、Service Worker 経由でオフライン起動して `local-*` のローカル新規文書が作成・編集でき、オンライン復帰時にサーバへ自動同期されることを確認する。
 
-**再実施が必要になる変更**: `src/client/web/manifest.webmanifest`、`src/client/web/bridge/{pwa-navigation,instant-shell,boot-idb-prefetch,boot-prefetch,offline-store}.js`、`src/client/web/{index,browser-bridge}.js`、`src/client/src-core/TamaTsuzura/Client/{Ffi,Routing,State/SubStates}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Documents,Nav,Swr,Core/AuthGuard}.hs` の変更時。
+**再実施が必要になる変更**: `src/client/web/manifest.webmanifest`、`src/client/web/bridge/{pwa-navigation,pwa-restore,boot-idb-prefetch,boot-prefetch,offline-store}.js`、`src/client/web/{index,browser-bridge}.js`、`src/client/src-core/TamaTsuzura/Client/{Ffi,Routing,State/SubStates}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Documents,Nav,Swr,Core/AuthGuard}.hs` の変更時。
 
 ---
 
