@@ -62,6 +62,11 @@ export const scrollCursorMethods = {
       storage.capturePendingEditorBody();
     }
     this.flushPendingBodySync();
+    // Flush bounded CodeMirror 6 Undo/Redo history snapshot at priority 10 — strictly BEFORE
+    // priority 80 `handleBackgroundMemoryRelease()` clears `this.preservedMountState` (M86 P-STATE-02).
+    if (typeof this.flushHistorySnapshot === "function") {
+      this.flushHistorySnapshot({ closingOrHidden: true, keepStaged: false });
+    }
     // On beforeunload, let TamaTsuzuraOfflineStoreBridge.handleBeforeUnload persist the live cursor
     // synchronously without invoking Wasm re-entrantly; on pagehide, defer to the offline bridge's
     // ordered flushPendingCursorPositions -> emitLiveEditorCursorBeforeHide -> emitTabHidden sequence
@@ -97,6 +102,11 @@ export const scrollCursorMethods = {
         storage.capturePendingEditorBody();
       }
       this.flushPendingBodySync();
+      // Flush bounded CodeMirror 6 Undo/Redo history snapshot at priority 10 — strictly BEFORE
+      // priority 80 `handleBackgroundMemoryRelease()` clears `this.preservedMountState` (M86 P-STATE-02).
+      if (typeof this.flushHistorySnapshot === "function") {
+        this.flushHistorySnapshot({ closingOrHidden: true, keepStaged: false });
+      }
       const hasOfflineCursorFlush = Boolean(
         offline && typeof offline.emitLiveEditorCursorBeforeHide === "function"
       );

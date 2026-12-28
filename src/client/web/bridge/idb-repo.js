@@ -1,4 +1,4 @@
-// IndexedDB repository operations (v9 schema) returning unified FFI JSON envelopes:
+// IndexedDB repository operations (v10 schema) returning unified FFI JSON envelopes:
 //   { ok: true, data } / { ok: false, code, message }
 
 import { encodeDocumentLocalBootstrapEnvelope } from "./boot-idb-prefetch.js";
@@ -9,6 +9,7 @@ import {
   CACHED_DOC_BODIES_STORE,
   CACHED_TEMPLATES_STORE,
   CURSOR_POSITIONS_STORE,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   MAX_CACHED_DOCS_BYTES,
@@ -39,6 +40,7 @@ import {
   splitCachedDocumentRecord,
   toCachedDocSummary,
 } from "./db.js";
+import { getBridge } from "./namespace.js";
 
 function runStoreWriteTxSyncFirst(storeName, errorLabel, txBuilder) {
   const startOnDb = (db) => {
@@ -163,18 +165,39 @@ async function putCachedDocument(jsonStr, rawBody) {
   if (!metaRecord || !bodyRecord) {
     return ffiError("invalid_record", "Missing document payload for cached_docs");
   }
+  const isTrashedRecord = Boolean(
+    metaRecord.summary &&
+      (isNonEmptyString(metaRecord.summary.deleted_at) ||
+        isNonEmptyString(metaRecord.summary.deletedAt))
+  );
+  if (isTrashedRecord) {
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge) {
+      if (typeof undoBridge.suppressAndDiscardForTrashed === "function") {
+        undoBridge.suppressAndDiscardForTrashed(metaRecord.ownerId, metaRecord.docId);
+      } else if (typeof undoBridge.discardStaged === "function") {
+        undoBridge.discardStaged(metaRecord.ownerId, metaRecord.docId);
+      }
+    }
+  }
   try {
     const db = await openTamatsuzuraDb();
+    const hasUndoStore = Boolean(
+      isTrashedRecord && db.objectStoreNames && db.objectStoreNames.contains(DOC_UNDO_HISTORY_STORE)
+    );
+    const txStores = hasUndoStore
+      ? [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, PENDING_SAVES_STORE, DOC_UNDO_HISTORY_STORE]
+      : [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, PENDING_SAVES_STORE];
     await new Promise((resolve, reject) => {
-      const tx = db.transaction(
-        [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, PENDING_SAVES_STORE],
-        "readwrite"
-      );
+      const tx = db.transaction(txStores, "readwrite");
       const metaStore = tx.objectStore(CACHED_DOCS_STORE);
       const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
       const pendingStore = tx.objectStore(PENDING_SAVES_STORE);
       metaStore.put(metaRecord);
       bodyStore.put(bodyRecord);
+      if (hasUndoStore) {
+        tx.objectStore(DOC_UNDO_HISTORY_STORE).delete([metaRecord.ownerId, metaRecord.docId]);
+      }
 
       const pendingKeysReq = pendingStore.getAllKeys();
       pendingKeysReq.onsuccess = () => {
@@ -362,13 +385,39 @@ async function listCachedDocumentSummaries(ownerId) {
 }
 
 async function readCachedDocumentRecord(ownerId, docId) {
+  const undoBridgeAtStart = getBridge("undoHistory");
+  const readGuard =
+    undoBridgeAtStart && typeof undoBridgeAtStart.captureReadGuard === "function"
+      ? undoBridgeAtStart.captureReadGuard(ownerId, docId)
+      : null;
   const db = await openTamatsuzuraDb();
+  const hasUndoStore = Boolean(
+    db.objectStoreNames && db.objectStoreNames.contains(DOC_UNDO_HISTORY_STORE)
+  );
+  const txStores = hasUndoStore
+    ? [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, DOC_UNDO_HISTORY_STORE]
+    : [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE];
   return new Promise((resolve, reject) => {
-    const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+    const tx = db.transaction(txStores, "readwrite");
     const metaStore = tx.objectStore(CACHED_DOCS_STORE);
     const bodyStore = tx.objectStore(CACHED_DOC_BODIES_STORE);
     const metaReq = metaStore.get([ownerId, docId]);
     let found = null;
+    let foundUndoHistory = null;
+    if (hasUndoStore) {
+      const undoReq = tx.objectStore(DOC_UNDO_HISTORY_STORE).get([ownerId, docId]);
+      undoReq.onsuccess = () => {
+        const val = undoReq.result || null;
+        if (val && val.ownerId === ownerId && val.docId === docId) {
+          foundUndoHistory = val;
+        }
+      };
+      undoReq.onerror = (ev) => {
+        if (ev && typeof ev.preventDefault === "function") {
+          ev.preventDefault();
+        }
+      };
+    }
     const touchMetaOnly = (meta) => {
       try {
         const touchReq = metaStore.put({ ...meta, lastAccessedAt: new Date().toISOString() });
@@ -405,7 +454,23 @@ async function readCachedDocumentRecord(ownerId, docId) {
         reject(bodyReq.error || new Error("IndexedDB read failed (cached_doc_bodies)"));
     };
     metaReq.onerror = () => reject(metaReq.error || new Error("IndexedDB read failed (cached_docs)"));
-    tx.oncomplete = () => resolve(found);
+    tx.oncomplete = () => {
+      const undoBridge = getBridge("undoHistory");
+      const guardValid =
+        undoBridge &&
+        undoBridge === undoBridgeAtStart &&
+        typeof undoBridge.setActiveOwner === "function" &&
+        (typeof undoBridge.isReadGuardValid === "function"
+          ? undoBridge.isReadGuardValid(readGuard)
+          : !undoBridge.activeOwnerId || undoBridge.activeOwnerId === ownerId);
+      if (guardValid) {
+        undoBridge.setActiveOwner(ownerId);
+        if (foundUndoHistory && typeof undoBridge.stageRecord === "function") {
+          undoBridge.stageRecord(foundUndoHistory);
+        }
+      }
+      resolve(found);
+    };
     tx.onerror = () => reject(tx.error || new Error("IndexedDB read failed (cached_docs)"));
     tx.onabort = () => reject(tx.error || new Error("IndexedDB read aborted (cached_docs)"));
   });
@@ -454,9 +519,15 @@ async function clearUserCachedDocs(ownerId) {
   try {
     const db = await openTamatsuzuraDb();
     const range = ownerDocKeyRange(ownerId);
+    const targetStores = [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE, DOC_UNDO_HISTORY_STORE].filter(
+      (name) => !db.objectStoreNames || db.objectStoreNames.contains(name)
+    );
+    if (targetStores.length === 0) {
+      return ffiOk();
+    }
     await new Promise((resolve, reject) => {
-      const tx = db.transaction([CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
-      for (const storeName of [CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE]) {
+      const tx = db.transaction(targetStores, "readwrite");
+      for (const storeName of targetStores) {
         const store = tx.objectStore(storeName);
         const req = range !== undefined ? store.openCursor(range) : store.openCursor();
         req.onsuccess = () => {
@@ -601,6 +672,7 @@ async function clearUserStoresInDb(ownerId) {
     SYNC_CONFLICTS_STORE,
     CURSOR_POSITIONS_STORE,
     DOC_VIEW_MODES_STORE,
+    DOC_UNDO_HISTORY_STORE,
   ];
   const ownerKeyedStores = [
     USER_EXT_PREFS_STORE,
@@ -857,6 +929,10 @@ async function listCursorPositions(ownerId) {
   if (!isNonEmptyString(ownerId)) {
     return ffiOk([]);
   }
+  const undoBridge = getBridge("undoHistory");
+  if (undoBridge && typeof undoBridge.warmOwnerRecentHistories === "function") {
+    undoBridge.warmOwnerRecentHistories(ownerId);
+  }
   try {
     const db = await openTamatsuzuraDb();
     const range = ownerDocKeyRange(ownerId);
@@ -939,9 +1015,14 @@ async function readDocumentLocalBootstrapData(ownerId, docId) {
   if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
     return emptyData;
   }
+  const undoBridgeAtStart = getBridge("undoHistory");
+  const readGuard =
+    undoBridgeAtStart && typeof undoBridgeAtStart.captureReadGuard === "function"
+      ? undoBridgeAtStart.captureReadGuard(ownerId, docId)
+      : null;
   const db = await openTamatsuzuraDb();
   // Defer cached_templates and user_local_state (recentDocIds) off the boot critical path
-  // so only the 8 stores required to render and edit the target document are opened (M83 P-BOOT-03).
+  // so only the 9 stores required to render and edit the target document are opened (M83 / M86).
   const wantedStores = [
     CACHED_DOCS_STORE,
     CACHED_DOC_BODIES_STORE,
@@ -950,6 +1031,7 @@ async function readDocumentLocalBootstrapData(ownerId, docId) {
     SYNC_CONFLICTS_STORE,
     CURSOR_POSITIONS_STORE,
     DOC_VIEW_MODES_STORE,
+    DOC_UNDO_HISTORY_STORE,
     USER_EXT_PREFS_STORE,
   ];
   const availableStores = wantedStores.filter(
@@ -969,6 +1051,7 @@ async function readDocumentLocalBootstrapData(ownerId, docId) {
     let syncConflict = null;
     let cursorPosition = null;
     let docViewMode = null;
+    let undoHistoryRecord = null;
     let userExtPrefs = null;
 
     const issueGet = (storeName, key, onVal) => {
@@ -1020,6 +1103,11 @@ async function readDocumentLocalBootstrapData(ownerId, docId) {
         docViewMode = norm;
       }
     });
+    issueGet(DOC_UNDO_HISTORY_STORE, compositeKey, (val) => {
+      if (val && val.ownerId === ownerId && val.docId === docId) {
+        undoHistoryRecord = val;
+      }
+    });
     issueGet(USER_EXT_PREFS_STORE, ownerId, (val) => {
       if (val && val.ownerId === ownerId) {
         userExtPrefs = val;
@@ -1033,6 +1121,20 @@ async function readDocumentLocalBootstrapData(ownerId, docId) {
           cachedDocument = rawMeta;
         } else {
           cachedDocument = reconstructCachedDocument(rawMeta, rawBody);
+        }
+      }
+      const undoBridge = getBridge("undoHistory");
+      const guardValid =
+        undoBridge &&
+        undoBridge === undoBridgeAtStart &&
+        typeof undoBridge.setActiveOwner === "function" &&
+        (typeof undoBridge.isReadGuardValid === "function"
+          ? undoBridge.isReadGuardValid(readGuard)
+          : !undoBridge.activeOwnerId || undoBridge.activeOwnerId === ownerId);
+      if (guardValid) {
+        undoBridge.setActiveOwner(ownerId);
+        if (undoHistoryRecord && typeof undoBridge.stageRecord === "function") {
+          undoBridge.stageRecord(undoHistoryRecord);
         }
       }
       resolve({

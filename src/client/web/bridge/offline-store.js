@@ -399,6 +399,10 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     this.cancelAllPendingCursorsForOwner(ownerId);
     this.bumpOwnerViewModeClearGen(ownerId);
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.cancelAndClearOwner === "function") {
+      undoBridge.cancelAndClearOwner(ownerId);
+    }
     clearSessionUiStateForOwner(ownerId);
     if (this.activeSessionOwnerId === ownerId) {
       this.activeSessionOwnerId = null;
@@ -586,6 +590,10 @@ class TamaTsuzuraOfflineStoreBridge {
 
   deleteSessionDocUiState(appBase, ownerId, docId) {
     deleteSessionDocUiState(appBase, ownerId, docId);
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.deleteHistory === "function") {
+      undoBridge.deleteHistory(ownerId, docId);
+    }
   }
 
   promoteSessionDocUiState(appBase, ownerId, oldDocId, newDocId) {
@@ -743,6 +751,14 @@ class TamaTsuzuraOfflineStoreBridge {
     }
     if (isNonEmptyString(ownerId)) {
       clearSessionUiStateForOwner(ownerId);
+      const undoBridge = getBridge("undoHistory");
+      if (undoBridge) {
+        if (typeof undoBridge.clearCachedHistoriesForOwner === "function") {
+          undoBridge.clearCachedHistoriesForOwner(ownerId);
+        } else if (typeof undoBridge.cancelAndClearOwner === "function") {
+          undoBridge.cancelAndClearOwner(ownerId);
+        }
+      }
     }
     return clearUserCachedDocs(ownerId);
   }
@@ -791,6 +807,10 @@ class TamaTsuzuraOfflineStoreBridge {
     if (instantShell && typeof instantShell.onOwnerUpdated === "function") {
       instantShell.onOwnerUpdated(parsedOwnerId);
     }
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.onOwnerUpdated === "function") {
+      undoBridge.onOwnerUpdated(parsedOwnerId);
+    }
     const bp = getBridge("bootIdbPrefetch");
     if (bp && typeof bp.invalidateAuthForOwner === "function") {
       if (parsedOwnerId) {
@@ -809,6 +829,10 @@ class TamaTsuzuraOfflineStoreBridge {
     const instantShell = getBridge("instantShell");
     if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
       instantShell.invalidateForAuthFailure("auth-deleted");
+    }
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.clearAllInMemory === "function") {
+      undoBridge.clearAllInMemory();
     }
     this.activeSessionOwnerId = null;
     clearAllSessionUiStates();
@@ -860,6 +884,10 @@ class TamaTsuzuraOfflineStoreBridge {
   setActiveCursorContext(ownerId, docId) {
     if (isNonEmptyString(ownerId)) {
       this.activeSessionOwnerId = ownerId;
+      const undoBridge = getBridge("undoHistory");
+      if (undoBridge && typeof undoBridge.setActiveOwner === "function") {
+        undoBridge.setActiveOwner(ownerId);
+      }
     }
     if (isNonEmptyString(ownerId) && isNonEmptyString(docId)) {
       this.activeCursorContext = { ownerId, docId };
@@ -1161,6 +1189,10 @@ class TamaTsuzuraOfflineStoreBridge {
       return ffiOk();
     }
     deleteSessionDocUiForOwner(ownerId, docId);
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.deleteHistory === "function") {
+      undoBridge.deleteHistory(ownerId, docId);
+    }
     this.cancelPendingCursor(ownerId, docId);
     if (
       this.activeCursorContext &&
@@ -1192,6 +1224,10 @@ class TamaTsuzuraOfflineStoreBridge {
       return ffiOk();
     }
     promoteSessionDocUiForOwner(ownerId, oldDocId, newDocId);
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.renameHistory === "function") {
+      undoBridge.renameHistory(ownerId, oldDocId, newDocId);
+    }
     const oldKey = compositeDocKey(ownerId, oldDocId);
     const newKey = compositeDocKey(ownerId, newDocId);
     const pendingOld = this.pendingCursorRecords.get(oldKey) || null;
@@ -1337,6 +1373,10 @@ class TamaTsuzuraOfflineStoreBridge {
     discardBootIdbPrefetch();
     if (!isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
       return ffiOk();
+    }
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.deleteHistory === "function") {
+      undoBridge.deleteHistory(ownerId, docId);
     }
     try {
       await this.runViewModeWriteTx("delete", (_tx, store) => {

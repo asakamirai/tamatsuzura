@@ -45,12 +45,17 @@ import {
   DB_NAME,
   DB_VERSION,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   MAX_DOC_VIEW_MODES_COUNT,
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_HISTORY_DOCS,
+  MAX_UNDO_HISTORY_STEPS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
+  UNDO_HISTORY_IDLE_DEBOUNCE_MS,
   USER_EXT_PREFS_STORE,
   clampOptionalCursorLineFloat,
   clampOptionalNonNegativeCursorInt,
@@ -238,6 +243,13 @@ import {
   computeTreeKeyboardAction,
 } from "./bridge/toast-escape.js";
 import { TamaTsuzuraUiBridge } from "./bridge/ui-bridge.js";
+import {
+  TamaTsuzuraUndoHistoryBridge,
+  boundSerializedHistory,
+  computeUndoBodyHash,
+  normalizeUndoBodyText,
+  normalizeUndoHistoryRecord,
+} from "./bridge/undo-history.js";
 
 ensureTamatsuzuraNamespace();
 applyDisplaySettingsToDom(readDisplaySettingsSectionsFromStorage());
@@ -254,6 +266,7 @@ setBridge(
 setBridge("toast", new TamaTsuzuraToastBridge());
 setBridge("diagnostics", new TamaTsuzuraDiagnosticsBridge());
 setBridge("instantShell", createInstantResumeShellController());
+setBridge("undoHistory", new TamaTsuzuraUndoHistoryBridge());
 setBridge("keepalive", {
   fetchWithFallback: (url, init, options) => fetchWithKeepaliveFallback(url, init, options),
   getInflightBytes: () => getInflightKeepaliveBytes(),
@@ -264,8 +277,19 @@ setBridge("pwa", {
   isStandalone: () => isPwaStandaloneMode(),
   saveLastOpenedDoc: (appBase, ownerId, docId) => savePwaLastOpenedDoc(appBase, ownerId, docId),
   readLastOpenedDoc: (appBase, ownerId) => readPwaLastOpenedDoc(appBase, ownerId) || "",
-  clearLastOpenedDoc: (appBase, ownerId, docId) =>
-    clearPwaLastOpenedDoc(appBase, ownerId || null, docId || null),
+  clearLastOpenedDoc: (appBase, ownerId, docId) => {
+    const hasOwner = typeof ownerId === "string" && ownerId.length > 0;
+    const hasDoc = typeof docId === "string" && docId.length > 0;
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge) {
+      if (hasOwner && hasDoc && typeof undoBridge.deleteHistory === "function") {
+        undoBridge.deleteHistory(ownerId, docId);
+      } else if (!hasOwner && !hasDoc && typeof undoBridge.clearAllInMemory === "function") {
+        undoBridge.clearAllInMemory();
+      }
+    }
+    return clearPwaLastOpenedDoc(appBase, ownerId || null, docId || null);
+  },
   promoteLastOpenedDoc: (appBase, ownerId, oldDocId, newDocId) =>
     promotePwaLastOpenedDoc(appBase, ownerId, oldDocId, newDocId),
 });
@@ -323,6 +347,7 @@ export {
   DEFAULT_SPLIT_RATIO_PERCENT,
   DEVICE_LAYOUT_PREFS_STORAGE_KEY,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
@@ -336,6 +361,9 @@ export {
   MAX_SESSION_DOC_UI_ENTRIES,
   MAX_SESSION_SEARCH_TEXT_LEN,
   MAX_SPLIT_RATIO_PERCENT,
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_HISTORY_DOCS,
+  MAX_UNDO_HISTORY_STEPS,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
@@ -353,10 +381,13 @@ export {
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   TamaTsuzuraUiBridge,
+  TamaTsuzuraUndoHistoryBridge,
+  UNDO_HISTORY_IDLE_DEBOUNCE_MS,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
   ZIP_MAX_ARCHIVE_BYTES,
   applyDisplaySettingsToDom,
+  boundSerializedHistory,
   checkServiceWorkerUpdateObject,
   clampOptionalCursorLineFloat,
   clampOptionalNonNegativeCursorInt,
@@ -380,6 +411,7 @@ export {
   computeRovingTabIndex,
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
+  computeUndoBodyHash,
   computeVerticalPreviewSourceLine,
   computeVerticalWheelScrollDelta,
   computeViewportKeyboardMetrics,
@@ -439,6 +471,8 @@ export {
   normalizeSessionListUiState,
   normalizeSessionSearchPanel,
   normalizeSyncedDisplayPrefs,
+  normalizeUndoBodyText,
+  normalizeUndoHistoryRecord,
   openTamatsuzuraDb,
   ownerDocKeyRange,
   parseSameOriginAppBase,

@@ -25,6 +25,7 @@ const ALL_USER_STORES = [
   'sync_conflicts',
   'doc_cursor_positions',
   'doc_view_modes',
+  'doc_undo_histories',
   'user_ext_prefs',
   'cached_templates',
   'user_local_state',
@@ -206,8 +207,8 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await api.login(auth.creds.username, auth.creds.password);
 
       const migrated = await dumpIndexedDbSnapshot(page);
-      expect(migrated.version).toBe(9);
-      for (const store of ['drafts', 'cached_docs', 'cached_doc_bodies', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes']) {
+      expect(migrated.version).toBe(10);
+      for (const store of ['drafts', 'cached_docs', 'cached_doc_bodies', 'pending_saves', 'sync_conflicts', 'doc_cursor_positions', 'doc_view_modes', 'doc_undo_histories']) {
         expect(migrated.keyPaths[store]).toEqual(['ownerId', 'docId']);
       }
       expect(migrated.records.drafts.some((r) => r.ownerId === 'legacy-u1' && r.docId === 'legacy-doc-1')).toBe(true);
@@ -233,7 +234,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
       await page.evaluate(
         () =>
           new Promise((resolve, reject) => {
-            const req = indexedDB.open('tamatsuzura', 9);
+            const req = indexedDB.open('tamatsuzura', 10);
             req.onerror = () => reject(req.error);
             req.onsuccess = () => {
               const db = req.result;
@@ -464,7 +465,7 @@ test.describe('MT-47 / MT-48: Client, PWA & IndexedDB Security Hardening (M33)',
         await page.evaluate(
           () =>
             new Promise((resolve, reject) => {
-              const req = indexedDB.open('tamatsuzura', 9);
+              const req = indexedDB.open('tamatsuzura', 10);
               req.onerror = () => reject(req.error);
               req.onsuccess = () => {
                 const db = req.result;

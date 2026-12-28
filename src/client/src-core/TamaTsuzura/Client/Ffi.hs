@@ -297,7 +297,7 @@ foreign import javascript safe
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns) { if (ns.instantShell && typeof ns.instantShell.invalidateForAuthFailure === 'function') { ns.instantShell.invalidateForAuthFailure('ffi-discard'); } if (ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } if (ns.bootIdbPrefetch && typeof ns.bootIdbPrefetch.discardAll === 'function') { ns.bootIdbPrefetch.discardAll(); ns.bootIdbPrefetch = null; } } } catch (_err) {} })()"
+    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns) { if (ns.instantShell && typeof ns.instantShell.invalidateForAuthFailure === 'function') { ns.instantShell.invalidateForAuthFailure('ffi-discard'); } if (ns.undoHistory && typeof ns.undoHistory.clearStagedOnly === 'function') { ns.undoHistory.clearStagedOnly(); } if (ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } if (ns.bootIdbPrefetch && typeof ns.bootIdbPrefetch.discardAll === 'function') { ns.bootIdbPrefetch.discardAll(); ns.bootIdbPrefetch = null; } } } catch (_err) {} })()"
     jsDiscardBootPrefetch :: IO ()
 
 foreign import javascript unsafe

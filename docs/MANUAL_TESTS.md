@@ -1401,23 +1401,23 @@
 
 ---
 
-### MT-47: IndexedDB 複合主キー移行・ログアウト／401 消去・オフライン認証期限とローカルログアウト（M33 Phase 1）
+### MT-47: IndexedDB 複合主キー移行・ログアウト／401 消去・オフライン認証期限とローカルログアウト（M33 Phase 1 / M86 更新）
 
-**目的**: IndexedDB `DB_VERSION = 9` の複合主キー (`["ownerId", "docId"]`) および独立ストア（`cached_templates`・`user_local_state`）への無損失移行（v5/v6/v7/v8→v9、`cached_docs` と `cached_doc_bodies` の分離含む）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
+**目的**: IndexedDB `DB_VERSION = 10` の複合主キー (`["ownerId", "docId"]`) および独立ストア（`cached_templates`・`user_local_state`・`doc_undo_histories`）への無損失移行（v5/v6/v7/v8/v9→v10、`cached_docs` と `cached_doc_bodies` の分離含む）、明示的ログアウト・全セッション失効・オフラインローカルログアウト後の全ストア完全消去（保留デバウンスタイマーの書き戻しなし）、401 失効時のキャッシュ消去、およびオフライン認証キャッシュ期限切れ時の自動復元拒否をブラウザ実機で確認する。
 
 **前提条件**:
 - Wasm クライアントとサーバが起動しており、DevTools の Application > IndexedDB を確認できること。
 
 **手順と確認項目**:
-1. **IndexedDB `DB_VERSION = 9` 複合主キー・独立ストア構造確認**:
+1. **IndexedDB `DB_VERSION = 10` 複合主キー・独立ストア構造確認**:
    - ログインして文書を閲覧・編集後、DevTools の Application > IndexedDB > `tamatsuzura` を開く。
-   - 確認項目: DB バージョンが `9` であり、`drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes` の主キーがいずれも `["ownerId", "docId"]`、かつ `user_ext_prefs`・`cached_templates`・`user_local_state` が `ownerId` 主キーで分離されていること。
+   - 確認項目: DB バージョンが `10` であり、`drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`doc_undo_histories` の主キーがいずれも `["ownerId", "docId"]`、かつ `user_ext_prefs`・`cached_templates`・`user_local_state` が `ownerId` 主キーで分離されていること。
 2. **明示的ログアウト／全端末ログアウト後の平文データ全量消去と再書き戻しなし**:
    - 文書を開いて本文編集・プレビュー切替およびカーソル移動を行い、デバウンス中または保存完了直後に「ログアウト」（またはアカウント設定の「全端末からログアウト」→「本当に全端末からログアウトする」）を実行し、1 秒以上待機する。
-   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`user_ext_prefs`・`cached_templates`・`user_local_state`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
+   - 確認項目: IndexedDB の `drafts`・`cached_docs`・`cached_doc_bodies`・`pending_saves`・`sync_conflicts`・`doc_cursor_positions`・`doc_view_modes`・`doc_undo_histories`・`user_ext_prefs`・`cached_templates`・`user_local_state`・`auth_profile` に該当ユーザーのレコードが 1 件も残っていないこと。
 3. **HTTP 401 セッション失効時のキャッシュ消去と未保存ドラフト保護**:
    - 文書を開いて未保存の本文変更がある状態で、別タブまたは管理 CLI 等から当該セッションを失効させ（またはセッション Cookie を削除し）、再読込・タグ取得など認証 API を発火させて HTTP 401 を受信させる。
-   - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs`・`cached_doc_bodies` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
+   - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs`・`cached_doc_bodies`・`doc_undo_histories` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
 4. **オフライン認証期限切れ拒否とオフラインローカルログアウト**:
    - DevTools の IndexedDB で `auth_profile` の `sessionExpiresAt`（または `cachedAt`）を過去日時へ書き換えた状態でネットワークを Offline にしリロードする。
    - 確認項目: 自動復元されずログイン画面へ遷移し、期限切れエラーが表示され、`auth_profile` と該当ユーザーの `cached_docs`・`cached_doc_bodies` が消去されていること。
@@ -3333,7 +3333,7 @@
 
 ### MT-118: Wasm 起動前 0.2 秒即時閲覧シェル（案 A：未保存ドラフト優先・M33 境界厳守・無縫合差し替え）（M86 Phase 1: `P-BOOT-05` 案 A）
 
-**目的**: （1）Wasm バイナリのコンパイル・インスタンス化と並列に走る単一トランザクション IndexedDB プリリード完了時点（CPU 4x で約 150〜250 ms）で、有効期限内 `CachedAuthProfile` と所有者一致文書が存在する場合に、Wasm 完了を待たず実エディタと同一の配色テーマ・フォント・行間・余白・直前スクロール位置および控えめな起動中インジケータ（`起動中…` / `Starting…`）でタイトル＋最新本文（`storedDraft` > `pendingSave` > `cached_doc_bodies`）が即座に読み取り専用 DOM 描画（`#tt-instant-shell`）されること、（2）`<html>` 側マウントにより `index.js` の `document.body.textContent = ""` および Miso `SessionBooting` 初回描画を跨いでも 1 フレームの白画面／ちらつきが発生せず、CodeMirror 6 マウント完了の同一フレームで無縫合に本エディタへ差し替わること、（3）期限切れ `CachedAuthProfile`・別ユーザー・`GET /api/me` の `401`／ユーザー不一致検知時に即時非表示・破棄（M33 セキュリティ境界厳守）され、**設定 → アプリ情報 → パフォーマンス・メモリ診断** で `即時閲覧シェル表示`（`boot.instantShellReadyMs`）を確認できることを検証する。
+**目的**: （1）Wasm バイナリのコンパイル・インスタンス化と並列に走る単一トランザクション IndexedDB プリリード完了時点（CPU 4x で約 150〜250 ms）で、有効期限内 `CachedAuthProfile` と所有者一致文書が存在する場合に、Wasm 完了を待たず実エディタと同一の配色テーマ・フォント・行間・余白・直前スクロール位置および控えめな起動中インジケータ（`起動中…` / `Starting…`）でタイトル＋最新本文（`storedDraft` > `pendingSave` > `cached_doc_bodies`）が即座に読み取り専用 DOM 描画（`#tt-instant-shell`）されること、（2）`<html>` 側マウントにより `index.js` の `document.body.textContent = ""` および Miso `SessionBooting` 初回描画を跨いでも 1 フレームの白画面／ちらつきが発生せず、CodeMirror 6 マウント完了の同一フレームで無縫合に本エディタへ差し替わること、（3）期限切れ `CachedAuthProfile`・別ユーザー・`GET /api/me` の `401`／ユーザー不一致検知時に即時非表示・破棄（M33 セキュリティ境界厳守）され、**設定 → アプリ情報 → パフォーマンス・メモリ診断** で `即時閲覧シェル表示`（`bootPhases.instantShellReadyMs`）を確認できることを検証する。
 
 **手順**:
 1. **CPU 4x 下での 0.2 秒即時閲覧シェル表示・未保存ドラフト優先・無縫合差し替え**:
@@ -3349,6 +3349,27 @@
    - DevTools → Application → IndexedDB → `tamatsuzura` → `auth_profile` の `sessionExpiresAt` を過去日時に書き換えてリロードした場合、1 フレームたりとも `#tt-instant-shell` が描画されないことを確認する。
 
 **再実施が必要になる変更**: `src/client/web/bridge/{instant-shell,boot-idb-prefetch,boot-prefetch,offline-store,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base}.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n/Settings,View/Settings}.hs` の変更時。
+
+---
+
+### MT-119: 有界 Undo / Redo 履歴のプロセス破棄耐性・本文ハッシュ検証・M33 消去（M86 Phase 2: `P-STATE-02`）
+
+**目的**: （1）Android PWA / Chrome のバックグラウンドメモリ破棄（`chrome://discards` の `Urgent Discard`）またはページ再読み込みの前後で、現在文書の CodeMirror 6 Undo / Redo 履歴（`historyField`）が直近 40 ステップ・最大 256 KiB・ユーザーあたり最大 24 文書 LRU の有界スナップショット（IndexedDB `DB_VERSION = 10` の `doc_undo_histories`、`keyPath: ["ownerId", "docId"]`）として保存・復元されること、（2）閲覧モード（`ModePreview`）切替でエディタがアンマウント中でもバックグラウンド遷移時の `preservedMountState` 解放（優先度 80）より前（優先度 10）に退避されること、（3）復帰時に LF 正規化本文長＋128-bit 本文ハッシュが完全一致した場合のみ `EditorState.fromJSON` で復元され、他端末更新による本文不一致・単一ステップ 256 KiB 超過・過去リビジョン復元（`resetHistory`）・ゴミ箱移動／完全削除・401 失効・ログアウト・別ユーザー切替時には安全に破棄・消去されることを確認する。
+
+**手順**:
+1. **プロセス破棄／リロードを跨いだ Undo・Redo 双方の復元（未保存ドラフトおよび保存直後の双方）**:
+   - 文書を開き、複数段落に分けて `段落1` → `段落2` → `段落3` と追加入力したあと、**元に戻す（Undo / `Ctrl+Z`）** を 1 回押して `段落2` までの状態（Undo と Redo の双方が有効な状態）にする。
+   - 別タブの `chrome://discards` から当該タブに `Urgent Discard` を実行（またはタブをリロード / Android PWA をタスク終了→再起動）して文書へ復帰する。
+   - 確認項目:
+     - 復帰直後からツールバーの **元に戻す（Undo）**・**やり直す（Redo）** ボタン双方が有効化されていること。
+     - **やり直す（Redo / `Ctrl+Y`）** で `段落3` が復元され、続けて **元に戻す（Undo / `Ctrl+Z`）** を複数回押すと破棄前の編集ステップ単位で `段落2` → `段落1` → 編集前へと正確に巻き戻せること。
+     - `Ctrl+S` でサーバ保存した直後に同様に破棄・再起動した場合も、保存前の編集ステップを Undo で巻き戻せること。
+2. **閲覧モード（`ModePreview`）退避と他端末更新（本文ハッシュ不一致）・削除・ログアウト時の即時破棄**:
+   - 本文を数回編集した直後に **閲覧** タブ（`ModePreview`）へ切り替え、バックグラウンド遷移→破棄（またはリロード）→復帰後に **編集** タブへ戻した際も Undo 履歴が維持されていることを確認する。
+   - 別ブラウザ（または API）から同一文書の本文を更新したうえで当該タブをリロードし、最新本文が表示された際に古い不一致 Undo 履歴が誤適用されず（Undo ボタン無効）、DevTools → Application → IndexedDB → `tamatsuzura` → `doc_undo_histories` から当該文書のレコードが即時削除されていることを確認する。
+   - 文書のゴミ箱移動／完全削除で当該文書の `doc_undo_histories` レコードが消去され、ログアウトまたは `401` 失効で該当ユーザーの全 `doc_undo_histories` レコードが即時消去されることを確認する。
+
+**再実施が必要になる変更**: `src/client/web/bridge/{constants,db,undo-history,boot-idb-prefetch,boot-prefetch,idb-repo,offline-store,draft-storage}.js`、`src/client/web/{browser-bridge,editor-entry}.js`、`src/client/web/editor/scroll-cursor.js`、`src/client/src-core/TamaTsuzura/Client/Ffi.hs` の変更時。
 
 ---
 

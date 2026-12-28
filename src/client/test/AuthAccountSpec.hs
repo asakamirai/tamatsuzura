@@ -3461,8 +3461,10 @@ spec = do
             readIORef clearedCacheRef `shouldReturn` [aliceSession.user.id]
 
             -- Offline cached User A revalidating online as User B clears active draft/cursor contexts
+            -- and emits CmdResetEditor BEFORE caching User B's auth profile (M86 cross-user staging guard)
             draftCtxLogRef  <- newIORef ([] :: [Maybe StoredDraft])
             cursorCtxLogRef <- newIORef ([] :: [Maybe (UserId, DocumentId)])
+            switchOrderRef  <- newIORef ([] :: [Text])
             let envCtx :: ClientEnv
                 envCtx = env
                     { draftStorage = env.draftStorage
@@ -3470,7 +3472,13 @@ spec = do
                         }
                     , offlineStore = env.offlineStore
                         { setActiveCursorContext = \ ctx -> modifyIORef' cursorCtxLogRef (<> [ctx])
+                        , putCachedAuthProfile   = \ cap -> modifyIORef' switchOrderRef (<> ["putAuth:" <> toText cap.user.id])
                         }
+                    , sendEditorCmd = \ cmd -> do
+                        case cmd of
+                            CmdResetEditor -> modifyIORef' switchOrderRef (<> ["resetEditor"])
+                            _              -> pure ()
+                        env.sendEditorCmd cmd
                     }
                 stOfflineAlice :: ClientState
                 stOfflineAlice = resetWorkspaceForOfflineCached aliceSession.user Nothing (initialClientState [])
@@ -3478,6 +3486,7 @@ spec = do
             workspaceModeMaybe sRevalSwitch `shouldBe` Just (ModeOnline bobSession)
             readIORef draftCtxLogRef >>= (`shouldSatisfy` elem Nothing)
             readIORef cursorCtxLogRef >>= (`shouldSatisfy` elem Nothing)
+            readIORef switchOrderRef >>= (`shouldBe` ["resetEditor", "putAuth:" <> toText bobSession.user.id])
 
 
     describe "M44 password visibility toggles" $ do

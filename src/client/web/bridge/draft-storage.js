@@ -98,6 +98,10 @@ class TamaTsuzuraDraftStorageBridge {
           }
         }
         this.activeDraftContext = record;
+        const undoBridge = getBridge("undoHistory");
+        if (undoBridge && typeof undoBridge.setActiveOwner === "function") {
+          undoBridge.setActiveOwner(record.ownerId);
+        }
       } else {
         this.activeDraftContext = null;
       }

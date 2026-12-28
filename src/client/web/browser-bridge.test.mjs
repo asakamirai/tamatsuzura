@@ -19,6 +19,7 @@ import {
   DEFAULT_SPLIT_RATIO_PERCENT,
   DEVICE_LAYOUT_PREFS_STORAGE_KEY,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   EFFECTIVE_DENSITY_MEDIA_QUERY,
@@ -31,6 +32,9 @@ import {
   MAX_KEEPALIVE_INFLIGHT_BYTES,
   MAX_SESSION_DOC_UI_ENTRIES,
   MAX_SPLIT_RATIO_PERCENT,
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_HISTORY_DOCS,
+  MAX_UNDO_HISTORY_STEPS,
   MIN_SPLIT_RATIO_PERCENT,
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
@@ -45,9 +49,11 @@ import {
   TamaTsuzuraOfflineStoreBridge,
   TamaTsuzuraToastBridge,
   TamaTsuzuraUiBridge,
+  TamaTsuzuraUndoHistoryBridge,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
   applyDisplaySettingsToDom,
+  boundSerializedHistory,
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
   classifyDocumentLinkClick,
@@ -64,6 +70,7 @@ import {
   computeRovingTabIndex,
   computeSplitRatioFromPointer,
   computeTreeKeyboardAction,
+  computeUndoBodyHash,
   computeVerticalWheelScrollDelta,
   computeViewportKeyboardMetrics,
   createBootIdbPrefetchController,
@@ -578,19 +585,20 @@ describe("M33 Phase 1: browser-bridge IndexedDB composite keys, migration, and d
     globalThis.indexedDB = prevIndexedDb;
   });
 
-  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 9 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
-    assert.equal(DB_VERSION, 9);
+  it("migrates DB_VERSION 5 single-key stores to DB_VERSION 10 [ownerId, docId] composite keys losslessly while discarding ownerless records", async () => {
+    assert.equal(DB_VERSION, 10);
     const db = seedV5Database(fakeIdb);
 
     const draftsRes = JSON.parse(await draftBridge.listDrafts());
     assert.equal(draftsRes.ok, true);
-    assert.equal(db.version, 9);
+    assert.equal(db.version, 10);
 
     for (const storeName of COMPOSITE_DOC_STORES) {
       assert.deepEqual(db._stores.get(storeName).keyPath, ["ownerId", "docId"]);
     }
     assert.deepEqual(db._stores.get(CACHED_DOC_BODIES_STORE).keyPath, ["ownerId", "docId"]);
     assert.deepEqual(db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
+    assert.deepEqual(db._stores.get(DOC_UNDO_HISTORY_STORE).keyPath, ["ownerId", "docId"]);
     assert.equal(db._stores.get(CACHED_TEMPLATES_STORE).keyPath, "ownerId");
     assert.equal(db._stores.get(USER_LOCAL_STATE_STORE).keyPath, "ownerId");
 
@@ -2852,7 +2860,7 @@ describe("M49 Phase 1: Vertical preview settings, wheel assist, and scroll-sync 
       const initialList = JSON.parse(await bridge.listDocViewModes("user-alice"));
       assert.equal(initialList.ok, true);
       assert.deepEqual(initialList.data, []);
-      assert.equal(v6Db.version, 9);
+      assert.equal(v6Db.version, 10);
       assert.deepEqual(v6Db._stores.get(DOC_VIEW_MODES_STORE).keyPath, ["ownerId", "docId"]);
       const existingCursors = JSON.parse(await bridge.listCursorPositions("user-alice"));
       assert.equal(existingCursors.ok, true);
@@ -3517,7 +3525,7 @@ describe("M64 Phase 2: IndexedDB cached_docs meta/body split and IDBKeyRange own
       try {
         const summaries = JSON.parse(await bridge.listCachedDocumentSummaries("user-alice"));
         assert.equal(summaries.ok, true);
-        assert.equal(v7Db.version, 9);
+        assert.equal(v7Db.version, 10);
         assert.equal(summaries.data.length, 1);
         assert.equal(summaries.data[0].summary.title, "Alice Title");
         assert.deepEqual(summaries.data[0].summary.tags, ["novel"]);
@@ -5274,8 +5282,8 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       try {
         const aliceTpls = JSON.parse(await bridge.loadCachedTemplates("user-alice"));
         assert.equal(aliceTpls.ok, true);
-        assert.equal(v8Db.version, 9);
-        assert.equal(cachedDocsCursorVisits, 0, "v8 -> v9 upgrade must skip v8 cached_docs cursor scan");
+        assert.equal(v8Db.version, 10);
+        assert.equal(cachedDocsCursorVisits, 0, "v8 -> v10 upgrade must skip v8 cached_docs cursor scan");
         assert.equal(aliceTpls.data.length, 1);
         assert.equal(aliceTpls.data[0].id, "tpl-a1");
 
@@ -6762,7 +6770,7 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       scrollTop: 120,
       updatedAt: "2026-12-27T01:00:00.000Z",
     });
-    assert.equal(DB_VERSION, 9);
+    assert.equal(DB_VERSION, 10);
 
     // Collapsed selectionAnchor === cursorOffset and empty foldedRanges are omitted
     const collapsed = normalizeCursorRecord({
@@ -8373,6 +8381,281 @@ describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resu
       assert.equal(hookShell.getLastDismissReason(), "auth-deleted");
     } finally {
       setBridge("instantShell", prevInstantBridge);
+    }
+  });
+
+  it("M86 Phase 2 (P-STATE-02): bounds serialized Undo/Redo history by step & 256 KiB byte caps, verifies LF-normalized body hash, stages via single-Tx boot preread, promotes local-* IDs, and scrubs on mismatch/delete/401/logout", async () => {
+    const prevIndexedDb = globalThis.indexedDB;
+    const prevUndoBridge = getBridge("undoHistory");
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+
+    const makeStep = (tag, padLen = 0) => ({
+      changes: [1, [0, `${tag}:${"x".repeat(padLen)}`]],
+      selectionBefore: { ranges: [{ anchor: 0, head: 0 }], main: 0 },
+      selectionAfter: { ranges: [{ anchor: 1, head: 1 }], main: 0 },
+    });
+
+    try {
+      // 1. LF normalization & deterministic 128-bit hash
+      assert.equal(computeUndoBodyHash("line1\r\nline2\rline3"), computeUndoBodyHash("line1\nline2\nline3"));
+      assert.notEqual(computeUndoBodyHash("line1\nline2"), computeUndoBodyHash("line1\nline2!"));
+
+      // 2. Step bounding preserves the NEWEST tail steps (adjacent to current document) on both LIFO stacks
+      const raw60 = {
+        done: Array.from({ length: 60 }, (_, i) => makeStep(`u-${i}`)),
+        undone: Array.from({ length: 50 }, (_, i) => makeStep(`r-${i}`)),
+      };
+      const stepBounded = boundSerializedHistory(raw60);
+      assert.ok(stepBounded);
+      assert.equal(stepBounded.history.done.length, MAX_UNDO_HISTORY_STEPS);
+      assert.equal(stepBounded.history.undone.length, MAX_UNDO_HISTORY_STEPS);
+      assert.deepEqual(stepBounded.history.done[0], makeStep("u-20"), "drops oldest head steps first");
+      assert.deepEqual(stepBounded.history.done[MAX_UNDO_HISTORY_STEPS - 1], makeStep("u-59"), "keeps newest tail step");
+      assert.deepEqual(stepBounded.history.undone[0], makeStep("r-10"));
+      assert.deepEqual(stepBounded.history.undone[MAX_UNDO_HISTORY_STEPS - 1], makeStep("r-49"));
+
+      // 3. Byte bounding drops oldest steps until <= MAX_UNDO_HISTORY_BYTES, and rejects single oversized (>256 KiB) step
+      const largeMulti = {
+        done: Array.from({ length: 10 }, (_, i) => makeStep(`big-${i}`, 40 * 1024)),
+        undone: [],
+      };
+      const byteBounded = boundSerializedHistory(largeMulti);
+      assert.ok(byteBounded);
+      assert.ok(byteBounded.byteLength <= MAX_UNDO_HISTORY_BYTES);
+      assert.ok(byteBounded.history.done.length >= 1 && byteBounded.history.done.length < 10);
+      assert.deepEqual(
+        byteBounded.history.done[byteBounded.history.done.length - 1],
+        makeStep("big-9", 40 * 1024),
+        "newest step adjacent to current doc is retained"
+      );
+
+      const singleOversized = {
+        done: [makeStep("huge", MAX_UNDO_HISTORY_BYTES + 1024)],
+        undone: [],
+      };
+      assert.equal(boundSerializedHistory(singleOversized), null, "single step exceeding 256 KiB is rejected cleanly");
+      assert.equal(boundSerializedHistory({ done: [], undone: [] }), null, "empty history is not persisted");
+
+      // 4. End-to-end IndexedDB persistence, 24-doc LRU eviction, single-Tx boot preread staging, hash mismatch purge, promotion, and M33 wipes
+      const undoBridge = new TamaTsuzuraUndoHistoryBridge({ maxDocsPerOwner: 3 });
+      setBridge("undoHistory", undoBridge);
+      const draftBridge = new TamaTsuzuraDraftStorageBridge();
+      const offlineBridge = new TamaTsuzuraOfflineStoreBridge({ draftStorageBridge: draftBridge });
+
+      try {
+        await offlineBridge.putAuthProfile(JSON.stringify(VALID_PROFILE));
+        assert.equal(undoBridge.activeOwnerId, "user-alice");
+
+        // Save 4 docs -> maxDocsPerOwner: 3 evicts oldest (doc-evict-0)
+        for (let i = 0; i < 4; i += 1) {
+          await undoBridge.saveSnapshotForActiveOwner({
+            docId: `doc-evict-${i}`,
+            lfBody: `Body ${i}`,
+            rawHistory: { done: [makeStep(`step-${i}`)], undone: [] },
+            withEviction: true,
+          });
+        }
+        const db = fakeIdb.databases.get(DB_NAME);
+        const undoStore = db._stores.get(DOC_UNDO_HISTORY_STORE);
+        assert.equal(undoStore.records.size, 3);
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-evict-0"])), false);
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-evict-3"])), true);
+
+        // Single-Tx boot-idb-prefetch reads doc_undo_histories and stages it on consumeBootstrapEnvelope
+        await offlineBridge.putCachedDocument(
+          JSON.stringify({
+            ownerId: "user-alice",
+            docId: "doc-evict-3",
+            cachedAt: "2026-12-28T00:00:00.000Z",
+            document: {
+              id: "doc-evict-3",
+              title: "Boot Undo Doc",
+              body: "Body 3",
+              format: "markdown",
+              folder: null,
+              tags: [],
+              is_pinned: false,
+              revision: 1,
+              created_at: "2026-12-28T00:00:00.000Z",
+              updated_at: "2026-12-28T00:00:00.000Z",
+              deleted_at: null,
+            },
+          })
+        );
+        undoBridge.clearStagedOnly();
+        const bootCtrl = createBootIdbPrefetchController(
+          {
+            skipReason: null,
+            appBase: "",
+            docId: "doc-evict-3",
+            expectedOwnerId: "user-alice",
+            fromPwaRestore: true,
+          },
+          { nowImpl: () => FIXED_NOW }
+        );
+        const env = await bootCtrl.consumeBootstrapEnvelope("user-alice", "doc-evict-3");
+        assert.ok(typeof env === "string" && env.startsWith("BOOT1\n"));
+        assert.deepEqual(undoBridge.peekValidatedHistorySummary("doc-evict-3", "Body 3"), {
+          canUndo: true,
+          canRedo: false,
+        });
+        const taken = undoBridge.takeValidatedHistory("doc-evict-3", "Body 3");
+        assert.equal(taken.done.length, 1);
+        assert.equal(
+          undoBridge.takeValidatedHistory("doc-evict-3", "Body 3"),
+          null,
+          "consumed from in-memory staged cache once handed off to EditorState"
+        );
+
+        // Body hash mismatch (e.g. remote update on another device) rejects restore AND deletes stale IDB record
+        await offlineBridge.loadDocumentLocalBootstrap("user-alice", "doc-evict-2");
+        assert.equal(
+          undoBridge.takeValidatedHistory("doc-evict-2", "Body 2 modified on another device"),
+          null
+        );
+        await new Promise((r) => setTimeout(r, 0));
+        assert.equal(
+          undoStore.records.has(serializeIdbKey(["user-alice", "doc-evict-2"])),
+          false,
+          "mismatched body hash immediately deletes stale IndexedDB undo record"
+        );
+
+        // local-* promotion renames Undo history via renameCursorPosition
+        await undoBridge.saveSnapshotForActiveOwner({
+          docId: "local-draft-99",
+          lfBody: "Offline body",
+          rawHistory: { done: [makeStep("offline-edit")], undone: [] },
+        });
+        await offlineBridge.renameCursorPosition("user-alice", "local-draft-99", "srv-doc-99");
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "local-draft-99"])), false);
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "srv-doc-99"])), true);
+
+        // Permanent deletion (deleteCursorPosition) deletes Undo history
+        await offlineBridge.deleteCursorPosition("user-alice", "srv-doc-99");
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "srv-doc-99"])), false);
+
+        // Soft-delete to Trash (putCachedDocument with deleted_at) deletes Undo history
+        await offlineBridge.putCachedDocument(
+          JSON.stringify({
+            ownerId: "user-alice",
+            docId: "doc-evict-3",
+            cachedAt: "2026-12-28T00:10:00.000Z",
+            document: {
+              id: "doc-evict-3",
+              title: "Trashed Doc",
+              body: "Body 3",
+              format: "markdown",
+              folder: null,
+              tags: [],
+              is_pinned: false,
+              revision: 2,
+              created_at: "2026-12-28T00:00:00.000Z",
+              updated_at: "2026-12-28T00:10:00.000Z",
+              deleted_at: "2026-12-28T00:10:00.000Z",
+            },
+          })
+        );
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-evict-3"])), false);
+
+        // 401 cache scrub vs manual Account Settings "Clear local cache" (Major 3):
+        // Manual clearUserCachedDocs wipes Alice's IDB & staged records while keeping activeOwnerId="user-alice"
+        // so subsequent edits on an open document continue persisting Undo history, while preserving Bob's rows.
+        undoBridge.setActiveOwner("user-bob");
+        await undoBridge.saveSnapshotForActiveOwner({
+          docId: "bob-doc-1",
+          lfBody: "Bob body",
+          rawHistory: { done: [makeStep("bob-edit")], undone: [] },
+        });
+        undoBridge.setActiveOwner("user-alice");
+        await offlineBridge.clearUserCachedDocs("user-alice");
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-evict-1"])), false);
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-bob", "bob-doc-1"])), true);
+        assert.equal(
+          undoBridge.activeOwnerId,
+          "user-alice",
+          "manual Clear local cache keeps activeOwnerId intact for ongoing logged-in edits"
+        );
+        assert.equal(
+          await undoBridge.saveSnapshotForActiveOwner({
+            docId: "doc-post-clear",
+            lfBody: "Post-clear edit",
+            rawHistory: { done: [makeStep("post-clear")], undone: [] },
+          }),
+          true,
+          "edits after manual Clear local cache persist Undo history immediately"
+        );
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-post-clear"])), true);
+
+        // Full 401 teardown (deleteAuthProfile + clearUserCachedDocs) clears activeOwnerId AND wipes IDB
+        await offlineBridge.deleteAuthProfile();
+        await offlineBridge.clearUserCachedDocs("user-alice");
+        assert.equal(undoBridge.activeOwnerId, null);
+        assert.equal(undoStore.records.has(serializeIdbKey(["user-alice", "doc-post-clear"])), false);
+
+        // Async M33 Race guard (Major 1): an in-flight readDocumentLocalBootstrap / getCachedDocument
+        // started BEFORE logout/401 or BEFORE cross-user switch must NEVER resurrect activeOwnerId
+        // or stage the old owner's Undo history when its IDB transaction completes late!
+        undoBridge.setActiveOwner("user-bob");
+        await offlineBridge.putCachedDocument(
+          JSON.stringify({
+            ownerId: "user-bob",
+            docId: "bob-doc-1",
+            cachedAt: "2026-12-21T01:00:00.000Z",
+            document: {
+              id: "bob-doc-1",
+              title: "Bob Doc",
+              body: "Bob body",
+              format: "markdown",
+              folder: null,
+              tags: [],
+              is_pinned: false,
+              revision: 1,
+              created_at: "2026-12-21T01:00:00.000Z",
+              updated_at: "2026-12-21T01:00:00.000Z",
+              deleted_at: null,
+            },
+          })
+        );
+        const inflightLogoutRead = offlineBridge.loadDocumentLocalBootstrap("user-bob", "bob-doc-1");
+        undoBridge.cancelAndClearOwner("user-bob");
+        await inflightLogoutRead;
+        assert.equal(undoBridge.activeOwnerId, null, "late IDB read after logout/401 must not resurrect activeOwnerId");
+        assert.equal(undoBridge.stagedRecords.size, 0, "late IDB read after logout/401 must not re-stage Undo history");
+
+        undoBridge.setActiveOwner("user-bob");
+        const inflightSwitchRead = offlineBridge.getCachedDocument("user-bob", "bob-doc-1");
+        undoBridge.onOwnerUpdated("user-carol");
+        await inflightSwitchRead;
+        assert.equal(undoBridge.activeOwnerId, "user-carol", "late IDB read from user-bob must not overwrite activeOwnerId user-carol");
+        assert.equal(undoBridge.stagedRecords.size, 0, "late IDB read from user-bob must not stage into user-carol session");
+
+        // Starting an IDB read while activeOwnerId === null (initial boot) and receiving clearAllInMemory()
+        // (e.g. 401 / deleteAuthProfile / clearLastOpenedDoc(null, null)) before completion must ALSO block resurrection!
+        undoBridge.clearAllInMemory();
+        assert.equal(undoBridge.activeOwnerId, null);
+        const inflightFromNullRead = offlineBridge.loadDocumentLocalBootstrap("user-bob", "bob-doc-1");
+        undoBridge.clearAllInMemory();
+        await inflightFromNullRead;
+        assert.equal(
+          undoBridge.activeOwnerId,
+          null,
+          "globalClearGen blocks late IDB read started while activeOwnerId === null"
+        );
+        assert.equal(undoBridge.stagedRecords.size, 0);
+
+        // Logout scrub (clearUserOfflineData) wipes Bob's Undo history
+        await offlineBridge.clearUserOfflineData("user-bob");
+        assert.equal(undoStore.records.size, 0);
+      } finally {
+        offlineBridge.dispose();
+        undoBridge.dispose();
+      }
+    } finally {
+      setBridge("undoHistory", prevUndoBridge);
+      resetSharedDbStateForTest();
+      globalThis.indexedDB = prevIndexedDb;
     }
   });
 });

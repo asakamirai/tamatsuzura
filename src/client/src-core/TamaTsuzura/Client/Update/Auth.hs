@@ -1308,6 +1308,8 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                         env.offlineStore.clearPwaLastOpenedDoc (toText stCur.device.routing.appBasePath) Nothing Nothing
                         env.offlineStore.clearSessionUiState (toText stCur.device.routing.appBasePath) Nothing
                         env.offlineStore.clearUserCachedDocs cachedUser.id
+                        env.sendEditorCmd CmdResetEditor
+                        env.sendEditorCmd (CmdSetShortcutRecording False)
                     modify $ \ s ->
                         modifyDevice
                             (\ d -> d
@@ -1319,8 +1321,6 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                             (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
                     cacheAuthProfileLocally env session.user session.sessionExpiresAt
                     io_ (env.offlineStore.broadcastTabEvent (TabAuthStateChanged (Just session.user.id)))
-                    io_ (env.sendEditorCmd CmdResetEditor)
-                    io_ (env.sendEditorCmd (CmdSetShortcutRecording False))
                     syncDisplaySettingsToDomAndEditor env
                     syncEditorShortcuts env
                     syncBrowserUrl env HistoryReplace RouteHome

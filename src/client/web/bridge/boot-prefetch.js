@@ -388,6 +388,24 @@ export function createBootPrefetchController(target, options = {}) {
                 // Non-fatal instant shell invalidation hook
               }
             }
+            if (res.status === 401 || res.status === 403) {
+              const idbPrefetch = getBridge("bootIdbPrefetch");
+              if (idbPrefetch && typeof idbPrefetch.discardAll === "function") {
+                try {
+                  idbPrefetch.discardAll();
+                } catch (_err) {
+                  // Non-fatal IDB prefetch invalidation hook
+                }
+              }
+            }
+            const undoBridge = getBridge("undoHistory");
+            if (undoBridge && typeof undoBridge.onServerAuthOutcome === "function") {
+              try {
+                undoBridge.onServerAuthOutcome(authOutcome);
+              } catch (_err) {
+                // Non-fatal undo history invalidation hook
+              }
+            }
           }
         } else if (kind === "doc") {
           if (entry.invalidated || discarded) {

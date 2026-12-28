@@ -195,11 +195,12 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
         });
       });
 
-      expect(migrated.version).toBe(9);
+      expect(migrated.version).toBe(10);
       expect(migrated.stores).toContain('cached_docs');
       expect(migrated.stores).toContain('cached_doc_bodies');
       expect(migrated.stores).toContain('cached_templates');
       expect(migrated.stores).toContain('user_local_state');
+      expect(migrated.stores).toContain('doc_undo_histories');
       expect(migrated.meta).toBeTruthy();
       expect(migrated.meta.document).toBeUndefined();
       expect(migrated.meta.summary?.title).toBe('V7移行テスト文書');
@@ -291,7 +292,7 @@ test.describe('MT-78 / MT-79 / MT-80: M64 Performance, IndexedDB v8 Split, Paral
         .toBe(true);
 
       const snap1 = await readIdbSnapshot(page);
-      expect(snap1.version).toBe(9);
+      expect(snap1.version).toBe(10);
       const mainMeta1 = snap1.cached_docs.find((r) => r.docId === docMain.id);
       const mainBody1 = snap1.cached_doc_bodies.find((r) => r.docId === docMain.id);
       expect(mainMeta1.document).toBeUndefined();

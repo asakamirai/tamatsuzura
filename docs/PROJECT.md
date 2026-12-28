@@ -10,12 +10,12 @@
 
 ## 現在地
 
-計画済みマイルストーン M0〜M85 が完了済み。現在 **M86（Android PWA 即時閲覧シェル［案 A］・Undo 履歴永続化・App Shortcuts）** を進行中で、Phase 1（Wasm 起動前 0.2 秒即時閲覧シェル案 A）まで完了しました。次は **Phase 2（有界 Undo / Redo 履歴の破棄耐性）** です。
+計画済みマイルストーン M0〜M85 が完了済み。現在 **M86（Android PWA 即時閲覧シェル［案 A］・Undo 履歴永続化・App Shortcuts）** を進行中で、Phase 2（有界 Undo / Redo 履歴の破棄耐性）まで完了しました。次は **Phase 3（PWA App Shortcuts・総合検証＆完了アーカイブ）** です。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
 | --- | --- | --- | --- |
 | M0〜M85 | 基盤・MVP・認証・差分・拡張・PWA・性能・セキュリティ・コンパクト UI・マクロ・印刷・執筆統計・ライブアウトライン・縦書き・クイックスイッチャー・ピン留め／フォルダツリー・バックアップ／ZIP・保存前差分／Side-by-Side・マルチ端末同期・配信最適化／CI・FTS5・一括操作／テンプレート・リビジョン／ドラフト／3-way マージ・拡張 v2・モバイル／テーマ／i18n・アカウント／公開共有・セルフホスト／実 CGI・文書ダイレクト起動高速化・全体リファクタリング設計（M74）〜全 6 段階実装（M75〜M80）・Android PWA 切替 UX 洗い出し（M81）・技術評価＆採否確定（M82）・起動即効高速化／SW バイパス／Page Lifecycle／診断基盤（M83）・Wasm バイナリ＆メモリ抜本削減／LMK 耐性強化（M84）・切替同期／状態連続性／モバイル操作性／`launch_handler`（M85）（全 86 件） | **完了** | [完了履歴一覧](./project/history/README.md) |
-| M86 | Android PWA 即時閲覧シェル（案 A）・Undo 履歴永続化・App Shortcuts（3 観点） | **進行中 (Phase 1 完了)** | — |
+| M86 | Android PWA 即時閲覧シェル（案 A）・Undo 履歴永続化・App Shortcuts（3 観点） | **進行中 (Phase 2 完了)** | — |
 
 ※ 各マイルストーンの詳細は [project/milestones.md](./project/milestones.md)、Android PWA 切替 UX 改善計画・評価カタログは [project/android-pwa-switching/README.md](./project/android-pwa-switching/README.md)、全体リファクタリング設計は [project/refactoring/README.md](./project/refactoring/README.md)、先送り課題・過渡期 API エイリアス撤去トラッキングは [project/backlog.md](./project/backlog.md) を参照してください。
 
@@ -25,7 +25,7 @@
 
 ### M86: Android PWA 即時閲覧シェル（案 A）・Undo 履歴永続化・App Shortcuts
 - [x] **Phase 1**: Wasm 起動前 0.2 秒即時閲覧シェル（案 A：未保存ドラフト優先・M33 境界厳守・Miso/CodeMirror マウント時の無縫合差し替え）（`P-BOOT-05` 案 A）
-- [ ] **Phase 2**: 有界 Undo / Redo 履歴の破棄耐性（サイズ／ステップ上限・本文ハッシュ一致検証・401／ログアウト／削除時破棄）（`P-STATE-02`）（← 次）
-- [ ] **Phase 3**: PWA App Shortcuts（`?action=new` / `?action=list`・初回起動＆`launchQueue` 対応・即時 `replaceState` 掃除）、総合検証＆完了アーカイブ（`P-PWA-04`）
+- [x] **Phase 2**: 有界 Undo / Redo 履歴の破棄耐性（サイズ／ステップ上限・本文ハッシュ一致検証・401／ログアウト／削除時破棄）（`P-STATE-02`）
+- [ ] **Phase 3**: PWA App Shortcuts（`?action=new` / `?action=list`・初回起動＆`launchQueue` 対応・即時 `replaceState` 掃除）、総合検証＆完了アーカイブ（`P-PWA-04`）（← 次）
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

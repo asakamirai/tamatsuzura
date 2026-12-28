@@ -15,7 +15,14 @@ import {
   placeholder,
   rectangularSelection,
 } from "@codemirror/view";
-import { history, indentWithTab, isolateHistory, redoDepth, undoDepth } from "@codemirror/commands";
+import {
+  history,
+  historyField,
+  indentWithTab,
+  isolateHistory,
+  redoDepth,
+  undoDepth,
+} from "@codemirror/commands";
 import {
   LanguageSupport,
   bracketMatching,
@@ -98,7 +105,11 @@ import {
   suppressNativeHistoryKeymap,
 } from "./editor/extensions.js";
 import { getLifecycleCoordinator } from "./bridge/lifecycle.js";
-import { COARSE_POINTER_MEDIA_QUERY, NARROW_VIEWPORT_MEDIA_QUERY } from "./bridge/constants.js";
+import {
+  COARSE_POINTER_MEDIA_QUERY,
+  NARROW_VIEWPORT_MEDIA_QUERY,
+  UNDO_HISTORY_IDLE_DEBOUNCE_MS,
+} from "./bridge/constants.js";
 import { getBridge, setBridge } from "./bridge/namespace.js";
 import { scrollCursorMethods } from "./editor/scroll-cursor.js";
 import { shortcutMethods } from "./editor/shortcuts.js";
@@ -223,6 +234,9 @@ class TamaTsuzuraEditorManager {
     this.pendingImeAutoClose = null;
     this.imeAutoCloseTimer = null;
     this.imeInputGuardUntil = 0;
+    this.historySnapshotTimer = null;
+    this.historySnapshotDirtyDocId = null;
+    this.suppressedHistoryStageDocIds = new Set();
 
     this.handleGlobalKeyDown = this.handleGlobalKeyDown.bind(this);
     this.handleGlobalMouseDown = this.handleGlobalMouseDown.bind(this);
@@ -257,6 +271,7 @@ class TamaTsuzuraEditorManager {
       });
       this.emitHistory(state);
     }
+    this.markHistorySnapshotDirty();
     if (this.bodySyncTimer !== null) {
       clearTimeout(this.bodySyncTimer);
     }
@@ -343,9 +358,188 @@ class TamaTsuzuraEditorManager {
       syncVersion: this.currentSyncVersion,
     });
     this.emitHistory(state);
+    this.markHistorySnapshotDirty();
     if (this.activeSearch) {
       this.emitSearchStatus(state, true);
     }
+  }
+
+  clearHistorySnapshotTimer() {
+    if (this.historySnapshotTimer !== null) {
+      clearTimeout(this.historySnapshotTimer);
+      this.historySnapshotTimer = null;
+    }
+    this.historySnapshotDirtyDocId = null;
+  }
+
+  clearHistorySnapshotDirtyForDoc(docId) {
+    if (typeof docId === "string" && docId.length > 0 && this.historySnapshotDirtyDocId === docId) {
+      this.clearHistorySnapshotTimer();
+    }
+  }
+
+  suppressHistoryStagingForDoc(docId) {
+    if (typeof docId === "string" && docId.length > 0) {
+      this.clearHistorySnapshotDirtyForDoc(docId);
+      this.suppressedHistoryStageDocIds.add(docId);
+    }
+  }
+
+  suppressHistoryStagingForCurrentDoc() {
+    this.clearHistorySnapshotTimer();
+    if (typeof this.currentDocId === "string" && this.currentDocId.length > 0) {
+      this.suppressedHistoryStageDocIds.add(this.currentDocId);
+    }
+    if (
+      this.preservedMountState &&
+      typeof this.preservedMountState.docId === "string" &&
+      this.preservedMountState.docId.length > 0
+    ) {
+      this.suppressedHistoryStageDocIds.add(this.preservedMountState.docId);
+    }
+  }
+
+  markHistorySnapshotDirty(docId = this.currentDocId) {
+    if (this.currentReadOnly || typeof docId !== "string" || docId.length === 0) {
+      return;
+    }
+    this.suppressedHistoryStageDocIds.delete(docId);
+    this.historySnapshotDirtyDocId = docId;
+    if (this.historySnapshotTimer !== null) {
+      clearTimeout(this.historySnapshotTimer);
+    }
+    this.historySnapshotTimer = setTimeout(() => {
+      this.historySnapshotTimer = null;
+      this.flushHistorySnapshot({ closingOrHidden: false, keepStaged: false });
+    }, UNDO_HISTORY_IDLE_DEBOUNCE_MS);
+  }
+
+  resolveActiveHistorySourceState(docId) {
+    if (typeof docId !== "string" || docId.length === 0) {
+      return null;
+    }
+    if (this.view && this.currentDocId === docId && !this.currentReadOnly) {
+      return this.view.state;
+    }
+    if (
+      this.preservedMountState &&
+      this.preservedMountState.docId === docId &&
+      this.preservedMountState.state &&
+      !this.preservedMountState.readOnly
+    ) {
+      return this.preservedMountState.state;
+    }
+    return null;
+  }
+
+  flushHistorySnapshot({ closingOrHidden = false, keepStaged = false, stageIfClean = false, docIdOverride = null } = {}) {
+    if (this.historySnapshotTimer !== null) {
+      clearTimeout(this.historySnapshotTimer);
+      this.historySnapshotTimer = null;
+    }
+    const dirtyDocId = this.historySnapshotDirtyDocId;
+    const targetDocId =
+      typeof docIdOverride === "string" && docIdOverride.length > 0
+        ? docIdOverride
+        : dirtyDocId;
+    const wasDirty = Boolean(targetDocId && dirtyDocId === targetDocId);
+    if (wasDirty) {
+      this.historySnapshotDirtyDocId = null;
+    }
+    if (!targetDocId || this.suppressedHistoryStageDocIds.has(targetDocId) || (!wasDirty && !stageIfClean)) {
+      return;
+    }
+    const undoBridge = getBridge("undoHistory");
+    if (!undoBridge) {
+      return;
+    }
+    const state = this.resolveActiveHistorySourceState(targetDocId);
+    if (!state) {
+      return;
+    }
+    const hasActionableHistory = undoDepth(state) > 0 || redoDepth(state) > 0;
+    if (!hasActionableHistory) {
+      if (wasDirty && typeof undoBridge.deleteCurrentDocHistory === "function") {
+        undoBridge.deleteCurrentDocHistory(targetDocId);
+      }
+      return;
+    }
+    try {
+      const jsonSnap = state.toJSON({ history: historyField });
+      if (wasDirty && typeof undoBridge.saveSnapshotForActiveOwner === "function") {
+        undoBridge.saveSnapshotForActiveOwner({
+          docId: targetDocId,
+          lfBody: jsonSnap.doc,
+          rawHistory: jsonSnap.history,
+          withEviction: !closingOrHidden,
+          keepStaged: Boolean(keepStaged),
+        });
+      } else if (stageIfClean && typeof undoBridge.stageLiveSnapshotForActiveOwner === "function") {
+        undoBridge.stageLiveSnapshotForActiveOwner({
+          docId: targetDocId,
+          lfBody: jsonSnap.doc,
+          rawHistory: jsonSnap.history,
+        });
+      }
+    } catch (err) {
+      console.error("[tamatsuzura] Failed to serialize editor undo history:", err);
+    }
+  }
+
+  createEditorStateWithOptionalHistory(payload) {
+    const rawBody = (payload && payload.body) || "";
+    const lfBody = rawBody.indexOf("\r") !== -1 ? rawBody.replace(/\r\n?/g, "\n") : rawBody;
+    const doc = Text.of(lfBody.split("\n"));
+    const initialSelection = buildInitialSelection(doc, payload);
+    const extensions = this.buildExtensions(payload.format, payload.readOnly, payload.placeholder);
+    const docId = payload && typeof payload.docId === "string" ? payload.docId : "";
+    const undoBridge = getBridge("undoHistory");
+
+    if (payload && payload.resetHistory) {
+      this.clearHistorySnapshotDirtyForDoc(docId);
+      if (docId && undoBridge && typeof undoBridge.deleteCurrentDocHistory === "function") {
+        undoBridge.deleteCurrentDocHistory(docId);
+      }
+    } else if (
+      docId &&
+      !payload.readOnly &&
+      undoBridge &&
+      typeof undoBridge.takeValidatedHistory === "function"
+    ) {
+      const restoredHistory = undoBridge.takeValidatedHistory(docId, lfBody);
+      if (restoredHistory) {
+        const selectionJson = initialSelection
+          ? {
+              ranges: [{ anchor: initialSelection.anchor, head: initialSelection.head }],
+              main: 0,
+            }
+          : {
+              ranges: [{ anchor: 0, head: 0 }],
+              main: 0,
+            };
+        try {
+          return EditorState.fromJSON(
+            {
+              doc: lfBody,
+              selection: selectionJson,
+              history: restoredHistory,
+            },
+            { extensions },
+            { history: historyField }
+          );
+        } catch (_err) {
+          if (typeof undoBridge.deleteCurrentDocHistory === "function") {
+            undoBridge.deleteCurrentDocHistory(docId);
+          }
+        }
+      }
+    }
+
+    return EditorState.create({
+      doc,
+      selection: initialSelection,
+      extensions,
+    });
   }
 
   buildCursorMovedKey(stats) {
@@ -1189,7 +1383,6 @@ class TamaTsuzuraEditorManager {
     };
 
     const preserved = this.preservedMountState;
-    this.preservedMountState = null;
     const canReusePreserved = Boolean(
       preserved &&
       preserved.state &&
@@ -1201,19 +1394,37 @@ class TamaTsuzuraEditorManager {
       !initial.resetHistory &&
       preserved.state.doc.toString() === (initial.body || "")
     );
+    if (preserved && !canReusePreserved) {
+      if (
+        !initial.resetHistory &&
+        preserved.docId === initial.docId &&
+        this.historySnapshotDirtyDocId === preserved.docId &&
+        preserved.state
+      ) {
+        const rawInitBody = initial.body || "";
+        const initLfBody =
+          rawInitBody.indexOf("\r") !== -1 ? rawInitBody.replace(/\r\n?/g, "\n") : rawInitBody;
+        if (preserved.state.doc.toString() === initLfBody) {
+          this.flushHistorySnapshot({
+            closingOrHidden: false,
+            keepStaged: true,
+            docIdOverride: preserved.docId,
+          });
+        } else {
+          this.clearHistorySnapshotDirtyForDoc(preserved.docId);
+        }
+      } else if (preserved.docId) {
+        this.clearHistorySnapshotDirtyForDoc(preserved.docId);
+      }
+    }
+    this.preservedMountState = null;
 
     this.currentLocale = getCurrentEditorLocale();
     let state;
     if (canReusePreserved) {
       state = preserved.state;
     } else {
-      const doc = Text.of((initial.body || "").split(/\r\n?|\n/));
-      const initialSelection = buildInitialSelection(doc, initial);
-      state = EditorState.create({
-        doc,
-        selection: initialSelection,
-        extensions: this.buildExtensions(initial.format, initial.readOnly, initial.placeholder),
-      });
+      state = this.createEditorStateWithOptionalHistory(initial);
     }
 
     this.view = new EditorView({
@@ -1425,6 +1636,16 @@ class TamaTsuzuraEditorManager {
         // Non-fatal reset cleanup
       }
     }
+    if (this.currentDocId) {
+      this.flushHistorySnapshot({
+        closingOrHidden: false,
+        keepStaged: true,
+        stageIfClean: true,
+        docIdOverride: this.currentDocId,
+      });
+    }
+    this.clearHistorySnapshotTimer();
+    this.suppressedHistoryStageDocIds.clear();
     this.clearBlurFocusTimer();
     this.dismissResumeTypingChip();
     this.clearResumeLineHighlight();
@@ -1497,6 +1718,17 @@ class TamaTsuzuraEditorManager {
     // Preserve EditorState (Undo/Redo history, cursor, selection, scroll) while promoting local ID to server ID.
     if (this.currentDocId === oldDocId) {
       this.currentDocId = newDocId;
+    }
+    if (this.historySnapshotDirtyDocId === oldDocId) {
+      this.historySnapshotDirtyDocId = newDocId;
+    }
+    if (this.suppressedHistoryStageDocIds.has(oldDocId)) {
+      this.suppressedHistoryStageDocIds.delete(oldDocId);
+      this.suppressedHistoryStageDocIds.add(newDocId);
+    }
+    const undoBridge = getBridge("undoHistory");
+    if (undoBridge && typeof undoBridge.renameCurrentDoc === "function") {
+      undoBridge.renameCurrentDoc(oldDocId, newDocId);
     }
     if (this.pendingSync && this.pendingSync.docId === oldDocId) {
       this.pendingSync = { ...this.pendingSync, docId: newDocId };
@@ -1605,6 +1837,21 @@ class TamaTsuzuraEditorManager {
     }
     if (!this.view) {
       const switchingUnmounted = this.currentDocId !== payload.docId;
+      if (switchingUnmounted && this.currentDocId) {
+        this.flushHistorySnapshot({
+          closingOrHidden: false,
+          keepStaged: true,
+          stageIfClean: true,
+          docIdOverride: this.currentDocId,
+        });
+      }
+      if (Boolean(payload.resetHistory) && payload.docId) {
+        this.clearHistorySnapshotDirtyForDoc(payload.docId);
+        const undoBridge = getBridge("undoHistory");
+        if (undoBridge && typeof undoBridge.deleteCurrentDocHistory === "function") {
+          undoBridge.deleteCurrentDocHistory(payload.docId);
+        }
+      }
       if (switchingUnmounted || Boolean(payload.readOnly)) {
         if (this.pendingLazyMacroRecording) {
           this.cancelMacroRecording();
@@ -1626,7 +1873,29 @@ class TamaTsuzuraEditorManager {
           Boolean(payload.resetHistory) ||
           this.preservedMountState.version !== payload.version)
       ) {
+        if (
+          !payload.resetHistory &&
+          this.preservedMountState.docId === payload.docId &&
+          this.historySnapshotDirtyDocId === payload.docId &&
+          this.preservedMountState.state
+        ) {
+          const rawNextBody = payload.body || "";
+          const nextLfBody =
+            rawNextBody.indexOf("\r") !== -1 ? rawNextBody.replace(/\r\n?/g, "\n") : rawNextBody;
+          if (this.preservedMountState.state.doc.toString() === nextLfBody) {
+            this.flushHistorySnapshot({
+              closingOrHidden: false,
+              keepStaged: true,
+              docIdOverride: payload.docId,
+            });
+          } else {
+            this.clearHistorySnapshotDirtyForDoc(payload.docId);
+          }
+        }
         this.preservedMountState = null;
+      }
+      if (switchingUnmounted && payload.docId) {
+        this.suppressedHistoryStageDocIds.delete(payload.docId);
       }
       this.currentDocId = payload.docId;
       this.currentSyncVersion = payload.version;
@@ -1634,11 +1903,41 @@ class TamaTsuzuraEditorManager {
       this.currentReadOnly = Boolean(payload.readOnly);
       this.currentPlaceholder = payload.placeholder || "";
       this.syncPayloadPreviewMode(this.pendingSync);
+      if (Boolean(payload.resetHistory) || Boolean(payload.readOnly)) {
+        this.emit({ type: "historyState", canUndo: false, canRedo: false });
+      } else if (payload.docId && !this.preservedMountState) {
+        const undoBridge = getBridge("undoHistory");
+        if (undoBridge && typeof undoBridge.peekValidatedHistorySummary === "function") {
+          const rawBody = payload.body || "";
+          const lfBody = rawBody.indexOf("\r") !== -1 ? rawBody.replace(/\r\n?/g, "\n") : rawBody;
+          const summary = undoBridge.peekValidatedHistorySummary(payload.docId, lfBody);
+          if (summary) {
+            this.emit({
+              type: "historyState",
+              canUndo: Boolean(summary.canUndo),
+              canRedo: Boolean(summary.canRedo),
+            });
+          } else {
+            this.emit({ type: "historyState", canUndo: false, canRedo: false });
+          }
+        }
+      }
       return;
     }
     this.preservedMountState = null;
 
     const switchingDocument = this.currentDocId !== payload.docId;
+    if (switchingDocument && this.currentDocId) {
+      this.flushHistorySnapshot({
+        closingOrHidden: false,
+        keepStaged: true,
+        stageIfClean: true,
+        docIdOverride: this.currentDocId,
+      });
+    }
+    if (switchingDocument && payload.docId) {
+      this.suppressedHistoryStageDocIds.delete(payload.docId);
+    }
     if (switchingDocument) {
       this.pendingJumpLine = null;
     }
@@ -1673,14 +1972,8 @@ class TamaTsuzuraEditorManager {
       this.cancelPendingTypewriter();
       this.pendingCompositionSync = false;
       this.resetImeAutoCloseState();
-      const doc = Text.of((payload.body || "").split(/\r\n?|\n/));
-      const initialSelection = buildInitialSelection(doc, payload);
       this.currentLocale = getCurrentEditorLocale();
-      const nextState = EditorState.create({
-        doc,
-        selection: initialSelection,
-        extensions: this.buildExtensions(payload.format, payload.readOnly, payload.placeholder),
-      });
+      const nextState = this.createEditorStateWithOptionalHistory(payload);
       this.isApplyingRemote = true;
       try {
         this.view.setState(nextState);
@@ -1820,6 +2113,7 @@ class TamaTsuzuraEditorManager {
         }
         if (shouldReplaceBody) {
           this.emitHistory(this.view.state);
+          this.markHistorySnapshotDirty();
         }
         if (this.activeSearch) {
           this.emitSearchStatus(this.view.state, true);
@@ -1842,6 +2136,33 @@ class TamaTsuzuraEditorManager {
         resumeHighlight: false,
         showResumeFocusChip: false,
       };
+    }
+  }
+
+  refreshUnmountedHistoryState() {
+    if (
+      this.view ||
+      this.currentReadOnly ||
+      !this.currentDocId ||
+      !this.pendingSync ||
+      this.pendingSync.docId !== this.currentDocId ||
+      typeof this.pendingSync.body !== "string"
+    ) {
+      return;
+    }
+    const undoBridge = getBridge("undoHistory");
+    if (!undoBridge || typeof undoBridge.peekValidatedHistorySummary !== "function") {
+      return;
+    }
+    const rawBody = this.pendingSync.body;
+    const lfBody = rawBody.indexOf("\r") !== -1 ? rawBody.replace(/\r\n?/g, "\n") : rawBody;
+    const summary = undoBridge.peekValidatedHistorySummary(this.currentDocId, lfBody);
+    if (summary) {
+      this.emit({
+        type: "historyState",
+        canUndo: Boolean(summary.canUndo),
+        canRedo: Boolean(summary.canRedo),
+      });
     }
   }
 

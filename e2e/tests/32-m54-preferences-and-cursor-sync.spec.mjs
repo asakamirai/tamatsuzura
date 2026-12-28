@@ -22,6 +22,7 @@ const ALL_USER_STORES = [
   'sync_conflicts',
   'doc_cursor_positions',
   'doc_view_modes',
+  'doc_undo_histories',
   'user_ext_prefs',
   'cached_templates',
   'user_local_state',

@@ -1,7 +1,7 @@
 // Single source of truth for TamaTsuzura browser bridge constants and shared leaf utilities.
 
 export const DB_NAME = "tamatsuzura";
-export const DB_VERSION = 9;
+export const DB_VERSION = 10;
 
 export const DRAFTS_STORE = "drafts";
 export const CACHED_DOCS_STORE = "cached_docs";
@@ -15,6 +15,7 @@ export const CACHED_TEMPLATES_STORE = "cached_templates";
 export const USER_LOCAL_STATE_STORE = "user_local_state";
 export const CURSOR_POSITIONS_STORE = "doc_cursor_positions";
 export const DOC_VIEW_MODES_STORE = "doc_view_modes";
+export const DOC_UNDO_HISTORY_STORE = "doc_undo_histories";
 
 export const COMPOSITE_DOC_STORES = [
   DRAFTS_STORE,
@@ -49,6 +50,12 @@ export const MAX_FOLDED_RANGES_COUNT = 256;
 export const MAX_SESSION_DOC_UI_ENTRIES = 24;
 export const MAX_SESSION_SEARCH_TEXT_LEN = 1024;
 export const CURSOR_SAVE_DEBOUNCE_MS = 350;
+export const MAX_UNDO_HISTORY_STEPS = 40;
+export const MAX_UNDO_HISTORY_BYTES = 256 * 1024;
+export const MAX_UNDO_HISTORY_DOCS = 24;
+export const MAX_UNDO_HISTORY_STAGED_RECORDS = 4;
+export const MAX_UNDO_HISTORY_STAGED_BYTES = 512 * 1024;
+export const UNDO_HISTORY_IDLE_DEBOUNCE_MS = 1500;
 export const MAX_SEARCH_TERMS = 16;
 export const DEFAULT_MAX_DOC_BYTES = 5 * 1024 * 1024;
 export const DEFAULT_MAX_BACKUP_BYTES = 50 * 1024 * 1024;
@@ -82,6 +89,35 @@ export const VALID_LOCALES = new Set(["auto", "ja", "en"]);
 
 export function isNonEmptyString(val) {
   return typeof val === "string" && val.length > 0;
+}
+
+export function utf8ByteLength(str) {
+  if (typeof str !== "string" || str.length === 0) {
+    return 0;
+  }
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < str.length) {
+        const next = str.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          bytes += 4;
+          i += 1;
+          continue;
+        }
+      }
+      // Unpaired high surrogate encodes to U+FFFD (3 UTF-8 bytes)
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
 }
 
 export function isMacPlatform(nav = typeof navigator !== "undefined" ? navigator : null) {

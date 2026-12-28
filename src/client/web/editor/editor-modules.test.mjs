@@ -16,11 +16,13 @@ import {
   setResumeHighlightEffect,
 } from "./extensions.js";
 import { EditorState } from "@codemirror/state";
+import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { keymap } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { shortcutMethods } from "./shortcuts.js";
 import { buildDispatchMap } from "../shortcut-keymap.js";
 import { TamaTsuzuraUiBridge } from "../bridge/ui-bridge.js";
+import { TamaTsuzuraUndoHistoryBridge } from "../bridge/undo-history.js";
 import { getBridge, setBridge } from "../bridge/namespace.js";
 import "../editor-entry.js";
 
@@ -59,6 +61,7 @@ const GUARDED_SYMBOLS = [
   "findPrevious",
   "replaceNext",
   "replaceAll",
+  "historyField",
   "undo",
   "redo",
   "indentMore",
@@ -1345,6 +1348,322 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       assert.deepEqual(dismissReasons, ["editor-reset"]);
     } finally {
       setBridge("instantShell", prevInstantShell);
+    }
+  });
+
+  it("M86 Phase 2 (P-STATE-02): CodeMirror 6 historyField roundtrips Undo & Redo across discard, captures unmounted preservedMountState before priority-80 release, and purges on mismatch or resetHistory", () => {
+    const editorMgr = getBridge("editor");
+    assert.ok(editorMgr);
+    const prevUndoBridge = getBridge("undoHistory");
+    const savedSnapshots = new Map();
+    const deletedDocs = [];
+    const undoBridge = new TamaTsuzuraUndoHistoryBridge();
+    undoBridge.saveSnapshotForActiveOwner = ({ docId, lfBody, rawHistory }) => {
+      savedSnapshots.set(docId, {
+        ownerId: undoBridge.activeOwnerId,
+        docId,
+        lfBody,
+        rawHistory,
+      });
+      undoBridge.stageLiveSnapshotForActiveOwner({ docId, lfBody, rawHistory });
+      return Promise.resolve(true);
+    };
+    const origDelete = undoBridge.deleteHistory.bind(undoBridge);
+    undoBridge.deleteHistory = (ownerId, docId) => {
+      deletedDocs.push(`${ownerId}:${docId}`);
+      savedSnapshots.delete(docId);
+      return origDelete(ownerId, docId);
+    };
+    setBridge("undoHistory", undoBridge);
+    undoBridge.setActiveOwner("user-alice");
+
+    try {
+      // 1. Build real CodeMirror 6 EditorState with extensions, apply 2 isolated edits + 1 undo (so BOTH undoDepth=1 and redoDepth=1)
+      let state = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-cm-undo",
+        version: 1,
+        body: "Alpha",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      state = state.update({
+        changes: { from: 5, to: 5, insert: " Beta" },
+        userEvent: "input.type",
+      }).state;
+      // Force history event separation via selection move + second edit
+      state = state.update({
+        selection: { anchor: 0, head: 0 },
+        userEvent: "select",
+      }).state;
+      state = state.update({
+        changes: { from: 10, to: 10, insert: " Gamma" },
+        userEvent: "input.type",
+      }).state;
+      assert.equal(state.doc.toString(), "Alpha Beta Gamma");
+      assert.equal(undoDepth(state), 2);
+
+      // Run 1 Undo on a minimal state/dispatch target so state has undoDepth=1, redoDepth=1 ("Alpha Beta")
+      assert.equal(
+        undo({
+          state,
+          dispatch(tr) {
+            state = tr.state;
+          },
+        }),
+        true
+      );
+      assert.equal(state.doc.toString(), "Alpha Beta");
+      assert.equal(undoDepth(state), 1);
+      assert.equal(redoDepth(state), 1);
+
+      // 2. Simulate ModePreview unmounted state (preservedMountState holds state, view === null)
+      editorMgr.view = null;
+      editorMgr.currentDocId = "doc-cm-undo";
+      editorMgr.currentReadOnly = false;
+      editorMgr.preservedMountState = {
+        docId: "doc-cm-undo",
+        version: 1,
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+        state,
+        scrollTop: 0,
+        topVisibleLine: null,
+        foldedRanges: [],
+        hadFocus: false,
+      };
+      editorMgr.markHistorySnapshotDirty("doc-cm-undo");
+
+      // Priority 10 handleLifecycleFlush runs BEFORE priority 80 handleBackgroundMemoryRelease!
+      editorMgr.handleLifecycleFlush({ type: "pagehide" });
+      editorMgr.handleBackgroundMemoryRelease();
+      assert.equal(editorMgr.preservedMountState, null, "priority 80 releases preservedMountState");
+      assert.equal(savedSnapshots.has("doc-cm-undo"), true, "priority 10 captured history before preservedMountState was released");
+
+      // 3. Reconstruct EditorState after process discard with matching body ("Alpha Beta") and custom cursor offset
+      const restoredState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-cm-undo",
+        version: 1,
+        body: "Alpha Beta",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+        initialCursorOffset: 5,
+      });
+      assert.equal(restoredState.doc.toString(), "Alpha Beta");
+      assert.equal(restoredState.selection.main.head, 5);
+      assert.equal(undoDepth(restoredState), 1);
+      assert.equal(redoDepth(restoredState), 1);
+
+      // Execute Redo -> "Alpha Beta Gamma", then Undo twice -> "Alpha"
+      let live = restoredState;
+      assert.equal(
+        redo({
+          state: live,
+          dispatch(tr) {
+            live = tr.state;
+          },
+        }),
+        true
+      );
+      assert.equal(live.doc.toString(), "Alpha Beta Gamma");
+      assert.equal(
+        undo({
+          state: live,
+          dispatch(tr) {
+            live = tr.state;
+          },
+        }),
+        true
+      );
+      assert.equal(live.doc.toString(), "Alpha Beta");
+      assert.equal(
+        undo({
+          state: live,
+          dispatch(tr) {
+            live = tr.state;
+          },
+        }),
+        true
+      );
+      assert.equal(live.doc.toString(), "Alpha");
+      assert.equal(undoDepth(live), 0);
+
+      // 4. Body hash mismatch falls back to clean EditorState (undoDepth=0) and purges persisted snapshot
+      const snap = savedSnapshots.get("doc-cm-undo");
+      undoBridge.stageLiveSnapshotForActiveOwner({
+        docId: "doc-cm-undo",
+        lfBody: snap.lfBody,
+        rawHistory: snap.rawHistory,
+      });
+      const mismatchedState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-cm-undo",
+        version: 2,
+        body: "Alpha Beta (edited elsewhere)",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      assert.equal(undoDepth(mismatchedState), 0);
+      assert.equal(redoDepth(mismatchedState), 0);
+      assert.equal(deletedDocs.includes("user-alice:doc-cm-undo"), true);
+
+      // 5. resetHistory: true skips restore and deletes persisted snapshot
+      deletedDocs.length = 0;
+      undoBridge.stageLiveSnapshotForActiveOwner({
+        docId: "doc-cm-undo",
+        lfBody: snap.lfBody,
+        rawHistory: snap.rawHistory,
+      });
+      const resetState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-cm-undo",
+        version: 3,
+        body: "Alpha Beta",
+        format: "markdown",
+        readOnly: false,
+        resetHistory: true,
+        placeholder: "",
+      });
+      assert.equal(undoDepth(resetState), 0);
+      assert.equal(deletedDocs.includes("user-alice:doc-cm-undo"), true);
+
+      // 6. deleteHistory / suppressAndDiscardForTrashed followed by resetEditor() must NEVER re-stage
+      //    deleted/trashed/404 Undo history back into RAM (Major 2)
+      let liveDelState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-deleted-open",
+        version: 1,
+        body: "Secret",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      liveDelState = liveDelState.update({
+        changes: { from: 6, to: 6, insert: " draft" },
+        userEvent: "input.type",
+      }).state;
+      assert.equal(undoDepth(liveDelState), 1);
+      editorMgr.currentDocId = "doc-deleted-open";
+      editorMgr.currentReadOnly = false;
+      editorMgr.preservedMountState = {
+        docId: "doc-deleted-open",
+        version: 1,
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+        state: liveDelState,
+        scrollTop: 0,
+        topVisibleLine: null,
+        foldedRanges: [],
+        hadFocus: false,
+      };
+      undoBridge.deleteHistory("user-alice", "doc-deleted-open");
+      editorMgr.resetEditor();
+      assert.equal(
+        undoBridge.stagedRecords.size,
+        0,
+        "resetEditor() after deleteHistory/trash/404 must not re-stage deleted Undo history in RAM"
+      );
+
+      // 7. Unmounted same-doc version bump (e.g. save completion while in ModePreview) flushes dirty
+      //    preservedMountState before clearing preservedMountState (Minor 2)
+      let previewSaveState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-preview-save",
+        version: 1,
+        body: "Saved",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      previewSaveState = previewSaveState.update({
+        changes: { from: 5, to: 5, insert: " Text" },
+        userEvent: "input.type",
+      }).state;
+      editorMgr.view = null;
+      editorMgr.currentDocId = "doc-preview-save";
+      editorMgr.currentSyncVersion = 1;
+      editorMgr.currentReadOnly = false;
+      editorMgr.preservedMountState = {
+        docId: "doc-preview-save",
+        version: 1,
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+        state: previewSaveState,
+        scrollTop: 0,
+        topVisibleLine: null,
+        foldedRanges: [],
+        hadFocus: false,
+      };
+      editorMgr.markHistorySnapshotDirty("doc-preview-save");
+      editorMgr.syncDocument({
+        docId: "doc-preview-save",
+        version: 2,
+        body: "Saved Text",
+        format: "markdown",
+        readOnly: false,
+        resetHistory: false,
+        placeholder: "",
+      });
+      assert.equal(savedSnapshots.has("doc-preview-save"), true, "flushes dirty preservedMountState on same-doc version bump");
+
+      // 8. Cross-user auth switch (clearAllInMemory -> onOwnerUpdated('user-bob') -> resetEditor())
+      //    must NEVER re-stage user-alice's live EditorState under user-bob (Critical 1)
+      undoBridge.setActiveOwner("user-alice");
+      let aliceState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "alice-offline-doc",
+        version: 1,
+        body: "Alice confidential",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      aliceState = aliceState.update({
+        changes: { from: 18, to: 18, insert: " edit" },
+        userEvent: "input.type",
+      }).state;
+      editorMgr.currentDocId = "alice-offline-doc";
+      editorMgr.currentReadOnly = false;
+      editorMgr.preservedMountState = {
+        docId: "alice-offline-doc",
+        version: 1,
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+        state: aliceState,
+        scrollTop: 0,
+        topVisibleLine: null,
+        foldedRanges: [],
+        hadFocus: false,
+      };
+      undoBridge.clearAllInMemory();
+      undoBridge.onOwnerUpdated("user-bob");
+      editorMgr.resetEditor();
+      assert.equal(
+        undoBridge.stagedRecords.size,
+        0,
+        "resetEditor() must never stage previous owner's document under newly authenticated user-bob"
+      );
+
+      // 9. refreshUnmountedHistoryState() must not delete valid history when pendingSync is absent (Minor 1)
+      deletedDocs.length = 0;
+      undoBridge.setActiveOwner("user-alice");
+      undoBridge.stageLiveSnapshotForActiveOwner({
+        docId: "doc-rewarm-safe",
+        lfBody: "Non-empty body",
+        rawHistory: snap.rawHistory,
+      });
+      editorMgr.view = null;
+      editorMgr.currentDocId = "doc-rewarm-safe";
+      editorMgr.currentReadOnly = false;
+      editorMgr.pendingSync = null;
+      editorMgr.refreshUnmountedHistoryState();
+      assert.equal(deletedDocs.length, 0, "missing pendingSync must not trigger false hash-mismatch deletion");
+      assert.equal(undoBridge.stagedRecords.size, 1);
+    } finally {
+      editorMgr.resetEditor();
+      undoBridge.dispose();
+      setBridge("undoHistory", prevUndoBridge);
     }
   });
 });

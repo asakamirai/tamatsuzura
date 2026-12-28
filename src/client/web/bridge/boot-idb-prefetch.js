@@ -1,6 +1,6 @@
-// TamaTsuzura Wasm-Parallel Single-Transaction IndexedDB Preread Controller (M83 Phase 2 / P-BOOT-03)
+// TamaTsuzura Wasm-Parallel Single-Transaction IndexedDB Preread Controller (M83 Phase 2 / M86)
 // Opens IndexedDB in parallel with Wasm compilation/instantiation and reads auth_profile plus
-// the 8 document-critical object stores for the target document in a SINGLE read-only transaction,
+// the 9 document-critical object stores for the target document in a SINGLE read-only transaction,
 // chaining document reads synchronously inside auth_profile.onsuccess once ownerId is resolved.
 // Uses a raw-body-separated BOOT1 envelope to eliminate large JSON escaping/parsing overhead,
 // enforces strictly one-shot consumption, and discards immediately on 401/user mismatch/local writes.
@@ -9,6 +9,7 @@ import {
   DEFAULT_BOOT_PREFETCH_TTL_MS,
   ffiOk,
   isNonEmptyString,
+  utf8ByteLength,
 } from "./constants.js";
 import {
   deriveAppBaseFromLocationPathname,
@@ -20,6 +21,7 @@ import {
   CACHED_DOCS_STORE,
   CACHED_DOC_BODIES_STORE,
   CURSOR_POSITIONS_STORE,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   PENDING_SAVES_STORE,
@@ -47,6 +49,7 @@ const BOOT_DOC_CRITICAL_STORES = [
   SYNC_CONFLICTS_STORE,
   CURSOR_POSITIONS_STORE,
   DOC_VIEW_MODES_STORE,
+  DOC_UNDO_HISTORY_STORE,
   USER_EXT_PREFS_STORE,
 ];
 
@@ -101,35 +104,6 @@ function isCachedAuthProfileValidForPreread(profile, nowMs) {
     effectiveExpiry = Math.min(serverExpMs, effectiveExpiry);
   }
   return nowMs < effectiveExpiry;
-}
-
-function utf8ByteLength(str) {
-  if (typeof str !== "string" || str.length === 0) {
-    return 0;
-  }
-  let bytes = 0;
-  for (let i = 0; i < str.length; i += 1) {
-    const code = str.charCodeAt(i);
-    if (code <= 0x7f) {
-      bytes += 1;
-    } else if (code <= 0x7ff) {
-      bytes += 2;
-    } else if (code >= 0xd800 && code <= 0xdbff) {
-      if (i + 1 < str.length) {
-        const next = str.charCodeAt(i + 1);
-        if (next >= 0xdc00 && next <= 0xdfff) {
-          bytes += 4;
-          i += 1;
-          continue;
-        }
-      }
-      // Unpaired high surrogate encodes to U+FFFD (3 UTF-8 bytes)
-      bytes += 3;
-    } else {
-      bytes += 3;
-    }
-  }
-  return bytes;
 }
 
 // Encodes document local bootstrap data into a raw-body-separated BOOT1 envelope:
@@ -289,6 +263,11 @@ export function createBootIdbPrefetchController(target, options = {}) {
       : DEFAULT_BOOT_PREFETCH_TTL_MS;
 
   const createdAt = nowImpl();
+  const undoBridgeAtStart = getBridge("undoHistory");
+  const initialUndoGlobalGen =
+    undoBridgeAtStart && typeof undoBridgeAtStart.globalClearGen === "number"
+      ? undoBridgeAtStart.globalClearGen
+      : 0;
   let discarded = false;
   let authClaimed = false;
   let authReleased = false;
@@ -328,6 +307,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
         let syncConflict = null;
         let cursorPosition = null;
         let docViewMode = null;
+        let undoHistoryRecord = null;
         let userExtPrefs = null;
 
         const issueGet = (storeName, key, onVal) => {
@@ -412,6 +392,11 @@ export function createBootIdbPrefetchController(target, options = {}) {
               docViewMode = norm;
             }
           });
+          issueGet(DOC_UNDO_HISTORY_STORE, compositeKey, (val) => {
+            if (val && val.ownerId === uid && val.docId === docId) {
+              undoHistoryRecord = val;
+            }
+          });
           issueGet(USER_EXT_PREFS_STORE, uid, (val) => {
             if (val && val.ownerId === uid) {
               userExtPrefs = val;
@@ -439,6 +424,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
               syncConflict,
               cursorPosition,
               docViewMode,
+              undoHistoryRecord,
               userExtPrefs,
               cachedTemplates: [],
               recentDocIds: [],
@@ -637,6 +623,20 @@ export function createBootIdbPrefetchController(target, options = {}) {
       const data = settled.bootstrapData;
       settled.bootstrapData = null;
       bootstrapReleased = true;
+      const undoBridge = getBridge("undoHistory");
+      if (
+        undoBridge &&
+        (!undoBridgeAtStart || undoBridge === undoBridgeAtStart) &&
+        (typeof undoBridge.globalClearGen !== "number" ||
+          undoBridge.globalClearGen === initialUndoGlobalGen) &&
+        typeof undoBridge.setActiveOwner === "function" &&
+        (!undoBridge.activeOwnerId || undoBridge.activeOwnerId === ownerId)
+      ) {
+        undoBridge.setActiveOwner(ownerId);
+        if (data.undoHistoryRecord && typeof undoBridge.stageRecord === "function") {
+          undoBridge.stageRecord(data.undoHistoryRecord);
+        }
+      }
       const envelope = encodeDocumentLocalBootstrapEnvelope(data);
       releaseIfDone();
       return envelope;

@@ -1,4 +1,4 @@
-// IndexedDB schema (v9), staged oldVersion upgrades, composite key helpers, and shared connection management.
+// IndexedDB schema (v10), staged oldVersion upgrades, composite key helpers, and shared connection management.
 
 import {
   AUTH_PROFILE_KEY,
@@ -12,6 +12,7 @@ import {
   DB_NAME,
   DB_VERSION,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
@@ -20,8 +21,12 @@ import {
   MAX_CURSOR_POSITIONS_COUNT,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_FOLDED_RANGES_COUNT,
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_HISTORY_DOCS,
+  MAX_UNDO_HISTORY_STEPS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
+  UNDO_HISTORY_IDLE_DEBOUNCE_MS,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
   isNonEmptyString,
@@ -445,6 +450,9 @@ function upgradeTamatsuzuraDb(db, tx, oldVersion = 0) {
   if (!db.objectStoreNames.contains(DOC_VIEW_MODES_STORE)) {
     db.createObjectStore(DOC_VIEW_MODES_STORE, { keyPath: ["ownerId", "docId"] });
   }
+  if (!db.objectStoreNames.contains(DOC_UNDO_HISTORY_STORE)) {
+    db.createObjectStore(DOC_UNDO_HISTORY_STORE, { keyPath: ["ownerId", "docId"] });
+  }
 
   // Lossless v8 -> v9 migration: move high-churn `recentDocIds` into `user_local_state`
   // and large `cachedTemplates` into `cached_templates`, stripping both fields from `user_ext_prefs`.
@@ -611,6 +619,7 @@ export {
   DB_NAME,
   DB_VERSION,
   DISPLAY_SETTINGS_STORAGE_KEY,
+  DOC_UNDO_HISTORY_STORE,
   DOC_VIEW_MODES_STORE,
   DRAFTS_STORE,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
@@ -619,8 +628,12 @@ export {
   MAX_CURSOR_POSITIONS_COUNT,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_FOLDED_RANGES_COUNT,
+  MAX_UNDO_HISTORY_BYTES,
+  MAX_UNDO_HISTORY_DOCS,
+  MAX_UNDO_HISTORY_STEPS,
   PENDING_SAVES_STORE,
   SYNC_CONFLICTS_STORE,
+  UNDO_HISTORY_IDLE_DEBOUNCE_MS,
   USER_EXT_PREFS_STORE,
   USER_LOCAL_STATE_STORE,
   clampNonNegativeCursorInt,
