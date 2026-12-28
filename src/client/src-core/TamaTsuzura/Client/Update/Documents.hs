@@ -1840,8 +1840,11 @@ handleDocumentCreated env seqNo eDoc =
                         Nothing     -> createLocalOfflineDocumentWithFolder env mPendingFolder
                     scheduleReconnectProbeIfOnline env
                 _ -> do
-                    let shouldReloadList :: Bool
-                        shouldReloadList = wsBefore.list.pendingListReloadAfterCreate
+                    let fromTrashReload :: Bool
+                        fromTrashReload = wsBefore.list.pendingListReloadAfterCreate
+
+                        shouldReloadList :: Bool
+                        shouldReloadList = fromTrashReload || wsBefore.list.isLoadingDocuments
                     modify $ \ s ->
                         let base :: ClientState
                             base = modifyWorkspace
@@ -1857,8 +1860,8 @@ handleDocumentCreated env seqNo eDoc =
                                 (Right _, Just _) -> setAutoDismissNotice env.messages.templateUi.noticeDocCreatedFromTemplate base
                                 _                 -> base
                         in  case eDoc of
-                                Right _ | shouldReloadList -> modifyWorkspace (\ w -> w { list = w.list { filterState = defaultFilterState } }) withNotice
-                                _                          -> withNotice
+                                Right _ | fromTrashReload -> modifyWorkspace (\ w -> w { list = w.list { filterState = defaultFilterState } }) withNotice
+                                _                         -> withNotice
                     syncEditorFromCurrentState env False
                     case eDoc of
                         Right doc -> do

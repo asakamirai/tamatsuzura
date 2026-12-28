@@ -22,6 +22,8 @@ module TamaTsuzura.Client.Update.Nav
     , discardLocalUnsyncedDocument
     , loadAuthenticatedWorkspace
     , executeNavigation
+    , executeWorkspaceShortcutAction
+    , consumePendingWorkspaceShortcut
     ) where
 
 import           Control.Monad                   (unless, when)
@@ -92,6 +94,7 @@ import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
     , HistoryMode(..)
+    , PwaShortcutAction(..)
     , formatAppRoute
     )
 import           TamaTsuzura.Common.Api
@@ -163,6 +166,7 @@ import           TamaTsuzura.Client.State
     , workspaceMaybe
     , workspaceWithMode
     , withWorkspaceOr
+    , modifyDevice
     , modifyWorkspace
     , modifyWorkspaceWithDevice
     , advanceResetCountersFrom
@@ -177,7 +181,9 @@ import           TamaTsuzura.Client.State
     , InspectorTab(..)
     , closeDiffBeforeSaveModal
     , closeModalIf
+    , conflictMergeMaybe
     , ActiveEditor(..)
+    , ActiveSaveOp(..)
     , FilterState(..)
     , selectedDocId
     , selectedDocumentMaybe
@@ -213,7 +219,9 @@ import           TamaTsuzura.Client.State.Helpers
     , buildListQueryFromFilter
     , sessionListUiToFilterContext
     , isCurrentDocumentDirty
+    , isSwrPending
     , closeSettingsModalStateIfIdle
+    , hasActiveBatchJob
     , hasBlockingModalOpen
     , setAutoDismissNotice
     , setAutoDismissNoticeIfEmpty
@@ -240,6 +248,7 @@ import           TamaTsuzura.Client.Update.Core
     , reloadTagsAndFolders
     , reloadDocumentsForCurrentFilter
     , withAuthedApi
+    , closeBackupZipModalIfIdle
     , executeLogout
     , markConflictInTrash
     , applyConflictToEditor
@@ -294,44 +303,90 @@ triggerSessionBootstrapWithNetworkCheck env checkNetwork = do
             pure (OfflineSyncAct (NetworkStatusChanged (if online then NetworkOnline else NetworkOffline)))
     io (AuthAct . AuthSessionChecked nextAuthSeq <$> getCurrentUserWithDozeRetry env env.apiClient)
 
--- | オンライン認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
--- 起動時オープン優先順位: 明示的 @/documents/\<id\>@ URL > PWA スタンドアロン最終閲覧文書 > 通常一覧＆ドラフト自動復元。
+-- | オンライン認証確立後、初期ルート・PWA App Shortcuts・PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 / M86)。
+-- 起動時オープン優先順位: 明示的 @/documents/\<id\>@ URL > PWA App Shortcuts (@?action=new@ / @?action=list@) > PWA スタンドアロン最終閲覧文書 > 通常一覧＆ドラフト自動復元。
 -- 初期 URL 読み取り ('initialRoutePending') や別ユーザーキャッシュスクラブ ('bootAuthScrubPending') が
 -- 未完了の場合は到着側へ委ね、同一認証セッションで二重起動しないよう冪等化する。
 bootstrapAuthenticatedWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 bootstrapAuthenticatedWorkspace env = do
     st <- get
-    for_ (workspaceMaybe st) $ \ ws ->
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
         unless (st.device.routing.initialRoutePending
                 || ws.account.workspaceLoad.bootAuthScrubPending
                 || ws.account.workspaceLoad.workspaceBootstrapped) $ do
-            let mTargetDoc :: Maybe (DocumentId, Bool)
-                mTargetDoc = resolveBootDocumentTarget st
+            let mShortcut :: Maybe PwaShortcutAction
+                mShortcut = st.device.routing.pendingShortcutAction
+
+                mTargetDoc :: Maybe (DocumentId, Bool)
+                mTargetDoc = case mShortcut of
+                    Just _  -> Nothing
+                    Nothing -> resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
-                ( d { pwaRestoreDocId = Nothing }
+                ( d
+                    { pwaRestoreDocId = Nothing
+                    , routing         = d.routing
+                        { pendingShortcutAction        = Nothing
+                        , suppressInitialDraftAutoOpen =
+                            isJust mShortcut || d.routing.suppressInitialDraftAutoOpen
+                        }
+                    , bootSessionUi   = case mShortcut of
+                        Just ShortcutCreateNew -> Nothing
+                        _                      -> d.bootSessionUi
+                    }
                 , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
-            case mTargetDoc of
-                Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
-                Nothing                             -> loadAuthenticatedWorkspace env
+            case mShortcut of
+                Just ShortcutOpenList -> do
+                    io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                    modifyWorkspaceM (\ w -> w { editor = w.editor { mobilePane = PaneList } })
+                    loadAuthenticatedWorkspace env
+                Just ShortcutCreateNew -> do
+                    loadAuthenticatedWorkspace env
+                    executeNavigation env NavCreateDocument
+                Nothing -> case mTargetDoc of
+                    Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
+                    Nothing                             -> loadAuthenticatedWorkspace env
 
 -- | オフラインキャッシュ認証確立後、初期ルートと PWA スタンドアロン最終閲覧記憶に応じて文書ファースト起動と一覧起動を分岐する (M73 Phase 1 / Phase 2)。
 bootstrapOfflineWorkspace :: ClientEnv -> Effect () () ClientState ClientAction
 bootstrapOfflineWorkspace env = do
     st <- get
-    for_ (workspaceMaybe st) $ \ ws ->
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
         unless (st.device.routing.initialRoutePending
                 || ws.account.workspaceLoad.bootAuthScrubPending
                 || ws.account.workspaceLoad.workspaceBootstrapped) $ do
-            let mTargetDoc :: Maybe (DocumentId, Bool)
-                mTargetDoc = resolveBootDocumentTarget st
+            let mShortcut :: Maybe PwaShortcutAction
+                mShortcut = st.device.routing.pendingShortcutAction
+
+                mTargetDoc :: Maybe (DocumentId, Bool)
+                mTargetDoc = case mShortcut of
+                    Just _  -> Nothing
+                    Nothing -> resolveBootDocumentTarget st
             modifyWorkspaceWithDeviceM $ \ d w ->
-                ( d { pwaRestoreDocId = Nothing }
+                ( d
+                    { pwaRestoreDocId = Nothing
+                    , routing         = d.routing
+                        { pendingShortcutAction        = Nothing
+                        , suppressInitialDraftAutoOpen =
+                            isJust mShortcut || d.routing.suppressInitialDraftAutoOpen
+                        }
+                    , bootSessionUi   = case mShortcut of
+                        Just ShortcutCreateNew -> Nothing
+                        _                      -> d.bootSessionUi
+                    }
                 , w { account = w.account { workspaceLoad = w.account.workspaceLoad { workspaceBootstrapped = True } } }
                 )
-            case mTargetDoc of
-                Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
-                Nothing                             -> loadOfflineWorkspace env
+            case mShortcut of
+                Just ShortcutOpenList -> do
+                    io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                    modifyWorkspaceM (\ w -> w { editor = w.editor { mobilePane = PaneList } })
+                    loadOfflineWorkspace env
+                Just ShortcutCreateNew -> do
+                    loadOfflineWorkspace env
+                    executeNavigation env NavCreateDocument
+                Nothing -> case mTargetDoc of
+                    Just (targetId, fromPwaHomeRestore) -> loadDocumentFirstWorkspaceWithOrigin env fromPwaHomeRestore targetId
+                    Nothing                             -> loadOfflineWorkspace env
 
 resolveBootDocumentTarget :: ClientState -> Maybe (DocumentId, Bool)
 resolveBootDocumentTarget st = case st.device.routing.pendingDeepLinkDocId of
@@ -811,6 +866,7 @@ reconcileFailedDeepLinkRoute env = do
                                     , autoOpeningDraftId = Nothing
                                     , mobilePane         = PaneList
                                     }
+                                , ui       = w.ui { zenModeActive = False }
                                 }
                             )
                         )
@@ -1609,6 +1665,7 @@ executeNavigation env nav = case nav of
                                     , autoOpeningDraftId = Nothing
                                     , mobilePane         = PaneList
                                     }
+                                , ui       = w.ui { zenModeActive = False }
                                 }
                             )
                         )
@@ -1676,3 +1733,109 @@ executeNavigation env nav = case nav of
                 Nothing ->
                     createLocalOfflineDocumentWithFolder clientEnv mTargetFolder
             _ -> pure ()
+
+-- | 生存中ワークスペースに対する PWA App Shortcut アクション ('ShortcutCreateNew' / 'ShortcutOpenList') を
+-- 未保存変更保護 ('PendingNavigation')・進行中バッチ／マージ保護付きで実行する (M86 P-PWA-04)。
+executeWorkspaceShortcutAction :: ClientEnv -> PwaShortcutAction -> Effect () () ClientState ClientAction
+executeWorkspaceShortcutAction env scAct = do
+    st <- get
+    for_ (workspaceWithMode st) $ \ (mode, ws) ->
+        unless (isSwrPending st
+                || ws.ui.isLoggingOut
+                || hasActiveBatchJob st
+                || isJust (conflictMergeMaybe st)
+                || isJust ws.editor.activeSave
+                || isJust ws.editor.mutatingDocumentId
+                || isJust ws.editor.restoringRevisionDoc
+                || ws.list.isCreatingDocument
+                || ws.list.isImportingDocument
+                || isJust ws.organize.duplicatingDocId
+                || ws.organize.bulkOrganize.isMutating
+                || ws.transfer.bulkTrash.isBulkTrashMutating) $
+            case scAct of
+                ShortcutCreateNew ->
+                    if isCurrentDocumentDirty st
+                        then modify $ \ s ->
+                            modifyWorkspace
+                                (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav NavCreateDocument) } })
+                                (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                        else do
+                            modify $ \ s ->
+                                modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } })
+                                    (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                                    & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || m == ModalDraftCenter)
+                            executeNavigation env NavCreateDocument
+                ShortcutOpenList
+                    | isNothing ws.editor.activeEditor && isNothing ws.editor.openingDocumentId && ws.editor.mobilePane == PaneList -> do
+                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                        modify $ \ s ->
+                            modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    ( d { routing = d.routing { pendingDeepLinkDocId = Nothing } }
+                                    , w { ui = w.ui { zenModeActive = False } }
+                                    )
+                                )
+                                (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                                & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || m == ModalDraftCenter)
+                        syncBrowserUrl env HistoryReplace RouteHome
+                        ensureSidebarWorkspaceLoaded env
+                    | isCurrentDocumentDirty st ->
+                        modify $ \ s ->
+                            modifyWorkspace
+                                (\ w -> w { ui = w.ui { activeConfirm = Just (DlgPendingNav (NavLaunchQueueRoute RouteHome)) } })
+                                (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s))
+                    | otherwise -> do
+                        flushSelectedCursorPosition env
+                        io_ (env.offlineStore.clearPwaLastOpenedDoc (toText st.device.routing.appBasePath) (Just (authModeUserId mode)) Nothing)
+                        modify $ \ s ->
+                            modifyWorkspaceWithDevice
+                                (\ d w ->
+                                    ( d
+                                        { routing = d.routing
+                                            { pendingDeepLinkDocId = Nothing
+                                            , openingHistoryMode   = Nothing
+                                            , openingFromDeepLink  = False
+                                            }
+                                        }
+                                    , w
+                                        { organize = w.organize { savedSearch = w.organize.savedSearch { pendingSearchJump = Nothing } }
+                                        , editor   = w.editor
+                                            { openingDocumentId  = Nothing
+                                            , autoOpeningDraftId = Nothing
+                                            , mobilePane         = PaneList
+                                            }
+                                        , ui       = w.ui { zenModeActive = False }
+                                        }
+                                    )
+                                )
+                                (clearSelectedDocumentState (closeBackupZipModalIfIdle (closeSettingsModalStateIfIdle s)))
+                                & closeModalIf (== ModalDraftCenter)
+                        resetEditorForDocumentLeave env
+                        syncBrowserUrl env HistoryPush RouteHome
+                        ensureSidebarWorkspaceLoaded env
+
+-- | SWR 認証確認・対象文書再検証の完了直後に、その間に @launchQueue@ 等から到着して保留されていた
+-- PWA App Shortcut アクション ('pendingShortcutAction') があれば取り出して実行する (M86 P-PWA-04)。
+-- 'swrPendingSave' によるオンライン保存 ('activeSave') が直前に開始されていた場合は、
+-- 保存完了後に自動実行されるよう 'pendingNavAfterSave' へ安全に引き継ぐ。
+consumePendingWorkspaceShortcut :: ClientEnv -> Effect () () ClientState ClientAction
+consumePendingWorkspaceShortcut env = do
+    st <- get
+    unless (isSwrPending st) $
+        for_ st.device.routing.pendingShortcutAction $ \ scAct -> do
+            modifyDeviceM (\ d -> d { routing = d.routing { pendingShortcutAction = Nothing } })
+            case workspaceMaybe st >>= (.editor.activeSave) of
+                Just saveOp ->
+                    let nextNav :: PendingNavigation
+                        nextNav = case scAct of
+                            ShortcutCreateNew -> NavCreateDocument
+                            ShortcutOpenList  -> NavLaunchQueueRoute RouteHome
+                    in  modifyWorkspaceM $ \ w -> w
+                            { ui = w.ui
+                                { pendingNavAfterSave = case w.ui.pendingNavAfterSave of
+                                    Just existing -> Just existing
+                                    Nothing       -> Just (saveOp.docId, nextNav)
+                                }
+                            }
+                Nothing ->
+                    executeWorkspaceShortcutAction env scAct

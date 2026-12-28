@@ -159,8 +159,10 @@ import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
     , HistoryMode(..)
+    , PwaShortcutAction(..)
     , RouteParseResult(..)
     , parseAppRoute
+    , parsePwaShortcutAction
     )
 import           TamaTsuzura.Client.Shortcuts
     ( ShortcutPlatform
@@ -355,6 +357,7 @@ import           TamaTsuzura.Client.Update.Nav
     , openDocumentWithMode
     , maybeOpenInitialDocument
     , loadAuthenticatedWorkspace
+    , executeWorkspaceShortcutAction
     )
 import           TamaTsuzura.Client.Update.Swr
     ( demoteSwrToOfflineCached
@@ -553,6 +556,7 @@ handlePwaRestoreTargetLoaded env seqNo mPwaDoc = do
     when (seqNo == st.device.authSessionSeq) $ do
         when (st.device.pwaStandaloneMode
                 && isNothing st.device.routing.pendingDeepLinkDocId
+                && isNothing st.device.routing.pendingShortcutAction
                 && not st.device.routing.suppressInitialDraftAutoOpen) $
             modifyDeviceM (\ d -> d { pwaRestoreDocId = mPwaDoc })
         stAfter <- get
@@ -567,6 +571,52 @@ handleInitialRouteLoaded env rawPath = do
     modifyDeviceM (\ d -> d { routing = d.routing { initialRoutePending = False } })
     stAfterPending <- get
     unless (isSwrPending stAfterPending) $
+        case parsePwaShortcutAction env.router.appBasePath rawPath of
+            Just scAct -> do
+                modify $ \ s ->
+                    let withPane :: ClientState
+                        withPane = case scAct of
+                            ShortcutOpenList  -> modifyWorkspace (\ w -> w { editor = w.editor { mobilePane = PaneList } }) s
+                            ShortcutCreateNew -> s
+                    in  modifyDevice
+                            (\ d -> d
+                                { routing = d.routing
+                                    { pendingDeepLinkDocId         = Nothing
+                                    , pendingShortcutAction        = Just scAct
+                                    , suppressInitialDraftAutoOpen = True
+                                    }
+                                , pwaRestoreDocId = Nothing
+                                , bootSessionUi   = case scAct of
+                                    ShortcutCreateNew -> Nothing
+                                    ShortcutOpenList  -> d.bootSessionUi
+                                }
+                            )
+                            withPane
+                syncBrowserUrl env HistoryReplace RouteHome
+                stNow <- get
+                case stNow.session of
+                    SessionWorkspace mode ws
+                        | not ws.account.workspaceLoad.bootAuthScrubPending
+                            && not ws.account.workspaceLoad.workspaceBootstrapped
+                            && not ws.cache.offlineStoreLoading
+                            && not ws.drafts.draftsLoading
+                            && not ws.cursorState.cursorPositionsLoading
+                            && not ws.cache.docViewModesLoading
+                            && isNothing ws.editor.openingDocumentId
+                            && isNothing ws.editor.activeEditor ->
+                            if isJust (authModeSession mode)
+                                then bootstrapAuthenticatedWorkspace env
+                                else bootstrapOfflineWorkspace env
+                        | not ws.account.workspaceLoad.bootAuthScrubPending
+                            && ws.account.workspaceLoad.workspaceBootstrapped -> do
+                            modifyDeviceM (\ d -> d { routing = d.routing { pendingShortcutAction = Nothing } })
+                            executeWorkspaceShortcutAction env scAct
+                    _ -> pure ()
+            Nothing ->
+                handleInitialStandardRoute
+  where
+    handleInitialStandardRoute :: Effect () () ClientState ClientAction
+    handleInitialStandardRoute =
         case parseAppRoute env.router.appBasePath rawPath of
             InvalidDocumentRoute{} -> do
                 modify $ \ s ->
@@ -607,16 +657,18 @@ handleInitialRouteLoaded env rawPath = do
                 enterPublicShareRoute env tok
             ParsedRoute (RouteDocument docId) -> do
                 modify $ \ s ->
-                    modifyWorkspace (\ w -> w { editor = w.editor { mobilePane = PaneEditor } })
-                        $ modifyDevice
-                            (\ d -> d
-                                { routing = d.routing
-                                    { pendingDeepLinkDocId         = Just docId
-                                    , suppressInitialDraftAutoOpen = False
+                    if isJust s.device.routing.pendingShortcutAction
+                        then s
+                        else modifyWorkspace (\ w -> w { editor = w.editor { mobilePane = PaneEditor } })
+                            $ modifyDevice
+                                (\ d -> d
+                                    { routing = d.routing
+                                        { pendingDeepLinkDocId         = Just docId
+                                        , suppressInitialDraftAutoOpen = False
+                                        }
                                     }
-                                }
-                            )
-                            s
+                                )
+                                s
                 stNow <- get
                 case stNow.session of
                     SessionWorkspace mode ws
@@ -639,7 +691,14 @@ handleInitialRouteLoaded env rawPath = do
                             maybeOpenInitialDocument env stNow.device.authSessionSeq
                     _ -> pure ()
             ParsedRoute RouteHome -> do
-                modifyDeviceM (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing, suppressInitialDraftAutoOpen = False } })
+                modifyDeviceM $ \ d -> d
+                    { routing = d.routing
+                        { pendingDeepLinkDocId         = Nothing
+                        , suppressInitialDraftAutoOpen =
+                            d.routing.suppressInitialDraftAutoOpen
+                                || isJust d.routing.pendingShortcutAction
+                        }
+                    }
                 stNow <- get
                 case stNow.session of
                     SessionWorkspace mode ws
@@ -816,6 +875,33 @@ handleLaunchQueueRouteReceived :: ClientEnv -> Text -> Effect () () ClientState 
 handleLaunchQueueRouteReceived env rawPath = do
     st <- get
     unless (isSettingsModalBusy st) $
+        case parsePwaShortcutAction env.router.appBasePath rawPath of
+            Just scAct -> case st.session of
+                SessionPublicShare _ prior _ -> do
+                    syncBrowserUrl env HistoryPush RouteHome
+                    exitPublicShareToPriorWithTarget env prior Nothing (Just scAct) Nothing
+                SessionWorkspace{} ->
+                    if isSwrPending st
+                        then modifyDeviceM (\ d -> d { routing = d.routing { pendingShortcutAction = Just scAct } })
+                        else executeWorkspaceShortcutAction env scAct
+                _ -> do
+                    modifyDeviceM $ \ d -> d
+                        { routing = d.routing
+                            { pendingDeepLinkDocId         = Nothing
+                            , pendingShortcutAction        = Just scAct
+                            , suppressInitialDraftAutoOpen = True
+                            }
+                        , pwaRestoreDocId = Nothing
+                        , bootSessionUi   = case scAct of
+                            ShortcutCreateNew -> Nothing
+                            ShortcutOpenList  -> d.bootSessionUi
+                        }
+                    syncBrowserUrl env HistoryReplace RouteHome
+            Nothing ->
+                handleStandardLaunchQueueRoute st
+  where
+    handleStandardLaunchQueueRoute :: ClientState -> Effect () () ClientState ClientAction
+    handleStandardLaunchQueueRoute st =
         case parseAppRoute env.router.appBasePath rawPath of
             InvalidDocumentRoute{} -> case st.session of
                 SessionWorkspace{} | isCurrentDocumentDirty st ->
@@ -949,16 +1035,28 @@ exitPublicShareToPrior ::
     -> Maybe DocumentId
     -> Maybe Text
     -> Effect () () ClientState ClientAction
-exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
+exitPublicShareToPrior clientEnv prior mTargetDoc =
+    exitPublicShareToPriorWithTarget clientEnv prior mTargetDoc Nothing
+
+exitPublicShareToPriorWithTarget ::
+       ClientEnv
+    -> PriorSessionAuth
+    -> Maybe DocumentId
+    -> Maybe PwaShortcutAction
+    -> Maybe Text
+    -> Effect () () ClientState ClientAction
+exitPublicShareToPriorWithTarget clientEnv prior mTargetDoc mShortcut mErr = case prior of
     PriorOnline session -> do
         modify $ \ s ->
             modifyDevice
                 (\ d -> d
                     { routing = d.routing
                         { pendingDeepLinkDocId         = mTargetDoc
-                        , suppressInitialDraftAutoOpen = False
+                        , pendingShortcutAction        = mShortcut
+                        , suppressInitialDraftAutoOpen = isJust mShortcut
                         }
-                    , lastError = mErr
+                    , pwaRestoreDocId = if isJust mShortcut then Nothing else d.pwaRestoreDocId
+                    , lastError       = mErr
                     }
                 )
                 (resetWorkspaceForAuthenticated session Nothing s)
@@ -969,9 +1067,11 @@ exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
                 (\ d -> d
                     { routing = d.routing
                         { pendingDeepLinkDocId         = mTargetDoc
-                        , suppressInitialDraftAutoOpen = False
+                        , pendingShortcutAction        = mShortcut
+                        , suppressInitialDraftAutoOpen = isJust mShortcut
                         }
-                    , lastError = mErr
+                    , pwaRestoreDocId = if isJust mShortcut then Nothing else d.pwaRestoreDocId
+                    , lastError       = mErr
                     }
                 )
                 (resetWorkspaceForOfflineCached profile Nothing s)
@@ -981,11 +1081,13 @@ exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
             { device = s.device
                 { routing = s.device.routing
                     { pendingDeepLinkDocId         = mTargetDoc
-                    , suppressInitialDraftAutoOpen = False
+                    , pendingShortcutAction        = mShortcut
+                    , suppressInitialDraftAutoOpen = isJust mShortcut
                     , pendingRouteError            = mErr
                     }
-                , lastError     = mErr
-                , resetCounters = advanceResetCountersFrom s
+                , pwaRestoreDocId = if isJust mShortcut then Nothing else s.device.pwaRestoreDocId
+                , lastError       = mErr
+                , resetCounters   = advanceResetCountersFrom s
                 }
             , session = SessionBooting
             }
@@ -995,10 +1097,12 @@ exitPublicShareToPrior clientEnv prior mTargetDoc mErr = case prior of
             { device = s.device
                 { routing = s.device.routing
                     { pendingDeepLinkDocId         = mTargetDoc
-                    , suppressInitialDraftAutoOpen = False
+                    , pendingShortcutAction        = mShortcut
+                    , suppressInitialDraftAutoOpen = isJust mShortcut
                     }
-                , lastError     = mErr
-                , resetCounters = advanceResetCountersFrom s
+                , pwaRestoreDocId = if isJust mShortcut then Nothing else s.device.pwaRestoreDocId
+                , lastError       = mErr
+                , resetCounters   = advanceResetCountersFrom s
                 }
             , session = SessionUnauthenticated form Nothing False
             }
@@ -1207,6 +1311,7 @@ handleOfflineAuthProfileLoaded env seqNo now eCachedProfile = do
                     stNow <- get
                     if stNow.device.pwaStandaloneMode
                         && isNothing stNow.device.routing.pendingDeepLinkDocId
+                        && isNothing stNow.device.routing.pendingShortcutAction
                         && isNothing stNow.device.pwaRestoreDocId
                         && not stNow.device.routing.suppressInitialDraftAutoOpen
                         then io (LifecycleAct . PwaRestoreTargetLoaded stNow.device.authSessionSeq <$> env.offlineStore.loadPwaLastOpenedDoc (toText stNow.device.routing.appBasePath) cached.user.id)
@@ -1243,7 +1348,10 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                             (\ d -> d
                                 { connectionStatus = ConnOnline
                                 , networkStatus    = NetworkOnline
-                                , routing          = d.routing { pendingDeepLinkDocId = Nothing }
+                                , routing          = d.routing
+                                    { pendingDeepLinkDocId  = Nothing
+                                    , pendingShortcutAction = Nothing
+                                    }
                                 }
                             )
                             (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
@@ -1315,7 +1423,10 @@ handleAuthSessionRevalidated env seqNo isManual eSession = do
                             (\ d -> d
                                 { connectionStatus = ConnOnline
                                 , networkStatus    = NetworkOnline
-                                , routing          = d.routing { pendingDeepLinkDocId = Nothing }
+                                , routing          = d.routing
+                                    { pendingDeepLinkDocId  = Nothing
+                                    , pendingShortcutAction = Nothing
+                                    }
                                 }
                             )
                             (resetWorkspaceForAuthenticated session (Just (NoticeAutoDismiss, env.messages.noticeLoggedIn)) s)
@@ -2867,6 +2978,7 @@ handleBootCachedAuthScrubChecked env seqNo mPrevUid mPwaDoc = do
                 for_ mPwaDoc $ \ pwaDocId ->
                     when (stCleared.device.pwaStandaloneMode
                             && isNothing stCleared.device.routing.pendingDeepLinkDocId
+                            && isNothing stCleared.device.routing.pendingShortcutAction
                             && not stCleared.device.routing.suppressInitialDraftAutoOpen) $
                         modifyDeviceM (\ d -> d { pwaRestoreDocId = Just pwaDocId })
                 bootstrapAuthenticatedWorkspace env

@@ -145,8 +145,10 @@ import           TamaTsuzura.Client.App
     , defaultFilterState
     , emptyAuthFormState
     , initialClientState
+    , DocsListTag
     , ReqSeq
     , VersionFetchTag
+    , initialReqSeq
     , mkReqSeq
     , mkSessionSeq
     , nextReqSeq
@@ -158,6 +160,7 @@ import           TamaTsuzura.Client.App
     , BacklinksState(..)
     , BridgeSyncState(..)
     , RoutingState(..)
+    , initialRoutingState
     , PreviewCacheState(..)
     , BulkExportState(..)
     , BulkTrashState(..)
@@ -332,10 +335,12 @@ import           TamaTsuzura.Client.Routing
     ( AppRoute(..)
     , BrowserRouter(..)
     , HistoryMode(..)
+    , PwaShortcutAction(..)
     , RouteParseResult(..)
     , formatAppRoute
     , noopBrowserRouter
     , parseAppRoute
+    , parsePwaShortcutAction
     )
 import           TamaTsuzura.Client.View              (formatIsoTimestampLocal, viewClient)
 import           TamaTsuzura.Common.Api
@@ -384,6 +389,7 @@ import           TamaTsuzura.Common.Auth
     , RegisterRequest(..)
     , UpdateProfileRequest(..)
     , UpdateTrashRetentionRequest(..)
+    , UserId
     , UserProfile(..)
     , mkPassword
     , mkUserId
@@ -426,6 +432,7 @@ import           TamaTsuzura.Common.Preferences
 import           TamaTsuzura.Common.Share
     ( SharePasscodeUpdate(..)
     , UpsertDocumentShareRequest(..)
+    , mkShareToken
     )
 import           TamaTsuzura.Common.Template
     ( DocumentTemplate(..)
@@ -5725,3 +5732,397 @@ spec = do
             (stConfirmedHomeLaunch, _) <- runActionQueue launchEnv [DocumentsAct ConfirmDiscardNavigation] stGuardedHomeLaunch
             selectedDocumentMaybe stConfirmedHomeLaunch `shouldBe` Nothing
             readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/")])
+
+        it "handles M86 Phase 3 PWA App Shortcuts (?action=new / ?action=list) across cold boot, offline, unauthenticated login, and live launchQueue with PendingNavigation guard (P-PWA-04)" $ do
+            sessionAlice <- mkSampleAuthSession "user-alice" "alice" (Just "アリス")
+            docA         <- mkSampleDocument "doc-shortcut-a" "既存文書A"
+            docNew1      <- mkSampleDocument "doc-shortcut-new-1" "無題"
+            docNew2      <- mkSampleDocument "doc-shortcut-new-2" "無題"
+            subBase      <- case parseAppBasePath "/editor" of
+                Just b  -> pure b
+                Nothing -> expectationFailure "Failed to parse /editor" >> fail "unreachable"
+
+            -- 1. Pure parsePwaShortcutAction validation (root & subdirectory, boundary & unknown query rejection)
+            parsePwaShortcutAction defaultAppBasePath "/?action=new" `shouldBe` Just ShortcutCreateNew
+            parsePwaShortcutAction defaultAppBasePath "/?action=list" `shouldBe` Just ShortcutOpenList
+            parsePwaShortcutAction defaultAppBasePath "/index.html?utm=1&action=new#top" `shouldBe` Just ShortcutCreateNew
+            parsePwaShortcutAction defaultAppBasePath "/documents/doc-1?action=new" `shouldBe` Nothing
+            parsePwaShortcutAction defaultAppBasePath "/shared/tok?action=list" `shouldBe` Nothing
+            parsePwaShortcutAction defaultAppBasePath "/?action=unknown" `shouldBe` Nothing
+            parsePwaShortcutAction defaultAppBasePath "/" `shouldBe` Nothing
+
+            parsePwaShortcutAction subBase "/editor/?action=new" `shouldBe` Just ShortcutCreateNew
+            parsePwaShortcutAction subBase "/editor?action=list" `shouldBe` Just ShortcutOpenList
+            parsePwaShortcutAction subBase "/editor/index.html?action=list" `shouldBe` Just ShortcutOpenList
+            parsePwaShortcutAction subBase "/?action=new" `shouldBe` Nothing
+            parsePwaShortcutAction subBase "/editor-other/?action=new" `shouldBe` Nothing
+            parsePwaShortcutAction subBase "/editor/documents/doc-1?action=new" `shouldBe` Nothing
+
+            let draftA :: StoredDraft
+                draftA = StoredDraft
+                    { docId         = docA.id
+                    , ownerId       = Just sessionAlice.user.id
+                    , titleInput    = "既存文書A（未保存ドラフト）"
+                    , body          = DocumentBody "前回編集中だった未保存本文"
+                    , format        = FormatMarkdown
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = docA.updatedAt
+                    , savedAt       = sampleLaterUtcTime
+                    }
+
+            navLogRef     <- newIORef ([] :: [(HistoryMode, Text)])
+            loggedInRef   <- newIORef (Just sessionAlice)
+            createSeqRef  <- newIORef (0 :: Int)
+            clearedPwaRef <- newIORef ([] :: [(Text, Maybe UserId, Maybe DocumentId)])
+            (baseScEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> do
+                    mSess <- readIORef loggedInRef
+                    case (req.method, req.url) of
+                        (MethodGet, "/api/health") ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict healthOk)))
+                        (MethodGet, "/api/me") -> case mSess of
+                            Nothing -> pure (Right (mkHttpResponse 401 (encodeStrict (mkApiError ErrUnauthorized "unauth" Nothing))))
+                            Just s  -> pure (Right (mkHttpResponse 200 (encodeStrict s)))
+                        (MethodPost, "/api/auth/login") -> do
+                            writeIORef loggedInRef (Just sessionAlice)
+                            pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                        (MethodPost, "/api/documents") -> do
+                            n <- readIORef createSeqRef
+                            writeIORef createSeqRef (n + 1)
+                            let createdDoc :: Document
+                                createdDoc = if n == 0 then docNew1 else docNew2
+                            pure (Right (mkHttpResponse 201 (encodeStrict createdDoc)))
+                        (MethodGet, u) | u == "/api/documents/" <> toText docA.id ->
+                            pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                        (MethodGet, u) | "/api/workspace/bootstrap" `Txt.isPrefixOf` u ->
+                            pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                                { documents   = Just (mkDocumentListResponse [toDocumentSummary docA] 1)
+                                , tags        = Just emptyTagListResponse
+                                , folders     = Just emptyFolderListResponse
+                                , templates   = Just (TemplateListResponse [])
+                                , preferences = Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                                , cursors     = Just (CursorPositionsResponse [])
+                                }
+                        _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right [draftA]))
+                (pure FilePickCancelled)
+
+            let mkScEnv :: Text -> ClientEnv
+                mkScEnv initPath = baseScEnv
+                    { router = BrowserRouter
+                        { appBasePath       = subBase
+                        , readPathname      = pure initPath
+                        , updateBrowserPath = \ mode p -> modifyIORef' navLogRef (<> [(mode, p)])
+                        }
+                    , offlineStore = noopOfflineStore
+                        { isViewportNarrow           = pure True
+                        , isPwaStandalone            = pure True
+                        , loadCachedAuthProfile      = pure (Right (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing)))
+                        , loadPwaLastOpenedDoc       = \ _ _ -> pure (Just docA.id)
+                        , clearPwaLastOpenedDoc      = \ base mUid mDid -> modifyIORef' clearedPwaRef (<> [(base, mUid, mDid)])
+                        , loadDocumentLocalBootstrap = Just $ \ uid did ->
+                            if uid == sessionAlice.user.id && did == docA.id
+                                then pure $ Right $ emptyDocumentLocalBootstrap
+                                    { cachedDocument = Just (CachedDocument uid docA sampleUtcTime)
+                                    , storedDraft    = Just draftA
+                                    }
+                                else pure (Right emptyDocumentLocalBootstrap)
+                        , checkLocalProtectedData    = Just (\ _ -> pure (Right emptyLocalProtectedDataSummary))
+                        }
+                    }
+
+            -- 2. Cold boot '/editor/?action=list' in standalone PWA mode with pwaLastOpenedDoc & unsaved draft:
+            --    suppresses SWR & pwaRestoreDocId & latest draft auto-open, scrubs URL, clears pwaLastOpenedDoc, and shows list
+            writeIORef navLogRef []
+            writeIORef clearedPwaRef []
+            (stBootList, _) <- runActionQueue (mkScEnv "/editor/?action=list") [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsBootList <- expectWorkspace stBootList
+            selectedDocumentMaybe stBootList `shouldBe` Nothing
+            wsBootList.editor.mobilePane `shouldBe` PaneList
+            readIORef navLogRef >>= (`shouldBe` [(HistoryReplace, "/editor/")])
+            readIORef clearedPwaRef >>= (`shouldBe` [("/editor", Just sessionAlice.user.id, Nothing)])
+
+            -- 3. Cold boot '/editor/?action=new' in standalone PWA mode with pwaLastOpenedDoc & unsaved draft:
+            --    suppresses SWR & pwaRestoreDocId, scrubs entry 1 to '/editor/' via replaceState, creates docNew1, and pushes '/editor/documents/<docNew1>'
+            writeIORef navLogRef []
+            writeIORef createSeqRef 0
+            (stBootNew, _) <- runActionQueue (mkScEnv "/editor/?action=new") [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsBootNew <- expectWorkspace stBootNew
+            selectedDocId stBootNew `shouldBe` Just docNew1.id
+            wsBootNew.editor.mobilePane `shouldBe` PaneEditor
+            any (\ s -> s.id == docNew1.id) wsBootNew.list.documentSummaries `shouldBe` True
+            readIORef navLogRef >>= (`shouldBe`
+                [ (HistoryReplace, "/editor/")
+                , (HistoryPush, "/editor/documents/" <> toText docNew1.id)
+                ])
+
+            -- 4. Live launchQueue '/editor/?action=new' while dirty opens DlgPendingNav NavCreateDocument;
+            --    Cancel preserves dirty edit, ConfirmDiscard creates docNew2
+            (stDirtyNew1, _) <- runActionQueue (mkScEnv "/editor/") [DocumentsAct (UpdateDraftTitle "未保存メモ")] stBootNew
+            writeIORef navLogRef []
+            (stGuardedLqNew, _) <- runActionQueue (mkScEnv "/editor/")
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/?action=new") ]
+                stDirtyNew1
+            pendingNavigationMaybe stGuardedLqNew `shouldBe` Just NavCreateDocument
+            selectedDocId stGuardedLqNew `shouldBe` Just docNew1.id
+            (stCancelledLqNew, _) <- runActionQueue (mkScEnv "/editor/") [DocumentsAct CancelPendingNavigation] stGuardedLqNew
+            pendingNavigationMaybe stCancelledLqNew `shouldBe` Nothing
+            selectedDocId stCancelledLqNew `shouldBe` Just docNew1.id
+
+            (stGuardedLqNew2, _) <- runActionQueue (mkScEnv "/editor/")
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/?action=new") ]
+                stCancelledLqNew
+            (stConfirmedLqNew, _) <- runActionQueue (mkScEnv "/editor/") [DocumentsAct ConfirmDiscardNavigation] stGuardedLqNew2
+            selectedDocId stConfirmedLqNew `shouldBe` Just docNew2.id
+            readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/documents/" <> toText docNew2.id)])
+
+            -- 5. Live launchQueue '/editor/?action=list' while dirty opens DlgPendingNav (NavLaunchQueueRoute RouteHome),
+            --    and ConfirmDiscard returns to list and clears pwaLastOpenedDoc
+            (stDirtyNew2, _) <- runActionQueue (mkScEnv "/editor/") [DocumentsAct (UpdateDraftTitle "一覧へ戻る前の変更")] stConfirmedLqNew
+            writeIORef navLogRef []
+            writeIORef clearedPwaRef []
+            (stGuardedLqList, _) <- runActionQueue (mkScEnv "/editor/")
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/?action=list") ]
+                stDirtyNew2
+            pendingNavigationMaybe stGuardedLqList `shouldBe` Just (NavLaunchQueueRoute RouteHome)
+            (stConfirmedLqList, _) <- runActionQueue (mkScEnv "/editor/") [DocumentsAct ConfirmDiscardNavigation] stGuardedLqList
+            wsConfirmedLqList <- expectWorkspace stConfirmedLqList
+            selectedDocumentMaybe stConfirmedLqList `shouldBe` Nothing
+            wsConfirmedLqList.editor.mobilePane `shouldBe` PaneList
+            readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/")])
+            readIORef clearedPwaRef >>= (`shouldBe` [("/editor", Just sessionAlice.user.id, Nothing)])
+
+            -- 6. Unauthenticated cold boot '/editor/?action=new' scrubs URL immediately and creates document right after login
+            writeIORef loggedInRef Nothing
+            writeIORef navLogRef []
+            writeIORef createSeqRef 0
+            let unauthScEnv :: ClientEnv
+                unauthScEnv = (mkScEnv "/editor/?action=new")
+                    { offlineStore = (mkScEnv "/editor/?action=new").offlineStore
+                        { loadCachedAuthProfile = pure (Right Nothing)
+                        }
+                    }
+            (stUnauthSc, _) <- runActionQueue unauthScEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            stUnauthSc.device.routing.pendingShortcutAction `shouldBe` Just ShortcutCreateNew
+            readIORef navLogRef >>= (`shouldBe` [(HistoryReplace, "/editor/")])
+            (stAfterLoginSc, _) <- runActionQueue unauthScEnv
+                [ AuthAct (UpdateAuthUsername "alice")
+                , AuthAct (UpdateAuthPassword "alice-secret-123")
+                , AuthAct SubmitAuthForm
+                ]
+                stUnauthSc
+            selectedDocId stAfterLoginSc `shouldBe` Just docNew1.id
+            stAfterLoginSc.device.routing.pendingShortcutAction `shouldBe` Nothing
+
+            -- 7. Offline cold boot '/editor/?action=new' creates local-* offline document cleanly
+            (offlineBaseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ _ -> pure (Left "offline"))
+                (pure (Right [draftA]))
+                (pure FilePickCancelled)
+            writeIORef navLogRef []
+            let offlineScEnv :: ClientEnv
+                offlineScEnv = offlineBaseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = subBase
+                        , readPathname      = pure "/editor/?action=new"
+                        , updateBrowserPath = \ mode p -> modifyIORef' navLogRef (<> [(mode, p)])
+                        }
+                    , offlineStore = noopOfflineStore
+                        { isBrowserOnline            = pure False
+                        , isViewportNarrow           = pure True
+                        , isPwaStandalone            = pure True
+                        , loadCachedAuthProfile      = pure (Right (Just (CachedAuthProfile sessionAlice.user sampleUtcTime Nothing)))
+                        , loadPwaLastOpenedDoc       = \ _ _ -> pure (Just docA.id)
+                        , listCachedDocumentSummaries = \ _ -> pure (Right [CachedDocumentSummary sessionAlice.user.id (toDocumentSummary docA) sampleUtcTime])
+                        }
+                    }
+            (stOfflineNew, _) <- runActionQueue offlineScEnv [LifecycleAct Initialize] (initialClientState bundledExtensions)
+            wsOfflineNew <- expectWorkspace stOfflineNew
+            case selectedDocId stOfflineNew of
+                Just createdLocalId -> do
+                    Txt.isPrefixOf "local-" (toText createdLocalId) `shouldBe` True
+                    Map.member createdLocalId wsOfflineNew.sync.pendingSaves `shouldBe` True
+                    wsOfflineNew.editor.mobilePane `shouldBe` PaneEditor
+                Nothing ->
+                    expectationFailure "Expected offline ?action=new boot to create and select a local-* document"
+
+            -- 8. Percent-encoded query (?action=%6eew), buffered launchQueue arriving BEFORE InitialRouteLoaded,
+            --    ConfirmSaveAndNavigate on ShortcutOpenList, concurrent DocumentCreated while isLoadingDocuments==True,
+            --    SWR + swrPendingSave queueing, SessionPublicShare exit, and M33 401/mismatch/logout/share scrub
+            parsePwaShortcutAction subBase "/editor/?action=%6eew" `shouldBe` Just ShortcutCreateNew
+            parsePwaShortcutAction subBase "/editor/?%61ction=%6cist" `shouldBe` Just ShortcutOpenList
+
+            -- 8a. Buffered LaunchQueueRouteReceived '/editor/?action=list' arriving BEFORE InitialRouteLoaded '/editor/'
+            --     preserves suppressInitialDraftAutoOpen=True so draftA is never auto-opened
+            let stPreInit :: ClientState
+                stPreInit = withDev
+                    (\ d -> d
+                        { pwaStandaloneMode = True
+                        , routing           = (initialRoutingState subBase) { initialRoutePending = True }
+                        }
+                    )
+                    (initialClientState bundledExtensions)
+            (stBufferedFirst, _) <- runActionQueue (mkScEnv "/editor/")
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/?action=list")
+                , LifecycleAct (InitialRouteLoaded "/editor/")
+                ]
+                stPreInit
+            stBufferedFirst.device.routing.pendingShortcutAction `shouldBe` Just ShortcutOpenList
+            stBufferedFirst.device.routing.suppressInitialDraftAutoOpen `shouldBe` True
+
+            -- 8b. ConfirmSaveAndNavigate on dirty docA + ShortcutOpenList saves docA first, then navigates to RouteHome
+            docASaved <- mkSampleDocument "doc-shortcut-a" "保存後タイトル"
+            (saveNavBaseEnv, _, _, _, _, _) <- mkFullMockClientEnv
+                (\ req -> case (req.method, req.url) of
+                    (MethodPut, u) | u == "/api/documents/" <> toText docA.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docASaved)))
+                    (MethodPost, "/api/documents") ->
+                        pure (Right (mkHttpResponse 201 (encodeStrict docNew1)))
+                    (MethodGet, u) | u == "/api/documents/" <> toText docA.id ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict docA)))
+                    (MethodGet, u) | u == "/api/documents" || "/api/documents?" `Txt.isPrefixOf` u ->
+                        pure (Right (mkHttpResponse 200 (encodeStrict (mkDocumentListResponse [toDocumentSummary docA, toDocumentSummary docNew1] 2))))
+                    _ -> pure (Right (mkHttpResponse 200 "{}"))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            writeIORef navLogRef []
+            let saveNavEnv :: ClientEnv
+                saveNavEnv = saveNavBaseEnv
+                    { router = BrowserRouter
+                        { appBasePath       = subBase
+                        , readPathname      = pure "/editor/"
+                        , updateBrowserPath = \ mode p -> modifyIORef' navLogRef (<> [(mode, p)])
+                        }
+                    }
+                stOpenDocA :: ClientState
+                stOpenDocA = withWs
+                    (\ ws -> ws
+                        { editor = ws.editor
+                            { activeEditor = Just (mkCleanActiveEditor docA)
+                            , mobilePane   = PaneEditor
+                            }
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
+            (stDirtyForSaveList, _) <- runActionQueue saveNavEnv
+                [ DocumentsAct (UpdateDraftTitle "保存後タイトル")
+                , LifecycleAct (LaunchQueueRouteReceived "/editor/?action=list")
+                ]
+                stOpenDocA
+            pendingNavigationMaybe stDirtyForSaveList `shouldBe` Just (NavLaunchQueueRoute RouteHome)
+            (stSavedAndListed, _) <- runActionQueue saveNavEnv
+                [ DocumentsAct ConfirmSaveAndNavigate ]
+                stDirtyForSaveList
+            selectedDocumentMaybe stSavedAndListed `shouldBe` Nothing
+            wsSavedAndListed <- expectWorkspace stSavedAndListed
+            wsSavedAndListed.editor.mobilePane `shouldBe` PaneList
+            readIORef navLogRef >>= (`shouldBe` [(HistoryPush, "/editor/")])
+
+            -- 8c. Concurrent DocumentCreated arriving while isLoadingDocuments == True reloads list and ignores stale pre-create listSeq
+            let staleListSeq :: ReqSeq DocsListTag
+                staleListSeq = nextReqSeq initialReqSeq
+                stLoadingList :: ClientState
+                stLoadingList = withWs
+                    (\ ws -> ws
+                        { list = ws.list
+                            { isLoadingDocuments = True
+                            , listRequestSeq     = staleListSeq
+                            , isCreatingDocument = True
+                            }
+                        }
+                    )
+                    (mkAuthenticatedStateFor sessionAlice)
+            (stAfterConcurrentCreate, _) <- runActionQueue saveNavEnv
+                [ DocumentsAct (DocumentCreated stLoadingList.device.authSessionSeq (Right docNew1))
+                , DocumentsAct (DocumentsLoaded stLoadingList.device.authSessionSeq staleListSeq (Right (mkDocumentListResponse [toDocumentSummary docA] 1)))
+                ]
+                stLoadingList
+            wsConcurrent <- expectWorkspace stAfterConcurrentCreate
+            any (\ s -> s.id == docNew1.id) wsConcurrent.list.documentSummaries `shouldBe` True
+
+            -- 8d. ModeSwrPending + swrPendingSave=True queues LaunchQueueRouteReceived '/editor/?action=new',
+            --     runs online save on promotion/revalidation, and then creates docNew1 via pendingNavAfterSave!
+            let swrProfile :: CachedAuthProfile
+                swrProfile = CachedAuthProfile sessionAlice.user sampleUtcTime Nothing
+                swrPayload :: SwrBootPayload
+                swrPayload = SwrBootPayload
+                    { cachedProfile  = swrProfile
+                    , targetDocId    = docA.id
+                    , fromPwaRestore = True
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id docA sampleUtcTime)
+                        }
+                    }
+                stBootForSwr :: ClientState
+                stBootForSwr = withDev
+                    (\ d -> d
+                        { pwaStandaloneMode = True
+                        , routing           = initialRoutingState subBase
+                        }
+                    )
+                    (initialClientState bundledExtensions)
+            (stInSwr, _) <- runActionQueue saveNavEnv
+                [ LifecycleAct (SwrBootProbeLoaded stBootForSwr.device.authSessionSeq initialReqSeq (Just docA.id) (Just swrPayload))
+                , DocumentsAct (UpdateDraftTitle "保存後タイトル")
+                , DocumentsAct SaveCurrentDocument
+                , LifecycleAct (LaunchQueueRouteReceived "/editor/?action=new")
+                ]
+                stBootForSwr
+            isSwrPending stInSwr `shouldBe` True
+            stInSwr.device.routing.pendingShortcutAction `shouldBe` Just ShortcutCreateNew
+            (stSwrPromotedAndCreated, _) <- runActionQueue saveNavEnv
+                [ AuthAct (AuthSessionChecked stInSwr.device.authSessionSeq (Right sessionAlice)) ]
+                stInSwr
+            stSwrPromotedAndCreated.device.routing.pendingShortcutAction `shouldBe` Nothing
+            selectedDocId stSwrPromotedAndCreated `shouldBe` Just docNew1.id
+
+            -- SWR 401 failure scrubs pendingShortcutAction to Nothing (M33)
+            (stInSwr2, _) <- runActionQueue saveNavEnv
+                [ LifecycleAct (SwrBootProbeLoaded stBootForSwr.device.authSessionSeq initialReqSeq (Just docA.id) (Just swrPayload))
+                , LifecycleAct (LaunchQueueRouteReceived "/editor/?action=new")
+                , AuthAct (AuthSessionChecked stBootForSwr.device.authSessionSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing))))
+                ]
+                stBootForSwr
+            stInSwr2.device.routing.pendingShortcutAction `shouldBe` Nothing
+
+            -- 8e. SessionPublicShare exit via live launchQueue '/editor/?action=new' & M33 scrub on public share / 401 / mismatch / logout
+            tokShare <- case mkShareToken "sharetok1234567890abcdef1234567890" of
+                Right t -> pure t
+                Left e  -> expectationFailure (show e) >> fail "unreachable"
+            let stWithQueuedSc :: ClientState
+                stWithQueuedSc = withDev
+                    (\ d -> d
+                        { routing = (initialRoutingState subBase)
+                            { pendingShortcutAction = Just ShortcutCreateNew
+                            }
+                        }
+                    )
+                    stOpenDocA
+            -- Entering /shared/<tok> scrubs pendingShortcutAction, and live launchQueue '?action=new' from public share exits & creates docNew1
+            (stEnteredShare, _) <- runActionQueue saveNavEnv
+                [ LifecycleAct (LaunchQueueRouteReceived ("/editor/shared/" <> toText tokShare)) ]
+                stWithQueuedSc
+            stEnteredShare.device.routing.pendingShortcutAction `shouldBe` Nothing
+            (stExitedShareNew, _) <- runActionQueue saveNavEnv
+                [ LifecycleAct (LaunchQueueRouteReceived "/editor/?action=new") ]
+                stEnteredShare
+            selectedDocId stExitedShareNew `shouldBe` Just docNew1.id
+
+            -- 401 session expiry, X-TamaTsuzura-User-Id mismatch, and explicit logout all scrub pendingShortcutAction
+            (stScrub401, _) <- runActionQueue saveNavEnv
+                [ DocumentsAct (DocumentLoaded stWithQueuedSc.device.authSessionSeq docA.id (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))) ]
+                stWithQueuedSc
+            stScrub401.device.routing.pendingShortcutAction `shouldBe` Nothing
+
+            (stScrubMismatch, _) <- runActionQueue saveNavEnv
+                [ DocumentsAct (DocumentLoaded stWithQueuedSc.device.authSessionSeq docA.id (Left (ClientAuthMismatch "user-bob"))) ]
+                stWithQueuedSc
+            stScrubMismatch.device.routing.pendingShortcutAction `shouldBe` Nothing
+
+            (stScrubLogout, _) <- runActionQueue saveNavEnv
+                [ AuthAct (LoggedOut stWithQueuedSc.device.authSessionSeq (Right ())) ]
+                stWithQueuedSc
+            stScrubLogout.device.routing.pendingShortcutAction `shouldBe` Nothing

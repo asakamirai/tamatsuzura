@@ -137,6 +137,7 @@ import           TamaTsuzura.Client.QuickPalette
     )
 import           TamaTsuzura.Client.Routing
     ( HistoryMode(..)
+    , PwaShortcutAction(..)
     )
 import           TamaTsuzura.Common.Auth
     ( UserId
@@ -618,6 +619,8 @@ data RoutingState = RoutingState
       -- ^ 'Initialize' で発行した初期 URL パス読み取り ('InitialRouteLoaded') の到着待ちか
     , pendingDeepLinkDocId         :: !(Maybe DocumentId)
       -- ^ 起動時 URL (@/documents/<docId>@) から指定された保留中のディープリンク文書 ID
+    , pendingShortcutAction        :: !(Maybe PwaShortcutAction)
+      -- ^ 起動時または未認証／SWR 中の @launchQueue@ から指定された保留中の PWA App Shortcut アクション (M86 P-PWA-04)
     , pendingRouteError            :: !(Maybe Text)
       -- ^ 起動時 URL 解析で検出したエラー文言 (認証ブートストラップ完了直後のリセットで消えないよう保持)
     , suppressInitialDraftAutoOpen :: !Bool
@@ -635,6 +638,7 @@ initialRoutingState :: AppBasePath -> RoutingState
 initialRoutingState initBasePath = RoutingState
     { initialRoutePending          = False
     , pendingDeepLinkDocId         = Nothing
+    , pendingShortcutAction        = Nothing
     , pendingRouteError            = Nothing
     , suppressInitialDraftAutoOpen = False
     , openingHistoryMode           = Nothing

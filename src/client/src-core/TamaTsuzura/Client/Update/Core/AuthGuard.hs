@@ -204,7 +204,15 @@ handleSessionExpired env = do
     modify $ \ s ->
         let expired :: ClientState
             expired = applySessionExpired env.messages s
-        in  modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } }) expired
+        in  modifyDevice
+                (\ d -> d
+                    { routing = d.routing
+                        { pendingDeepLinkDocId  = Nothing
+                        , pendingShortcutAction = Nothing
+                        }
+                    }
+                )
+                expired
     when (isNothing (publicShareViewMaybe st)) $
         syncBrowserUrl env HistoryReplace RouteHome
     case st.session of
@@ -291,7 +299,15 @@ handleAuthUserMismatch env = do
                 (Just env.messages.errSessionSwitchedOtherTab)
                 Nothing
                 s
-        in  modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } }) resetSt
+        in  modifyDevice
+                (\ d -> d
+                    { routing = d.routing
+                        { pendingDeepLinkDocId  = Nothing
+                        , pendingShortcutAction = Nothing
+                        }
+                    }
+                )
+                resetSt
     io_ $ do
         for_ mPrevUid env.offlineStore.cancelPendingLocalWrites
         env.draftStorage.setActiveDraftContext Nothing
@@ -374,7 +390,15 @@ finalizeLocalLogout env mPrevUid persist noticeMsg = do
                 Nothing
                 (Just (persist, noticeMsg))
                 s
-        in  modifyDevice (\ d -> d { routing = d.routing { pendingDeepLinkDocId = Nothing } }) resetSt
+        in  modifyDevice
+                (\ d -> d
+                    { routing = d.routing
+                        { pendingDeepLinkDocId  = Nothing
+                        , pendingShortcutAction = Nothing
+                        }
+                    }
+                )
+                resetSt
     io_ $ do
         env.draftStorage.setActiveDraftContext Nothing
         env.offlineStore.setActiveCursorContext Nothing
@@ -443,6 +467,7 @@ enterPublicShareRoute env token = do
                         { openingHistoryMode           = Nothing
                         , openingFromDeepLink          = False
                         , pendingDeepLinkDocId         = Nothing
+                        , pendingShortcutAction        = Nothing
                         , pendingRouteError            = Nothing
                         , suppressInitialDraftAutoOpen = True
                         }
@@ -483,6 +508,7 @@ enterInvalidPublicShareRoute env = do
                         { openingHistoryMode           = Nothing
                         , openingFromDeepLink          = False
                         , pendingDeepLinkDocId         = Nothing
+                        , pendingShortcutAction        = Nothing
                         , pendingRouteError            = Nothing
                         , suppressInitialDraftAutoOpen = True
                         }

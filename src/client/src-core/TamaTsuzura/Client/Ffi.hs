@@ -313,7 +313,7 @@ foreign import javascript unsafe
     jsReadDerivedAppBasePath :: IO JSVal
 
 foreign import javascript unsafe
-    "(() => { if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
+    "(() => { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.readBootOrCurrentPathname === 'function') { return pwaNav.readBootOrCurrentPathname(); } if (typeof window !== 'undefined' && window.location && typeof window.location.pathname === 'string') { return window.location.pathname; } return ''; })()"
     jsReadLocationPathname :: IO JSVal
 
 foreign import javascript unsafe
@@ -325,7 +325,7 @@ foreign import javascript unsafe
     jsPushBrowserPath :: JSVal -> IO ()
 
 foreign import javascript unsafe
-    "(() => { try { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.onHistoryUpdate === 'function') { pwaNav.onHistoryUpdate('replace', $1); } if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
+    "(() => { try { const pwaNav = globalThis.__tamatsuzura && globalThis.__tamatsuzura.pwaNav; if (pwaNav && typeof pwaNav.onHistoryUpdate === 'function') { pwaNav.onHistoryUpdate('replace', $1); } if (typeof window !== 'undefined' && window.history && typeof window.history.replaceState === 'function' && window.location) { if (window.location.pathname === $1 && !window.location.search) { return; } window.history.replaceState(null, '', $1); } } catch (_err) {} })()"
     jsReplaceBrowserPath :: JSVal -> IO ()
 
 foreign import javascript unsafe

@@ -68,6 +68,7 @@ import           TamaTsuzura.Client.Routing
     , RouteParseResult(..)
     , formatAppRoute
     , parseAppRoute
+    , parsePwaShortcutAction
     )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
@@ -176,6 +177,9 @@ import           TamaTsuzura.Client.Update.Core
     , triggerSaveCurrentDocument
     , withAuthedApi
     )
+import           TamaTsuzura.Client.Update.Nav
+    ( consumePendingWorkspaceShortcut
+    )
 import           TamaTsuzura.Client.Update.PrefsSync
     ( mergeLoadedCursorPositions
     )
@@ -201,25 +205,28 @@ triggerSwrBootProbe env = when swrCacheFirstEnabled $ do
     io $ do
         rawPath    <- env.router.readPathname
         standalone <- env.offlineStore.isPwaStandalone
-        case parseAppRoute st.device.routing.appBasePath rawPath of
-            ParsedRoute (RouteDocument docId) ->
-                probeForTarget authSeq mutSeq docId False
-            ParsedRoute RouteHome
-                | standalone -> do
-                    now  <- env.getCurrentUtcTime
-                    eCap <- env.offlineStore.loadCachedAuthProfile
-                    case eCap of
-                        Right (Just cap) | not (isCachedAuthProfileExpired now cap) -> do
-                            mPwaDoc <- env.offlineStore.loadPwaLastOpenedDoc appBase cap.user.id
-                            case mPwaDoc of
-                                Nothing ->
-                                    pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
-                                Just pwaDocId ->
-                                    probeWithVerifiedProfile authSeq mutSeq cap pwaDocId True
-                        _ ->
-                            pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
-            _ ->
+        case parsePwaShortcutAction st.device.routing.appBasePath rawPath of
+            Just _ ->
                 pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
+            Nothing -> case parseAppRoute st.device.routing.appBasePath rawPath of
+                ParsedRoute (RouteDocument docId) ->
+                    probeForTarget authSeq mutSeq docId False
+                ParsedRoute RouteHome
+                    | standalone -> do
+                        now  <- env.getCurrentUtcTime
+                        eCap <- env.offlineStore.loadCachedAuthProfile
+                        case eCap of
+                            Right (Just cap) | not (isCachedAuthProfileExpired now cap) -> do
+                                mPwaDoc <- env.offlineStore.loadPwaLastOpenedDoc appBase cap.user.id
+                                case mPwaDoc of
+                                    Nothing ->
+                                        pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
+                                    Just pwaDocId ->
+                                        probeWithVerifiedProfile authSeq mutSeq cap pwaDocId True
+                            _ ->
+                                pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
+                _ ->
+                    pure (LifecycleAct (SwrBootProbeLoaded authSeq mutSeq Nothing Nothing))
   where
     probeForTarget :: SessionSeq -> ReqSeq UserPrefsMutationTag -> DocumentId -> Bool -> IO ClientAction
     probeForTarget authSeq mutSeq docId fromPwa = do
@@ -275,10 +282,14 @@ handleSwrBootProbeLoaded env seqNo expectedMutSeq mPwaRestoreDoc mPayload = do
         for_ mPwaRestoreDoc $ \ pwaDocId ->
             when (st.device.pwaStandaloneMode
                     && isNothing st.device.routing.pendingDeepLinkDocId
+                    && isNothing st.device.routing.pendingShortcutAction
                     && not st.device.routing.suppressInitialDraftAutoOpen) $
                 modifyDeviceM (\ d -> d { pwaRestoreDocId = Just pwaDocId })
         stNow <- get
-        when (swrCacheFirstEnabled && isBootingSession stNow) $
+        when (swrCacheFirstEnabled
+                && isBootingSession stNow
+                && isNothing stNow.device.routing.pendingShortcutAction
+                && not stNow.device.routing.suppressInitialDraftAutoOpen) $
             for_ mPayload $ \ payload -> do
                 let uid :: UserId
                     uid = payload.cachedProfile.user.id
@@ -492,6 +503,7 @@ promoteSwrToAuthenticated env seqNo session swrDocId = do
                 modifyWorkspaceM (\ w -> w { account = w.account { workspaceLoad = w.account.workspaceLoad { swrPendingSave = False } } })
                 triggerSaveCurrentDocument env
             schedulePostOpenIdleHydration env
+            consumePendingWorkspaceShortcut env
 
 -- | SWR 先行表示中に通信不能でオフラインキャッシュ認証へ確定した際の非破壊降格。
 -- 'ActiveEditor'・CodeMirror 状態を維持したまま 'ModeOffline' へ確定する。
@@ -527,6 +539,7 @@ demoteSwrToOfflineCached env cachedUser = do
     syncEditorShortcuts env
     when hadPendingSave (triggerSaveCurrentDocument env)
     schedulePostOpenIdleHydration env
+    consumePendingWorkspaceShortcut env
 
 -- | SWR 先行表示中に 401・別ユーザー切替・キャッシュ期限切れを検知した際の M33 多層防御リセット。
 -- 未保存ドラフト・未同期保存キューを一切消去せず、進行中ローカル書込キャンセル・ユーザーキャッシュ消去・
@@ -585,7 +598,10 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
                 in  modifyDevice
                         (\ d -> d
                             { displaySettings = resetSyncedDisplayToBaseline s.device.guestDisplaySettings d.displaySettings
-                            , routing         = d.routing { pendingDeepLinkDocId = Nothing }
+                            , routing         = d.routing
+                                { pendingDeepLinkDocId  = Nothing
+                                , pendingShortcutAction = Nothing
+                                }
                             }
                         )
                         resetSt
@@ -599,7 +615,13 @@ teardownSwrOnAuthFailure env swrUser transitionToUnauth mErrMsg = do
                 modifyWorkspaceMode (const (ModeOffline swrUser))
                     $ modifyWorkspaceWithDevice
                         (\ d w ->
-                            ( d { displaySettings = resetSyncedDisplayToBaseline d.guestDisplaySettings d.displaySettings }
+                            ( d
+                                { displaySettings = resetSyncedDisplayToBaseline d.guestDisplaySettings d.displaySettings
+                                , routing         = d.routing
+                                    { pendingDeepLinkDocId  = Nothing
+                                    , pendingShortcutAction = Nothing
+                                    }
+                                }
                             , w { account = w.account { workspaceLoad = w.account.workspaceLoad { swrPendingSave = False } } }
                             )
                         )
@@ -807,6 +829,7 @@ handleSwrDocumentRevalidated env seqNo docId eDoc =
                                         schedulePostOpenIdleHydration env
                     _ ->
                         schedulePostOpenIdleHydration env
+                consumePendingWorkspaceShortcut env
 
 serverDocMatchesLocal :: Document -> Document -> Bool
 serverDocMatchesLocal localDoc serverDoc =

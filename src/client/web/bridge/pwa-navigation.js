@@ -356,7 +356,7 @@ function createPwaDeferredBackHistoryController(options = {}) {
       doc.removeEventListener("keydown", handleUserActivation, false);
     }
     if (win && typeof win.removeEventListener === "function") {
-      win.addEventListener("popstate", disarm);
+      win.removeEventListener("popstate", disarm);
     }
     listenersAttached = false;
   };
@@ -478,11 +478,174 @@ function createPwaDeferredBackHistoryController(options = {}) {
   };
 }
 
+const PWA_SHORTCUT_ACTIONS = Object.freeze(["new", "list"]);
+
+function extractPwaShortcutActionFromSearch(rawSearch = "") {
+  if (typeof rawSearch !== "string" || rawSearch.length === 0) {
+    return null;
+  }
+  const normalized = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  if (!normalized) {
+    return null;
+  }
+  try {
+    const params = new URLSearchParams(normalized);
+    const action = params.get("action");
+    return action === "new" || action === "list" ? action : null;
+  } catch (_err) {
+    const match = /(?:^|&)action=(new|list)(?:&|$)/.exec(normalized);
+    return match ? match[1] : null;
+  }
+}
+
+function isPwaRootPathname(rawPathname = "", appBasePath = "") {
+  if (typeof rawPathname !== "string" || rawPathname.trim().length === 0) {
+    return false;
+  }
+  const pathOnly = rawPathname.split("?")[0].split("#")[0];
+  const pathname = ("/" + pathOnly.replace(/^\/+/, "")).replace(/\/{2,}/g, "/");
+  const normalizedBase = normalizePwaAppBasePath(appBasePath);
+  let relPath = pathname;
+  if (normalizedBase.length > 0) {
+    if (pathname === normalizedBase) {
+      relPath = "/";
+    } else if (pathname.startsWith(`${normalizedBase}/`)) {
+      relPath = pathname.slice(normalizedBase.length);
+    } else {
+      return false;
+    }
+  }
+  return relPath === "/" || relPath === "/index.html";
+}
+
+function buildScrubbedShortcutUrl(rawPathname = "/", rawSearch = "", rawHash = "") {
+  const pathOnly =
+    typeof rawPathname === "string" && rawPathname.length > 0
+      ? ("/" + rawPathname.split("?")[0].split("#")[0].replace(/^\/+/, "")).replace(/\/{2,}/g, "/")
+      : "/";
+  const hashPart =
+    typeof rawHash === "string" && rawHash.length > 0
+      ? rawHash.startsWith("#")
+        ? rawHash
+        : `#${rawHash}`
+      : "";
+  if (typeof rawSearch !== "string" || rawSearch.length === 0) {
+    return `${pathOnly}${hashPart}`;
+  }
+  const normalizedSearch = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  if (!normalizedSearch) {
+    return `${pathOnly}${hashPart}`;
+  }
+  try {
+    const params = new URLSearchParams(normalizedSearch);
+    params.delete("action");
+    const remaining = params.toString();
+    return `${pathOnly}${remaining ? `?${remaining}` : ""}${hashPart}`;
+  } catch (_err) {
+    const filtered = normalizedSearch
+      .split("&")
+      .filter((pair) => pair.length > 0 && !pair.startsWith("action="))
+      .join("&");
+    return `${pathOnly}${filtered ? `?${filtered}` : ""}${hashPart}`;
+  }
+}
+
+function scrubWindowShortcutQueryIfPresent(win, appBasePath = "") {
+  if (
+    !win ||
+    !win.location ||
+    typeof win.location.pathname !== "string" ||
+    typeof win.location.search !== "string"
+  ) {
+    return null;
+  }
+  if (!isPwaRootPathname(win.location.pathname, appBasePath)) {
+    return null;
+  }
+  const action = extractPwaShortcutActionFromSearch(win.location.search);
+  if (action === null) {
+    return null;
+  }
+  if (win.history && typeof win.history.replaceState === "function") {
+    const hash = typeof win.location.hash === "string" ? win.location.hash : "";
+    const scrubbedUrl = buildScrubbedShortcutUrl(win.location.pathname, win.location.search, hash);
+    try {
+      win.history.replaceState(null, "", scrubbedUrl);
+    } catch (_err) {
+      // Non-fatal in synthetic environments without writable history
+    }
+  }
+  return action;
+}
+
+function createPwaBootShortcutController(options = {}) {
+  const hasExplicitWindow = Object.prototype.hasOwnProperty.call(options, "window");
+  const getWin = () =>
+    hasExplicitWindow ? options.window : typeof window !== "undefined" ? window : null;
+  const resolveAppBasePath =
+    typeof options.resolveAppBasePath === "function"
+      ? options.resolveAppBasePath
+      : () => "";
+
+  let capturedAction = null;
+  let capturedBootRoute = null;
+  let bootRouteCleared = false;
+
+  const captureAndScrub = (explicitAppBase) => {
+    const win = getWin();
+    const appBase = normalizePwaAppBasePath(
+      typeof explicitAppBase === "string" && explicitAppBase.length > 0
+        ? explicitAppBase
+        : resolveAppBasePath()
+    );
+    if (capturedAction !== null) {
+      scrubWindowShortcutQueryIfPresent(win, appBase);
+      return bootRouteCleared ? null : capturedBootRoute;
+    }
+    if (bootRouteCleared) {
+      return null;
+    }
+    const action = scrubWindowShortcutQueryIfPresent(win, appBase);
+    if (action === null) {
+      return null;
+    }
+    capturedAction = action;
+    capturedBootRoute = `${appBase}/?action=${action}`;
+    return capturedBootRoute;
+  };
+
+  const readBootOrCurrentPathname = (explicitAppBase) => {
+    if (!bootRouteCleared && capturedAction === null) {
+      captureAndScrub(explicitAppBase);
+    }
+    if (!bootRouteCleared && capturedBootRoute !== null) {
+      return capturedBootRoute;
+    }
+    const win = getWin();
+    return win && win.location && typeof win.location.pathname === "string"
+      ? win.location.pathname
+      : "";
+  };
+
+  const clearBootRoute = () => {
+    bootRouteCleared = true;
+  };
+
+  return {
+    captureAndScrub,
+    readBootOrCurrentPathname,
+    clearBootRoute,
+    wasCaptured: () => capturedAction !== null,
+    getCapturedAction: () => capturedAction,
+  };
+}
+
 /**
  * Validates and normalizes a Web App Launch Handler `LaunchParams.targetURL` into an
- * in-app pathname for SPA routing, or returns `null` when the launch should be a no-op
- * (cross-origin URL, out-of-scope path, initial cold launch already handled by location,
- * or start_url / home-screen app-icon tap `focus-existing` returning to the active workspace).
+ * in-app pathname (or App Shortcut `?action=new|list` route) for SPA routing, or returns `null`
+ * when the launch should be a no-op (cross-origin URL, out-of-scope path, initial cold launch
+ * already handled by location, or bare start_url / home-screen app-icon tap `focus-existing`
+ * returning to the active workspace).
  */
 function resolveLaunchQueueTargetPathname(
   targetUrlRaw,
@@ -491,6 +654,7 @@ function resolveLaunchQueueTargetPathname(
     currentPathname = "",
     appBasePath = "",
     isInitialLaunch = false,
+    initialShortcutAlreadyHandled = false,
   } = {}
 ) {
   if (typeof targetUrlRaw !== "string" || targetUrlRaw.trim().length === 0) {
@@ -522,10 +686,14 @@ function resolveLaunchQueueTargetPathname(
     }
   }
 
-  // Until M86 P-PWA-04 inspects explicit App Shortcut action queries (?action=new / ?action=list),
-  // any launch to the root start_url (even with tracking/WebAPK query params) is treated as focusing
-  // the existing workspace (or letting InitialRouteLoaded + pwaRestoreDocId handle cold boot).
   if (relPath === "/" || relPath === "/index.html") {
+    const shortcutAction = extractPwaShortcutActionFromSearch(parsed.search);
+    if (shortcutAction !== null) {
+      if (isInitialLaunch && initialShortcutAlreadyHandled) {
+        return null;
+      }
+      return `${normalizedBase}/?action=${shortcutAction}`;
+    }
     return null;
   }
 
@@ -546,6 +714,10 @@ function createLaunchQueueBridge(options = {}) {
     typeof options.resolveAppBasePath === "function"
       ? options.resolveAppBasePath
       : () => "";
+  const bootShortcutCtrl =
+    options && options.bootShortcutCtrl && typeof options.bootShortcutCtrl === "object"
+      ? options.bootShortcutCtrl
+      : null;
 
   const listeners = new Set();
   let consumerInstalled = false;
@@ -572,17 +744,32 @@ function createLaunchQueueBridge(options = {}) {
     if (!launchParams || typeof launchParams.targetURL !== "string") {
       return null;
     }
+    const appBase = resolveAppBasePath();
     const currentOrigin =
       win && win.location && typeof win.location.origin === "string" ? win.location.origin : "";
     const currentPathname =
       win && win.location && typeof win.location.pathname === "string" ? win.location.pathname : "";
+    const locationCarriesInitialShortcut = Boolean(
+      isInitial &&
+        ((bootShortcutCtrl &&
+          typeof bootShortcutCtrl.wasCaptured === "function" &&
+          bootShortcutCtrl.wasCaptured()) ||
+          (win &&
+            win.location &&
+            isPwaRootPathname(win.location.pathname, appBase) &&
+            extractPwaShortcutActionFromSearch(win.location.search) !== null))
+    );
     const targetPathname = resolveLaunchQueueTargetPathname(launchParams.targetURL, {
       currentOrigin,
       currentPathname,
-      appBasePath: resolveAppBasePath(),
+      appBasePath: appBase,
       isInitialLaunch: isInitial,
+      initialShortcutAlreadyHandled: locationCarriesInitialShortcut,
     });
     if (targetPathname !== null) {
+      if (targetPathname.includes("?action=")) {
+        scrubWindowShortcutQueryIfPresent(win, appBase);
+      }
       notifyPathname(targetPathname);
     }
     return targetPathname;
@@ -638,9 +825,15 @@ function createLaunchQueueBridge(options = {}) {
 
 export {
   CLOSE_WATCHER_TIERS,
+  PWA_SHORTCUT_ACTIONS,
+  buildScrubbedShortcutUrl,
   computeActiveCloseTiers,
   createCloseWatcherController,
   createLaunchQueueBridge,
+  createPwaBootShortcutController,
   createPwaDeferredBackHistoryController,
+  extractPwaShortcutActionFromSearch,
+  isPwaRootPathname,
   resolveLaunchQueueTargetPathname,
+  scrubWindowShortcutQueryIfPresent,
 };

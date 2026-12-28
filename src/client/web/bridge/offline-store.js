@@ -532,13 +532,18 @@ class TamaTsuzuraOfflineStoreBridge {
     const displaySections = readDisplaySettingsSectionsFromStorage();
     applyDisplaySettingsToDom(displaySections);
     const guestSections = readGuestDisplaySettingsSectionsFromStorage();
-    const initialPathname =
+    const rawPathname =
       typeof window !== "undefined" &&
       window.location &&
       typeof window.location.pathname === "string"
         ? window.location.pathname
         : "";
-    const resolvedAppBase = this.resolveActiveAppBasePath(initialPathname);
+    const resolvedAppBase = this.resolveActiveAppBasePath(rawPathname);
+    const pwaNav = getBridge("pwaNav");
+    const initialPathname =
+      pwaNav && typeof pwaNav.readBootOrCurrentPathname === "function"
+        ? pwaNav.readBootOrCurrentPathname(resolvedAppBase)
+        : rawPathname;
     const sessionUiState = readSessionUiSnapshot(resolvedAppBase);
     return JSON.stringify({
       tzOffsetMinutes: getTimezoneOffsetMinutes(),

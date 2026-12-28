@@ -9,7 +9,9 @@ module TamaTsuzura.Client.Routing
       AppRoute(..)
     , RouteParseResult(..)
     , HistoryMode(..)
+    , PwaShortcutAction(..)
     , parseAppRoute
+    , parsePwaShortcutAction
     , formatAppRoute
     , buildShareAbsoluteUrl
       -- * ブラウザ History API 抽象と購読
@@ -20,6 +22,7 @@ module TamaTsuzura.Client.Routing
     , launchQueueSub
     ) where
 
+import qualified Data.Char                   as Char
 import           Data.Maybe                  (fromMaybe)
 import           Data.Text                   (Text)
 import qualified Data.Text                   as Txt
@@ -64,6 +67,15 @@ data HistoryMode
       -- ^ PWA スタンドアロン @/@ 復元時限定: 現在の履歴エントリを置換しつつ、初回ユーザー操作後に指定ホームパスを基底とする履歴深さ 2 を遅延補完する (M85 P-STATE-06)
     deriving (Eq)
 
+-- | Web App Manifest の @shortcuts@ (@./?action=new@ / @./?action=list@) から起動または
+-- @window.launchQueue@ で配信されたダイレクト起動アクション種別 (M86 P-PWA-04)。
+data PwaShortcutAction
+    = ShortcutCreateNew
+      -- ^ 新規文書を作成して編集を開始する (@?action=new@)
+    | ShortcutOpenList
+      -- ^ 前回閲覧文書やドラフトの自動復元を抑止して文書一覧を開く (@?action=list@)
+    deriving (Eq)
+
 -- | 同一オリジンの 'AppBasePath' と論理ルート 'AppRoute' から、
 -- History API へ渡す正規化済みパス文字列を生成する。
 -- ルート配置 (@""@) では @"/"@ / @"/documents/<id>"@、
@@ -89,6 +101,25 @@ buildShareAbsoluteUrl rawOrigin appBase token =
             then relPath
             else trimmedOrigin <> relPath
 
+-- | ブラウザのパス文字列（クエリ・フラグメント除去後の @pathOnly@）を 'AppBasePath' 基準の相対パスへ正規化する。
+-- @AppBasePath@ の外側のパスであれば 'Nothing' を返す。
+resolveRelativeAppPath :: AppBasePath -> Text -> Maybe Text
+resolveRelativeAppPath appBase pathOnly =
+    let normalizedPath :: Text
+        normalizedPath = case Txt.uncons pathOnly of
+            Just ('/', _) -> "/" <> Txt.dropWhile (== '/') pathOnly
+            _             -> "/"
+
+        baseText :: Text
+        baseText = toText appBase
+    in  if Txt.null baseText
+            then Just normalizedPath
+            else if normalizedPath == baseText
+                then Just "/"
+                else case Txt.stripPrefix (baseText <> "/") normalizedPath of
+                    Just rest -> Just ("/" <> rest)
+                    Nothing   -> Nothing
+
 -- | ブラウザの @window.location.pathname@ を 'AppBasePath' 基準で解析し、
 -- 文書ディープリンク・ホームルート・不正文書ルートのいずれかへ分類する。
 -- クエリ文字列・フラグメント・先頭連続スラッシュ・末尾スラッシュを安全に正規化する。
@@ -96,23 +127,7 @@ parseAppRoute :: AppBasePath -> Text -> RouteParseResult
 parseAppRoute appBase rawPathname =
     let pathOnly :: Text
         pathOnly = Txt.takeWhile (\ ch -> ch /= '?' && ch /= '#') (Txt.strip rawPathname)
-
-        normalizedPath :: Text
-        normalizedPath = case Txt.uncons pathOnly of
-            Just ('/', _) -> "/" <> Txt.dropWhile (== '/') pathOnly
-            _             -> "/"
-
-        baseText :: Text
-        baseText = toText appBase
-
-        mRelative :: Maybe Text
-        mRelative
-            | Txt.null baseText          = Just normalizedPath
-            | normalizedPath == baseText = Just "/"
-            | otherwise                  = case Txt.stripPrefix (baseText <> "/") normalizedPath of
-                Just rest -> Just ("/" <> rest)
-                Nothing   -> Nothing
-    in  case mRelative of
+    in  case resolveRelativeAppPath appBase pathOnly of
             Nothing  -> ParsedRoute RouteHome
             Just rel -> parseRelativeRoute rel
   where
@@ -142,6 +157,50 @@ parseAppRoute appBase rawPathname =
                         Left _    -> InvalidSharedRoute withoutTrailing
         | otherwise =
             ParsedRoute RouteHome
+
+-- | アプリルートパス (@<base>/@ または @<base>/index.html@) に付与された PWA App Shortcut クエリ
+-- (@?action=new@ / @?action=list@) を純粋に解析する (M86 P-PWA-04)。
+-- @AppBasePath@ 外のパス・個別文書パス・公開共有パス・未知の @action@ 値はすべて 'Nothing' を返す。
+parsePwaShortcutAction :: AppBasePath -> Text -> Maybe PwaShortcutAction
+parsePwaShortcutAction appBase rawPathWithQuery =
+    let withoutHash :: Text
+        withoutHash = Txt.takeWhile (/= '#') (Txt.strip rawPathWithQuery)
+
+        (pathOnly, restWithQ) = Txt.breakOn "?" withoutHash
+
+        queryText :: Text
+        queryText = fromMaybe "" (Txt.stripPrefix "?" restWithQ)
+    in  case resolveRelativeAppPath appBase pathOnly of
+            Just rel | (rel == "/" || rel == "/index.html") && not (Txt.null queryText) ->
+                case findActionParam (Txt.splitOn "&" queryText) of
+                    Just "new"  -> Just ShortcutCreateNew
+                    Just "list" -> Just ShortcutOpenList
+                    _           -> Nothing
+            _ ->
+                Nothing
+  where
+    findActionParam :: [Text] -> Maybe Text
+    findActionParam []            = Nothing
+    findActionParam (pair : rest) =
+        let (key, rawVal) = Txt.breakOn "=" pair
+        in  case Txt.stripPrefix "=" rawVal of
+                Just val | decodeAsciiPercent key == "action" -> Just (decodeAsciiPercent val)
+                _                                             -> findActionParam rest
+
+    decodeAsciiPercent :: Text -> Text
+    decodeAsciiPercent raw = Txt.pack (go (Txt.unpack raw))
+      where
+        go :: String -> String
+        go [] = []
+        go ('+' : xs) = ' ' : go xs
+        go ('%' : h1 : h2 : xs)
+            | Char.isHexDigit h1 && Char.isHexDigit h2 =
+                let byteVal :: Int
+                    byteVal = Char.digitToInt h1 * 16 + Char.digitToInt h2
+                in  if byteVal >= 0x20 && byteVal <= 0x7e
+                        then Char.chr byteVal : go xs
+                        else '%' : h1 : h2 : go xs
+        go (c : xs) = c : go xs
 
 -- | ブラウザの現在 URL 読み取りおよび History API 更新を抽象化するハンドル。
 -- 本番 (Wasm) では 'browserRouter' を使用し、単体テストではインメモリ記録モックを注入する。
@@ -221,4 +280,5 @@ launchQueueSub _toAction _sink _getModel = pure ()
 deriving instance Show AppRoute
 deriving instance Show RouteParseResult
 deriving instance Show HistoryMode
+deriving instance Show PwaShortcutAction
 #endif

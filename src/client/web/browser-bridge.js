@@ -188,11 +188,17 @@ import {
 } from "./bridge/mobile-viewport.js";
 import {
   CLOSE_WATCHER_TIERS,
+  PWA_SHORTCUT_ACTIONS,
+  buildScrubbedShortcutUrl,
   computeActiveCloseTiers,
   createCloseWatcherController,
   createLaunchQueueBridge,
+  createPwaBootShortcutController,
   createPwaDeferredBackHistoryController,
+  extractPwaShortcutActionFromSearch,
+  isPwaRootPathname,
   resolveLaunchQueueTargetPathname,
+  scrubWindowShortcutQueryIfPresent,
 } from "./bridge/pwa-navigation.js";
 import {
   ensureTamatsuzuraNamespace,
@@ -302,18 +308,29 @@ setBridge("pwa", {
       }
     },
   });
+  const resolveCurrentAppBasePath = () =>
+    getConfigValue("appBase", "__TAMATSUZURA_APP_BASE__") ||
+    getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") ||
+    "";
   const deferredBackCtrl = createPwaDeferredBackHistoryController();
+  const bootShortcutCtrl = createPwaBootShortcutController({
+    resolveAppBasePath: resolveCurrentAppBasePath,
+  });
   const launchQueueBridge = createLaunchQueueBridge({
-    resolveAppBasePath: () =>
-      getConfigValue("appBase", "__TAMATSUZURA_APP_BASE__") ||
-      getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") ||
-      "",
+    resolveAppBasePath: resolveCurrentAppBasePath,
+    bootShortcutCtrl,
   });
   setBridge("pwaNav", {
     syncCloseWatcher: (ctx) => closeWatcherCtrl.syncContext(ctx),
     armDeferredBackToList: (homePath, docPath) => deferredBackCtrl.arm(homePath, docPath),
     disarmDeferredBackToList: () => deferredBackCtrl.disarm(),
-    onHistoryUpdate: (mode, targetPath) => deferredBackCtrl.onHistoryUpdate(mode, targetPath),
+    captureAndScrubInitialShortcut: (appBase) => bootShortcutCtrl.captureAndScrub(appBase),
+    readBootOrCurrentPathname: (appBase) => bootShortcutCtrl.readBootOrCurrentPathname(appBase),
+    clearBootShortcutRoute: () => bootShortcutCtrl.clearBootRoute(),
+    onHistoryUpdate: (mode, targetPath) => {
+      bootShortcutCtrl.clearBootRoute();
+      deferredBackCtrl.onHistoryUpdate(mode, targetPath);
+    },
     subscribeLaunchQueue: (listener) => launchQueueBridge.subscribe(listener),
   });
 }
@@ -368,6 +385,7 @@ export {
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   PWA_LAST_DOC_STORAGE_PREFIX,
+  PWA_SHORTCUT_ACTIONS,
   SESSION_UI_STATE_STORAGE_PREFIX,
   SHELL_CACHE_PREFIX,
   SUPPORTED_TEXT_EXTENSIONS,
@@ -388,6 +406,7 @@ export {
   ZIP_MAX_ARCHIVE_BYTES,
   applyDisplaySettingsToDom,
   boundSerializedHistory,
+  buildScrubbedShortcutUrl,
   checkServiceWorkerUpdateObject,
   clampOptionalCursorLineFloat,
   clampOptionalNonNegativeCursorInt,
@@ -421,6 +440,7 @@ export {
   createInstantResumeShellController,
   createKeepaliveBudgetTracker,
   createLaunchQueueBridge,
+  createPwaBootShortcutController,
   createPwaDeferredBackHistoryController,
   createScrollSyncGuard,
   deleteSessionDocUiForOwner,
@@ -436,6 +456,7 @@ export {
   estimateKeepaliveBytes,
   eventHasFiles,
   extractPreviewAnchorTargetId,
+  extractPwaShortcutActionFromSearch,
   fetchWithKeepaliveFallback,
   ffiError,
   ffiOk,
@@ -455,6 +476,7 @@ export {
   isAuthProfileValidForInstantShell,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
+  isPwaRootPathname,
   isPwaStandaloneMode,
   isSplitScrollSyncActive,
   isTextEntryElement,
@@ -522,6 +544,7 @@ export {
   scheduleEditorToPreviewScrollSync,
   scrollPreviewToAnchorById,
   scrubSyncedDisplaySettingsToGuest,
+  scrubWindowShortcutQueryIfPresent,
   selectInitialModalFocusTarget,
   sessionUiStorageKey,
   setBootFlag,

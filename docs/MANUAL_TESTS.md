@@ -1420,7 +1420,7 @@
    - 確認項目: ログイン画面へ遷移し、IndexedDB の `auth_profile` および該当ユーザーの `cached_docs`・`cached_doc_bodies`・`doc_undo_histories` が即時消去される一方、直前の未保存変更は `drafts` へ保護されていること。
 4. **オフライン認証期限切れ拒否とオフラインローカルログアウト**:
    - DevTools の IndexedDB で `auth_profile` の `sessionExpiresAt`（または `cachedAt`）を過去日時へ書き換えた状態でネットワークを Offline にしリロードする。
-   - 確認項目: 自動復元されずログイン画面へ遷移し、期限切れエラーが表示され、`auth_profile` と該当ユーザーの `cached_docs`・`cached_doc_bodies` が消去されていること。
+   - 確認項目: 自動復元されずログイン画面へ遷移し、期限切れエラーが表示され、`auth_profile` と該当ユーザーの `cached_docs`・`cached_doc_bodies`・`doc_undo_histories` が消去されていること。
    - 正常なオンラインログイン後に Offline へ切り替え、ヘッダの「ログアウト」→「端末データを消去してログアウト」を実行する。
    - 確認項目: 確認モーダルにリモート失効の案内が表示され、確定後にログイン画面へ戻り、該当ユーザーの IndexedDB 全ストアが消去されていること。
 
@@ -3370,6 +3370,28 @@
    - 文書のゴミ箱移動／完全削除で当該文書の `doc_undo_histories` レコードが消去され、ログアウトまたは `401` 失効で該当ユーザーの全 `doc_undo_histories` レコードが即時消去されることを確認する。
 
 **再実施が必要になる変更**: `src/client/web/bridge/{constants,db,undo-history,boot-idb-prefetch,boot-prefetch,idb-repo,offline-store,draft-storage}.js`、`src/client/web/{browser-bridge,editor-entry}.js`、`src/client/web/editor/scroll-cursor.js`、`src/client/src-core/TamaTsuzura/Client/Ffi.hs` の変更時。
+
+---
+
+### MT-120: PWA App Shortcuts（`./?action=new` / `./?action=list`・初回起動＆`launchQueue` 対応・即時 `replaceState` 掃除・未保存変更保護）（M86 Phase 3: `P-PWA-04`）
+
+**目的**: （1）`manifest.webmanifest` の `shortcuts`（「新規文書を作成」`./?action=new`・「文書一覧を開く」`./?action=list`、`./icons/icon-192.png`）により、Android ホーム画面アイコンの長押しメニューからルート配置・サブディレクトリ配置（`/editor/` 等）・オフライン状態のすべてで直接新規作成／文書一覧を起動できること、（2）ショートカット起動時は M86 Phase 1 の直前文書即時閲覧シェル（`#tt-instant-shell`）および M73 の `pwaLastOpenedDoc` / 最新ドラフト自動オープンが抑止され、かつブラウザ URL から `?action=...` クエリが即座に `history.replaceState` で除去されてリロード・戻る操作での二重実行が発生しないこと（コールド起動時の `window.location` と `window.launchQueue` の重複発火も単回実行へ排除されること）、（3）生存中 PWA（`launch_handler: focus-existing`）への `launchQueue` 配信時に現在文書へ未保存変更がある場合は既存の `PendingNavigation` 確認ダイアログで保護されることを確認する。
+
+**手順**:
+1. **ホーム画面アイコン長押しからのコールド起動（プロセス破棄後／タスク終了後）**:
+   - Android 実機 Chrome でホーム画面にインストール済みの TamaTsuzura PWA（既存 WebAPK の場合は `manifest.webmanifest` 更新後の再ミントまたは再インストール済み状態）で文書 A を開いたあと、PWA をタスク終了（または `chrome://discards` で破棄）する。
+   - ホーム画面の TamaTsuzura アイコンを**長押し**し、ショートカットメニューに **新規作成**（`新規文書を作成`）と **文書一覧**（`文書一覧を開く`）の 2 項目がアイコン付きで表示されることを確認する。
+   - **文書一覧** をタップして起動し、文書 A の即時閲覧シェル（`#tt-instant-shell`）や自動復元が発火せず直接文書一覧画面が開き、URL に `?action=list` が残っていないことを確認する。
+   - 再度文書 A を開いてタスク終了したあと、今度はアイコン長押しから **新規作成** をタップして起動する。
+   - 確認項目:
+     - 文書 A ではなく**新しい空の文書が 1 件だけ**作成されて編集画面が開き、URL が `<base>/documents/<newDocId>`（`?action=new` なし）になっていること。
+     - そのままリロードしても 2 件目の新規文書が重複作成されないこと、および Android の「戻る」操作で `<base>/`（文書一覧画面）へ戻れること。
+2. **生存中 PWA（`focus-existing`）へのショートカット起動と未保存変更保護・オフライン新規作成**:
+   - PWA で文書を編集し、**未保存の変更がある状態**のままホーム画面へ戻り（タスク終了せず生存中）、アイコン長押しから **新規作成**（または **文書一覧**）をタップする。
+   - 確認項目: フルリロードせず既存の未保存変更確認ダイアログが表示され、「キャンセル」で編集中文書と未保存テキストがそのまま維持され、「変更を破棄」（または「保存して移動」）で新規文書作成（または文書一覧遷移）が実行されること。
+   - 端末を機内モード（オフライン）にした状態でアイコン長押しから **新規作成** をタップし、Service Worker 経由でオフライン起動して `local-*` のローカル新規文書が作成・編集でき、オンライン復帰時にサーバへ自動同期されることを確認する。
+
+**再実施が必要になる変更**: `src/client/web/manifest.webmanifest`、`src/client/web/bridge/{pwa-navigation,instant-shell,boot-idb-prefetch,boot-prefetch,offline-store}.js`、`src/client/web/{index,browser-bridge}.js`、`src/client/src-core/TamaTsuzura/Client/{Ffi,Routing,State/SubStates}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Documents,Nav,Swr,Core/AuthGuard}.hs` の変更時。
 
 ---
 

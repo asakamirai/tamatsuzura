@@ -93,7 +93,7 @@ async function waitForCachedDocAndAuthProfile(page, docId) {
     .toBe(true);
 }
 
-test.describe('MT-118 / MT-119: M86 Pre-Wasm Instant Shell (Option A) & Bounded Undo/Redo Persistence', () => {
+test.describe('MT-118 / MT-119 / MT-120: M86 Pre-Wasm Instant Shell (Option A), Bounded Undo/Redo Persistence & PWA App Shortcuts', () => {
   test('renders pre-Wasm instant shell with draft priority & instantShellReadyMs, persists bounded Undo+Redo across reload & ModePreview, rejects >256 KiB single step, and purges on remote mismatch / delete / logout', async ({
     browser,
   }) => {
@@ -502,6 +502,266 @@ test.describe('MT-118 / MT-119: M86 Pre-Wasm Instant Shell (Option A) & Bounded 
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {
+      if (authCreds) {
+        try {
+          await api.login(authCreds.username, authCreds.password);
+          for (const id of createdIds) {
+            await api.softDeleteDocument(id).catch(() => {});
+            await api.permanentDeleteDocument(id).catch(() => {});
+          }
+        } catch {
+          // Best-effort cleanup
+        }
+      }
+      await context.close();
+    }
+  });
+
+  test('MT-120: supports PWA App Shortcuts (?action=new & ?action=list) across manifest, cold boot (suppressing instant shell & pwaLastDoc), live launchQueue with PendingNavigation guard, and offline SW boot', async ({
+    browser,
+  }) => {
+    test.setTimeout(180_000);
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      ignoreHTTPSErrors: process.env.TT_INSECURE === '1',
+      locale: 'ja-JP',
+      extraHTTPHeaders: getExtraHeaders(),
+    });
+    await context.addInitScript(() => {
+      // 1. Emulate installed Android PWA standalone display-mode
+      const origMatchMedia = window.matchMedia.bind(window);
+      window.matchMedia = (query) => {
+        if (typeof query === 'string' && query.includes('display-mode: standalone')) {
+          return {
+            matches: true,
+            media: query,
+            onchange: null,
+            addEventListener() {},
+            removeEventListener() {},
+            addListener() {},
+            removeListener() {},
+            dispatchEvent() {
+              return false;
+            },
+          };
+        }
+        return origMatchMedia(query);
+      };
+
+      // 2. Emulate Web App Launch Handler (`window.launchQueue.setConsumer`) including initial cold-boot launchParams.
+      // Note: In Chromium 133+, `window.launchQueue` is a WebIDL readonly getter on Window.prototype,
+      // so Object.defineProperty is required to shadow it cleanly.
+      let activeConsumer = null;
+      Object.defineProperty(window, 'launchQueue', {
+        configurable: true,
+        writable: true,
+        value: {
+          setConsumer(cb) {
+            activeConsumer = cb;
+            if (typeof cb === 'function') {
+              Promise.resolve().then(() => {
+                cb({ targetURL: window.location.href });
+              });
+            }
+          },
+        },
+      });
+      globalThis.__ttTriggerLiveLaunchQueue = (targetURL) => {
+        if (typeof activeConsumer !== 'function') {
+          throw new Error('launchQueue consumer was not registered');
+        }
+        activeConsumer({ targetURL });
+      };
+
+      // 3. Observe any #tt-instant-shell mount on <html>
+      globalThis.__ttObservedInstantShellSnapshots = [];
+      const checkNode = (node) => {
+        if (!node || node.nodeType !== 1) return;
+        const target =
+          node.id === 'tt-instant-shell'
+            ? node
+            : typeof node.querySelector === 'function'
+              ? node.querySelector('#tt-instant-shell')
+              : null;
+        if (target) {
+          globalThis.__ttObservedInstantShellSnapshots.push(target.textContent || '');
+        }
+      };
+      const obs = new MutationObserver((records) => {
+        for (const rec of records) {
+          if (rec.addedNodes) {
+            for (const n of rec.addedNodes) {
+              checkNode(n);
+            }
+          }
+        }
+      });
+      obs.observe(document, { childList: true, subtree: true });
+
+      try {
+        const delayMs = Number(sessionStorage.getItem('__ttSimulateWasmDelayMs') || '0');
+        if (delayMs > 0 && typeof WebAssembly !== 'undefined') {
+          if (typeof WebAssembly.instantiateStreaming === 'function') {
+            const origStream = WebAssembly.instantiateStreaming.bind(WebAssembly);
+            WebAssembly.instantiateStreaming = async (...args) => {
+              const res = await origStream(...args);
+              await new Promise((r) => setTimeout(r, delayMs));
+              return res;
+            };
+          }
+        }
+      } catch {
+        // Ignore sessionStorage restrictions on about:blank
+      }
+    });
+
+    const page = await context.newPage();
+    const { pageErrors, consoleErrors } = attachErrorCollectors(page);
+    const api = new LiveApiClient();
+    const baseUrl = getBaseUrl();
+    const createdIds = [];
+    let authCreds = null;
+
+    try {
+      // 1. Validate live /manifest.webmanifest shortcuts & shortcut icon HTTP 200
+      const manifestRes = await page.request.get(`${baseUrl}/manifest.webmanifest`);
+      expect(manifestRes.status()).toBe(200);
+      const manifestJson = await manifestRes.json();
+      expect(Array.isArray(manifestJson.shortcuts)).toBe(true);
+      expect(manifestJson.shortcuts.map((s) => s.url)).toEqual(['./?action=new', './?action=list']);
+      const iconUrl = new URL(manifestJson.shortcuts[0].icons[0].src, `${baseUrl}/manifest.webmanifest`).href;
+      const iconRes = await page.request.get(iconUrl);
+      expect(iconRes.status()).toBe(200);
+      expect(iconRes.headers()['content-type'] || '').toContain('image/png');
+
+      await openApp(page);
+      const auth = await loginOrRegisterShared(page, api, 'm86p3');
+      test.skip(!auth.creds, 'registration_enabled=false and no existing credentials supplied');
+      authCreds = auth.creds;
+      await api.login(authCreds.username, authCreds.password);
+
+      // Ensure Service Worker is active for offline ?action=new navigation test later
+      await page.evaluate(async () => {
+        if ('serviceWorker' in navigator) {
+          await navigator.serviceWorker.ready;
+        }
+      });
+
+      const runTag = Date.now().toString(36);
+      const seedDoc = await api.createDocument({
+        title: `M86 Shortcut既存文書 ${runTag}`,
+        body: '既存本文スナップショット',
+        format: 'markdown',
+        folder: null,
+        tags: ['m86'],
+      });
+      createdIds.push(seedDoc.id);
+
+      // Seed pwaLastDoc & IDB cached_doc_bodies by opening seedDoc in standalone mode
+      await page.goto(`${baseUrl}/documents/${seedDoc.id}`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M86 Shortcut既存文書 ${runTag}`, { timeout: 25_000 });
+      await waitForCachedDocAndAuthProfile(page, seedDoc.id);
+
+      // 2. Cold boot via App Shortcut `/?action=list`:
+      //    suppresses #tt-instant-shell & pwaLastDoc, scrubs `?action=list`, and opens mobile document list
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
+      await page.goto(`${baseUrl}/?action=list`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('aside.tt-sidebar')).toBeVisible({ timeout: 25_000 });
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+      await expect(page.locator('.tt-title-input')).toHaveCount(0);
+      expect(new URL(page.url()).search).toBe('');
+      const listSnapshots = await page.evaluate(() => globalThis.__ttObservedInstantShellSnapshots || []);
+      expect(listSnapshots).toEqual([]);
+
+      // Re-open seedDoc to re-seed pwaLastDoc, then cold boot via App Shortcut `/?action=new`
+      await page.goto(`${baseUrl}/documents/${seedDoc.id}`, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M86 Shortcut既存文書 ${runTag}`, { timeout: 25_000 });
+
+      const docsBeforeNewRes = await api.request('GET', '/api/documents');
+      const countBeforeNew = docsBeforeNewRes.json?.total ?? 0;
+
+      await page.evaluate(() => sessionStorage.setItem('__ttSimulateWasmDelayMs', '180'));
+      await page.goto(`${baseUrl}/?action=new`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
+      await page.evaluate(() => sessionStorage.removeItem('__ttSimulateWasmDelayMs'));
+
+      // Verify URL is `/documents/<newId>` (not seedDoc.id, no `?action=new`), instant shell was suppressed,
+      // and cold-boot launchQueue deduplication created strictly ONE document!
+      await expect
+        .poll(() => {
+          const u = new URL(page.url());
+          return u.search === '' && u.pathname.includes('/documents/') && !u.pathname.endsWith(seedDoc.id);
+        })
+        .toBe(true);
+      const firstCreatedId = new URL(page.url()).pathname.split('/documents/')[1];
+      expect(firstCreatedId).toBeTruthy();
+      createdIds.push(firstCreatedId);
+
+      const newSnapshots = await page.evaluate(() => globalThis.__ttObservedInstantShellSnapshots || []);
+      expect(newSnapshots).toEqual([]);
+
+      const docsAfterNewRes = await api.request('GET', '/api/documents');
+      expect(docsAfterNewRes.json?.total).toBe(countBeforeNew + 1);
+
+      // 3. Live `focus-existing` launchQueue with unsaved changes (`PendingNavigation` guard):
+      await page.locator('.cm-content').click();
+      await page.keyboard.insertText('未保存の編集メモ');
+      await expect(page.locator('.tt-state-unsaved')).toBeVisible({ timeout: 10_000 });
+
+      // Trigger live `?action=new` -> must open unsaved confirmation modal; Cancel keeps current document & dirty text
+      await page.evaluate((u) => globalThis.__ttTriggerLiveLaunchQueue(u), `${baseUrl}/?action=new`);
+      const confirmModal = page.locator('.tt-modal-card');
+      await expect(confirmModal).toBeVisible({ timeout: 10_000 });
+      await confirmModal.getByRole('button', { name: 'キャンセル' }).click();
+      await expect(confirmModal).toHaveCount(0);
+      expect(new URL(page.url()).pathname.endsWith(firstCreatedId)).toBe(true);
+      expect(await getEditorBody(page)).toBe('未保存の編集メモ');
+
+      // Trigger live `?action=new` again -> Discard creates a brand-new document
+      await page.evaluate((u) => globalThis.__ttTriggerLiveLaunchQueue(u), `${baseUrl}/?action=new`);
+      await expect(confirmModal).toBeVisible({ timeout: 10_000 });
+      await confirmModal.locator('button.tt-btn-danger').click();
+      await expect
+        .poll(() => {
+          const u = new URL(page.url());
+          return (
+            u.search === '' &&
+            u.pathname.includes('/documents/') &&
+            !u.pathname.endsWith(firstCreatedId) &&
+            !u.pathname.endsWith(seedDoc.id)
+          );
+        })
+        .toBe(true);
+      const secondCreatedId = new URL(page.url()).pathname.split('/documents/')[1];
+      createdIds.push(secondCreatedId);
+
+      // Make secondCreatedId dirty, then trigger live `?action=list` -> Discard returns to mobile document list
+      await page.locator('.cm-content').click();
+      await page.keyboard.insertText('一覧遷移前の未保存テキスト');
+      await expect(page.locator('.tt-state-unsaved')).toBeVisible({ timeout: 10_000 });
+      await page.evaluate((u) => globalThis.__ttTriggerLiveLaunchQueue(u), `${baseUrl}/?action=list`);
+      await expect(confirmModal).toBeVisible({ timeout: 10_000 });
+      await confirmModal.locator('button.tt-btn-danger').click();
+      await expect(page.locator('aside.tt-sidebar')).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('.tt-title-input')).toHaveCount(0);
+      expect(new URL(page.url()).search).toBe('');
+
+      // 4. Offline cold navigation to `/?action=new` via Service Worker creates a `local-*` offline document
+      await context.setOffline(true);
+      await page.goto(`${baseUrl}/?action=new`, { waitUntil: 'domcontentloaded' });
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 25_000 });
+      await expect
+        .poll(() => {
+          const u = new URL(page.url());
+          return u.search === '' && /\/documents\/local-/.test(u.pathname);
+        })
+        .toBe(true);
+      await context.setOffline(false);
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      await context.setOffline(false).catch(() => {});
       if (authCreds) {
         try {
           await api.login(authCreds.username, authCreds.password);

@@ -1216,6 +1216,14 @@ async function boot(options = {}) {
     } catch (_err) {
       // IDB preread is strictly opportunistic; never block boot.
     }
+    const pwaNav = getBridge("pwaNav");
+    if (pwaNav && typeof pwaNav.captureAndScrubInitialShortcut === "function") {
+      try {
+        pwaNav.captureAndScrubInitialShortcut(APP_BASE_URL.pathname);
+      } catch (_err) {
+        // Non-fatal App Shortcut query cleanup
+      }
+    }
 
     const wasi = new BrowserWasiShim({
       args: ["tamatsuzura-client"],

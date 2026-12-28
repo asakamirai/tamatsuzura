@@ -43,5 +43,33 @@
       "type": "image/png",
       "purpose": "maskable"
     }
+  ],
+  "shortcuts": [
+    {
+      "name": "新規文書を作成",
+      "short_name": "新規作成",
+      "description": "新しい文書をすぐに作成して編集を開始します",
+      "url": "./?action=new",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    },
+    {
+      "name": "文書一覧を開く",
+      "short_name": "文書一覧",
+      "description": "前回開いていた文書を復元せず文書一覧を表示します",
+      "url": "./?action=list",
+      "icons": [
+        {
+          "src": "./icons/icon-192.png",
+          "sizes": "192x192",
+          "type": "image/png"
+        }
+      ]
+    }
   ]
 }

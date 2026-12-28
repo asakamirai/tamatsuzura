@@ -39,6 +39,7 @@ import {
   MIN_TOAST_RESUME_MS,
   PENDING_SAVES_STORE,
   PWA_LAST_DOC_STORAGE_PREFIX,
+  PWA_SHORTCUT_ACTIONS,
   SESSION_UI_STATE_STORAGE_PREFIX,
   SYNCED_DISPLAY_PREFS_STORAGE_KEY,
   SYNC_CONFLICTS_STORE,
@@ -54,6 +55,7 @@ import {
   USER_LOCAL_STATE_STORE,
   applyDisplaySettingsToDom,
   boundSerializedHistory,
+  buildScrubbedShortcutUrl,
   checkServiceWorkerUpdateObject,
   clampSplitRatioPercent,
   classifyDocumentLinkClick,
@@ -79,6 +81,7 @@ import {
   createInstantResumeShellController,
   createKeepaliveBudgetTracker,
   createLaunchQueueBridge,
+  createPwaBootShortcutController,
   createPwaDeferredBackHistoryController,
   createScrollSyncGuard,
   deleteSessionDocUiState,
@@ -90,6 +93,7 @@ import {
   estimateCachedDocBytes,
   estimateKeepaliveBytes,
   extractPreviewAnchorTargetId,
+  extractPwaShortcutActionFromSearch,
   fetchWithKeepaliveFallback,
   findPreviewClickJumpLine,
   getBridge,
@@ -103,6 +107,7 @@ import {
   isAuthProfileValidForInstantShell,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
+  isPwaRootPathname,
   isPwaStandaloneMode,
   isSplitScrollSyncActive,
   isTextEntryElement,
@@ -148,6 +153,7 @@ import {
   resolveLaunchQueueTargetPathname,
   savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
+  scrubWindowShortcutQueryIfPresent,
   scrollPreviewToAnchorById,
   selectInitialModalFocusTarget,
   setBootFlag,
@@ -8657,5 +8663,169 @@ describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resu
       resetSharedDbStateForTest();
       globalThis.indexedDB = prevIndexedDb;
     }
+  });
+});
+
+describe("M86 Phase 3 PWA App Shortcuts (P-PWA-04)", () => {
+  it("defines valid subdirectory-safe App Shortcuts in manifest.webmanifest with existing 192x192 PNG icons", () => {
+    const webDir = path.dirname(fileURLToPath(import.meta.url));
+    const manifestRaw = fs.readFileSync(path.join(webDir, "manifest.webmanifest"), "utf8");
+    const manifest = JSON.parse(manifestRaw);
+
+    assert.deepEqual(PWA_SHORTCUT_ACTIONS, ["new", "list"]);
+    assert.ok(Array.isArray(manifest.shortcuts), "manifest.shortcuts must be an array");
+    assert.equal(manifest.shortcuts.length, 2);
+
+    const [newShortcut, listShortcut] = manifest.shortcuts;
+    assert.equal(newShortcut.url, "./?action=new");
+    assert.equal(listShortcut.url, "./?action=list");
+    for (const sc of manifest.shortcuts) {
+      assert.ok(typeof sc.name === "string" && sc.name.length > 0);
+      assert.ok(typeof sc.short_name === "string" && sc.short_name.length > 0);
+      assert.ok(typeof sc.description === "string" && sc.description.length > 0);
+      assert.ok(Array.isArray(sc.icons) && sc.icons.length >= 1);
+      assert.equal(sc.icons[0].src, "./icons/icon-192.png");
+      assert.equal(sc.icons[0].sizes, "192x192");
+      assert.equal(sc.icons[0].type, "image/png");
+      const iconFsPath = path.resolve(webDir, sc.icons[0].src);
+      assert.equal(fs.existsSync(iconFsPath), true, `Shortcut icon must exist: ${iconFsPath}`);
+    }
+
+    // Verify relative resolution under both root and subdirectory deployments
+    assert.equal(
+      new URL(newShortcut.url, "https://notes.example.com/manifest.webmanifest").href,
+      "https://notes.example.com/?action=new"
+    );
+    assert.equal(
+      new URL(listShortcut.url, "https://notes.example.com/editor/manifest.webmanifest").href,
+      "https://notes.example.com/editor/?action=list"
+    );
+  });
+
+  it("parses, scrubs, and deduplicates cold-boot vs focus-existing App Shortcut launches while suppressing instant shell", () => {
+    assert.equal(extractPwaShortcutActionFromSearch("?action=new"), "new");
+    assert.equal(extractPwaShortcutActionFromSearch("?utm=1&action=list"), "list");
+    assert.equal(extractPwaShortcutActionFromSearch("?action=unknown"), null);
+    assert.equal(extractPwaShortcutActionFromSearch(""), null);
+
+    assert.equal(isPwaRootPathname("/", ""), true);
+    assert.equal(isPwaRootPathname("/index.html", ""), true);
+    assert.equal(isPwaRootPathname("/documents/doc-1", ""), false);
+    assert.equal(isPwaRootPathname("/editor/", "/editor"), true);
+    assert.equal(isPwaRootPathname("/editor", "/editor"), true);
+    assert.equal(isPwaRootPathname("/", "/editor"), false);
+
+    assert.equal(buildScrubbedShortcutUrl("/", "?action=new", ""), "/");
+    assert.equal(buildScrubbedShortcutUrl("/editor/", "?utm=1&action=list", "#top"), "/editor/?utm=1#top");
+
+    const directScrubReplaced = [];
+    const directScrubWin = {
+      location: { pathname: "/editor/", search: "?utm=1&action=list", hash: "#sec" },
+      history: {
+        replaceState(_s, _t, u) {
+          directScrubReplaced.push(u);
+        },
+      },
+    };
+    assert.equal(scrubWindowShortcutQueryIfPresent(directScrubWin, "/editor"), "list");
+    assert.deepEqual(directScrubReplaced, ["/editor/?utm=1#sec"]);
+
+    // Instant shell & boot prefetch suppression on ?action=new / ?action=list
+    assert.equal(shouldSuppressInstantShellForQuery("?action=new"), true);
+    assert.equal(shouldSuppressInstantShellForQuery("?action=list"), true);
+    const idbTargetNew = resolveBootIdbPrefetchTarget({
+      locationPathname: "/editor/",
+      locationSearch: "?action=new",
+      configuredAppBase: "/editor",
+      standalone: true,
+      pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-old" },
+    });
+    assert.equal(idbTargetNew.skipReason, "app-shortcut");
+    const httpTargetList = resolveBootPrefetchTarget({
+      locationPathname: "/editor/",
+      locationSearch: "?action=list",
+      locationOrigin: "https://notes.example.com",
+      configuredAppBase: "/editor",
+      isOnline: true,
+      standalone: true,
+      pwaLastDocRecord: { ownerId: "user-alice", docId: "doc-old" },
+    });
+    assert.equal(httpTargetList.docUrl, null);
+
+    // Cold-boot window with ?action=new + launchQueue.setConsumer firing BOTH before and after captureAndScrub:
+    const replaceCalls = [];
+    let registeredConsumer = null;
+    const mockWin = {
+      location: {
+        origin: "https://notes.example.com",
+        pathname: "/editor/",
+        search: "?action=new",
+        hash: "",
+      },
+      history: {
+        replaceState(_state, _title, nextUrl) {
+          replaceCalls.push(nextUrl);
+          const parsed = new URL(nextUrl, "https://notes.example.com");
+          mockWin.location.pathname = parsed.pathname;
+          mockWin.location.search = parsed.search;
+          mockWin.location.hash = parsed.hash;
+        },
+      },
+      launchQueue: {
+        setConsumer(cb) {
+          registeredConsumer = cb;
+        },
+      },
+    };
+
+    const bootCtrl = createPwaBootShortcutController({
+      window: mockWin,
+      resolveAppBasePath: () => "/editor",
+    });
+    const lqBridge = createLaunchQueueBridge({
+      window: mockWin,
+      resolveAppBasePath: () => "/editor",
+      bootShortcutCtrl: bootCtrl,
+    });
+    const receivedRoutes = [];
+    lqBridge.subscribe((route) => receivedRoutes.push(route));
+    assert.equal(typeof registeredConsumer, "function");
+
+    // 1. Initial launchQueue callback on cold boot is deduplicated because location carries ?action=new
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/?action=new" });
+    assert.deepEqual(receivedRoutes, []);
+    assert.equal(
+      mockWin.location.search,
+      "?action=new",
+      "does not scrub prematurely before startBootPrefetch/startBootIdbPrefetch inspect location.search"
+    );
+
+    // 2. index.js calls captureAndScrub right after prefetch kickoff -> scrubs URL immediately via replaceState
+    assert.equal(bootCtrl.captureAndScrub("/editor"), "/editor/?action=new");
+    assert.deepEqual(replaceCalls, ["/editor/"]);
+    assert.equal(mockWin.location.search, "");
+    assert.equal(bootCtrl.readBootOrCurrentPathname("/editor"), "/editor/?action=new");
+
+    // 3. Once Haskell InitialRouteLoaded calls replaceBrowserPath, clearBootRoute restores plain pathname
+    bootCtrl.clearBootRoute();
+    assert.equal(bootCtrl.readBootOrCurrentPathname("/editor"), "/editor/");
+
+    // 4. Subsequent focus-existing App Shortcut launches via launchQueue forward action routes & scrub query
+    mockWin.location.pathname = "/editor/";
+    mockWin.location.search = "?action=list";
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/?action=list" });
+    assert.deepEqual(receivedRoutes, ["/editor/?action=list"]);
+    assert.equal(mockWin.location.search, "");
+
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/?action=new" });
+    assert.deepEqual(receivedRoutes, ["/editor/?action=list", "/editor/?action=new"]);
+
+    // 5. Bare home-screen icon tap, tracking query, unknown action, or out-of-scope path are ignored
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/" });
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/?utm_source=homescreen" });
+    registeredConsumer({ targetURL: "https://notes.example.com/editor/?action=unknown" });
+    registeredConsumer({ targetURL: "https://notes.example.com/?action=new" });
+    registeredConsumer({ targetURL: "https://evil.example.org/editor/?action=new" });
+    assert.deepEqual(receivedRoutes, ["/editor/?action=list", "/editor/?action=new"]);
   });
 });
