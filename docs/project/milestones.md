@@ -1899,3 +1899,49 @@
     - `manifest.webmanifest` へ `shortcuts`（「新規文書を作成」`./?action=new`・「文書一覧を開く」`./?action=list`）を追加し、初回起動および M85 の `launchQueue` 双方でアクションクエリを処理（即時 `replaceState` 掃除・未保存変更保護付き、かつ `?action=new` / `?action=list` 起動時は M86 Phase 1 の直前文書即時閲覧シェルを抑止）する。
     - `scripts/check.sh`・Playwright E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M86.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
 - **完了条件**: 0.2 秒即時閲覧シェル（案 A・ドラフト優先・M33 境界厳守）、有界 Undo/Redo 履歴復元、および PWA App Shortcuts が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M87: 文書起動時の視覚的ちらつき解消（即時閲覧シェル廃止・本画面 1 回描画統一）
+- **目的**: 特定文書をデフォルトで開く起動（`/documents/<id>` ダイレクト起動および PWA スタンドアロン前回閲覧文書復元）において、Wasm 起動前に一瞬だけ生の `<pre>` テキスト簡易枠（M86 で導入した即時閲覧シェル `#tt-instant-shell`）が表示されてから本画面（フル UI・CodeMirror 6 または Markdown プレビュー HTML）へ再構築される 2 段階描画のちらつきを解消し、常に本画面への滑らかな 1 回描画へ統一する。あわせて不要となる即時閲覧シェル実装・スタイルを撤去し、初期 JS/CSS バンドルと保守複雑性を削減する。
+- **前提・制約**:
+  - **並列プリフェッチ・プリリード・同期スナップショット参照およびレジューム起動演出の維持**: M73 の JS 先行 HTTP プリフェッチ（`bridge/boot-prefetch.js`）、M83 の Wasm 並列単一トランザクション IndexedDB プリリード（`bridge/boot-idb-prefetch.js`）、および `P-BOOT-06` のレジューム起動演出（`document.wasDiscarded` または PWA 前回文書復元時の穏やかなスケルトン＋280 ms 遅延進捗表示）はそのまま維持し、起動速度を一切退行させない。なお `boot-idb-prefetch.js` のプリリード結果同期参照（`instantSnapshotRef` / `peekInstantSnapshot` 相当）は後続 M88 Phase 1 の同期ブートストラップで流用するため削除せず保持（必要に応じて汎用名へ整理）し、さらに `boot-prefetch.js` での HTTP 401/403 および HTTP 200 ユーザー不一致検知（旧 `instantShell.onServerAuthOutcome` が担っていた遮断連携）を `boot-idb-prefetch.js` 側へ直接引き継いでフェイルクローズ境界を維持する。
+  - **PWA App Shortcuts クエリ抑止判定の無回帰移設**: `boot-idb-prefetch.js`・`boot-prefetch.js`・`index.js` が `instant-shell.js` から参照している `?action=new|list` 抑止ヘルパは、循環依存が生じない軽量リーフモジュール `bridge/pwa-restore.js`（または `pwa-navigation.js`）へ適切に移設・改名し、M86 Phase 3 の App Shortcuts 挙動を無回帰に保つ。
+  - **Miso 初回マウント境界でのフラッシュ防止と M88 との役割分担**: `index.js` が `hs_start()` 直前に `document.body.textContent = ""` してから Miso が初期状態（`SessionBooting`）→ 文書表示（`SessionWorkspace`）へ遷移する区間で、`Client/View.hs` の認証確認カード（`.tt-auth-card.tt-auth-checking`、`styles/components/header.css`）の一瞬露出や白画面フラッシュが起きないよう視覚遷移を整える（M87 ではレジューム演出から本画面への視覚遷移統一までを担保し、`SessionBooting` 初回 VDOM 描画自体の排除は M88 Phase 1 で実施する。また PC 2 ペイン展開時の左サイドバー遅延読込に伴う視覚変化は本マイルストーンのスコープ外とし、[backlog.md](./backlog.md) で管理する）。
+  - **診断指標とテスト・ドキュメント整合**: 設定モーダル「アプリ情報 → パフォーマンス・メモリ診断」および `Ffi.hs` / `diagnostics.js` / `I18n/Settings.hs`（`versionFieldInstantShellReady`）の即時閲覧シェル関連項目（`instantShellReadyMs` / `instantShellShown`）を廃止に合わせてクリーンに整理し、既存単体テスト・E2E・手動テスト手順を一貫更新する。
+- **作業項目**:
+  - **Phase 1（即時閲覧シェル `#tt-instant-shell` の撤去と本画面 1 回描画フローの整備）**:
+    - `src/client/web/bridge/instant-shell.js` および `styles/base.css`・`styles/tokens.css`（`--tt-z-instant-shell`）・`messages.js` 等から `#tt-instant-shell` 描画・監視ロジック・専用スタイル・文言を撤去し、App Shortcuts クエリ判定ヘルパを `bridge/pwa-restore.js` 等へ移設する。
+    - `index.js`・`browser-bridge.js`・`boot-prefetch.js`・`boot-idb-prefetch.js`（同期スナップショット peek 保持＋HTTP 401/403 および HTTP 200 別ユーザー不一致時の即時無効化連携を含む）・`offline-store.js`・`editor-entry.js`・`diagnostics.js`・`Ffi.hs`・`View/Settings.hs`・`I18n/Settings.hs` から `instantShell` 連携フックと診断表示項目を整理し、レジューム起動演出（280 ms 遅延進捗）から Miso 本画面（編集／分割／プレビュー各モード）へ中間テキスト表示なしで 1 回遷移する構成へ統一する。
+    - `hs_start()` 〜 Miso 初回マウント間（`Client/View.hs` の `.tt-auth-checking` および `styles/components/header.css` 含む）で認証確認カードや空白フレームがちらつかないことを確認・調整し、Haskell / Node.js 単体テスト（`src/client/test/ApiRoutingSpec.hs`・`src/client/web/boot-recovery.test.mjs`・`browser-bridge.test.mjs`・`editor/editor-modules.test.mjs`）を更新する。
+  - **Phase 2（Playwright E2E 検証・バンドル削減確認・ドキュメント同期＆完了アーカイブ）**:
+    - Playwright E2E（`52-m86-instant-shell-and-undo-persistence.spec.mjs` 等の改訂・追加）で、`/documents/<id>` ダイレクト起動および PWA スタンドアロン復元時に編集・分割・プレビュー単体の全モードで仮の生テキスト表示が出ず本画面が 1 回で描画されること、ならびに有界 Undo 履歴復元・App Shortcuts・M33 セキュリティ境界が無回帰であることを検証する。
+    - `browser-bridge.js` / `styles.css` の初期バンドル削減量と起動時間（`firstEditorReadyMs`）無回帰を確認し、`scripts/check.sh`・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M87.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: `/documents/<id>` ダイレクト起動および PWA 前回閲覧文書復元において、編集・分割・プレビューいずれの表示モードでも仮テキスト表示や中間画面のちらつきなしに本画面が 1 回で描画され、初期 JS/CSS バンドル削減および Undo 履歴永続化・App Shortcuts・M33 セキュリティ境界の無回帰が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M88: 文書表示起動の物理高速化（Miso 同期ブートストラップ・プレビュー時 CodeMirror 遅延構築・CSS クリティカル分割）
+- **目的**: M83・M84・M87 完了後も残存している起動クリティカルパス上の物理ボトルネック 3 点（① `hs_start` 後の `SessionBooting` 中間 VDOM 描画と初期非同期アクション往復、② `ModePreview` 起動時の非表示 CodeMirror 6 全文 State 構築＋Lezer 構文解析の二重実行、③ 初回文書表示に不要なスタイル約 55%［生バイト計約 192 KiB / 350 KiB］を含む単一レンダーブロッキング `styles.css`）を解消し、文書表示・編集可能到達までの実時間をさらに短縮する。
+- **前提・制約**:
+  - **M33 セキュリティ境界・SWR 整合性・通常ブラウザ非干渉（M73）の厳守**:
+    - `hs_start` 時の同期ブートストラップ注入は、`boot-idb-prefetch.js` が既に解決済みかつ有効期限内 `CachedAuthProfile`・所有者一致・並列 `GET /api/me` 未失効（HTTP 401/403 に加え、HTTP 200 かつ `X-TamaTsuzura-User-Id` またはボディ `user.id` 不一致のケースも確実に拒否・破棄）を満たす場合のみ適用し、IDB 未解決時や対象外ルート（通常ブラウザ `/`・`/shared/<token>`・`?action=new|list` 等）では既存の非同期起動フローへ完全フォールバックする。
+    - 同期ブートストラップ経路でも、冗長ドラフト掃除・拡張設定反映・ブラウザ URL 同期・初期エディタ／プレビュー同期・並列 `GET /api/me` 応答時の昇格／降格／401 多層防御リセット（`Update/Swr.hs`）が一切欠落しないことを保証する。
+  - **`ModePreview` 遅延構築時の DOM 不変条件・状態連続性・Undo 履歴・離脱保護の無回帰**:
+    - 初回を `ModePreview`（プレビュー単体）で開く場合は、`ModeEdit` / `ModeSplit` への切替時（または十分なアイドル後）まで CodeMirror 6 の `EditorState.create` / `EditorView` 生成を遅延して初回プレビュー描画を最速化する。その際、`View/Editor.hs` の `.tt-workspace` 内における `<tt-codemirror-editor>` 親スロット（子要素インデックス 1）の不変性を維持し、`editor-entry.js` Custom Element の `connectedCallback()` 側で遅延マウント境界を制御することで、編集／プレビュー切替やインスペクタ開閉時の DOM 再マウントを防止する。
+    - M86 Phase 2 のステージ済み有界 Undo 履歴（`bridge/undo-history.js`）・保存済みカーソル／選択／折りたたみ位置・プレビュー内検索・タスクチェックボックス操作・離脱時フラッシュ／リビジョン操作時の整合性、および一度 `ModeEdit` / `ModeSplit` でマウントした後のフォアグラウンド往復時の Undo・カーソル保持を完全に維持する。
+  - **CSS クリティカル分割における厳格 CSP・`@layer` 順序・Service Worker・Apache CGI `setup.sh` 整合**:
+    - 厳格 CSP（`script-src-attr 'none'` によりインラインスクリプトおよび `onload="..."` 等のインラインイベントハンドラ禁止）、正規の CSS `@layer` カスケード宣言順序（`tokens, base, components, layout, density, utilities, print`：分割した非クリティカル CSS 先頭でも同一順序宣言を維持）、および CodeMirror 6（`.cm-*`）のランタイム `style-mod` と共存するための意図的 unlayered 方針（`styles.css` L4–L6）を厳守する。
+    - `src/client/web/build-assets.mjs`（`REQUIRED_INDEX_MARKERS`・ハッシュ付与・`.br`/`.gz` 事前圧縮）・`src/client/web/sw.js`（`APP_SHELL_ASSETS` プリキャッシュおよび Static Routing での 12 桁ハッシュ付き分割 CSS 完全一致リテラルパス登録）・`deploy_assets/setup.sh`（`index.html` の CSS マーカー検証 L398、`rel="(module)?preload" href="/..."` 正規属性順序検証 L402–L406、およびサブディレクトリ `PUBLIC_URL_PATH` 置換 L573）を一体更新し、オフライン起動時の 100% キャッシュヒットとモーダル／差分／インスペクタ開閉時の未スタイル表示（FOUC）ゼロを保証する。
+- **作業項目**:
+  - **Phase 1（Miso 初回マウントの同期ブートストラップ統合）**:
+    - `boot-idb-prefetch.js` / `boot-prefetch.js` / `browser-bridge.js` と `Ffi.hs` / `OfflineSync` / `Main.hs` / `App.hs` / `Update/Auth.hs`（`handleInitialize` での同期初期化済み判定・状態リセット抑止、および必要に応じた `Update/Nav.hs`）/ `Update/Swr.hs` を連携させ、`hs_start` 時点で端末スナップショット（`BootDeviceSnapshot`）および解決済み単一文書ローカルブートストラップが揃っている場合は 1 回の同期 FFI で初期 `ClientState`（`SessionWorkspace (ModeSwrPending ...)`、初期プレビューキャッシュ／執筆統計同期済み）を組み立てて `startApp` へ渡す経路を実装する。
+    - `SessionBooting` 初回 VDOM 構築→即差し替えの二重計算と初期アクション往復を排除しつつ、マウント直後の初期 Effect（URL 正規化・初期エディタ／プレビュー同期・認証セッション確認接続）、HTTP 401/403・HTTP 200 別ユーザー不一致時のフェイルクローズ遮断、および IDB 未解決時の従来非同期フォールバックを単体テストで網羅検証する。
+  - **Phase 2（`ModePreview` 起動時の CodeMirror 6 構築遅延化）**:
+    - `View/Editor.hs`（子要素インデックス 1 不変性維持）および `editor-entry.js`（`connectedCallback()` / `syncDocument()` 遅延マウント制御）を改修し、初回起動時の実効表示モードが `ModePreview` の場合に CodeMirror 6 の `EditorState.create`（Lezer Markdown 構文解析含む）および `EditorView` DOM 構築を起動クリティカルパスから外して、Haskell 側の Markdown プレビュー描画とプレビュースクロール復元のみを先行完了させる。あわせて `diagnostics.js` / `Ffi.hs` では既存の `firstEditorReadyMs` の意味を曖昧化せず、プレビュー起動完了を区別して計測・確認できるよう整備する。
+    - `ModeEdit` / `ModeSplit` への切替時（および必要に応じたアイドル水和時）に保存済みカーソル・選択・折りたたみ・有界 Undo 履歴を欠損なく引き継いでマウントできること、ならびにプレビュー単体中のタスク切替・検索・離脱フラッシュが無回帰であることを単体テスト・E2E で検証する。
+  - **Phase 3（CSS クリティカル分割・前後ベンチマーク実測・総合検証＆完了アーカイブ）**:
+    - `src/client/web/styles/` を初回文書表示のクリティカル CSS（`tokens`・`base`・`layout`・`header`・`buttons`・`editor`・`preview` 等の初期描画必須層）と非クリティカル／媒体限定 CSS（`print.css` の `media="print"` 分離、`modals`・`diff`・`inspector`・`sidebar`・`public-share` 等の非ブロッキング読込・事前ロード制御、全分割ファイルでの `@layer tokens, base, components, layout, density, utilities, print;` 順序維持）へ再編し、`build-assets.mjs`・`sw.js`・`deploy_assets/setup.sh`（サブディレクトリ置換・属性順序検証対応）を更新する。
+    - CPU 1x / CPU 4x Playwright ベンチマーク（4.5 KiB / 228 KiB 文書、編集起動およびプレビュー起動）で前後実測を行い、さらなる大規模施策（Wasm `Client.I18n` 非使用ロケール外出し等）の再検討判断を [backlog.md](./backlog.md) へ反映する。
+    - `scripts/check.sh`・実 CGI セットアップ／オフライン検証・Playwright クロスブラウザ E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/project/architecture.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M88.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
+- **完了条件**: 同期ブートストラップ統合・`ModePreview` 時の CodeMirror 遅延構築・CSS クリティカル分割が実装され、編集起動・プレビュー起動双方の物理起動時間が定量短縮されるとともに、オフライン動作・Apache CGI サブディレクトリ配備・FOUC ゼロ・Undo/カーソル/SWR/M33 保護が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
