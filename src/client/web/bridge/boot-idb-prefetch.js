@@ -32,9 +32,9 @@ import {
   openTamatsuzuraDb,
   reconstructCachedDocument,
 } from "./db.js";
-import { shouldSuppressInstantShellForQuery } from "./instant-shell.js";
 import { getBridge } from "./namespace.js";
 import {
+  hasPwaAppShortcutQuery,
   isPwaStandaloneMode,
   isValidPwaDocId,
   normalizePwaAppBasePath,
@@ -204,7 +204,7 @@ export function resolveBootIdbPrefetchTarget({
   }
 
   if (relPath === "" || relPath === "/" || relPath === "/index.html") {
-    if (shouldSuppressInstantShellForQuery(locationSearch)) {
+    if (hasPwaAppShortcutQuery(locationSearch)) {
       return { skipReason: "app-shortcut" };
     }
     if (
@@ -274,8 +274,9 @@ export function createBootIdbPrefetchController(target, options = {}) {
   let bootstrapClaimed = false;
   let bootstrapReleased = false;
   let authUpdatedOwnerId = null;
+  let serverAuthUserId = null;
   let settledRef = null;
-  let instantSnapshotRef = null;
+  let bootSnapshotRef = null;
   let controller = null;
 
   recordDiagMark("bootIdbPrefetchStart");
@@ -347,6 +348,9 @@ export function createBootIdbPrefetchController(target, options = {}) {
             return;
           }
           if (authUpdatedOwnerId && authUpdatedOwnerId !== uid) {
+            return;
+          }
+          if (serverAuthUserId && serverAuthUserId !== uid) {
             return;
           }
           docReadStarted = true;
@@ -445,17 +449,21 @@ export function createBootIdbPrefetchController(target, options = {}) {
       });
 
       recordDiagMark("bootIdbPrefetchEnd");
-      if (discarded || (authUpdatedOwnerId && settled.ownerId !== authUpdatedOwnerId)) {
+      if (
+        discarded ||
+        (authUpdatedOwnerId && settled.ownerId !== authUpdatedOwnerId) ||
+        (serverAuthUserId && settled.ownerId !== serverAuthUserId)
+      ) {
         settled.authProfile = null;
         settled.bootstrapData = null;
-        instantSnapshotRef = null;
+        bootSnapshotRef = null;
         if (controller) {
           controller.discardAll();
         }
         return null;
       }
       if (settled.bootstrapData && settled.authProfile && isNonEmptyString(settled.ownerId)) {
-        instantSnapshotRef = {
+        bootSnapshotRef = {
           authProfile: settled.authProfile,
           ownerId: settled.ownerId,
           docId: settled.docId,
@@ -490,7 +498,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
   );
 
   const releaseAllState = () => {
-    instantSnapshotRef = null;
+    bootSnapshotRef = null;
     if (settledRef) {
       settledRef.authProfile = null;
       settledRef.bootstrapData = null;
@@ -517,24 +525,50 @@ export function createBootIdbPrefetchController(target, options = {}) {
     whenSettled() {
       return settledSignal;
     },
-    peekInstantSnapshot() {
-      if (discarded || !instantSnapshotRef) {
+    peekBootSnapshot() {
+      if (discarded || bootstrapClaimed || !bootSnapshotRef) {
         return null;
       }
       const nowMs = nowImpl();
       if (nowMs - createdAt > ttlMs) {
         return null;
       }
-      if (!isCachedAuthProfileValidForPreread(instantSnapshotRef.authProfile, nowMs)) {
+      if (!isCachedAuthProfileValidForPreread(bootSnapshotRef.authProfile, nowMs)) {
         return null;
       }
-      if (authUpdatedOwnerId && instantSnapshotRef.ownerId !== authUpdatedOwnerId) {
+      if (authUpdatedOwnerId && bootSnapshotRef.ownerId !== authUpdatedOwnerId) {
         return null;
       }
-      if (target.expectedOwnerId && instantSnapshotRef.ownerId !== target.expectedOwnerId) {
+      if (serverAuthUserId && bootSnapshotRef.ownerId !== serverAuthUserId) {
         return null;
       }
-      return instantSnapshotRef;
+      if (target.expectedOwnerId && bootSnapshotRef.ownerId !== target.expectedOwnerId) {
+        return null;
+      }
+      return bootSnapshotRef;
+    },
+    onServerAuthOutcome(outcome) {
+      if (!outcome || typeof outcome !== "object") {
+        return;
+      }
+      if (outcome.status === 401 || outcome.status === 403) {
+        controller.discardAll();
+        return;
+      }
+      if (outcome.status === 200 && isNonEmptyString(outcome.userId)) {
+        serverAuthUserId = outcome.userId;
+        if (target.expectedOwnerId && target.expectedOwnerId !== outcome.userId) {
+          controller.discardAll();
+          return;
+        }
+        if (settledRef && isNonEmptyString(settledRef.ownerId) && settledRef.ownerId !== outcome.userId) {
+          controller.discardAll();
+          return;
+        }
+        if (bootSnapshotRef && isNonEmptyString(bootSnapshotRef.ownerId) && bootSnapshotRef.ownerId !== outcome.userId) {
+          controller.discardAll();
+        }
+      }
     },
     hasPendingAuth() {
       return !discarded && !authClaimed;
@@ -615,13 +649,15 @@ export function createBootIdbPrefetchController(target, options = {}) {
         !settled.bootstrapData ||
         settled.ownerId !== ownerId ||
         settled.docId !== docId ||
-        (authUpdatedOwnerId && authUpdatedOwnerId !== ownerId)
+        (authUpdatedOwnerId && authUpdatedOwnerId !== ownerId) ||
+        (serverAuthUserId && serverAuthUserId !== ownerId)
       ) {
         controller.discardAll();
         return null;
       }
       const data = settled.bootstrapData;
       settled.bootstrapData = null;
+      bootSnapshotRef = null;
       bootstrapReleased = true;
       const undoBridge = getBridge("undoHistory");
       if (

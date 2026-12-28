@@ -297,7 +297,7 @@ foreign import javascript safe
     jsFetchRaw :: JSVal -> JSVal -> Bool -> JSVal -> IO JSVal
 
 foreign import javascript unsafe
-    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns) { if (ns.instantShell && typeof ns.instantShell.invalidateForAuthFailure === 'function') { ns.instantShell.invalidateForAuthFailure('ffi-discard'); } if (ns.undoHistory && typeof ns.undoHistory.clearStagedOnly === 'function') { ns.undoHistory.clearStagedOnly(); } if (ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } if (ns.bootIdbPrefetch && typeof ns.bootIdbPrefetch.discardAll === 'function') { ns.bootIdbPrefetch.discardAll(); ns.bootIdbPrefetch = null; } } } catch (_err) {} })()"
+    "(() => { try { const ns = globalThis.__tamatsuzura; if (ns) { if (ns.undoHistory && typeof ns.undoHistory.clearStagedOnly === 'function') { ns.undoHistory.clearStagedOnly(); } if (ns.bootPrefetch && typeof ns.bootPrefetch.discardAll === 'function') { ns.bootPrefetch.discardAll(); ns.bootPrefetch = null; } if (ns.bootIdbPrefetch && typeof ns.bootIdbPrefetch.discardAll === 'function') { ns.bootIdbPrefetch.discardAll(); ns.bootIdbPrefetch = null; } } } catch (_err) {} })()"
     jsDiscardBootPrefetch :: IO ()
 
 foreign import javascript unsafe
@@ -809,35 +809,32 @@ readServiceWorkerStatus = pure emptyServiceWorkerStatus
 
 -- | 起動クリティカルパスの区間所要時間 (ミリ秒) および直接ストリーミング経路の診断値 (M83 P-PWA-05)。
 data BootTimingDiagnostics = BootTimingDiagnostics
-    { wasmInstantiateMs   :: !(Maybe Double)
+    { wasmInstantiateMs  :: !(Maybe Double)
       -- ^ Wasm 取得・コンパイル・インスタンス化所要時間 (ms)
-    , editorBridgeLoadMs  :: !(Maybe Double)
+    , editorBridgeLoadMs :: !(Maybe Double)
       -- ^ @editor-bridge.js@ 動的インポート所要時間 (ms)
-    , wasiInitMs          :: !(Maybe Double)
+    , wasiInitMs         :: !(Maybe Double)
       -- ^ @wasi.initialize@ 所要時間 (ms)
-    , bootIdbPrefetchMs   :: !(Maybe Double)
+    , bootIdbPrefetchMs  :: !(Maybe Double)
       -- ^ Wasm 並列単一 Tx IndexedDB プリリード所要時間 (ms; M83 Phase 2)
-    , instantShellReadyMs :: !(Maybe Double)
-      -- ^ ナビゲーション開始から Wasm 起動前即時閲覧シェル表示までの経過時間 (ms; M86 Phase 1)
-    , hsStartAtMs         :: !(Maybe Double)
+    , hsStartAtMs        :: !(Maybe Double)
       -- ^ ナビゲーション開始から @hs_start()@ 到達までの経過時間 (ms)
-    , firstEditorReadyMs  :: !(Maybe Double)
+    , firstEditorReadyMs :: !(Maybe Double)
       -- ^ ナビゲーション開始から初回 CodeMirror 6 マウント完了までの経過時間 (ms)
-    , wasmDirectResponse  :: !(Maybe Bool)
+    , wasmDirectResponse :: !(Maybe Bool)
       -- ^ @WebAssembly.instantiateStreaming@ へ実 @Response@ を直接渡せたか ('Just True' で直接渡し)
     } deriving (Eq)
 
 -- | 初期・未取得状態の 'BootTimingDiagnostics'。
 emptyBootTimingDiagnostics :: BootTimingDiagnostics
 emptyBootTimingDiagnostics = BootTimingDiagnostics
-    { wasmInstantiateMs   = Nothing
-    , editorBridgeLoadMs  = Nothing
-    , wasiInitMs          = Nothing
-    , bootIdbPrefetchMs   = Nothing
-    , instantShellReadyMs = Nothing
-    , hsStartAtMs         = Nothing
-    , firstEditorReadyMs  = Nothing
-    , wasmDirectResponse  = Nothing
+    { wasmInstantiateMs  = Nothing
+    , editorBridgeLoadMs = Nothing
+    , wasiInitMs         = Nothing
+    , bootIdbPrefetchMs  = Nothing
+    , hsStartAtMs        = Nothing
+    , firstEditorReadyMs = Nothing
+    , wasmDirectResponse = Nothing
     }
 
 -- | 実機 Android PWA の起動内訳・メモリ水位・ページ破棄復帰・ストレージ永続化状態の診断スナップショット (M83 P-PWA-05)。
@@ -884,7 +881,6 @@ instance FromJSON BootTimingDiagnostics where
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "editorBridgeLoadMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "wasiInitMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "bootIdbPrefetchMs")
-            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "instantShellReadyMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "hsStartAtMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "firstEditorReadyMs")
             <*> obj Aeson..:? "wasmDirectResponse"
@@ -988,7 +984,6 @@ formatRuntimeDiagnosticsReport buildInfo sw diag =
         , "boot.editorBridgeLoadMs: " <> maybe "-" formatDiagnosticsMs bp.editorBridgeLoadMs
         , "boot.wasiInitMs: " <> maybe "-" formatDiagnosticsMs bp.wasiInitMs
         , "boot.bootIdbPrefetchMs: " <> maybe "-" formatDiagnosticsMs bp.bootIdbPrefetchMs
-        , "boot.instantShellReadyMs: " <> maybe "-" formatDiagnosticsMs bp.instantShellReadyMs
         , "boot.hsStartAtMs: " <> maybe "-" formatDiagnosticsMs bp.hsStartAtMs
         , "boot.firstEditorReadyMs: " <> maybe "-" formatDiagnosticsMs bp.firstEditorReadyMs
         , "memory.wasmLinear: " <> maybe "-" formatDiagnosticsBytes diag.wasmLinearMemoryBytes

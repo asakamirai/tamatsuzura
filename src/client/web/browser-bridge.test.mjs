@@ -25,10 +25,8 @@ import {
   EFFECTIVE_DENSITY_MEDIA_QUERY,
   GUEST_DISPLAY_SETTINGS_STORAGE_KEY,
   GUEST_SYNCED_DISPLAY_PREFS_STORAGE_KEY,
-  INSTANT_SHELL_ELEMENT_ID,
   MAX_DOC_VIEW_MODES_COUNT,
   MAX_FOLDED_RANGES_COUNT,
-  MAX_INSTANT_FULL_BODY_CHARS,
   MAX_KEEPALIVE_INFLIGHT_BYTES,
   MAX_SESSION_DOC_UI_ENTRIES,
   MAX_SPLIT_RATIO_PERCENT,
@@ -64,7 +62,6 @@ import {
   clearSessionUiState,
   computeActiveCloseTiers,
   computeEditorLineForPreviewScrollTop,
-  computeInstantShellScrollTop,
   computeKeyboardSplitRatio,
   computeModalIdentityKey,
   computeModalTabTarget,
@@ -78,7 +75,6 @@ import {
   createBootIdbPrefetchController,
   createBootPrefetchController,
   createCloseWatcherController,
-  createInstantResumeShellController,
   createKeepaliveBudgetTracker,
   createLaunchQueueBridge,
   createPwaBootShortcutController,
@@ -102,9 +98,9 @@ import {
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  hasPwaAppShortcutQuery,
   initDiscardTracking,
   invalidatePreviewBlockCache,
-  isAuthProfileValidForInstantShell,
   isInsideScrollableHorizontalIsland,
   isOwnedShellCacheName,
   isPwaRootPathname,
@@ -138,7 +134,6 @@ import {
   reconstructCachedDocument,
   recordBootMark,
   recordFirstEditorReady,
-  recordInstantShellReady,
   resetEffectiveDensityListenerForTest,
   resetKeepaliveBudgetForTest,
   resetLifecycleCoordinatorForTest,
@@ -149,7 +144,6 @@ import {
   resolveBootPrefetchTarget,
   resolveEffectiveDensity,
   resolveEffectiveLocale,
-  resolveInstantResumeSnapshot,
   resolveLaunchQueueTargetPathname,
   savePwaLastOpenedDoc,
   scrubSyncedDisplaySettingsToGuest,
@@ -159,10 +153,7 @@ import {
   setBootFlag,
   setBridge,
   setWasmMemory,
-  shouldAutoDismissForTerminalBodyScreen,
-  shouldSuppressInstantShellForQuery,
   shouldSuppressTouchModalTextFocus,
-  sliceInstantBodyWindow,
   splitCachedDocumentRecord,
   startBootIdbPrefetch,
   startBootPrefetch,
@@ -5494,8 +5485,6 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       recordBootMark("wasiInitEnd", 450.7);
       recordBootMark("bootIdbPrefetchStart", 102.0);
       recordBootMark("bootIdbPrefetchEnd", 114.5);
-      recordInstantShellReady(168.48);
-      recordInstantShellReady(999.9);
       recordBootMark("hsStart", 455.2);
       // First editor ready is write-once so subsequent document switches don't overwrite boot metric
       recordFirstEditorReady(980.44);
@@ -5530,7 +5519,6 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
         editorBridgeLoadMs: 159.4,
         wasiInitMs: 27.7,
         bootIdbPrefetchMs: 12.5,
-        instantShellReadyMs: 168.5,
         hsStartAtMs: 455.2,
         firstEditorReadyMs: 980.4,
         wasmDirectResponse: true,
@@ -7642,7 +7630,7 @@ describe("M85 Phase 3: CloseWatcher UI cascade, deferred PWA history depth-2, sp
   });
 });
 
-describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resume Shell", () => {
+describe("M87 Phase 1: Boot IDB preread sync snapshot retention & fail-closed server auth invalidation (and M86 Phase 2/3 regression)", () => {
   const FIXED_NOW = Date.parse("2026-12-25T12:00:00Z");
   const VALID_PROFILE = {
     user: { id: "user-alice", username: "alice", display_name: "Alice" },
@@ -7650,435 +7638,75 @@ describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resu
     sessionExpiresAt: "2026-12-28T00:00:00Z",
   };
 
-  function createInstantFakeDoc({ lang = "ja", fontSize = "medium", lineHeight = "normal" } = {}) {
-    const byId = new Map();
-    const mkNode = (tag) => {
-      const attrs = new Map();
-      const node = {
-        tagName: tag.toUpperCase(),
-        id: "",
-        className: "",
-        textContent: "",
-        scrollTop: 0,
-        parentNode: null,
-        children: [],
-        dataset: tag === "html" ? { fontSize, lineHeight, locale: lang } : {},
-        lang: tag === "html" ? lang : "",
-        setAttribute(k, v) {
-          attrs.set(k, String(v));
-          if (k === "id") {
-            this.id = String(v);
-            byId.set(this.id, this);
-          }
-          if (k === "class") {
-            this.className = String(v);
-          }
-        },
-        getAttribute(k) {
-          return attrs.has(k) ? attrs.get(k) : null;
-        },
-        appendChild(child) {
-          child.parentNode = this;
-          this.children.push(child);
-          if (child.id) {
-            byId.set(child.id, child);
-          }
-          return child;
-        },
-        remove() {
-          if (this.parentNode) {
-            const idx = this.parentNode.children.indexOf(this);
-            if (idx >= 0) {
-              this.parentNode.children.splice(idx, 1);
-            }
-            this.parentNode = null;
-          }
-          if (this.id && byId.get(this.id) === this) {
-            byId.delete(this.id);
-          }
-        },
-        findByClass(cls) {
-          const hit = [];
-          const walk = (n) => {
-            if (typeof n.className === "string" && n.className.split(/\s+/).includes(cls)) {
-              hit.push(n);
-            }
-            for (const c of n.children || []) {
-              walk(c);
-            }
-          };
-          walk(this);
-          return hit;
-        },
-      };
-      return node;
-    };
-    const doc = {
-      documentElement: mkNode("html"),
-      body: mkNode("body"),
-      createElement: (tag) => mkNode(tag),
-      getElementById: (id) => byId.get(id) || null,
-    };
-    doc.documentElement.appendChild(doc.body);
-    return doc;
-  }
+  it("retains peekBootSnapshot() for M88 sync bootstrap and immediately discards on parallel HTTP 401/403 or HTTP 200 user mismatch", async () => {
+    const prevIdb = globalThis.indexedDB;
+    const prevIdbBridge = getBridge("bootIdbPrefetch");
+    resetSharedDbStateForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
 
-  it("prioritizes unsaved storedDraft > pendingSave > cached_doc_bodies with wire snake_case fields, reconciles redundant/stale/trashed states identically to Haskell, and enforces M33 boundaries", () => {
-    const baseCached = {
-      ownerId: "user-alice",
-      docId: "doc-1",
-      cachedAt: "2026-12-25T10:00:00Z",
-      document: {
-        id: "doc-1",
-        title: "Cached Title",
-        body: "Cached body from server",
-        format: "markdown",
-        folder: "notes",
-        tags: ["tag-a", "tag-b"],
-        updated_at: "2026-12-25T10:00:00Z",
-        deleted_at: null,
-      },
-    };
-    const basePending = {
-      ownerId: "user-alice",
-      docId: "doc-1",
-      title: "Pending Offline Save Title",
-      body: "Pending offline save body",
-      format: "markdown",
-      folder: "notes",
-      tags: ["tag-a", "tag-b"],
-      queuedAt: "2026-12-25T11:00:00Z",
-    };
-    // Note: in Haskell `queueOfflineDraftSave` / `applyPendingSaveToDocument`, `doc.updatedAt`
-    // remains the server revision timestamp (`2026-12-25T10:00:00Z`) even after queuing `pendingSave`!
-    const baseDraft = {
-      ownerId: "user-alice",
-      docId: "doc-1",
-      titleInput: "Latest Unsaved Draft Title",
-      body: "Latest unsaved draft body",
-      format: "markdown",
-      folderInput: "notes",
-      tagsInput: "tag-a, tag-b",
-      baseUpdatedAt: "2026-12-25T10:00:00Z",
-      savedAt: "2026-12-25T11:05:00Z",
-    };
-
-    // 1. storedDraft edited after pendingSave wins (`RestoreLocalDraft`) with unsaved pill
-    const snapDraft = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: baseCached,
-          pendingSave: basePending,
-          storedDraft: baseDraft,
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.ok(snapDraft);
-    assert.equal(snapDraft.source, "storedDraft");
-    assert.equal(snapDraft.title, "Latest Unsaved Draft Title");
-    assert.equal(snapDraft.body, "Latest unsaved draft body");
-    assert.equal(snapDraft.hasUnsavedChanges, true);
-    assert.equal(snapDraft.readOnly, false);
-
-    // 2. pendingSave wins over cached_doc_bodies when storedDraft is absent (or older than pendingSave),
-    //    and shows clean saved pill (`hasUnsavedChanges: false`) matching `mkCleanActiveEditor`
-    const snapPending = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: baseCached,
-          pendingSave: basePending,
-          storedDraft: null,
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.ok(snapPending);
-    assert.equal(snapPending.source, "pendingSave");
-    assert.equal(snapPending.title, "Pending Offline Save Title");
-    assert.equal(snapPending.body, "Pending offline save body");
-    assert.equal(snapPending.hasUnsavedChanges, false);
-
-    const snapPendingSupersedes = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: baseCached,
-          pendingSave: basePending,
-          storedDraft: {
-            ...baseDraft,
-            baseUpdatedAt: "2026-12-25T10:00:00Z",
-            savedAt: "2026-12-25T10:30:00Z",
-          },
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.equal(snapPendingSupersedes.source, "pendingSave");
-    assert.equal(snapPendingSupersedes.hasUnsavedChanges, false);
-
-    // 2b. RedundantLocalDraft (identical title/body/format/folder/tags) displays clean pill (`hasUnsavedChanges: false`)
-    const snapRedundant = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: baseCached,
-          pendingSave: null,
-          storedDraft: {
-            ownerId: "user-alice",
-            docId: "doc-1",
-            titleInput: "Cached Title",
-            body: "Cached body from server",
-            format: "markdown",
-            folderInput: "/notes/",
-            tagsInput: "tag-b, tag-a",
-            baseUpdatedAt: "2026-12-25T10:00:00Z",
-            savedAt: "2026-12-25T10:05:00Z",
-          },
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.equal(snapRedundant.source, "cachedDocument");
-    assert.equal(snapRedundant.hasUnsavedChanges, false);
-
-    // 2c. PromptStaleLocalDraft (newer server `updated_at` > older `draft.baseUpdatedAt`) shows clean server doc so Wasm mount causes zero text jump
-    const snapStaleDraft = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: {
-            ...baseCached,
-            document: { ...baseCached.document, updated_at: "2026-12-25T11:50:00Z" },
-          },
-          pendingSave: null,
-          storedDraft: baseDraft,
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.equal(snapStaleDraft.source, "cachedDocument");
-    assert.equal(snapStaleDraft.body, "Cached body from server");
-    assert.equal(snapStaleDraft.hasUnsavedChanges, false);
-
-    // 3. cachedDocument used when clean
-    const snapCached = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: baseCached,
-          pendingSave: null,
-          storedDraft: null,
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.equal(snapCached.source, "cachedDocument");
-    assert.equal(snapCached.title, "Cached Title");
-    assert.equal(snapCached.body, "Cached body from server");
-    assert.equal(snapCached.hasUnsavedChanges, false);
-
-    // 4. Trashed document (real wire `deleted_at`) stays read-only even when both pendingSave and storedDraft exist
-    const snapTrashed = resolveInstantResumeSnapshot(
-      {
-        authProfile: VALID_PROFILE,
-        ownerId: "user-alice",
-        docId: "doc-1",
-        bootstrapData: {
-          cachedDocument: {
-            ...baseCached,
-            document: { ...baseCached.document, deleted_at: "2026-12-25T11:30:00Z" },
-          },
-          pendingSave: basePending,
-          storedDraft: baseDraft,
-        },
-      },
-      { nowMs: FIXED_NOW }
-    );
-    assert.equal(snapTrashed.readOnly, true);
-    assert.equal(snapTrashed.hasUnsavedChanges, false);
-    assert.equal(snapTrashed.source, "cachedDocument");
-    assert.equal(snapTrashed.body, "Cached body from server");
-
-    // 5. M33 fail-closed: expired sessionExpiresAt, expired >7d cachedAt, owner mismatch, cross-user records, or App Shortcut query
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: { ...VALID_PROFILE, sessionExpiresAt: "2026-12-24T00:00:00Z" },
-          ownerId: "user-alice",
-          docId: "doc-1",
-          bootstrapData: { cachedDocument: baseCached },
-        },
-        { nowMs: FIXED_NOW }
-      ),
-      null,
-      "expired sessionExpiresAt must never render instant shell"
-    );
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: { ...VALID_PROFILE, cachedAt: "2026-12-01T00:00:00Z" },
-          ownerId: "user-alice",
-          docId: "doc-1",
-          bootstrapData: { cachedDocument: baseCached },
-        },
-        { nowMs: FIXED_NOW }
-      ),
-      null,
-      ">7d cachedAt must never render instant shell"
-    );
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: VALID_PROFILE,
-          ownerId: "user-alice",
-          docId: "doc-1",
-          expectedOwnerId: "user-bob",
-          bootstrapData: { cachedDocument: baseCached },
-        },
-        { nowMs: FIXED_NOW }
-      ),
-      null,
-      "expectedOwnerId mismatch must fail closed"
-    );
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: VALID_PROFILE,
-          ownerId: "user-alice",
-          docId: "doc-1",
-          bootstrapData: {
-            cachedDocument: { ...baseCached, ownerId: "user-bob" },
-            storedDraft: { ...baseDraft, ownerId: "user-bob" },
-          },
-        },
-        { nowMs: FIXED_NOW }
-      ),
-      null,
-      "cross-user records must be rejected"
-    );
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: VALID_PROFILE,
-          ownerId: "user-alice",
-          docId: "doc-1",
-          bootstrapData: { cachedDocument: baseCached },
-        },
-        { nowMs: FIXED_NOW, locationSearch: "?action=new" }
-      ),
-      null,
-      "?action=new App Shortcut must suppress instant resume shell"
-    );
-    assert.equal(
-      resolveInstantResumeSnapshot(
-        {
-          authProfile: VALID_PROFILE,
-          ownerId: "user-alice",
-          docId: "doc-1",
-          bootstrapData: { cachedDocument: baseCached },
-        },
-        { nowMs: FIXED_NOW, locationSearch: "?action=list" }
-      ),
-      null,
-      "?action=list App Shortcut must suppress instant resume shell"
-    );
-  });
-
-  it("mounts on <html> without 1-frame body clear flicker, restores scroll position (including large-body windowing), and immediately scrubs on 401 / user mismatch / auth clear", async () => {
-    const doc = createInstantFakeDoc({ lang: "ja", fontSize: "large", lineHeight: "relaxed" });
-    const rafCbs = [];
-    const fakeWin = {
-      requestAnimationFrame(fn) {
-        rafCbs.push(fn);
-        return rafCbs.length;
-      },
-      cancelAnimationFrame() {},
-    };
-    const shell = createInstantResumeShellController({ doc, win: fakeWin });
-
-    const settled = {
-      authProfile: VALID_PROFILE,
-      ownerId: "user-alice",
-      docId: "doc-99",
-      bootstrapData: {
-        cachedDocument: {
+    const seedUserDoc = async () => {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction([AUTH_PROFILE_STORE, CACHED_DOCS_STORE, CACHED_DOC_BODIES_STORE], "readwrite");
+        tx.objectStore(AUTH_PROFILE_STORE).put({ key: AUTH_PROFILE_KEY, ...VALID_PROFILE });
+        tx.objectStore(CACHED_DOCS_STORE).put({
           ownerId: "user-alice",
           docId: "doc-99",
+          cachedAt: "2026-12-25T10:00:00Z",
           document: {
             id: "doc-99",
-            title: "<script>alert(1)</script> 第一章",
-            body: "冒頭テキスト\n2行目\n3行目",
+            title: "Boot Sync Doc",
+            body: "Boot sync body",
             format: "markdown",
             updated_at: "2026-12-25T10:00:00Z",
           },
-        },
-        storedDraft: {
-          ownerId: "user-alice",
-          docId: "doc-99",
-          titleInput: "",
-          body: "未保存ドラフト本文\n二行目",
-          format: "markdown",
-          baseUpdatedAt: "2026-12-25T10:00:00Z",
-          savedAt: "2026-12-25T11:00:00Z",
-        },
-        cursorPosition: {
-          ownerId: "user-alice",
-          docId: "doc-99",
-          cursorOffset: 8,
-          scrollTop: 420,
-          topVisibleLine: 15.5,
-        },
-      },
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
     };
 
-    const mounted = shell.mountFromSettledPreread(settled, { nowMs: FIXED_NOW });
-    assert.equal(mounted, true);
-    assert.equal(shell.isMounted(), true);
-
-    const rootEl = doc.getElementById(INSTANT_SHELL_ELEMENT_ID);
-    assert.ok(rootEl, "instant shell must mount into document");
-    assert.equal(rootEl.parentNode, doc.documentElement, "must mount on <html> so body.textContent='' never causes 1-frame flash");
-    assert.equal(rootEl.getAttribute("data-snapshot-source"), "storedDraft");
-
-    // Simulating index.js clearing <body> right before hs_start() must NOT detach #tt-instant-shell!
-    doc.body.textContent = "";
-    assert.equal(doc.getElementById(INSTANT_SHELL_ELEMENT_ID), rootEl);
-
-    const titleNodes = rootEl.findByClass("tt-instant-shell-title");
-    assert.equal(titleNodes.length, 1);
-    assert.equal(titleNodes[0].textContent, "無題");
-    assert.equal(titleNodes[0].getAttribute("data-untitled"), "true");
-
-    const bodyNodes = rootEl.findByClass("tt-instant-shell-body");
-    assert.equal(bodyNodes.length, 1);
-    assert.equal(bodyNodes[0].textContent, "未保存ドラフト本文\n二行目");
-
-    const scrollers = rootEl.findByClass("tt-instant-shell-scroller");
-    assert.equal(scrollers[0].scrollTop, 420);
-    while (rafCbs.length > 0) {
-      rafCbs.shift()();
-    }
-    assert.equal(scrollers[0].scrollTop, 420);
-
-    // Parallel bootPrefetch 401 immediately scrubs #tt-instant-shell and poisons subsequent mounts
-    const prevBridge = getBridge("instantShell");
-    setBridge("instantShell", shell);
     try {
+      await seedUserDoc();
+
+      // 1. Settled preread exposes peekBootSnapshot() while valid, and keeps it on matching HTTP 200 user
+      const ctrlMatch = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: "user-alice", fromPwaRestore: true },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlMatch);
+      await ctrlMatch.whenSettled();
+      const snap = ctrlMatch.peekBootSnapshot();
+      assert.ok(snap);
+      assert.equal(snap.ownerId, "user-alice");
+      assert.equal(snap.docId, "doc-99");
+      assert.equal(snap.bootstrapData.cachedDocument.document.body, "Boot sync body");
+
+      const bpMatch = createBootPrefetchController(
+        { authUrl: "https://notes.example/api/me", docUrl: null },
+        {
+          locationOrigin: "https://notes.example",
+          fetchImpl: async () => ({
+            status: 200,
+            headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }),
+            text: async () => '{"user":{"id":"user-alice"}}',
+          }),
+        }
+      );
+      await bpMatch.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
+      assert.ok(ctrlMatch.peekBootSnapshot(), "matching HTTP 200 user must keep boot snapshot");
+      ctrlMatch.discardAll();
+      assert.equal(ctrlMatch.peekBootSnapshot(), null);
+
+      // 2. Parallel HTTP 401 immediately discards settled bootIdbPrefetch snapshot and envelopes
+      const ctrl401 = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: "user-alice", fromPwaRestore: true },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrl401);
+      await ctrl401.whenSettled();
+      assert.ok(ctrl401.peekBootSnapshot());
       const bp401 = createBootPrefetchController(
         { authUrl: "https://notes.example/api/me", docUrl: null },
         {
@@ -8091,17 +7719,18 @@ describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resu
         }
       );
       await bp401.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
-      assert.equal(shell.isMounted(), false);
-      assert.equal(shell.isInvalidated(), true);
-      assert.equal(shell.getLastDismissReason(), "http-unauthorized");
-      assert.equal(doc.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
-      // Poisoned controller refuses late IDB preread mount
-      assert.equal(shell.mountFromSettledPreread(settled, { nowMs: FIXED_NOW }), false);
+      assert.equal(ctrl401.peekBootSnapshot(), null);
+      assert.equal(await ctrl401.consumeBootstrapEnvelope("user-alice", "doc-99"), null);
 
-      // Reset for boot and test server user-mismatch (Alice cached locally, Bob returned by GET /api/me)
-      shell.resetForBoot();
-      assert.equal(shell.mountFromSettledPreread(settled, { nowMs: FIXED_NOW }), true);
-      assert.ok(doc.getElementById(INSTANT_SHELL_ELEMENT_ID));
+      // 3. Parallel HTTP 200 with mismatched user (Alice cached locally, Bob authenticated on server)
+      //    must fail closed and discard bootIdbPrefetch immediately (M33 boundary)
+      const ctrlMismatch = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: null, fromPwaRestore: false },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlMismatch);
+      await ctrlMismatch.whenSettled();
+      assert.ok(ctrlMismatch.peekBootSnapshot());
       const bpMismatch = createBootPrefetchController(
         { authUrl: "https://notes.example/api/me", docUrl: null },
         {
@@ -8114,279 +7743,93 @@ describe("M86 Phase 1 (P-BOOT-05 Option A): Pre-Wasm 0.2s Read-Only Instant Resu
         }
       );
       await bpMismatch.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
-      assert.equal(shell.isMounted(), false);
-      assert.equal(shell.getLastDismissReason(), "server-user-mismatch");
-      assert.equal(doc.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
-    } finally {
-      setBridge("instantShell", prevBridge);
-    }
+      assert.equal(ctrlMismatch.peekBootSnapshot(), null);
+      assert.equal(await ctrlMismatch.consumeBootstrapEnvelope("user-alice", "doc-99"), null);
 
-    // Large-body windowing (> cap) keeps DOM text bounded and computes line-relative scrollTop
-    const hugeLines = [];
-    for (let i = 1; i <= 400; i += 1) {
-      hugeLines.push(`Line-${i}-😀-content-padding-0123456789`);
-    }
-    const hugeBody = hugeLines.join("\n");
-    const winSlice = sliceInstantBodyWindow(
-      hugeBody,
-      { topVisibleLine: 250, scrollTop: 9000 },
-      "edit",
-      2048
-    );
-    assert.ok(winSlice.text.length <= 6144);
-    assert.equal(winSlice.truncatedBefore, true);
-    assert.equal(winSlice.truncatedAfter, true);
-    assert.ok(winSlice.text.includes("Line-250-😀"));
-    const winScrollTop = computeInstantShellScrollTop(
-      { cursorPosition: { topVisibleLine: 250, scrollTop: 9000 }, docViewMode: "edit" },
-      winSlice,
-      doc
-    );
-    assert.ok(winScrollTop > 0, "windowed slice must compute relative line scroll offset");
-
-    // ModePreview prioritizes previewSourceLine / previewScrollTop over editor topVisibleLine / scrollTop
-    const previewSlice = sliceInstantBodyWindow(
-      hugeBody,
-      { topVisibleLine: 20, scrollTop: 100, previewSourceLine: 310, previewScrollTop: 7200 },
-      "preview",
-      2048
-    );
-    assert.ok(previewSlice.text.includes("Line-310-😀"));
-    const nonWindowedPreviewTop = computeInstantShellScrollTop(
-      {
-        cursorPosition: { scrollTop: 50, previewScrollTop: 880 },
-        docViewMode: "preview",
-      },
-      { truncatedBefore: false, truncatedAfter: false, targetLineInWindow: 1 },
-      doc
-    );
-    assert.equal(nonWindowedPreviewTop, 880);
-  });
-
-  it("auto-dismisses on terminal non-editor screens (including class mutations & .tt-public-share-app) without false telemetry, handles offlineStore auth hooks, and enforces safetyTimeoutMs", async () => {
-    // 1. Terminal screen selector coverage (`.tt-auth-checking` ignored; real login, `.tt-public-share-app`, `.tt-editor-empty .tt-modal-actions`, narrow `.tt-app.tt-pane-list` dismiss)
-    const makeQueryBody = (matchingSelectors) => ({
-      body: {
-        querySelector(sel) {
-          return matchingSelectors.some((s) => sel === s || sel.split(",").map((x) => x.trim()).includes(s))
-            ? {}
-            : null;
-        },
-      },
-    });
-    const narrowWin = { matchMedia: (q) => ({ matches: q === "(max-width: 899px)" }) };
-    const wideWin = { matchMedia: () => ({ matches: false }) };
-
-    assert.equal(shouldAutoDismissForTerminalBodyScreen(makeQueryBody([]), narrowWin), false);
-    assert.equal(
-      shouldAutoDismissForTerminalBodyScreen(makeQueryBody([".tt-auth-card:not(.tt-auth-checking)"]), wideWin),
-      true
-    );
-    assert.equal(
-      shouldAutoDismissForTerminalBodyScreen(makeQueryBody([".tt-public-share-app"]), wideWin),
-      true
-    );
-    assert.equal(
-      shouldAutoDismissForTerminalBodyScreen(makeQueryBody([".tt-editor-empty .tt-modal-actions"]), wideWin),
-      true
-    );
-    assert.equal(
-      shouldAutoDismissForTerminalBodyScreen(makeQueryBody([".tt-app.tt-pane-list"]), narrowWin),
-      true
-    );
-    assert.equal(
-      shouldAutoDismissForTerminalBodyScreen(makeQueryBody([".tt-app.tt-pane-list"]), wideWin),
-      false,
-      "desktop 2-pane workspace keeps .tt-pane-list alongside editor pane and must wait for editor.mount"
-    );
-
-    // 2. Pre-mount terminal screen check must return false BEFORE recording instantShellReadyMs telemetry
-    resetRuntimeDiagnosticsForTest();
-    const terminalDoc = createInstantFakeDoc();
-    terminalDoc.body.querySelector = (sel) =>
-      sel.includes(".tt-public-share-app") ? {} : null;
-    const preRejectedShell = createInstantResumeShellController({ doc: terminalDoc, win: wideWin });
-    const preMounted = preRejectedShell.mountSnapshot({
-      ownerId: "user-alice",
-      docId: "doc-1",
-      title: "T",
-      body: "B",
-      format: "markdown",
-      readOnly: false,
-      hasUnsavedChanges: false,
-      source: "cachedDocument",
-      cursorPosition: null,
-      docViewMode: "edit",
-    });
-    assert.equal(preMounted, false);
-    assert.equal(preRejectedShell.getLastDismissReason(), "terminal-screen");
-    assert.equal(terminalDoc.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
-    const diagAfterReject = await readRuntimeDiagnosticsObject({
-      doc: { wasDiscarded: false },
-      sessionStorage: null,
-      derivedAppBase: "/",
-      pwaStandalone: true,
-      nav: {},
-      performance: {},
-    });
-    assert.equal(
-      diagAfterReject.bootPhases.instantShellReadyMs,
-      null,
-      "rejected terminal-screen mount must not record instantShellReadyMs"
-    );
-
-    // 3. MutationObserver options include attributes/class and safetyTimeoutMs auto-dismisses
-    const prevMO = globalThis.MutationObserver;
-    let observedOpts = null;
-    let observerCb = null;
-    globalThis.MutationObserver = class {
-      constructor(cb) {
-        observerCb = cb;
-      }
-      observe(_target, opts) {
-        observedOpts = opts;
-      }
-      disconnect() {}
-    };
-    try {
-      let bodyIsAuthForm = false;
-      const mutDoc = createInstantFakeDoc();
-      mutDoc.body.querySelector = (sel) =>
-        bodyIsAuthForm && sel === ".tt-auth-card:not(.tt-auth-checking)" ? {} : null;
-      const mutShell = createInstantResumeShellController({
-        doc: mutDoc,
-        win: wideWin,
-        safetyTimeoutMs: 5000,
+      // 4. In-flight IDB preread poisoned before DB opens by HTTP 200 user mismatch
+      let releaseOpen;
+      const openGate = new Promise((resolve) => {
+        releaseOpen = resolve;
       });
-      assert.equal(
-        mutShell.mountSnapshot({
-          ownerId: "user-alice",
-          docId: "doc-mut",
-          title: "Mut",
-          body: "Body",
-          format: "markdown",
-          readOnly: false,
-          hasUnsavedChanges: false,
-          source: "cachedDocument",
-          cursorPosition: null,
-          docViewMode: "edit",
-        }),
-        true
+      const ctrlInFlight = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: null, fromPwaRestore: false },
+        {
+          nowImpl: () => FIXED_NOW,
+          openDbImpl: async () => {
+            await openGate;
+            return openTamatsuzuraDb();
+          },
+        }
       );
-      assert.deepEqual(observedOpts, {
-        childList: true,
-        subtree: true,
-        attributes: true,
-        attributeFilter: ["class"],
-      });
-      // Simulate in-place class attribute removal of `.tt-auth-checking` -> `.tt-auth-card`
-      bodyIsAuthForm = true;
-      observerCb([]);
-      assert.equal(mutShell.isMounted(), false);
-      assert.equal(mutShell.getLastDismissReason(), "terminal-screen");
+      ctrlInFlight.onServerAuthOutcome({ status: 200, userId: "user-bob" });
+      releaseOpen();
+      await ctrlInFlight.whenSettled();
+      assert.equal(ctrlInFlight.peekBootSnapshot(), null);
+      assert.equal(await ctrlInFlight.consumeAuthProfile(), null);
+      assert.equal(await ctrlInFlight.consumeBootstrapEnvelope("user-alice", "doc-99"), null);
 
-      // safetyTimeoutMs fallback
-      const timerDoc = createInstantFakeDoc();
-      timerDoc.body.querySelector = () => null;
-      const timerShell = createInstantResumeShellController({
-        doc: timerDoc,
-        win: wideWin,
-        safetyTimeoutMs: 25,
-      });
-      assert.equal(
-        timerShell.mountSnapshot({
-          ownerId: "user-alice",
-          docId: "doc-timer",
-          title: "Timer",
-          body: "Body",
-          format: "markdown",
-          readOnly: false,
-          hasUnsavedChanges: false,
-          source: "cachedDocument",
-          cursorPosition: null,
-          docViewMode: "edit",
-        }),
-        true
+      // 5. HTTP 403 and headerless HTTP 200 body-only user mismatch both discard bootIdbPrefetch,
+      //    and one-shot consumeBootstrapEnvelope immediately clears peekBootSnapshot even before consumeAuthProfile
+      const ctrl403 = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: "user-alice", fromPwaRestore: true },
+        { nowImpl: () => FIXED_NOW }
       );
-      await new Promise((r) => setTimeout(r, 45));
-      assert.equal(timerShell.isMounted(), false);
-      assert.equal(timerShell.getLastDismissReason(), "safety-timeout");
-    } finally {
-      globalThis.MutationObserver = prevMO;
-    }
-
-    // 4. offline-store.js 4 hooks (same-user putAuthProfile keeps shell; cross-user putAuthProfile, deleteAuthProfile, clearUserCachedDocs, clearUserOfflineData invalidate)
-    const hookDoc = createInstantFakeDoc();
-    const hookShell = createInstantResumeShellController({ doc: hookDoc, win: wideWin });
-    const offlineBridge = getBridge("offline");
-    const prevInstantBridge = getBridge("instantShell");
-    setBridge("instantShell", hookShell);
-    try {
-      const mountAlice = () => {
-        hookShell.resetForBoot();
-        assert.equal(
-          hookShell.mountSnapshot({
-            ownerId: "user-alice",
-            docId: "doc-hook",
-            title: "Hook",
-            body: "Body",
-            format: "markdown",
-            readOnly: false,
-            hasUnsavedChanges: false,
-            source: "cachedDocument",
-            cursorPosition: null,
-            docViewMode: "edit",
+      setBridge("bootIdbPrefetch", ctrl403);
+      await ctrl403.whenSettled();
+      const bp403 = createBootPrefetchController(
+        { authUrl: "https://notes.example/api/me", docUrl: null },
+        {
+          locationOrigin: "https://notes.example",
+          fetchImpl: async () => ({
+            status: 403,
+            headers: new Headers(),
+            text: async () => '{"code":"forbidden"}',
           }),
-          true
-        );
-      };
-
-      mountAlice();
-      await offlineBridge.putAuthProfile(JSON.stringify(VALID_PROFILE));
-      assert.equal(hookShell.isMounted(), true, "same-user putAuthProfile must keep instant shell until editor.mount()");
-
-      await offlineBridge.putAuthProfile(
-        JSON.stringify({
-          ...VALID_PROFILE,
-          user: { id: "user-bob", username: "bob", display_name: "Bob" },
-        })
+        }
       );
-      assert.equal(hookShell.isMounted(), false);
-      assert.equal(hookShell.getLastDismissReason(), "owner-changed");
+      await bp403.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
+      assert.equal(ctrl403.peekBootSnapshot(), null);
+      assert.equal(await ctrl403.consumeAuthProfile(), null);
 
-      // Pre-mount owner update blocks stale user mount
-      hookShell.resetForBoot();
-      hookShell.onOwnerUpdated("user-bob");
+      const ctrlBodyOnly = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: null, fromPwaRestore: false },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlBodyOnly);
+      await ctrlBodyOnly.whenSettled();
+      const bpBodyOnly = createBootPrefetchController(
+        { authUrl: "https://notes.example/api/me", docUrl: null },
+        {
+          locationOrigin: "https://notes.example",
+          fetchImpl: async () => ({
+            status: 200,
+            headers: new Headers(),
+            text: async () => '{"user":{"id":"user-bob"}}',
+          }),
+        }
+      );
+      await bpBodyOnly.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
+      assert.equal(ctrlBodyOnly.peekBootSnapshot(), null);
+      assert.equal(await ctrlBodyOnly.consumeAuthProfile(), null);
+
+      const ctrlOneShot = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-99", expectedOwnerId: "user-alice", fromPwaRestore: true },
+        { nowImpl: () => FIXED_NOW }
+      );
+      await ctrlOneShot.whenSettled();
+      assert.ok(ctrlOneShot.peekBootSnapshot());
+      const consumedEnv = await ctrlOneShot.consumeBootstrapEnvelope("user-alice", "doc-99");
+      assert.ok(typeof consumedEnv === "string" && consumedEnv.startsWith("BOOT1\n"));
       assert.equal(
-        hookShell.mountSnapshot({
-          ownerId: "user-alice",
-          docId: "doc-hook",
-          title: "Hook",
-          body: "Body",
-          format: "markdown",
-          readOnly: false,
-          hasUnsavedChanges: false,
-          source: "cachedDocument",
-        }),
-        false
+        ctrlOneShot.peekBootSnapshot(),
+        null,
+        "peekBootSnapshot must clear immediately once bootstrap envelope is consumed"
       );
-
-      mountAlice();
-      await offlineBridge.clearUserCachedDocs("user-alice");
-      assert.equal(hookShell.isMounted(), false);
-      assert.equal(hookShell.getLastDismissReason(), "user-cache-cleared");
-
-      mountAlice();
-      await offlineBridge.clearUserOfflineData("user-alice");
-      assert.equal(hookShell.isMounted(), false);
-      assert.equal(hookShell.getLastDismissReason(), "user-offline-cleared");
-
-      mountAlice();
-      await offlineBridge.deleteAuthProfile();
-      assert.equal(hookShell.isMounted(), false);
-      assert.equal(hookShell.getLastDismissReason(), "auth-deleted");
+      ctrlOneShot.discardAll();
     } finally {
-      setBridge("instantShell", prevInstantBridge);
+      setBridge("bootIdbPrefetch", prevIdbBridge);
+      globalThis.indexedDB = prevIdb;
+      resetSharedDbStateForTest();
     }
   });
 
@@ -8702,7 +8145,7 @@ describe("M86 Phase 3 PWA App Shortcuts (P-PWA-04)", () => {
     );
   });
 
-  it("parses, scrubs, and deduplicates cold-boot vs focus-existing App Shortcut launches while suppressing instant shell", () => {
+  it("parses, scrubs, and deduplicates cold-boot vs focus-existing App Shortcut launches while suppressing last-doc restore and boot prefetch", () => {
     assert.equal(extractPwaShortcutActionFromSearch("?action=new"), "new");
     assert.equal(extractPwaShortcutActionFromSearch("?utm=1&action=list"), "list");
     assert.equal(extractPwaShortcutActionFromSearch("?action=unknown"), null);
@@ -8730,9 +8173,11 @@ describe("M86 Phase 3 PWA App Shortcuts (P-PWA-04)", () => {
     assert.equal(scrubWindowShortcutQueryIfPresent(directScrubWin, "/editor"), "list");
     assert.deepEqual(directScrubReplaced, ["/editor/?utm=1#sec"]);
 
-    // Instant shell & boot prefetch suppression on ?action=new / ?action=list
-    assert.equal(shouldSuppressInstantShellForQuery("?action=new"), true);
-    assert.equal(shouldSuppressInstantShellForQuery("?action=list"), true);
+    // App Shortcut query detection & boot prefetch suppression on ?action=new / ?action=list
+    assert.equal(hasPwaAppShortcutQuery("?action=new"), true);
+    assert.equal(hasPwaAppShortcutQuery("?action=list"), true);
+    assert.equal(hasPwaAppShortcutQuery("?action=other"), false);
+    assert.equal(hasPwaAppShortcutQuery(""), false);
     const idbTargetNew = resolveBootIdbPrefetchTarget({
       locationPathname: "/editor/",
       locationSearch: "?action=new",

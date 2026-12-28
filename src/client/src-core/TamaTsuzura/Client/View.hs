@@ -109,7 +109,8 @@ viewClient msgs state = case state.session of
                 SessionWorkspace _ ws -> case ws.editor.mobilePane of
                     PaneList   -> "tt-app tt-pane-list"
                     PaneEditor -> "tt-app tt-pane-editor"
-                _ -> "tt-app tt-app-auth"
+                SessionBooting        -> "tt-app tt-app-auth tt-app-booting"
+                _                     -> "tt-app tt-app-auth"
         in  if isZenMode
                 then baseClass <> " tt-app-zen"
                 else baseClass

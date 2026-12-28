@@ -107,10 +107,29 @@
     margin-top: 0.25rem;
   }
 
+  @keyframes tt-booting-reveal {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+
+  /* M87: Suppress transient SessionBooting chrome/card flash during fast local SWR boot;
+   * reveal calmly only if auth verification takes longer than 250ms. */
+  .tt-app-booting .tt-header {
+    animation: tt-booting-reveal 0.16s ease 250ms both;
+  }
+
   .tt-auth-checking {
     text-align: center;
     color: var(--tt-muted);
     padding: 2rem 1.25rem;
+    background: transparent;
+    border-color: transparent;
+    box-shadow: none;
+    animation: tt-booting-reveal 0.16s ease 250ms both;
   }
 
   .tt-auth-footer-links {

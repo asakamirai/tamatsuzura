@@ -41,12 +41,6 @@ export const BOOT_MESSAGES = Object.freeze({
   swReloadOtherTab:
     "別タブで新しいバージョンへ更新されました。編集中の内容を保存した後に再読み込みしてください。",
   swReloadNow: "再読み込み",
-  instantShellBootingIndicator: "起動中…",
-  instantShellUnsavedBadge: "未保存",
-  instantShellSavedBadge: "保存済み",
-  instantShellReadOnlyBadge: "閲覧専用（ゴミ箱）",
-  instantShellUntitled: "無題",
-  instantShellRegionLabel: "起動中の文書プレビュー（読み取り専用）",
 });
 
 export const BOOT_MESSAGES_EN = Object.freeze({
@@ -78,12 +72,6 @@ export const BOOT_MESSAGES_EN = Object.freeze({
   swReloadOtherTab:
     "Another tab updated to a new version. Please save your edits and reload.",
   swReloadNow: "Reload",
-  instantShellBootingIndicator: "Starting…",
-  instantShellUnsavedBadge: "Unsaved",
-  instantShellSavedBadge: "Saved",
-  instantShellReadOnlyBadge: "Read-only (Trash)",
-  instantShellUntitled: "Untitled",
-  instantShellRegionLabel: "Starting document snapshot (read-only)",
 });
 
 function readStoredLocalePreference() {

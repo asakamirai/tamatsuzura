@@ -4,11 +4,11 @@ import {
   getBridge,
   getConfigValue,
   getLifecycleCoordinator,
+  hasPwaAppShortcutQuery,
   isPwaStandaloneMode,
   readPwaLastOpenedDocRecordForIdbPrefetch,
   setBridge,
   setConfigValue,
-  shouldSuppressInstantShellForQuery,
   startBootIdbPrefetch,
   startBootPrefetch,
 } from "./browser-bridge.js";
@@ -38,7 +38,10 @@ setConfigValue("derivedAppBase", APP_BASE_URL.pathname);
 
 const DEFAULT_BOOT_TIMEOUT_MS = 60000;
 const RESUME_PROGRESS_DELAY_MS = 280;
+const BOOT_HANDOFF_ELEMENT_ID = "tt-boot-handoff";
+const DEFAULT_BOOT_HANDOFF_TIMEOUT_MS = 10000;
 let activeResumeBootMode = false;
+let activeBootHandoffCleanup = null;
 
 function isPublicSharedPathname(win, derivedAppBase) {
   const pathname = win && win.location && typeof win.location.pathname === "string" ? win.location.pathname : "";
@@ -66,8 +69,8 @@ function detectResumeBootContext({
   const locationSearch =
     win && win.location && typeof win.location.search === "string" ? win.location.search : "";
   if (
-    typeof shouldSuppressInstantShellForQuery === "function" &&
-    shouldSuppressInstantShellForQuery(locationSearch)
+    typeof hasPwaAppShortcutQuery === "function" &&
+    hasPwaAppShortcutQuery(locationSearch)
   ) {
     return false;
   }
@@ -122,6 +125,137 @@ function applyResumeBootPresentation(doc) {
   return () => {
     clearTimeout(timerId);
   };
+}
+
+function isBootHandoffTerminalBodyReady(doc) {
+  if (!doc || !doc.body || typeof doc.body.querySelector !== "function") {
+    return false;
+  }
+  return Boolean(
+    doc.body.querySelector(
+      ".tt-shell, .tt-auth-card:not(.tt-auth-checking), .tt-public-share-app, .tt-public-share-card"
+    )
+  );
+}
+
+function dismissBootHandoff(doc = typeof document !== "undefined" ? document : null) {
+  if (typeof activeBootHandoffCleanup === "function") {
+    const fn = activeBootHandoffCleanup;
+    activeBootHandoffCleanup = null;
+    try {
+      fn();
+    } catch (_err) {
+      // Non-fatal cleanup
+    }
+  }
+  if (doc && typeof doc.getElementById === "function") {
+    const stray = doc.getElementById(BOOT_HANDOFF_ELEMENT_ID);
+    if (stray && typeof stray.remove === "function") {
+      try {
+        stray.remove();
+      } catch (_err) {
+        // Ignore stray cleanup error
+      }
+    }
+  }
+}
+
+function preserveBootScreenForHandoff(
+  doc,
+  { onDismiss, timeoutMs = DEFAULT_BOOT_HANDOFF_TIMEOUT_MS } = {}
+) {
+  dismissBootHandoff(doc);
+  if (
+    !doc ||
+    !doc.documentElement ||
+    !doc.body ||
+    typeof doc.getElementById !== "function" ||
+    typeof doc.createElement !== "function" ||
+    typeof doc.body.querySelector !== "function" ||
+    typeof MutationObserver !== "function"
+  ) {
+    return null;
+  }
+  const bootStatusEl = doc.getElementById("tt-boot-status");
+  if (!bootStatusEl) {
+    return null;
+  }
+  const handoffEl = doc.createElement("div");
+  handoffEl.id = BOOT_HANDOFF_ELEMENT_ID;
+  handoffEl.className = "tt-boot-handoff";
+  if (typeof bootStatusEl.remove === "function") {
+    bootStatusEl.remove();
+  }
+  handoffEl.appendChild(bootStatusEl);
+  doc.documentElement.appendChild(handoffEl);
+
+  let cleaned = false;
+  let observer = null;
+  let timerId = null;
+
+  const cleanup = () => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    if (activeBootHandoffCleanup === cleanup) {
+      activeBootHandoffCleanup = null;
+    }
+    if (observer) {
+      try {
+        observer.disconnect();
+      } catch (_err) {
+        // Ignore observer disconnect errors
+      }
+      observer = null;
+    }
+    if (timerId !== null) {
+      clearTimeout(timerId);
+      timerId = null;
+    }
+    try {
+      handoffEl.remove();
+    } catch (_err) {
+      if (handoffEl.parentNode && typeof handoffEl.parentNode.removeChild === "function") {
+        handoffEl.parentNode.removeChild(handoffEl);
+      }
+    }
+    if (typeof onDismiss === "function") {
+      try {
+        onDismiss();
+      } catch (_err) {
+        // Non-fatal callback
+      }
+    }
+  };
+
+  activeBootHandoffCleanup = cleanup;
+
+  const checkReady = () => {
+    if (!cleaned && isBootHandoffTerminalBodyReady(doc)) {
+      cleanup();
+      return true;
+    }
+    return false;
+  };
+
+  observer = new MutationObserver(() => {
+    checkReady();
+  });
+  observer.observe(doc.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["class"],
+  });
+
+  const safeTimeout =
+    typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? timeoutMs
+      : DEFAULT_BOOT_HANDOFF_TIMEOUT_MS;
+  timerId = setTimeout(cleanup, safeTimeout);
+
+  return { checkReady, dismiss: cleanup };
 }
 const FATAL_WASM_MESSAGE_PATTERN =
   /WebAssembly\.(?:RuntimeError|CompileError|LinkError)|WASI proc_exit\(|wasm-function\[|\[wasm code\]|memory access out of bounds|table index is out of bounds|null function or function signature mismatch|integer divide by zero|integer overflow|unreachable executed|ExitStatus|GHC RTS/i;
@@ -310,14 +444,7 @@ function renderRecoveryUi(error, options = {}) {
   if (typeof document === "undefined") {
     return null;
   }
-  const instantShell = getBridge("instantShell");
-  if (instantShell && typeof instantShell.dismiss === "function") {
-    try {
-      instantShell.dismiss("recovery-ui");
-    } catch (_err) {
-      // Non-fatal cleanup before mounting recovery UI
-    }
-  }
+  dismissBootHandoff(document);
   const isCrash = Boolean(options.isCrash);
   if (recoveryScreenMounted && !options.force) {
     return document.getElementById("tt-recovery-overlay") || document.getElementById("tt-recovery-card");
@@ -1143,6 +1270,7 @@ async function boot(options = {}) {
     ? applyResumeBootPresentation(typeof document !== "undefined" ? document : null)
     : () => {};
 
+  let handoff = null;
   try {
     updateBootProgressUi({ phase: isResumeBoot ? "resuming" : "starting" });
 
@@ -1166,53 +1294,14 @@ async function boot(options = {}) {
         : startBootIdbPrefetch;
 
     // Kick off same-origin auth (+ target document) HTTP prefetch and single-Tx IndexedDB
-    // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83 / M86).
-    const instantShell = getBridge("instantShell");
-    if (instantShell && typeof instantShell.resetForBoot === "function") {
-      try {
-        instantShell.resetForBoot();
-      } catch (_err) {
-        // Non-fatal reset
-      }
-    }
+    // preread in parallel with Wasm download/instantiation and editor-bridge dynamic import (M73 / M83 / M87).
     try {
       startBootPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
     } catch (_err) {
       // Prefetch is strictly opportunistic; never block boot.
     }
     try {
-      const idbPrefetchRes = startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
-      if (
-        idbPrefetchRes &&
-        idbPrefetchRes.started &&
-        idbPrefetchRes.controller &&
-        typeof idbPrefetchRes.controller.whenSettled === "function" &&
-        typeof idbPrefetchRes.controller.peekInstantSnapshot === "function" &&
-        instantShell &&
-        typeof instantShell.mountFromSettledPreread === "function"
-      ) {
-        const idbCtrl = idbPrefetchRes.controller;
-        const locationSearch =
-          typeof window !== "undefined" && window.location && typeof window.location.search === "string"
-            ? window.location.search
-            : "";
-        idbCtrl
-          .whenSettled()
-          .then(() => {
-            const settled = idbCtrl.peekInstantSnapshot();
-            if (!settled) {
-              return;
-            }
-            const mounted = instantShell.mountFromSettledPreread(settled, {
-              locationSearch,
-              messages: getBootMessages(),
-            });
-            if (mounted) {
-              cancelResumeProgressDelay();
-            }
-          })
-          .catch(() => {});
-      }
+      startBootIdbPrefetchImpl({ derivedAppBase: APP_BASE_URL.pathname });
     } catch (_err) {
       // IDB preread is strictly opportunistic; never block boot.
     }
@@ -1263,8 +1352,15 @@ async function boot(options = {}) {
     // Register Service Worker after Wasm download/instantiation to avoid competing for first-load bandwidth.
     registerServiceWorkerImpl();
 
-    // Miso startApp draws onto an empty <body>
-    cancelResumeProgressDelay();
+    // Keep #tt-boot-status mounted on <html> across `document.body.textContent = ""` and Miso's
+    // transient `SessionBooting` render so the real screen appears in a single unbroken paint (M87).
+    handoff = preserveBootScreenForHandoff(typeof document !== "undefined" ? document : null, {
+      onDismiss: cancelResumeProgressDelay,
+      timeoutMs: options.bootHandoffTimeoutMs,
+    });
+    if (!handoff) {
+      cancelResumeProgressDelay();
+    }
     document.body.textContent = "";
 
     if (typeof instance.exports.hs_start !== "function") {
@@ -1272,8 +1368,17 @@ async function boot(options = {}) {
     }
     markBootTelemetry("hsStart");
     await instance.exports.hs_start();
-  } finally {
+    if (handoff) {
+      handoff.checkReady();
+    }
+  } catch (err) {
+    dismissBootHandoff(typeof document !== "undefined" ? document : null);
     cancelResumeProgressDelay();
+    throw err;
+  } finally {
+    if (!handoff) {
+      cancelResumeProgressDelay();
+    }
     activeResumeBootMode = false;
   }
 }

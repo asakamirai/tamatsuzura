@@ -778,9 +778,11 @@ spec = do
                     (LazyBS.toStrict (toHtmlWith () () logoutModalState (viewClient jaMessages logoutModalState)))
 
             checkingHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authCheckingMessage
+            checkingHtml `shouldSatisfy` Txt.isInfixOf "tt-app-booting"
             checkingHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.actionLogout)
 
             loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.authLoginHeading
+            loginHtml `shouldSatisfy` (not . Txt.isInfixOf "tt-app-booting")
             loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errInvalidCredentials
             loginHtml `shouldSatisfy` Txt.isInfixOf jaMessages.errSessionExpired
             loginHtml `shouldSatisfy` (not . Txt.isInfixOf jaMessages.authPasswordConfirmLabel)

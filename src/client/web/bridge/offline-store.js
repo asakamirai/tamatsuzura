@@ -744,16 +744,6 @@ class TamaTsuzuraOfflineStoreBridge {
 
   clearUserCachedDocs(ownerId) {
     discardBootIdbPrefetch();
-    const instantShell = getBridge("instantShell");
-    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
-      const mountedOwner =
-        typeof instantShell.getMountedOwnerId === "function"
-          ? instantShell.getMountedOwnerId()
-          : null;
-      if (!mountedOwner || !isNonEmptyString(ownerId) || mountedOwner === ownerId) {
-        instantShell.invalidateForAuthFailure("user-cache-cleared");
-      }
-    }
     if (isNonEmptyString(ownerId)) {
       clearSessionUiStateForOwner(ownerId);
       const undoBridge = getBridge("undoHistory");
@@ -774,16 +764,6 @@ class TamaTsuzuraOfflineStoreBridge {
 
   async clearUserOfflineData(ownerId) {
     discardBootIdbPrefetch();
-    const instantShell = getBridge("instantShell");
-    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
-      const mountedOwner =
-        typeof instantShell.getMountedOwnerId === "function"
-          ? instantShell.getMountedOwnerId()
-          : null;
-      if (!mountedOwner || !isNonEmptyString(ownerId) || mountedOwner === ownerId) {
-        instantShell.invalidateForAuthFailure("user-offline-cleared");
-      }
-    }
     if (!isNonEmptyString(ownerId)) {
       return ffiOk();
     }
@@ -808,10 +788,6 @@ class TamaTsuzuraOfflineStoreBridge {
     } catch (_err) {
       parsedOwnerId = null;
     }
-    const instantShell = getBridge("instantShell");
-    if (instantShell && typeof instantShell.onOwnerUpdated === "function") {
-      instantShell.onOwnerUpdated(parsedOwnerId);
-    }
     const undoBridge = getBridge("undoHistory");
     if (undoBridge && typeof undoBridge.onOwnerUpdated === "function") {
       undoBridge.onOwnerUpdated(parsedOwnerId);
@@ -831,10 +807,6 @@ class TamaTsuzuraOfflineStoreBridge {
 
   deleteAuthProfile() {
     discardBootIdbPrefetch();
-    const instantShell = getBridge("instantShell");
-    if (instantShell && typeof instantShell.invalidateForAuthFailure === "function") {
-      instantShell.invalidateForAuthFailure("auth-deleted");
-    }
     const undoBridge = getBridge("undoHistory");
     if (undoBridge && typeof undoBridge.clearAllInMemory === "function") {
       undoBridge.clearAllInMemory();

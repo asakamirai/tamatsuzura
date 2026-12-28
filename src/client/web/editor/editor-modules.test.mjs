@@ -1333,24 +1333,6 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
     }
   });
 
-  it("M86 P-BOOT-05 Option A: resetEditor() immediately dismisses any active instantShell bridge", () => {
-    const editorMgr = getBridge("editor");
-    assert.ok(editorMgr);
-    const prevInstantShell = getBridge("instantShell");
-    const dismissReasons = [];
-    setBridge("instantShell", {
-      dismiss(reason) {
-        dismissReasons.push(reason);
-      },
-    });
-    try {
-      editorMgr.resetEditor();
-      assert.deepEqual(dismissReasons, ["editor-reset"]);
-    } finally {
-      setBridge("instantShell", prevInstantShell);
-    }
-  });
-
   it("M86 Phase 2 (P-STATE-02): CodeMirror 6 historyField roundtrips Undo & Redo across discard, captures unmounted preservedMountState before priority-80 release, and purges on mismatch or resetHistory", () => {
     const editorMgr = getBridge("editor");
     assert.ok(editorMgr);

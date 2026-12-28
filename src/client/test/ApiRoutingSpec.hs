@@ -1899,7 +1899,7 @@ spec = do
         it "M83 P-PWA-05: decodes 64-bit runtime diagnostics, renders collapsible About diagnostics in JA/EN, and copies report with stale-seq protection" $ do
             let validJson :: Text
                 validJson =
-                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"bootIdbPrefetchMs\":14.2,\"instantShellReadyMs\":168.5,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
+                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"bootIdbPrefetchMs\":14.2,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
                 decoded :: RuntimeDiagnostics
                 decoded = decodeRuntimeDiagnosticsJson validJson
             decoded.wasmLinearMemoryBytes `shouldBe` Just 18939904
@@ -1909,20 +1909,19 @@ spec = do
             decoded.pwaStandalone `shouldBe` True
             decoded.storagePersisted `shouldBe` Just True
             decoded.bootPhases `shouldBe` BootTimingDiagnostics
-                { wasmInstantiateMs   = Just 322.7
-                , editorBridgeLoadMs  = Just 159.4
-                , wasiInitMs          = Just 27.7
-                , bootIdbPrefetchMs   = Just 14.2
-                , instantShellReadyMs = Just 168.5
-                , hsStartAtMs         = Just 455.2
-                , firstEditorReadyMs  = Just 980.4
-                , wasmDirectResponse  = Just True
+                { wasmInstantiateMs  = Just 322.7
+                , editorBridgeLoadMs = Just 159.4
+                , wasiInitMs         = Just 27.7
+                , bootIdbPrefetchMs  = Just 14.2
+                , hsStartAtMs        = Just 455.2
+                , firstEditorReadyMs = Just 980.4
+                , wasmDirectResponse = Just True
                 }
 
             -- Negative / malformed fields sanitize safely
             let sanitized :: RuntimeDiagnostics
                 sanitized = decodeRuntimeDiagnosticsJson
-                    "{\"wasmLinearMemoryBytes\":-10,\"discardCount\":-2,\"bootPhases\":{\"wasmInstantiateMs\":-5.0,\"instantShellReadyMs\":-1.2}}"
+                    "{\"wasmLinearMemoryBytes\":-10,\"discardCount\":-2,\"bootPhases\":{\"wasmInstantiateMs\":-5.0,\"hsStartAtMs\":-1.2}}"
             sanitized.wasmLinearMemoryBytes `shouldBe` Nothing
             sanitized.discardCount `shouldBe` 0
             sanitized.bootPhases `shouldBe` emptyBootTimingDiagnostics
@@ -1937,7 +1936,6 @@ spec = do
             reportTxt `shouldSatisfy` Txt.isInfixOf "commit: m83test"
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasmDirectResponse: true"
             reportTxt `shouldSatisfy` Txt.isInfixOf "boot.bootIdbPrefetchMs: 14.2 ms"
-            reportTxt `shouldSatisfy` Txt.isInfixOf "boot.instantShellReadyMs: 168.5 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "boot.firstEditorReadyMs: 980.4 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "memory.wasmLinear: 18.06 MiB"
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasDiscarded: true (sessionCount=3)"

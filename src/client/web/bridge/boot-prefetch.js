@@ -8,9 +8,9 @@ import {
   DEFAULT_BOOT_PREFETCH_TTL_MS,
   SHARE_TOKEN_PATTERN,
 } from "./constants.js";
-import { shouldSuppressInstantShellForQuery } from "./instant-shell.js";
 import { getBridge } from "./namespace.js";
 import {
+  hasPwaAppShortcutQuery,
   isPwaStandaloneMode,
   isValidPwaDocId,
   normalizePwaAppBasePath,
@@ -159,7 +159,7 @@ export function resolveBootPrefetchTarget({
     let fromPwaRestore = false;
     if (
       standalone === true &&
-      !shouldSuppressInstantShellForQuery(locationSearch) &&
+      !hasPwaAppShortcutQuery(locationSearch) &&
       pwaLastDocRecord &&
       typeof pwaLastDocRecord.ownerId === "string" &&
       pwaLastDocRecord.ownerId.length > 0 &&
@@ -380,22 +380,19 @@ export function createBootPrefetchController(target, options = {}) {
                 // Non-fatal auth outcome hook
               }
             }
-            const instantShell = getBridge("instantShell");
-            if (instantShell && typeof instantShell.onServerAuthOutcome === "function") {
+            const idbPrefetch = getBridge("bootIdbPrefetch");
+            if (idbPrefetch) {
               try {
-                instantShell.onServerAuthOutcome(authOutcome);
-              } catch (_err) {
-                // Non-fatal instant shell invalidation hook
-              }
-            }
-            if (res.status === 401 || res.status === 403) {
-              const idbPrefetch = getBridge("bootIdbPrefetch");
-              if (idbPrefetch && typeof idbPrefetch.discardAll === "function") {
-                try {
+                if (typeof idbPrefetch.onServerAuthOutcome === "function") {
+                  idbPrefetch.onServerAuthOutcome(authOutcome);
+                } else if (
+                  (res.status === 401 || res.status === 403) &&
+                  typeof idbPrefetch.discardAll === "function"
+                ) {
                   idbPrefetch.discardAll();
-                } catch (_err) {
-                  // Non-fatal IDB prefetch invalidation hook
                 }
+              } catch (_err) {
+                // Non-fatal IDB prefetch invalidation hook
               }
             }
             const undoBridge = getBridge("undoHistory");

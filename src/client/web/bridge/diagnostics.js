@@ -101,10 +101,6 @@ function recordFirstEditorReady(valueMs = undefined) {
   return recordBootMarkOnce("firstEditorReady", valueMs);
 }
 
-function recordInstantShellReady(valueMs = undefined) {
-  return recordBootMarkOnce("instantShellReady", valueMs);
-}
-
 function readDiscardCounterKey(basePath) {
   return `${SESSION_DISCARD_COUNT_PREFIX}${normalizeAppBasePathname(basePath)}`;
 }
@@ -291,7 +287,6 @@ async function readRuntimeDiagnosticsObject(env = {}) {
       editorBridgeLoadMs: computeDeltaMs(marks, "editorBridgeStart", "editorBridgeEnd"),
       wasiInitMs: computeDeltaMs(marks, "wasiInitStart", "wasiInitEnd"),
       bootIdbPrefetchMs: computeDeltaMs(marks, "bootIdbPrefetchStart", "bootIdbPrefetchEnd"),
-      instantShellReadyMs: roundMetricMs(marks.instantShellReady),
       hsStartAtMs: roundMetricMs(marks.hsStart),
       firstEditorReadyMs: roundMetricMs(marks.firstEditorReady),
       wasmDirectResponse:
@@ -760,10 +755,6 @@ class TamaTsuzuraDiagnosticsBridge {
     return recordFirstEditorReady(valueMs);
   }
 
-  recordInstantShellReady(valueMs) {
-    return recordInstantShellReady(valueMs);
-  }
-
   readClientBuildInfoJson() {
     try {
       return JSON.stringify(readClientBuildInfoObject());
@@ -835,7 +826,6 @@ export {
   rebuildAppCacheAndReloadObject,
   recordBootMark,
   recordFirstEditorReady,
-  recordInstantShellReady,
   resetRuntimeDiagnosticsForTest,
   setBootFlag,
   setWasmMemory,

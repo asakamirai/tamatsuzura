@@ -12,11 +12,7 @@ import {
   getBootMessages,
   resolveEffectiveLocale,
 } from "./messages.js";
-import {
-  INSTANT_SHELL_ELEMENT_ID,
-  createInstantResumeShellController,
-  shouldSuppressInstantShellForQuery,
-} from "./bridge/instant-shell.js";
+import { hasPwaAppShortcutQuery } from "./bridge/pwa-restore.js";
 
 const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
@@ -196,7 +192,7 @@ function loadIndexBootHelpers({
   clearCacheStub,
   isPwaStandaloneModeStub,
   readPwaLastDocStub,
-  instantShellImpl,
+  MutationObserverImpl,
 } = {}) {
   const stripped = INDEX_JS_SOURCE.replace(/^import\s+[\s\S]*?;\s*$/gm, "")
     .replace(/const APP_BASE_URL = new URL\("\.\/", import\.meta\.url\);/, 'const APP_BASE_URL = new URL("https://example.com/");')
@@ -241,9 +237,10 @@ function loadIndexBootHelpers({
       clearCacheStub || (async () => ({ unregisteredCount: 0, deletedCaches: [], errors: [] })),
     startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     startBootIdbPrefetch: () => ({ started: false, skipReason: "test-stub" }),
-    shouldSuppressInstantShellForQuery,
+    hasPwaAppShortcutQuery,
     isPwaStandaloneMode: isPwaStandaloneModeStub || (() => false),
     readPwaLastOpenedDocRecordForIdbPrefetch: readPwaLastDocStub || (() => null),
+    ...(MutationObserverImpl ? { MutationObserver: MutationObserverImpl } : {}),
     flushPendingDraftsBestEffort: async (storageBridge) => {
       if (storageBridge && typeof storageBridge.flushPending === "function") {
         await storageBridge.flushPending();
@@ -258,7 +255,6 @@ function loadIndexBootHelpers({
     ghcWasmJsffi: () => ({}),
     __tamatsuzura: {
       config: {},
-      instantShell: instantShellImpl || createInstantResumeShellController({ doc, win }),
       diagnostics: {
         initDiscardTracking: (base) => {
           discardInitBases.push(base);
@@ -315,7 +311,7 @@ function loadIndexBootHelpers({
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(
-    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, detectResumeBootContext, boot };`,
+    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, detectResumeBootContext, isBootHandoffTerminalBodyReady, preserveBootScreenForHandoff, dismissBootHandoff, boot };`,
     sandbox
   );
   return {
@@ -1077,109 +1073,150 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
     assert.equal(pwaSharedCtx.detectResumeBootContext({ doc: docPwaShared }), false);
   });
 
-  it("M86 P-BOOT-05 Option A: boot() mounts instant read-only shell as soon as IDB preread settles while Wasm is still compiling, survives body clear without 1-frame flash, and dismisses on boot error", async () => {
+  it("M87 Phase 1: preserves #tt-boot-status in #tt-boot-handoff across body clear & transient SessionBooting, removes it synchronously when real screen mounts, suppresses resume mode on App Shortcut queries, and cleans up on boot error / timeout", async () => {
+    // 1. App Shortcut query suppresses resume boot mode even in PWA standalone with pwaLastDoc
+    const docShortcut = createFakeDocument({ withBootStatus: true });
+    const shortcutCtx = loadIndexBootHelpers({
+      doc: docShortcut,
+      win: { location: { pathname: "/", search: "?action=new" } },
+      isPwaStandaloneModeStub: () => true,
+      readPwaLastDocStub: () => ({ ownerId: "u1", docId: "doc-42" }),
+    });
+    assert.equal(shortcutCtx.detectResumeBootContext({ doc: docShortcut }), false);
+
+    // 2. Seamless single-paint handoff across document.body.textContent="" and SessionBooting
     const doc = createFakeDocument({ withBootStatus: true });
-    const ctx = loadIndexBootHelpers({ doc });
-    const instantShell = ctx.sandbox.__tamatsuzura.instantShell;
-
-    let releaseWasm;
-    const wasmGate = new Promise((resolve) => {
-      releaseWasm = resolve;
+    let terminalReady = false;
+    doc.body.querySelector = (sel) =>
+      terminalReady && sel.includes(".tt-shell") ? { className: "tt-shell" } : null;
+    let observerCb = null;
+    let observerDisconnected = false;
+    let observedOpts = null;
+    class FakeMutationObserver {
+      constructor(cb) {
+        observerCb = cb;
+      }
+      observe(_target, opts) {
+        observedOpts = opts;
+      }
+      disconnect() {
+        observerDisconnected = true;
+      }
+    }
+    const ctx = loadIndexBootHelpers({
+      doc,
+      MutationObserverImpl: FakeMutationObserver,
     });
-    let resolveIdbSettled;
-    const idbSettledPromise = new Promise((resolve) => {
-      resolveIdbSettled = resolve;
-    });
 
-    const fixedSnapshot = {
-      authProfile: {
-        user: { id: "u-1", username: "alice", display_name: "Alice" },
-        cachedAt: new Date(Date.now() - 60000).toISOString(),
-        sessionExpiresAt: new Date(Date.now() + 3600000).toISOString(),
-      },
-      ownerId: "u-1",
-      docId: "doc-boot-1",
-      bootstrapData: {
-        cachedDocument: {
-          ownerId: "u-1",
-          docId: "doc-boot-1",
-          document: {
-            id: "doc-boot-1",
-            title: "Cached Old",
-            body: "Old body",
-            format: "markdown",
-            updated_at: "2026-12-25T00:00:00Z",
-          },
-        },
-        storedDraft: {
-          ownerId: "u-1",
-          docId: "doc-boot-1",
-          titleInput: "Instant Draft Title",
-          body: "Instant unsaved draft text",
-          format: "markdown",
-          baseUpdatedAt: "2026-12-25T00:00:00Z",
-          savedAt: "2026-12-25T00:01:00Z",
-        },
-      },
-    };
-
-    let shellStillMountedDuringHsStart = false;
-    const bootPromise = ctx.boot({
+    let handoffMountedDuringHsStart = false;
+    let bootStatusInsideHandoff = false;
+    await ctx.boot({
       isResumeBoot: true,
-      startBootIdbPrefetchImpl: () => ({
-        started: true,
-        controller: {
-          whenSettled: () => idbSettledPromise,
-          peekInstantSnapshot: () => fixedSnapshot,
-        },
-      }),
-      instantiateWasmImpl: async () => {
-        await wasmGate;
-        return {
-          instance: {
-            exports: {
-              hs_start: async () => {
-                // At hs_start(), index.js has already run `document.body.textContent = ""`!
-                // Verify #tt-instant-shell on <html> is still intact with zero 1-frame flash,
-                // then simulate CodeMirror mount dismissing it seamlessly.
-                shellStillMountedDuringHsStart = Boolean(
-                  doc.getElementById(INSTANT_SHELL_ELEMENT_ID)
-                );
-                instantShell.dismiss("editor-mounted");
-              },
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            hs_start: async () => {
+              // At hs_start(), index.js has cleared <body> and Miso renders transient SessionBooting.
+              // #tt-boot-handoff on <html> must hold #tt-boot-status unbroken without white flash.
+              const handoffEl = doc.getElementById("tt-boot-handoff");
+              const statusEl = doc.getElementById("tt-boot-status");
+              handoffMountedDuringHsStart = Boolean(
+                handoffEl && handoffEl.parentNode === doc.documentElement
+              );
+              bootStatusInsideHandoff = Boolean(statusEl && statusEl.parentNode === handoffEl);
             },
           },
-        };
-      },
+        },
+      }),
       loadEditorBridgeImpl: async () => {},
       registerServiceWorkerImpl: () => {},
     });
 
-    // IDB preread settles at ~0.2s while Wasm is still gated
-    resolveIdbSettled();
-    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(handoffMountedDuringHsStart, true);
+    assert.equal(bootStatusInsideHandoff, true);
+    assert.deepEqual(JSON.parse(JSON.stringify(observedOpts)), {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class"],
+    });
+    // Still held while Miso is in SessionBooting (terminalReady === false)
+    observerCb([]);
+    assert.ok(doc.getElementById("tt-boot-handoff"));
+    assert.equal(observerDisconnected, false);
 
-    const mountedEl = doc.getElementById(INSTANT_SHELL_ELEMENT_ID);
-    assert.ok(mountedEl, "instant shell must be mounted before Wasm compilation finishes");
-    assert.equal(mountedEl.getAttribute("data-doc-id"), "doc-boot-1");
-    assert.equal(mountedEl.getAttribute("data-snapshot-source"), "storedDraft");
+    // As soon as Miso mounts .tt-shell (or real login / public share screen), handoff dismisses synchronously
+    terminalReady = true;
+    observerCb([]);
+    assert.equal(doc.getElementById("tt-boot-handoff"), null);
+    assert.equal(observerDisconnected, true);
 
-    releaseWasm();
-    await bootPromise;
+    // 3. Safety timeout removes handoff if Miso never reaches a terminal screen
+    const docTimeout = createFakeDocument({ withBootStatus: true });
+    docTimeout.body.querySelector = () => null;
+    const timeoutCtx = loadIndexBootHelpers({
+      doc: docTimeout,
+      MutationObserverImpl: FakeMutationObserver,
+    });
+    await timeoutCtx.boot({
+      bootHandoffTimeoutMs: 25,
+      instantiateWasmImpl: async () => ({ instance: { exports: { hs_start: async () => {} } } }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    assert.ok(docTimeout.getElementById("tt-boot-handoff"));
+    await new Promise((r) => setTimeout(r, 45));
+    assert.equal(docTimeout.getElementById("tt-boot-handoff"), null);
 
-    assert.equal(
-      shellStillMountedDuringHsStart,
-      true,
-      "instant shell must remain visible across document.body.textContent='' until CodeMirror mounts"
-    );
-    assert.equal(doc.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
-
-    // Boot error dismisses any mounted instant shell before rendering recovery UI
+    // 4. Boot error / recovery UI immediately dismisses any active boot handoff
     const docErr = createFakeDocument({ withBootStatus: true });
-    const errCtx = loadIndexBootHelpers({ doc: docErr });
-    errCtx.sandbox.__tamatsuzura.instantShell.mountFromSettledPreread(fixedSnapshot);
-    assert.ok(docErr.getElementById(INSTANT_SHELL_ELEMENT_ID));
+    docErr.body.querySelector = () => null;
+    const errCtx = loadIndexBootHelpers({
+      doc: docErr,
+      MutationObserverImpl: FakeMutationObserver,
+    });
+    errCtx.preserveBootScreenForHandoff(docErr, { timeoutMs: 5000 });
+    assert.ok(docErr.getElementById("tt-boot-handoff"));
     errCtx.renderRecoveryUi(new Error("boom"), { isCrash: false });
-    assert.equal(docErr.getElementById(INSTANT_SHELL_ELEMENT_ID), null);
+    assert.equal(docErr.getElementById("tt-boot-handoff"), null);
+
+    // 5. Terminal body readiness helper distinguishes SessionBooting vs login/public-share,
+    //    and throwing hs_start() cleans up #tt-boot-handoff cleanly
+    const mkQueryDoc = (matched) => ({
+      body: {
+        querySelector(sel) {
+          return matched && sel.includes(matched) ? {} : null;
+        },
+      },
+    });
+    assert.equal(ctx.isBootHandoffTerminalBodyReady(mkQueryDoc(null)), false);
+    assert.equal(ctx.isBootHandoffTerminalBodyReady(mkQueryDoc(".tt-auth-card:not(.tt-auth-checking)")), true);
+    assert.equal(ctx.isBootHandoffTerminalBodyReady(mkQueryDoc(".tt-public-share-app")), true);
+
+    const docThrow = createFakeDocument({ withBootStatus: true });
+    docThrow.body.querySelector = () => null;
+    const throwCtx = loadIndexBootHelpers({
+      doc: docThrow,
+      MutationObserverImpl: FakeMutationObserver,
+    });
+    await assert.rejects(
+      () =>
+        throwCtx.boot({
+          instantiateWasmImpl: async () => ({
+            instance: {
+              exports: {
+                hs_start: async () => {
+                  assert.ok(docThrow.getElementById("tt-boot-handoff"));
+                  throw new Error("hs_start boom");
+                },
+              },
+            },
+          }),
+          loadEditorBridgeImpl: async () => {},
+          registerServiceWorkerImpl: () => {},
+        }),
+      /hs_start boom/
+    );
+    assert.equal(docThrow.getElementById("tt-boot-handoff"), null);
   });
 });

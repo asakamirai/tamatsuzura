@@ -29,6 +29,27 @@ export function isValidPwaDocId(docId) {
   return typeof docId === "string" && PWA_DOC_ID_PATTERN.test(docId);
 }
 
+/**
+ * Returns true when the query string carries a PWA App Shortcut action (`?action=new` or `?action=list`)
+ * that must suppress automatic last-document restore and resume-boot presentation (M86 Phase 3 / M87).
+ */
+export function hasPwaAppShortcutQuery(rawSearch = "") {
+  if (typeof rawSearch !== "string" || rawSearch.length === 0) {
+    return false;
+  }
+  const normalized = rawSearch.startsWith("?") ? rawSearch.slice(1) : rawSearch;
+  if (!normalized) {
+    return false;
+  }
+  try {
+    const params = new URLSearchParams(normalized);
+    const action = params.get("action");
+    return action === "new" || action === "list";
+  } catch (_err) {
+    return /(?:^|&)action=(?:new|list)(?:&|$)/.test(normalized);
+  }
+}
+
 export function normalizePwaAppBasePath(rawBase) {
   if (typeof rawBase !== "string") {
     return "";
