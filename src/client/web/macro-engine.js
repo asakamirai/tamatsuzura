@@ -1161,12 +1161,25 @@ export function applyEditorCommandToDoc(doc, selection, commandName) {
     case "insertNewlineAndIndent": {
       const startLine = doc.lineAt(from);
       const linePrefix = doc.sliceString(startLine.from, from);
-      const indentMatch = /^[ \t]*/.exec(linePrefix);
+      const indentMatch = /^[ \t\u3000]*/.exec(startLine.text);
       const indent = indentMatch ? indentMatch[0] : "";
+      let delFrom = from;
+      let delTo = to;
+      const toLine = delTo <= startLine.to ? startLine : doc.lineAt(delTo);
+      while (delTo < toLine.to && /[ \t\u3000]/.test(toLine.text[delTo - toLine.from])) {
+        delTo += 1;
+      }
+      if (
+        delFrom > startLine.from &&
+        delFrom < startLine.from + 100 &&
+        /^[ \t\u3000]+$/.test(linePrefix)
+      ) {
+        delFrom = startLine.from;
+      }
       const ins = "\n" + indent;
       return {
-        changes: { from, to, insert: ins },
-        selection: { anchor: from + ins.length, head: from + ins.length },
+        changes: { from: delFrom, to: delTo, insert: ins },
+        selection: { anchor: delFrom + ins.length, head: delFrom + ins.length },
         hitLastLineBoundary: false,
       };
     }

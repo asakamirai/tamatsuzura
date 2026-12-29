@@ -640,4 +640,136 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       }
     }
   });
+
+  test('M91: Enter on full-width space indented lines preserves U+3000 indentation across Markdown, PlainText, multi-cursor, and macro replay', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 1280, height: 860 });
+    const { pageErrors, consoleErrors } = attachErrorCollectors(page);
+    const api = new LiveApiClient();
+
+    await openApp(page);
+    const { creds: user } = await loginOrRegisterShared(page, api, 'm91');
+    if (!user) {
+      test.skip(true, 'registration_enabled=false and no TT_TEST_USERNAME/TT_TEST_PASSWORD provided');
+      return;
+    }
+
+    await api.login(user.username, user.password);
+    const runTag = Date.now().toString(36);
+    const createdIds = [];
+
+    try {
+      const mdDoc = await api.createDocument({
+        title: `M91 全角空白インデントMD ${runTag}`,
+        body: '',
+        format: 'markdown',
+        folder: null,
+        tags: [],
+      });
+      const txtDoc = await api.createDocument({
+        title: `M91 全角空白インデントTXT ${runTag}`,
+        body: '',
+        format: 'plain_text',
+        folder: null,
+        tags: [],
+      });
+      createdIds.push(mdDoc.id, txtDoc.id);
+
+      await openApp(page);
+      await page.locator(`.tt-doc-select-btn[href$="/documents/${mdDoc.id}"]`).click();
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M91 全角空白インデントMD ${runTag}`, { timeout: 15_000 });
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
+
+      const focusEditorAt = async (text, selection) => {
+        await page.evaluate(
+          ({ body, sel }) => {
+            const view = globalThis.__tamatsuzura?.editor?.view;
+            if (!view) throw new Error('CodeMirror view missing');
+            view.focus();
+            view.dispatch({
+              changes: { from: 0, to: view.state.doc.length, insert: body },
+              selection: sel,
+            });
+          },
+          { body: text, sel: selection }
+        );
+      };
+
+      // 1. Single full-width space line + Enter preserves U+3000 (not half-width space)
+      await focusEditorAt('　ああああ', { anchor: 5 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n　');
+      // Pressing Enter again on whitespace-only U+3000 line clears line 2 and keeps U+3000 on line 3
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n\n　');
+
+      // 2. Multiple and mixed full-width spaces + Mod-Enter
+      await focusEditorAt('　　あああ', { anchor: 5 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　　あああ\n　　');
+
+      await focusEditorAt('　ああああ', { anchor: 2 });
+      await page.keyboard.press('ControlOrMeta+Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n　');
+
+      // 3. Existing ASCII indent and Markdown bullet continuation remain intact
+      await focusEditorAt('  ascii', { anchor: 7 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('  ascii\n  ');
+
+      await focusEditorAt('- item', { anchor: 6 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('- item\n- ');
+
+      // 4. Multi-cursor full-width indentation via Ctrl/Cmd+D
+      await focusEditorAt('　一行目\n　　一行目', { anchor: 1, head: 4 });
+      await page.keyboard.press('ControlOrMeta+d');
+      await expect(page.locator('.tt-statusbar')).toContainText('2箇所', { timeout: 5_000 });
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　一行目\n　\n　　一行目\n　　');
+
+      // 5. Macro recording + replay preserves full-width indentation
+      await focusEditorAt('　ああああ', { anchor: 5 });
+      const moreMenu = await openToolbarMoreMenu(page);
+      await moreMenu.getByRole('button', { name: 'マクロ録画開始' }).click();
+      await expect(page.locator('.tt-macro-rec-stop-btn')).toBeVisible({ timeout: 10_000 });
+      await page.evaluate(() => {
+        const view = globalThis.__tamatsuzura?.editor?.view;
+        if (!view) throw new Error('CodeMirror view missing');
+        view.focus();
+        view.dispatch({ selection: { anchor: 5 } });
+      });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n　');
+      await page.keyboard.insertText('次行');
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n　次行');
+      await page.locator('.tt-macro-rec-stop-btn').click();
+      await expect(page.locator('.tt-macro-rec-stop-btn')).toHaveCount(0);
+
+      const moreMenu2 = await openToolbarMoreMenu(page);
+      await moreMenu2.getByRole('button', { name: 'マクロ再生' }).click();
+      await expect.poll(() => getEditorBody(page)).toBe('　ああああ\n　次行\n　次行');
+
+      // 6. PlainText format also preserves U+3000 indentation on Enter
+      await expect(page.locator('.tt-save-btn')).toBeEnabled({ timeout: 10_000 });
+      await page.locator(`.tt-doc-select-btn[href$="/documents/${txtDoc.id}"]`).click();
+      await expect(page.locator('.tt-modal-card')).toContainText('未保存の変更があります', { timeout: 10_000 });
+      await page.locator('.tt-modal-card').getByRole('button', { name: '変更を破棄して移動' }).click();
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M91 全角空白インデントTXT ${runTag}`, { timeout: 15_000 });
+      await focusEditorAt('　本文', { anchor: 3 });
+      await page.keyboard.press('Enter');
+      await expect.poll(() => getEditorBody(page)).toBe('　本文\n　');
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      for (const id of createdIds) {
+        await api.softDeleteDocument(id).catch(() => {});
+        await api.permanentDeleteDocument(id).catch(() => {});
+      }
+    }
+  });
 });

@@ -13,6 +13,8 @@ import {
   deleteMarkupBackward,
   extractFoldedLineRanges,
   filteredDefaultKeymap,
+  insertBlankLinePreserveFullwidth,
+  insertNewlineAndIndentPreserveFullwidth,
   insertNewlineContinueMarkup,
   resumeHighlightField,
   setResumeHighlightEffect,
@@ -2208,5 +2210,214 @@ describe("M90: bracket auto-close preserves closing bracket on Backspace", () =>
       editorMgr.macroKeyEventMapper = prevMapper;
       editorMgr.recordMacroStep = prevRecordStep;
     }
+  });
+});
+
+describe("M91 full-width space (U+3000) newline auto-indentation", () => {
+  function createMockView(initialState) {
+    let state = initialState;
+    return {
+      get state() {
+        return state;
+      },
+      composing: false,
+      dispatch(spec) {
+        state = state.update(spec).state;
+      },
+    };
+  }
+
+  function runKeymap(view, keyName, useShift = false) {
+    const maps = view.state.facet(keymap);
+    for (const list of maps) {
+      for (const binding of list) {
+        if (binding.key === keyName) {
+          const fn = useShift ? binding.shift : binding.run;
+          if (typeof fn === "function" && fn(view)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  it("replaces defaultKeymap Enter / Shift-Enter / Mod-Enter with full-width preserving commands", () => {
+    const enterBinding = filteredDefaultKeymap.find((b) => b.key === "Enter");
+    assert.ok(enterBinding, "filteredDefaultKeymap must include Enter binding");
+    assert.equal(enterBinding.run, insertNewlineAndIndentPreserveFullwidth);
+    assert.equal(enterBinding.shift, insertNewlineAndIndentPreserveFullwidth);
+
+    const modEnterBinding = filteredDefaultKeymap.find((b) => b.key === "Mod-Enter");
+    assert.ok(modEnterBinding, "filteredDefaultKeymap must include Mod-Enter binding");
+    assert.equal(modEnterBinding.run, insertBlankLinePreserveFullwidth);
+  });
+
+  it("preserves single, multiple, and mixed full-width space indents on Enter and Shift-Enter in Markdown and PlainText", () => {
+    const cases = [
+      ["　ああああ", 5, "　ああああ\n　", 7],
+      ["　　ああああ", 6, "　　ああああ\n　　", 9],
+      ["  　ああああ", 7, "  　ああああ\n  　", 11],
+      ["　  ああああ", 7, "　  ああああ\n　  ", 11],
+      ["\t　ああああ", 6, "\t　ああああ\n\t　", 9],
+      ["　ああああ", 3, "　ああ\n　ああ", 5],
+      ["　ああああ", 0, "\n　ああああ", 2],
+      ["　　ああ", 1, "\n　　ああ", 3],
+      ["見出し\n　ああああ", 5, "見出し\n\n　ああああ", 6],
+      ["　ああああ\n　", 7, "　ああああ\n\n　", 8],
+      ["　- 項目", 5, "　- 項目\n　", 7],
+    ];
+
+    for (const format of ["markdown", "plain_text"]) {
+      for (const useShift of [false, true]) {
+        for (const [doc, pos, expectedDoc, expectedCursor] of cases) {
+          const view = createMockView(
+            EditorState.create({
+              doc,
+              selection: EditorSelection.cursor(pos),
+              extensions: [buildMarkdownLanguageExt(format), keymap.of(filteredDefaultKeymap)],
+            })
+          );
+          if (format === "markdown") {
+            ensureSyntaxTree(view.state, view.state.doc.length, 500);
+          }
+          assert.equal(
+            runKeymap(view, "Enter", useShift),
+            true,
+            `Enter (shift=${useShift}) should succeed for ${JSON.stringify(doc)} in ${format}`
+          );
+          assert.equal(
+            view.state.doc.toString(),
+            expectedDoc,
+            `Unexpected doc for ${JSON.stringify(doc)}@${pos} (shift=${useShift}, ${format})`
+          );
+          assert.equal(view.state.selection.main.from, expectedCursor);
+          assert.equal(view.state.selection.main.to, expectedCursor);
+        }
+      }
+    }
+  });
+
+  it("handles Mod-Enter, bracket explosion, multi-cursor mixed indents, readOnly, and keeps ASCII/Markdown markup intact", () => {
+    // 1. Mod-Enter inserts a full-width indented blank line below from mid-line
+    const modView = createMockView(
+      EditorState.create({
+        doc: "　ああああ",
+        selection: EditorSelection.cursor(2),
+        extensions: [keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(modView, "Mod-Enter"), true);
+    assert.equal(modView.state.doc.toString(), "　ああああ\n　");
+    assert.equal(modView.state.selection.main.from, 7);
+
+    // 2. Mod-Enter on whitespace-only full-width line cleans previous line's trailing full-width space
+    const modBlankView = createMockView(
+      EditorState.create({
+        doc: "　",
+        selection: EditorSelection.cursor(1),
+        extensions: [keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(modBlankView, "Mod-Enter"), true);
+    assert.equal(modBlankView.state.doc.toString(), "\n　");
+    assert.equal(modBlankView.state.selection.main.from, 2);
+
+    // 3. Bracket explosion inside full-width indented line preserves U+3000 on both new lines
+    const bracketView = createMockView(
+      EditorState.create({
+        doc: "　()",
+        selection: EditorSelection.cursor(2),
+        extensions: [keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(bracketView, "Enter"), true);
+    assert.equal(bracketView.state.doc.toString(), "　(\n　\n　)");
+    assert.equal(bracketView.state.selection.main.from, 4);
+
+    // 3b. Non-empty single-line and multi-line selection replacement preserves full-width indent without double-indenting
+    const singleSelView = createMockView(
+      EditorState.create({
+        doc: "　ああいいう",
+        selection: EditorSelection.range(3, 5),
+        extensions: [keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(singleSelView, "Enter"), true);
+    assert.equal(singleSelView.state.doc.toString(), "　ああ\n　う");
+    assert.equal(singleSelView.state.selection.main.from, 5);
+
+    const multiSelView = createMockView(
+      EditorState.create({
+        doc: "　ああああ\n　いいい",
+        selection: EditorSelection.range(3, 6),
+        extensions: [keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(multiSelView, "Enter"), true);
+    assert.equal(multiSelView.state.doc.toString(), "　ああ\n　いいい");
+    assert.equal(multiSelView.state.selection.main.from, 5);
+
+    // 4. Multi-cursor mixing ASCII space and full-width space indents
+    const multiView = createMockView(
+      EditorState.create({
+        doc: "  ascii\n　全角",
+        selection: EditorSelection.create([EditorSelection.cursor(7), EditorSelection.cursor(11)]),
+        extensions: [EditorState.allowMultipleSelections.of(true), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(multiView, "Enter"), true);
+    assert.equal(multiView.state.doc.toString(), "  ascii\n  \n　全角\n　");
+    assert.deepEqual(
+      multiView.state.selection.ranges.map((r) => [r.from, r.to]),
+      [
+        [10, 10],
+        [16, 16],
+      ]
+    );
+
+    // 5. Read-only editor rejects newline without modifying doc
+    const roView = createMockView(
+      EditorState.create({
+        doc: "　読み取り専用",
+        selection: EditorSelection.cursor(7),
+        extensions: [EditorState.readOnly.of(true), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(roView, "Enter"), false);
+    assert.equal(roView.state.doc.toString(), "　読み取り専用");
+
+    // 6. Standard ASCII space indent, plain unindented lines, and Markdown list/quote continuation remain intact
+    const asciiView = createMockView(
+      EditorState.create({
+        doc: "  hello",
+        selection: EditorSelection.cursor(7),
+        extensions: [buildMarkdownLanguageExt("markdown"), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runKeymap(asciiView, "Enter"), true);
+    assert.equal(asciiView.state.doc.toString(), "  hello\n  ");
+
+    const listView = createMockView(
+      EditorState.create({
+        doc: "- 項目",
+        selection: EditorSelection.cursor(4),
+        extensions: [buildMarkdownLanguageExt("markdown"), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    ensureSyntaxTree(listView.state, listView.state.doc.length, 500);
+    assert.equal(runKeymap(listView, "Enter"), true);
+    assert.equal(listView.state.doc.toString(), "- 項目\n- ");
+
+    const quoteView = createMockView(
+      EditorState.create({
+        doc: "> 引用",
+        selection: EditorSelection.cursor(4),
+        extensions: [buildMarkdownLanguageExt("markdown"), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    ensureSyntaxTree(quoteView.state, quoteView.state.doc.length, 500);
+    assert.equal(runKeymap(quoteView, "Enter"), true);
+    assert.equal(quoteView.state.doc.toString(), "> 引用\n> ");
   });
 });

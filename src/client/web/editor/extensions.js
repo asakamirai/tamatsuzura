@@ -1,10 +1,21 @@
 // CodeMirror 6 language, folding, invisibles, stats, search query, auto-close brackets, and keymap extensions.
 
-import { Annotation, EditorSelection, Prec, StateEffect, StateField } from "@codemirror/state";
+import { Annotation, EditorSelection, Prec, StateEffect, StateField, Text, countColumn } from "@codemirror/state";
 import { Decoration, EditorView, ViewPlugin, WidgetType, keymap } from "@codemirror/view";
-import { defaultKeymap, historyKeymap, indentLess, indentMore, isolateHistory, redo, undo } from "@codemirror/commands";
+import {
+  defaultKeymap,
+  historyKeymap,
+  indentLess,
+  indentMore,
+  insertBlankLine,
+  insertNewlineAndIndent,
+  isolateHistory,
+  redo,
+  undo,
+} from "@codemirror/commands";
 import {
   HighlightStyle,
+  IndentContext,
   Language,
   LanguageDescription,
   LanguageSupport,
@@ -15,6 +26,10 @@ import {
   foldGutter,
   foldService,
   foldedRanges,
+  getIndentation,
+  indentService,
+  indentString,
+  syntaxTree,
   unfoldEffect,
 } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -1316,14 +1331,138 @@ const filteredSearchKeymap = searchKeymap.filter((binding) => {
   );
 });
 
+function isBetweenAsciiBrackets(state, pos) {
+  if (pos <= 0 || pos >= state.doc.length) {
+    return null;
+  }
+  if (/\(\)|\[\]|\{\}/.test(state.sliceDoc(pos - 1, pos + 1))) {
+    return { from: pos, to: pos };
+  }
+  return null;
+}
+
+function resolvePreservedIndentString(state, leadingWs, computedIndent) {
+  if (!leadingWs.includes("\u3000")) {
+    const cols = computedIndent == null ? countColumn(leadingWs, state.tabSize) : computedIndent;
+    return indentString(state, cols);
+  }
+  if (computedIndent == null) {
+    return leadingWs;
+  }
+  const baseCols = countColumn(leadingWs, state.tabSize);
+  if (computedIndent >= baseCols) {
+    return leadingWs + indentString(state, computedIndent - baseCols);
+  }
+  return indentString(state, computedIndent);
+}
+
+// Preserve full-width space (U+3000) leading indentation on newline instead of letting
+// CodeMirror's default insertNewlineAndIndent normalize /^\s*/ (which matches U+3000)
+// into ASCII spaces via countColumn + indentString.
+function createNewlineAndIndentPreserveFullwidth(atEof) {
+  const fallbackCmd = atEof ? insertBlankLine : insertNewlineAndIndent;
+  return ({ state, dispatch }) => {
+    if (state.readOnly) {
+      return false;
+    }
+    const hasFullwidthIndent = state.selection.ranges.some((range) => {
+      const startLine = state.doc.lineAt(range.from);
+      const targetLine = atEof
+        ? range.to <= startLine.to
+          ? startLine
+          : state.doc.lineAt(range.to)
+        : startLine;
+      const leadingWs = /^\s*/.exec(targetLine.text)[0];
+      return leadingWs.includes("\u3000");
+    });
+    if (!hasFullwidthIndent) {
+      return fallbackCmd({ state, dispatch });
+    }
+    const changes = state.changeByRange((range) => {
+      let { from, to } = range;
+      const startLine = state.doc.lineAt(from);
+      const explode = !atEof && from === to ? isBetweenAsciiBrackets(state, from) : null;
+      const targetLine = atEof
+        ? range.to <= startLine.to
+          ? startLine
+          : state.doc.lineAt(range.to)
+        : startLine;
+      if (atEof) {
+        from = to = targetLine.to;
+      }
+      const leadingWs = /^\s*/.exec(targetLine.text)[0];
+      const cx = new IndentContext(state, {
+        simulateBreak: from,
+        simulateDoubleBreak: Boolean(explode),
+      });
+      const hasIndentContext =
+        state.facet(indentService).length > 0 || syntaxTree(state).length > 0;
+      const indent = hasIndentContext ? getIndentation(cx, from) : null;
+      const indentStr = resolvePreservedIndentString(state, leadingWs, indent);
+      const toLine = to <= targetLine.to ? targetLine : state.doc.lineAt(to);
+      while (to < toLine.to && /\s/.test(toLine.text[to - toLine.from])) {
+        to += 1;
+      }
+      if (explode) {
+        ({ from, to } = explode);
+      } else if (
+        from > targetLine.from &&
+        from < targetLine.from + 100 &&
+        !/\S/.test(targetLine.text.slice(0, from - targetLine.from))
+      ) {
+        from = targetLine.from;
+      }
+      const insert = ["", indentStr];
+      if (explode) {
+        const closingIndent = cx.lineIndent(targetLine.from, -1);
+        insert.push(resolvePreservedIndentString(state, leadingWs, closingIndent));
+      }
+      return {
+        changes: { from, to, insert: Text.of(insert) },
+        range: EditorSelection.cursor(from + 1 + insert[1].length),
+      };
+    });
+    dispatch(state.update(changes, { scrollIntoView: true, userEvent: "input" }));
+    return true;
+  };
+}
+
+const insertNewlineAndIndentPreserveFullwidth = createNewlineAndIndentPreserveFullwidth(false);
+const insertBlankLinePreserveFullwidth = createNewlineAndIndentPreserveFullwidth(true);
+
+function replaceDefaultNewlineBinding(binding) {
+  if (!binding) {
+    return binding;
+  }
+  const replaceFn = (fn) => {
+    if (fn === insertNewlineAndIndent) {
+      return insertNewlineAndIndentPreserveFullwidth;
+    }
+    if (fn === insertBlankLine) {
+      return insertBlankLinePreserveFullwidth;
+    }
+    return fn;
+  };
+  const nextRun = replaceFn(binding.run);
+  const nextShift = replaceFn(binding.shift);
+  if (nextRun === binding.run && nextShift === binding.shift) {
+    return binding;
+  }
+  return {
+    ...binding,
+    ...(nextRun !== binding.run ? { run: nextRun } : {}),
+    ...(nextShift !== binding.shift ? { shift: nextShift } : {}),
+  };
+}
+
 // Exclude built-in CodeMirror bindings that overlap with TamaTsuzura's customizable
 // shortcut targets (including OS-specific properties such as linux: "Ctrl-Shift-z"
 // and defaultKeymap's Mod-/ toggleComment / Mod-i selectParentSyntax / Mod-[ / Mod-])
 // so remapped or disabled shortcuts never leak through CodeMirror's defaults.
 const EXCLUDED_DEFAULT_KEYS = new Set(["mod-/", "mod-]", "mod-[", "mod-i"]);
-const filteredDefaultKeymap = defaultKeymap.filter(
-  (binding) => !shouldExcludeBuiltInBinding(binding, EXCLUDED_DEFAULT_KEYS, null)
-);
+const filteredDefaultKeymap = defaultKeymap
+  .filter((binding) => !shouldExcludeBuiltInBinding(binding, EXCLUDED_DEFAULT_KEYS, null))
+  .map(replaceDefaultNewlineBinding);
 
 const EXCLUDED_HISTORY_KEYS = new Set([
   "mod-z",
@@ -1398,6 +1537,8 @@ export {
   getCurrentEditorLocale,
   getMarkdownFoldIndex,
   hasFoldStateEffect,
+  insertBlankLinePreserveFullwidth,
+  insertNewlineAndIndentPreserveFullwidth,
   insertNewlineContinueMarkup,
   isImeComposing,
   isMacPlatform,

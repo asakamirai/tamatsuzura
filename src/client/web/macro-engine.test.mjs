@@ -475,6 +475,44 @@ test("applyEditorCommandToDoc handles all 42 whitelisted commands deterministica
   const lessRes = applyEditorCommandToDoc(doc, { main: { anchor: 2, head: 2 } }, "indentLess");
   assert.deepEqual(lessRes.changes, [{ from: 0, to: 2, insert: "" }]);
 
+  // M91: Full-width space (U+3000) auto-indent preservation in macro replay
+  const fwSingleDoc = makeMockDoc("　ああああ");
+  const fwSingleRes = applyEditorCommandToDoc(fwSingleDoc, { main: { anchor: 5, head: 5 } }, "insertNewlineAndIndent");
+  assert.deepEqual(fwSingleRes.changes, { from: 5, to: 5, insert: "\n　" });
+  assert.deepEqual(fwSingleRes.selection, { anchor: 7, head: 7 });
+
+  const fwMixedDoc = makeMockDoc("  　ああ");
+  const fwMixedRes = applyEditorCommandToDoc(fwMixedDoc, { main: { anchor: 5, head: 5 } }, "insertNewlineAndIndent");
+  assert.deepEqual(fwMixedRes.changes, { from: 5, to: 5, insert: "\n  　" });
+  assert.deepEqual(fwMixedRes.selection, { anchor: 9, head: 9 });
+
+  const fwStartRes = applyEditorCommandToDoc(fwSingleDoc, { main: { anchor: 0, head: 0 } }, "insertNewlineAndIndent");
+  assert.deepEqual(fwStartRes.changes, { from: 0, to: 1, insert: "\n　" });
+  assert.deepEqual(fwStartRes.selection, { anchor: 2, head: 2 });
+
+  const fwBlankLineDoc = makeMockDoc("　ああああ\n　");
+  const fwBlankRes = applyEditorCommandToDoc(fwBlankLineDoc, { main: { anchor: 7, head: 7 } }, "insertNewlineAndIndent");
+  assert.deepEqual(fwBlankRes.changes, { from: 6, to: 7, insert: "\n　" });
+  assert.deepEqual(fwBlankRes.selection, { anchor: 8, head: 8 });
+
+  const fwInsideIndentDoc = makeMockDoc("　　ああ");
+  const fwInsideIndentRes = applyEditorCommandToDoc(
+    fwInsideIndentDoc,
+    { main: { anchor: 1, head: 1 } },
+    "insertNewlineAndIndent"
+  );
+  assert.deepEqual(fwInsideIndentRes.changes, { from: 0, to: 2, insert: "\n　　" });
+  assert.deepEqual(fwInsideIndentRes.selection, { anchor: 3, head: 3 });
+
+  const fwMultiLineSelDoc = makeMockDoc("　ああああ\n　いいい");
+  const fwMultiLineSelRes = applyEditorCommandToDoc(
+    fwMultiLineSelDoc,
+    { main: { anchor: 3, head: 6 } },
+    "insertNewlineAndIndent"
+  );
+  assert.deepEqual(fwMultiLineSelRes.changes, { from: 3, to: 7, insert: "\n　" });
+  assert.deepEqual(fwMultiLineSelRes.selection, { anchor: 5, head: 5 });
+
   // Transpose chars with surrogate pair
   const trRes = applyEditorCommandToDoc(emojiDoc, { main: { anchor: 1, head: 1 } }, "transposeChars");
   assert.deepEqual(trRes.changes, { from: 0, to: 3, insert: "😀a" });
