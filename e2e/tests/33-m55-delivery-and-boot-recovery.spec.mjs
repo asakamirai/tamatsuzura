@@ -33,7 +33,7 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
         const u = new URL(res.url());
         const baseName = u.pathname.split('/').pop() || '';
         if (
-          /^styles\.[0-9a-f]{12}\.css$/.test(baseName) ||
+          /^styles(?:-deferred|-print)?\.[0-9a-f]{12}\.css$/.test(baseName) ||
           /^index\.[0-9a-f]{12}\.js$/.test(baseName) ||
           /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/.test(baseName) ||
           baseName === 'sw.js'
@@ -47,18 +47,22 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
 
       await openApp(page);
 
-      // Verify hashed CSS, JS, and Wasm were delivered with pre-compressed encoding + immutable Cache-Control
+      // Verify hashed CSS (critical + deferred), JS, and Wasm were delivered with pre-compressed encoding + immutable Cache-Control
       const cssEntry = [...assetResponses.entries()].find(([k]) => /^styles\.[0-9a-f]{12}\.css$/.test(k));
+      const deferredCssEntry = [...assetResponses.entries()].find(([k]) =>
+        /^styles-deferred\.[0-9a-f]{12}\.css$/.test(k)
+      );
       const jsEntry = [...assetResponses.entries()].find(([k]) => /^index\.[0-9a-f]{12}\.js$/.test(k));
       const wasmEntry = [...assetResponses.entries()].find(([k]) =>
         /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/.test(k)
       );
 
       expect(cssEntry, 'Expected content-hashed styles.<12hex>.css response').toBeTruthy();
+      expect(deferredCssEntry, 'Expected content-hashed styles-deferred.<12hex>.css response').toBeTruthy();
       expect(jsEntry, 'Expected content-hashed index.<12hex>.js response').toBeTruthy();
       expect(wasmEntry, 'Expected content-hashed tamatsuzura-client.<12hex>.wasm response').toBeTruthy();
 
-      for (const [name, info] of [cssEntry, jsEntry, wasmEntry]) {
+      for (const [name, info] of [cssEntry, deferredCssEntry, jsEntry, wasmEntry]) {
         expect(info.status, `${name} status`).toBe(200);
         const enc = (info.headers['content-encoding'] || '').toLowerCase();
         expect(['br', 'gzip'], `${name} Content-Encoding`).toContain(enc);
@@ -101,6 +105,8 @@ test.describe('MT-69: Pre-compressed Immutable Delivery, SW Hash-Diff Cache, and
         expect(swState.shellKeys.length).toBeGreaterThan(0);
         expect(swState.cachedPaths.some((p) => /\/tamatsuzura-client\.[0-9a-f]{12}\.wasm$/.test(p))).toBe(true);
         expect(swState.cachedPaths.some((p) => /\/styles\.[0-9a-f]{12}\.css$/.test(p))).toBe(true);
+        expect(swState.cachedPaths.some((p) => /\/styles-deferred\.[0-9a-f]{12}\.css$/.test(p))).toBe(true);
+        expect(swState.cachedPaths.some((p) => /\/styles-print\.[0-9a-f]{12}\.css$/.test(p))).toBe(true);
         expect(swState.cachedPaths.some((p) => /\/index\.[0-9a-f]{12}\.js$/.test(p))).toBe(true);
         expect(swState.swCacheControl).toContain('no-cache');
         expect(swState.swCacheControl).not.toContain('immutable');

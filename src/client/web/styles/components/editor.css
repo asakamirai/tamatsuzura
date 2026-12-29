@@ -929,6 +929,46 @@
     gap: 0.28rem;
   }
 
+  .tt-draft-status {
+    padding: 0.1rem 0.45rem;
+    border-radius: 999px;
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+
+  .tt-draft-status-pending {
+    background: var(--tt-warn-bg);
+    color: var(--tt-warn-text);
+  }
+
+  .tt-draft-status-saved {
+    background: var(--tt-ok-bg);
+    color: var(--tt-ok-text);
+  }
+
+  .tt-draft-status-failed {
+    background: var(--tt-err-bg);
+    color: var(--tt-err-text);
+  }
+
+  .tt-rev-status-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.05rem 0.45rem;
+    border-radius: 999px;
+    background: var(--tt-primary-soft);
+    color: var(--tt-primary-text);
+    font-weight: 700;
+    font-size: 0.76rem;
+    font-family: "SFMono-Regular", Menlo, Monaco, Consolas, monospace;
+  }
+
+  .tt-ext-toggle-icon {
+    font-size: 0.72em;
+    line-height: 1;
+    opacity: 0.85;
+  }
+
   .tt-toolbar-pin-btn .tt-icon svg {
     width: 0.95em;
     height: 0.95em;
@@ -1189,6 +1229,13 @@
   :root[data-effective-density="compact"] .tt-statusbar .tt-draft-status {
     padding: 0.05rem 0.35rem;
     font-size: 0.68rem;
+  }
+
+  @media (max-width: 899px) {
+    :root[data-effective-density="compact"] .tt-statusbar .tt-rev-status-badge {
+      flex-shrink: 0;
+      white-space: nowrap;
+    }
   }
 
   @media (max-width: 899px) {

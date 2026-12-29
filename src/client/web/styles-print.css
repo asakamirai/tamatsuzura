@@ -1,0 +1,7 @@
+/* TamaTsuzura Web Client Print Stylesheet Entrypoint (media="print", non-render-blocking)
+ * Re-declares the exact canonical @layer precedence order before @layer print and
+ * unlayered @media print CodeMirror 6 overrides.
+ */
+@layer tokens, base, components, layout, density, utilities, print;
+
+@import "./styles/print.css";

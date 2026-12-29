@@ -201,8 +201,7 @@
     color: var(--tt-muted);
   }
 
-  .tt-rev-num,
-  .tt-rev-status-badge {
+  .tt-rev-num {
     display: inline-flex;
     align-items: center;
     padding: 0.05rem 0.45rem;
@@ -479,39 +478,6 @@
     color: var(--tt-muted);
     font-style: italic;
     font-size: 0.78rem;
-  }
-
-  .tt-draft-status {
-    padding: 0.1rem 0.45rem;
-    border-radius: 999px;
-    font-size: 0.75rem;
-    font-weight: 600;
-  }
-
-  .tt-draft-status-pending {
-    background: var(--tt-warn-bg);
-    color: var(--tt-warn-text);
-  }
-
-  .tt-draft-status-saved {
-    background: var(--tt-ok-bg);
-    color: var(--tt-ok-text);
-  }
-
-  .tt-draft-status-failed {
-    background: var(--tt-err-bg);
-    color: var(--tt-err-text);
-  }
-
-  .tt-conflict-banner {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 0.5rem;
-  }
-
-  .tt-conflict-meta {
-    font-size: 0.82rem;
-    color: var(--tt-muted);
   }
 
   .tt-modal-card.tt-merge-modal {
@@ -1336,21 +1302,6 @@
 }
 
 @layer density {
-  @media (max-width: 899px) {
-    :root[data-effective-density="compact"] .tt-statusbar .tt-rev-status-badge {
-      flex-shrink: 0;
-      white-space: nowrap;
-    }
-  }
-
-  :root[data-effective-density="compact"] .tt-conflict-banner {
-    gap: 0.28rem;
-  }
-
-  :root[data-effective-density="compact"] .tt-conflict-meta {
-    font-size: 0.72rem;
-  }
-
   :root[data-effective-density="compact"] .tt-ext-panel .tt-history-header,
   :root[data-effective-density="compact"] .tt-history-panel .tt-history-header {
     padding: 0.32rem 0.48rem;

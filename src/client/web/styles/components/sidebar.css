@@ -278,12 +278,6 @@
     color: var(--tt-muted);
   }
 
-  .tt-empty {
-    margin: 0.5rem 0;
-    color: var(--tt-muted);
-    font-size: 0.92rem;
-  }
-
   .tt-doc-list {
     list-style: none;
     margin: 0;
@@ -798,20 +792,6 @@
   .tt-folder-tree-btn-active .tt-folder-tree-count {
     background: var(--tt-surface);
     color: var(--tt-primary-text);
-  }
-
-  .tt-icon {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
-    line-height: 1;
-  }
-
-  .tt-icon svg {
-    width: 1em;
-    height: 1em;
-    display: block;
   }
 
   .tt-doc-item-pinned {

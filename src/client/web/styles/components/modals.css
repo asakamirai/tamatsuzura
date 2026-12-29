@@ -1215,11 +1215,6 @@
     gap: 8px;
   }
 
-  .tt-version-trigger-btn {
-    font-size: 0.8rem;
-    opacity: 0.92;
-  }
-
   .tt-version-modal {
     max-width: 540px;
     width: min(100%, 540px);

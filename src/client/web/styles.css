@@ -1,7 +1,10 @@
-/* TamaTsuzura Web Client Stylesheet Entrypoint
- * Explicit CSS Cascade Layers guarantee deterministic precedence independent of
- * @import order. CodeMirror 6 (.cm-*) screen overrides remain intentionally
- * unlayered so they coexist cleanly with runtime style-mod <style> injection.
+/* TamaTsuzura Web Client Critical Stylesheet Entrypoint (render-blocking)
+ * Contains only styles required for initial document view, boot/recovery screen,
+ * authentication, editor, and Markdown preview. Non-critical panels/modals/sidebar
+ * live in styles-deferred.css and @media print rules live in styles-print.css.
+ * Explicit CSS Cascade Layers guarantee deterministic precedence across split files.
+ * CodeMirror 6 (.cm-*) screen overrides remain intentionally unlayered so they
+ * coexist cleanly with runtime style-mod <style> injection.
  */
 @layer tokens, base, components, layout, density, utilities, print;
 
@@ -10,11 +13,5 @@
 @import "./styles/layout.css";
 @import "./styles/components/buttons.css";
 @import "./styles/components/header.css";
-@import "./styles/components/sidebar.css";
 @import "./styles/components/editor.css";
 @import "./styles/components/preview.css";
-@import "./styles/components/inspector.css";
-@import "./styles/components/diff.css";
-@import "./styles/components/modals.css";
-@import "./styles/components/public-share.css";
-@import "./styles/print.css";

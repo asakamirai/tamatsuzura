@@ -5,6 +5,26 @@
     display: none;
   }
 
+  .tt-empty {
+    margin: 0.5rem 0;
+    color: var(--tt-muted);
+    font-size: 0.92rem;
+  }
+
+  .tt-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    line-height: 1;
+  }
+
+  .tt-icon svg {
+    width: 1em;
+    height: 1em;
+    display: block;
+  }
+
   .tt-badge {
     display: inline-flex;
     align-items: center;
@@ -79,6 +99,17 @@
 
   .tt-banner-text {
     word-break: break-word;
+  }
+
+  .tt-conflict-banner {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.5rem;
+  }
+
+  .tt-conflict-meta {
+    font-size: 0.82rem;
+    color: var(--tt-muted);
   }
 
   .tt-toast-region {
@@ -676,6 +707,14 @@
     gap: 0.28rem 0.45rem;
     font-size: 0.78rem;
     line-height: 1.35;
+  }
+
+  :root[data-effective-density="compact"] .tt-conflict-banner {
+    gap: 0.28rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-conflict-meta {
+    font-size: 0.72rem;
   }
 
   :root[data-effective-density="compact"] .tt-banner-actions {

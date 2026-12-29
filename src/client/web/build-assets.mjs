@@ -11,6 +11,8 @@ const REQUIRED_INDEX_MARKERS = [
   'href="/icons/icon.svg"',
   'href="/icons/icon-192.png"',
   '<link rel="stylesheet" href="/styles.css">',
+  '<link rel="stylesheet" href="/styles-print.css" media="print">',
+  '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
   'src="/index.js"',
   '<meta name="tamatsuzura-api-base" content="">',
   '<meta name="tamatsuzura-app-base" content="">',
@@ -373,21 +375,23 @@ export async function buildWebAssets({
     );
     const hashedEditorBridge = await emitHashed("editor-bridge.js", rewrittenEditorBridge);
 
-    // 3d. CSS bundle (resolves styles/**/*.css @import modules and @layer cascade cleanly)
-    const cssBuild = await esbuild.build({
-      entryPoints: [path.join(webSrcDir, "styles.css")],
-      bundle: true,
-      minify: true,
-      target: ["chrome108", "firefox101", "safari16.4"],
-      write: false,
-    });
-    if (!cssBuild.outputFiles || cssBuild.outputFiles.length === 0) {
-      throw new Error("esbuild produced no output for styles.css");
-    }
-    const hashedStyles = await emitHashed(
-      "styles.css",
-      Buffer.from(cssBuild.outputFiles[0].contents)
-    );
+    // 3d. CSS bundles (critical styles.css, deferred styles-deferred.css, and media="print" styles-print.css)
+    const buildCssEntry = async (entryName) => {
+      const cssBuild = await esbuild.build({
+        entryPoints: [path.join(webSrcDir, entryName)],
+        bundle: true,
+        minify: true,
+        target: ["chrome108", "firefox101", "safari16.4"],
+        write: false,
+      });
+      if (!cssBuild.outputFiles || cssBuild.outputFiles.length === 0) {
+        throw new Error(`esbuild produced no output for ${entryName}`);
+      }
+      return emitHashed(entryName, Buffer.from(cssBuild.outputFiles[0].contents));
+    };
+    const hashedStyles = await buildCssEntry("styles.css");
+    const hashedDeferredStyles = await buildCssEntry("styles-deferred.css");
+    const hashedPrintStyles = await buildCssEntry("styles-print.css");
 
     // 3e. Leaf & lazy-loaded JS modules
     const rawZipWriter = await fs.readFile(path.join(webSrcDir, "zip-writer.js"), "utf8");
@@ -484,7 +488,7 @@ export async function buildWebAssets({
     );
     const hashedBrowserBridge = await emitHashed("browser-bridge.js", rewrittenBrowserBridge);
 
-    // 3g. index.js (imports all hashed JS modules and fetches hashed Wasm binary)
+    // 3g. index.js (imports all hashed JS modules, activates deferred CSS, and fetches hashed Wasm binary)
     const rawIndexJs = await fs.readFile(path.join(webSrcDir, "index.js"), "utf8");
     const rewrittenIndexJs = rewriteExactReplacements(
       rawIndexJs,
@@ -494,6 +498,7 @@ export async function buildWebAssets({
         ["./wasi-shim.js", `./${hashedWasiShim}`],
         ["./ghc_wasm_jsffi.js", `./${hashedJsffi}`],
         ["./messages.js", `./${hashedMessages}`],
+        ["./styles-deferred.css", `./${hashedDeferredStyles}`],
         ["./tamatsuzura-client.wasm", `./${hashedWasm}`],
       ],
       "index.js"
@@ -534,7 +539,15 @@ export async function buildWebAssets({
       [
         [
           '<link rel="stylesheet" href="/styles.css">',
-          `<link rel="stylesheet" href="/${hashedStyles}">\n${preloadLinksHtml}`,
+          `<link rel="stylesheet" href="/${hashedStyles}">`,
+        ],
+        [
+          '<link rel="stylesheet" href="/styles-print.css" media="print">',
+          `<link rel="stylesheet" href="/${hashedPrintStyles}" media="print">`,
+        ],
+        [
+          '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
+          `${preloadLinksHtml.trimStart()}\n  <link rel="preload" href="/${hashedDeferredStyles}" as="style" fetchpriority="low">`,
         ],
         ['src="/index.js"', `src="/${hashedIndexJs}"`],
         [
@@ -566,6 +579,8 @@ export async function buildWebAssets({
       hashedWasiShim,
       hashedJsffi,
       hashedStyles,
+      hashedDeferredStyles,
+      hashedPrintStyles,
       hashedWasm,
       "manifest.webmanifest",
       ...iconRelPaths,

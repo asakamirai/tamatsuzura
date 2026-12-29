@@ -107,6 +107,11 @@
     margin-top: 0.25rem;
   }
 
+  .tt-version-trigger-btn {
+    font-size: 0.8rem;
+    opacity: 0.92;
+  }
+
   @keyframes tt-booting-reveal {
     from {
       opacity: 0;

@@ -583,8 +583,15 @@ assert_status "missing-asset" "404" "missing static asset 404"
 # 2g. Pre-compressed .br/.gz sidecars, immutable cache, sw.js no-cache, and icons/* 1-day cache
 wasm_rel="$(cd "${PUBLIC_DIR}" && find . -maxdepth 1 -type f -name 'tamatsuzura-client.*.wasm' | head -n 1 | sed 's|^\./||')"
 css_rel="$(cd "${PUBLIC_DIR}" && find . -maxdepth 1 -type f -name 'styles.*.css' | head -n 1 | sed 's|^\./||')"
+css_deferred_rel="$(cd "${PUBLIC_DIR}" && find . -maxdepth 1 -type f -name 'styles-deferred.*.css' | head -n 1 | sed 's|^\./||')"
+css_print_rel="$(cd "${PUBLIC_DIR}" && find . -maxdepth 1 -type f -name 'styles-print.*.css' | head -n 1 | sed 's|^\./||')"
 [ -n "${wasm_rel}" ] || die "Could not find hashed wasm asset in ${PUBLIC_DIR}"
 [ -n "${css_rel}" ] || die "Could not find hashed css asset in ${PUBLIC_DIR}"
+[ -n "${css_deferred_rel}" ] || die "Could not find hashed deferred css asset in ${PUBLIC_DIR}"
+[ -n "${css_print_rel}" ] || die "Could not find hashed print css asset in ${PUBLIC_DIR}"
+grep -qF "href=\"/editor/${css_rel}\"" "${PUBLIC_DIR}/index.html" || die "index.html missing expanded critical styles.css href"
+grep -qF "href=\"/editor/${css_print_rel}\" media=\"print\"" "${PUBLIC_DIR}/index.html" || die "index.html missing expanded styles-print.css href"
+grep -qF "rel=\"preload\" href=\"/editor/${css_deferred_rel}\" as=\"style\"" "${PUBLIC_DIR}/index.html" || die "index.html missing expanded styles-deferred.css preload"
 
 fetch_http "wasm-br" -H "Host: example.com" -H "X-Forwarded-Proto: https" -H "Accept-Encoding: br, gzip" \
   "http://127.0.0.1:${PORT}/editor/${wasm_rel}"

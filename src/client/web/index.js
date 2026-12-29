@@ -7,6 +7,7 @@ import {
   hasPwaAppShortcutQuery,
   isPwaStandaloneMode,
   readPwaLastOpenedDocRecordForIdbPrefetch,
+  sessionUiStorageKey,
   setBridge,
   setConfigValue,
   startBootIdbPrefetch,
@@ -40,8 +41,284 @@ const DEFAULT_BOOT_TIMEOUT_MS = 60000;
 const RESUME_PROGRESS_DELAY_MS = 280;
 const BOOT_HANDOFF_ELEMENT_ID = "tt-boot-handoff";
 const DEFAULT_BOOT_HANDOFF_TIMEOUT_MS = 10000;
+const DEFERRED_STYLES_HREF = "./styles-deferred.css";
+const DEFERRED_STYLES_TIMEOUT_MS = 1500;
+const DEFERRED_STYLES_IDLE_FALLBACK_MS = 300;
+const DESKTOP_TWO_PANE_MIN_WIDTH_PX = 900;
+const DOCUMENT_DEEP_LINK_RE = /^documents\/([A-Za-z0-9_-]{1,64})\/?$/;
 let activeResumeBootMode = false;
 let activeBootHandoffCleanup = null;
+let activeDeferredStylesPromise = null;
+let activeDeferredStylesScheduled = false;
+
+function resetDeferredStylesStateForTest() {
+  activeDeferredStylesPromise = null;
+  activeDeferredStylesScheduled = false;
+}
+
+function extractDocumentIdFromPathname(win, derivedAppBase) {
+  const pathname = win && win.location && typeof win.location.pathname === "string" ? win.location.pathname : "";
+  if (!pathname) {
+    return null;
+  }
+  const base = typeof derivedAppBase === "string" && derivedAppBase.endsWith("/") ? derivedAppBase : "/";
+  const rel = pathname.startsWith(base) ? pathname.slice(base.length) : pathname.replace(/^\/+/, "");
+  const m = DOCUMENT_DEEP_LINK_RE.exec(rel);
+  return m ? m[1] : null;
+}
+
+function hasRestoredInspectorTabForDoc({ docId, derivedAppBase = APP_BASE_URL.pathname, sessionStorageObj } = {}) {
+  if (!docId || typeof sessionUiStorageKey !== "function") {
+    return false;
+  }
+  let storage = sessionStorageObj;
+  if (storage === undefined) {
+    try {
+      storage = typeof sessionStorage !== "undefined" ? sessionStorage : null;
+    } catch (_err) {
+      storage = null;
+    }
+  }
+  if (!storage || typeof storage.getItem !== "function") {
+    return false;
+  }
+  try {
+    const raw = storage.getItem(sessionUiStorageKey(derivedAppBase || "/"));
+    if (!raw) {
+      return false;
+    }
+    const parsed = JSON.parse(raw);
+    const docs = parsed && typeof parsed === "object" && parsed.docs && typeof parsed.docs === "object" ? parsed.docs : null;
+    const entry = docs ? docs[docId] : null;
+    return Boolean(entry && typeof entry.inspectorTab === "string" && entry.inspectorTab.length > 0);
+  } catch (_err) {
+    return false;
+  }
+}
+
+function shouldLoadDeferredStylesEagerly({
+  win = typeof window !== "undefined" ? window : null,
+  nav = typeof navigator !== "undefined" ? navigator : null,
+  derivedAppBase = APP_BASE_URL.pathname,
+  storage,
+  sessionStorageObj,
+} = {}) {
+  if (isPublicSharedPathname(win, derivedAppBase)) {
+    return true;
+  }
+  if (win && typeof win.innerWidth === "number" && Number.isFinite(win.innerWidth) && win.innerWidth >= DESKTOP_TWO_PANE_MIN_WIDTH_PX) {
+    return true;
+  }
+  const locationSearch =
+    win && win.location && typeof win.location.search === "string" ? win.location.search : "";
+  if (typeof hasPwaAppShortcutQuery === "function" && hasPwaAppShortcutQuery(locationSearch)) {
+    return true;
+  }
+
+  let targetDocId = extractDocumentIdFromPathname(win, derivedAppBase);
+  if (!targetDocId && isPwaStandaloneMode(win, nav)) {
+    try {
+      const rec = readPwaLastOpenedDocRecordForIdbPrefetch(derivedAppBase || "/", {
+        standalone: true,
+        storage,
+      });
+      if (rec && rec.docId) {
+        targetDocId = rec.docId;
+      }
+    } catch (_err) {
+      targetDocId = null;
+    }
+  }
+  if (!targetDocId) {
+    // Root list / auth launch benefits from sidebar/modal styles right away.
+    return true;
+  }
+  if (hasRestoredInspectorTabForDoc({ docId: targetDocId, derivedAppBase, sessionStorageObj })) {
+    return true;
+  }
+  return false;
+}
+
+function setDeferredStylesStatusAttr(doc, status) {
+  try {
+    if (doc && doc.documentElement && typeof doc.documentElement.setAttribute === "function") {
+      doc.documentElement.setAttribute("data-tt-deferred-css", status);
+    }
+  } catch (_err) {
+    // Non-fatal diagnostic attribute
+  }
+}
+
+function ensureDeferredStylesheetLoaded({
+  doc = typeof document !== "undefined" ? document : null,
+  baseDirUrl = APP_BASE_URL,
+  timeoutMs = DEFERRED_STYLES_TIMEOUT_MS,
+} = {}) {
+  if (activeDeferredStylesPromise) {
+    return activeDeferredStylesPromise;
+  }
+  if (!doc || !doc.head || typeof doc.createElement !== "function") {
+    activeDeferredStylesPromise = Promise.resolve(false);
+    return activeDeferredStylesPromise;
+  }
+  if (
+    typeof doc.querySelector === "function" &&
+    doc.querySelector('link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]')
+  ) {
+    setDeferredStylesStatusAttr(doc, "loaded");
+    activeDeferredStylesPromise = Promise.resolve(true);
+    return activeDeferredStylesPromise;
+  }
+
+  const href = new URL(DEFERRED_STYLES_HREF, baseDirUrl).href;
+  setDeferredStylesStatusAttr(doc, "loading");
+
+  activeDeferredStylesPromise = new Promise((resolve) => {
+    let settled = false;
+    let timerId = null;
+    const finish = (ok, statusAttr) => {
+      if (statusAttr) {
+        setDeferredStylesStatusAttr(doc, statusAttr);
+      }
+      if (settled) {
+        return;
+      }
+      settled = true;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+      resolve(ok);
+    };
+
+    const link = doc.createElement("link");
+    link.rel = "stylesheet";
+    link.href = href;
+    if (typeof link.setAttribute === "function") {
+      link.setAttribute("rel", "stylesheet");
+      link.setAttribute("href", href);
+      link.setAttribute("data-tt-deferred-stylesheet", "true");
+    }
+    if (typeof link.addEventListener === "function") {
+      link.addEventListener("load", () => finish(true, "loaded"), { once: true });
+      link.addEventListener(
+        "error",
+        () => {
+          // Remove failed <link> and clear cached promise so a subsequent retry (e.g. after reconnect) succeeds.
+          if (typeof link.remove === "function") {
+            try {
+              link.remove();
+            } catch (_err) {
+              // Ignore removal failure
+            }
+          }
+          activeDeferredStylesPromise = null;
+          activeDeferredStylesScheduled = false;
+          finish(false, "error");
+        },
+        { once: true }
+      );
+    }
+
+    // Insert directly before the print stylesheet so CSSOM cascade order stays strictly:
+    // styles.css (critical) -> styles-deferred.css (deferred) -> styles-print.css (print).
+    const printLink =
+      typeof doc.querySelector === "function"
+        ? doc.querySelector('link[rel="stylesheet"][media="print"]')
+        : null;
+    if (printLink && printLink.parentNode === doc.head && typeof doc.head.insertBefore === "function") {
+      doc.head.insertBefore(link, printLink);
+    } else {
+      doc.head.appendChild(link);
+    }
+
+    if (link.sheet) {
+      finish(true, "loaded");
+      return;
+    }
+
+    const safeTimeout =
+      typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : DEFERRED_STYLES_TIMEOUT_MS;
+    timerId = setTimeout(() => finish(false, null), safeTimeout);
+  });
+
+  return activeDeferredStylesPromise;
+}
+
+function scheduleDeferredStylesActivation({
+  doc = typeof document !== "undefined" ? document : null,
+  win = typeof window !== "undefined" ? window : null,
+  baseDirUrl = APP_BASE_URL,
+  immediate = false,
+} = {}) {
+  if (activeDeferredStylesPromise) {
+    return activeDeferredStylesPromise;
+  }
+  if (immediate) {
+    activeDeferredStylesScheduled = true;
+    return ensureDeferredStylesheetLoaded({ doc, baseDirUrl });
+  }
+  if (activeDeferredStylesScheduled) {
+    return null;
+  }
+  activeDeferredStylesScheduled = true;
+
+  let triggered = false;
+  let fallbackTimer = null;
+  let postPaintTimer = null;
+  let rafId = null;
+
+  const cleanupTriggers = () => {
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
+    if (postPaintTimer !== null) {
+      clearTimeout(postPaintTimer);
+      postPaintTimer = null;
+    }
+    if (rafId !== null && win && typeof win.cancelAnimationFrame === "function") {
+      win.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+    if (win && typeof win.removeEventListener === "function") {
+      win.removeEventListener("pointerdown", triggerNow, true);
+      win.removeEventListener("keydown", triggerNow, true);
+    }
+  };
+
+  function triggerNow() {
+    if (triggered) {
+      return;
+    }
+    triggered = true;
+    cleanupTriggers();
+    ensureDeferredStylesheetLoaded({ doc, baseDirUrl });
+  }
+
+  if (win && typeof win.addEventListener === "function") {
+    win.addEventListener("pointerdown", triggerNow, { capture: true, once: true, passive: true });
+    win.addEventListener("keydown", triggerNow, { capture: true, once: true });
+  }
+  if (win && typeof win.requestAnimationFrame === "function") {
+    // Schedule inside rAF -> setTimeout(0) so deferred CSS parsing/recalc runs AFTER
+    // the browser commits the initial document paint rather than ahead of it.
+    rafId = win.requestAnimationFrame(() => {
+      rafId = null;
+      if (triggered) {
+        return;
+      }
+      postPaintTimer = setTimeout(triggerNow, 0);
+    });
+  } else {
+    fallbackTimer = setTimeout(triggerNow, 0);
+    return null;
+  }
+  fallbackTimer = setTimeout(triggerNow, DEFERRED_STYLES_IDLE_FALLBACK_MS);
+  return null;
+}
 
 function isPublicSharedPathname(win, derivedAppBase) {
   const pathname = win && win.location && typeof win.location.pathname === "string" ? win.location.pathname : "";
@@ -162,7 +439,7 @@ function dismissBootHandoff(doc = typeof document !== "undefined" ? document : n
 
 function preserveBootScreenForHandoff(
   doc,
-  { onDismiss, timeoutMs = DEFAULT_BOOT_HANDOFF_TIMEOUT_MS } = {}
+  { beforeDismiss, onDismiss, timeoutMs = DEFAULT_BOOT_HANDOFF_TIMEOUT_MS } = {}
 ) {
   dismissBootHandoff(doc);
   if (
@@ -190,17 +467,11 @@ function preserveBootScreenForHandoff(
   doc.documentElement.appendChild(handoffEl);
 
   let cleaned = false;
+  let dismissing = false;
   let observer = null;
   let timerId = null;
 
-  const cleanup = () => {
-    if (cleaned) {
-      return;
-    }
-    cleaned = true;
-    if (activeBootHandoffCleanup === cleanup) {
-      activeBootHandoffCleanup = null;
-    }
+  const disconnectObserver = () => {
     if (observer) {
       try {
         observer.disconnect();
@@ -209,6 +480,18 @@ function preserveBootScreenForHandoff(
       }
       observer = null;
     }
+  };
+
+  const cleanup = () => {
+    if (cleaned) {
+      return;
+    }
+    cleaned = true;
+    dismissing = true;
+    if (activeBootHandoffCleanup === cleanup) {
+      activeBootHandoffCleanup = null;
+    }
+    disconnectObserver();
     if (timerId !== null) {
       clearTimeout(timerId);
       timerId = null;
@@ -232,11 +515,24 @@ function preserveBootScreenForHandoff(
   activeBootHandoffCleanup = cleanup;
 
   const checkReady = () => {
-    if (!cleaned && isBootHandoffTerminalBodyReady(doc)) {
-      cleanup();
-      return true;
+    if (cleaned || dismissing || !isBootHandoffTerminalBodyReady(doc)) {
+      return false;
     }
-    return false;
+    dismissing = true;
+    disconnectObserver();
+    if (typeof beforeDismiss === "function") {
+      try {
+        const waitTask = beforeDismiss();
+        if (waitTask && typeof waitTask.then === "function") {
+          Promise.resolve(waitTask).then(cleanup, cleanup);
+          return true;
+        }
+      } catch (_err) {
+        // Non-fatal pre-dismiss hook; fall through to immediate cleanup
+      }
+    }
+    cleanup();
+    return true;
   };
 
   observer = new MutationObserver(() => {
@@ -1270,6 +1566,25 @@ async function boot(options = {}) {
     ? applyResumeBootPresentation(typeof document !== "undefined" ? document : null)
     : () => {};
 
+  const docRef = typeof document !== "undefined" ? document : null;
+  const winRef = typeof window !== "undefined" ? window : null;
+  const navRef = typeof navigator !== "undefined" ? navigator : null;
+  const eagerDeferredStyles =
+    typeof options.eagerDeferredStyles === "boolean"
+      ? options.eagerDeferredStyles
+      : shouldLoadDeferredStylesEagerly({
+          win: winRef,
+          nav: navRef,
+          derivedAppBase: APP_BASE_URL.pathname,
+          storage: options.storage,
+          sessionStorageObj: options.sessionStorage,
+        });
+  const ensureDeferredStylesImpl =
+    typeof options.ensureDeferredStylesImpl === "function"
+      ? options.ensureDeferredStylesImpl
+      : () => ensureDeferredStylesheetLoaded({ doc: docRef, baseDirUrl: APP_BASE_URL });
+  const deferredStylesTask = eagerDeferredStyles ? ensureDeferredStylesImpl() : null;
+
   let handoff = null;
   try {
     updateBootProgressUi({ phase: isResumeBoot ? "resuming" : "starting" });
@@ -1354,12 +1669,46 @@ async function boot(options = {}) {
 
     // Keep #tt-boot-status mounted on <html> across `document.body.textContent = ""` and Miso's
     // transient `SessionBooting` render so the real screen appears in a single unbroken paint (M87).
-    handoff = preserveBootScreenForHandoff(typeof document !== "undefined" ? document : null, {
-      onDismiss: cancelResumeProgressDelay,
+    const bodyNeedsDeferredStylesImmediately = () =>
+      Boolean(
+        docRef &&
+          docRef.body &&
+          typeof docRef.body.querySelector === "function" &&
+          docRef.body.querySelector(
+            ".tt-sidebar, .tt-public-share-app, .tt-public-share-card, .tt-inspector-drawer, .tt-modal-backdrop"
+          )
+      );
+    const activateDeferredStylesOnPaint = () => {
+      if (eagerDeferredStyles) {
+        return;
+      }
+      scheduleDeferredStylesActivation({
+        doc: docRef,
+        win: winRef,
+        baseDirUrl: APP_BASE_URL,
+        immediate: bodyNeedsDeferredStylesImmediately(),
+      });
+    };
+    handoff = preserveBootScreenForHandoff(docRef, {
+      beforeDismiss: () => {
+        // If a narrow mobile document boot fell back to a deferred-styled screen (e.g. 404 -> mobile list
+        // .tt-sidebar), finish applying styles-deferred.css BEFORE lifting #tt-boot-handoff (zero FOUC).
+        if (!eagerDeferredStyles && bodyNeedsDeferredStylesImmediately()) {
+          return ensureDeferredStylesImpl();
+        }
+        return null;
+      },
+      onDismiss: () => {
+        cancelResumeProgressDelay();
+        activateDeferredStylesOnPaint();
+      },
       timeoutMs: options.bootHandoffTimeoutMs,
     });
     if (!handoff) {
       cancelResumeProgressDelay();
+    }
+    if (deferredStylesTask) {
+      await deferredStylesTask;
     }
     document.body.textContent = "";
 
@@ -1370,6 +1719,8 @@ async function boot(options = {}) {
     await instance.exports.hs_start();
     if (handoff) {
       handoff.checkReady();
+    } else if (!eagerDeferredStyles) {
+      activateDeferredStylesOnPaint();
     }
   } catch (err) {
     dismissBootHandoff(typeof document !== "undefined" ? document : null);

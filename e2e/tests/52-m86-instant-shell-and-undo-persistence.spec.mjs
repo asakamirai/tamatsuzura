@@ -413,6 +413,40 @@ test.describe('MT-118 / MT-119 / MT-120: M87 Single-Paint Boot Unification (No I
       expect(previewDeferredState.firstEditorReadyMs).toBeNull();
       await expect(undoBtn).toBeEnabled({ timeout: 5_000 });
 
+      // M88 Phase 3: Split CSS invariants — critical styles.css + deferred styles-deferred.css (ordered before print)
+      // + media="print" styles-print.css, strict CSP (zero inline handlers), and styled modals/inspector without FOUC.
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.getAttribute('data-tt-deferred-css')), {
+          timeout: 5_000,
+        })
+        .toBe('loaded');
+      const cssSplitState = await page.evaluate(() => {
+        const stylesheets = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+        const hrefs = stylesheets.map((el) => el.getAttribute('href') || '');
+        const critIdx = hrefs.findIndex((h) => /\/styles\.[0-9a-f]{12}\.css$/.test(h));
+        const defIdx = hrefs.findIndex((h) => /\/styles-deferred\.[0-9a-f]{12}\.css$/.test(h));
+        const printIdx = hrefs.findIndex((h) => /\/styles-print\.[0-9a-f]{12}\.css$/.test(h));
+        const printMedia = printIdx >= 0 ? stylesheets[printIdx].getAttribute('media') : null;
+        const preloadDeferred = document.querySelector('link[rel="preload"][as="style"]')?.getAttribute('href') || '';
+        const hasInlineOnload = stylesheets.some((el) => el.hasAttribute('onload'));
+        return {
+          critIdx,
+          defIdx,
+          printIdx,
+          printMedia,
+          preloadDeferred,
+          hasInlineOnload,
+          deferredLoaded: defIdx >= 0 ? Boolean(stylesheets[defIdx].sheet) : false,
+        };
+      });
+      expect(cssSplitState.critIdx).toBeGreaterThanOrEqual(0);
+      expect(cssSplitState.defIdx).toBeGreaterThan(cssSplitState.critIdx);
+      expect(cssSplitState.printIdx).toBeGreaterThan(cssSplitState.defIdx);
+      expect(cssSplitState.printMedia).toBe('print');
+      expect(cssSplitState.preloadDeferred).toMatch(/\/styles-deferred\.[0-9a-f]{12}\.css$/);
+      expect(cssSplitState.hasInlineOnload).toBe(false);
+      expect(cssSplitState.deferredLoaded).toBe(true);
+
       await page.getByRole('tab', { name: '編集' }).click();
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
       await expect(page.locator('#tt-cm-editor')).toHaveAttribute('data-view-mode', 'edit');
@@ -901,6 +935,47 @@ test.describe('MT-118 / MT-119 / MT-120: M87 Single-Paint Boot Unification (No I
       expect(pwaPreviewObs.earlyHandoffRemovals).toBe(0);
       expect(pwaPreviewObs.handoffMounts).toBeGreaterThan(0);
       expect(pwaPreviewObs.resumeModes.length).toBeGreaterThan(0);
+
+      // M88 Phase 3 (mobile < 900px deferred CSS path): verify deferred stylesheet activates post-paint
+      // in canonical order before print stylesheet and styles deferred modals without FOUC.
+      await expect
+        .poll(() => page.evaluate(() => document.documentElement.getAttribute('data-tt-deferred-css')), {
+          timeout: 5_000,
+        })
+        .toBe('loaded');
+      const mobileCssSplit = await page.evaluate(() => {
+        const stylesheets = Array.from(document.querySelectorAll('link[rel="stylesheet"]'));
+        const hrefs = stylesheets.map((el) => el.getAttribute('href') || '');
+        const critIdx = hrefs.findIndex((h) => /\/styles\.[0-9a-f]{12}\.css$/.test(h));
+        const defIdx = hrefs.findIndex((h) => /\/styles-deferred\.[0-9a-f]{12}\.css$/.test(h));
+        const printIdx = hrefs.findIndex((h) => /\/styles-print\.[0-9a-f]{12}\.css$/.test(h));
+        return {
+          critIdx,
+          defIdx,
+          printIdx,
+          deferredLoaded: defIdx >= 0 ? Boolean(stylesheets[defIdx].sheet) : false,
+        };
+      });
+      expect(mobileCssSplit.critIdx).toBeGreaterThanOrEqual(0);
+      expect(mobileCssSplit.defIdx).toBeGreaterThan(mobileCssSplit.critIdx);
+      expect(mobileCssSplit.printIdx).toBeGreaterThan(mobileCssSplit.defIdx);
+      expect(mobileCssSplit.deferredLoaded).toBe(true);
+
+      // Open Settings modal on mobile to verify deferred modals.css computed styles are applied cleanly
+      await page.locator('.tt-header button[aria-label*="設定"], .tt-header button[title*="設定"]').first().click();
+      await expect(page.locator('.tt-modal-backdrop')).toBeVisible({ timeout: 5_000 });
+      const modalStyles = await page.evaluate(() => {
+        const backdrop = document.querySelector('.tt-modal-backdrop');
+        const card = document.querySelector('.tt-modal-card');
+        return {
+          backdropPosition: backdrop ? getComputedStyle(backdrop).position : null,
+          cardRadius: card ? getComputedStyle(card).borderRadius : null,
+        };
+      });
+      expect(modalStyles.backdropPosition).toBe('fixed');
+      expect(modalStyles.cardRadius).not.toBe('0px');
+      await page.keyboard.press('Escape');
+      await expect(page.locator('.tt-modal-backdrop')).toHaveCount(0, { timeout: 5_000 });
 
       // Restore Edit mode before App Shortcut checks
       await page.getByRole('tab', { name: '編集' }).click();

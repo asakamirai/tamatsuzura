@@ -5151,29 +5151,57 @@ describe("M78 Phase 1 (RF-WEB-01 / RF-WEB-02): effective density, CSS @layer, br
     }
   });
 
-  it("enforces @layer order, zero legacy data-layout-density, 3 breakpoints, z-index tokens, unlayered .cm-*, and print.css invariants", () => {
+  it("enforces @layer order across split CSS entrypoints, zero legacy data-layout-density, 3 breakpoints, z-index tokens, unlayered .cm-*, and print.css invariants", () => {
     const webDir = path.dirname(fileURLToPath(import.meta.url));
-    const entryCss = fs.readFileSync(path.join(webDir, "styles.css"), "utf8");
-    assert.ok(entryCss.includes("@layer tokens, base, components, layout, density, utilities, print;"));
+    const canonicalLayerOrder = "@layer tokens, base, components, layout, density, utilities, print;";
+    const criticalEntryCss = fs.readFileSync(path.join(webDir, "styles.css"), "utf8");
+    const deferredEntryCss = fs.readFileSync(path.join(webDir, "styles-deferred.css"), "utf8");
+    const printEntryCss = fs.readFileSync(path.join(webDir, "styles-print.css"), "utf8");
+    for (const [entryName, entryText] of [
+      ["styles.css", criticalEntryCss],
+      ["styles-deferred.css", deferredEntryCss],
+      ["styles-print.css", printEntryCss],
+    ]) {
+      assert.ok(entryText.includes(canonicalLayerOrder), `${entryName} must declare canonical @layer order`);
+    }
 
     const stylesDir = path.join(webDir, "styles");
-    const allModules = [
+    const criticalModules = [
       "tokens.css",
       "base.css",
       "layout.css",
       "components/buttons.css",
       "components/header.css",
-      "components/sidebar.css",
       "components/editor.css",
       "components/preview.css",
+    ];
+    const deferredModules = [
+      "components/sidebar.css",
       "components/inspector.css",
       "components/diff.css",
       "components/modals.css",
       "components/public-share.css",
-      "print.css",
     ];
+    const printModules = ["print.css"];
+    const allModules = [...criticalModules, ...deferredModules, ...printModules];
+
+    for (const rel of criticalModules) {
+      assert.ok(criticalEntryCss.includes(`@import "./styles/${rel}";`), `styles.css must import ${rel}`);
+      assert.equal(deferredEntryCss.includes(`@import "./styles/${rel}";`), false, `styles-deferred.css must not duplicate ${rel}`);
+      assert.equal(printEntryCss.includes(`@import "./styles/${rel}";`), false, `styles-print.css must not duplicate ${rel}`);
+    }
+    for (const rel of deferredModules) {
+      assert.ok(deferredEntryCss.includes(`@import "./styles/${rel}";`), `styles-deferred.css must import ${rel}`);
+      assert.equal(criticalEntryCss.includes(`@import "./styles/${rel}";`), false, `styles.css must not import deferred ${rel}`);
+      assert.equal(printEntryCss.includes(`@import "./styles/${rel}";`), false, `styles-print.css must not duplicate ${rel}`);
+    }
+    for (const rel of printModules) {
+      assert.ok(printEntryCss.includes(`@import "./styles/${rel}";`), `styles-print.css must import ${rel}`);
+      assert.equal(criticalEntryCss.includes(`@import "./styles/${rel}";`), false, `styles.css must not import ${rel}`);
+      assert.equal(deferredEntryCss.includes(`@import "./styles/${rel}";`), false, `styles-deferred.css must not import ${rel}`);
+    }
+
     for (const rel of allModules) {
-      assert.ok(entryCss.includes(`@import "./styles/${rel}";`), `styles.css must import ${rel}`);
       const css = fs.readFileSync(path.join(stylesDir, rel), "utf8");
       assert.equal(css.includes("data-layout-density"), false, `${rel} must use data-effective-density`);
       assert.equal(css.includes(".tt-macro-step-more"), false, `${rel} must not contain dead .tt-macro-step-more`);

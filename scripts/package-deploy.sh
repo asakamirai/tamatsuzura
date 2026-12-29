@@ -57,7 +57,9 @@ hex12='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][
 wasm_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/tamatsuzura-client.${hex12}.wasm" "hashed Wasm binary")"
 index_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/index.${hex12}.js" "hashed index.js")"
 styles_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/styles.${hex12}.css" "hashed styles.css")"
-for compressed_asset in "${wasm_asset}" "${index_asset}" "${styles_asset}"; do
+styles_deferred_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/styles-deferred.${hex12}.css" "hashed styles-deferred.css")"
+styles_print_asset="$(LC_ALL=C verify_unique_asset "${WEB_DIR}/styles-print.${hex12}.css" "hashed styles-print.css")"
+for compressed_asset in "${wasm_asset}" "${index_asset}" "${styles_asset}" "${styles_deferred_asset}" "${styles_print_asset}"; do
   if [ ! -s "${compressed_asset}.br" ] || [ ! -s "${compressed_asset}.gz" ]; then
     echo "Error: Missing non-empty pre-compressed sidecars (.br/.gz) for ${compressed_asset}. Run scripts/build-client.sh first." >&2
     exit 1

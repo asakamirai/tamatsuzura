@@ -1,0 +1,12 @@
+/* TamaTsuzura Web Client Deferred Stylesheet Entrypoint (non-render-blocking)
+ * Loaded via <link rel="preload" as="style"> + CSP-compliant JS activation (no inline onload).
+ * Re-declares the exact canonical @layer precedence order so cascade precedence remains
+ * identical to a single stylesheet regardless of load timing.
+ */
+@layer tokens, base, components, layout, density, utilities, print;
+
+@import "./styles/components/sidebar.css";
+@import "./styles/components/inspector.css";
+@import "./styles/components/diff.css";
+@import "./styles/components/modals.css";
+@import "./styles/components/public-share.css";

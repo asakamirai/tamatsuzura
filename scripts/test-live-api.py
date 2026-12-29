@@ -402,6 +402,32 @@ def run_suite(ctx: SuiteContext) -> int:
             re.fullmatch(rf"{re.escape(expected_base_path)}/styles\.[0-9a-f]{{12}}\.css", css_href) is not None,
             f"expected 12-hex content-hashed styles.css href under {expected_base_path!r}, got {css_href!r}",
         )
+        css_print_match = re.search(
+            r'<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"[^>]+media="print"',
+            root_html,
+        )
+        expect(css_print_match is not None, "index.html missing media=print stylesheet link")
+        expect(
+            re.fullmatch(
+                rf"{re.escape(expected_base_path)}/styles-print\.[0-9a-f]{{12}}\.css",
+                css_print_match.group(1),
+            )
+            is not None,
+            f"expected 12-hex content-hashed styles-print.css href under {expected_base_path!r}, got {css_print_match.group(1)!r}",
+        )
+        css_deferred_match = re.search(
+            r'<link[^>]+rel="preload"[^>]+href="([^"]+)"[^>]+as="style"',
+            root_html,
+        )
+        expect(css_deferred_match is not None, "index.html missing deferred stylesheet preload link")
+        expect(
+            re.fullmatch(
+                rf"{re.escape(expected_base_path)}/styles-deferred\.[0-9a-f]{{12}}\.css",
+                css_deferred_match.group(1),
+            )
+            is not None,
+            f"expected 12-hex content-hashed styles-deferred.css preload href under {expected_base_path!r}, got {css_deferred_match.group(1)!r}",
+        )
         root_script_match = re.search(r'<script[^>]+type="module"[^>]+src="([^"]+)"', root_html)
         expect(root_script_match is not None, "index.html missing module script tag")
         root_script_src = root_script_match.group(1)

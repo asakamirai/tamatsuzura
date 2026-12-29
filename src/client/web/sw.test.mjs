@@ -1080,6 +1080,8 @@ describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .h
         const html = fs
           .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
           .replace('href="/styles.css"', `href="/styles.${cssHash}.css"`)
+          .replace('href="/styles-print.css"', `href="/styles-print.${cssHash}.css"`)
+          .replace('href="/styles-deferred.css"', `href="/styles-deferred.${cssHash}.css"`)
           .replace('src="/index.js"', `src="/index.${jsHash}.js"`);
         fs.writeFileSync(path.join(webDir, "index.html"), html, "utf8");
         fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(webDir, "sw.js"));
@@ -1087,6 +1089,12 @@ describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .h
           `styles.${cssHash}.css`,
           `styles.${cssHash}.css.br`,
           `styles.${cssHash}.css.gz`,
+          `styles-deferred.${cssHash}.css`,
+          `styles-deferred.${cssHash}.css.br`,
+          `styles-deferred.${cssHash}.css.gz`,
+          `styles-print.${cssHash}.css`,
+          `styles-print.${cssHash}.css.br`,
+          `styles-print.${cssHash}.css.gz`,
           `index.${jsHash}.js`,
           `index.${jsHash}.js.br`,
           `index.${jsHash}.js.gz`,
@@ -1132,6 +1140,10 @@ describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .h
       assert.equal(rel1.status, 0, rel1.stderr);
       const html1 = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");
       assert.ok(html1.includes('href="/editor/styles.aaaaaaaaaaaa.css"'));
+      assert.ok(html1.includes('href="/editor/styles-print.aaaaaaaaaaaa.css" media="print"'));
+      assert.ok(
+        html1.includes('rel="preload" href="/editor/styles-deferred.aaaaaaaaaaaa.css" as="style" fetchpriority="low"')
+      );
       assert.ok(html1.includes('src="/editor/index.bbbbbbbbbbbb.js"'));
       assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.br")));
       assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.gz")));
@@ -1165,13 +1177,21 @@ describe("M55 Phase 2: SW per-file hash diff precaching and hashed setup.sh / .h
       assert.equal(rel2.status, 0, rel2.stderr);
       assert.equal(fs.existsSync(path.join(publicDir, "styles.aaaaaaaaaaaa.css")), false);
       assert.equal(fs.existsSync(path.join(publicDir, "styles.aaaaaaaaaaaa.css.br")), false);
+      assert.equal(fs.existsSync(path.join(publicDir, "styles-deferred.aaaaaaaaaaaa.css")), false);
+      assert.equal(fs.existsSync(path.join(publicDir, "styles-print.aaaaaaaaaaaa.css.br")), false);
       assert.equal(fs.existsSync(path.join(publicDir, "tamatsuzura-client.cccccccccccc.wasm.gz")), false);
       assert.ok(fs.existsSync(path.join(publicDir, "styles.111111111111.css.br")));
+      assert.ok(fs.existsSync(path.join(publicDir, "styles-deferred.111111111111.css.br")));
+      assert.ok(fs.existsSync(path.join(publicDir, "styles-print.111111111111.css.br")));
       assert.ok(fs.existsSync(path.join(publicDir, "tamatsuzura-client.333333333333.wasm.br")));
       assert.ok(fs.existsSync(path.join(publicDir, ".htaccess")));
       assert.ok(fs.existsSync(path.join(publicDir, "api.cgi")));
       const html2 = fs.readFileSync(path.join(publicDir, "index.html"), "utf8");
       assert.ok(html2.includes('href="/editor/styles.111111111111.css"'));
+      assert.ok(html2.includes('href="/editor/styles-print.111111111111.css" media="print"'));
+      assert.ok(
+        html2.includes('rel="preload" href="/editor/styles-deferred.111111111111.css" as="style" fetchpriority="low"')
+      );
       assert.ok(html2.includes('src="/editor/index.222222222222.js"'));
     } finally {
       fs.rmSync(tmpBase, { recursive: true, force: true });
@@ -1375,7 +1395,15 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
         .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
         .replace(
           '<link rel="stylesheet" href="/styles.css">',
-          `<link rel="stylesheet" href="/styles.999999999999.css">\n${preloadBlock}`
+          '<link rel="stylesheet" href="/styles.999999999999.css">'
+        )
+        .replace(
+          '<link rel="stylesheet" href="/styles-print.css" media="print">',
+          '<link rel="stylesheet" href="/styles-print.777777777777.css" media="print">'
+        )
+        .replace(
+          '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
+          `${preloadBlock}\n  <link rel="preload" href="/styles-deferred.888888888888.css" as="style" fetchpriority="low">`
         )
         .replace('src="/index.js"', 'src="/index.bbbbbbbbbbbb.js"');
       fs.writeFileSync(path.join(bundleDir, "dist/web/index.html"), htmlWithPreloads, "utf8");
@@ -1411,6 +1439,15 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
       assert.equal(sub.res.status, 0, sub.res.stderr);
       const subHtml = fs.readFileSync(path.join(sub.publicDir, "index.html"), "utf8");
       assert.ok(
+        subHtml.includes('<link rel="stylesheet" href="/editor/styles.999999999999.css">')
+      );
+      assert.ok(
+        subHtml.includes('<link rel="stylesheet" href="/editor/styles-print.777777777777.css" media="print">')
+      );
+      assert.ok(
+        subHtml.includes('<link rel="preload" href="/editor/styles-deferred.888888888888.css" as="style" fetchpriority="low">')
+      );
+      assert.ok(
         subHtml.includes(
           '<link rel="preload" href="/editor/tamatsuzura-client.aaaaaaaaaaaa.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">'
         )
@@ -1440,6 +1477,12 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
       assert.equal(root.res.status, 0, root.res.stderr);
       const rootHtml = fs.readFileSync(path.join(root.publicDir, "index.html"), "utf8");
       assert.ok(
+        rootHtml.includes('<link rel="stylesheet" href="/styles-print.777777777777.css" media="print">')
+      );
+      assert.ok(
+        rootHtml.includes('<link rel="preload" href="/styles-deferred.888888888888.css" as="style" fetchpriority="low">')
+      );
+      assert.ok(
         rootHtml.includes(
           '<link rel="preload" href="/tamatsuzura-client.aaaaaaaaaaaa.wasm" as="fetch" type="application/wasm" crossorigin="anonymous">'
         )
@@ -1451,7 +1494,15 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
         .readFileSync(path.join(WEB_DIR, "index.html"), "utf8")
         .replace(
           '<link rel="stylesheet" href="/styles.css">',
-          '<link rel="stylesheet" href="/styles.999999999999.css">\n  <link href="/editor-bridge.222222222222.js" rel="modulepreload">'
+          '<link rel="stylesheet" href="/styles.999999999999.css">'
+        )
+        .replace(
+          '<link rel="stylesheet" href="/styles-print.css" media="print">',
+          '<link rel="stylesheet" href="/styles-print.777777777777.css" media="print">'
+        )
+        .replace(
+          '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
+          '<link rel="preload" href="/styles-deferred.888888888888.css" as="style" fetchpriority="low">\n  <link href="/editor-bridge.222222222222.js" rel="modulepreload">'
         )
         .replace('src="/index.js"', 'src="/index.bbbbbbbbbbbb.js"');
       fs.writeFileSync(path.join(bundleDir, "dist/web/index.html"), brokenHtml, "utf8");
@@ -1648,6 +1699,8 @@ describe("M83 Phase 3 (P-BOOT-04): Service Worker Static Routing API, shell cach
       "./manifest.webmanifest",
       "./icons/icon-192.png",
       "./styles.a1b2c3d4e5f6.css",
+      "./styles-deferred.b2c3d4e5f6a1.css",
+      "./styles-print.c3d4e5f6a1b2.css",
       "./index.0123456789ab.js",
       "./editor-bridge.fedcba987654.js",
       "./macro-runner.112233445566.js",
@@ -1670,8 +1723,8 @@ describe("M83 Phase 3 (P-BOOT-04): Service Worker Static Routing API, shell cach
 
     assert.equal(addedRuleBatches.length, 1);
     const rules = addedRuleBatches[0];
-    // 2 API network bypass rules + 5 unique hashed assets = 7 rules total
-    assert.equal(rules.length, 7);
+    // 2 API network bypass rules + 7 unique hashed assets = 9 rules total
+    assert.equal(rules.length, 9);
     assert.deepEqual(JSON.parse(JSON.stringify(rules[0])), {
       condition: { urlPattern: { pathname: "/editor/api{/*}?" } },
       source: "network",
@@ -1684,6 +1737,8 @@ describe("M83 Phase 3 (P-BOOT-04): Service Worker Static Routing API, shell cach
     const cacheRules = rules.slice(2);
     const expectedPathnames = [
       "/editor/styles.a1b2c3d4e5f6.css",
+      "/editor/styles-deferred.b2c3d4e5f6a1.css",
+      "/editor/styles-print.c3d4e5f6a1b2.css",
       "/editor/index.0123456789ab.js",
       "/editor/editor-bridge.fedcba987654.js",
       "/editor/macro-runner.112233445566.js",

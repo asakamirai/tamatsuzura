@@ -202,32 +202,51 @@ def strip_css_comments_and_strings(css: str, rel_path: str, errors: List[str]) -
 
 def check_css(errors: List[str]) -> None:
     web_dir = ROOT_DIR / "src" / "client" / "web"
-    entry_css = web_dir / "styles.css"
+    entry_names = ["styles.css", "styles-deferred.css", "styles-print.css"]
+    entry_css_files = [web_dir / name for name in entry_names]
     styles_dir = web_dir / "styles"
-    if not entry_css.is_file() or not styles_dir.is_dir():
-        errors.append("Expected src/client/web/styles.css and src/client/web/styles/")
+    if not styles_dir.is_dir() or any(not p.is_file() for p in entry_css_files):
+        errors.append("Expected src/client/web/{styles,styles-deferred,styles-print}.css and src/client/web/styles/")
         return
 
-    entry_text = entry_css.read_text(encoding="utf-8")
-    entry_no_comments = re.sub(r"/\*.*?\*/", " ", entry_text, flags=re.DOTALL)
-    imported_rel = re.findall(
-        r'@import\s+["\']([^"\']+)["\'](?:\s+layer(?:\([^)]*\))?)?\s*;',
-        entry_no_comments,
-    )
+    canonical_layer_order = "@layer tokens, base, components, layout, density, utilities, print;"
     imported_files: Set[Path] = set()
-    for rel in imported_rel:
-        target = (web_dir / rel).resolve()
-        if not target.is_file():
-            errors.append(f"styles.css @import target does not exist: {rel}")
-        else:
-            imported_files.add(target)
+    imported_by: dict[Path, str] = {}
+    for entry_css in entry_css_files:
+        entry_text = entry_css.read_text(encoding="utf-8")
+        entry_no_comments = re.sub(r"/\*.*?\*/", " ", entry_text, flags=re.DOTALL)
+        layer_pos = entry_no_comments.find(canonical_layer_order)
+        if layer_pos < 0:
+            errors.append(f"{entry_css.name} must declare canonical layer order: {canonical_layer_order}")
+        first_import = re.search(r"@import\b", entry_no_comments)
+        if layer_pos >= 0 and first_import and layer_pos > first_import.start():
+            errors.append(
+                f"{entry_css.name} must declare canonical @layer order before the first @import"
+            )
+        imported_rel = re.findall(
+            r'@import\s+["\']([^"\']+)["\'](?:\s+layer(?:\([^)]*\))?)?\s*;',
+            entry_no_comments,
+        )
+        for rel in imported_rel:
+            target = (web_dir / rel).resolve()
+            if not target.is_file():
+                errors.append(f"{entry_css.name} @import target does not exist: {rel}")
+            elif target in imported_by:
+                errors.append(
+                    f"Duplicate CSS module import {rel} in {entry_css.name} (already imported by {imported_by[target]})"
+                )
+            else:
+                imported_files.add(target)
+                imported_by[target] = entry_css.name
 
     style_modules = sorted(p.resolve() for p in styles_dir.rglob("*.css"))
     for mod in style_modules:
         if mod not in imported_files:
-            errors.append(f"Orphaned CSS module not imported by styles.css: {mod.relative_to(ROOT_DIR)}")
+            errors.append(
+                f"Orphaned CSS module not imported by styles*.css: {mod.relative_to(ROOT_DIR)}"
+            )
 
-    all_css_files = [entry_css.resolve(), *style_modules]
+    all_css_files = [*(p.resolve() for p in entry_css_files), *style_modules]
     defined_vars: Set[str] = set()
     referenced_vars: List[Tuple[str, str]] = []
 

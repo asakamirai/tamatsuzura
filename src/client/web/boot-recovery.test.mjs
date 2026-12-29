@@ -13,6 +13,7 @@ import {
   resolveEffectiveLocale,
 } from "./messages.js";
 import { hasPwaAppShortcutQuery } from "./bridge/pwa-restore.js";
+import { sessionUiStorageKey } from "./bridge/session-ui-state.js";
 
 const WEB_DIR = path.dirname(fileURLToPath(import.meta.url));
 const INDEX_HTML_SOURCE = fs.readFileSync(path.join(WEB_DIR, "index.html"), "utf8");
@@ -83,6 +84,25 @@ function createFakeElement(tag, ownerDoc) {
       }
       return child;
     },
+    insertBefore(child, refNode) {
+      child.parentNode = this;
+      const idx = refNode ? this.children.indexOf(refNode) : -1;
+      if (idx >= 0) {
+        this.children.splice(idx, 0, child);
+      } else {
+        this.children.push(child);
+      }
+      if (child.id) {
+        ownerDoc._registerById(child);
+      }
+      return child;
+    },
+    dispatchEvent(type, payload = {}) {
+      const list = (listeners.get(type) || []).slice();
+      for (const fn of list) {
+        fn({ target: this, currentTarget: this, type, ...payload });
+      }
+    },
     remove() {
       if (this.parentNode) {
         const idx = this.parentNode.children.indexOf(this);
@@ -127,7 +147,7 @@ function createFakeElement(tag, ownerDoc) {
   return el;
 }
 
-function createFakeDocument({ withBootStatus = true } = {}) {
+function createFakeDocument({ withBootStatus = true, withHead = false } = {}) {
   const doc = {
     _byId: new Map(),
     _registerById(node) {
@@ -140,6 +160,33 @@ function createFakeDocument({ withBootStatus = true } = {}) {
     },
     createElement(tag) {
       return createFakeElement(tag, doc);
+    },
+    querySelector(sel) {
+      const root = this.head || this.documentElement;
+      if (!root) {
+        return null;
+      }
+      if (sel === 'link[rel="stylesheet"][media="print"]') {
+        return (
+          root.findAll(
+            (n) =>
+              n.tagName === "LINK" &&
+              n.getAttribute("rel") === "stylesheet" &&
+              n.getAttribute("media") === "print"
+          )[0] || null
+        );
+      }
+      if (sel === 'link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]') {
+        return (
+          root.findAll(
+            (n) =>
+              n.tagName === "LINK" &&
+              n.getAttribute("rel") === "stylesheet" &&
+              n.getAttribute("data-tt-deferred-stylesheet") === "true"
+          )[0] || null
+        );
+      }
+      return null;
     },
     getElementById(id) {
       const hit = this._byId.get(id);
@@ -165,6 +212,10 @@ function createFakeDocument({ withBootStatus = true } = {}) {
     },
   };
   doc.documentElement = createFakeElement("html", doc);
+  if (withHead) {
+    doc.head = createFakeElement("head", doc);
+    doc.documentElement.appendChild(doc.head);
+  }
   doc.body = createFakeElement("body", doc);
   doc.documentElement.appendChild(doc.body);
 
@@ -238,6 +289,7 @@ function loadIndexBootHelpers({
     startBootPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     startBootIdbPrefetch: () => ({ started: false, skipReason: "test-stub" }),
     hasPwaAppShortcutQuery,
+    sessionUiStorageKey,
     isPwaStandaloneMode: isPwaStandaloneModeStub || (() => false),
     readPwaLastOpenedDocRecordForIdbPrefetch: readPwaLastDocStub || (() => null),
     ...(MutationObserverImpl ? { MutationObserver: MutationObserverImpl } : {}),
@@ -311,7 +363,7 @@ function loadIndexBootHelpers({
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(
-    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, detectResumeBootContext, isBootHandoffTerminalBodyReady, preserveBootScreenForHandoff, dismissBootHandoff, boot };`,
+    `${stripped}\nthis.__exports = { resolveBootTimeoutMs, formatBootBytes, computeBootProgress, updateBootProgressUi, isFatalWasmCrashError, renderRecoveryUi, resetRecoveryUiStateForTest, installFatalCrashHandlers, instantiateWasm, detectResumeBootContext, isBootHandoffTerminalBodyReady, preserveBootScreenForHandoff, dismissBootHandoff, shouldLoadDeferredStylesEagerly, ensureDeferredStylesheetLoaded, scheduleDeferredStylesActivation, resetDeferredStylesStateForTest, boot };`,
     sandbox
   );
   return {
@@ -1218,5 +1270,417 @@ describe("M55 Phase 3: Wasm boot progress, streaming without response.clone(), t
       /hs_start boom/
     );
     assert.equal(docThrow.getElementById("tt-boot-handoff"), null);
+  });
+});
+
+describe("M88 Phase 3: Critical CSS splitting and strict-CSP deferred stylesheet activation", () => {
+  it("index.html keeps styles.css render-blocking, styles-print.css media=print, styles-deferred.css low-priority preloaded, and zero inline event handlers (script-src-attr none)", () => {
+    assert.match(INDEX_HTML_SOURCE, /<link rel="stylesheet" href="\/styles\.css">/);
+    assert.match(INDEX_HTML_SOURCE, /<link rel="stylesheet" href="\/styles-print\.css" media="print">/);
+    assert.match(INDEX_HTML_SOURCE, /<link rel="preload" href="\/styles-deferred\.css" as="style" fetchpriority="low">/);
+    assert.doesNotMatch(INDEX_HTML_SOURCE, /\son[a-z]+\s*=/i, "Strict CSP script-src-attr 'none' forbids inline handlers");
+  });
+
+  it("shouldLoadDeferredStylesEagerly defers only on narrow mobile document/PWA boots without restored inspectorTab (root and /editor/ subdirectory)", () => {
+    const ctx = loadIndexBootHelpers({
+      doc: createFakeDocument({ withBootStatus: false }),
+      isPwaStandaloneModeStub: (win) => Boolean(win && win._standalone),
+      readPwaLastDocStub: (_base, { storage }) => (storage && storage._docId ? { docId: storage._docId } : null),
+    });
+
+    const mkSessionStorage = (base, docsMap) => ({
+      getItem(key) {
+        return key === sessionUiStorageKey(base) ? JSON.stringify({ docs: docsMap }) : null;
+      },
+    });
+
+    // Mobile document deep-link with closed inspector -> deferred (false)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, location: { pathname: "/documents/doc-123", search: "" } },
+        derivedAppBase: "/",
+        sessionStorageObj: mkSessionStorage("/", { "doc-123": { inspectorTab: null } }),
+      }),
+      false
+    );
+
+    // Subdirectory /editor/ mobile document deep-link -> deferred (false)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, location: { pathname: "/editor/documents/doc-123", search: "" } },
+        derivedAppBase: "/editor/",
+        sessionStorageObj: mkSessionStorage("/editor/", { "doc-123": { inspectorTab: null } }),
+      }),
+      false
+    );
+
+    // Subdirectory /editor/ mobile shared route -> eager (true)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: {
+          innerWidth: 390,
+          location: { pathname: "/editor/shared/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-ab", search: "" },
+        },
+        derivedAppBase: "/editor/",
+      }),
+      true
+    );
+
+    // Subdirectory /editor/ normal root '/' -> eager (true)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, _standalone: false, location: { pathname: "/editor/", search: "" } },
+        derivedAppBase: "/editor/",
+      }),
+      true
+    );
+
+    // Mobile PWA standalone '/' resume with saved last doc and closed inspector -> deferred (false)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, _standalone: true, location: { pathname: "/", search: "" } },
+        derivedAppBase: "/",
+        storage: { _docId: "doc-456" },
+        sessionStorageObj: mkSessionStorage("/", {}),
+      }),
+      false
+    );
+
+    // Mobile document deep-link WITH restored inspectorTab -> eager (true, zero FOUC)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, location: { pathname: "/documents/doc-123", search: "" } },
+        derivedAppBase: "/",
+        sessionStorageObj: mkSessionStorage("/", { "doc-123": { inspectorTab: "outline" } }),
+      }),
+      true
+    );
+
+    // Desktop 2-pane (>= 900px) -> eager (true, sidebar visible on first paint)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 1280, location: { pathname: "/documents/doc-123", search: "" } },
+        derivedAppBase: "/",
+      }),
+      true
+    );
+
+    // Public shared route /shared/<token> -> eager (true, public-share.css required)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, location: { pathname: "/shared/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-ab", search: "" } },
+        derivedAppBase: "/",
+      }),
+      true
+    );
+
+    // Normal mobile root '/' (non-PWA) -> eager (true, list screen)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, _standalone: false, location: { pathname: "/", search: "" } },
+        derivedAppBase: "/",
+      }),
+      true
+    );
+
+    // PWA App Shortcut (?action=list) -> eager (true)
+    assert.equal(
+      ctx.shouldLoadDeferredStylesEagerly({
+        win: { innerWidth: 390, _standalone: true, location: { pathname: "/", search: "?action=list" } },
+        derivedAppBase: "/",
+        storage: { _docId: "doc-456" },
+      }),
+      true
+    );
+  });
+
+  it("ensureDeferredStylesheetLoaded inserts directly before print stylesheet, respects strict CSP, retries after error, and never blocks on timeout", async () => {
+    const doc = createFakeDocument({ withBootStatus: false, withHead: true });
+    const critLink = doc.createElement("link");
+    critLink.setAttribute("rel", "stylesheet");
+    critLink.setAttribute("href", "/editor/styles.aaaaaaaaaaaa.css");
+    const printLink = doc.createElement("link");
+    printLink.setAttribute("rel", "stylesheet");
+    printLink.setAttribute("href", "/editor/styles-print.bbbbbbbbbbbb.css");
+    printLink.setAttribute("media", "print");
+    doc.head.appendChild(critLink);
+    doc.head.appendChild(printLink);
+
+    const ctx = loadIndexBootHelpers({ doc });
+    const p1 = ctx.ensureDeferredStylesheetLoaded({
+      doc,
+      baseDirUrl: new URL("https://example.com/editor/"),
+      timeoutMs: 500,
+    });
+    const p2 = ctx.ensureDeferredStylesheetLoaded({
+      doc,
+      baseDirUrl: new URL("https://example.com/editor/"),
+      timeoutMs: 500,
+    });
+    assert.equal(p1, p2, "ensureDeferredStylesheetLoaded must be idempotent");
+    assert.equal(doc.head.children.length, 3);
+    const deferredLink = doc.head.children[1];
+    assert.equal(deferredLink.getAttribute("rel"), "stylesheet");
+    assert.equal(deferredLink.getAttribute("href"), "https://example.com/editor/styles-deferred.css");
+    assert.equal(deferredLink.getAttribute("data-tt-deferred-stylesheet"), "true");
+    assert.equal(deferredLink.getAttribute("onload"), null, "Must not use inline onload attribute under strict CSP");
+    assert.equal(doc.head.children[2], printLink, "Deferred stylesheet must precede print stylesheet");
+    assert.equal(doc.documentElement.getAttribute("data-tt-deferred-css"), "loading");
+
+    deferredLink.dispatchEvent("load");
+    assert.equal(await p1, true);
+    assert.equal(doc.documentElement.getAttribute("data-tt-deferred-css"), "loaded");
+
+    // Error event marks status="error", removes failed link, and allows a clean retry
+    ctx.resetDeferredStylesStateForTest();
+    const docErr = createFakeDocument({ withBootStatus: false, withHead: true });
+    const pErr = ctx.ensureDeferredStylesheetLoaded({
+      doc: docErr,
+      baseDirUrl: new URL("https://example.com/"),
+      timeoutMs: 500,
+    });
+    assert.equal(docErr.head.children.length, 1);
+    docErr.head.children[0].dispatchEvent("error");
+    assert.equal(await pErr, false);
+    assert.equal(docErr.documentElement.getAttribute("data-tt-deferred-css"), "error");
+    assert.equal(docErr.head.children.length, 0, "Failed deferred <link> must be removed to allow retry");
+
+    const pRetry = ctx.ensureDeferredStylesheetLoaded({
+      doc: docErr,
+      baseDirUrl: new URL("https://example.com/"),
+      timeoutMs: 500,
+    });
+    assert.equal(docErr.head.children.length, 1);
+    docErr.head.children[0].dispatchEvent("load");
+    assert.equal(await pRetry, true);
+    assert.equal(docErr.documentElement.getAttribute("data-tt-deferred-css"), "loaded");
+
+    // Non-blocking timeout fallback when load never fires
+    ctx.resetDeferredStylesStateForTest();
+    const docTimeout = createFakeDocument({ withBootStatus: false, withHead: true });
+    const okTimeout = await ctx.ensureDeferredStylesheetLoaded({
+      doc: docTimeout,
+      baseDirUrl: new URL("https://example.com/"),
+      timeoutMs: 15,
+    });
+    assert.equal(okTimeout, false);
+    assert.equal(docTimeout.head.children.length, 1);
+  });
+
+  it("scheduleDeferredStylesActivation handles pointerdown/keydown early trigger with full cleanup and fallback timer when rAF never fires", async () => {
+    const doc1 = createFakeDocument({ withBootStatus: false, withHead: true });
+    const cancelledRafs = [];
+    const removedListeners = [];
+    const addedListeners = new Map();
+    const fakeWin1 = {
+      requestAnimationFrame() {
+        return 42;
+      },
+      cancelAnimationFrame(id) {
+        cancelledRafs.push(id);
+      },
+      addEventListener(type, fn) {
+        addedListeners.set(type, fn);
+      },
+      removeEventListener(type, fn) {
+        removedListeners.push(type);
+        if (addedListeners.get(type) === fn) {
+          addedListeners.delete(type);
+        }
+      },
+    };
+    const ctx1 = loadIndexBootHelpers({ doc: doc1, win: fakeWin1 });
+    ctx1.scheduleDeferredStylesActivation({
+      doc: doc1,
+      win: fakeWin1,
+      baseDirUrl: new URL("https://example.com/"),
+    });
+    assert.equal(doc1.head.children.length, 0);
+    assert.ok(addedListeners.has("pointerdown"));
+    assert.ok(addedListeners.has("keydown"));
+    // Early user pointerdown activates immediately and cleans up rAF + listeners
+    addedListeners.get("pointerdown")();
+    assert.equal(doc1.head.children.length, 1);
+    assert.deepEqual(cancelledRafs, [42]);
+    assert.ok(removedListeners.includes("pointerdown"));
+    assert.ok(removedListeners.includes("keydown"));
+
+    // Fallback timer fires when rAF is throttled (e.g. background tab)
+    const doc2 = createFakeDocument({ withBootStatus: false, withHead: true });
+    const fakeWin2 = {
+      requestAnimationFrame() {
+        return 7;
+      },
+      cancelAnimationFrame() {},
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const ctx2 = loadIndexBootHelpers({ doc: doc2, win: fakeWin2 });
+    ctx2.scheduleDeferredStylesActivation({
+      doc: doc2,
+      win: fakeWin2,
+      baseDirUrl: new URL("https://example.com/"),
+    });
+    assert.equal(doc2.head.children.length, 0);
+    await new Promise((r) => setTimeout(r, 340));
+    assert.equal(doc2.head.children.length, 1, "Fallback timer must activate deferred CSS when rAF does not fire");
+  });
+
+  it("boot() defers styles-deferred.css past first paint (rAF + setTimeout(0)), awaits eager CSS before hs_start on desktop, and holds handoff on mobile 404 sidebar fallback", async () => {
+    // 1. Mobile document launch: deferred past rAF -> setTimeout(0) after handoff dismissal
+    const doc = createFakeDocument({ withBootStatus: true, withHead: true });
+    const printLink = doc.createElement("link");
+    printLink.setAttribute("rel", "stylesheet");
+    printLink.setAttribute("href", "/styles-print.css");
+    printLink.setAttribute("media", "print");
+    doc.head.appendChild(printLink);
+
+    let terminalReady = false;
+    doc.body.querySelector = (sel) => (terminalReady && sel.includes(".tt-shell") ? {} : null);
+
+    let observerCb = null;
+    class FakeMutationObserver {
+      constructor(cb) {
+        observerCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+
+    const rafCallbacks = [];
+    const fakeWin = {
+      innerWidth: 390,
+      location: { pathname: "/documents/doc-789", search: "" },
+      requestAnimationFrame(cb) {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      },
+      cancelAnimationFrame() {},
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const ctx = loadIndexBootHelpers({
+      doc,
+      win: fakeWin,
+      MutationObserverImpl: FakeMutationObserver,
+    });
+
+    await ctx.boot({
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            hs_start: async () => {
+              assert.equal(
+                doc.querySelector('link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]'),
+                null
+              );
+            },
+          },
+        },
+      }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+
+    assert.equal(doc.querySelector('link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]'), null);
+    terminalReady = true;
+    observerCb([]);
+    assert.equal(doc.getElementById("tt-boot-handoff"), null, "Document boot lifts handoff synchronously");
+    assert.equal(rafCallbacks.length, 1);
+    // Firing rAF alone schedules post-paint setTimeout(0) so CSS insertion happens AFTER first paint
+    rafCallbacks[0]();
+    assert.equal(
+      doc.querySelector('link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]'),
+      null,
+      "Deferred stylesheet must not be inserted inside rAF before first paint commits"
+    );
+    await new Promise((r) => setTimeout(r, 10));
+    const inserted = doc.querySelector('link[rel="stylesheet"][data-tt-deferred-stylesheet="true"]');
+    assert.ok(inserted, "Deferred stylesheet must activate in the post-paint task");
+    assert.equal(doc.head.children[0], inserted);
+    assert.equal(doc.head.children[1], printLink);
+
+    // 2. Desktop eager path awaits deferredStylesTask BEFORE hs_start runs
+    const docDesk = createFakeDocument({ withBootStatus: true, withHead: true });
+    const events = [];
+    let resolveEagerCss = null;
+    const deskCtx = loadIndexBootHelpers({
+      doc: docDesk,
+      win: { innerWidth: 1280, location: { pathname: "/documents/doc-789", search: "" } },
+      MutationObserverImpl: FakeMutationObserver,
+    });
+    const bootDeskPromise = deskCtx.boot({
+      ensureDeferredStylesImpl: () =>
+        new Promise((resolve) => {
+          events.push("css-start");
+          resolveEagerCss = () => {
+            events.push("css-done");
+            resolve(true);
+          };
+        }),
+      instantiateWasmImpl: async () => ({
+        instance: {
+          exports: {
+            hs_start: async () => {
+              events.push("hs_start");
+            },
+          },
+        },
+      }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.deepEqual(events, ["css-start"], "hs_start must wait for eager deferred CSS before painting desktop 2-pane");
+    resolveEagerCss();
+    await bootDeskPromise;
+    assert.deepEqual(events, ["css-start", "css-done", "hs_start"]);
+
+    // 3. Mobile 404 fallback (.tt-sidebar appears): holds #tt-boot-handoff until deferred CSS finishes loading
+    const doc404 = createFakeDocument({ withBootStatus: true, withHead: true });
+    let fallbackReady = false;
+    doc404.body.querySelector = (sel) => {
+      if (!fallbackReady) {
+        return null;
+      }
+      if (sel.includes(".tt-shell") || sel.includes(".tt-sidebar")) {
+        return {};
+      }
+      return null;
+    };
+    let observer404Cb = null;
+    class FakeObserver404 {
+      constructor(cb) {
+        observer404Cb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    let resolve404Css = null;
+    const ctx404 = loadIndexBootHelpers({
+      doc: doc404,
+      win: { innerWidth: 390, location: { pathname: "/documents/deleted-doc", search: "" } },
+      MutationObserverImpl: FakeObserver404,
+    });
+    await ctx404.boot({
+      ensureDeferredStylesImpl: () =>
+        new Promise((resolve) => {
+          resolve404Css = () => resolve(true);
+        }),
+      instantiateWasmImpl: async () => ({ instance: { exports: { hs_start: async () => {} } } }),
+      loadEditorBridgeImpl: async () => {},
+      registerServiceWorkerImpl: () => {},
+    });
+    fallbackReady = true;
+    observer404Cb([]);
+    assert.ok(
+      doc404.getElementById("tt-boot-handoff"),
+      "Handoff must stay mounted while loading deferred CSS for mobile 404 .tt-sidebar fallback"
+    );
+    assert.ok(typeof resolve404Css === "function");
+    resolve404Css();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(doc404.getElementById("tt-boot-handoff"), null, "Handoff lifts immediately once deferred CSS resolves");
   });
 });

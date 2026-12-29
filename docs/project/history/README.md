@@ -1,6 +1,6 @@
 # 完了済みマイルストーン履歴一覧
 
-TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M87）の索引です。
+TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M88）の索引です。
 現在の進行状況と未着手マイルストーンは [../../PROJECT.md](../../PROJECT.md)、各マイルストーンの詳細定義は [../milestones.md](../milestones.md) を参照してください。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
@@ -93,3 +93,4 @@ TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M87
 | M85 | Android PWA 切替同期・状態連続性・モバイル操作性・`launch_handler`（離脱保護・クールダウン＆合算 64 KiB `keepalive`・Doze/SWR/304・選択/スクロール/検索/折りたたみ/一覧復元・`CloseWatcher`＋遅延履歴深さ 2・分割画面計測・`focus-existing`） | **完了** | [M85.md](./M85.md) |
 | M86 | Android PWA 即時閲覧シェル（案 A）・Undo 履歴永続化・App Shortcuts（Wasm 起動前 0.2 秒即時閲覧シェル・IndexedDB v10 `doc_undo_histories` 有界 Undo/Redo 破棄耐性・`?action=new`/`?action=list` 初回起動＆`launchQueue` 対応） | **完了** | [M86.md](./M86.md) |
 | M87 | 文書起動時の視覚的ちらつき解消（即時閲覧シェル廃止・`#tt-boot-handoff` による全表示モード本画面 1 回描画統一・初期 JS/CSS -18.7 KiB 削減・起動時間無回帰） | **完了** | [M87.md](./M87.md) |
+| M88 | 文書表示起動の物理高速化（Miso 同期ブートストラップ `SYNCBOOT1`・`ModePreview` 時 CodeMirror 6 構築遅延化［最大 -20.7% / -385 ms］・CSS クリティカル 3 分割［レンダーブロッキング CSS -54.3%］） | **完了** | [M88.md](./M88.md) |

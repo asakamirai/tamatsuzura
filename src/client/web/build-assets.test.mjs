@@ -119,6 +119,16 @@ describe("M55 build-assets pipeline helpers", () => {
           '@import "./styles/tokens.css";\n@import "./styles/components/buttons.css";\n' +
           "@layer base { body { margin: 0; padding: 0; } }\n".repeat(8)
       );
+      await fs.writeFile(
+        path.join(webSrcDir, "styles-deferred.css"),
+        "@layer tokens, base, components, layout, density, utilities, print;\n" +
+          "@layer components { .tt-modal-card { border-radius: 8px; } }\n".repeat(6)
+      );
+      await fs.writeFile(
+        path.join(webSrcDir, "styles-print.css"),
+        "@layer tokens, base, components, layout, density, utilities, print;\n" +
+          "@layer print { @media print { .tt-header { display: none !important; } } }\n".repeat(4)
+      );
       await fs.mkdir(path.join(webSrcDir, "styles", "components"), { recursive: true });
       await fs.writeFile(
         path.join(webSrcDir, "styles", "tokens.css"),
@@ -157,6 +167,7 @@ describe("M55 build-assets pipeline helpers", () => {
           'import ghcWasmJsffi from "./ghc_wasm_jsffi.js";',
           'import { getBootMessages } from "./messages.js";',
           'export const loadEditor = () => import("./editor-bridge.js");',
+          'export const deferredCss = "./styles-deferred.css";',
           'export const url = "./tamatsuzura-client.wasm";',
           "export const used = [startBootPrefetch, BrowserWasiShim, ghcWasmJsffi, getBootMessages];",
         ].join("\n")
@@ -175,6 +186,8 @@ describe("M55 build-assets pipeline helpers", () => {
           '<link rel="icon" href="/icons/icon.svg">',
           '<link rel="apple-touch-icon" href="/icons/icon-192.png">',
           '<link rel="stylesheet" href="/styles.css">',
+          '<link rel="stylesheet" href="/styles-print.css" media="print">',
+          '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
           '<script type="module" src="/index.js"></script>',
         ].join("\n")
       );
@@ -266,6 +279,8 @@ describe("M55 build-assets pipeline helpers", () => {
       // Hashed files exist and have .br / .gz sidecars
       const hashedWasm = res.assetMap["tamatsuzura-client.wasm"];
       const hashedStyles = res.assetMap["styles.css"];
+      const hashedDeferredStyles = res.assetMap["styles-deferred.css"];
+      const hashedPrintStyles = res.assetMap["styles-print.css"];
       const hashedIndex = res.assetMap["index.js"];
       const hashedBridge = res.assetMap["browser-bridge.js"];
       const hashedEditor = res.assetMap["editor-bridge.js"];
@@ -274,6 +289,8 @@ describe("M55 build-assets pipeline helpers", () => {
       const hashedZipReader = res.assetMap["zip-reader.js"];
       assert.match(hashedWasm, /^tamatsuzura-client\.[0-9a-f]{12}\.wasm$/);
       assert.match(hashedStyles, /^styles\.[0-9a-f]{12}\.css$/);
+      assert.match(hashedDeferredStyles, /^styles-deferred\.[0-9a-f]{12}\.css$/);
+      assert.match(hashedPrintStyles, /^styles-print\.[0-9a-f]{12}\.css$/);
       assert.match(hashedIndex, /^index\.[0-9a-f]{12}\.js$/);
       assert.match(hashedMacroRunner, /^macro-runner\.[0-9a-f]{12}\.js$/);
       assert.match(hashedZipReader, /^zip-reader\.[0-9a-f]{12}\.js$/);
@@ -281,6 +298,10 @@ describe("M55 build-assets pipeline helpers", () => {
       await fs.access(path.join(distDir, `${hashedWasm}.gz`));
       await fs.access(path.join(distDir, `${hashedStyles}.br`));
       await fs.access(path.join(distDir, `${hashedStyles}.gz`));
+      await fs.access(path.join(distDir, `${hashedDeferredStyles}.br`));
+      await fs.access(path.join(distDir, `${hashedDeferredStyles}.gz`));
+      await fs.access(path.join(distDir, `${hashedPrintStyles}.br`));
+      await fs.access(path.join(distDir, `${hashedPrintStyles}.gz`));
       await fs.access(path.join(distDir, `${hashedMacroRunner}.br`));
       await fs.access(path.join(distDir, `${hashedMacroRunner}.gz`));
       await fs.access(path.join(distDir, `${hashedZipReader}.br`));
@@ -292,7 +313,20 @@ describe("M55 build-assets pipeline helpers", () => {
       await assert.rejects(() => fs.access(path.join(distDir, "index.html.br")));
       await assert.rejects(() => fs.access(path.join(distDir, "sw.js.br")));
       const builtHtml = await fs.readFile(path.join(distDir, "index.html"), "utf8");
-      assert.ok(builtHtml.includes(`href="/${hashedStyles}"`));
+      assert.ok(builtHtml.includes(`<link rel="stylesheet" href="/${hashedStyles}">`));
+      assert.ok(builtHtml.includes(`<link rel="stylesheet" href="/${hashedPrintStyles}" media="print">`));
+      assert.ok(
+        builtHtml.includes(`<link rel="preload" href="/${hashedDeferredStyles}" as="style" fetchpriority="low">`)
+      );
+      assert.ok(
+        builtHtml.indexOf(`href="/${hashedWasm}"`) < builtHtml.indexOf(`href="/${hashedDeferredStyles}"`),
+        "low-priority styles-deferred.css preload must appear after critical Wasm/JS preload hints"
+      );
+      assert.equal(
+        builtHtml.includes(`rel="stylesheet" href="/${hashedDeferredStyles}"`),
+        false,
+        "styles-deferred.css must be preloaded (not render-blocking stylesheet) in initial HTML"
+      );
       assert.ok(builtHtml.includes(`src="/${hashedIndex}"`));
       assert.ok(
         builtHtml.includes(
@@ -346,11 +380,14 @@ describe("M55 build-assets pipeline helpers", () => {
       });
       assert.equal(preloadSnippet.split("\n").length, 7);
 
-      // Both lazy ZIP chunks MUST remain in SW precache for offline use
+      // Split CSS and lazy JS chunks MUST remain in SW precache for offline use
       const builtSw = await fs.readFile(path.join(distDir, "sw.js"), "utf8");
       assert.ok(builtSw.includes(`const CACHE_VERSION = "${res.version}";`));
       assert.ok(builtSw.includes('const DEPLOY_BASE_PATH = "";'));
       assert.ok(builtSw.includes('const DEPLOY_TIMESTAMP = "";'));
+      assert.ok(builtSw.includes(`./${hashedStyles}`));
+      assert.ok(builtSw.includes(`./${hashedDeferredStyles}`), "sw.js must precache styles-deferred.css for offline modals/sidebar");
+      assert.ok(builtSw.includes(`./${hashedPrintStyles}`), "sw.js must precache styles-print.css for offline printing");
       assert.ok(builtSw.includes(`./${hashedWasm}`));
       assert.ok(builtSw.includes(`./${hashedIndex}`));
       assert.ok(builtSw.includes(`./${hashedZip}`), "sw.js must precache lazy zip-writer chunk for offline export");
@@ -365,6 +402,7 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(builtZipReader.includes(`./${hashedZip}`));
       const builtIndex = await fs.readFile(path.join(distDir, hashedIndex), "utf8");
       assert.ok(builtIndex.includes(`import { startBootPrefetch } from "./${hashedBridge}";`));
+      assert.ok(builtIndex.includes(`./${hashedDeferredStyles}`), "index.js must reference hashed styles-deferred.css");
       assert.ok(builtIndex.includes(`./${hashedWasm}`));
       assert.ok(builtIndex.includes(`import("./${res.assetMap["editor-bridge.js"]}")`));
 
@@ -405,6 +443,8 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.notEqual(resZipMut.assetMap["index.js"], res.assetMap["index.js"]);
       assert.notEqual(resZipMut.version, res.version);
       assert.equal(resZipMut.assetMap["styles.css"], res.assetMap["styles.css"]);
+      assert.equal(resZipMut.assetMap["styles-deferred.css"], res.assetMap["styles-deferred.css"]);
+      assert.equal(resZipMut.assetMap["styles-print.css"], res.assetMap["styles-print.css"]);
       assert.equal(resZipMut.assetMap["tamatsuzura-client.wasm"], res.assetMap["tamatsuzura-client.wasm"]);
       assert.equal(resZipMut.assetMap["wasi-shim.js"], res.assetMap["wasi-shim.js"]);
       assert.equal(resZipMut.assetMap["messages.js"], res.assetMap["messages.js"]);
@@ -431,6 +471,8 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.notEqual(resWasmMut.version, resZipMut.version);
       assert.equal(resWasmMut.assetMap["browser-bridge.js"], resZipMut.assetMap["browser-bridge.js"]);
       assert.equal(resWasmMut.assetMap["styles.css"], resZipMut.assetMap["styles.css"]);
+      assert.equal(resWasmMut.assetMap["styles-deferred.css"], resZipMut.assetMap["styles-deferred.css"]);
+      assert.equal(resWasmMut.assetMap["styles-print.css"], resZipMut.assetMap["styles-print.css"]);
 
       // Error isolation: invalid manifest traversal or missing marker rejects without altering distDir or leaking .web-stage-*
       const htmlBeforeFailure = await fs.readFile(path.join(distDir, "index.html"), "utf8");

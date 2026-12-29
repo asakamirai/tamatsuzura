@@ -203,6 +203,8 @@ bundle_wasm_assets() {
     const wasiPath = findUnique(/^wasi-shim\.[0-9a-f]{12}\.js$/, "hashed wasi-shim.js");
     const jsffiPath = findUnique(/^ghc_wasm_jsffi\.[0-9a-f]{12}\.js$/, "hashed ghc_wasm_jsffi.js");
     findUnique(/^styles\.[0-9a-f]{12}\.css$/, "hashed styles.css");
+    findUnique(/^styles-deferred\.[0-9a-f]{12}\.css$/, "hashed styles-deferred.css");
+    findUnique(/^styles-print\.[0-9a-f]{12}\.css$/, "hashed styles-print.css");
     findUnique(/^index\.[0-9a-f]{12}\.js$/, "hashed index.js");
     findUnique(/^editor-bridge\.[0-9a-f]{12}\.js$/, "hashed editor-bridge.js");
     findUnique(/^macro-runner\.[0-9a-f]{12}\.js$/, "hashed macro-runner.js");
