@@ -5,19 +5,21 @@ import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { commandDispatchMethods } from "./commands.js";
 import {
+  buildAutoCloseBracketsExtension,
   buildFoldingExt,
   buildInitialFoldEffects,
   buildInitialSelection,
   buildMarkdownLanguageExt,
   deleteMarkupBackward,
   extractFoldedLineRanges,
+  filteredDefaultKeymap,
   insertNewlineContinueMarkup,
   resumeHighlightField,
   setResumeHighlightEffect,
 } from "./extensions.js";
-import { EditorState } from "@codemirror/state";
+import { EditorSelection, EditorState } from "@codemirror/state";
 import { redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
-import { keymap } from "@codemirror/view";
+import { EditorView, keymap } from "@codemirror/view";
 import { ensureSyntaxTree } from "@codemirror/language";
 import { shortcutMethods } from "./shortcuts.js";
 import { buildDispatchMap } from "../shortcut-keymap.js";
@@ -2011,6 +2013,200 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       setBridge("undoHistory", prevUndoBridge);
       setBridge("diagnostics", prevDiagBridge || null);
       setBridge("ui", prevUiBridge || null);
+    }
+  });
+});
+
+describe("M90: bracket auto-close preserves closing bracket on Backspace", () => {
+  function createMockView(initialState) {
+    let state = initialState;
+    return {
+      composing: false,
+      get state() {
+        return state;
+      },
+      dispatch(spec) {
+        state = state.update(spec).state;
+      },
+    };
+  }
+
+  function runInputHandlers(view, from, to, text) {
+    const handlers = view.state.facet(EditorView.inputHandler);
+    for (const handler of handlers) {
+      if (handler(view, from, to, text, () => {})) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function runKeymapForKey(view, keyName) {
+    const maps = view.state.facet(keymap);
+    for (const list of maps) {
+      for (const binding of list) {
+        if (binding.key === keyName && typeof binding.run === "function") {
+          if (binding.run(view)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  it("keeps auto-closing, selection wrapping, closer skipping, and multi-cursor input while removing Backspace pair deletion", () => {
+    const recorded = [];
+    const autoCloseExt = buildAutoCloseBracketsExtension((step) => recorded.push(step), () => false);
+
+    // 1. Typing "「" auto-closes to "「」" with caret between them
+    const view1 = createMockView(
+      EditorState.create({
+        doc: "",
+        selection: EditorSelection.cursor(0),
+        extensions: [autoCloseExt, EditorState.allowMultipleSelections.of(true)],
+      })
+    );
+    assert.equal(runInputHandlers(view1, 0, 0, "「"), true);
+    assert.equal(view1.state.doc.toString(), "「」");
+    assert.equal(view1.state.selection.main.from, 1);
+    assert.equal(view1.state.selection.main.to, 1);
+    assert.deepEqual(recorded, [
+      { type: "insertText", text: "「」" },
+      { type: "editorCmd", command: "cursorCharLeft" },
+    ]);
+
+    // 2. Auto-close extension registers NO Backspace keymap handler of its own
+    const autoCloseBackspaces = view1.state
+      .facet(keymap)
+      .flat()
+      .filter((b) => (b.key || "").toLowerCase() === "backspace");
+    assert.equal(autoCloseBackspaces.length, 0);
+
+    // 3. Typing "」" immediately before auto-closed "」" skips over closer without duplicating
+    recorded.length = 0;
+    assert.equal(runInputHandlers(view1, 1, 1, "」"), true);
+    assert.equal(view1.state.doc.toString(), "「」");
+    assert.equal(view1.state.selection.main.from, 2);
+    assert.deepEqual(recorded, [{ type: "editorCmd", command: "cursorCharRight" }]);
+
+    // 4. Typing "「" over selected text wraps selection
+    recorded.length = 0;
+    const viewWrap = createMockView(
+      EditorState.create({
+        doc: "会話",
+        selection: EditorSelection.range(0, 2),
+        extensions: [autoCloseExt],
+      })
+    );
+    assert.equal(runInputHandlers(viewWrap, 0, 2, "「"), true);
+    assert.equal(viewWrap.state.doc.toString(), "「会話」");
+    assert.equal(viewWrap.state.selection.main.from, 1);
+    assert.equal(viewWrap.state.selection.main.to, 3);
+    assert.deepEqual(recorded, [
+      { type: "markdownCmd", action: { kind: "wrapSelection", open: "「", close: "」" } },
+    ]);
+
+    // 5. Backspace between "「" and "」" (and ASCII "()" / quotes) via defaultKeymap deletes only the opening char
+    for (const [doc, expected] of [
+      ["「」", "」"],
+      ["『』", "』"],
+      ["（）", "）"],
+      ["()", ")"],
+      ["[]", "]"],
+      ['""', '"'],
+    ]) {
+      const v = createMockView(
+        EditorState.create({
+          doc,
+          selection: EditorSelection.cursor(1),
+          extensions: [autoCloseExt, keymap.of(filteredDefaultKeymap)],
+        })
+      );
+      assert.equal(runKeymapForKey(v, "Backspace"), true, `Backspace should run standard handler for ${doc}`);
+      assert.equal(v.state.doc.toString(), expected, `Closing char must remain for ${doc}`);
+      assert.equal(v.state.selection.main.from, 0);
+    }
+
+    // 6. Multi-cursor input auto-close still works and multi-cursor Backspace keeps all closing brackets
+    const viewMulti = createMockView(
+      EditorState.create({
+        doc: "\n",
+        selection: EditorSelection.create([EditorSelection.cursor(0), EditorSelection.cursor(1)]),
+        extensions: [autoCloseExt, EditorState.allowMultipleSelections.of(true), keymap.of(filteredDefaultKeymap)],
+      })
+    );
+    assert.equal(runInputHandlers(viewMulti, 0, 0, "「"), true);
+    assert.equal(viewMulti.state.doc.toString(), "「」\n「」");
+    assert.deepEqual(
+      viewMulti.state.selection.ranges.map((r) => [r.from, r.to]),
+      [
+        [1, 1],
+        [4, 4],
+      ]
+    );
+    assert.equal(runKeymapForKey(viewMulti, "Backspace"), true);
+    assert.equal(viewMulti.state.doc.toString(), "」\n」");
+    assert.deepEqual(
+      viewMulti.state.selection.ranges.map((r) => [r.from, r.to]),
+      [
+        [0, 0],
+        [2, 2],
+      ]
+    );
+  });
+
+  it("records deleteCharBackward in macroKeyObserver when pressing Backspace between a matched bracket pair", () => {
+    const editorMgr = getBridge("editor");
+    const prevRecording = editorMgr.macroRecording;
+    const prevApplying = editorMgr.isApplyingRemote;
+    const prevReplay = editorMgr.macroReplaySession;
+    const prevMapper = editorMgr.macroKeyEventMapper;
+    const prevRecordStep = editorMgr.recordMacroStep;
+    const origDomEventObservers = EditorView.domEventObservers;
+    const recordedSteps = [];
+    const capturedObservers = [];
+    try {
+      editorMgr.macroRecording = true;
+      editorMgr.isApplyingRemote = false;
+      editorMgr.macroReplaySession = null;
+      editorMgr.macroKeyEventMapper = (ev) => (ev.key === "Backspace" ? "deleteCharBackward" : null);
+      editorMgr.recordMacroStep = (step) => recordedSteps.push(step);
+      EditorView.domEventObservers = (handlers) => {
+        capturedObservers.push(handlers);
+        return origDomEventObservers.call(EditorView, handlers);
+      };
+
+      const exts = editorMgr.buildExtensions("markdown", false, "");
+      const state = EditorState.create({
+        doc: "「」",
+        selection: EditorSelection.cursor(1),
+        extensions: exts,
+      });
+      const keydownObservers = capturedObservers.filter((obs) => obs && typeof obs.keydown === "function");
+      assert.ok(keydownObservers.length > 0, "macroKeyObserver keydown observer must be registered");
+      const fakeView = { state };
+      const fakeEvent = {
+        key: "Backspace",
+        ctrlKey: false,
+        metaKey: false,
+        altKey: false,
+        shiftKey: false,
+        isComposing: false,
+        keyCode: 8,
+        defaultPrevented: false,
+      };
+      for (const obs of keydownObservers) {
+        obs.keydown(fakeEvent, fakeView);
+      }
+      assert.deepEqual(recordedSteps, [{ type: "editorCmd", command: "deleteCharBackward" }]);
+    } finally {
+      EditorView.domEventObservers = origDomEventObservers;
+      editorMgr.macroRecording = prevRecording;
+      editorMgr.isApplyingRemote = prevApplying;
+      editorMgr.macroReplaySession = prevReplay;
+      editorMgr.macroKeyEventMapper = prevMapper;
+      editorMgr.recordMacroStep = prevRecordStep;
     }
   });
 });

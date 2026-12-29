@@ -1980,5 +1980,5 @@
     - `src/client/web/editor/extensions.js` の `buildAutoCloseBracketsExtension` から `Backspace` 連動ペア削除キーマップを撤去し、通常の単一文字削除（単一カーソル・マルチカーソル双方）へ戻す。
     - `src/client/web/editor-entry.js` の `macroKeyObserver` から `autoCloseBracketsExtension` 連動ペア削除前提の `Backspace` 記録スキップ分岐を撤去し、マクロ録画・再生の整合性を保つ。
     - Node.js 単体テスト（`src/client/web/editor/editor-modules.test.mjs`：入力時自動閉じ維持・選択囲み維持・閉じスキップ維持・`Backspace` 時の開き側単独削除［単一／マルチカーソル］・マクロ録画 `deleteCharBackward` 記録）および Playwright E2E（`e2e/tests/39-m63-quality-and-accessibility.spec.mjs`）を追加・実行する。
-    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-13・MT-75 の同期更新）・`docs/LIVE_TESTS.md`・`docs/project/history/M90.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-22・MT-75 の同期更新および MT-122 新設）・`docs/LIVE_TESTS.md`・`docs/project/history/M90.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
 - **完了条件**: `「` や `(` 等の入力時自動補完・選択囲み・閉じスキップ挙動を維持したまま、`「」` 等の開き側を `Backspace` で削除しても閉じ側が消えず（単一カーソル・マルチカーソル・マクロ録画含む）、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。

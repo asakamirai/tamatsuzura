@@ -1096,25 +1096,6 @@ class TamaTsuzuraEditorManager {
         if (!cmdName) {
           return;
         }
-        // Avoid double recording only for plain unmodified Backspace when autoCloseBracketsExtension
-        // deletes a matched pair (Shift+Backspace / macOS Ctrl+H are not handled by autoCloseBrackets).
-        if (
-          cmdName === "deleteCharBackward" &&
-          event.key === "Backspace" &&
-          !event.ctrlKey &&
-          !event.metaKey &&
-          !event.altKey &&
-          !event.shiftKey
-        ) {
-          const sel = view.state.selection.main;
-          if (sel.empty && sel.from > 0 && view.state.selection.ranges.length === 1) {
-            const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
-            const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
-            if (AUTO_CLOSE_PAIRS[prevChar] === nextChar) {
-              return;
-            }
-          }
-        }
         self.recordMacroStep({ type: "editorCmd", command: cmdName });
       },
     });

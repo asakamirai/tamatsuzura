@@ -1299,48 +1299,6 @@ function buildAutoCloseBracketsExtension(onRecordStep, isImeBlocked) {
       });
       return true;
     }),
-    Prec.high(
-      keymap.of([
-        {
-          key: "Backspace",
-          run: (view) => {
-            if (view.state.readOnly || view.composing) {
-              return false;
-            }
-            const ranges = view.state.selection.ranges;
-            let prevFrom = -2;
-            const allMatch =
-              ranges.length > 0 &&
-              ranges.every((sel) => {
-                if (!sel.empty || sel.from === 0 || sel.from - prevFrom < 2) {
-                  return false;
-                }
-                prevFrom = sel.from;
-                const prevChar = view.state.sliceDoc(sel.from - 1, sel.from);
-                const nextChar = view.state.sliceDoc(sel.from, sel.from + 1);
-                return AUTO_CLOSE_PAIRS[prevChar] === nextChar;
-              });
-            if (!allMatch) {
-              return false;
-            }
-            const spec = view.state.changeByRange((sel) => ({
-              changes: { from: sel.from - 1, to: sel.from + 1, insert: "" },
-              range: EditorSelection.cursor(sel.from - 1),
-            }));
-            view.dispatch({
-              ...spec,
-              scrollIntoView: true,
-              annotations: autoCloseAnnotation.of(true),
-            });
-            if (ranges.length === 1 && typeof onRecordStep === "function") {
-              onRecordStep({ type: "editorCmd", command: "deleteCharForward" });
-              onRecordStep({ type: "editorCmd", command: "deleteCharBackward" });
-            }
-            return true;
-          },
-        },
-      ])
-    ),
   ];
 }
 

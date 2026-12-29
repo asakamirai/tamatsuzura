@@ -539,4 +539,105 @@ test.describe('MT-75 / MT-76 / MT-77: M63 Quality Stabilization & Accessibility'
       await ctx.close();
     }
   });
+
+  test('M90: auto-closes opening brackets while Backspace deletes only the opening bracket (single, multi-cursor, and macro replay)', async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 1280, height: 860 });
+    const { pageErrors, consoleErrors } = attachErrorCollectors(page);
+    const api = new LiveApiClient();
+
+    await openApp(page);
+    const { creds: user } = await loginOrRegisterShared(page, api, 'm90');
+    if (!user) {
+      test.skip(true, 'registration_enabled=false and no TT_TEST_USERNAME/TT_TEST_PASSWORD provided');
+      return;
+    }
+
+    await api.login(user.username, user.password);
+    const runTag = Date.now().toString(36);
+    const createdIds = [];
+
+    try {
+      const doc = await api.createDocument({
+        title: `M90 括弧削除テスト ${runTag}`,
+        body: '',
+        format: 'markdown',
+        folder: null,
+        tags: [],
+      });
+      createdIds.push(doc.id);
+
+      await openApp(page);
+      await page.locator(`.tt-doc-select-btn[href$="/documents/${doc.id}"]`).click();
+      await expect(page.locator('.tt-title-input')).toHaveValue(`M90 括弧削除テスト ${runTag}`, { timeout: 15_000 });
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
+
+      const focusEditorAt = async (text, selection) => {
+        await page.evaluate(
+          ({ body, sel }) => {
+            const view = globalThis.__tamatsuzura?.editor?.view;
+            if (!view) throw new Error('CodeMirror view missing');
+            view.focus();
+            view.dispatch({
+              changes: { from: 0, to: view.state.doc.length, insert: body },
+              selection: sel,
+            });
+          },
+          { body: text, sel: selection }
+        );
+      };
+
+      // 1. Typing "「" auto-closes to "「」" with caret inside, and Backspace leaves "」"
+      await focusEditorAt('', { anchor: 0 });
+      await page.keyboard.insertText('「');
+      await expect.poll(() => getEditorBody(page)).toBe('「」');
+      const caretAfterOpen = await page.evaluate(() => globalThis.__tamatsuzura?.editor?.view?.state.selection.main.from);
+      expect(caretAfterOpen).toBe(1);
+      await page.keyboard.press('Backspace');
+      await expect.poll(() => getEditorBody(page)).toBe('」');
+
+      // 2. Typing "(" auto-closes to "()" with caret inside, and Backspace leaves ")"
+      await focusEditorAt('', { anchor: 0 });
+      await page.keyboard.type('(');
+      await expect.poll(() => getEditorBody(page)).toBe('()');
+      await page.keyboard.press('Backspace');
+      await expect.poll(() => getEditorBody(page)).toBe(')');
+
+      // 3. Multi-cursor Backspace between matched "「」" pairs leaves closing "」" on every line
+      await focusEditorAt('「」\n「」', { anchor: 0, head: 1 });
+      await page.keyboard.press('ControlOrMeta+d');
+      await expect(page.locator('.tt-statusbar')).toContainText('2箇所', { timeout: 5_000 });
+      await page.keyboard.press('ArrowRight');
+      await page.keyboard.press('Backspace');
+      await expect.poll(() => getEditorBody(page)).toBe('」\n」');
+
+      // 4. Macro recording of typing "「" + Backspace replays consistently as "」"
+      await focusEditorAt('', { anchor: 0 });
+      const moreMenu = await openToolbarMoreMenu(page);
+      await moreMenu.getByRole('button', { name: 'マクロ録画開始' }).click();
+      await expect(page.locator('.tt-macro-rec-stop-btn')).toBeVisible({ timeout: 10_000 });
+      await page.locator('.cm-content').click();
+      await page.keyboard.insertText('「');
+      await expect.poll(() => getEditorBody(page)).toBe('「」');
+      await page.keyboard.press('Backspace');
+      await expect.poll(() => getEditorBody(page)).toBe('」');
+      await page.locator('.tt-macro-rec-stop-btn').click();
+      await expect(page.locator('.tt-macro-rec-stop-btn')).toHaveCount(0);
+
+      await focusEditorAt('', { anchor: 0 });
+      const moreMenu2 = await openToolbarMoreMenu(page);
+      await moreMenu2.getByRole('button', { name: 'マクロ再生' }).click();
+      await expect.poll(() => getEditorBody(page)).toBe('」');
+
+      expect(pageErrors).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    } finally {
+      for (const id of createdIds) {
+        await api.softDeleteDocument(id).catch(() => {});
+        await api.permanentDeleteDocument(id).catch(() => {});
+      }
+    }
+  });
 });
