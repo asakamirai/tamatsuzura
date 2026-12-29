@@ -49,7 +49,7 @@ describe("M55 build-assets pipeline helpers", () => {
     );
   });
 
-  it("isCompressibleAsset excludes index.html, sw.js, and binary PNG icons", () => {
+  it("isCompressibleAsset excludes index.html, sw.js, and binary PNG/ICO icons", () => {
     assert.equal(isCompressibleAsset("tamatsuzura-client.0123456789ab.wasm"), true);
     assert.equal(isCompressibleAsset("index.0123456789ab.js"), true);
     assert.equal(isCompressibleAsset("styles.0123456789ab.css"), true);
@@ -57,8 +57,14 @@ describe("M55 build-assets pipeline helpers", () => {
     assert.equal(isCompressibleAsset("manifest.webmanifest"), true);
     assert.equal(isCompressibleAsset("index.html"), false);
     assert.equal(isCompressibleAsset("sw.js"), false);
+    assert.equal(isCompressibleAsset("favicon.ico"), false);
+    assert.equal(isCompressibleAsset("icons/icon-32.png"), false);
+    assert.equal(isCompressibleAsset("icons/icon-64.png"), false);
+    assert.equal(isCompressibleAsset("icons/apple-touch-icon.png"), false);
     assert.equal(isCompressibleAsset("icons/icon-192.png"), false);
     assert.equal(isCompressibleAsset("icons/icon-512.png"), false);
+    assert.equal(isCompressibleAsset("icons/icon-maskable-192.png"), false);
+    assert.equal(isCompressibleAsset("icons/icon-maskable-512.png"), false);
   });
 
   it("precompressAsset round-trips Brotli and gzip payloads and skips bloated outputs", () => {
@@ -105,14 +111,32 @@ describe("M55 build-assets pipeline helpers", () => {
           name: "TamaTsuzura",
           start_url: "./",
           icons: [
-            { src: "icons/icon-192.png", sizes: "192x192", type: "image/png" },
-            { src: "icons/icon-512.png", sizes: "512x512", type: "image/png" },
+            { src: "./icons/icon-192.png", sizes: "192x192", type: "image/png", purpose: "any" },
+            { src: "./icons/icon-maskable-192.png", sizes: "192x192", type: "image/png", purpose: "maskable" },
+            { src: "./icons/icon-512.png", sizes: "512x512", type: "image/png", purpose: "any" },
+            { src: "./icons/icon-maskable-512.png", sizes: "512x512", type: "image/png", purpose: "maskable" },
+          ],
+          shortcuts: [
+            {
+              name: "New",
+              url: "./?action=new",
+              icons: [{ src: "./icons/icon-192.png", sizes: "192x192", type: "image/png" }],
+            },
           ],
         })
       );
-      await fs.writeFile(path.join(webSrcDir, "icons/icon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>".repeat(5));
-      await fs.writeFile(path.join(webSrcDir, "icons/icon-192.png"), Buffer.from([137, 80, 78, 71]));
-      await fs.writeFile(path.join(webSrcDir, "icons/icon-512.png"), Buffer.from([137, 80, 78, 71]));
+      await fs.writeFile(path.join(webSrcDir, "favicon.ico"), Buffer.from([0, 0, 1, 0, 1, 0]));
+      for (const iconName of [
+        "icon-32.png",
+        "icon-64.png",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+        "icon-maskable-192.png",
+        "icon-maskable-512.png",
+      ]) {
+        await fs.writeFile(path.join(webSrcDir, "icons", iconName), Buffer.from([137, 80, 78, 71]));
+      }
       await fs.writeFile(
         path.join(webSrcDir, "styles.css"),
         "@layer tokens, base, components, layout, density, utilities, print;\n" +
@@ -183,8 +207,10 @@ describe("M55 build-assets pipeline helpers", () => {
           '<meta name="tamatsuzura-cache-version" content="">',
           '<meta name="tamatsuzura-deployed-at" content="">',
           '<link rel="manifest" href="/manifest.webmanifest">',
-          '<link rel="icon" href="/icons/icon.svg">',
-          '<link rel="apple-touch-icon" href="/icons/icon-192.png">',
+          '<link rel="icon" href="/favicon.ico" sizes="32x32">',
+          '<link rel="icon" type="image/png" sizes="32x32" href="/icons/icon-32.png">',
+          '<link rel="icon" type="image/png" sizes="64x64" href="/icons/icon-64.png">',
+          '<link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">',
           '<link rel="stylesheet" href="/styles.css">',
           '<link rel="stylesheet" href="/styles-print.css" media="print">',
           '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
@@ -393,6 +419,20 @@ describe("M55 build-assets pipeline helpers", () => {
       assert.ok(builtSw.includes(`./${hashedZip}`), "sw.js must precache lazy zip-writer chunk for offline export");
       assert.ok(builtSw.includes(`./${hashedZipReader}`), "sw.js must precache lazy zip-reader chunk for offline import");
       assert.ok(builtSw.includes(`./${hashedMacroRunner}`), "sw.js must precache lazy macro-runner chunk for offline macros");
+      for (const expectedIcon of [
+        "./favicon.ico",
+        "./icons/icon-32.png",
+        "./icons/icon-64.png",
+        "./icons/apple-touch-icon.png",
+        "./icons/icon-192.png",
+        "./icons/icon-512.png",
+        "./icons/icon-maskable-192.png",
+        "./icons/icon-maskable-512.png",
+      ]) {
+        assert.ok(builtSw.includes(expectedIcon), `sw.js must precache ${expectedIcon}`);
+        await fs.access(path.join(distDir, expectedIcon.slice(2)));
+        await assert.rejects(() => fs.access(path.join(distDir, `${expectedIcon.slice(2)}.br`)));
+      }
 
       // Rewritten imports inside browser-bridge, zip-reader, and index.js
       const builtBridge = await fs.readFile(path.join(distDir, hashedBridge), "utf8");

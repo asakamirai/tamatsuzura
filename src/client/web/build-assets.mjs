@@ -8,8 +8,10 @@ const HASH_HEX_LENGTH = 12;
 
 const REQUIRED_INDEX_MARKERS = [
   'href="/manifest.webmanifest"',
-  'href="/icons/icon.svg"',
-  'href="/icons/icon-192.png"',
+  'href="/favicon.ico"',
+  'href="/icons/icon-32.png"',
+  'href="/icons/icon-64.png"',
+  'href="/icons/apple-touch-icon.png"',
   '<link rel="stylesheet" href="/styles.css">',
   '<link rel="stylesheet" href="/styles-print.css" media="print">',
   '<link rel="preload" href="/styles-deferred.css" as="style" fetchpriority="low">',
@@ -255,22 +257,37 @@ export async function buildWebAssets({
     throw new Error("Invalid manifest.webmanifest: missing required fields");
   }
   const iconRelPaths = [];
-  for (const icon of manifest.icons) {
-    const iconPath = path.resolve(webSrcDir, icon.src);
+  const registerIconAsset = async (rawSrc, contextLabel) => {
+    const iconPath = path.resolve(webSrcDir, rawSrc);
     const relToSrc = path.relative(webSrcDir, iconPath).replace(/\\/g, "/");
     if (!relToSrc || relToSrc.startsWith("..") || path.isAbsolute(relToSrc)) {
-      throw new Error(`Invalid manifest icon path outside webSrcDir: ${icon.src}`);
+      throw new Error(`Invalid ${contextLabel} icon path outside webSrcDir: ${rawSrc}`);
     }
     await fs.access(iconPath);
     if (!iconRelPaths.includes(relToSrc)) {
       iconRelPaths.push(relToSrc);
     }
+  };
+  for (const icon of manifest.icons) {
+    await registerIconAsset(icon.src, "manifest");
   }
-  // Ensure favicon SVG referenced by index.html is always included
-  const defaultSvgRel = "icons/icon.svg";
-  await fs.access(path.join(webSrcDir, defaultSvgRel));
-  if (!iconRelPaths.includes(defaultSvgRel)) {
-    iconRelPaths.unshift(defaultSvgRel);
+  if (Array.isArray(manifest.shortcuts)) {
+    for (const shortcut of manifest.shortcuts) {
+      if (shortcut && Array.isArray(shortcut.icons)) {
+        for (const icon of shortcut.icons) {
+          await registerIconAsset(icon.src, "manifest shortcut");
+        }
+      }
+    }
+  }
+  // Ensure favicon and apple-touch-icon assets referenced by index.html and in-app chrome are always included
+  for (const htmlIconRel of [
+    "favicon.ico",
+    "icons/icon-32.png",
+    "icons/icon-64.png",
+    "icons/apple-touch-icon.png",
+  ]) {
+    await registerIconAsset(htmlIconRel, "HTML");
   }
 
   // 2. Validate source templates

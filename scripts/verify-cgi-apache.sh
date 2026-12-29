@@ -622,12 +622,20 @@ cmp -s "${WORK_DIR}/sw-js.body" "${PUBLIC_DIR}/sw.js" || die "sw.js was unexpect
 assert_contains_ci "${WORK_DIR}/sw-js.hdr" '^Cache-Control:\s*no-cache' "sw.js no-cache"
 assert_contains_ci "${WORK_DIR}/sw-js.hdr" '^Service-Worker-Allowed:\s*/editor' "sw.js Service-Worker-Allowed"
 
-fetch_http "icon-svg" -H "Host: example.com" -H "X-Forwarded-Proto: https" \
-  "http://127.0.0.1:${PORT}/editor/icons/icon.svg"
-assert_status "icon-svg" "200" "GET /editor/icons/icon.svg"
-assert_contains_ci "${WORK_DIR}/icon-svg.hdr" '^Cache-Control:\s*public,\s*max-age=86400' "icon.svg 1-day cache"
-assert_contains_ci "${WORK_DIR}/icon-svg.hdr" '^Cross-Origin-Opener-Policy:\s*same-origin' "icon.svg COOP"
-assert_contains_ci "${WORK_DIR}/icon-svg.hdr" '^Cross-Origin-Resource-Policy:\s*same-origin' "icon.svg CORP"
+fetch_http "icon-png" -H "Host: example.com" -H "X-Forwarded-Proto: https" \
+  "http://127.0.0.1:${PORT}/editor/icons/icon-192.png"
+assert_status "icon-png" "200" "GET /editor/icons/icon-192.png"
+assert_contains_ci "${WORK_DIR}/icon-png.hdr" '^Content-Type:\s*image/png' "icon-192.png MIME"
+assert_contains_ci "${WORK_DIR}/icon-png.hdr" '^Cache-Control:\s*public,\s*max-age=86400' "icon-192.png 1-day cache"
+assert_contains_ci "${WORK_DIR}/icon-png.hdr" '^Cross-Origin-Opener-Policy:\s*same-origin' "icon-192.png COOP"
+assert_contains_ci "${WORK_DIR}/icon-png.hdr" '^Cross-Origin-Resource-Policy:\s*same-origin' "icon-192.png CORP"
+
+fetch_http "favicon-ico" -H "Host: example.com" -H "X-Forwarded-Proto: https" \
+  "http://127.0.0.1:${PORT}/editor/favicon.ico"
+assert_status "favicon-ico" "200" "GET /editor/favicon.ico"
+assert_contains_ci "${WORK_DIR}/favicon-ico.hdr" '^Cache-Control:\s*public,\s*max-age=86400' "favicon.ico 1-day cache"
+assert_contains_ci "${WORK_DIR}/favicon-ico.hdr" '^Cross-Origin-Opener-Policy:\s*same-origin' "favicon.ico COOP"
+assert_contains_ci "${WORK_DIR}/favicon-ico.hdr" '^Cross-Origin-Resource-Policy:\s*same-origin' "favicon.ico CORP"
 
 # 2h. Fail-closed TRUSTED_PROXIES test: exclude 127.0.0.1 -> spoofed X-Forwarded-Proto: https MUST redirect 301!
 write_deploy_conf "10.0.0.0/8"

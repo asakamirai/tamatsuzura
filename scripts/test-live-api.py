@@ -366,12 +366,23 @@ def run_suite(ctx: SuiteContext) -> int:
             root_resp.headers.get("cross-origin-resource-policy", "").lower() == "same-origin",
             f"App response missing Cross-Origin-Resource-Policy: same-origin ({root_resp.headers.get('cross-origin-resource-policy')!r})",
         )
-        icon_resp = anon.request("GET", "/icons/icon.svg")
-        expect_status(icon_resp, 200, "GET /icons/icon.svg")
+        icon_resp = anon.request("GET", "/icons/icon-192.png")
+        expect_status(icon_resp, 200, "GET /icons/icon-192.png")
+        expect(
+            "image/png" in icon_resp.headers.get("content-type", "").lower(),
+            f"GET /icons/icon-192.png unexpected Content-Type: {icon_resp.headers.get('content-type')!r}",
+        )
         icon_cc = icon_resp.headers.get("cache-control", "").lower()
         expect(
             "public" in icon_cc and "max-age=86400" in icon_cc,
-            f"GET /icons/icon.svg must have public, max-age=86400, got {icon_cc!r}",
+            f"GET /icons/icon-192.png must have public, max-age=86400, got {icon_cc!r}",
+        )
+        favicon_resp = anon.request("GET", "/favicon.ico")
+        expect_status(favicon_resp, 200, "GET /favicon.ico")
+        favicon_cc = favicon_resp.headers.get("cache-control", "").lower()
+        expect(
+            "public" in favicon_cc and "max-age=86400" in favicon_cc,
+            f"GET /favicon.ico must have public, max-age=86400, got {favicon_cc!r}",
         )
 
         etag = root_resp.headers.get("etag")

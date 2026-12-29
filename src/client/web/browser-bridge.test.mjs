@@ -8179,6 +8179,36 @@ describe("M86 Phase 3 PWA App Shortcuts (P-PWA-04)", () => {
       new URL(listShortcut.url, "https://notes.example.com/editor/manifest.webmanifest").href,
       "https://notes.example.com/editor/?action=list"
     );
+
+    // M89: Validate formal PNG/ICO icon assets, separated any/maskable manifest entries, and removal of obsolete icon.svg
+    assert.equal(fs.existsSync(path.join(webDir, "icons/icon.svg")), false, "obsolete placeholder icon.svg must be removed");
+    assert.equal(fs.existsSync(path.join(webDir, "favicon.ico")), true, "favicon.ico must exist");
+    for (const relIcon of [
+      "icons/icon-32.png",
+      "icons/icon-64.png",
+      "icons/apple-touch-icon.png",
+      "icons/icon-192.png",
+      "icons/icon-512.png",
+      "icons/icon-maskable-192.png",
+      "icons/icon-maskable-512.png",
+    ]) {
+      assert.equal(fs.existsSync(path.join(webDir, relIcon)), true, `Icon asset must exist: ${relIcon}`);
+    }
+    const anyIcons = manifest.icons.filter((i) => i.purpose === "any");
+    const maskableIcons = manifest.icons.filter((i) => i.purpose === "maskable");
+    assert.deepEqual(
+      anyIcons.map((i) => i.src),
+      ["./icons/icon-192.png", "./icons/icon-512.png"]
+    );
+    assert.deepEqual(
+      maskableIcons.map((i) => i.src),
+      ["./icons/icon-maskable-192.png", "./icons/icon-maskable-512.png"]
+    );
+    for (const iconEntry of manifest.icons) {
+      assert.equal(iconEntry.type, "image/png");
+      const iconPath = path.resolve(webDir, iconEntry.src);
+      assert.equal(fs.existsSync(iconPath), true, `Manifest icon must exist: ${iconPath}`);
+    }
   });
 
   it("parses, scrubs, and deduplicates cold-boot vs focus-existing App Shortcut launches while suppressing last-doc restore and boot prefetch", () => {

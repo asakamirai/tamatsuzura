@@ -23,7 +23,7 @@ M0〜M88（全 89 件）が完了しました。現在は **M89（アプリケ�
 
 ## 次のタスク
 
-- [ ] M89 Phase 1: 正式アイコンアセット生成・配置（`favicon.ico`・透過 PNG・`#1f211d` 背景 `maskable`/`apple-touch-icon`、旧 `icon.svg` 撤去）および `index.html`・`manifest.webmanifest`・`build-assets.mjs`・`setup.sh`・検証スクリプト同期更新
+- [x] M89 Phase 1: 正式アイコンアセット生成・配置（`favicon.ico`・透過 PNG・`#1f211d` 背景 `maskable`/`apple-touch-icon`、旧 `icon.svg` 撤去）および `index.html`・`manifest.webmanifest`・`build-assets.mjs`・`setup.sh`・検証スクリプト同期更新
 - [ ] M89 Phase 2: アプリ内ヘッダ（通常・公開共有）およびログイン／新規登録画面へのアイコン表示追加、テスト／E2E／`deliverable-review` 検証・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

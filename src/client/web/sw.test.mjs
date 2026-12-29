@@ -1613,7 +1613,18 @@ describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP header
       fs.writeFileSync(path.join(bundleDir, "dist/server/tamatsuzura-admin"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
       fs.copyFileSync(path.join(WEB_DIR, "index.html"), path.join(bundleDir, "dist/web/index.html"));
       fs.copyFileSync(path.join(WEB_DIR, "sw.js"), path.join(bundleDir, "dist/web/sw.js"));
-      fs.copyFileSync(path.join(WEB_DIR, "icons/icon.svg"), path.join(bundleDir, "dist/web/icons/icon.svg"));
+      fs.copyFileSync(path.join(WEB_DIR, "favicon.ico"), path.join(bundleDir, "dist/web/favicon.ico"));
+      for (const iconName of [
+        "icon-32.png",
+        "icon-64.png",
+        "apple-touch-icon.png",
+        "icon-192.png",
+        "icon-512.png",
+        "icon-maskable-192.png",
+        "icon-maskable-512.png",
+      ]) {
+        fs.copyFileSync(path.join(WEB_DIR, "icons", iconName), path.join(bundleDir, "dist/web/icons", iconName));
+      }
 
       const runCase = (name, extraConfLines) => {
         const internalDir = path.join(tmpBase, `${name}-internal`);
@@ -1663,6 +1674,19 @@ describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP header
           htTrusted.includes('Header set Cache-Control "public, max-age=86400"'),
         "expected 1-day Cache-Control for icon assets"
       );
+      const installedIndex = fs.readFileSync(path.join(proxyCase.publicDir, "index.html"), "utf8");
+      for (const expectedHref of [
+        'href="/editor/manifest.webmanifest"',
+        'href="/editor/favicon.ico"',
+        'href="/editor/icons/icon-32.png"',
+        'href="/editor/icons/icon-64.png"',
+        'href="/editor/icons/apple-touch-icon.png"',
+      ]) {
+        assert.ok(
+          installedIndex.includes(expectedHref),
+          `expected expanded subdirectory icon/manifest href ${expectedHref} in deployed index.html`
+        );
+      }
 
       // 2. TRUST_PROXY_HEADERS=true with empty TRUSTED_PROXIES -> backward-compatible single-hop redirect
       const compatCase = runCase("compat", [`TRUST_PROXY_HEADERS=true`, `TRUSTED_PROXIES=""`]);

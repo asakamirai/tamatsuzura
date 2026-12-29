@@ -387,8 +387,10 @@ htaccess_tpl="${bundle_dir}/templates/htaccess.in"
 # performing either --dry-run or real installation so bundle mismatches fail loudly.
 for required_index_marker in \
   'href="/manifest.webmanifest"' \
-  'href="/icons/icon.svg"' \
-  'href="/icons/icon-192.png"' \
+  'href="/favicon.ico"' \
+  'href="/icons/icon-32.png"' \
+  'href="/icons/icon-64.png"' \
+  'href="/icons/apple-touch-icon.png"' \
   '<meta name="tamatsuzura-api-base" content="">' \
   '<meta name="tamatsuzura-app-base" content="">' \
   '<meta name="tamatsuzura-deployed-at" content="">'; do
@@ -572,8 +574,10 @@ else
   # without using <base href> (which breaks in-page #heading TOC anchor links).
   index_html_content="$(cat "${stage_assets_dir}/index.html")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/manifest.webmanifest"' "href=\"${PUBLIC_URL_PATH}/manifest.webmanifest\"")"
-  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon.svg"' "href=\"${PUBLIC_URL_PATH}/icons/icon.svg\"")"
-  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-192.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-192.png\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/favicon.ico"' "href=\"${PUBLIC_URL_PATH}/favicon.ico\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-32.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-32.png\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/icon-64.png"' "href=\"${PUBLIC_URL_PATH}/icons/icon-64.png\"")"
+  index_html_content="$(replace_all_literal "${index_html_content}" 'href="/icons/apple-touch-icon.png"' "href=\"${PUBLIC_URL_PATH}/icons/apple-touch-icon.png\"")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles.' "href=\"${PUBLIC_URL_PATH}/styles.")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'href="/styles-print.' "href=\"${PUBLIC_URL_PATH}/styles-print.")"
   index_html_content="$(replace_all_literal "${index_html_content}" 'rel="preload" href="/' "rel=\"preload\" href=\"${PUBLIC_URL_PATH}/")"
