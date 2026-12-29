@@ -14,7 +14,8 @@ import           Data.ByteString                   (ByteString)
 import qualified Data.ByteString.Char8             as BS8
 import qualified Data.ByteString.Lazy              as LazyBS
 import           Data.Either                       (isLeft)
-import           Data.Maybe                        (fromMaybe)
+import           Data.Int                          (Int64)
+import           Data.Maybe                        (fromMaybe, isJust)
 import           Data.Text                         (Text)
 import qualified Data.Text                         as Txt
 import qualified Data.Text.Encoding                as TxtEnc
@@ -50,6 +51,8 @@ import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
     , TrashRetentionResponse(..)
@@ -66,6 +69,7 @@ import           TamaTsuzura.Common.Document
     , mkFolderPath
     , mkTag
     , mkTagSet
+    , revisionNumberValue
     )
 import           TamaTsuzura.Common.Macro
     ( MacroSlot(..)
@@ -1776,6 +1780,154 @@ m71StorageUsageApiSpec = describe "M71 Phase 1 /api/me/storage-usage and /api/me
             retDisabled <- decodeBody resDisable :: IO TrashRetentionResponse
             retDisabled.trashRetentionDays `shouldBe` Nothing
             nonNegativeIntValue retDisabled.purgedCount `shouldBe` 0
+
+    it "M92 Phase 1: GET /api/me/storage-usage/documents ranks documents including past revision bytes, supports filters/pagination, and isolates owners" $
+        withFastTestApp defaultFastAuthConfig $ \ app _dbPath -> do
+            -- 1. Unauthenticated request rejected with 401
+            resUnauth <- sendRequest app Http.methodGet "/api/me/storage-usage/documents" [] Nothing
+            assertStatusCode 401 resUnauth
+
+            alice <- registerUser app "m92_api_alice" "alice-pass-1234"
+            bob   <- registerUser app "m92_api_bob"   "bob-pass-1234"
+
+            let aliceReadHdrs :: Http.RequestHeaders
+                aliceReadHdrs = [(Http.hCookie, alice.cookieHeader)]
+                aliceWriteHdrs :: Http.RequestHeaders
+                aliceWriteHdrs = [(Http.hCookie, alice.cookieHeader), (csrfHeaderName, alice.csrfToken)]
+                bobReadHdrs :: Http.RequestHeaders
+                bobReadHdrs = [(Http.hCookie, bob.cookieHeader)]
+
+            -- 2. Empty account returns zeroed list
+            resEmpty <- sendRequest app Http.methodGet "/api/me/storage-usage/documents" aliceReadHdrs Nothing
+            assertStatusCode 200 resEmpty
+            assertNoStoreHeader resEmpty
+            emptyList <- decodeBody resEmpty :: IO DocumentStorageUsageListResponse
+            emptyList.documents `shouldBe` []
+            nonNegativeIntValue emptyList.total `shouldBe` 0
+            nonNegativeInt64Value emptyList.totalStorageBytes `shouldBe` 0
+
+            -- 3. Create 3 docs for Alice:
+            --    docHist: initially 16 KiB body, then trimmed to "short" so past revision diff dominates storage_bytes!
+            --    docTrash: 4 KiB body moved to trash
+            --    docSmall: 20 B active doc
+            let largePayload :: LazyBS.ByteString
+                largePayload = Aeson.encode $ Aeson.object
+                    [ "title"  Aeson..= ("History Heavy" :: Text)
+                    , "body"   Aeson..= Txt.replicate 16384 "x"
+                    , "format" Aeson..= ("markdown" :: Text)
+                    , "folder" Aeson..= ("archive" :: Text)
+                    ]
+            resHist <- sendRequest app Http.methodPost "/api/documents" aliceWriteHdrs (Just largePayload)
+            assertStatusCode 201 resHist
+            docHist <- decodeBody resHist :: IO Document
+
+            let shrinkPayload :: LazyBS.ByteString
+                shrinkPayload = Aeson.encode $ Aeson.object
+                    [ "title"         Aeson..= ("History Heavy" :: Text)
+                    , "body"          Aeson..= ("short" :: Text)
+                    , "format"        Aeson..= ("markdown" :: Text)
+                    , "folder"        Aeson..= ("archive" :: Text)
+                    , "tags"          Aeson..= ([] :: [Text])
+                    , "base_revision" Aeson..= (1 :: Int)
+                    ]
+            resHistUpd <- sendRequest app Http.methodPut ("/api/documents/" <> TxtEnc.encodeUtf8 (toText docHist.id)) aliceWriteHdrs (Just shrinkPayload)
+            assertStatusCode 200 resHistUpd
+
+            let trashPayload :: LazyBS.ByteString
+                trashPayload = Aeson.encode $ Aeson.object
+                    [ "title"  Aeson..= ("Trashed Medium" :: Text)
+                    , "body"   Aeson..= Txt.replicate 4096 "y"
+                    , "format" Aeson..= ("plain_text" :: Text)
+                    ]
+            resTrashCreate <- sendRequest app Http.methodPost "/api/documents" aliceWriteHdrs (Just trashPayload)
+            assertStatusCode 201 resTrashCreate
+            docTrash <- decodeBody resTrashCreate :: IO Document
+            resTrashDel <- sendRequest app Http.methodDelete ("/api/documents/" <> TxtEnc.encodeUtf8 (toText docTrash.id)) aliceWriteHdrs Nothing
+            assertStatusCode 200 resTrashDel
+
+            resSmall <- sendRequest app Http.methodPost "/api/documents" aliceWriteHdrs
+                (Just "{\"title\":\"Tiny\",\"body\":\"tiny text\",\"format\":\"markdown\"}")
+            assertStatusCode 201 resSmall
+            docSmall <- decodeBody resSmall :: IO Document
+
+            -- 4. Default query (status=all) returns all 3 ranked by storage_bytes DESC
+            resAll <- sendRequest app Http.methodGet "/api/me/storage-usage/documents" aliceReadHdrs Nothing
+            assertStatusCode 200 resAll
+            assertNoStoreHeader resAll
+            allUsage <- decodeBody resAll :: IO DocumentStorageUsageListResponse
+            nonNegativeIntValue allUsage.total `shouldBe` 3
+            map (.id) allUsage.documents `shouldBe` [docHist.id, docTrash.id, docSmall.id]
+            let sumItems :: Int64
+                sumItems = sum (map (nonNegativeInt64Value . (.storageBytes)) allUsage.documents)
+            nonNegativeInt64Value allUsage.totalStorageBytes `shouldBe` sumItems
+
+            -- Verify History Heavy has small current_bytes but huge history_bytes and revision == 2
+            case allUsage.documents of
+                (topItem : secondItem : _) -> do
+                    revisionNumberValue topItem.revision `shouldBe` 2
+                    fmap toText topItem.folder `shouldBe` Just "archive"
+                    topItem.deletedAt `shouldBe` Nothing
+                    nonNegativeInt64Value topItem.currentBytes `shouldSatisfy` (< 100)
+                    nonNegativeInt64Value topItem.historyBytes `shouldSatisfy` (> 16000)
+                    nonNegativeInt64Value topItem.storageBytes
+                        `shouldBe` (nonNegativeInt64Value topItem.currentBytes + nonNegativeInt64Value topItem.historyBytes)
+                    secondItem.deletedAt `shouldSatisfy` isJust
+                _ -> expectationFailure "Expected 3 document usage items"
+
+            -- 5. Status filters (active / trashed) and pagination (limit / offset)
+            resActive <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?status=active" aliceReadHdrs Nothing
+            assertStatusCode 200 resActive
+            activeUsage <- decodeBody resActive :: IO DocumentStorageUsageListResponse
+            nonNegativeIntValue activeUsage.total `shouldBe` 2
+            map (.id) activeUsage.documents `shouldBe` [docHist.id, docSmall.id]
+
+            resTrashed <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?status=trashed" aliceReadHdrs Nothing
+            assertStatusCode 200 resTrashed
+            trashedUsage <- decodeBody resTrashed :: IO DocumentStorageUsageListResponse
+            nonNegativeIntValue trashedUsage.total `shouldBe` 1
+            map (.id) trashedUsage.documents `shouldBe` [docTrash.id]
+
+            resPage <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?status=all&limit=1&offset=1" aliceReadHdrs Nothing
+            assertStatusCode 200 resPage
+            pageUsage <- decodeBody resPage :: IO DocumentStorageUsageListResponse
+            nonNegativeIntValue pageUsage.total `shouldBe` 3
+            nonNegativeInt64Value pageUsage.totalStorageBytes `shouldBe` sumItems
+            map (.id) pageUsage.documents `shouldBe` [docTrash.id]
+
+            -- Beyond-end offset preserves total and total_storage_bytes while returning empty page
+            resBeyond <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?status=all&limit=10&offset=10" aliceReadHdrs Nothing
+            assertStatusCode 200 resBeyond
+            beyondUsage <- decodeBody resBeyond :: IO DocumentStorageUsageListResponse
+            beyondUsage.documents `shouldBe` []
+            nonNegativeIntValue beyondUsage.total `shouldBe` 3
+            nonNegativeInt64Value beyondUsage.totalStorageBytes `shouldBe` sumItems
+
+            -- 6. Invalid query parameters rejected with 400 + exact field
+            resBadStatus <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?status=bogus" aliceReadHdrs Nothing
+            assertStatusCode 400 resBadStatus
+            errBadStatus <- decodeBody resBadStatus :: IO ApiError
+            errBadStatus.code `shouldBe` ErrValidation
+            errBadStatus.field `shouldBe` Just "status"
+
+            resBadLimit <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?limit=201" aliceReadHdrs Nothing
+            assertStatusCode 400 resBadLimit
+            errBadLimit <- decodeBody resBadLimit :: IO ApiError
+            errBadLimit.code `shouldBe` ErrValidation
+            errBadLimit.field `shouldBe` Just "limit"
+
+            resBadOffset <- sendRequest app Http.methodGet "/api/me/storage-usage/documents?offset=-1" aliceReadHdrs Nothing
+            assertStatusCode 400 resBadOffset
+            errBadOffset <- decodeBody resBadOffset :: IO ApiError
+            errBadOffset.code `shouldBe` ErrValidation
+            errBadOffset.field `shouldBe` Just "offset"
+
+            -- 7. Owner isolation: Bob sees zero documents
+            resBob <- sendRequest app Http.methodGet "/api/me/storage-usage/documents" bobReadHdrs Nothing
+            assertStatusCode 200 resBob
+            bobUsage <- decodeBody resBob :: IO DocumentStorageUsageListResponse
+            bobUsage.documents `shouldBe` []
+            nonNegativeIntValue bobUsage.total `shouldBe` 0
+            nonNegativeInt64Value bobUsage.totalStorageBytes `shouldBe` 0
 
 m71SessionsAndAccountDeleteApiSpec :: Spec
 m71SessionsAndAccountDeleteApiSpec = describe "M71 Phase 2 active sessions management and self-service account deletion" $ do

@@ -23,7 +23,7 @@ M0〜M91（全 92 件）が完了し、現在は **M92（文書別ストレー�
 
 ## 次のタスク
 
-- [ ] M92 Phase 1: 共通 DTO・専用読み取り API（`GET /api/me/storage-usage/documents`）・管理 CLI（`tamatsuzura-admin storage-usage`）・OpenAPI 契約・単体テスト実装
+- [x] M92 Phase 1: 共通 DTO・専用読み取り API（`GET /api/me/storage-usage/documents`）・管理 CLI（`tamatsuzura-admin storage-usage`）・OpenAPI 契約・単体テスト実装
 - [ ] M92 Phase 2: クライアント オンデマンド UI・遅延 CSS・日英 i18n・Playwright E2E・手動テスト手順更新・完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

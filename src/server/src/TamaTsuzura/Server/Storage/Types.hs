@@ -41,6 +41,8 @@ module TamaTsuzura.Server.Storage.Types
     , DatabaseIntegrityReport(..)
     , UserDbInfoRow(..)
     , DatabaseInfoReport(..)
+    , AdminDocumentStorageRow(..)
+    , AdminDocumentStorageReport(..)
       -- re-export
     , QuotaKind(..)
     , StorageError(..)
@@ -362,4 +364,34 @@ data DatabaseInfoReport = DatabaseInfoReport
       -- ^ 有効な公開共有リンク数
     , users                :: ![UserDbInfoRow]
       -- ^ ユーザー名昇順のユーザー別使用量一覧
+    } deriving (Eq, Show)
+
+-- | @storage-usage@ 管理 CLI 向けの文書別ストレージ使用量行。
+data AdminDocumentStorageRow = AdminDocumentStorageRow
+    { username     :: !Text
+      -- ^ 所有ユーザー名
+    , docId        :: !Text
+      -- ^ 文書 ID
+    , title        :: !Text
+      -- ^ 文書タイトル
+    , isTrashed    :: !Bool
+      -- ^ ゴミ箱内文書かどうか
+    , revision     :: !Int
+      -- ^ 現在の最新リビジョン番号 (総リビジョン件数)
+    , storageBytes :: !Int64
+      -- ^ 過去リビジョン・リンク索引を含む文書総使用バイト数
+    , currentBytes :: !Int64
+      -- ^ 現在のタイトルおよび本文の UTF-8 バイト数
+    , historyBytes :: !Int64
+      -- ^ 過去リビジョンおよびリンク索引等の差分バイト数
+    } deriving (Eq, Show)
+
+-- | @storage-usage@ 管理 CLI 向けの文書別ストレージ使用量レポート。
+data AdminDocumentStorageReport = AdminDocumentStorageReport
+    { totalDocuments    :: !Int
+      -- ^ 指定条件に一致する総文書数
+    , totalStorageBytes :: !Int64
+      -- ^ 指定条件に一致する全文書の @storage_bytes@ 合計
+    , documents         :: ![AdminDocumentStorageRow]
+      -- ^ @storage_bytes@ 降順の上位文書一覧
     } deriving (Eq, Show)

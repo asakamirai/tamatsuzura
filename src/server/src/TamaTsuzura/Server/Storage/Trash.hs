@@ -25,6 +25,8 @@ module TamaTsuzura.Server.Storage.Trash
     , getUserStorageUsageSummary
     , getUserStorageUsageSummaryAt
     , readStorageUsageSummaryInTx
+    , listDocumentStorageUsage
+    , listDocumentStorageUsageAt
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
     , updateUserTrashRetentionResult
@@ -37,8 +39,14 @@ import           Data.Int                               (Int64)
 import           Data.Text                              (Text)
 import           Data.Time.Clock                        (UTCTime, addUTCTime, getCurrentTime)
 import           Database.SQLite.Simple                 (FromRow(..), Only(..), field)
+import           TamaTsuzura.Common.Api
+    ( DocumentStatusFilter(..)
+    , ListLimit
+    , ListOffset
+    )
 import           TamaTsuzura.Common.Auth
-    ( StorageUsageResponse(..)
+    ( DocumentStorageUsageListResponse
+    , StorageUsageResponse(..)
     , TrashRetentionResponse(..)
     , UserId
     , validateTrashRetentionDays
@@ -85,6 +93,7 @@ import           TamaTsuzura.Server.Storage.Usage
     ( adjustUserStorageUsageInTx
     , adjustUserStorageUsageRawInTx
     , getUserStorageUsageInTx
+    , listDocumentStorageUsageInTx
     , readDocumentStorageBytesInTx
     )
 
@@ -359,6 +368,37 @@ getUserStorageUsageSummaryAt handle ownerId now = do
     case ePurged of
         Left err -> pure (Left err)
         Right _  -> runReadTx handle (readStorageUsageSummaryInTx handle.quotas ownerId)
+
+-- | 現在時刻基準で期限切れゴミ箱を遅延パージ (ゴミ箱対象時) したうえで、
+-- 指定ユーザーの文書別ストレージ使用量ランキング (過去リビジョン含む) を取得する。
+listDocumentStorageUsage ::
+       StorageHandle
+    -> UserId
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> ListOffset
+    -> IO (Either StorageError DocumentStorageUsageListResponse)
+listDocumentStorageUsage handle ownerId statusFilter limit offset = do
+    now <- getCurrentTime
+    listDocumentStorageUsageAt handle ownerId statusFilter limit offset now
+
+-- | 明示的な現在時刻基準で、指定ユーザーの文書別ストレージ使用量ランキングを取得する。
+-- @statusFilter == StatusActive@ の場合はゴミ箱パージ照会すらスキップし純粋な単一読み取りトランザクションのみ実行する。
+listDocumentStorageUsageAt ::
+       StorageHandle
+    -> UserId
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> ListOffset
+    -> UTCTime
+    -> IO (Either StorageError DocumentStorageUsageListResponse)
+listDocumentStorageUsageAt handle ownerId statusFilter limit offset now = do
+    ePre <- case statusFilter of
+        StatusActive -> pure (Right 0)
+        _            -> purgeExpiredTrashForUserAt handle ownerId now
+    case ePre of
+        Left err -> pure (Left err)
+        Right _  -> runReadTx handle (listDocumentStorageUsageInTx ownerId statusFilter limit offset)
 
 -- | 指定ユーザーのゴミ箱自動期限削除の保持日数を更新し、最新の使用量サマリを返す (旧互換・管理用)。
 updateUserTrashRetention ::

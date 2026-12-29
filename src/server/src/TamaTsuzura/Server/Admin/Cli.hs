@@ -18,6 +18,15 @@ import           Data.List                        (isPrefixOf)
 import           Data.Maybe                       (fromMaybe)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
+import           TamaTsuzura.Common.Api
+    ( DocumentStatusFilter(..)
+    , ListLimit
+    , defaultListLimitValue
+    , mkListLimit
+    , parseDocumentStatusFilter
+    )
+import           TamaTsuzura.Common.Text          (ToText(..))
+import           TamaTsuzura.Common.Validation    (maxListLimit, minListLimit)
 import           TamaTsuzura.Server.Storage
     ( WalCheckpointMode(..)
     , defaultWalCheckpointMode
@@ -67,6 +76,8 @@ data AdminCommand
       -- ^ @PRAGMA integrity_check@ による物理・索引整合性の検証
     | AdminDbInfo
       -- ^ DB/WAL サイズ・PRAGMA・ユーザー別使用量・期限切れセッション数等の運用診断表示
+    | AdminStorageUsage !(Maybe Text) !DocumentStatusFilter !ListLimit
+      -- ^ 文書別ストレージ使用量 (過去リビジョン含む) の容量降順ランキング表示 (username, status, limit)
     | AdminRevokeSessions !Text
       -- ^ 指定ユーザーの全アクティブセッションを強制失効する (username)
     deriving (Eq, Show)
@@ -100,6 +111,7 @@ adminUsageText = Txt.unlines
     , "  vacuum"
     , "  integrity-check"
     , "  db-info"
+    , "  storage-usage       [--username <name>] [--status all|active|trashed] [--limit <1..200>] (default: all, 50)"
     , "  backup              --output <path> (writes file with 0600 permissions)"
     , ""
     , "Security note: Passwords must be provided via --password-stdin (pipe or hidden TTY prompt) to avoid exposing secrets in argv or shell history."
@@ -124,6 +136,12 @@ data ResetPasswordAcc = ResetPasswordAcc
 data PurgeTrashAcc = PurgeTrashAcc
     { olderThanDays    :: !(Maybe Int)
     , useUserRetention :: !Bool
+    }
+
+data StorageUsageAcc = StorageUsageAcc
+    { usageUsername :: !(Maybe Text)
+    , usageStatus   :: !(Maybe DocumentStatusFilter)
+    , usageLimit    :: !(Maybe ListLimit)
     }
 
 -- | コマンドライン引数を純粋かつ構造的にパースする。
@@ -162,6 +180,7 @@ parseAdminArgs rawArgs = do
         , ("vacuum",              parseNoArgCmd "vacuum" AdminVacuum)
         , ("integrity-check",     parseNoArgCmd "integrity-check" AdminIntegrityCheck)
         , ("db-info",             parseNoArgCmd "db-info" AdminDbInfo)
+        , ("storage-usage",       parseStorageUsage)
         ]
 
     extractGlobalDbPath :: Maybe String -> [String] -> Either Text (Maybe String, [String])
@@ -338,3 +357,34 @@ parseAdminArgs rawArgs = do
         parseModeVal :: String -> Maybe WalCheckpointMode -> Either Text (Maybe WalCheckpointMode)
         parseModeVal _ (Just _) = Left "Duplicate option: --mode"
         parseModeVal rawMode Nothing = Just <$> parseWalCheckpointMode (Txt.pack rawMode)
+
+    parseStorageUsage :: [String] -> Either Text AdminCommand
+    parseStorageUsage subArgs = do
+        acc <- parseFlags
+            "storage-usage"
+            noCustomErr
+            [ ("--username", FlagValue (\ u st -> setOnce "--username" st.usageUsername (\ v -> st { usageUsername = Just v }) (Txt.pack u)))
+            , ("--status",   FlagValue parseStatusVal)
+            , ("--limit",    FlagValue parseLimitVal)
+            ]
+            StorageUsageAcc { usageUsername = Nothing, usageStatus = Nothing, usageLimit = Nothing }
+            subArgs
+        Right (AdminStorageUsage acc.usageUsername (fromMaybe StatusAll acc.usageStatus) (fromMaybe defaultListLimitValue acc.usageLimit))
+      where
+        parseStatusVal :: String -> StorageUsageAcc -> Either Text StorageUsageAcc
+        parseStatusVal rawStatus st = case st.usageStatus of
+            Just _  -> Left "Duplicate option: --status"
+            Nothing -> case parseDocumentStatusFilter (Txt.pack rawStatus) of
+                Left err -> Left (toText err)
+                Right s  -> Right st { usageStatus = Just s }
+
+        parseLimitVal :: String -> StorageUsageAcc -> Either Text StorageUsageAcc
+        parseLimitVal rawLim st = case st.usageLimit of
+            Just _  -> Left "Duplicate option: --limit"
+            Nothing -> case readMaybe rawLim :: Maybe Integer of
+                Just n
+                    | n >= toInteger minListLimit && n <= toInteger maxListLimit ->
+                        case mkListLimit (fromInteger n) of
+                            Left err -> Left (toText err)
+                            Right l  -> Right st { usageLimit = Just l }
+                _ -> Left "--limit must be an integer between 1 and 200"

@@ -564,6 +564,69 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/me/storage-usage/documents:
+    get:
+      tags:
+        - me
+      summary: List per-document storage usage (including past revisions) ordered by largest total bytes first
+      description: |
+        On-demand diagnostic endpoint that ranks the authenticated user's documents by total storage usage
+        (`storage_bytes` descending, then `updated_at` descending, then `id` ascending).
+        Uses the pre-maintained O(1) `documents.storage_bytes` counter (covering current title/body,
+        all append-only past revisions including snapshots/notes/labels, and extracted links) without
+        scanning `document_revisions`. `current_bytes` and `history_bytes` are computed only for the
+        returned page rows so normal listing, editing, and boot paths incur zero extra overhead.
+        When `status` includes trashed documents (`all` or `trashed`) and expired trash exists under
+        `trash_retention_days`, lazily purges expired trash before querying; acquires no SQLite write lock otherwise.
+      operationId: listDocumentStorageUsage
+      security:
+        - SessionCookie: []
+      parameters:
+        - name: status
+          in: query
+          description: Lifecycle filter (`all`, `active`, or `trashed`). Defaults to `all` so both active and trashed storage consumers are visible together.
+          required: false
+          schema:
+            type: string
+            enum:
+              - all
+              - active
+              - trashed
+            default: all
+        - name: limit
+          in: query
+          description: Maximum number of document usage entries to return per page (1..200). Defaults to 50.
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+            default: 50
+        - name: offset
+          in: query
+          description: Zero-based number of ranked documents to skip (0..). Defaults to 0.
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: Ranked per-document storage usage breakdown
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocumentStorageUsageListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/me/trash-retention:
     put:
       tags:
@@ -2677,6 +2740,84 @@ components:
           maximum: 3650
           description: Per-user automatic trash expiration period in days, or `null` when disabled
           example: 30
+
+    DocumentStorageUsageItem:
+      type: object
+      required:
+        - id
+        - title
+        - format
+        - folder
+        - deleted_at
+        - revision
+        - updated_at
+        - storage_bytes
+        - current_bytes
+        - history_bytes
+      properties:
+        id:
+          $ref: '#/components/schemas/DocumentId'
+        title:
+          $ref: '#/components/schemas/DocumentTitle'
+        format:
+          $ref: '#/components/schemas/DocumentFormat'
+        folder:
+          $ref: '#/components/schemas/NullableFolderPath'
+        deleted_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Soft-delete timestamp (UTC) when the document is in trash, or `null` when active
+          example: null
+        revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        updated_at:
+          type: string
+          format: date-time
+          description: Last update timestamp (UTC)
+          example: '2026-12-30T06:00:00Z'
+        storage_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total UTF-8 bytes occupied by this document including current title/body, all past revisions (diffs, checkpoints, notes, labels), and extracted links
+          example: 1048576
+        current_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: UTF-8 bytes occupied by the document's current title and body
+          example: 131072
+        history_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: UTF-8 bytes occupied by past revisions (diffs, snapshots, notes, labels) and extracted links (`max(0, storage_bytes - current_bytes)`)
+          example: 917504
+
+    DocumentStorageUsageListResponse:
+      type: object
+      required:
+        - documents
+        - total
+        - total_storage_bytes
+      properties:
+        documents:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocumentStorageUsageItem'
+          description: Ranked page of documents ordered by `storage_bytes DESC, updated_at DESC, id ASC`
+        total:
+          type: integer
+          minimum: 0
+          description: Total number of documents matching the requested `status` filter
+          example: 45
+        total_storage_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Sum of `storage_bytes` across all documents matching the requested `status` filter
+          example: 589824
 
     UpdateTrashRetentionRequest:
       type: object

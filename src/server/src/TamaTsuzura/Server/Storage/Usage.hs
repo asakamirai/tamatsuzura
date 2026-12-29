@@ -29,17 +29,50 @@ module TamaTsuzura.Server.Storage.Usage
       -- * 公開ストレージ操作
     , getUserStorageUsage
     , recalculateStorageUsage
+    , listDocumentStorageUsageInTx
+    , listAdminDocumentStorageUsage
     ) where
 
 import           Control.Monad                    (when)
 import           Data.Int                         (Int64)
+import           Data.Maybe                       (isJust)
 import           Data.Text                        (Text)
 import qualified Data.Text.Foreign                as TxtForeign
-import           Database.SQLite.Simple           (FromRow(..), Only(..), field)
-import           TamaTsuzura.Common.Auth          (UserId)
-import           TamaTsuzura.Common.Document      (DocumentBody, DocumentId, DocumentTitle, RevisionNumber, revisionNumberValue)
+import           Database.SQLite.Simple           (FromRow(..), NamedParam(..), Only(..), field)
+import qualified Database.SQLite.Simple           as SQLite
+import           TamaTsuzura.Common.Api
+    ( DocumentStatusFilter(..)
+    , ListLimit
+    , ListOffset
+    , listLimitValue
+    , listOffsetValue
+    )
+import           TamaTsuzura.Common.Auth
+    ( DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
+    , UserId
+    )
+import           TamaTsuzura.Common.Document
+    ( DocumentBody
+    , DocumentId
+    , DocumentTitle
+    , RevisionNumber
+    , mkDocumentId
+    , mkDocumentTitle
+    , mkFolderPath
+    , mkRevisionNumber
+    , parseDocumentFormat
+    , revisionNumberValue
+    )
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , clampNonNegativeInt64
+    , zeroNonNegativeInt
+    , zeroNonNegativeInt64
+    )
 import           TamaTsuzura.Common.Text          (ToText(..))
-import           TamaTsuzura.Server.Storage.Error (QuotaKind(..), StorageError(..))
+import           TamaTsuzura.Server.Storage.Error (QuotaKind(..), StorageError(..), mapValidationToCorrupted)
+import           TamaTsuzura.Server.Storage.Time  (unixMicrosToUtcTime)
 import           TamaTsuzura.Server.Storage.Tx
     ( StorageHandle
     , StorageTx
@@ -48,12 +81,16 @@ import           TamaTsuzura.Server.Storage.Tx
     , runReadTx
     , txExecute
     , txExecute_
+    , txLiftEither
     , txQuery
+    , txQueryNamed
     , txQuery_
     , txThrowError
     )
 import           TamaTsuzura.Server.Storage.Types
-    ( StorageRecalculateReport(..)
+    ( AdminDocumentStorageReport(..)
+    , AdminDocumentStorageRow(..)
+    , StorageRecalculateReport(..)
     , UserStorageQuotas(..)
     , UserStorageUsage(..)
     )
@@ -67,6 +104,60 @@ data UsageQuadRow = UsageQuadRow
 
 instance FromRow UsageQuadRow where
     fromRow = UsageQuadRow <$> field <*> field <*> field <*> field
+
+data DocUsageTotalDbRow = DocUsageTotalDbRow
+    { totalDocs  :: !Int
+    , totalBytes :: !Int64
+    }
+
+instance FromRow DocUsageTotalDbRow where
+    fromRow = DocUsageTotalDbRow <$> field <*> field
+
+data DocStorageUsageDbRow = DocStorageUsageDbRow
+    { docId        :: !Text
+    , title        :: !Text
+    , format       :: !Text
+    , folder       :: !(Maybe Text)
+    , deletedAt    :: !(Maybe Int64)
+    , revision     :: !Int
+    , updatedAt    :: !Int64
+    , storageBytes :: !Int64
+    , currentBytes :: !Int64
+    }
+
+instance FromRow DocStorageUsageDbRow where
+    fromRow =
+        DocStorageUsageDbRow
+            <$> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+
+data AdminDocStorageDbRow = AdminDocStorageDbRow
+    { username     :: !Text
+    , docId        :: !Text
+    , title        :: !Text
+    , deletedAt    :: !(Maybe Int64)
+    , revision     :: !Int
+    , storageBytes :: !Int64
+    , currentBytes :: !Int64
+    }
+
+instance FromRow AdminDocStorageDbRow where
+    fromRow =
+        AdminDocStorageDbRow
+            <$> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
+            <*> field
 
 -- | 'Text' の UTF-8 バイト長を 'Int64' として返す。
 utf8ByteLen :: Text -> Int64
@@ -403,3 +494,196 @@ getUserStorageUsage handle ownerId = runReadTx handle (getUserStorageUsageInTx o
 -- | 全文書および全ユーザーのストレージ使用バイトカウンタを実データから再集計して修復する (管理 CLI 向け)。
 recalculateStorageUsage :: StorageHandle -> IO (Either StorageError StorageRecalculateReport)
 recalculateStorageUsage handle = runImmediateTx handle recalculateStorageUsageInTx
+
+-- | 読み取り専用トランザクション内で指定ユーザーの文書別ストレージ使用量ランキングを取得する。
+-- @documents.storage_bytes@ (現在本文＋全過去リビジョン＋リンク索引の既存 O(1) 累積カウンタ) を用いてソートし、
+-- @current_bytes@ は返却対象ページの行に対してのみ算出するため @document_revisions@ を一切スキャンしない。
+listDocumentStorageUsageInTx ::
+       UserId
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> ListOffset
+    -> StorageTx 'ReadOnly DocumentStorageUsageListResponse
+listDocumentStorageUsageInTx ownerId statusFilter limit offset = do
+    let statusClause :: Text
+        statusClause = statusFilterSqlClause "deleted_at" statusFilter
+
+        baseWhere :: Text
+        baseWhere = " WHERE owner_id = :owner_id" <> statusClause
+
+        ownerParam :: [NamedParam]
+        ownerParam = [":owner_id" := toText ownerId]
+
+        totalSql :: SQLite.Query
+        totalSql = SQLite.Query
+            ("SELECT COUNT(*), COALESCE(SUM(storage_bytes), 0) FROM documents" <> baseWhere)
+
+    totalRows <- txQueryNamed totalSql ownerParam :: StorageTx 'ReadOnly [DocUsageTotalDbRow]
+    let (totalCnt, totalBytes) = case totalRows of
+            [row] -> (row.totalDocs, row.totalBytes)
+            _     -> (0, 0)
+
+    if totalCnt <= 0
+        then
+            pure DocumentStorageUsageListResponse
+                { documents         = []
+                , total             = zeroNonNegativeInt
+                , totalStorageBytes = zeroNonNegativeInt64
+                }
+        else do
+            let pageSql :: SQLite.Query
+                pageSql = SQLite.Query
+                    ( "SELECT d.id, d.title, d.format, d.folder, d.deleted_at, d.revision, d.updated_at,\
+                      \       d.storage_bytes,\
+                      \       LENGTH(CAST(d.title AS BLOB)) + LENGTH(CAST(d.body AS BLOB))\
+                      \ FROM (\
+                      \   SELECT seq_id\
+                      \   FROM documents"
+                        <> baseWhere
+                        <> " ORDER BY storage_bytes DESC, updated_at DESC, id ASC\
+                           \ LIMIT :limit OFFSET :offset\
+                           \ ) top_docs\
+                           \ INNER JOIN documents d ON d.seq_id = top_docs.seq_id\
+                           \ ORDER BY d.storage_bytes DESC, d.updated_at DESC, d.id ASC"
+                    )
+
+                pageParams :: [NamedParam]
+                pageParams =
+                    ownerParam
+                        <> [ ":limit"  := listLimitValue limit
+                           , ":offset" := listOffsetValue offset
+                           ]
+
+            rows <- txQueryNamed pageSql pageParams :: StorageTx 'ReadOnly [DocStorageUsageDbRow]
+            items <- txLiftEither (traverse decodeDocStorageUsageRow rows)
+            pure DocumentStorageUsageListResponse
+                { documents         = items
+                , total             = clampNonNegativeInt totalCnt
+                , totalStorageBytes = clampNonNegativeInt64 totalBytes
+                }
+
+-- | 管理 CLI (@storage-usage@) 向けに、指定ユーザーまたは全ユーザー横断の文書別ストレージ使用量ランキングを
+-- 読み取り専用トランザクションで取得する (書き込みロック非取得)。
+listAdminDocumentStorageUsage ::
+       StorageHandle
+    -> Maybe UserId
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> IO (Either StorageError AdminDocumentStorageReport)
+listAdminDocumentStorageUsage handle mOwnerId statusFilter limit =
+    runReadTx handle $ do
+        let ownerCond :: Text
+            ownerCond = case mOwnerId of
+                Just _  -> "d.owner_id = :owner_id"
+                Nothing -> "1 = 1"
+
+            statusCond :: Text
+            statusCond = statusFilterSqlClause "d.deleted_at" statusFilter
+
+            whereSql :: Text
+            whereSql = " WHERE " <> ownerCond <> statusCond
+
+            ownerParams :: [NamedParam]
+            ownerParams = case mOwnerId of
+                Just uid -> [":owner_id" := toText uid]
+                Nothing  -> []
+
+            totalSql :: SQLite.Query
+            totalSql = SQLite.Query
+                ("SELECT COUNT(*), COALESCE(SUM(d.storage_bytes), 0) FROM documents d" <> whereSql)
+
+        totalRows <- txQueryNamed totalSql ownerParams :: StorageTx 'ReadOnly [DocUsageTotalDbRow]
+        let (totalCnt, totalBytes) = case totalRows of
+                [row] -> (row.totalDocs, row.totalBytes)
+                _     -> (0, 0)
+
+        if totalCnt <= 0
+            then
+                pure AdminDocumentStorageReport
+                    { totalDocuments    = 0
+                    , totalStorageBytes = 0
+                    , documents         = []
+                    }
+            else do
+                let pageSql :: SQLite.Query
+                    pageSql = SQLite.Query
+                        ( "SELECT u.username, d.id, d.title, d.deleted_at, d.revision,\
+                          \       d.storage_bytes,\
+                          \       LENGTH(CAST(d.title AS BLOB)) + LENGTH(CAST(d.body AS BLOB))\
+                          \ FROM (\
+                          \   SELECT d.seq_id\
+                          \   FROM documents d"
+                            <> whereSql
+                            <> " ORDER BY d.storage_bytes DESC, d.updated_at DESC, d.id ASC\
+                               \ LIMIT :limit\
+                               \ ) top_docs\
+                               \ INNER JOIN documents d ON d.seq_id = top_docs.seq_id\
+                               \ INNER JOIN users u ON u.id = d.owner_id\
+                               \ ORDER BY d.storage_bytes DESC, d.updated_at DESC, d.id ASC"
+                        )
+
+                    pageParams :: [NamedParam]
+                    pageParams = ownerParams <> [":limit" := listLimitValue limit]
+
+                rows <- txQueryNamed pageSql pageParams :: StorageTx 'ReadOnly [AdminDocStorageDbRow]
+                pure AdminDocumentStorageReport
+                    { totalDocuments    = totalCnt
+                    , totalStorageBytes = totalBytes
+                    , documents         = map toAdminRow rows
+                    }
+  where
+    toAdminRow :: AdminDocStorageDbRow -> AdminDocumentStorageRow
+    toAdminRow row =
+        let storageB :: Int64
+            storageB = max 0 row.storageBytes
+
+            currentB :: Int64
+            currentB = max 0 row.currentBytes
+
+            historyB :: Int64
+            historyB = max 0 (storageB - currentB)
+        in  AdminDocumentStorageRow
+                { username     = row.username
+                , docId        = row.docId
+                , title        = row.title
+                , isTrashed    = isJust row.deletedAt
+                , revision     = row.revision
+                , storageBytes = storageB
+                , currentBytes = currentB
+                , historyBytes = historyB
+                }
+
+statusFilterSqlClause :: Text -> DocumentStatusFilter -> Text
+statusFilterSqlClause _          StatusAll     = ""
+statusFilterSqlClause deletedCol StatusActive  = " AND " <> deletedCol <> " IS NULL"
+statusFilterSqlClause deletedCol StatusTrashed = " AND " <> deletedCol <> " IS NOT NULL"
+
+decodeDocStorageUsageRow :: DocStorageUsageDbRow -> Either StorageError DocumentStorageUsageItem
+decodeDocStorageUsageRow row = do
+    docIdVal     <- mapValidationToCorrupted "id" (mkDocumentId row.docId)
+    titleVal     <- mapValidationToCorrupted "title" (mkDocumentTitle row.title)
+    formatVal    <- mapValidationToCorrupted "format" (parseDocumentFormat row.format)
+    folderVal    <- traverse (mapValidationToCorrupted "folder" . mkFolderPath) row.folder
+    revVal       <- mapValidationToCorrupted "revision" (mkRevisionNumber row.revision)
+    deletedAtVal <- traverse unixMicrosToUtcTime row.deletedAt
+    updatedAtVal <- unixMicrosToUtcTime row.updatedAt
+    let storageB :: Int64
+        storageB = max 0 row.storageBytes
+
+        currentB :: Int64
+        currentB = max 0 row.currentBytes
+
+        historyB :: Int64
+        historyB = max 0 (storageB - currentB)
+    Right DocumentStorageUsageItem
+        { id           = docIdVal
+        , title        = titleVal
+        , format       = formatVal
+        , folder       = folderVal
+        , deletedAt    = deletedAtVal
+        , revision     = revVal
+        , updatedAt    = updatedAtVal
+        , storageBytes = clampNonNegativeInt64 storageB
+        , currentBytes = clampNonNegativeInt64 currentB
+        , historyBytes = clampNonNegativeInt64 historyB
+        }

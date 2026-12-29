@@ -118,6 +118,8 @@ import           TamaTsuzura.Common.Auth
     , CsrfToken
     , DeleteAccountRequest(..)
     , DisplayName
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , LoginRequest(..)
     , Password
     , RegisterRequest(..)
@@ -154,7 +156,9 @@ import           TamaTsuzura.Common.Document
     , emptyDocumentBody
     , emptyDocumentTitle
     , emptyTagSet
+    , initialRevisionNumber
     , mkDocumentId
+    , mkDocumentTitle
     , mkFolderPath
     , mkTag
     , mkTagSet
@@ -173,6 +177,7 @@ import           TamaTsuzura.Common.Quantity
     , mkTrashRetentionDays
     , trashRetentionDaysValue
     , zeroNonNegativeInt
+    , zeroNonNegativeInt64
     )
 import           TamaTsuzura.Common.Search   (SearchMatchInfo(..))
 import           TamaTsuzura.Common.Template (UpsertTemplateRequest(..))
@@ -1022,6 +1027,60 @@ spec = do
             (Aeson.decode "{\"trash_retention_days\":null,\"purged_count\":-1}" :: Maybe TrashRetentionResponse)
                 `shouldBe` Nothing
             (Aeson.decode "{\"trash_retention_days\":0,\"purged_count\":0}" :: Maybe TrashRetentionResponse)
+                `shouldBe` Nothing
+
+            -- DocumentStorageUsageItem & DocumentStorageUsageListResponse (M92)
+            Right sampleDocId <- pure (mkDocumentId "doc-usage-1")
+            Right sampleTitle <- pure (mkDocumentTitle "Large Draft")
+            Right sampleFolder <- pure (mkFolderPath "novels/ch1")
+            let usageSampleTime :: UTCTime
+                usageSampleTime = UTCTime (fromGregorian 2026 12 30) (secondsToDiffTime 3600)
+                usageItem :: DocumentStorageUsageItem
+                usageItem = DocumentStorageUsageItem
+                    { id           = sampleDocId
+                    , title        = sampleTitle
+                    , format       = FormatMarkdown
+                    , folder       = Just sampleFolder
+                    , deletedAt    = Nothing
+                    , revision     = initialRevisionNumber
+                    , updatedAt    = usageSampleTime
+                    , storageBytes = clampNonNegativeInt64 65536
+                    , currentBytes = clampNonNegativeInt64 1024
+                    , historyBytes = clampNonNegativeInt64 64512
+                    }
+                usageList :: DocumentStorageUsageListResponse
+                usageList = DocumentStorageUsageListResponse
+                    { documents         = [usageItem]
+                    , total             = clampNonNegativeInt 1
+                    , totalStorageBytes = clampNonNegativeInt64 65536
+                    }
+                trashedRootItem :: DocumentStorageUsageItem
+                trashedRootItem = DocumentStorageUsageItem
+                    { id           = sampleDocId
+                    , title        = emptyDocumentTitle
+                    , format       = FormatPlainText
+                    , folder       = Nothing
+                    , deletedAt    = Just usageSampleTime
+                    , revision     = initialRevisionNumber
+                    , updatedAt    = usageSampleTime
+                    , storageBytes = clampNonNegativeInt64 128
+                    , currentBytes = clampNonNegativeInt64 128
+                    , historyBytes = zeroNonNegativeInt64
+                    }
+            Aeson.decode (Aeson.encode usageItem) `shouldBe` Just usageItem
+            Aeson.decode (Aeson.encode (Aeson.toJSON usageItem)) `shouldBe` Just usageItem
+            Aeson.decode (Aeson.encode trashedRootItem) `shouldBe` Just trashedRootItem
+            Aeson.decode (Aeson.encode usageList) `shouldBe` Just usageList
+            Aeson.decode (Aeson.encode (Aeson.toJSON usageList)) `shouldBe` Just usageList
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"folder\":null,\"deleted_at\":null,\"revision\":1,\"updated_at\":\"2026-12-30T01:00:00Z\",\"storage_bytes\":-1,\"current_bytes\":0,\"history_bytes\":0}" :: Maybe DocumentStorageUsageItem)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"folder\":null,\"deleted_at\":null,\"revision\":1,\"updated_at\":\"2026-12-30T01:00:00Z\",\"storage_bytes\":10,\"current_bytes\":-1,\"history_bytes\":0}" :: Maybe DocumentStorageUsageItem)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"id\":\"doc-1\",\"title\":\"T\",\"format\":\"markdown\",\"folder\":null,\"deleted_at\":null,\"revision\":1,\"updated_at\":\"2026-12-30T01:00:00Z\",\"storage_bytes\":10,\"current_bytes\":0,\"history_bytes\":-1}" :: Maybe DocumentStorageUsageItem)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"documents\":[],\"total\":-1,\"total_storage_bytes\":0}" :: Maybe DocumentStorageUsageListResponse)
+                `shouldBe` Nothing
+            (Aeson.decode "{\"documents\":[],\"total\":0,\"total_storage_bytes\":-1}" :: Maybe DocumentStorageUsageListResponse)
                 `shouldBe` Nothing
 
             -- DeleteTagRequest & RawDeleteTagRequest (M80 RF-API-05)

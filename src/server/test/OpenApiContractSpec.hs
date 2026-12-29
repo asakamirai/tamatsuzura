@@ -61,6 +61,8 @@ import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , RevokeSessionsResponse(..)
     , StorageUsageResponse(..)
     , TrashRetentionResponse(..)
@@ -440,6 +442,26 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         assertJsonMatchesSchema doc "ActiveSessionListResponse" (ActiveSessionListResponse [sessionInfo])
         assertJsonMatchesSchema doc "RevokeSessionsResponse" (RevokeSessionsResponse zeroNonNegativeInt)
         assertJsonMatchesSchema doc "StorageUsageResponse" usageResp
+        let sampleDocUsageItem :: DocumentStorageUsageItem
+            sampleDocUsageItem = DocumentStorageUsageItem
+                { id           = docId
+                , title        = title
+                , format       = FormatMarkdown
+                , folder       = Just folder
+                , deletedAt    = Nothing
+                , revision     = initialRevisionNumber
+                , updatedAt    = sampleTime
+                , storageBytes = zeroNonNegativeInt64
+                , currentBytes = zeroNonNegativeInt64
+                , historyBytes = zeroNonNegativeInt64
+                }
+        assertJsonMatchesSchema doc "DocumentStorageUsageItem" sampleDocUsageItem
+        assertJsonMatchesSchema doc "DocumentStorageUsageListResponse"
+            DocumentStorageUsageListResponse
+                { documents         = [sampleDocUsageItem]
+                , total             = clampNonNegativeInt 1
+                , totalStorageBytes = zeroNonNegativeInt64
+                }
         assertJsonMatchesSchema doc "TrashRetentionResponse"
             TrashRetentionResponse
                 { trashRetentionDays = Just retDays

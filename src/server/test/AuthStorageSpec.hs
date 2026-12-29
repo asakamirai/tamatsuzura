@@ -46,12 +46,20 @@ import           TamaTsuzura.Server.Storage.FileMode (getPosixPermissionBits, se
 import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , ApiErrorCode(..)
+    , CreateDocumentRequest(..)
+    , DocumentStatusFilter(..)
+    , UpdateDocumentRequest(..)
     , defaultCreateDocumentRequest
+    , defaultListLimitValue
+    , defaultListOffsetValue
     , emptySystemVersionInfo
+    , mkListLimit
+    , mkListOffset
     )
-import           TamaTsuzura.Server.App                 (ServerAppOptions(..), StorageBackend(..), mkServerApplicationIO)
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , UserProfile(..)
     , mkCsrfToken
     , mkDisplayName
@@ -60,7 +68,19 @@ import           TamaTsuzura.Common.Auth
     , mkUserId
     , mkUsername
     )
-import           TamaTsuzura.Common.Quantity       (mkTrashRetentionDays)
+import           TamaTsuzura.Common.Document
+    ( DocumentBody(..)
+    , DocumentFormat(..)
+    , DocumentTitle
+    , emptyTagSet
+    , mkDocumentId
+    , mkDocumentTitle
+    )
+import           TamaTsuzura.Common.Quantity
+    ( mkTrashRetentionDays
+    , nonNegativeInt64Value
+    , nonNegativeIntValue
+    )
 import           TamaTsuzura.Common.Share
     ( DocumentShareInfo(..)
     , DocumentShareStatusResponse(..)
@@ -70,6 +90,7 @@ import           TamaTsuzura.Common.Share
     , validateNewSharePasscode
     )
 import           TamaTsuzura.Common.Text           (ToText(..))
+import           TamaTsuzura.Server.App                 (ServerAppOptions(..), StorageBackend(..), mkServerApplicationIO)
 import           TamaTsuzura.Server.Admin
     ( AdminCommand(..)
     , AdminOptions(..)
@@ -105,9 +126,15 @@ import           TamaTsuzura.Server.Storage
     , checkDatabaseIntegrity
     , closeStoragePool
     , createDocument
+    , createDocumentAt
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
+    , listDocumentStorageUsageAt
+    , softDeleteDocument
+    , softDeleteDocumentAt
+    , updateDocument
+    , updateUserTrashRetentionAt
     , defaultUserStorageQuotas
     , getDocument
     , inMemoryStorageConfig
@@ -1247,6 +1274,168 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             msg2 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") AdminRecalculateStorage
             msg2 `shouldBe` "Recalculated storage usage for 1 user(s) / 1 document(s) (repaired 0 drifted user(s), 0 drifted document(s))"
+
+    it "M92 Phase 1: supports admin storage-usage CLI subcommand ranking per-document storage including past revisions" $
+        withTempDbPath "m92-admin-storage-usage.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+            adminUsageText `shouldSatisfy` Txt.isInfixOf "storage-usage"
+            parseAdminArgs ["storage-usage"] `shouldBe`
+                Right AdminOptions { dbPathOverride = Nothing, command = AdminStorageUsage Nothing StatusAll defaultListLimitValue }
+            Right lim10 <- pure (mkListLimit 10)
+            parseAdminArgs ["storage-usage", "--username", "alice", "--status", "trashed", "--limit", "10"] `shouldBe`
+                Right AdminOptions { dbPathOverride = Nothing, command = AdminStorageUsage (Just "alice") StatusTrashed lim10 }
+            parseAdminArgs ["storage-usage", "--limit", "0"] `shouldSatisfy` isLeft
+            parseAdminArgs ["storage-usage", "--limit", "18446744073709551626"] `shouldSatisfy` isLeft
+            parseAdminArgs ["storage-usage", "--status", "invalid"] `shouldSatisfy` isLeft
+            parseAdminArgs ["storage-usage", "--limit", "10", "--limit", "20"] `shouldSatisfy` isLeft
+
+            aliceName <- mustRight (mkUsername "m92_cli_alice")
+            bobName   <- mustRight (mkUsername "m92_cli_bob")
+            pw <- mustRight (mkPassword "m92-secret-pass-1")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            alice <- mustRight =<< withStorage cfg (\ h -> createUser h aliceName Nothing pwHash)
+            bob   <- mustRight =<< withStorage cfg (\ h -> createUser h bobName Nothing pwHash)
+
+            -- Empty DB reports documents_detail=none
+            emptyOut <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage Nothing StatusAll defaultListLimitValue)
+            emptyOut `shouldBe` "documents=0/0 total_storage_bytes=0 status=all\ndocuments_detail=none"
+
+            -- Alice doc 1: starts large (20 KiB), then edited down to tiny body (10 B) so past revisions dominate!
+            tHist <- mustRight (mkDocumentTitle "Heavy History Doc")
+            tSmall <- mustRight (mkDocumentTitle "Small Active Doc")
+            tTrash <- mustRight (mkDocumentTitle "Trashed Medium Doc")
+            let mkReq :: DocumentTitle -> Text -> CreateDocumentRequest
+                mkReq ttl bodyTxt = CreateDocumentRequest
+                    { title         = ttl
+                    , body          = DocumentBody bodyTxt
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = False
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+            docHist <- mustRight =<< withStorage cfg (\ h -> createDocument h alice.profile.id (mkReq tHist (Txt.replicate 20000 "a")))
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocument h alice.profile.id docHist.id UpdateDocumentRequest
+                { title         = tHist
+                , body          = DocumentBody "tiny body"
+                , format        = docHist.format
+                , folder        = docHist.folder
+                , tags          = docHist.tags
+                , isPinned      = Just docHist.isPinned
+                , baseRevision  = Just docHist.revision
+                , baseUpdatedAt = Nothing
+                , revisionNote  = Nothing
+                , snapshotLabel = Nothing
+                })
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocument h alice.profile.id (mkReq tSmall "small"))
+            docTrash <- mustRight =<< withStorage cfg (\ h -> createDocument h bob.profile.id (mkReq tTrash (Txt.replicate 4000 "b")))
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocument h bob.profile.id docTrash.id)
+
+            -- All users ranking: Heavy History Doc (rev 2, large history_bytes) must rank #1 ahead of Bob's trashed 4 KiB doc
+            allOut <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage Nothing StatusAll defaultListLimitValue)
+            let outLines :: [Text]
+                outLines = Txt.lines allOut
+            length outLines `shouldBe` 4
+            case outLines of
+                (hdr : firstRow : secondRow : thirdRow : _) -> do
+                    hdr `shouldSatisfy` Txt.isPrefixOf "documents=3/3 "
+                    hdr `shouldSatisfy` Txt.isInfixOf "status=all"
+                    firstRow `shouldSatisfy` Txt.isPrefixOf "@m92_cli_alice\t"
+                    firstRow `shouldSatisfy` Txt.isInfixOf "revisions=2\t"
+                    firstRow `shouldSatisfy` Txt.isInfixOf "title=Heavy History Doc"
+                    secondRow `shouldSatisfy` Txt.isPrefixOf "@m92_cli_bob\t"
+                    secondRow `shouldSatisfy` Txt.isInfixOf "status=trashed\t"
+                    thirdRow `shouldSatisfy` Txt.isInfixOf "title=Small Active Doc"
+                _ -> expectationFailure ("Unexpected storage-usage output: " <> Txt.unpack allOut)
+
+            -- Scoped by --username and --status active / trashed
+            Right lim1 <- pure (mkListLimit 1)
+            aliceTop1 <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage (Just "m92_cli_alice") StatusActive lim1)
+            aliceTop1 `shouldSatisfy` Txt.isPrefixOf "documents=1/2 "
+            aliceTop1 `shouldSatisfy` Txt.isInfixOf "user=@m92_cli_alice"
+            aliceTop1 `shouldSatisfy` Txt.isInfixOf "title=Heavy History Doc"
+
+            trashedOut <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage Nothing StatusTrashed defaultListLimitValue)
+            trashedOut `shouldSatisfy` Txt.isPrefixOf "documents=1/1 "
+            trashedOut `shouldSatisfy` Txt.isInfixOf "status=trashed"
+            trashedOut `shouldSatisfy` Txt.isInfixOf "title=Trashed Medium Doc"
+
+            eMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage (Just "no_such_user") StatusAll defaultListLimitValue)
+            eMissing `shouldSatisfy` isLeft
+
+    it "M92 Phase 1: listDocumentStorageUsageAt verifies UTF-8 bytes, tie-breaking, pagination beyond end, and conditional lazy trash purge" $
+        withTempDbPath "m92-storage-usage-edge.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+                t0 :: UTCTime
+                t0 = UTCTime (fromGregorian 2026 12 1) (picosecondsToDiffTime 0)
+                t1 :: UTCTime
+                t1 = addUTCTime 60 t0
+                tExpired :: UTCTime
+                tExpired = addUTCTime (10 * 86400) t0
+            uname <- mustRight (mkUsername "m92_edge_user")
+            pw <- mustRight (mkPassword "m92-edge-pass-1")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            user <- mustRight =<< withStorage cfg (\ h -> createUser h uname Nothing pwHash)
+
+            -- Multi-byte UTF-8 title & body (each Japanese char = 3 UTF-8 bytes)
+            idA <- mustRight (mkDocumentId "doc-tie-a")
+            idB <- mustRight (mkDocumentId "doc-tie-b")
+            idC <- mustRight (mkDocumentId "doc-tie-c")
+            idTrash <- mustRight (mkDocumentId "doc-expired-trash")
+            ttlJp <- mustRight (mkDocumentTitle "日本語") -- 9 UTF-8 bytes
+            let mkJpReq :: Text -> CreateDocumentRequest
+                mkJpReq bodyTxt = CreateDocumentRequest
+                    { title         = ttlJp
+                    , body          = DocumentBody bodyTxt
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = False
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+            -- idA and idB share identical storage_bytes and identical updatedAt t0 -> id ASC tie-break puts idA before idB
+            -- idC has identical storage_bytes but newer updatedAt t1 -> updatedAt DESC puts idC first
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h user.profile.id idB t0 (mkJpReq "あいうえ")) -- 12 UTF-8 bytes
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h user.profile.id idA t0 (mkJpReq "あいうえ"))
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h user.profile.id idC t1 (mkJpReq "あいうえ"))
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h user.profile.id idTrash t0 (mkJpReq "ごみ箱テスト"))
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h user.profile.id idTrash t0)
+
+            -- Configure 7-day trash retention at t0 (not yet expired at t0)
+            ret7 <- mustRight (mkTrashRetentionDays 7)
+            _ <- mustRight =<< withStorage cfg (\ h -> updateUserTrashRetentionAt h user.profile.id (Just ret7) t0)
+
+            -- StatusActive at tExpired must NOT trigger lazy trash purge; verify tie-breaking & UTF-8 byte lengths
+            activeRes <- mustRight =<< withStorage cfg (\ h -> listDocumentStorageUsageAt h user.profile.id StatusActive defaultListLimitValue defaultListOffsetValue tExpired)
+            nonNegativeIntValue activeRes.total `shouldBe` 3
+            map (.id) activeRes.documents `shouldBe` [idC, idA, idB]
+            case activeRes.documents of
+                (firstItem : _) -> do
+                    -- current_bytes = 9 (title) + 12 (body) = 21 bytes; initial revision adds title (9 bytes) => storage_bytes = 30, history_bytes = 9
+                    nonNegativeInt64Value firstItem.currentBytes `shouldBe` 21
+                    nonNegativeInt64Value firstItem.historyBytes `shouldBe` 9
+                    nonNegativeInt64Value firstItem.storageBytes `shouldBe` 30
+                [] -> expectationFailure "Expected active document usage items"
+
+            -- Verify expired trash still exists before StatusAll query (proving StatusActive did not purge it)
+            beforePurge <- mustRight =<< withStorage cfg (\ h -> listDocumentStorageUsageAt h user.profile.id StatusTrashed defaultListLimitValue defaultListOffsetValue t0)
+            nonNegativeIntValue beforePurge.total `shouldBe` 1
+
+            -- StatusAll at tExpired MUST lazily purge expired trash and return only the 3 active docs
+            afterPurge <- mustRight =<< withStorage cfg (\ h -> listDocumentStorageUsageAt h user.profile.id StatusAll defaultListLimitValue defaultListOffsetValue tExpired)
+            nonNegativeIntValue afterPurge.total `shouldBe` 3
+            map (.id) afterPurge.documents `shouldBe` [idC, idA, idB]
+
+            -- Offset beyond end preserves total & totalStorageBytes
+            off10 <- mustRight (mkListOffset 10)
+            beyondRes <- mustRight =<< withStorage cfg (\ h -> listDocumentStorageUsageAt h user.profile.id StatusActive defaultListLimitValue off10 tExpired)
+            beyondRes.documents `shouldBe` []
+            nonNegativeIntValue beyondRes.total `shouldBe` 3
+            nonNegativeInt64Value beyondRes.totalStorageBytes `shouldBe` 90
 
     it "M71 Phase 2: summarizes User-Agent/IP safely and manages per-session / revoke-others lifecycle" $
         withTempDbPath "m71-p2-sessions.sqlite3" $ \ dbPath -> do

@@ -72,6 +72,7 @@ module TamaTsuzura.Server.Api
     , RevisionListQueryTag
     , CompareRevisionsQueryTag
     , WorkspaceBootstrapQueryTag
+    , DocumentStorageUsageQueryTag
     , RawDocumentListQuery(..)
     , emptyRawDocumentListQuery
     , parseDocumentListQuery
@@ -85,6 +86,9 @@ module TamaTsuzura.Server.Api
     , WorkspaceBootstrapQuery(..)
     , defaultWorkspaceBootstrapQuery
     , parseWorkspaceBootstrapQuery
+    , DocumentStorageUsageQuery(..)
+    , defaultDocumentStorageUsageQuery
+    , parseDocumentStorageUsageQuery
     , parseDiffContextParam
     , parseFoldersStatusQuery
     , parseDocumentIdParam
@@ -179,6 +183,7 @@ import           TamaTsuzura.Common.Api.Raw
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse
     , AuthSessionResponse
+    , DocumentStorageUsageListResponse
     , RevokeSessionsResponse
     , StorageUsageResponse
     , TrashRetentionResponse
@@ -210,6 +215,8 @@ import           TamaTsuzura.Server.Api.Params
     , DocumentIdParam(..)
     , DocumentListQueryTag
     , DocumentStatusParam(..)
+    , DocumentStorageUsageQuery(..)
+    , DocumentStorageUsageQueryTag
     , ParseQueryRecord(..)
     , QueryRecord
     , RawDocumentListQuery(..)
@@ -226,6 +233,7 @@ import           TamaTsuzura.Server.Api.Params
     , apiErrorHttpStatus
     , apiErrorToServerError
     , decodeTaggedFieldError
+    , defaultDocumentStorageUsageQuery
     , defaultRevisionListQuery
     , defaultWorkspaceBootstrapQuery
     , emptyRawDocumentListQuery
@@ -236,6 +244,7 @@ import           TamaTsuzura.Server.Api.Params
     , parseDiffContextParam
     , parseDocumentIdParam
     , parseDocumentListQuery
+    , parseDocumentStorageUsageQuery
     , parseFoldersStatusQuery
     , parseRevisionListQuery
     , parseRevisionNumberParam
@@ -408,6 +417,11 @@ type MeApi
       :<|> "storage-usage"
         :> SessionAuth
         :> Get '[JSON] StorageUsageResponse
+      :<|> "storage-usage"
+        :> "documents"
+        :> SessionAuth
+        :> QueryRecord DocumentStorageUsageQueryTag DocumentStorageUsageQuery
+        :> Get '[JSON] DocumentStorageUsageListResponse
       :<|> "trash-retention"
         :> SessionCsrfAuth
         :> ReqBody '[JSON] UpdateTrashRetentionRequest
@@ -851,6 +865,8 @@ resolveApiRoutePolicy method segs = case (method, segs) of
     (m, ["api", "me", "delete"]) | m == Http.methodPost ->
         writeAuthPolicy { slidingExtension = False, emitAuthUserIdHeader = False }
     (m, ["api", "me", "storage-usage"]) | m == Http.methodGet ->
+        readAuthPolicy
+    (m, ["api", "me", "storage-usage", "documents"]) | m == Http.methodGet ->
         readAuthPolicy
     (m, ["api", "me", "trash-retention"]) | m == Http.methodPut ->
         writeAuthPolicy

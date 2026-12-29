@@ -16,6 +16,7 @@ import qualified Data.Text                       as Txt
 import           Data.Time.Format                (defaultTimeLocale, formatTime)
 import qualified System.Directory.OsPath         as DirOS
 import qualified System.OsPath                   as OS
+import           TamaTsuzura.Common.Api          (DocumentStatusFilter, ListLimit)
 import           TamaTsuzura.Common.Auth
     ( DisplayName
     , UserProfile(..)
@@ -30,7 +31,9 @@ import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Server.Admin.Cli    (AdminCommand(..), PasswordInputSource(..))
 import           TamaTsuzura.Server.Auth.Crypto  (PasswordHashParams, hashPassword)
 import           TamaTsuzura.Server.Storage
-    ( DatabaseInfoReport(..)
+    ( AdminDocumentStorageReport(..)
+    , AdminDocumentStorageRow(..)
+    , DatabaseInfoReport(..)
     , DatabaseIntegrityReport(..)
     , SqlitePragmas(..)
     , StorageConfig(..)
@@ -45,6 +48,7 @@ import           TamaTsuzura.Server.Storage
     , backupDatabase
     , checkDatabaseIntegrity
     , inspectDatabaseInfo
+    , listAdminDocumentStorageUsage
     , purgeTrashedDocuments
     , purgeTrashedDocumentsByUserRetention
     , recalculateStorageUsage
@@ -125,6 +129,7 @@ dispatchExistingDbCommand storageCfg hashParams ipv6PrefixBits readStdinPw cmd =
     AdminVacuum                    -> handleVacuum storageCfg
     AdminIntegrityCheck            -> handleIntegrityCheck storageCfg
     AdminDbInfo                    -> handleDbInfo storageCfg
+    AdminStorageUsage mU st lim    -> handleStorageUsage storageCfg mU st lim
 
 -- ---------------------------------------------------------------------------
 -- ユーザー・セッション管理コマンド
@@ -300,6 +305,20 @@ handleDbInfo :: StorageConfig -> IO (Either Text Text)
 handleDbInfo storageCfg =
     runStorageResult storageCfg (`inspectDatabaseInfo` storageCfg.target) formatDbInfoReport
 
+handleStorageUsage ::
+       StorageConfig
+    -> Maybe Text
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> IO (Either Text Text)
+handleStorageUsage storageCfg Nothing statusFilter limit =
+    runStorageResult storageCfg (\ h -> listAdminDocumentStorageUsage h Nothing statusFilter limit) (formatAdminStorageReport Nothing statusFilter)
+handleStorageUsage storageCfg (Just rawUname) statusFilter limit =
+    case mkUsername rawUname of
+        Left vErr   -> pure (Left (toText vErr))
+        Right uname ->
+            withExistingUser storageCfg uname (\ h stored -> listAdminDocumentStorageUsage h (Just stored.profile.id) statusFilter limit) (formatAdminStorageReport (Just uname) statusFilter)
+
 -- ---------------------------------------------------------------------------
 -- 共通ヘルパ・フォーマッタ
 -- ---------------------------------------------------------------------------
@@ -450,6 +469,60 @@ formatUserDbRow row =
         <> Txt.pack (show row.usage.templatesBytes)
         <> "\ttotal_bytes="
         <> Txt.pack (show (totalStorageBytes row.usage))
+
+formatAdminStorageReport :: Maybe Username -> DocumentStatusFilter -> AdminDocumentStorageReport -> Text
+formatAdminStorageReport mUser statusFilter report =
+    let userSuffix :: Text
+        userSuffix = case mUser of
+            Nothing -> ""
+            Just u  -> " user=@" <> toText u
+
+        headerLine :: Text
+        headerLine =
+            "documents="
+                <> Txt.pack (show (length report.documents))
+                <> "/"
+                <> Txt.pack (show report.totalDocuments)
+                <> " total_storage_bytes="
+                <> Txt.pack (show report.totalStorageBytes)
+                <> " status="
+                <> toText statusFilter
+                <> userSuffix
+
+        docLines :: [Text]
+        docLines = case report.documents of
+            []   -> ["documents_detail=none"]
+            rows -> map formatDocRow rows
+    in  Txt.intercalate "\n" (headerLine : docLines)
+  where
+    formatDocRow :: AdminDocumentStorageRow -> Text
+    formatDocRow row =
+        let statusLabel :: Text
+            statusLabel = if row.isTrashed then "trashed" else "active"
+
+            cleanTitle :: Text
+            cleanTitle = Txt.map sanitizeChar row.title
+        in  "@"
+                <> row.username
+                <> "\tid="
+                <> row.docId
+                <> "\tstatus="
+                <> statusLabel
+                <> "\trevisions="
+                <> Txt.pack (show row.revision)
+                <> "\tstorage_bytes="
+                <> Txt.pack (show row.storageBytes)
+                <> "\tcurrent_bytes="
+                <> Txt.pack (show row.currentBytes)
+                <> "\thistory_bytes="
+                <> Txt.pack (show row.historyBytes)
+                <> "\ttitle="
+                <> cleanTitle
+
+    sanitizeChar :: Char -> Char
+    sanitizeChar ch
+        | Char.isControl ch = ' '
+        | otherwise         = ch
 
 formatStorageErr :: StorageError -> Text
 formatStorageErr (UsernameAlreadyExists u)      = "Username already exists: @" <> toText u

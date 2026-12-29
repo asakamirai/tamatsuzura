@@ -18,6 +18,9 @@ module TamaTsuzura.Server.Storage
     , getUserStorageUsage
     , getUserStorageUsageSummary
     , getUserStorageUsageSummaryAt
+    , listDocumentStorageUsage
+    , listDocumentStorageUsageAt
+    , listAdminDocumentStorageUsage
     , updateUserTrashRetention
     , updateUserTrashRetentionAt
     , updateUserTrashRetentionResult
@@ -127,6 +130,8 @@ module TamaTsuzura.Server.Storage
     , DatabaseIntegrityReport(..)
     , UserDbInfoRow(..)
     , DatabaseInfoReport(..)
+    , AdminDocumentStorageRow(..)
+    , AdminDocumentStorageReport(..)
     , BusyTimeoutMs
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -252,6 +257,8 @@ import           TamaTsuzura.Server.Storage.Templates
 import           TamaTsuzura.Server.Storage.Trash
     ( getUserStorageUsageSummary
     , getUserStorageUsageSummaryAt
+    , listDocumentStorageUsage
+    , listDocumentStorageUsageAt
     , permanentDeleteDocument
     , purgeExpiredTrashForUserAt
     , purgeTrashedDocuments
@@ -272,7 +279,9 @@ import           TamaTsuzura.Server.Storage.Tx
     , runStorageWith
     )
 import           TamaTsuzura.Server.Storage.Types
-    ( BusyTimeoutMs
+    ( AdminDocumentStorageReport(..)
+    , AdminDocumentStorageRow(..)
+    , BusyTimeoutMs
     , DatabaseInfoReport(..)
     , DatabaseIntegrityReport(..)
     , JournalMode(..)
@@ -313,6 +322,7 @@ import           TamaTsuzura.Server.Storage.Types
     )
 import           TamaTsuzura.Server.Storage.Usage
     ( getUserStorageUsage
+    , listAdminDocumentStorageUsage
     , recalculateStorageUsage
     )
 import           TamaTsuzura.Server.Storage.Workspace

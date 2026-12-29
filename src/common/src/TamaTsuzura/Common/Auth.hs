@@ -41,6 +41,8 @@ module TamaTsuzura.Common.Auth
     , RevokeSessionsResponse(..)
     , AuthSessionResponse(..)
     , StorageUsageResponse(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , UpdateTrashRetentionRequest(..)
     , TrashRetentionResponse(..)
     , validateTrashRetentionDays
@@ -55,6 +57,13 @@ import           Data.Text                     (Text)
 import qualified Data.Text                     as Txt
 import qualified Data.Text.Foreign             as TxtForeign
 import           Data.Time.Clock               (UTCTime)
+import           TamaTsuzura.Common.Document
+    ( DocumentFormat
+    , DocumentId
+    , DocumentTitle
+    , FolderPath
+    , RevisionNumber
+    )
 import           TamaTsuzura.Common.Quantity
     ( NonNegativeInt
     , NonNegativeInt64
@@ -739,6 +748,103 @@ instance FromJSON StorageUsageResponse where
             <*> obj Aeson..:  "max_total_storage_bytes_per_user"
             <*> obj Aeson..:  "max_revisions_per_document"
             <*> obj Aeson..:? "trash_retention_days"
+
+-- | 文書単位のストレージ使用量内訳エントリ (@GET /api/me/storage-usage/documents@)。
+-- @storageBytes@ は現在本文・全過去リビジョン・リンク索引を含む総容量を表し、
+-- @currentBytes@ は現在のタイトル＋本文、@historyBytes@ は過去リビジョンおよびリンク索引等の差分バイト数を表す。
+data DocumentStorageUsageItem = DocumentStorageUsageItem
+    { id           :: !DocumentId
+      -- ^ 文書の一意な識別子
+    , title        :: !DocumentTitle
+      -- ^ 文書タイトル (空文字可)
+    , format       :: !DocumentFormat
+      -- ^ 文書フォーマット種別
+    , folder       :: !(Maybe FolderPath)
+      -- ^ 所属フォルダパス (ルート直下は 'Nothing')
+    , deletedAt    :: !(Maybe UTCTime)
+      -- ^ ゴミ箱内の場合は論理削除日時 (UTC)、稼働中文書は 'Nothing'
+    , revision     :: !RevisionNumber
+      -- ^ 現在の最新リビジョン番号 (追記型履歴の総リビジョン件数と一致)
+    , updatedAt    :: !UTCTime
+      -- ^ 最終更新日時 (UTC)
+    , storageBytes :: !NonNegativeInt64
+      -- ^ 過去リビジョン・リンク索引を含む文書総使用バイト数 (UTF-8 バイト)
+    , currentBytes :: !NonNegativeInt64
+      -- ^ 現在のタイトルおよび本文の UTF-8 バイト数
+    , historyBytes :: !NonNegativeInt64
+      -- ^ 過去リビジョン・スナップショット・メモ・ラベル・リンク索引等の使用バイト数 (@max 0 (storageBytes - currentBytes)@)
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentStorageUsageItem where
+    toJSON item = Aeson.object
+        [ "id"            Aeson..= item.id
+        , "title"         Aeson..= item.title
+        , "format"        Aeson..= item.format
+        , "folder"        Aeson..= item.folder
+        , "deleted_at"    Aeson..= item.deletedAt
+        , "revision"      Aeson..= item.revision
+        , "updated_at"    Aeson..= item.updatedAt
+        , "storage_bytes" Aeson..= item.storageBytes
+        , "current_bytes" Aeson..= item.currentBytes
+        , "history_bytes" Aeson..= item.historyBytes
+        ]
+
+    toEncoding item = Aeson.pairs
+        (  "id"            Aeson..= item.id
+        <> "title"         Aeson..= item.title
+        <> "format"        Aeson..= item.format
+        <> "folder"        Aeson..= item.folder
+        <> "deleted_at"    Aeson..= item.deletedAt
+        <> "revision"      Aeson..= item.revision
+        <> "updated_at"    Aeson..= item.updatedAt
+        <> "storage_bytes" Aeson..= item.storageBytes
+        <> "current_bytes" Aeson..= item.currentBytes
+        <> "history_bytes" Aeson..= item.historyBytes
+        )
+
+instance FromJSON DocumentStorageUsageItem where
+    parseJSON = Aeson.withObject "DocumentStorageUsageItem" $ \ obj ->
+        DocumentStorageUsageItem
+            <$> obj Aeson..:  "id"
+            <*> obj Aeson..:  "title"
+            <*> obj Aeson..:  "format"
+            <*> obj Aeson..:? "folder"
+            <*> obj Aeson..:? "deleted_at"
+            <*> obj Aeson..:  "revision"
+            <*> obj Aeson..:  "updated_at"
+            <*> obj Aeson..:  "storage_bytes"
+            <*> obj Aeson..:  "current_bytes"
+            <*> obj Aeson..:  "history_bytes"
+
+-- | 文書別ストレージ使用量ランキング応答 DTO (@GET /api/me/storage-usage/documents@)。
+data DocumentStorageUsageListResponse = DocumentStorageUsageListResponse
+    { documents         :: ![DocumentStorageUsageItem]
+      -- ^ @storage_bytes@ 降順 (@updated_at@ 降順・@id@ 昇順タイブレーク) の文書使用量ページ
+    , total             :: !NonNegativeInt
+      -- ^ 指定ステータス条件に一致する総文書件数
+    , totalStorageBytes :: !NonNegativeInt64
+      -- ^ 指定ステータス条件に一致する全文書の @storage_bytes@ 合計 (占有率算出用)
+    } deriving (Eq, Show)
+
+instance ToJSON DocumentStorageUsageListResponse where
+    toJSON res = Aeson.object
+        [ "documents"           Aeson..= res.documents
+        , "total"               Aeson..= res.total
+        , "total_storage_bytes" Aeson..= res.totalStorageBytes
+        ]
+
+    toEncoding res = Aeson.pairs
+        (  "documents"           Aeson..= res.documents
+        <> "total"               Aeson..= res.total
+        <> "total_storage_bytes" Aeson..= res.totalStorageBytes
+        )
+
+instance FromJSON DocumentStorageUsageListResponse where
+    parseJSON = Aeson.withObject "DocumentStorageUsageListResponse" $ \ obj ->
+        DocumentStorageUsageListResponse
+            <$> obj Aeson..: "documents"
+            <*> obj Aeson..: "total"
+            <*> obj Aeson..: "total_storage_bytes"
 
 -- | ゴミ箱自動期限削除の保持期間更新 API (@PUT /api/me/trash-retention@) のリクエスト DTO。
 -- @trash_retention_days@ を @null@ にすると自動削除を無効化する。

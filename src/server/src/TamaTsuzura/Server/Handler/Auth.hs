@@ -67,6 +67,7 @@ import           TamaTsuzura.Server.Config                    (AuthSessionConfig
 import           TamaTsuzura.Server.Handler.Account
     ( handleChangePassword
     , handleDeleteAccount
+    , handleGetDocumentStorageUsage
     , handleGetStorageUsage
     , handleListActiveSessions
     , handleRevokeAllSessions
@@ -132,6 +133,7 @@ meHandlers authCfg storageRunner =
         :<|> handleChangePassword authCfg storageRunner
         :<|> handleDeleteAccount authCfg storageRunner
         :<|> handleGetStorageUsage storageRunner
+        :<|> handleGetDocumentStorageUsage storageRunner
         :<|> handleUpdateTrashRetention storageRunner
         :<|> handleGetUserPreferences storageRunner
         :<|> handleUpsertUserPreferences storageRunner

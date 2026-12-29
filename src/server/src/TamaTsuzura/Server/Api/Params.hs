@@ -31,6 +31,7 @@ module TamaTsuzura.Server.Api.Params
     , RevisionListQueryTag
     , CompareRevisionsQueryTag
     , WorkspaceBootstrapQueryTag
+    , DocumentStorageUsageQueryTag
       -- * リクエストパラメータ検証型・関数
     , RawDocumentListQuery(..)
     , emptyRawDocumentListQuery
@@ -45,6 +46,9 @@ module TamaTsuzura.Server.Api.Params
     , WorkspaceBootstrapQuery(..)
     , defaultWorkspaceBootstrapQuery
     , parseWorkspaceBootstrapQuery
+    , DocumentStorageUsageQuery(..)
+    , defaultDocumentStorageUsageQuery
+    , parseDocumentStorageUsageQuery
     , parseDiffContextParam
     , parseFoldersStatusQuery
     , parseDocumentIdParam
@@ -90,7 +94,7 @@ import           TamaTsuzura.Common.Api
     , BootstrapSection
     , DocumentListQuery(..)
     , DocumentSortOrder
-    , DocumentStatusFilter
+    , DocumentStatusFilter(..)
     , FolderFilter(..)
     , ListCursor
     , ListLimit
@@ -378,6 +382,54 @@ parseWorkspaceBootstrapQuery mInclude mStatus mLimit = do
         { sections = secs
         , status   = st
         , limit    = lim
+        }
+
+-- | @GET /api/me/storage-usage/documents@ の検証済みクエリ条件。
+data DocumentStorageUsageQuery = DocumentStorageUsageQuery
+    { status :: !DocumentStatusFilter
+      -- ^ 集計対象の文書ステータス (既定: 'StatusAll' — 稼働中・ゴミ箱双方の容量要因を横断把握)
+    , limit  :: !ListLimit
+      -- ^ 1 回の応答で返す文書件数上限 (1..200、既定: 'defaultListLimitValue')
+    , offset :: !ListOffset
+      -- ^ 先頭からのスキップ件数 (0..、既定: 0)
+    } deriving (Eq, Show)
+
+-- | パラメータ未指定時の既定文書別ストレージ使用量クエリ。
+defaultDocumentStorageUsageQuery :: DocumentStorageUsageQuery
+defaultDocumentStorageUsageQuery = DocumentStorageUsageQuery
+    { status = StatusAll
+    , limit  = defaultListLimitValue
+    , offset = defaultListOffsetValue
+    }
+
+-- | @GET /api/me/storage-usage/documents@ 用の 'QueryRecord' タグ。
+data DocumentStorageUsageQueryTag
+
+instance ParseQueryRecord DocumentStorageUsageQueryTag DocumentStorageUsageQuery where
+    queryRecordParamNames _ = ["status", "limit", "offset"]
+
+    parseQueryRecord qPairs = do
+        mStatus <- lookupUtf8QueryParam "status" qPairs
+        mLimit  <- lookupUtf8QueryParam "limit" qPairs
+        mOffset <- lookupUtf8QueryParam "offset" qPairs
+        parseDocumentStorageUsageQuery mStatus mLimit mOffset
+
+-- | @GET /api/me/storage-usage/documents@ のクエリパラメータ (@status@, @limit@, @offset@) を検証する。
+parseDocumentStorageUsageQuery ::
+       Maybe Text
+    -> Maybe Text
+    -> Maybe Text
+    -> Either ApiError DocumentStorageUsageQuery
+parseDocumentStorageUsageQuery mStatus mLimit mOffset = do
+    st <- case mStatus of
+        Nothing  -> Right StatusAll
+        Just raw -> first validationErrorToApiError (parseDocumentStatusFilter raw)
+    lim <- parseListLimitParam mLimit
+    off <- parseListOffsetParam mOffset
+    Right DocumentStorageUsageQuery
+        { status = st
+        , limit  = lim
+        , offset = off
         }
 
 -- | @GET /api/documents@ の未検証クエリパラメータ群。

@@ -14,6 +14,7 @@ module TamaTsuzura.Server.Handler.Account
     , handleRevokeSessionById
     , handleDeleteAccount
     , handleGetStorageUsage
+    , handleGetDocumentStorageUsage
     , handleUpdateTrashRetention
     , handleUpdateTrashRetentionLegacy
     ) where
@@ -41,6 +42,7 @@ import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
     , DeleteAccountRequest(..)
+    , DocumentStorageUsageListResponse
     , RevokeSessionsResponse(..)
     , StorageUsageResponse
     , TrashRetentionResponse
@@ -55,6 +57,7 @@ import           TamaTsuzura.Common.Quantity                 (clampNonNegativeIn
 import           TamaTsuzura.Common.Text                     (ToText(..))
 import           TamaTsuzura.Server.Api
     ( CsrfVerifiedSession(..)
+    , DocumentStorageUsageQuery(..)
     , RawUserAgentHeader
     , SessionAuthContext(..)
     , SessionIdParam(..)
@@ -297,6 +300,21 @@ handleGetStorageUsage ::
     -> Handler StorageUsageResponse
 handleGetStorageUsage storageRunner authCtx =
     runStorage storageRunner (`Storage.getUserStorageUsageSummary` authCtx.authenticated.user.id)
+
+-- | @GET /api/me/storage-usage/documents@ — ユーザーの文書別ストレージ使用量 (過去リビジョン含む) を容量降順で取得する。
+handleGetDocumentStorageUsage ::
+       StorageRunner
+    -> SessionAuthContext
+    -> DocumentStorageUsageQuery
+    -> Handler DocumentStorageUsageListResponse
+handleGetDocumentStorageUsage storageRunner authCtx query =
+    runStorage storageRunner $ \ handle ->
+        Storage.listDocumentStorageUsage
+            handle
+            authCtx.authenticated.user.id
+            query.status
+            query.limit
+            query.offset
 
 -- | @PUT /api/me/trash-retention@ — ゴミ箱自動保持日数を更新し、更新後の設定値と即時削除件数を返す (M80 RF-API-05)。
 handleUpdateTrashRetention ::
