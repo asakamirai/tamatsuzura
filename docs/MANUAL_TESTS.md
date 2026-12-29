@@ -158,7 +158,7 @@
    ```bash
    scripts/build.sh
    ```
-   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `icons/icon.svg`, `icons/icon-192.png`, `icons/icon-512.png`（ハッシュ付き）が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
+   - 確認項目: `dist/web/` 配下に `index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `styles-deferred.css`, `styles-print.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `sw.js`, `favicon.ico`, `icons/icon-{32,64,192,512}.png`, `icons/apple-touch-icon.png`, `icons/icon-maskable-{192,512}.png`（JS/CSS/Wasm はハッシュ付き）が生成され、Service Worker 生成ログおよび Wasm インポート検証ログが表示されること。
 2. 一時 SQLite DB を指定して開発用 Warp サーバを起動する（`dist/web/index.html` が存在するため静的アセット配信が自動で有効になる。Docker 経由で実行する場合は `USE_DOCKER=1` を付与）:
    ```bash
    TAMATSUZURA_DB_PATH=./tmp-mt3.sqlite3 PORT=18080 scripts/run-server.sh
@@ -354,11 +354,11 @@
    scripts/build.sh
    TAMATSUZURA_DB_PATH=./tmp-mt8.sqlite3 PORT=18080 scripts/run-server.sh
    ```
-   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 16 precached entries).` が表示されること。
+   - 確認項目: ビルドログに `Generated dist/web/sw.js (cache version: ..., 24 precached entries, ...).` が表示されること。
 2. ブラウザ（Chromium 系推奨）で `http://127.0.0.1:18080/` を開き、開発者ツール → **Application** タブを開く。
-   - 確認項目: **Manifest** セクションに `TamaTsuzura`（`display: standalone`、`theme_color: #1f5f99`、`icons` 3 種: SVG / 192x192 PNG / 512x512 PNG）がエラーなく読み込まれていること。
+   - 確認項目: **Manifest** セクションに `TamaTsuzura`（`display: standalone`、`theme_color: #1f5f99`、`icons` 4 種: 192×192 / 512×512 PNG の `any` および `#1f211d` 背景 `maskable`）がエラーなく読み込まれていること。
    - 確認項目: **Service Workers** セクションに `./sw.js` が `activated and is running` として登録されていること。
-   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
+   - 確認項目: **Cache Storage** に `tamatsuzura-shell-<12桁ハッシュ>` が作成され、`index.html`, `index.js`, `messages.js`, `editor-bridge.js`, `macro-runner.js`, `browser-bridge.js`, `zip-writer.js`, `zip-reader.js`, `wasi-shim.js`, `ghc_wasm_jsffi.js`, `styles.css`, `styles-deferred.css`, `styles-print.css`, `tamatsuzura-client.wasm`, `manifest.webmanifest`, `favicon.ico`, `icons/*` が格納されており、`/api/*` エントリが存在しないこと。
 3. 開発者ツール → **Network** タブで **Offline** にチェックを入れる（または Warp サーバを停止する）状態で、ページを再読み込み (F5) する。
    - 確認項目: ブラウザのオフラインエラー画面にならず、Service Worker キャッシュから HTML / JS / CSS / Wasm が読み込まれて Miso アプリシェルが起動すること（オフラインのため API 接続エラー表示または認証確認失敗となっても Wasm 起動自体は成功すること）。
 4. ネットワークをオンラインへ戻し、`src/client/web/styles.css` の末尾に一時的なテストコメント（例: `/* sw-update-test */`）を追記して `scripts/build-wasm.sh` で再ビルドし、ページを再読み込みする（確認後に追記コメントは元へ戻す）。
@@ -2928,9 +2928,9 @@
      - `tamatsuzura-admin --db-path <db> revoke-sessions --username <user>`（対象ユーザーのセッションのみ失効し、次回 API 呼び出しで 401 となること）
 2. **Warp 常駐サーバの接続プール・JSONL ログ・SIGTERM グレースフルシャットダウン・ヘッダ確認**:
    - `tamatsuzura-server --host 127.0.0.1 --port 18080 --db-path <tmp-db> --static-dir dist/web --db-pool-size 4 --graceful-shutdown-seconds 5 2> warp.jsonl &` で起動する。
-   - `curl -i http://127.0.0.1:18080/api/health`・`curl -i http://127.0.0.1:18080/`・`curl -i http://127.0.0.1:18080/icons/icon.svg`・`curl -i "http://127.0.0.1:18080/shared/SECRET_TOKEN_012345678901234567890123456?foo=bar"` を実行する。
+   - `curl -i http://127.0.0.1:18080/api/health`・`curl -i http://127.0.0.1:18080/`・`curl -i http://127.0.0.1:18080/icons/icon-192.png`・`curl -i http://127.0.0.1:18080/favicon.ico`・`curl -i "http://127.0.0.1:18080/shared/SECRET_TOKEN_012345678901234567890123456?foo=bar"` を実行する。
    - 確認項目:
-     - `/api/health` と `/` 双方に `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` が付与され、`/icons/icon.svg` に `Cache-Control: public, max-age=86400` が付与されること。
+     - `/api/health` と `/` 双方に `Cross-Origin-Opener-Policy: same-origin`・`Cross-Origin-Resource-Policy: same-origin` が付与され、`/icons/icon-192.png` および `/favicon.ico` に `Cache-Control: public, max-age=86400` が付与されること。
      - `warp.jsonl` の各行が有効な JSON オブジェクトであり、`server_start`・`http_access` が記録され、`/shared/...` の `path` が `"/shared/<redacted>"` にマスクされてトークンや `?foo=bar`・Cookie が一切出力されないこと。
    - 起動中プロセスへ `kill -TERM <pid>` を送信し、`warp.jsonl` に `server_shutdown_start` (`"signal":"SIGTERM"`) と `server_shutdown_complete` が記録されて終了コード 0 で停止することを確認する。
 3. **Apache CGI `setup.sh` の `TRUSTED_PROXIES` リダイレクト整合・`crontab.example`・glibc 上限確認**:
@@ -3393,6 +3393,29 @@
    - 端末を機内モード（オフライン）にした状態でアイコン長押しから **新規作成** をタップし、Service Worker 経由でオフライン起動して `local-*` のローカル新規文書が作成・編集でき、オンライン復帰時にサーバへ自動同期されることを確認する。
 
 **再実施が必要になる変更**: `src/client/web/manifest.webmanifest`、`src/client/web/bridge/{pwa-navigation,pwa-restore,boot-idb-prefetch,boot-prefetch,offline-store}.js`、`src/client/web/{index,browser-bridge}.js`、`src/client/src-core/TamaTsuzura/Client/{Ffi,Routing,State/SubStates}.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Documents,Nav,Swr,Core/AuthGuard}.hs` の変更時。
+
+---
+
+### MT-121: アプリケーションアイコン刷新（ファビコン・PWA `any`/`maskable`・iOS `apple-touch-icon`・アプリ内ヘッダ＆ログイン画面表示）（M89）
+
+**確認したいこと**: （1）ブラウザタブ／ブックマークのファビコン（`/favicon.ico`・`/icons/icon-32.png`・`/icons/icon-64.png`）、iOS ホーム画面追加時の `apple-touch-icon`（`/icons/apple-touch-icon.png`、180×180、`#1f211d` 背景）、および PWA マニフェストの `any`（透過 `icon-192.png` / `icon-512.png`）・`maskable`（`#1f211d` 背景＋W3C 80% セーフゾーン内配置 `icon-maskable-192.png` / `icon-maskable-512.png`）・App Shortcuts アイコンがすべて新デザインへ統一され、旧プレースホルダ `T` アイコンが残存しないこと、（2）アプリ内のログイン／新規登録カード上部（`.tt-auth-brand-icon`）・メインヘッダ（`.tt-header-brand-icon`）・公開共有ヘッダ（`/shared/<token>`）に新アイコンがデスクトップ・狭幅モバイル（360px / 320px）・コンパクト密度・ライト／ダーク／セピア／ハイコントラスト各テーマで崩れや横溢れなく表示されること、（3）ルート配置（`/`）およびサブディレクトリ配置（`/editor/`）・オフライン SW 起動のすべてで全アイコンが HTTP 200／キャッシュヒットで表示されること。
+
+**手順**:
+1. **ブラウザタブ・ログイン画面・ワークスペースヘッダ・公開共有ヘッダの視覚確認（PC / モバイル・全テーマ）**:
+   - `scripts/build.sh` でビルドして Warp サーバを起動し、ブラウザで `<base>/` を開く。
+   - 確認項目:
+     - ブラウザタブのファビコンが新デザイン（勾玉と組紐リングのエンブレム）になっていること（キャッシュが残る場合はハードリロードで確認）。
+     - ログイン／新規登録カードの上部中央に新アイコン（`.tt-auth-brand-icon`）、および上部ヘッダの `TamaTsuzura` タイトル左横に新アイコン（`.tt-header-brand-icon`）が背景透過のままくっきり表示されていること。
+     - ログイン後のワークスペース画面および公開共有画面（`/shared/<token>`）のヘッダにも新アイコンが表示され、狭幅 360×640 / 320×568 のコンパクト密度やライト／ダーク／セピア／ハイコントラストテーマへ切り替えても潰れ・横溢れ・視認性低下がないこと。
+2. **DevTools Manifest / Service Worker オフライン・サブディレクトリ確認**:
+   - Chrome DevTools → **Application → Manifest** で `icons` 4 種（`any` 2 種＋`maskable` 2 種）が警告ゼロで読み込まれ、「Show only the minimum safe area for maskable icons」を有効にしても `icon-maskable-192.png` / `icon-maskable-512.png` の組紐リング外周が欠けないことを確認する。
+   - DevTools → **Network → Offline** 状態で再読み込みしてもヘッダおよびログイン画面のアイコンがリンク切れにならず SW Cache Storage から描画されることを確認する。
+   - サブディレクトリ配置（例: `PUBLIC_URL_PATH="/editor"` で `deploy_assets/setup.sh` を展開した Apache CGI 環境、または `scripts/verify-cgi-apache.sh`）で `<base>/editor/`・`<base>/editor/documents/<id>`・`<base>/editor/shared/<token>` を開き、HTML `<link>`・`manifest.webmanifest`・アプリ内ヘッダ／ログイン `<img>` が `/editor/favicon.ico`・`/editor/icons/...` として HTTP 200 で配信・描画され（DevTools Network で 404 ゼロ）、`Content-Type: image/x-icon` / `image/png` および `Cache-Control: public, max-age=86400` が付与されることを確認する。
+3. **実機 Android PWA / iOS Safari ホーム画面追加の目視確認**:
+   - Android Chrome から「ホーム画面に追加（インストール）」を実行し、アプリアイコンが `#1f211d` 背景上で外周が欠けずに収まること、および長押しショートカットに新アイコンが表示されることを確認する。
+   - iOS Safari から「ホーム画面に追加」を実行し、180×180 の `apple-touch-icon.png` が意図どおり `#1f211d` 背景＋適切な余白付きで表示されることを確認する。
+
+**再実施が必要になる変更**: `src/client/web/{favicon.ico,index.html,manifest.webmanifest,build-assets.mjs,icons/*}`、`src/client/web/styles/components/{header,public-share}.css`、`src/client/src-core/TamaTsuzura/Client/View/{Common,Chrome,PublicShare}.hs`、`src/client/src-core/TamaTsuzura/Client/View.hs`、`deploy_assets/{setup.sh,templates/htaccess.in}` の変更時。
 
 ---
 

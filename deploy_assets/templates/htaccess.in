@@ -75,6 +75,7 @@ RewriteRule "^shared/[A-Za-z0-9_-]{32,128}/?$" "@PUBLIC_URL_PATH@/index.html" [E
 <IfModule mod_mime.c>
   AddHandler cgi-script .cgi
   AddType application/wasm .wasm
+  AddType image/x-icon .ico
   AddType "application/manifest+json; charset=utf-8" .webmanifest
   # Neutralize common distro mime.conf defaults (AddEncoding x-gzip .gz / AddLanguage br .br)
   # so mod_headers controls Content-Encoding cleanly without spurious Content-Language headers.

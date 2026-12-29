@@ -36,6 +36,7 @@ import           TamaTsuzura.Client.Action
     , OfflineSyncAction(..)
     , PaletteAction(..)
     )
+import           TamaTsuzura.Client.Api          (AppBasePath)
 import           TamaTsuzura.Client.State
     ( ActiveMenu(..)
     , AuthFormMode(..)
@@ -45,6 +46,7 @@ import           TamaTsuzura.Client.State
     , DeviceState(..)
     , MultiImportState(..)
     , NoticePersistence(..)
+    , RoutingState(..)
     , SessionState(..)
     , SettingsTab(..)
     , StatusNotice(..)
@@ -109,6 +111,7 @@ import           TamaTsuzura.Client.View.Common
     , displayUserLabel
     , emptySlot
     , toTextFromMiso
+    , viewBrandIcon
     , viewErrorBanner
     , viewPasswordField
     , viewSettingsIcon
@@ -119,11 +122,13 @@ import           TamaTsuzura.Common.Auth         (UserProfile)
 import           TamaTsuzura.Common.Text         (ToText(..))
 
 -- | 未認証時のログイン／新規アカウント登録画面を描画する。
-viewAuthScreen :: UiMessages -> Bool -> AuthFormState -> View () () ClientState ClientAction
-viewAuthScreen msgs allowReg form =
+viewAuthScreen :: UiMessages -> AppBasePath -> Bool -> AuthFormState -> View () () ClientState ClientAction
+viewAuthScreen msgs appBase allowReg form =
     H.main_ [ HP.id_ "tt-main-content", textProp "tabindex" "-1", HP.class_ "tt-auth-shell" ]
         [ H.section_ [ HP.class_ "tt-auth-card", HP.aria_ "label" (ms headingText) ]
-            [ if allowReg
+            [ H.div_ [ HP.class_ "tt-auth-brand" ]
+                [ viewBrandIcon appBase "/icons/icon-192.png" 56 "tt-auth-brand-icon" ]
+            , if allowReg
                 then H.div_
                     [ HP.class_ "tt-segmented"
                     , HP.role_ "tablist"
@@ -287,8 +292,11 @@ viewHeader :: UiMessages -> ClientState -> View () () ClientState ClientAction
 viewHeader msgs state =
     H.header_ [ HP.class_ "tt-header" ]
         [ H.div_ [ HP.class_ "tt-brand" ]
-            [ H.h1_ [ HP.class_ "tt-title" ] [ text lbls.lblAppTitle ]
-            , H.p_ [ HP.class_ "tt-subtitle" ] [ text lbls.lblAppSubtitle ]
+            [ viewBrandIcon state.device.routing.appBasePath "/icons/icon-64.png" 28 "tt-header-brand-icon"
+            , H.div_ [ HP.class_ "tt-brand-text" ]
+                [ H.h1_ [ HP.class_ "tt-title" ] [ text lbls.lblAppTitle ]
+                , H.p_ [ HP.class_ "tt-subtitle" ] [ text lbls.lblAppSubtitle ]
+                ]
             ]
         , H.div_ [ HP.class_ "tt-header-actions" ]
             ( [ H.div_ [ HP.class_ "tt-header-status-strip" ]

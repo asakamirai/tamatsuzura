@@ -142,6 +142,18 @@ test.describe('MT-98..MT-100: Storage Usage, Trash Retention, Active Sessions, A
       await expect(pubPage.locator('.tt-sidebar')).toHaveCount(0);
       await expect(pubPage.locator('.cm-content')).toHaveCount(0);
 
+      // M89: Verify public share header brand icon loads cleanly under /shared/<token>
+      await expect
+        .poll(
+          async () =>
+            pubPage.evaluate(() => {
+              const img = document.querySelector('.tt-public-share-header .tt-header-brand-icon');
+              return Boolean(img && img.complete && img.naturalWidth > 0);
+            }),
+          { timeout: 10_000 },
+        )
+        .toBe(true);
+
       // Wrong passcode -> inline error
       await pubPage.locator('#tt-public-passcode-input').fill('wrong-e2e-pass');
       await pubPage.locator('.tt-public-unlock-submit').click();

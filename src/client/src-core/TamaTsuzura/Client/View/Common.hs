@@ -20,6 +20,8 @@ module TamaTsuzura.Client.View.Common
     , viewDuplicateIcon
     , viewThemeIcon
     , viewSettingsIcon
+    , formatStaticAssetPath
+    , viewBrandIcon
     , viewErrorBanner
     , viewFolderSuggestionChips
     , isPrefsSyncBusy
@@ -69,6 +71,7 @@ import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , DisplayAction(..)
     )
+import           TamaTsuzura.Client.Api         (AppBasePath)
 import           TamaTsuzura.Client.State
     ( ClientState(..)
     , DeviceState(..)
@@ -442,6 +445,32 @@ viewSettingsIcon =
                 ]
             ]
         ]
+
+-- | 'AppBasePath' を基準とした同一オリジン静的アセットパスを組み立てる。
+-- ルート配置 (@""@) では @"/icons/..."@、サブディレクトリ配置 (@"/editor"@) では @"/editor/icons/..."@ を返す。
+-- 先頭の連続スラッシュ（@"//..."@）はプロトコル相対のクロスオリジン参照や二重スラッシュを防ぐため単一の @"/"@ に正規化する。
+formatStaticAssetPath :: AppBasePath -> Text -> Text
+formatStaticAssetPath appBase relPath =
+    let normalizedRel :: Text
+        normalizedRel = "/" <> Txt.dropWhile (== '/') relPath
+    in  toText appBase <> normalizedRel
+
+-- | アプリケーションのブランドアイコン画像を描画する。
+-- 直近にテキスト見出し（@TamaTsuzura@ 等）が並ぶ装飾アイコンとして @alt=""@・@aria-hidden="true"@ を付与し、
+-- ルート・サブディレクトリ配備の双方で壊れないよう 'AppBasePath' 基準のパスを使用する。
+viewBrandIcon :: AppBasePath -> Text -> Int -> Text -> View () () ClientState ClientAction
+viewBrandIcon appBase assetRelPath sizePx extraClass =
+    let cls :: Text
+        cls = joinClasses "tt-brand-icon" extraClass
+    in  H.img_
+            [ HP.src_ (ms (formatStaticAssetPath appBase assetRelPath))
+            , HP.alt_ ""
+            , textProp "width" (ms (show sizePx))
+            , textProp "height" (ms (show sizePx))
+            , HP.class_ (ms cls)
+            , HP.aria_ "hidden" "true"
+            , textProp "decoding" "async"
+            ]
 
 -- | エラーメッセージバナー（閉じるボタン付き）を描画する。
 viewErrorBanner :: UiMessages -> Maybe Text -> View () () ClientState ClientAction

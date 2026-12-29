@@ -11,6 +11,7 @@ module TamaTsuzura.Client.View
     , formatLocalTimestamp
     , formatIsoTimestampLocal
     , formatSearchMatchCounter
+    , formatStaticAssetPath
     ) where
 
 import           Data.Text                      (Text)
@@ -31,6 +32,7 @@ import           TamaTsuzura.Client.State
     ( ClientState(..)
     , DeviceState(..)
     , MobilePane(..)
+    , RoutingState(..)
     , SessionState(..)
     , WsEditorState(..)
     , WsUiState(..)
@@ -57,6 +59,7 @@ import           TamaTsuzura.Client.View.Common
     , formatIsoTimestampLocal
     , formatLocalTimestamp
     , formatSearchMatchCounter
+    , formatStaticAssetPath
     , formatUtcTimestamp
     , viewAdaptiveLabel
     )
@@ -123,7 +126,7 @@ viewMainBody msgs state = case state.session of
                 [ H.p_ [] [ text (ms msgs.authCheckingMessage) ] ]
             ]
     SessionUnauthenticated form _ _ ->
-        viewAuthScreen msgs state.device.registrationEnabled form
+        viewAuthScreen msgs state.device.routing.appBasePath state.device.registrationEnabled form
     SessionPublicShare{} ->
         emptySlot
     SessionWorkspace{} ->

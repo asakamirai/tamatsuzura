@@ -48,6 +48,7 @@ import           TamaTsuzura.Client.Api
     , getDocument
     , isAuthMismatchError
     , mkHttpResponse
+    , parseAppBasePath
     , resolveAppBasePath
     , withExpectedUserId
     )
@@ -75,6 +76,7 @@ import           TamaTsuzura.Client.App
     , MobilePane(..)
     , PendingNavigation(..)
     , RevisionHistoryState(..)
+    , RoutingState(..)
     , SettingsTab(..)
     , applyAuthSessionChecked
     , applyAuthSubmitted
@@ -225,7 +227,7 @@ import           TamaTsuzura.Client.Routing
     , parseAppRoute
     )
 import           TamaTsuzura.Client.Shortcuts         (ShortcutId(..))
-import           TamaTsuzura.Client.View              (displayUserLabel, viewClient)
+import           TamaTsuzura.Client.View              (displayUserLabel, formatStaticAssetPath, viewClient)
 import           TamaTsuzura.Common.Api
     ( ApiErrorCode(..)
     , mkApiError
@@ -796,6 +798,48 @@ spec = do
             authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionLogout
             authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.confirmUnsavedLogoutBody
             authedHtml `shouldSatisfy` Txt.isInfixOf jaMessages.actionDiscardAndLogout
+
+            -- M89: In-app brand icons on header, login/register card, and public share header (root & subdirectory AppBasePath)
+            loginHtml `shouldSatisfy` Txt.isInfixOf "src=\"/icons/icon-64.png\""
+            loginHtml `shouldSatisfy` Txt.isInfixOf "tt-header-brand-icon"
+            loginHtml `shouldSatisfy` Txt.isInfixOf "src=\"/icons/icon-192.png\""
+            loginHtml `shouldSatisfy` Txt.isInfixOf "tt-auth-brand-icon"
+            loginHtml `shouldSatisfy` Txt.isInfixOf "alt=\"\""
+            authedHtml `shouldSatisfy` Txt.isInfixOf "src=\"/icons/icon-64.png\""
+            authedHtml `shouldSatisfy` Txt.isInfixOf "tt-header-brand-icon"
+
+            let subBase :: AppBasePath
+                subBase = fromMaybe defaultAppBasePath (parseAppBasePath "/editor")
+
+                subBaseState :: ClientState
+                subBaseState = checkingState
+                    { device = checkingState.device
+                        { routing = checkingState.device.routing { appBasePath = subBase }
+                        }
+                    }
+
+                subLoginState :: ClientState
+                subLoginState = resetWorkspaceForUnauthenticated
+                    emptyAuthFormState
+                    Nothing
+                    Nothing
+                    subBaseState
+
+                subLoginHtml :: Text
+                subLoginHtml = TxtEnc.decodeUtf8Lenient
+                    (LazyBS.toStrict (toHtmlWith () () subLoginState (viewClient jaMessages subLoginState)))
+
+            formatStaticAssetPath defaultAppBasePath "/icons/icon-64.png" `shouldBe` "/icons/icon-64.png"
+            formatStaticAssetPath defaultAppBasePath "icons/icon-64.png" `shouldBe` "/icons/icon-64.png"
+            formatStaticAssetPath defaultAppBasePath "//evil.example/x.png" `shouldBe` "/evil.example/x.png"
+            formatStaticAssetPath defaultAppBasePath "///icons/icon-64.png" `shouldBe` "/icons/icon-64.png"
+            formatStaticAssetPath defaultAppBasePath "" `shouldBe` "/"
+            formatStaticAssetPath subBase "/icons/icon-64.png" `shouldBe` "/editor/icons/icon-64.png"
+            formatStaticAssetPath subBase "icons/icon-192.png" `shouldBe` "/editor/icons/icon-192.png"
+            formatStaticAssetPath subBase "//icons/icon-64.png" `shouldBe` "/editor/icons/icon-64.png"
+            formatStaticAssetPath subBase "" `shouldBe` "/editor/"
+            subLoginHtml `shouldSatisfy` Txt.isInfixOf "src=\"/editor/icons/icon-64.png\""
+            subLoginHtml `shouldSatisfy` Txt.isInfixOf "src=\"/editor/icons/icon-192.png\""
 
         it "handles pure auth state transitions (applyAuthSessionChecked, applyAuthSubmitted, applySessionExpired, currentUserId)" $ do
             session <- mkSampleAuthSession "user-pure" "pureuser" Nothing
@@ -4505,6 +4549,8 @@ spec = do
                 gateEn :: Text
                 gateEn = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stAfterOfflineEvt (viewClient enMessages stAfterOfflineEvt)))
             gateJa `shouldSatisfy` Txt.isInfixOf "tt-public-passcode-card"
+            gateJa `shouldSatisfy` Txt.isInfixOf "tt-header-brand-icon"
+            gateJa `shouldSatisfy` Txt.isInfixOf "src=\"/icons/icon-64.png\""
             gateJa `shouldSatisfy` Txt.isInfixOf jaMessages.shareUi.publicPasscodeTitle
             gateEn `shouldSatisfy` Txt.isInfixOf enMessages.shareUi.publicPasscodeTitle
 

@@ -3,6 +3,7 @@ import {
   LiveApiClient,
   attachErrorCollectors,
   createNewDocumentViaUi,
+  getBaseUrl,
   getExistingCredentials,
   loginViaUi,
   makeTestUser,
@@ -25,6 +26,35 @@ test.describe('MT-1 / MT-3 / MT-16: Auth, Wasm Boot & User Isolation', () => {
     await openApp(page);
     await expect(page.locator('.tt-badge-online')).toContainText('サーバ接続済み');
     await expect(page.locator('.tt-auth-heading')).toContainText('TamaTsuzura へログイン');
+
+    // M89: Verify formal favicon/manifest icon delivery and loaded in-app brand icons (header + auth card)
+    const baseUrl = getBaseUrl();
+    for (const iconPath of [
+      '/favicon.ico',
+      '/icons/icon-32.png',
+      '/icons/icon-64.png',
+      '/icons/apple-touch-icon.png',
+      '/icons/icon-192.png',
+      '/icons/icon-512.png',
+      '/icons/icon-maskable-192.png',
+      '/icons/icon-maskable-512.png',
+    ]) {
+      const iconRes = await page.request.get(`${baseUrl}${iconPath}`);
+      expect(iconRes.status(), `expected HTTP 200 for ${iconPath}`).toBe(200);
+    }
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(() => {
+            const imgs = [
+              document.querySelector('.tt-header-brand-icon'),
+              document.querySelector('.tt-auth-brand-icon'),
+            ];
+            return imgs.map((img) => Boolean(img && img.complete && img.naturalWidth > 0));
+          }),
+        { timeout: 10_000 },
+      )
+      .toEqual([true, true]);
 
     if (!health.registration_enabled) {
       // MT-16: registration tab must be hidden when ALLOW_REGISTRATION=false
@@ -65,6 +95,16 @@ test.describe('MT-1 / MT-3 / MT-16: Auth, Wasm Boot & User Isolation', () => {
 
     await expect(page.locator('.tt-user-pill-btn')).toContainText('アリスE2E');
     await expect(page.locator('.tt-count')).toContainText('0件');
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(() => {
+            const img = document.querySelector('.tt-header-brand-icon');
+            return Boolean(img && img.complete && img.naturalWidth > 0);
+          }),
+        { timeout: 10_000 },
+      )
+      .toBe(true);
 
     // MT-1 Step 5 / MT-3 Step 4-5: create document, save, reload persistence
     await createNewDocumentViaUi(page);

@@ -1670,6 +1670,10 @@ describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP header
       assert.ok(htTrusted.includes('Header always set Cross-Origin-Opener-Policy "same-origin"'));
       assert.ok(htTrusted.includes('Header always set Cross-Origin-Resource-Policy "same-origin"'));
       assert.ok(
+        htTrusted.includes("AddType image/x-icon .ico"),
+        "expected explicit AddType image/x-icon .ico for strict nosniff compatibility"
+      );
+      assert.ok(
         htTrusted.includes('<FilesMatch "\\.(png|ico|svg)(\\.(br|gz))?$">') &&
           htTrusted.includes('Header set Cache-Control "public, max-age=86400"'),
         "expected 1-day Cache-Control for icon assets"

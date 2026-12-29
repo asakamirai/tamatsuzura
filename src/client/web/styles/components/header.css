@@ -17,8 +17,38 @@
 
   .tt-brand {
     display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .tt-brand-text {
+    display: flex;
     flex-direction: column;
     gap: 0.05rem;
+    min-width: 0;
+  }
+
+  .tt-brand-icon {
+    display: block;
+    flex-shrink: 0;
+    object-fit: contain;
+  }
+
+  .tt-header-brand-icon {
+    width: 28px;
+    height: 28px;
+  }
+
+  .tt-auth-brand {
+    display: flex;
+    justify-content: center;
+  }
+
+  .tt-auth-brand-icon {
+    width: 56px;
+    height: 56px;
   }
 
   .tt-header-actions {
@@ -238,6 +268,12 @@
     .tt-brand {
       min-width: 0;
       flex: 0 1 auto;
+      gap: 0.35rem;
+    }
+
+    .tt-header-brand-icon {
+      width: 22px;
+      height: 22px;
     }
 
     .tt-header-actions {
@@ -306,6 +342,20 @@
   :root[data-effective-density="compact"] .tt-header {
     padding: calc(0.22rem + env(safe-area-inset-top, 0px)) 0.45rem 0.22rem;
     gap: 0.22rem 0.35rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-brand {
+    gap: 0.32rem;
+  }
+
+  :root[data-effective-density="compact"] .tt-header-brand-icon {
+    width: 20px;
+    height: 20px;
+  }
+
+  :root[data-effective-density="compact"] .tt-auth-brand-icon {
+    width: 40px;
+    height: 40px;
   }
 
   :root[data-effective-density="compact"] .tt-header .tt-btn,

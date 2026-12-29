@@ -40,6 +40,7 @@ import           TamaTsuzura.Client.State
     , PublicPasscodeGate(..)
     , PublicSharePhase(..)
     , PublicShareViewState(..)
+    , RoutingState(..)
     , isSecretEmpty
     , publicShareDocumentMaybe
     , settingsModalTabMaybe
@@ -54,6 +55,7 @@ import           TamaTsuzura.Client.View.Common
     , disabledAttr
     , emptySlot
     , formatLocalTimestamp
+    , viewBrandIcon
     , viewPasswordField
     )
 import           TamaTsuzura.Client.View.Settings
@@ -105,8 +107,11 @@ viewPublicShareHeader msgs state pv =
                 else "tt-btn tt-btn-secondary tt-btn-compact tt-public-writing-btn"
     in  H.header_ [ HP.class_ "tt-header tt-public-share-header" ]
             [ H.div_ [ HP.class_ "tt-brand" ]
-                [ H.span_ [ HP.class_ "tt-brand-title" ] [ text (ms msgs.appTitle) ]
-                , H.span_ [ HP.class_ "tt-public-readonly-badge" ] [ text (ms sUi.publicReadOnlyBadge) ]
+                [ viewBrandIcon state.device.routing.appBasePath "/icons/icon-64.png" 28 "tt-header-brand-icon"
+                , H.div_ [ HP.class_ "tt-brand-text" ]
+                    [ H.span_ [ HP.class_ "tt-brand-title" ] [ text (ms msgs.appTitle) ]
+                    , H.span_ [ HP.class_ "tt-public-readonly-badge" ] [ text (ms sUi.publicReadOnlyBadge) ]
+                    ]
                 ]
             , H.div_ [ HP.class_ "tt-header-actions" ]
                 ( [ H.button_
