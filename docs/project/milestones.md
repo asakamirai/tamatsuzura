@@ -1966,3 +1966,19 @@
     - `TamaTsuzura.Client.View.{Common,Chrome,PublicShare}` および `src/client/web/styles/components/{header,public-share}.css` を更新し、ヘッダ（通常画面・公開共有画面の `TamaTsuzura` タイトル横）およびログイン／新規登録画面に `AppBasePath` 基準の装飾ブランドアイコン（`alt=""`・`aria-hidden="true"`）を表示する（デスクトップ・モバイル・コンパクト密度・全テーマ対応）。
     - Haskell 単体テスト・Playwright E2E・`scripts/check.sh`・`scripts/build-client.sh`・`scripts/verify-cgi-apache.sh`・`deliverable-review` を全件パスさせ、`docs/MANUAL_TESTS.md`・`docs/project/history/M89.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
 - **完了条件**: `./tmp/icon/` に依存しない正式アイコン資産一式が配置され、ファビコン・`apple-touch-icon`・PWA マニフェスト（`any` / `#1f211d` 背景 `maskable` / App Shortcuts）・アプリ内ヘッダ＆ログイン画面の表示・Apache CGI サブディレクトリ展開・Service Worker プリキャッシュが `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M90: 括弧の開き側削除時に閉じ括弧を連動削除しない挙動変更
+- **目的**: エディタ内で `「」` などの括弧ペアの開き側（前側）を `Backspace` で削除した際に後ろの閉じ括弧まで連動削除される挙動を廃止し、開き側のみを削除して閉じ括弧を残すことで意図しない閉じ括弧消失を防ぐ。
+- **前提・制約**:
+  - **設定オプション不要（一律挙動）**: ユーザー要件により専用の ON/OFF 設定は追加せず、全括弧・引用符ペア（`AUTO_CLOSE_PAIRS`：`「」`・`『』`・`（）`・`【】`・`〈〉`・`［］`・`〔〕`・`()`・`[]`・`{}`・`` `` ``・`""`・`''`）に対して一貫して `Backspace` 連動ペア削除を行わない。
+  - **入力時の自動補完・選択囲み・閉じ括弧スキップの維持**: 開き括弧入力時の自動閉じ（例: `「` 入力 → `「」` でカーソル中央、直接入力および IME 確定の双方）、選択範囲の括弧囲み、および閉じ括弧入力時の重複スキップ挙動はそのまま維持する。
+  - **キーボードマクロ録画・再生との整合**: 連動ペア削除廃止に伴い `editor-entry.js` のマクロ録画 `Backspace` 二重記録抑止ガードを撤去し、括弧ペア間での `Backspace` が通常の `deleteCharBackward` として 1 ステップ正しく記録・再生されること。
+- **作業項目**:
+  - **Phase 1（`Backspace` 連動ペア削除の廃止・マクロ録画整合・テスト＆ドキュメント同期・完了アーカイブ）**:
+    - `src/client/web/editor/extensions.js` の `buildAutoCloseBracketsExtension` から `Backspace` 連動ペア削除キーマップを撤去し、通常の単一文字削除（単一カーソル・マルチカーソル双方）へ戻す。
+    - `src/client/web/editor-entry.js` の `macroKeyObserver` から `autoCloseBracketsExtension` 連動ペア削除前提の `Backspace` 記録スキップ分岐を撤去し、マクロ録画・再生の整合性を保つ。
+    - Node.js 単体テスト（`src/client/web/editor/editor-modules.test.mjs`：入力時自動閉じ維持・選択囲み維持・閉じスキップ維持・`Backspace` 時の開き側単独削除［単一／マルチカーソル］・マクロ録画 `deleteCharBackward` 記録）および Playwright E2E（`e2e/tests/39-m63-quality-and-accessibility.spec.mjs`）を追加・実行する。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-13・MT-75 の同期更新）・`docs/LIVE_TESTS.md`・`docs/project/history/M90.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+- **完了条件**: `「` や `(` 等の入力時自動補完・選択囲み・閉じスキップ挙動を維持したまま、`「」` 等の開き側を `Backspace` で削除しても閉じ側が消えず（単一カーソル・マルチカーソル・マクロ録画含む）、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
