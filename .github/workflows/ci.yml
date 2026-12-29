@@ -36,9 +36,9 @@ env:
   GHC_WASM_FLAVOUR: "9.12"
   GHC_WASM_META_COMMIT: "4c5d059d1c5a00240a818704406ff79c003cdab2"
   GHC_WASM_META_BOOTSTRAP_SHA256: "99adcc6980fc4d685319bfd2a218afa74f0624c611ff636ab79ca6b97edcbc97"
-  # Wasm regression thresholds (current M56 baseline: ~12.94 MiB / 13,250.0 KiB wasm-opt -Oz, ~1.88 MiB / 1,922.2 KiB Brotli)
+  # Wasm regression thresholds (current M90 baseline: ~13.12 MiB / 13,431 KiB wasm-opt -Oz + strip, ~2.72 MiB / 2,789 KiB Brotli q11)
   WASM_RAW_MAX_BYTES: "16777216"
-  WASM_BR_MAX_BYTES: "2621440"
+  WASM_BR_MAX_BYTES: "3407872"
 
 jobs:
   static-lint:
