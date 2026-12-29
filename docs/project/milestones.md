@@ -1945,3 +1945,24 @@
     - CPU 1x / CPU 4x Playwright ベンチマーク（4.5 KiB / 228 KiB 文書、編集起動およびプレビュー起動）で前後実測を行い、さらなる大規模施策（Wasm `Client.I18n` 非使用ロケール外出し等）の再検討判断を [backlog.md](./backlog.md) へ反映する。
     - `scripts/check.sh`・実 CGI セットアップ／オフライン検証・Playwright クロスブラウザ E2E・`deliverable-review`・ドキュメント同期（`docs/MANUAL_TESTS.md`・`docs/project/architecture.md`・`docs/project/features.md`・`docs/project/backlog.md`・`docs/project/android-pwa-switching/README.md`・`docs/project/history/M88.md`・`docs/project/history/README.md`・`docs/PROJECT.md`）を完了する。
 - **完了条件**: 同期ブートストラップ統合・`ModePreview` 時の CodeMirror 遅延構築・CSS クリティカル分割が実装され、編集起動・プレビュー起動双方の物理起動時間が定量短縮されるとともに、オフライン動作・Apache CGI サブディレクトリ配備・FOUC ゼロ・Undo/カーソル/SWR/M33 保護が `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M89: アプリケーションアイコン刷新（ファビコン・PWA・iOS・アプリ内ブランド表示）
+- **目的**: 暫定ディレクトリ `./tmp/icon/` に用意されたオリジナルのアプリアイコン画像を正式な配信アセット形式・解像度へ整えてリポジトリ内（`src/client/web/` 配下）へ配置し、ブラウザファビコン・iOS ホーム画面アイコン（`apple-touch-icon`）・PWA マニフェスト（`any` / `maskable` / App Shortcuts）・アプリ内 UI（ヘッダおよびログイン／新規登録画面）の全箇所で一貫して新アイコンが表示される状態にする。
+- **前提・制約**:
+  - **`./tmp/icon/` への非依存**: `./tmp/icon/` は作業用の一時パスであり、ビルドスクリプト・設定・テスト・HTML・コードのいずれからも参照しない。必要なアイコン資産はすべて `src/client/web/` 配下に適切なフォーマットで正式配置する。
+  - **背景・セーフゾーン方針（ユーザー確定）**:
+    - 通常アイコン（`any` 用 `icon-192.png` / `icon-512.png`、ファビコン `favicon.ico` / `icon-32.png` / `icon-64.png`、およびアプリ内 UI 表示）は元画像の透過背景をそのまま活かす。
+    - Android `maskable` アイコン（`icon-maskable-192.png` / `icon-maskable-512.png`）および iOS `apple-touch-icon.png`（180×180）は、透過部分の黒塗りや適応アイコンマスクによる外周クリップを防ぐため、ダーク背景 **`#1f211d`** 上にセーフゾーン余白付き（`maskable` は W3C 80% セーフゾーン内に収まる約 76% スケール、`apple-touch-icon` は約 84% スケール）で生成する。
+    - 旧プレースホルダ `src/client/web/icons/icon.svg` は撤去する。
+  - **サブディレクトリ配備・オフライン SW・厳格 CSP 整合**:
+    - ルート配置（`/`）および Apache CGI サブディレクトリ配置（`/editor/` 等）、ならびに `/documents/<id>`・`/shared/<token>` ディープリンク配下でも全アイコン（HTML `<link>`・`manifest.webmanifest`・アプリ内 `<img>`）が 404 なく解決され、Service Worker プリキャッシュおよび 1 日キャッシュ（`public, max-age=86400`）で配信されること。
+- **作業項目**:
+  - **Phase 1（アイコンアセット生成・PWA／ファビコン／デプロイ基盤刷新）**:
+    - `src/client/web/favicon.ico`（16×16 / 32×32 / 48×48 マルチ解像度 ICO）および `src/client/web/icons/{icon-32.png,icon-64.png,apple-touch-icon.png,icon-192.png,icon-512.png,icon-maskable-192.png,icon-maskable-512.png}` を高品質リサンプリング・`#1f211d` 背景合成で生成・配置し、旧 `src/client/web/icons/icon.svg` を削除する。
+    - `src/client/web/index.html`・`src/client/web/manifest.webmanifest`・`src/client/web/build-assets.mjs`・`deploy_assets/setup.sh`・`scripts/{verify-cgi-apache.sh,test-live-api.py}`・JS 単体テスト（`build-assets.test.mjs`・`sw.test.mjs`・`browser-bridge.test.mjs`）を新アイコン構成へ同期更新する。
+  - **Phase 2（アプリ内ブランドアイコン表示・総合検証＆完了アーカイブ）**:
+    - `TamaTsuzura.Client.View.{Common,Chrome,PublicShare}` および `src/client/web/styles/components/{header,public-share}.css` を更新し、ヘッダ（通常画面・公開共有画面の `TamaTsuzura` タイトル横）およびログイン／新規登録画面に `AppBasePath` 基準の装飾ブランドアイコン（`alt=""`・`aria-hidden="true"`）を表示する（デスクトップ・モバイル・コンパクト密度・全テーマ対応）。
+    - Haskell 単体テスト・Playwright E2E・`scripts/check.sh`・`scripts/build-client.sh`・`scripts/verify-cgi-apache.sh`・`deliverable-review` を全件パスさせ、`docs/MANUAL_TESTS.md`・`docs/project/history/M89.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+- **完了条件**: `./tmp/icon/` に依存しない正式アイコン資産一式が配置され、ファビコン・`apple-touch-icon`・PWA マニフェスト（`any` / `#1f211d` 背景 `maskable` / App Shortcuts）・アプリ内ヘッダ＆ログイン画面の表示・Apache CGI サブディレクトリ展開・Service Worker プリキャッシュが `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
