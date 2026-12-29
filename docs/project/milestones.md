@@ -1998,3 +1998,22 @@
     - Node.js 単体テスト（`src/client/web/editor/editor-modules.test.mjs`・`src/client/web/macro-engine.test.mjs`）および Playwright E2E（`e2e/tests/39-m63-quality-and-accessibility.spec.mjs`）を追加・実行する。
     - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-123 新設）・`docs/LIVE_TESTS.md`・`docs/project/history/M91.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
 - **完了条件**: `"　ああああ"` 等の全角空白で始まる行（Markdown / PlainText 両形式、単一／連続／混在全角空白、行末／行中／空白のみ行、`Enter` / `Shift-Enter` / `Mod-Enter`、マルチカーソル、キーボードマクロ録画・再生を含む）で改行しても半角スペースへ変換されず全角空白インデントが維持され、既存の半角インデント・Markdown リスト／引用継続・Wiki リンク補完に影響を与えず、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M92: 文書別ストレージ使用量（過去リビジョン含む）の取得・確認機能
+- **目的**: 既存のユーザー単位総容量サマリ（`GET /api/me/storage-usage`・`documents.storage_bytes` カウンタ）を活かし、将来的にディスク容量やクォータが逼迫した際に「どの文書が過去リビジョンを含めてどれだけのデータ量を占めているか」を特定できる文書別ストレージ使用量取得・確認機能を追加する。
+- **前提・制約**:
+  - **通常ユースケースへの負荷ゼロ**: 文書一覧（`GET /api/documents`）・文書取得（`GET /api/documents/{id}`）・ワークスペース起動（`GET /api/workspace/bootstrap`）・文書保存／編集パスおよび SQLite スキーマ（v19・追加書き込みインデックスなし）・クリティカル CSS（`styles.css`）を一切変更しない。
+  - **オンデマンド取得・読み取り専用最適化**: 専用の読み取り API（`GET /api/me/storage-usage/documents`）および管理 CLI（`tamatsuzura-admin storage-usage`）でのみ `documents.storage_bytes`（現在本文＋全過去リビジョン＋リンク索引の既存 O(1) 累積カウンタ）の降順集計を実行する。現在本文バイト数（`current_bytes`）および過去リビジョン等（`history_bytes`）の内訳は返却対象ページ（最大 200 件）の行に対してのみ算出し、`document_revisions` テーブルのフルスキャンを行わない。
+  - **UI の遅延取得**: 設定モーダル「アカウント・同期」タブを開いただけでは文書別一覧を自動取得せず、ユーザーが「文書別の容量内訳を確認」を明示的に開いたときにのみ取得する。
+- **作業項目**:
+  - **Phase 1（共通 DTO・サーバ API・ストレージ集計・管理 CLI・OpenAPI 契約）**:
+    - `src/common`（`TamaTsuzura.Common.Auth`）に `DocumentStorageUsageItem`・`DocumentStorageUsageListResponse`（`storage_bytes` / `current_bytes` / `history_bytes` / `revision` / `deleted_at` / `total` / `total_storage_bytes`）を追加し、JSON ラウンドトリップ／`toEncoding` 一致／境界値テストを整備する。
+    - `src/server` に読み取り専用ストレージクエリ（`listDocumentStorageUsage` / `listDocumentStorageUsageAt` / `listAdminDocumentStorageUsage`）、専用エンドポイント `GET /api/me/storage-usage/documents`（クエリ `status=all|active|trashed`［既定 `all`］・`limit=1..200`［既定 `50`］・`offset=0..`［既定 `0`］、`SessionAuth`、`resolveApiRoutePolicy` 登録）、および管理 CLI サブコマンド `tamatsuzura-admin storage-usage [--username <name>] [--status active|trashed|all] [--limit <1..200>]` を実装する。
+    - `docs/api/openapi.yaml` および `OpenApiContractSpec.hs` を同期更新し、サーバ単体テスト（ストレージ・API・所有者分離・ゴミ箱／履歴サイズ・管理 CLI）と `scripts/check.sh`・`deliverable-review` を通過させる。
+  - **Phase 2（クライアント オンデマンド UI・i18n・E2E 検証・ドキュメント同期＆完了アーカイブ）**:
+    - `src/client` に `fetchDocumentStorageUsage` API 呼び出しと設定モーダル「アカウント・同期」タブ内のオンデマンド展開セクション（初期折りたたみ・手動展開時のみ取得・すべて／稼働中／ゴミ箱フィルタ・容量降順ランキング・占有率バー・現在本文 vs 過去リビジョン等内訳＆リビジョン数・さらに読み込む・文書クリックで直接遷移・オフライン時抑止・ログアウト／ユーザー切替時リセット）を実装し、`styles/components/modals.css`（非ブロッキング遅延 CSS）および日英 i18n を整備する。
+    - クライアント単体テストおよび Playwright E2E（通常起動／設定モーダル初期表示で文書別 API が自動発行されないこと＋オンデマンド展開・容量順表示・過去リビジョン増分反映・フィルタ・文書遷移の検証）を追加・実行する。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`・`docs/project/history/M92.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+- **完了条件**: 過去リビジョンを含めた文書別データ総量と現在本文／過去リビジョン等内訳が Web API（`GET /api/me/storage-usage/documents`）・アプリ UI（オンデマンド展開）・管理 CLI（`tamatsuzura-admin storage-usage`）から容量降順で確認でき、通常起動・文書一覧・編集保存・設定モーダル初期表示の性能に一切影響を与えず、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
