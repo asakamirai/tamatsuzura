@@ -1698,6 +1698,7 @@ viewMarkdownHelperBar msgs lbls platform customShortcuts leadingButtons =
 -- | CodeMirror 6 ホストと Markdown プレビュー、分割リサイズハンドル、および共通文書インスペクタのワークスペース。
 -- 編集/プレビュー切替・分割リサイズ・インスペクタ開閉／タブ切替時も Custom Element @\<tt-codemirror-editor\>@ の
 -- 子インデックス (index 1) を不変に保ち、CodeMirror 6 の Undo 履歴とカーソル位置を保持する (M78 RF-UI-03)。
+-- また @data-view-mode@ 属性により初回 'ModePreview' 起動時の CodeMirror 6 遅延マウント境界を宣言する (M88 Phase 2)。
 viewEditorWorkspace :: UiMessages -> StaticUiLabels -> ClientState -> WorkspaceState -> Bool -> View () () ClientState ClientAction
 viewEditorWorkspace msgs lbls state ws readOnly =
     H.div_ [ HP.class_ (ms workspaceClass) ]
@@ -1706,6 +1707,7 @@ viewEditorWorkspace msgs lbls state ws readOnly =
             [ H.nodeHtml "tt-codemirror-editor"
                 [ HP.id_ "tt-cm-editor"
                 , HP.class_ "tt-cm-host"
+                , textProp "data-view-mode" (ms viewModeAttr)
                 ]
                 []
             ]
@@ -1717,6 +1719,12 @@ viewEditorWorkspace msgs lbls state ws readOnly =
             ]
         ]
   where
+    viewModeAttr :: Text
+    viewModeAttr = case ws.editor.editorViewMode of
+        ModeEdit    -> "edit"
+        ModeSplit   -> "split"
+        ModePreview -> "preview"
+
     activeInspector :: Maybe InspectorTab
     activeInspector
         | ws.tools.revisionHistory.isOpen = Nothing

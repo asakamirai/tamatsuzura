@@ -144,6 +144,8 @@ data VersionUiMessages = VersionUiMessages
       -- ^ 項目ラベル: アプリ開始到達 (hs_start)
     , versionFieldFirstEditorReady      :: !Text
       -- ^ 項目ラベル: 初回編集可能到達
+    , versionFieldFirstPreviewReady     :: !Text
+      -- ^ 項目ラベル: 初回プレビュー到達 (M88 Phase 2)
     , versionFieldWasmMemory            :: !Text
       -- ^ 項目ラベル: Wasm リニアメモリ
     , versionFieldJsHeap                :: !Text
@@ -469,6 +471,7 @@ jaVersionUiMessages = VersionUiMessages
     , versionFieldBootIdbPrefetch       = "並列 IDB 先読"
     , versionFieldHsStart               = "アプリ開始 (hs_start)"
     , versionFieldFirstEditorReady      = "初回編集可能到達"
+    , versionFieldFirstPreviewReady     = "初回プレビュー到達"
     , versionFieldWasmMemory            = "Wasm リニアメモリ"
     , versionFieldJsHeap                = "JS ヒープ（参考値）"
     , versionFieldPageDiscard           = "メモリ破棄からの復帰"
@@ -551,6 +554,7 @@ enVersionUiMessages = VersionUiMessages
     , versionFieldBootIdbPrefetch       = "Parallel IDB preread"
     , versionFieldHsStart               = "App launch (hs_start)"
     , versionFieldFirstEditorReady      = "First editor ready"
+    , versionFieldFirstPreviewReady     = "First preview ready"
     , versionFieldWasmMemory            = "Wasm linear memory"
     , versionFieldJsHeap                = "JS heap (approx.)"
     , versionFieldPageDiscard           = "Discarded recovery"

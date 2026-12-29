@@ -29,7 +29,7 @@ module TamaTsuzura.Client.Logic.Documents
 import           Data.Function                    ((&))
 import           Data.Map.Strict                  (Map)
 import qualified Data.Map.Strict                  as Map
-import           Data.Maybe                       (isJust, isNothing)
+import           Data.Maybe                       (fromMaybe, isJust, isNothing)
 import           Data.Set                         (Set)
 import qualified Data.Set                         as Set
 import           Data.Text                        (Text)
@@ -42,7 +42,10 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorEvent(..)
+    , EditorStats
+    , LocalCursorContinuity(..)
     , computeTextStats
+    , computeTextStatsWithSelection
     )
 import           TamaTsuzura.Client.FolderTree    (collectFolderListFromSummaries)
 import           TamaTsuzura.Client.I18n
@@ -55,10 +58,12 @@ import           TamaTsuzura.Client.OfflineSync
     ( BaseMetadataSnapshot(..)
     , CachedDocument(..)
     , CachedDocumentSummary(..)
+    , DocumentCursorPosition(..)
     , NetworkStatus(..)
     , OfflineDocumentFilter
     , PendingSyncSave(..)
     , SyncConflict(..)
+    , clampCursorPositionToBody
     , collectCachedTagCountsByStatus
     , collectCachedTagsByStatus
     , computeOfflineSearchMatches
@@ -99,6 +104,7 @@ import           TamaTsuzura.Client.State
     , SessionState(..)
     , SettingsTab(..)
     , WsCacheState(..)
+    , WsCursorState(..)
     , WsDraftState(..)
     , WsEditorState(..)
     , WsListState(..)
@@ -460,7 +466,11 @@ applyDraftsLoaded msgs (Right drafts) state = case state.session of
                                                     { activeEditor = fmap
                                                     (\ curEd -> curEd
                                                         { draft       = editorDraftFromStored sd
-                                                        , editorStats = computeTextStats (toText sd.body)
+                                                        , editorStats = computeEditorStatsWithSavedCursor
+                                                            uid
+                                                            w.cursorState.cursorPositions
+                                                            doc.id
+                                                            (toText sd.body)
                                                         }
                                                     )
                                                     w.editor.activeEditor
@@ -641,6 +651,28 @@ applyOfflineSummariesLoaded eSummaries ePending eConflicts state = case state.se
 applyNetworkStatusChanged :: NetworkStatus -> ClientState -> ClientState
 applyNetworkStatusChanged nextStatus = modifyDevice (\ d -> d { networkStatus = nextStatus })
 
+-- | 保存済みカーソル位置・選択アンカーが存在する場合はそれを初期カーソル／選択範囲として反映した 'EditorStats' を算出する (M88 Phase 2)。
+computeEditorStatsWithSavedCursor ::
+       UserId
+    -> Map DocumentId DocumentCursorPosition
+    -> DocumentId
+    -> Text
+    -> EditorStats
+computeEditorStatsWithSavedCursor uid cursorMap targetId bodyText =
+    case Map.lookup targetId cursorMap of
+        Just rawCp | rawCp.ownerId == uid ->
+            let cp :: DocumentCursorPosition
+                cp = clampCursorPositionToBody bodyText rawCp
+
+                headOff :: Int
+                headOff = cp.cursorOffset
+
+                anchorOff :: Int
+                anchorOff = fromMaybe headOff cp.continuity.selectionAnchor
+            in  computeTextStatsWithSelection bodyText anchorOff headOff
+        _ ->
+            computeTextStats bodyText
+
 -- | 単一文書取得応答を反映する。より新しい選択要求が発生済みの古い応答は無視する。
 -- ローカル IndexedDB に未保存ドラフトが存在する場合は 'reconcileDocumentWithDraft' に従って復元または警告提示する。
 applyDocumentLoaded ::
@@ -731,41 +763,52 @@ applyDocumentLoaded msgs reqId result state = case state.session of
                                         }
                                         & closeDiffBeforeSaveModal
                                         & closeModalIf (\ m -> m == ModalCommandPalette || m == ModalExport || m == ModalSettings SettingsTabExtensions || isExtParamPromptModal m)
-                        in  syncPreviewSearchStatus Nothing $ invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id ws.drafts.storedDrafts) of
-                                RestoreLocalDraft sd ->
-                                    setAutoDismissNotice msgs.noticeDraftRestored
-                                        $ syncAllDirtyFlags
-                                        $ baseOpened
-                                            sd.format
-                                            (mkActiveEditor doc (editorDraftFromStored sd) (computeTextStats (toText sd.body)))
+                        in  let uid :: UserId
+                                uid = authModeUserId mode
+
+                                cleanDocEditor :: ActiveEditor
+                                cleanDocEditor = mkActiveEditor
+                                    doc
+                                    (draftFromDocument doc)
+                                    (computeEditorStatsWithSavedCursor uid ws.cursorState.cursorPositions doc.id (toText doc.body))
+                            in  syncPreviewSearchStatus Nothing $ invalidateOutlineCache $ case reconcileDocumentWithDraft doc (Map.lookup doc.id ws.drafts.storedDrafts) of
+                                    RestoreLocalDraft sd ->
+                                        setAutoDismissNotice msgs.noticeDraftRestored
+                                            $ syncAllDirtyFlags
+                                            $ baseOpened
+                                                sd.format
+                                                (mkActiveEditor
+                                                    doc
+                                                    (editorDraftFromStored sd)
+                                                    (computeEditorStatsWithSavedCursor uid ws.cursorState.cursorPositions doc.id (toText sd.body)))
+                                                ws.drafts.storedDrafts
+                                                (DraftSyncSaved sd.savedAt)
+                                                (Just doc.id)
+                                                Nothing
+                                    PromptStaleLocalDraft sd ->
+                                        clearAutoDismissNotice $ baseOpened
+                                            doc.format
+                                            cleanDocEditor
                                             ws.drafts.storedDrafts
-                                            (DraftSyncSaved sd.savedAt)
-                                            (Just doc.id)
+                                            DraftSyncIdle
                                             Nothing
-                                PromptStaleLocalDraft sd ->
-                                    clearAutoDismissNotice $ baseOpened
-                                        doc.format
-                                        (mkCleanActiveEditor doc)
-                                        ws.drafts.storedDrafts
-                                        DraftSyncIdle
-                                        Nothing
-                                        (Just sd)
-                                RedundantLocalDraft ->
-                                    clearAutoDismissNotice $ baseOpened
-                                        doc.format
-                                        (mkCleanActiveEditor doc)
-                                        (Map.delete doc.id ws.drafts.storedDrafts)
-                                        DraftSyncIdle
-                                        Nothing
-                                        Nothing
-                                NoLocalDraft ->
-                                    clearAutoDismissNotice $ baseOpened
-                                        doc.format
-                                        (mkCleanActiveEditor doc)
-                                        ws.drafts.storedDrafts
-                                        DraftSyncIdle
-                                        Nothing
-                                        Nothing
+                                            (Just sd)
+                                    RedundantLocalDraft ->
+                                        clearAutoDismissNotice $ baseOpened
+                                            doc.format
+                                            cleanDocEditor
+                                            (Map.delete doc.id ws.drafts.storedDrafts)
+                                            DraftSyncIdle
+                                            Nothing
+                                            Nothing
+                                    NoLocalDraft ->
+                                        clearAutoDismissNotice $ baseOpened
+                                            doc.format
+                                            cleanDocEditor
+                                            ws.drafts.storedDrafts
+                                            DraftSyncIdle
+                                            Nothing
+                                            Nothing
                     Left err ->
                         let wasAutoOpen :: Bool
                             wasAutoOpen = ws.editor.autoOpeningDraftId == Just reqId

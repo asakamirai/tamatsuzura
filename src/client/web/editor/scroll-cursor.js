@@ -299,6 +299,9 @@ export const scrollCursorMethods = {
       previewScrollLeft: metrics.previewScrollLeft,
       previewSourceLine: metrics.previewSourceLine,
     };
+    if (typeof this.clearConsumedPendingPreviewScroll === "function") {
+      this.clearConsumedPendingPreviewScroll(this.currentDocId);
+    }
     this.hasUserPositionDirty = true;
     this.scheduleCursorPositionEmit();
   },
@@ -485,15 +488,28 @@ export const scrollCursorMethods = {
         ...previewFields,
       };
     }
-    if (this.pendingSync && this.pendingSync.docId === docId && previewState) {
-      const fallbackCursor =
-        typeof this.pendingSync.initialCursorOffset === "number" &&
-        Number.isFinite(this.pendingSync.initialCursorOffset)
+    if (
+      this.pendingSync &&
+      this.pendingSync.docId === docId &&
+      (previewState || this.deferredHostElement || this.pendingSync.isPreviewOnlyMode)
+    ) {
+      const hasExplicitSel =
+        Array.isArray(this.pendingSync.selection) &&
+        this.pendingSync.selection.length === 2 &&
+        typeof this.pendingSync.selection[0] === "number" &&
+        Number.isFinite(this.pendingSync.selection[0]) &&
+        typeof this.pendingSync.selection[1] === "number" &&
+        Number.isFinite(this.pendingSync.selection[1]);
+      const fallbackCursor = hasExplicitSel
+        ? Math.max(0, Math.round(this.pendingSync.selection[1]))
+        : typeof this.pendingSync.initialCursorOffset === "number" &&
+            Number.isFinite(this.pendingSync.initialCursorOffset)
           ? Math.max(0, Math.round(this.pendingSync.initialCursorOffset))
           : 0;
-      const fallbackAnchor =
-        typeof this.pendingSync.initialSelectionAnchor === "number" &&
-        Number.isFinite(this.pendingSync.initialSelectionAnchor)
+      const fallbackAnchor = hasExplicitSel
+        ? Math.max(0, Math.round(this.pendingSync.selection[0]))
+        : typeof this.pendingSync.initialSelectionAnchor === "number" &&
+            Number.isFinite(this.pendingSync.initialSelectionAnchor)
           ? Math.max(0, Math.round(this.pendingSync.initialSelectionAnchor))
           : fallbackCursor;
       const fallbackScroll =

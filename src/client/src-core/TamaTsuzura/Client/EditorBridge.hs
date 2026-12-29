@@ -11,6 +11,7 @@ module TamaTsuzura.Client.EditorBridge
       EditorStats(..)
     , emptyEditorStats
     , computeTextStats
+    , computeTextStatsWithSelection
     , utf16TextLength
     , countCodePointsInUtf16Range
     , extractUtf16RangeText
@@ -276,6 +277,108 @@ computeTextStats body =
             , selectedCodePoints = 0
             , selectionCount     = 1
             }
+
+data SelectionStatsScan = SelectionStatsScan
+    { scanUtf16Len     :: !Int
+    , scanCodePoints   :: !Int
+    , scanTotalLines   :: !Int
+    , scanLineStartU16 :: !Int
+    , scanClampedHead  :: !(Maybe (Int, Int, Int))
+    }
+
+-- | 生テキストと UTF-16 選択範囲 @(rawAnchorU16, rawHeadU16)@ から、CodeMirror 6 の @computeEditorStats@ と
+-- 完全に一致する行数・文字数・1 始まりカーソル行／列・クランプ済み選択範囲・選択コードポイント数を単一走査で算出する (M88 Phase 2)。
+-- @ModePreview@ 起動で CodeMirror 6 マウントを遅延中も、保存済みカーソル位置や拡張機能実行後の選択範囲を
+-- JS からの @EvtCursorMoved@ 往復なしで即座に 'EditorStats' へ反映するために用いる。
+computeTextStatsWithSelection :: Text -> Int -> Int -> EditorStats
+computeTextStatsWithSelection body rawAnchorU16 rawHeadU16
+    | rawAnchorU16 <= 0 && rawHeadU16 <= 0 = computeTextStats body
+    | otherwise =
+        let normalized :: Text
+            normalized = normalizeLineEndings body
+
+            targetAnchor :: Int
+            targetAnchor = max 0 rawAnchorU16
+
+            targetHead :: Int
+            targetHead = max 0 rawHeadU16
+
+            initScan :: SelectionStatsScan
+            initScan = SelectionStatsScan
+                { scanUtf16Len     = 0
+                , scanCodePoints   = 0
+                , scanTotalLines   = 1
+                , scanLineStartU16 = 0
+                , scanClampedHead  = if targetHead == 0 then Just (0, 1, 1) else Nothing
+                }
+
+            done :: SelectionStatsScan
+            done = Txt.foldl' (step targetHead) initScan normalized
+
+            clampedAnchor :: Int
+            clampedAnchor = min done.scanUtf16Len targetAnchor
+
+            (clampedHead, cLine, cCol) = fromMaybe
+                ( done.scanUtf16Len
+                , done.scanTotalLines
+                , done.scanUtf16Len - done.scanLineStartU16 + 1
+                )
+                done.scanClampedHead
+
+            selStart :: Int
+            selStart = min clampedAnchor clampedHead
+
+            selEnd :: Int
+            selEnd = max clampedAnchor clampedHead
+
+            selCp :: Int
+            selCp =
+                if selEnd <= selStart
+                    then 0
+                    else countCodePointsInUtf16Range normalized selStart selEnd
+        in  EditorStats
+                { lineCount          = done.scanTotalLines
+                , charCount          = done.scanUtf16Len
+                , cursorLine         = cLine
+                , cursorCol          = cCol
+                , selectionStart     = selStart
+                , selectionEnd       = selEnd
+                , codePointCount     = done.scanCodePoints
+                , selectedCodePoints = selCp
+                , selectionCount     = 1
+                }
+  where
+    step :: Int -> SelectionStatsScan -> Char -> SelectionStatsScan
+    step targetHead !acc ch =
+        let w :: Int
+            w = charUtf16Units ch
+
+            pos :: Int
+            pos = acc.scanUtf16Len
+
+            nextPos :: Int
+            nextPos = pos + w
+
+            nextHead :: Maybe (Int, Int, Int)
+            nextHead = case acc.scanClampedHead of
+                Just h  -> Just h
+                Nothing ->
+                    if nextPos > targetHead
+                        then Just (targetHead, acc.scanTotalLines, targetHead - acc.scanLineStartU16 + 1)
+                        else Nothing
+
+            nextLines :: Int
+            !nextLines = if ch == '\n' then acc.scanTotalLines + 1 else acc.scanTotalLines
+
+            nextLineStart :: Int
+            !nextLineStart = if ch == '\n' then nextPos else acc.scanLineStartU16
+        in  SelectionStatsScan
+                { scanUtf16Len     = nextPos
+                , scanCodePoints   = acc.scanCodePoints + 1
+                , scanTotalLines   = nextLines
+                , scanLineStartU16 = nextLineStart
+                , scanClampedHead  = nextHead
+                }
 
 -- | 執筆統計の詳細メトリクス（Unicode コードポイント基準）。
 data WritingStats = WritingStats

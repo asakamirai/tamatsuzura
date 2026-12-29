@@ -115,15 +115,27 @@ export const commandDispatchMethods = {
         }
         break;
       case "undo":
+        if (!this.view && !this.currentReadOnly && this.deferredHostElement) {
+          this.materializeDeferredMount({ fromViewModeSwitch: false });
+        }
         if (this.view && !this.currentReadOnly) {
           undo(this.view);
           this.emitHistory(this.view.state);
+          if (this.keyContext && this.keyContext.isPreviewOnlyMode) {
+            this.flushPendingBodySync();
+          }
         }
         break;
       case "redo":
+        if (!this.view && !this.currentReadOnly && this.deferredHostElement) {
+          this.materializeDeferredMount({ fromViewModeSwitch: false });
+        }
         if (this.view && !this.currentReadOnly) {
           redo(this.view);
           this.emitHistory(this.view.state);
+          if (this.keyContext && this.keyContext.isPreviewOnlyMode) {
+            this.flushPendingBodySync();
+          }
         }
         break;
       case "focus":
@@ -158,7 +170,11 @@ export const commandDispatchMethods = {
             }
           };
           tryFocusEditor(12);
-        } else {
+        } else if (
+          !(this.keyContext && this.keyContext.isPreviewOnlyMode) &&
+          !(this.pendingSync && this.pendingSync.isPreviewOnlyMode) &&
+          (typeof this.readHostViewMode !== "function" || this.readHostViewMode() !== "preview")
+        ) {
           this.pendingFocus = true;
         }
         break;
@@ -455,6 +471,22 @@ export const commandDispatchMethods = {
         }
         if (nextCtx.hasActiveModal && typeof this.dismissResumeTypingChip === "function") {
           this.dismissResumeTypingChip();
+        }
+        if (
+          nextCtx.hasVisibleEditorShell &&
+          !nextCtx.isPreviewOnlyMode &&
+          Boolean(this.currentDocId) &&
+          !this.view &&
+          this.deferredHostElement &&
+          typeof this.materializeDeferredMount === "function"
+        ) {
+          this.materializeDeferredMount({ fromViewModeSwitch: true });
+        } else if (
+          nextCtx.hasVisibleEditorShell &&
+          nextCtx.isPreviewOnlyMode &&
+          typeof this.maybeRecordFirstPreviewReady === "function"
+        ) {
+          this.maybeRecordFirstPreviewReady({ trustHostAttr: true });
         }
         if (
           prevPreviewOnly &&

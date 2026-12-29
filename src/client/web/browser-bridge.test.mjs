@@ -136,6 +136,7 @@ import {
   reconstructCachedDocument,
   recordBootMark,
   recordFirstEditorReady,
+  recordFirstPreviewReady,
   resetEffectiveDensityListenerForTest,
   resetKeepaliveBudgetForTest,
   resetLifecycleCoordinatorForTest,
@@ -5488,9 +5489,11 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       recordBootMark("bootIdbPrefetchStart", 102.0);
       recordBootMark("bootIdbPrefetchEnd", 114.5);
       recordBootMark("hsStart", 455.2);
-      // First editor ready is write-once so subsequent document switches don't overwrite boot metric
+      // First editor ready and first preview ready are write-once so subsequent switches don't overwrite boot metrics
       recordFirstEditorReady(980.44);
       recordFirstEditorReady(5432.1);
+      recordFirstPreviewReady(412.64);
+      recordFirstPreviewReady(3999.9);
       setBootFlag("wasmDirectResponse", true);
       setWasmMemory({ buffer: { byteLength: 18 * 1024 * 1024 } });
 
@@ -5523,6 +5526,7 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
         bootIdbPrefetchMs: 12.5,
         hsStartAtMs: 455.2,
         firstEditorReadyMs: 980.4,
+        firstPreviewReadyMs: 412.6,
         wasmDirectResponse: true,
       });
 
@@ -5553,6 +5557,7 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       assert.equal(recordBootMark("wasmInstStart", null), null);
       assert.equal(recordBootMark("wasmInstEnd", ""), null);
       assert.equal(recordFirstEditorReady(null), null);
+      assert.equal(recordFirstPreviewReady(null), null);
       const nullMetricsDiag = await readRuntimeDiagnosticsObject({
         doc: { wasDiscarded: false },
         sessionStorage: null,
@@ -5575,6 +5580,7 @@ describe("M78 Phase 2 (RF-WEB-04 / RF-WEB-05 / RF-WEB-06 / RF-UI-05): v9 staged 
       assert.equal(nullMetricsDiag.bootPhases.wasmInstantiateMs, null);
       assert.equal(nullMetricsDiag.bootPhases.hsStartAtMs, null);
       assert.equal(nullMetricsDiag.bootPhases.firstEditorReadyMs, null);
+      assert.equal(nullMetricsDiag.bootPhases.firstPreviewReadyMs, null);
 
       // Regression: throwing global sessionStorage getter (SecurityError) and >Int32 corrupted count must not wipe diagnostics
       resetRuntimeDiagnosticsForTest();

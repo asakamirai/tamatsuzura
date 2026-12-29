@@ -134,6 +134,7 @@ class TamaTsuzuraEditorManager {
   constructor() {
     this.view = null;
     this.hostElement = null;
+    this.deferredHostElement = null;
     this.listeners = new Set();
     this.currentDocId = null;
     this.currentSyncVersion = -1;
@@ -1349,11 +1350,160 @@ class TamaTsuzuraEditorManager {
     }
   }
 
-  mount(hostElement) {
-    if (this.view && this.hostElement === hostElement) {
+  readHostViewMode(hostElement = this.hostElement || this.deferredHostElement) {
+    if (hostElement && typeof hostElement.getAttribute === "function") {
+      const attr = hostElement.getAttribute("data-view-mode");
+      if (attr === "edit" || attr === "split" || attr === "preview") {
+        return attr;
+      }
+    }
+    return null;
+  }
+
+  isInitialPreviewDeferralActive(hostElement) {
+    const attr = this.readHostViewMode(hostElement);
+    if (attr === "preview") {
+      return true;
+    }
+    if (attr === "edit" || attr === "split") {
+      return false;
+    }
+    if (this.pendingSync && typeof this.pendingSync.isPreviewOnlyMode === "boolean") {
+      return this.pendingSync.isPreviewOnlyMode;
+    }
+    return Boolean(this.keyContext && this.keyContext.isPreviewOnlyMode);
+  }
+
+  clearConsumedPendingPreviewScroll(docId = this.currentDocId) {
+    if (!this.pendingSync || !docId || this.pendingSync.docId !== docId) {
       return;
     }
-    this.unmount(this.hostElement);
+    if (
+      this.pendingSync.initialPreviewScrollTop != null ||
+      this.pendingSync.initialPreviewScrollLeft != null ||
+      this.pendingSync.initialPreviewSourceLine != null
+    ) {
+      this.pendingSync = {
+        ...this.pendingSync,
+        initialPreviewScrollTop: null,
+        initialPreviewScrollLeft: null,
+        initialPreviewSourceLine: null,
+      };
+    }
+  }
+
+  maybeRecordFirstPreviewReady({ trustHostAttr = false } = {}) {
+    if (typeof this.currentDocId !== "string" || this.currentDocId.length === 0) {
+      return;
+    }
+    const host = this.hostElement || this.deferredHostElement;
+    if (!host) {
+      return;
+    }
+    const attr = this.readHostViewMode(host);
+    const knownNonPreviewOnly =
+      !trustHostAttr &&
+      Boolean(
+        (this.pendingSync &&
+          this.pendingSync.docId === this.currentDocId &&
+          this.pendingSync.isPreviewOnlyMode === false) ||
+          (this.keyContext &&
+            this.keyContext.hasVisibleEditorShell &&
+            this.keyContext.isPreviewOnlyMode === false)
+      );
+    const isPreviewActive =
+      attr === "split" ||
+      (attr === "preview" && !knownNonPreviewOnly) ||
+      (attr === null &&
+        Boolean(
+          (this.pendingSync &&
+            this.pendingSync.docId === this.currentDocId &&
+            this.pendingSync.isPreviewOnlyMode) ||
+            (this.keyContext && this.keyContext.isPreviewOnlyMode)
+        ));
+    if (!isPreviewActive) {
+      return;
+    }
+    const diagBridge = getBridge("diagnostics");
+    if (diagBridge && typeof diagBridge.recordFirstPreviewReady === "function") {
+      try {
+        diagBridge.recordFirstPreviewReady();
+      } catch (_err) {
+        // Non-fatal telemetry hook
+      }
+    }
+  }
+
+  connectHost(hostElement) {
+    if (this.view && this.hostElement === hostElement) {
+      this.deferredHostElement = null;
+      this.maybeRecordFirstPreviewReady();
+      return;
+    }
+    if (!this.view && this.isInitialPreviewDeferralActive(hostElement)) {
+      if (this.hostElement && this.hostElement !== hostElement) {
+        this.unmount(this.hostElement);
+      }
+      hostElement.textContent = "";
+      this.deferredHostElement = hostElement;
+      if (this.pendingSync && this.pendingSync.docId) {
+        this.seedAndSchedulePreviewRestore(this.pendingSync);
+        this.clearConsumedPendingPreviewScroll(this.pendingSync.docId);
+      }
+      this.maybeRecordFirstPreviewReady();
+      return;
+    }
+    this.deferredHostElement = null;
+    this.mount(hostElement);
+  }
+
+  onHostViewModeAttrChanged(hostElement, nextMode) {
+    if (nextMode === "edit" || nextMode === "split") {
+      if (!this.view && (this.deferredHostElement === hostElement || !this.hostElement)) {
+        this.deferredHostElement = hostElement;
+        this.materializeDeferredMount({ fromViewModeSwitch: true });
+        return;
+      }
+    }
+    if (nextMode === "preview" || nextMode === "split") {
+      this.maybeRecordFirstPreviewReady({ trustHostAttr: true });
+    }
+  }
+
+  materializeDeferredMount({ fromViewModeSwitch = false } = {}) {
+    if (this.view || !this.deferredHostElement) {
+      return false;
+    }
+    const host = this.deferredHostElement;
+    if (typeof host.isConnected === "boolean" && !host.isConnected) {
+      this.deferredHostElement = null;
+      return false;
+    }
+    this.deferredHostElement = null;
+    if (fromViewModeSwitch && this.pendingSync && this.pendingSync.isPreviewOnlyMode === true) {
+      this.pendingSync = {
+        ...this.pendingSync,
+        isPreviewOnlyMode: false,
+        autoFocus: false,
+        showResumeFocusChip: false,
+      };
+    }
+    this.mount(host);
+    return Boolean(this.view);
+  }
+
+  mount(hostElement) {
+    if (this.view && this.hostElement === hostElement) {
+      this.deferredHostElement = null;
+      return;
+    }
+    this.deferredHostElement = null;
+    if (typeof this.flushPendingSearch === "function") {
+      this.flushPendingSearch();
+    }
+    if (this.hostElement) {
+      this.unmount(this.hostElement);
+    }
 
     const container = document.createElement("div");
     container.className = "tt-cm-inner";
@@ -1449,6 +1599,7 @@ class TamaTsuzuraEditorManager {
     this.currentReadOnly = Boolean(initial.readOnly);
     this.currentPlaceholder = initial.placeholder || "";
     this.syncPayloadPreviewMode(initial);
+    this.maybeRecordFirstPreviewReady();
     if (!canReusePreserved) {
       this.applyInitialFoldRangesOnView(initial.initialFoldedRanges, initial.format);
       this.seedAndSchedulePreviewRestore(initial);
@@ -1457,6 +1608,7 @@ class TamaTsuzuraEditorManager {
       this.pendingSync = {
         ...this.pendingSync,
         resetHistory: false,
+        selection: null,
         initialCursorOffset: null,
         initialSelectionAnchor: null,
         initialScrollTop: null,
@@ -1536,7 +1688,15 @@ class TamaTsuzuraEditorManager {
   }
 
   unmount(hostElement) {
+    if (hostElement && this.deferredHostElement === hostElement) {
+      this.deferredHostElement = null;
+    } else if (!hostElement && !this.hostElement) {
+      this.deferredHostElement = null;
+    }
     if (hostElement && this.hostElement && hostElement !== this.hostElement) {
+      return;
+    }
+    if (!this.view && !this.hostElement) {
       return;
     }
     if (this.view) {
@@ -1770,6 +1930,13 @@ class TamaTsuzuraEditorManager {
 
   syncDocument(payload) {
     const prevPending = this.pendingSync;
+    const hasExplicitSel =
+      Array.isArray(payload.selection) &&
+      payload.selection.length === 2 &&
+      typeof payload.selection[0] === "number" &&
+      Number.isFinite(payload.selection[0]) &&
+      typeof payload.selection[1] === "number" &&
+      Number.isFinite(payload.selection[1]);
     if (
       !this.view &&
       prevPending &&
@@ -1777,14 +1944,17 @@ class TamaTsuzuraEditorManager {
       !payload.resetHistory &&
       payload.initialCursorOffset == null &&
       payload.initialScrollTop == null &&
-      payload.initialTopVisibleLine == null &&
-      !Array.isArray(payload.selection)
+      payload.initialTopVisibleLine == null
     ) {
+      const explicitAnchor = hasExplicitSel ? Math.max(0, Math.round(payload.selection[0])) : null;
+      const explicitHead = hasExplicitSel ? Math.max(0, Math.round(payload.selection[1])) : null;
       this.pendingSync = {
         ...payload,
-        initialCursorOffset: prevPending.initialCursorOffset,
-        initialSelectionAnchor:
-          payload.initialSelectionAnchor != null
+        selection: hasExplicitSel ? [explicitAnchor, explicitHead] : prevPending.selection || null,
+        initialCursorOffset: hasExplicitSel ? explicitHead : prevPending.initialCursorOffset,
+        initialSelectionAnchor: hasExplicitSel
+          ? (explicitAnchor !== explicitHead ? explicitAnchor : null)
+          : payload.initialSelectionAnchor != null
             ? payload.initialSelectionAnchor
             : prevPending.initialSelectionAnchor,
         initialScrollTop: prevPending.initialScrollTop,
@@ -1818,6 +1988,13 @@ class TamaTsuzuraEditorManager {
     }
     if (!this.view) {
       const switchingUnmounted = this.currentDocId !== payload.docId;
+      const sameDocBodyChanged = Boolean(
+        !switchingUnmounted &&
+          prevPending &&
+          prevPending.docId === payload.docId &&
+          !payload.resetHistory &&
+          (prevPending.body || "") !== (payload.body || "")
+      );
       if (switchingUnmounted && this.currentDocId) {
         this.flushHistorySnapshot({
           closingOrHidden: false,
@@ -1826,7 +2003,7 @@ class TamaTsuzuraEditorManager {
           docIdOverride: this.currentDocId,
         });
       }
-      if (Boolean(payload.resetHistory) && payload.docId) {
+      if ((Boolean(payload.resetHistory) || sameDocBodyChanged) && payload.docId) {
         this.clearHistorySnapshotDirtyForDoc(payload.docId);
         const undoBridge = getBridge("undoHistory");
         if (undoBridge && typeof undoBridge.deleteCurrentDocHistory === "function") {
@@ -1847,6 +2024,9 @@ class TamaTsuzuraEditorManager {
       }
       if (switchingUnmounted || Boolean(payload.resetHistory)) {
         this.seedAndSchedulePreviewRestore(this.pendingSync);
+        if (this.deferredHostElement) {
+          this.clearConsumedPendingPreviewScroll(payload.docId);
+        }
       }
       if (
         this.preservedMountState &&
@@ -1884,6 +2064,15 @@ class TamaTsuzuraEditorManager {
       this.currentReadOnly = Boolean(payload.readOnly);
       this.currentPlaceholder = payload.placeholder || "";
       this.syncPayloadPreviewMode(this.pendingSync);
+      this.maybeRecordFirstPreviewReady();
+      if (payload.isPreviewOnlyMode === false && this.deferredHostElement) {
+        this.materializeDeferredMount({ fromViewModeSwitch: false });
+        return;
+      }
+      if (hasExplicitSel && payload.docId) {
+        this.hasUserPositionDirty = true;
+        this.scheduleCursorPositionEmit();
+      }
       if (Boolean(payload.resetHistory) || Boolean(payload.readOnly)) {
         this.emit({ type: "historyState", canUndo: false, canRedo: false });
       } else if (payload.docId && !this.preservedMountState) {
@@ -1987,6 +2176,7 @@ class TamaTsuzuraEditorManager {
       }
       this.attachEditContextCompositionListener();
       this.syncPayloadPreviewMode(payload);
+      this.maybeRecordFirstPreviewReady();
       this.applyRestoredScrollAndFocus(payload);
       this.cursorMovedThrottle.reset();
       this.lastEmittedCursorMovedKey = null;
@@ -2102,6 +2292,7 @@ class TamaTsuzuraEditorManager {
       }
     }
     this.syncPayloadPreviewMode(payload);
+    this.maybeRecordFirstPreviewReady();
     if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
       this.pendingSync = {
         ...this.pendingSync,
@@ -2187,8 +2378,25 @@ class TamaTsuzuraEditorManager {
 
   selectUtf16Range(rawStart, rawEnd, shouldFocus) {
     if (!this.view) {
-      return;
+      const anchor = Math.max(0, Math.trunc(Number(rawStart) || 0));
+      const head = Math.max(anchor, Math.trunc(Number(rawEnd) || 0));
+      if (this.pendingSync && (!this.currentDocId || this.pendingSync.docId === this.currentDocId)) {
+        this.pendingSync = {
+          ...this.pendingSync,
+          selection: [anchor, head],
+          initialSelectionAnchor: anchor !== head ? anchor : null,
+          initialCursorOffset: head,
+          autoFocus: Boolean(shouldFocus || this.pendingSync.autoFocus),
+        };
+      }
+      if (this.deferredHostElement) {
+        this.materializeDeferredMount({ fromViewModeSwitch: true });
+      }
+      if (!this.view) {
+        return;
+      }
     }
+    this.cancelPendingRestore();
     const doc = this.view.state.doc;
     const from = clampUtf16Offset(doc, rawStart);
     const to = Math.max(from, clampUtf16Offset(doc, rawEnd));
@@ -2196,8 +2404,39 @@ class TamaTsuzuraEditorManager {
       selection: { anchor: from, head: to },
       effects: EditorView.scrollIntoView(from, { y: "center" }),
     });
-    if (shouldFocus) {
+    const isHiddenNow = Boolean(this.view.dom && this.view.dom.offsetParent === null);
+    if (shouldFocus && !isHiddenNow) {
       this.view.focus();
+    }
+    if (isHiddenNow) {
+      const scheduleRaf =
+        typeof window !== "undefined" && typeof window.requestAnimationFrame === "function"
+          ? window.requestAnimationFrame.bind(window)
+          : typeof requestAnimationFrame === "function"
+            ? requestAnimationFrame
+            : null;
+      if (scheduleRaf) {
+        const targetDocId = this.currentDocId;
+        let remainingFrames = 8;
+        const retryScrollAndFocus = () => {
+          if (!this.view || this.currentDocId !== targetDocId) {
+            return;
+          }
+          if (this.view.dom && this.view.dom.offsetParent === null && remainingFrames > 0) {
+            remainingFrames -= 1;
+            scheduleRaf(retryScrollAndFocus);
+            return;
+          }
+          const selFrom = this.view.state.selection.main.from;
+          this.view.dispatch({
+            effects: EditorView.scrollIntoView(selFrom, { y: "center" }),
+          });
+          if (shouldFocus && !this.currentReadOnly) {
+            this.view.focus();
+          }
+        };
+        scheduleRaf(retryScrollAndFocus);
+      }
     }
   }
 
@@ -2532,8 +2771,18 @@ setBridge("editor", manager);
 
 if (typeof customElements !== "undefined" && !customElements.get("tt-codemirror-editor")) {
   class TamaTsuzuraCodeMirrorElement extends HTMLElement {
+    static get observedAttributes() {
+      return ["data-view-mode"];
+    }
+
     connectedCallback() {
-      manager.mount(this);
+      manager.connectHost(this);
+    }
+
+    attributeChangedCallback(name, oldValue, newValue) {
+      if (name === "data-view-mode" && oldValue !== newValue && this.isConnected) {
+        manager.onHostViewModeAttrChanged(this, newValue);
+      }
     }
 
     disconnectedCallback() {

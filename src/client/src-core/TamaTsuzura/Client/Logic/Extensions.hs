@@ -26,8 +26,7 @@ import           Data.Text                          (Text)
 import qualified Data.Text                          as Txt
 import           TamaTsuzura.Client.EditorBridge
     ( EditorStats(..)
-    , computeTextStats
-    , countCodePointsInUtf16Range
+    , computeTextStatsWithSelection
     )
 import           TamaTsuzura.Client.I18n
     ( MacroUiMessages(..)
@@ -199,40 +198,17 @@ applyExtensionCommandFull exts targetExtId targetCmdId mOverrideParams state =
                             nextBodyText :: Text
                             nextBodyText = toText res.nextBody
 
-                            baseStats :: EditorStats
-                            baseStats = computeTextStats nextBodyText
-
-                            -- CodeMirror 6 および拡張 API の選択範囲は UTF-16 コード単位であり、
-                            -- computeTextStats が LF 正規化後の UTF-16 長を charCount に算出しているため再利用する。
-                            maxUtf16 :: Int
-                            maxUtf16 = baseStats.charCount
-
                             nextStats :: EditorStats
                             nextStats = case res.nextSelection of
                                 Just sel ->
-                                    let anchorU16 :: Int
-                                        anchorU16 = max 0 (min maxUtf16 sel.anchor)
-                                        headU16 :: Int
-                                        headU16 = max 0 (min maxUtf16 sel.headPos)
-                                        template :: EditorStats
-                                        template = if bodyUnchanged then curStats else baseStats
-                                    in  template
-                                            { selectionStart     = anchorU16
-                                            , selectionEnd       = headU16
-                                            , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
-                                            }
+                                    computeTextStatsWithSelection nextBodyText sel.anchor sel.headPos
                                 Nothing
                                     | bodyUnchanged -> curStats
-                                    | otherwise ->
-                                        let anchorU16 :: Int
-                                            anchorU16 = max 0 (min maxUtf16 curStats.selectionStart)
-                                            headU16 :: Int
-                                            headU16 = max 0 (min maxUtf16 curStats.selectionEnd)
-                                        in  baseStats
-                                                { selectionStart     = anchorU16
-                                                , selectionEnd       = headU16
-                                                , selectedCodePoints = countCodePointsInUtf16Range nextBodyText anchorU16 headU16
-                                                }
+                                    | otherwise     ->
+                                        computeTextStatsWithSelection
+                                            nextBodyText
+                                            curStats.selectionStart
+                                            curStats.selectionEnd
 
                             draftWithBody :: EditorDraft
                             draftWithBody = setDraftBody res.nextBody curDraft
@@ -317,7 +293,10 @@ runSaveHooksBeforeSave exts initState = case workspaceMaybe initState of
                                                     $ mapActiveEditor
                                                         (\ curEd -> curEd
                                                             { draft       = setDraftBody res.nextBody curEd.draft
-                                                            , editorStats = computeTextStats nextBodyText
+                                                            , editorStats = computeTextStatsWithSelection
+                                                                nextBodyText
+                                                                curEd.editorStats.selectionStart
+                                                                curEd.editorStats.selectionEnd
                                                             }
                                                         )
                                                     $ modifyDevice (\ d -> d { editorSyncVersion = d.editorSyncVersion + 1 }) st

@@ -60,6 +60,7 @@ import           TamaTsuzura.Client.App
     , emptyAccountSettingsState
     , emptyBulkOrganizeState
     , applyDocumentCreated
+    , applyDocumentLoaded
     , applyDocumentSoftDeleted
     , applyDocumentsResult
     , applyMoreDocumentsResult
@@ -162,13 +163,16 @@ import           TamaTsuzura.Client.EditorBridge
     , EditorSearchStatus(..)
     , EditorStats(..)
     , EditorSyncPayload(..)
+    , LocalCursorContinuity(..)
     , PendingEditorBody(..)
     , TableEditOp(..)
     , WritingStats(..)
     , computeOutlineSectionCharCounts
     , computeTextStats
+    , computeTextStatsWithSelection
     , computeWritingStatsWithOptions
     , emptyEditorStats
+    , emptyLocalCursorContinuity
     , encodeEditorCommandJson
     , extractNetProseText
     , extractUtf16RangeText
@@ -207,6 +211,7 @@ import           TamaTsuzura.Client.OfflineSync
     , CachedDocumentSummary(..)
     , DeviceLayoutPrefs(..)
     , DisplaySettings(..)
+    , DocumentCursorPosition(..)
     , SyncedDisplaySettings(..)
     , defaultDeviceLayoutPrefs
     , defaultSyncedDisplayPrefs
@@ -411,6 +416,7 @@ import           TestHelpers
     , DeviceState(..)
     , WsAccountState(..)
     , WsCacheState(..)
+    , WsCursorState(..)
     , WsDraftState(..)
     , WsEditorState(..)
     , WsListState(..)
@@ -4810,4 +4816,91 @@ spec = do
             inspHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"0\""
             inspHtml `shouldSatisfy` Txt.isInfixOf "tabindex=\"-1\""
 
+            -- 10. M88 Phase 2: <tt-codemirror-editor> reflects data-view-mode="edit|split|preview" while staying permanently inside .tt-cm-pane (index 1 of .tt-workspace)
+            let renderDocModeHtml :: EditorViewMode -> Maybe InspectorTab -> Text
+                renderDocModeHtml vm mTab =
+                    let stVm :: ClientState
+                        stVm = withWs
+                            (\ ws -> ws
+                                { editor = ws.editor { editorViewMode = vm }
+                                , ui     = ws.ui { inspectorTab = mTab }
+                                }
+                            )
+                            stDocBase
+                    in  TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stVm (viewClient jaMessages stVm)))
+            renderDocModeHtml ModeEdit Nothing `shouldSatisfy` Txt.isInfixOf "data-view-mode=\"edit\""
+            renderDocModeHtml ModeSplit (Just InspectorOutline) `shouldSatisfy` Txt.isInfixOf "data-view-mode=\"split\""
+            renderDocModeHtml ModePreview Nothing `shouldSatisfy` Txt.isInfixOf "data-view-mode=\"preview\""
+            renderDocModeHtml ModePreview (Just InspectorOrganize) `shouldSatisfy` Txt.isInfixOf "<div class=\"tt-cm-pane\"><tt-codemirror-editor"
+
+            -- 11. M88 Phase 2: computeTextStatsWithSelection & applyDocumentLoaded populate editorStats from saved cursorPositions so selection-scoped extensions work in deferred ModePreview without EvtCursorMoved
+            computeTextStatsWithSelection "😀x\nyz" 2 5 `shouldBe` EditorStats
+                { lineCount          = 2
+                , charCount          = 6
+                , cursorLine         = 2
+                , cursorCol          = 2
+                , selectionStart     = 2
+                , selectionEnd       = 5
+                , codePointCount     = 5
+                , selectedCodePoints = 3
+                , selectionCount     = 1
+                }
+            docSel <- mkSampleDocument "doc-m88-deferred-sel" "選択範囲保持テスト"
+            fallbackUid <- mkSampleUserId "u-fallback"
+            let docSelWithSpaces :: Document
+                docSelWithSpaces = withDocBody (DocumentBody "keep1  \ntrim2  \nkeep3  ") docSel
+                ownerUid :: UserId
+                ownerUid = maybe fallbackUid (.id) (currentUserProfile stDocBase)
+                savedSelPos :: DocumentCursorPosition
+                savedSelPos = DocumentCursorPosition
+                    { ownerId      = ownerUid
+                    , docId        = docSelWithSpaces.id
+                    , cursorOffset = 15
+                    , scrollTop    = 120
+                    , updatedAt    = sampleUtcTime
+                    , continuity   = emptyLocalCursorContinuity { selectionAnchor = Just 8 }
+                    }
+                stOpeningPreview :: ClientState
+                stOpeningPreview = withWs
+                    (\ ws -> ws
+                        { editor      = ws.editor { openingDocumentId = Just docSelWithSpaces.id }
+                        , cache       = ws.cache { docViewModes = Map.singleton docSelWithSpaces.id ModePreview }
+                        , cursorState = ws.cursorState { cursorPositions = Map.singleton docSelWithSpaces.id savedSelPos }
+                        }
+                    )
+                    stDocBase
+                stLoadedDeferred :: ClientState
+                stLoadedDeferred = applyDocumentLoaded jaMessages docSelWithSpaces.id (Right docSelWithSpaces) stOpeningPreview
+            wsField (\ ws -> fmap (.editorStats) ws.editor.activeEditor) stLoadedDeferred `shouldBe` Just (Just EditorStats
+                { lineCount          = 3
+                , charCount          = 23
+                , cursorLine         = 2
+                , cursorCol          = 8
+                , selectionStart     = 8
+                , selectionEnd       = 15
+                , codePointCount     = 23
+                , selectedCodePoints = 7
+                , selectionCount     = 1
+                })
+            (selEnv, _, selCmdRef) <- mkMockClientEnv (\ _ -> pure (Right (mkHttpResponse 200 "{}")))
+            (stAfterPreviewTrim, _) <- runActionQueue
+                selEnv
+                [ExtensionAct (RunExtensionCommand (ExtensionId "trim-trailing-spaces") (CommandId "trim"))]
+                stLoadedDeferred
+            toText (activeDraftOrEmpty stAfterPreviewTrim).body `shouldBe` "keep1  \ntrim2\nkeep3  "
+            wsField (\ ws -> fmap (.editorStats) ws.editor.activeEditor) stAfterPreviewTrim `shouldBe` Just (Just EditorStats
+                { lineCount          = 3
+                , charCount          = 21
+                , cursorLine         = 2
+                , cursorCol          = 6
+                , selectionStart     = 8
+                , selectionEnd       = 13
+                , codePointCount     = 21
+                , selectedCodePoints = 5
+                , selectionCount     = 1
+                })
+            cmdsAfterTrim <- readIORef selCmdRef
+            case [p | CmdSyncDocument p <- cmdsAfterTrim] of
+                [p] -> p.selection `shouldBe` Just (8, 13)
+                other -> expectationFailure ("Expected 1 CmdSyncDocument with updated selection, got: " <> show (length other))
 

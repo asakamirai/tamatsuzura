@@ -41,7 +41,7 @@ import           Data.Foldable                            (for_)
 import           Data.List                                (find)
 import           Data.Map.Strict                          (Map)
 import qualified Data.Map.Strict                          as Map
-import           Data.Maybe                               (isJust, isNothing)
+import           Data.Maybe                               (fromMaybe, isJust, isNothing)
 import           Data.Set                                 (Set)
 import qualified Data.Set                                 as Set
 import           Data.Text                                (Text)
@@ -83,6 +83,8 @@ import           TamaTsuzura.Client.DraftStorage
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorSyncPayload
+    , LocalCursorContinuity(..)
+    , computeTextStatsWithSelection
     )
 import           TamaTsuzura.Client.FolderTree            (collectFolderListFromSummaries)
 import           TamaTsuzura.Client.I18n                  (formatValidationError)
@@ -178,6 +180,7 @@ import           TamaTsuzura.Client.State
     , isSettingsModal
     , isSyncLockAcquiring
     , isSyncLockHeld
+    , mapActiveEditor
     , modifyWorkspace
     , openSettingsModalTab
     , resetRevisionHistory
@@ -206,6 +209,7 @@ import           TamaTsuzura.Client.State.Helpers
     , isSettingsTabOpen
     , isStickyRouteError
     , isSwrPending
+    , lookupClampedCursorRecord
     , shouldRenderListPane
     , syncPreviewSearchStatus
     )
@@ -711,6 +715,25 @@ syncEditorForOpen env shouldResetHistory = do
                 pure (wasDiscarded, shouldShowChip, mOrgDoc)
         _ ->
             pure (False, False, Nothing)
+    modify $ \ s -> case workspaceMaybe s >>= (.editor.activeEditor) of
+        Nothing -> s
+        Just ed ->
+            let bodyText :: Text
+                bodyText = toText ed.draft.body
+            in  case lookupClampedCursorRecord ed.selectedDoc.id bodyText s of
+                    Nothing -> s
+                    Just cp ->
+                        let headOff :: Int
+                            headOff = cp.cursorOffset
+
+                            anchorOff :: Int
+                            anchorOff = fromMaybe headOff cp.continuity.selectionAnchor
+                        in  mapActiveEditor
+                                (\ curEd -> curEd
+                                    { editorStats = computeTextStatsWithSelection bodyText anchorOff headOff
+                                    }
+                                )
+                                s
     st <- get
     when (withWorkspaceOr False (\ ws -> ws.editor.editorViewMode == ModePreview) st) $
         io_ (env.sendEditorCmd CmdClearSearch)

@@ -809,32 +809,35 @@ readServiceWorkerStatus = pure emptyServiceWorkerStatus
 
 -- | 起動クリティカルパスの区間所要時間 (ミリ秒) および直接ストリーミング経路の診断値 (M83 P-PWA-05)。
 data BootTimingDiagnostics = BootTimingDiagnostics
-    { wasmInstantiateMs  :: !(Maybe Double)
+    { wasmInstantiateMs   :: !(Maybe Double)
       -- ^ Wasm 取得・コンパイル・インスタンス化所要時間 (ms)
-    , editorBridgeLoadMs :: !(Maybe Double)
+    , editorBridgeLoadMs  :: !(Maybe Double)
       -- ^ @editor-bridge.js@ 動的インポート所要時間 (ms)
-    , wasiInitMs         :: !(Maybe Double)
+    , wasiInitMs          :: !(Maybe Double)
       -- ^ @wasi.initialize@ 所要時間 (ms)
-    , bootIdbPrefetchMs  :: !(Maybe Double)
+    , bootIdbPrefetchMs   :: !(Maybe Double)
       -- ^ Wasm 並列単一 Tx IndexedDB プリリード所要時間 (ms; M83 Phase 2)
-    , hsStartAtMs        :: !(Maybe Double)
+    , hsStartAtMs         :: !(Maybe Double)
       -- ^ ナビゲーション開始から @hs_start()@ 到達までの経過時間 (ms)
-    , firstEditorReadyMs :: !(Maybe Double)
+    , firstEditorReadyMs  :: !(Maybe Double)
       -- ^ ナビゲーション開始から初回 CodeMirror 6 マウント完了までの経過時間 (ms)
-    , wasmDirectResponse :: !(Maybe Bool)
+    , firstPreviewReadyMs :: !(Maybe Double)
+      -- ^ ナビゲーション開始から初回 Markdown プレビュー描画到達までの経過時間 (ms; M88 Phase 2)
+    , wasmDirectResponse  :: !(Maybe Bool)
       -- ^ @WebAssembly.instantiateStreaming@ へ実 @Response@ を直接渡せたか ('Just True' で直接渡し)
     } deriving (Eq)
 
 -- | 初期・未取得状態の 'BootTimingDiagnostics'。
 emptyBootTimingDiagnostics :: BootTimingDiagnostics
 emptyBootTimingDiagnostics = BootTimingDiagnostics
-    { wasmInstantiateMs  = Nothing
-    , editorBridgeLoadMs = Nothing
-    , wasiInitMs         = Nothing
-    , bootIdbPrefetchMs  = Nothing
-    , hsStartAtMs        = Nothing
-    , firstEditorReadyMs = Nothing
-    , wasmDirectResponse = Nothing
+    { wasmInstantiateMs   = Nothing
+    , editorBridgeLoadMs  = Nothing
+    , wasiInitMs          = Nothing
+    , bootIdbPrefetchMs   = Nothing
+    , hsStartAtMs         = Nothing
+    , firstEditorReadyMs  = Nothing
+    , firstPreviewReadyMs = Nothing
+    , wasmDirectResponse  = Nothing
     }
 
 -- | 実機 Android PWA の起動内訳・メモリ水位・ページ破棄復帰・ストレージ永続化状態の診断スナップショット (M83 P-PWA-05)。
@@ -883,6 +886,7 @@ instance FromJSON BootTimingDiagnostics where
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "bootIdbPrefetchMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "hsStartAtMs")
             <*> (sanitizeNonNegDouble =<< obj Aeson..:? "firstEditorReadyMs")
+            <*> (sanitizeNonNegDouble =<< obj Aeson..:? "firstPreviewReadyMs")
             <*> obj Aeson..:? "wasmDirectResponse"
       where
         sanitizeNonNegDouble :: Maybe Double -> AesonTypes.Parser (Maybe Double)
@@ -986,6 +990,7 @@ formatRuntimeDiagnosticsReport buildInfo sw diag =
         , "boot.bootIdbPrefetchMs: " <> maybe "-" formatDiagnosticsMs bp.bootIdbPrefetchMs
         , "boot.hsStartAtMs: " <> maybe "-" formatDiagnosticsMs bp.hsStartAtMs
         , "boot.firstEditorReadyMs: " <> maybe "-" formatDiagnosticsMs bp.firstEditorReadyMs
+        , "boot.firstPreviewReadyMs: " <> maybe "-" formatDiagnosticsMs bp.firstPreviewReadyMs
         , "memory.wasmLinear: " <> maybe "-" formatDiagnosticsBytes diag.wasmLinearMemoryBytes
         , "memory.jsHeapUsed: " <> maybe "-" formatDiagnosticsBytes diag.jsHeapUsedBytes
         , "memory.jsHeapTotal: " <> maybe "-" formatDiagnosticsBytes diag.jsHeapTotalBytes

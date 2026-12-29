@@ -147,7 +147,7 @@ import           TamaTsuzura.Client.EditorBridge
     , ListFormatKind(..)
     , PendingEditorBody(..)
     , TableEditOp(..)
-    , computeTextStats
+    , computeTextStatsWithSelection
     , parseWritingGoalInput
     , sanitizeWritingGoal
     )
@@ -2215,7 +2215,7 @@ handleApplyDiagnosticQuickFix env idx = do
                             . mapActiveEditor
                                 (\ curEd -> curEd
                                     { draft       = setDraftBody nextBody curEd.draft
-                                    , editorStats = computeTextStats nextBodyText
+                                    , editorStats = computeTextStatsWithSelection nextBodyText nextSel.anchor nextSel.headPos
                                     }
                                 )
                             . modifyDevice (\ d -> d { editorSyncVersion = d.editorSyncVersion + 1, lastError = Nothing })
@@ -2246,7 +2246,10 @@ handleApplyAllDiagnosticQuickFixes env = do
                             . mapActiveEditor
                                 (\ curEd -> curEd
                                     { draft       = setDraftBody nextBody curEd.draft
-                                    , editorStats = computeTextStats nextBodyText
+                                    , editorStats = computeTextStatsWithSelection
+                                        nextBodyText
+                                        curEd.editorStats.selectionStart
+                                        curEd.editorStats.selectionEnd
                                     }
                                 )
                             . modifyDevice (\ d -> d { editorSyncVersion = d.editorSyncVersion + 1, lastError = Nothing })
@@ -2440,7 +2443,10 @@ handleTogglePreviewTaskCheckbox env sourceLine = do
                             . mapActiveEditor
                                 (\ curEd -> curEd
                                     { draft       = setDraftBody (DocumentBody nextBody) curEd.draft
-                                    , editorStats = computeTextStats nextBody
+                                    , editorStats = computeTextStatsWithSelection
+                                        nextBody
+                                        curEd.editorStats.selectionStart
+                                        curEd.editorStats.selectionEnd
                                     }
                                 )
                             . modifyWorkspaceWithDevice

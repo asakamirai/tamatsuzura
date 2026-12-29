@@ -1916,7 +1916,7 @@ spec = do
         it "M83 P-PWA-05: decodes 64-bit runtime diagnostics, renders collapsible About diagnostics in JA/EN, and copies report with stale-seq protection" $ do
             let validJson :: Text
                 validJson =
-                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"bootIdbPrefetchMs\":14.2,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"wasmDirectResponse\":true}}"
+                    "{\"wasmLinearMemoryBytes\":18939904,\"jsHeapUsedBytes\":14680064,\"jsHeapTotalBytes\":25165824,\"jsHeapLimitBytes\":4294705152,\"wasDiscarded\":true,\"discardCount\":3,\"pwaStandalone\":true,\"storagePersisted\":true,\"bootPhases\":{\"wasmInstantiateMs\":322.7,\"editorBridgeLoadMs\":159.4,\"wasiInitMs\":27.7,\"bootIdbPrefetchMs\":14.2,\"hsStartAtMs\":455.2,\"firstEditorReadyMs\":980.4,\"firstPreviewReadyMs\":412.6,\"wasmDirectResponse\":true}}"
                 decoded :: RuntimeDiagnostics
                 decoded = decodeRuntimeDiagnosticsJson validJson
             decoded.wasmLinearMemoryBytes `shouldBe` Just 18939904
@@ -1926,13 +1926,14 @@ spec = do
             decoded.pwaStandalone `shouldBe` True
             decoded.storagePersisted `shouldBe` Just True
             decoded.bootPhases `shouldBe` BootTimingDiagnostics
-                { wasmInstantiateMs  = Just 322.7
-                , editorBridgeLoadMs = Just 159.4
-                , wasiInitMs         = Just 27.7
-                , bootIdbPrefetchMs  = Just 14.2
-                , hsStartAtMs        = Just 455.2
-                , firstEditorReadyMs = Just 980.4
-                , wasmDirectResponse = Just True
+                { wasmInstantiateMs   = Just 322.7
+                , editorBridgeLoadMs  = Just 159.4
+                , wasiInitMs          = Just 27.7
+                , bootIdbPrefetchMs   = Just 14.2
+                , hsStartAtMs         = Just 455.2
+                , firstEditorReadyMs  = Just 980.4
+                , firstPreviewReadyMs = Just 412.6
+                , wasmDirectResponse  = Just True
                 }
 
             -- Negative / malformed fields sanitize safely
@@ -1954,6 +1955,7 @@ spec = do
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasmDirectResponse: true"
             reportTxt `shouldSatisfy` Txt.isInfixOf "boot.bootIdbPrefetchMs: 14.2 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "boot.firstEditorReadyMs: 980.4 ms"
+            reportTxt `shouldSatisfy` Txt.isInfixOf "boot.firstPreviewReadyMs: 412.6 ms"
             reportTxt `shouldSatisfy` Txt.isInfixOf "memory.wasmLinear: 18.06 MiB"
             reportTxt `shouldSatisfy` Txt.isInfixOf "wasDiscarded: true (sessionCount=3)"
 
@@ -1994,8 +1996,11 @@ spec = do
             jaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionValueDirectStream
             jaHtml `shouldSatisfy` Txt.isInfixOf "18.06 MiB"
             jaHtml `shouldSatisfy` Txt.isInfixOf "980.4 ms"
+            jaHtml `shouldSatisfy` Txt.isInfixOf "412.6 ms"
+            jaHtml `shouldSatisfy` Txt.isInfixOf jaMessages.versionUi.versionFieldFirstPreviewReady
             enHtml `shouldSatisfy` Txt.isInfixOf enMessages.versionUi.versionSectionRuntimeDiag
             enHtml `shouldSatisfy` Txt.isInfixOf enMessages.versionUi.versionValueDirectStream
+            enHtml `shouldSatisfy` Txt.isInfixOf enMessages.versionUi.versionFieldFirstPreviewReady
 
             (sCopying, effCopy) <- runUpdateStep env (VersionInfoAct CopyRuntimeDiagnostics) sLoaded
             sCopied <- foldM (\ acc act -> fst <$> runUpdateStep env act acc) sCopying effCopy

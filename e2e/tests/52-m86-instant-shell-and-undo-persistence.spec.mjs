@@ -388,8 +388,61 @@ test.describe('MT-118 / MT-119 / MT-120: M87 Single-Paint Boot Unification (No I
       expect(previewBootObs.earlyHandoffRemovals).toBe(0);
       expect(previewBootObs.handoffMounts).toBeGreaterThan(0);
 
+      // M88 Phase 2: ModePreview boot defers CodeMirror 6 EditorState/EditorView mount while recording firstPreviewReadyMs
+      // and exposing staged Undo/Redo availability on the toolbar!
+      await expect(page.locator('#tt-cm-editor')).toHaveAttribute('data-view-mode', 'preview');
+      await expect(page.locator('#tt-cm-editor .cm-editor')).toHaveCount(0);
+      const previewDeferredState = await page.evaluate(async () => {
+        const ed = globalThis.__tamatsuzura?.editor;
+        const d = globalThis.__tamatsuzura?.diagnostics;
+        const diag =
+          d && typeof d.readRuntimeDiagnosticsJson === 'function'
+            ? JSON.parse(await d.readRuntimeDiagnosticsJson())
+            : null;
+        return {
+          hasEditorView: Boolean(ed && ed.view),
+          hasDeferredHost: Boolean(ed && ed.deferredHostElement),
+          firstPreviewReadyMs: diag?.bootPhases?.firstPreviewReadyMs ?? null,
+          firstEditorReadyMs: diag?.bootPhases?.firstEditorReadyMs ?? null,
+        };
+      });
+      expect(previewDeferredState.hasEditorView).toBe(false);
+      expect(previewDeferredState.hasDeferredHost).toBe(true);
+      expect(typeof previewDeferredState.firstPreviewReadyMs).toBe('number');
+      expect(previewDeferredState.firstPreviewReadyMs).toBeGreaterThan(0);
+      expect(previewDeferredState.firstEditorReadyMs).toBeNull();
+      await expect(undoBtn).toBeEnabled({ timeout: 5_000 });
+
       await page.getByRole('tab', { name: '編集' }).click();
       await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 15_000 });
+      await expect(page.locator('#tt-cm-editor')).toHaveAttribute('data-view-mode', 'edit');
+      const editMaterializedState = await page.evaluate(async () => {
+        const ed = globalThis.__tamatsuzura?.editor;
+        const d = globalThis.__tamatsuzura?.diagnostics;
+        const diag =
+          d && typeof d.readRuntimeDiagnosticsJson === 'function'
+            ? JSON.parse(await d.readRuntimeDiagnosticsJson())
+            : null;
+        return {
+          hasEditorView: Boolean(ed && ed.view),
+          hasDeferredHost: Boolean(ed && ed.deferredHostElement),
+          firstPreviewReadyMs: diag?.bootPhases?.firstPreviewReadyMs ?? null,
+          firstEditorReadyMs: diag?.bootPhases?.firstEditorReadyMs ?? null,
+        };
+      });
+      expect(editMaterializedState.hasEditorView).toBe(true);
+      expect(editMaterializedState.hasDeferredHost).toBe(false);
+      expect(editMaterializedState.firstPreviewReadyMs).toBe(previewDeferredState.firstPreviewReadyMs);
+      expect(typeof editMaterializedState.firstEditorReadyMs).toBe('number');
+      expect(editMaterializedState.firstEditorReadyMs).toBeGreaterThan(0);
+
+      // Foreground round-trip Edit -> Preview -> Edit preserves the mounted EditorView instance and Undo history
+      await page.getByRole('tab', { name: 'プレビュー' }).click();
+      await expect(page.locator('.tt-workspace-preview')).toBeVisible({ timeout: 10_000 });
+      expect(await page.evaluate(() => Boolean(globalThis.__tamatsuzura?.editor?.view))).toBe(true);
+      await page.getByRole('tab', { name: '編集' }).click();
+      await page.locator('.cm-content').waitFor({ state: 'visible', timeout: 10_000 });
+
       await expect(undoBtn).toBeEnabled({ timeout: 5_000 });
       for (let guard = 0; guard < 8 && (await getEditorBody(page)) !== '初期行A'; guard += 1) {
         const prev = await getEditorBody(page);

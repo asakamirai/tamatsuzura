@@ -1648,4 +1648,369 @@ describe("M56 Phase 1: editor-entry.js & editor/*.js modularization integrity", 
       setBridge("undoHistory", prevUndoBridge);
     }
   });
+
+  it("M88 Phase 2: defers CodeMirror 6 mount on ModePreview boot, records distinct firstPreviewReadyMs vs firstEditorReadyMs, preserves cursor/folds/preview scroll & task toggles while deferred, and restores staged Undo/Redo on demand", () => {
+    const editorMgr = getBridge("editor");
+    assert.ok(editorMgr);
+    const prevUndoBridge = getBridge("undoHistory");
+    const prevDiagBridge = getBridge("diagnostics");
+    const prevUiBridge = getBridge("ui");
+    const prevMount = editorMgr.mount;
+    const prevView = editorMgr.view;
+    const prevHost = editorMgr.hostElement;
+    const prevDeferredHost = editorMgr.deferredHostElement;
+    const prevKeyCtx = editorMgr.keyContext;
+
+    const deletedDocs = [];
+    const undoBridge = new TamaTsuzuraUndoHistoryBridge();
+    const origDelete = undoBridge.deleteHistory.bind(undoBridge);
+    undoBridge.deleteHistory = (ownerId, docId) => {
+      deletedDocs.push(`${ownerId}:${docId}`);
+      return origDelete(ownerId, docId);
+    };
+    setBridge("undoHistory", undoBridge);
+    undoBridge.setActiveOwner("user-alice");
+
+    const diagMarks = { firstPreviewReady: 0, firstEditorReady: 0 };
+    setBridge("diagnostics", {
+      recordFirstPreviewReady() {
+        diagMarks.firstPreviewReady += 1;
+      },
+      recordFirstEditorReady() {
+        diagMarks.recordEditorAtStep = diagMarks.firstPreviewReady;
+        diagMarks.firstEditorReady += 1;
+      },
+    });
+    const previewRestores = [];
+    setBridge("ui", {
+      isRestoringPreviewScroll: false,
+      restorePreviewScroll(target) {
+        previewRestores.push(target);
+      },
+      cancelPendingPreviewScroll() {},
+    });
+
+    const emitted = [];
+    const listener = (raw) => emitted.push(typeof raw === "string" ? JSON.parse(raw) : raw);
+    editorMgr.listeners.add(listener);
+
+    // Mock mount() in headless Node (no DOM EditorView) while running real createEditorStateWithOptionalHistory + fold/scroll restoration
+    let mountCalls = 0;
+    editorMgr.mount = function mockMount(hostElement) {
+      mountCalls += 1;
+      this.deferredHostElement = null;
+      this.hostElement = hostElement;
+      if (typeof this.flushPendingSearch === "function") {
+        this.flushPendingSearch();
+      }
+    const initial = this.pendingSync;
+      let liveState = this.createEditorStateWithOptionalHistory(initial);
+      this.view = {
+        get state() {
+          return liveState;
+        },
+        dom: { parentElement: null, offsetParent: {} },
+        scrollDOM: { scrollTop: 0, clientHeight: 480, scrollHeight: 1200 },
+        hasFocus: false,
+        focus() {
+          this.hasFocus = true;
+        },
+        dispatch(trOrSpec) {
+          liveState = trOrSpec && trOrSpec.state ? trOrSpec.state : liveState.update(trOrSpec).state;
+        },
+        destroy() {},
+      };
+      const diag = getBridge("diagnostics");
+      if (diag && typeof diag.recordFirstEditorReady === "function") {
+        diag.recordFirstEditorReady();
+      }
+      this.currentDocId = initial.docId;
+      this.currentSyncVersion = initial.version;
+      this.currentFormat = initial.format;
+      this.currentReadOnly = Boolean(initial.readOnly);
+      this.currentPlaceholder = initial.placeholder || "";
+      this.syncPayloadPreviewMode(initial);
+      this.maybeRecordFirstPreviewReady();
+      this.applyInitialFoldRangesOnView(initial.initialFoldedRanges, initial.format);
+      this.seedAndSchedulePreviewRestore(initial);
+      if (this.pendingSync && this.pendingSync.docId === this.currentDocId) {
+        this.pendingSync = {
+          ...this.pendingSync,
+          resetHistory: false,
+          selection: null,
+          initialCursorOffset: null,
+          initialSelectionAnchor: null,
+          initialScrollTop: null,
+          initialTopVisibleLine: null,
+          initialPreviewScrollTop: null,
+          initialPreviewScrollLeft: null,
+          initialPreviewSourceLine: null,
+          initialFoldedRanges: null,
+          autoFocus: false,
+          resumeHighlight: false,
+          showResumeFocusChip: false,
+        };
+      }
+      this.applyRestoredScrollAndFocus(initial);
+      this.emitHistory(this.view.state);
+    };
+
+    try {
+      editorMgr.resetEditor();
+      editorMgr.view = null;
+      editorMgr.hostElement = null;
+      editorMgr.deferredHostElement = null;
+
+      // Build real CodeMirror 6 Undo+Redo history snapshot for markdown doc with foldable section + task list
+      const initialBody = "Intro line\n# Section 1\n- [ ] Task A\n```js\nconst x = 1;\n```\n# Section 2\nTail";
+      let seedState = editorMgr.createEditorStateWithOptionalHistory({
+        docId: "doc-m88-preview",
+        version: 1,
+        body: "Intro line\n# Section 1\n- [ ] Task A\n```js\nconst x = 1;\n```\n# Section 2",
+        format: "markdown",
+        readOnly: false,
+        placeholder: "",
+      });
+      seedState = seedState.update({
+        changes: { from: seedState.doc.length, to: seedState.doc.length, insert: "\nTail" },
+        userEvent: "input.type",
+      }).state;
+      seedState = seedState.update({
+        selection: { anchor: 0, head: 0 },
+        userEvent: "select",
+      }).state;
+      seedState = seedState.update({
+        changes: { from: seedState.doc.length, to: seedState.doc.length, insert: "\nUndoneLine" },
+        userEvent: "input.type",
+      }).state;
+      assert.equal(
+        undo({
+          state: seedState,
+          dispatch(tr) {
+            seedState = tr.state;
+          },
+        }),
+        true
+      );
+      assert.equal(seedState.doc.toString(), initialBody);
+      editorMgr.preservedMountState = {
+        docId: "doc-m88-preview",
+        state: seedState,
+        readOnly: false,
+      };
+      editorMgr.flushHistorySnapshot({ stageIfClean: true, docIdOverride: "doc-m88-preview" });
+      editorMgr.preservedMountState = null;
+      assert.deepEqual(undoBridge.peekValidatedHistorySummary("doc-m88-preview", initialBody), {
+        canUndo: true,
+        canRedo: true,
+      });
+
+      // 1. Custom Element connects in ModePreview (data-view-mode="preview") BEFORE syncDocument arrives
+      let hostModeAttr = "preview";
+      const fakeHost = {
+        isConnected: true,
+        textContent: "stale",
+        getAttribute(name) {
+          return name === "data-view-mode" ? hostModeAttr : null;
+        },
+      };
+      editorMgr.connectHost(fakeHost);
+      assert.equal(mountCalls, 0, "ModePreview connectHost must NOT call mount()");
+      assert.equal(editorMgr.view, null);
+      assert.equal(editorMgr.deferredHostElement, fakeHost);
+      assert.equal(fakeHost.textContent, "");
+      assert.equal(diagMarks.firstPreviewReady, 0, "must wait until syncDocument arrives before recording firstPreviewReady");
+      assert.equal(diagMarks.firstEditorReady, 0);
+
+      // 2. syncDocument arrives in ModePreview -> skips EditorView mount, records firstPreviewReady, restores preview scroll, and emits staged Undo summary
+      emitted.length = 0;
+      editorMgr.syncDocument({
+        docId: "doc-m88-preview",
+        version: 1,
+        body: initialBody,
+        format: "markdown",
+        readOnly: false,
+        resetHistory: false,
+        placeholder: "Write...",
+        isPreviewOnlyMode: true,
+        initialCursorOffset: 10,
+        initialSelectionAnchor: 0,
+        initialScrollTop: 220,
+        initialTopVisibleLine: null,
+        initialPreviewScrollTop: 340,
+        initialPreviewScrollLeft: 0,
+        initialPreviewSourceLine: 4.5,
+        initialFoldedRanges: [[4, 6]],
+        autoFocus: false,
+      });
+      assert.equal(mountCalls, 0, "ModePreview syncDocument must keep EditorView deferred");
+      assert.equal(editorMgr.view, null);
+      assert.equal(diagMarks.firstPreviewReady, 1, "records firstPreviewReady once preview host + initial document are ready");
+      assert.equal(diagMarks.firstEditorReady, 0, "firstEditorReadyMs remains unrecorded while deferred in ModePreview");
+      assert.equal(previewRestores.length, 1);
+      assert.equal(previewRestores[0].previewScrollTop, 340);
+      assert.deepEqual(emitted.at(-1), { type: "historyState", canUndo: true, canRedo: true });
+
+      // 3. Departure cursor query & CmdFocus guard while deferred in ModePreview
+      const liveDeferredCursor = editorMgr.getLiveCursorState("doc-m88-preview");
+      assert.deepEqual(liveDeferredCursor, {
+        cursorOffset: 10,
+        selectionAnchor: 0,
+        scrollTop: 220,
+        topVisibleLine: null,
+        foldedRanges: [[4, 6]],
+        previewScrollTop: 340,
+        previewScrollLeft: 0,
+        previewSourceLine: 4.5,
+      });
+      editorMgr.dispatchCommand(JSON.stringify({ type: "focus" }));
+      assert.equal(editorMgr.pendingFocus, false, "CmdFocus in deferred ModePreview must not arm stale pendingFocus");
+
+      // 3b. Mobile Back-to-List (hasVisibleEditorShell=false, isPreviewOnlyMode=false) must NOT materialize EditorView or record firstEditorReady
+      editorMgr.dispatchCommand(
+        JSON.stringify({
+          type: "syncKeyContext",
+          hasVisibleEditorShell: false,
+          isPreviewOnlyMode: false,
+        })
+      );
+      assert.equal(mountCalls, 0, "Mobile PaneList syncKeyContext must NOT materialize deferred EditorView");
+      assert.equal(editorMgr.view, null);
+      assert.equal(diagMarks.firstEditorReady, 0);
+
+      // 3c. User scrolling .tt-preview-pane in ModePreview updates preview scroll and MUST NOT be overwritten by stale boot 340px when EditorView later mounts
+      editorMgr.handlePreviewPaneScroll({ scrollTop: 2500, scrollLeft: 12 });
+      assert.equal(editorMgr.getLiveCursorState("doc-m88-preview").previewScrollTop, 2500);
+
+      // 4. Switching to ModeEdit materializes EditorView on demand with restored selection, folds, scroll, bounded Undo+Redo history, AND preserves user's 2500px preview scroll!
+      hostModeAttr = "edit";
+      editorMgr.onHostViewModeAttrChanged(fakeHost, "edit");
+      assert.equal(mountCalls, 1);
+      assert.ok(editorMgr.view, "switching to ModeEdit materializes EditorView");
+      assert.equal(editorMgr.deferredHostElement, null);
+      assert.equal(diagMarks.firstEditorReady, 1, "records firstEditorReady upon actual EditorView mount");
+      assert.equal(previewRestores.length, 1, "materializing EditorView must NOT re-schedule stale boot preview scroll 340px");
+      assert.equal(editorMgr.getLiveCursorState("doc-m88-preview").previewScrollTop, 2500);
+      assert.equal(editorMgr.view.state.selection.main.anchor, 0);
+      assert.equal(editorMgr.view.state.selection.main.head, 10);
+      assert.equal(editorMgr.view.scrollDOM.scrollTop, 220);
+      assert.deepEqual(extractFoldedLineRanges(editorMgr.view.state), [[4, 6]]);
+      assert.equal(undoDepth(editorMgr.view.state), 1);
+      assert.equal(redoDepth(editorMgr.view.state), 1);
+
+      // 5. Foreground toggle back to ModePreview keeps live mounted view intact (never destroys live Undo/cursor)
+      hostModeAttr = "preview";
+      editorMgr.onHostViewModeAttrChanged(fakeHost, "preview");
+      assert.ok(editorMgr.view, "foreground toggle to ModePreview must keep live EditorView mounted");
+      assert.equal(undoDepth(editorMgr.view.state), 1);
+
+      // 6. Unmounted preview task checkbox toggle preserves saved editor cursor/folds and invalidates stale pre-toggle staged Undo history
+      editorMgr.unmount(fakeHost);
+      editorMgr.resetEditor();
+      mountCalls = 0;
+      deletedDocs.length = 0;
+      editorMgr.preservedMountState = {
+        docId: "doc-m88-task",
+        state: seedState,
+        readOnly: false,
+      };
+      editorMgr.flushHistorySnapshot({ stageIfClean: true, docIdOverride: "doc-m88-task" });
+      editorMgr.preservedMountState = null;
+
+      hostModeAttr = "preview";
+      editorMgr.connectHost(fakeHost);
+      editorMgr.syncDocument({
+        docId: "doc-m88-task",
+        version: 1,
+        body: initialBody,
+        format: "markdown",
+        readOnly: false,
+        resetHistory: false,
+        placeholder: "",
+        isPreviewOnlyMode: true,
+        initialCursorOffset: 12,
+        initialSelectionAnchor: null,
+        initialScrollTop: 150,
+        initialFoldedRanges: [[4, 6]],
+      });
+      assert.equal(editorMgr.view, null);
+      const toggledBody = initialBody.replace("- [ ] Task A", "- [x] Task A");
+      editorMgr.syncDocument({
+        docId: "doc-m88-task",
+        version: 2,
+        body: toggledBody,
+        format: "markdown",
+        readOnly: false,
+        resetHistory: false,
+        placeholder: "",
+        isPreviewOnlyMode: true,
+      });
+      assert.equal(editorMgr.view, null, "task checkbox toggle in ModePreview stays unmounted");
+      assert.equal(deletedDocs.includes("user-alice:doc-m88-task"), true, "invalidates stale pre-toggle staged Undo history");
+      assert.equal(editorMgr.pendingSync.initialCursorOffset, 12);
+      assert.deepEqual(editorMgr.pendingSync.initialFoldedRanges, [[4, 6]]);
+
+      // 7. Unmounted syncDocument with explicit selection (e.g. extension transform / quick-fix in ModePreview) preserves saved scroll/folds and updates getLiveCursorState
+      editorMgr.syncDocument({
+        docId: "doc-m88-task",
+        version: 3,
+        body: toggledBody,
+        format: "markdown",
+        readOnly: false,
+        resetHistory: false,
+        placeholder: "",
+        isPreviewOnlyMode: true,
+        selection: [13, 24],
+      });
+      assert.equal(editorMgr.view, null, "explicit-selection syncDocument in ModePreview stays unmounted");
+      assert.equal(editorMgr.pendingSync.initialScrollTop, 150, "preserves saved editor scrollTop across selection update");
+      assert.deepEqual(editorMgr.pendingSync.initialFoldedRanges, [[4, 6]], "preserves saved foldedRanges across selection update");
+      assert.deepEqual(
+        {
+          cursorOffset: editorMgr.getLiveCursorState("doc-m88-task").cursorOffset,
+          selectionAnchor: editorMgr.getLiveCursorState("doc-m88-task").selectionAnchor,
+          scrollTop: editorMgr.getLiveCursorState("doc-m88-task").scrollTop,
+        },
+        { cursorOffset: 24, selectionAnchor: 13, scrollTop: 150 }
+      );
+
+      // 8. JumpToDiagnostic (selectUtf16Range) while deferred materializes EditorView immediately and selects diagnostic range
+      editorMgr.selectUtf16Range(2, 9, true);
+      assert.equal(mountCalls, 1, "selectUtf16Range materializes deferred EditorView");
+      assert.ok(editorMgr.view);
+      assert.equal(editorMgr.view.state.selection.main.anchor, 2);
+      assert.equal(editorMgr.view.state.selection.main.head, 9);
+      assert.equal(editorMgr.view.hasFocus, true);
+
+      // 9. Logout / doc delete (resetEditor + syncKeyContext with currentDocId=null) while deferred must NOT mount empty EditorView
+      editorMgr.unmount(fakeHost);
+      editorMgr.resetEditor();
+      mountCalls = 0;
+      hostModeAttr = "preview";
+      editorMgr.connectHost(fakeHost);
+      editorMgr.resetEditor();
+      editorMgr.dispatchCommand(
+        JSON.stringify({
+          type: "syncKeyContext",
+          hasVisibleEditorShell: false,
+          isPreviewOnlyMode: false,
+        })
+      );
+      assert.equal(mountCalls, 0, "post-resetEditor syncKeyContext must never mount empty EditorView");
+      assert.equal(editorMgr.view, null);
+    } finally {
+      editorMgr.listeners.delete(listener);
+      editorMgr.mount = prevMount;
+      editorMgr.resetEditor();
+      editorMgr.view = prevView;
+      editorMgr.hostElement = prevHost;
+      editorMgr.deferredHostElement = prevDeferredHost;
+      editorMgr.keyContext = prevKeyCtx;
+      setBridge("keyContext", prevKeyCtx || null);
+      undoBridge.dispose();
+      setBridge("undoHistory", prevUndoBridge);
+      setBridge("diagnostics", prevDiagBridge || null);
+      setBridge("ui", prevUiBridge || null);
+    }
+  });
 });
