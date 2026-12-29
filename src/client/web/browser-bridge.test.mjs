@@ -84,6 +84,7 @@ import {
   deriveAppBaseFromLocationPathname,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
+  encodeSyncBootInitEnvelope,
   ensureEffectiveDensityMediaListener,
   ensurePersistentStorageObject,
   estimateCachedDocBytes,
@@ -98,6 +99,7 @@ import {
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  hasOwnedBootstrapDocument,
   hasPwaAppShortcutQuery,
   initDiscardTracking,
   invalidatePreviewBlockCache,
@@ -8272,5 +8274,250 @@ describe("M86 Phase 3 PWA App Shortcuts (P-PWA-04)", () => {
     registeredConsumer({ targetURL: "https://notes.example.com/?action=new" });
     registeredConsumer({ targetURL: "https://evil.example.org/editor/?action=new" });
     assert.deepEqual(receivedRoutes, ["/editor/?action=list", "/editor/?action=new"]);
+  });
+
+  it("M88 Phase 1: consumeSyncBootInitEnvelope claims settled single-doc bootstrap in one synchronous call, stages Undo history, retains authProfile for offline fallback, and fails closed on HTTP 200 header/body mismatch or cache miss", async () => {
+    const prevIdb = globalThis.indexedDB;
+    const prevIdbBridge = getBridge("bootIdbPrefetch");
+    const prevPrefetchBridge = getBridge("bootPrefetch");
+    const prevUndoBridge = getBridge("undoHistory");
+    const prevPwaNavBridge = getBridge("pwaNav");
+    resetSharedDbStateForTest();
+    resetRuntimeDiagnosticsForTest();
+    const fakeIdb = createFakeIndexedDb();
+    globalThis.indexedDB = fakeIdb;
+
+    const offlineBridge = new TamaTsuzuraOfflineStoreBridge();
+    const undoBridge = new TamaTsuzuraUndoHistoryBridge();
+    setBridge("undoHistory", undoBridge);
+
+    const FIXED_NOW = Date.parse("2026-12-25T12:00:00Z");
+    const VALID_PROFILE = {
+      user: { id: "user-alice", username: "alice", display_name: "Alice" },
+      cachedAt: "2026-12-21T00:00:00Z",
+      sessionExpiresAt: "2026-12-28T00:00:00Z",
+    };
+
+    const bodyText = "# M88 同期起動\n日本語マルチバイト本文\n二行目";
+    const validUndoRecord = {
+      ownerId: "user-alice",
+      docId: "doc-sync-1",
+      bodyLength: bodyText.length,
+      bodyHash: computeUndoBodyHash(bodyText),
+      history: {
+        done: [
+          {
+            changes: [bodyText.length, [0, "x"]],
+            selectionBefore: { ranges: [{ anchor: 0, head: 0 }], main: 0 },
+            selectionAfter: { ranges: [{ anchor: 1, head: 1 }], main: 0 },
+          },
+        ],
+        undone: [],
+      },
+      updatedAt: "2026-12-25T10:00:00Z",
+    };
+
+    try {
+      const db = await openTamatsuzuraDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(
+          [AUTH_PROFILE_STORE, CACHED_DOCS_STORE, DOC_UNDO_HISTORY_STORE],
+          "readwrite"
+        );
+        tx.objectStore(AUTH_PROFILE_STORE).put({ key: AUTH_PROFILE_KEY, ...VALID_PROFILE });
+        tx.objectStore(CACHED_DOCS_STORE).put({
+          ownerId: "user-alice",
+          docId: "doc-sync-1",
+          cachedAt: "2026-12-25T10:00:00Z",
+          document: {
+            id: "doc-sync-1",
+            title: "Sync Boot Title",
+            body: bodyText,
+            format: "markdown",
+            updated_at: "2026-12-25T10:00:00Z",
+          },
+        });
+        tx.objectStore(DOC_UNDO_HISTORY_STORE).put(validUndoRecord);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+
+      // 1. Unsettled in-flight IDB preread returns "" without claiming async consumeBootstrapEnvelope
+      let releaseSlowOpen;
+      const slowOpenGate = new Promise((resolve) => {
+        releaseSlowOpen = resolve;
+      });
+      const ctrlSlow = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-sync-1", expectedOwnerId: null, fromPwaRestore: false },
+        {
+          nowImpl: () => FIXED_NOW,
+          openDbImpl: async () => {
+            await slowOpenGate;
+            return openTamatsuzuraDb();
+          },
+        }
+      );
+      setBridge("bootIdbPrefetch", ctrlSlow);
+      assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "");
+      releaseSlowOpen();
+      const asyncFallbackEnv = await ctrlSlow.consumeBootstrapEnvelope("user-alice", "doc-sync-1");
+      assert.ok(typeof asyncFallbackEnv === "string" && asyncFallbackEnv.startsWith("BOOT1\n"));
+      ctrlSlow.discardAll();
+
+      // 2. Cache miss (auth_profile exists, but target doc is absent in IDB) returns "" without claiming
+      const ctrlMiss = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-missing", expectedOwnerId: null, fromPwaRestore: false },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlMiss);
+      await ctrlMiss.whenSettled();
+      assert.equal(hasOwnedBootstrapDocument("user-alice", "doc-missing", ctrlMiss.peekBootSnapshot()?.bootstrapData), false);
+      assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "");
+      ctrlMiss.discardAll();
+
+      // 3. Settled owned doc claims SYNCBOOT1 envelope once, stages Undo history synchronously,
+      //    and preserves consumeAuthProfile() for offline GET /api/me network-error fallback
+      //    (while rejecting route drift without consuming bootSnapshotRef or setting syncMisoBootstrap)
+      undoBridge.clearAllInMemory();
+      const ctrlHit = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-sync-1", expectedOwnerId: null, fromPwaRestore: false },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlHit);
+      await ctrlHit.whenSettled();
+
+      setBridge("pwaNav", {
+        readBootOrCurrentPathname: () => "/documents/other-doc",
+      });
+      assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "", "must not consume when current route drifted");
+      assert.ok(ctrlHit.peekBootSnapshot(), "route mismatch must leave bootSnapshotRef unconsumed");
+
+      setBridge("pwaNav", {
+        readBootOrCurrentPathname: () => "/documents/doc-sync-1",
+      });
+
+      const syncEnv = offlineBridge.consumeSyncBootInitEnvelope();
+      assert.ok(syncEnv.startsWith("SYNCBOOT1\n"), "must return SYNCBOOT1 envelope");
+      const firstNl = syncEnv.indexOf("\n");
+      const secondNl = syncEnv.indexOf("\n", firstNl + 1);
+      const parsedHeader = JSON.parse(syncEnv.slice(firstNl + 1, secondNl));
+      const bootPart = syncEnv.slice(secondNl + 1);
+      assert.equal(parsedHeader.targetDocId, "doc-sync-1");
+      assert.equal(parsedHeader.fromPwaRestore, false);
+      assert.equal(parsedHeader.cachedProfile.user.id, "user-alice");
+      assert.equal(parsedHeader.deviceSnapshot.initialPathname, "/documents/doc-sync-1");
+      assert.ok(bootPart.startsWith("BOOT1\n"));
+      assert.ok(bootPart.endsWith(bodyText));
+
+      // Undo history staged synchronously during consumeSyncBootPayload
+      assert.deepEqual(undoBridge.peekValidatedHistorySummary("doc-sync-1", bodyText), {
+        canUndo: true,
+        canRedo: false,
+      });
+
+      // Strictly one-shot for bootstrap data, while authProfile remains available once for offline fallback
+      assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "");
+      assert.equal(ctrlHit.peekBootSnapshot(), null);
+      assert.equal(await ctrlHit.consumeBootstrapEnvelope("user-alice", "doc-sync-1"), null);
+      const offlineAuthEnv = await ctrlHit.consumeAuthProfile();
+      assert.ok(offlineAuthEnv && JSON.parse(offlineAuthEnv).ok === true);
+      assert.equal(await ctrlHit.consumeAuthProfile(), null);
+
+      // 4. HTTP 200 header vs body user.id mismatch (both directions) and missing body user.id fail closed!
+      for (const badAuthCase of [
+        {
+          label: "header matches cached user-alice, body has user-bob",
+          headers: { "X-TamaTsuzura-User-Id": "user-alice" },
+          body: '{"user":{"id":"user-bob"}}',
+        },
+        {
+          label: "header has user-bob, body matches cached user-alice",
+          headers: { "X-TamaTsuzura-User-Id": "user-bob" },
+          body: '{"user":{"id":"user-alice"}}',
+        },
+        {
+          label: "HTTP 200 with malformed / missing user.id body",
+          headers: { "X-TamaTsuzura-User-Id": "user-alice" },
+          body: '{"unexpected":true}',
+        },
+      ]) {
+        setBridge("bootPrefetch", null);
+        const ctrlBad = createBootIdbPrefetchController(
+          { appBase: "", docId: "doc-sync-1", expectedOwnerId: null, fromPwaRestore: false },
+          { nowImpl: () => FIXED_NOW }
+        );
+        setBridge("bootIdbPrefetch", ctrlBad);
+        await ctrlBad.whenSettled();
+        assert.ok(ctrlBad.peekBootSnapshot(), `precondition before ${badAuthCase.label}`);
+
+        const bpBad = createBootPrefetchController(
+          {
+            authUrl: "https://notes.example/api/me",
+            docUrl: "https://notes.example/api/documents/doc-sync-1",
+          },
+          {
+            locationOrigin: "https://notes.example",
+            fetchImpl: async (url) => {
+              if (url.endsWith("/api/me")) {
+                return {
+                  status: 200,
+                  headers: new Headers(badAuthCase.headers),
+                  text: async () => badAuthCase.body,
+                };
+              }
+              return {
+                status: 200,
+                headers: new Headers({ "X-TamaTsuzura-User-Id": "user-alice" }),
+                text: async () => '{"id":"doc-sync-1"}',
+              };
+            },
+          }
+        );
+        setBridge("bootPrefetch", bpBad);
+        await bpBad.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
+        assert.equal(ctrlBad.peekBootSnapshot(), null, `must discard snapshot on ${badAuthCase.label}`);
+        assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "", `must block sync boot on ${badAuthCase.label}`);
+        assert.equal(
+          await bpBad.consume("https://notes.example/api/documents/doc-sync-1", "GET", {
+            Accept: "application/json",
+          }),
+          null,
+          `must discard doc HTTP prefetch on ${badAuthCase.label}`
+        );
+      }
+
+      // 5. Even if bootPrefetch settled BEFORE bootIdbPrefetch was created, peekAuthOutcome() blocks sync boot
+      const bpPreSettled = createBootPrefetchController(
+        { authUrl: "https://notes.example/api/me", docUrl: null },
+        {
+          locationOrigin: "https://notes.example",
+          fetchImpl: async () => ({
+            status: 401,
+            headers: new Headers(),
+            text: async () => '{"code":"unauthorized"}',
+          }),
+        }
+      );
+      setBridge("bootPrefetch", bpPreSettled);
+      await bpPreSettled.consume("https://notes.example/api/me", "GET", { Accept: "application/json" });
+      const ctrlAfter401 = createBootIdbPrefetchController(
+        { appBase: "", docId: "doc-sync-1", expectedOwnerId: null, fromPwaRestore: false },
+        { nowImpl: () => FIXED_NOW }
+      );
+      setBridge("bootIdbPrefetch", ctrlAfter401);
+      await ctrlAfter401.whenSettled();
+      assert.equal(ctrlAfter401.peekBootSnapshot(), null);
+      assert.equal(offlineBridge.consumeSyncBootInitEnvelope(), "");
+    } finally {
+      offlineBridge.dispose();
+      undoBridge.dispose();
+      setBridge("bootIdbPrefetch", prevIdbBridge);
+      setBridge("bootPrefetch", prevPrefetchBridge);
+      setBridge("undoHistory", prevUndoBridge);
+      setBridge("pwaNav", prevPwaNavBridge);
+      globalThis.indexedDB = prevIdb;
+      resetSharedDbStateForTest();
+      resetRuntimeDiagnosticsForTest();
+    }
   });
 });

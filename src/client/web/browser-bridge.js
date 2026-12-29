@@ -7,6 +7,7 @@ import {
   createBootIdbPrefetchController,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
+  hasOwnedBootstrapDocument,
   resolveBootIdbPrefetchTarget,
   startBootIdbPrefetch,
   utf8ByteLength,
@@ -195,7 +196,10 @@ import {
   setBridge,
   setConfigValue,
 } from "./bridge/namespace.js";
-import { TamaTsuzuraOfflineStoreBridge } from "./bridge/offline-store.js";
+import {
+  TamaTsuzuraOfflineStoreBridge,
+  encodeSyncBootInitEnvelope,
+} from "./bridge/offline-store.js";
 import {
   PWA_LAST_DOC_STORAGE_PREFIX,
   clearPwaLastOpenedDoc,
@@ -432,6 +436,7 @@ export {
   deriveAppBaseFromLocationPathname,
   discardBootIdbPrefetch,
   encodeDocumentLocalBootstrapEnvelope,
+  encodeSyncBootInitEnvelope,
   ensureEffectiveDensityMediaListener,
   ensurePersistentStorageObject,
   ensureTamatsuzuraNamespace,
@@ -453,6 +458,7 @@ export {
   getLifecycleCoordinator,
   handleDocumentListLinkClick,
   handlePreviewAnchorClick,
+  hasOwnedBootstrapDocument,
   hasPkZipSignature,
   hasPwaAppShortcutQuery,
   hasTextImportExtension,

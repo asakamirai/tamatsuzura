@@ -3331,9 +3331,9 @@
 
 ---
 
-### MT-118: 文書ダイレクト起動・PWA 復元における本画面 1 回描画統一（即時閲覧シェル廃止・中間ちらつきゼロ確認）（M87）
+### MT-118: 文書ダイレクト起動・PWA 復元における本画面 1 回描画統一（即時閲覧シェル廃止・Miso 初回マウント同期ブートストラップ・中間ちらつきゼロ確認）（M87, M88 Phase 1）
 
-**目的**: （1）`/documents/<id>` ダイレクト起動および PWA スタンドアロン `/` 前回閲覧文書復元において、M86 の即時閲覧シェル（`#tt-instant-shell`）による仮の生 `<pre>` テキスト表示が一切出現せず、編集（`ModeEdit`）・分割（`ModeSplit`）・プレビュー単体（`ModePreview`）の全表示モードで本画面（フル UI＋CodeMirror 6 またはレンダリング済み Markdown HTML）が 1 回で描画されること、（2）`index.js` の `#tt-boot-handoff` および `Client/View.hs` の `.tt-app-booting` / `.tt-auth-checking` 遅延表示により、Wasm 起動演出（レジューム時は穏やかなスケルトン＋280 ms 遅延進捗）から本画面への切り替わり境界で「ログイン状態を確認しています...」認証確認カードの一瞬露出や白画面フラッシュが発生しないこと、（3）**設定 → アプリ情報 → パフォーマンス・メモリ診断** から旧 `即時閲覧シェル表示` 項目が撤去され、`初回編集可能到達`（`bootPhases.firstEditorReadyMs`）が無回帰に記録されていること、ならびに並列 `GET /api/me` の 401/403・別ユーザー不一致・期限切れ `CachedAuthProfile` で `bootIdbPrefetch` が即時破棄される（M33 セキュリティ境界）ことを確認する。
+**目的**: （1）`/documents/<id>` ダイレクト起動および PWA スタンドアロン `/` 前回閲覧文書復元において、M86 の即時閲覧シェル（`#tt-instant-shell`）による仮の生 `<pre>` テキスト表示が一切出現せず、かつ Wasm `hs_start` 時点で並列 IDB プリリードが解決済みの場合は 1 回の同期 FFI（`SYNCBOOT1`）で `SessionBooting` 中間 VDOM を経由せず直接 `SessionWorkspace`（プレビュー／執筆統計キャッシュ構築済み）として初回マウントされ、編集（`ModeEdit`）・分割（`ModeSplit`）・プレビュー単体（`ModePreview`）の全表示モードで本画面（フル UI＋CodeMirror 6 またはレンダリング済み Markdown HTML）が 1 回で描画されること、（2）IDB 未解決・対象外ルート時の非同期フォールバック経路でも `index.js` の `#tt-boot-handoff` および `Client/View.hs` の `.tt-app-booting` / `.tt-auth-checking` 遅延表示により、Wasm 起動演出（レジューム時は穏やかなスケルトン＋280 ms 遅延進捗）から本画面への切り替わり境界で「ログイン状態を確認しています...」認証確認カードの一瞬露出や白画面フラッシュが発生しないこと、（3）**設定 → アプリ情報 → パフォーマンス・メモリ診断** から旧 `即時閲覧シェル表示` 項目が撤去され、`初回編集可能到達`（`bootPhases.firstEditorReadyMs`）が無回帰に記録されていること、ならびに並列 `GET /api/me` の 401/403・別ユーザー不一致（HTTP 200 時の `X-TamaTsuzura-User-Id` とボディ `user.id` の相互不一致・欠落を含む）・期限切れ `CachedAuthProfile` で `bootIdbPrefetch` およびステージ済み Undo 履歴が即時破棄される（M33 セキュリティ境界）ことを確認する。
 
 **手順**:
 1. **CPU 4x 下での編集・分割・プレビュー単体 3 モードの本画面 1 回描画確認**:
@@ -3346,7 +3346,7 @@
    - セッション失効状態（または DevTools → Application → IndexedDB → `tamatsuzura` → `auth_profile` の `sessionExpiresAt` を過去日時に書き換えた状態）で `<base>/documents/<id>` をリロードする。
    - 確認項目: 仮のキャッシュ本文が一瞬たりとも表示されず、`#tt-boot-handoff` が終端画面（ログイン画面または再認証後の本画面）到達時に確実に除去されて残留しないこと。
 
-**再実施が必要になる変更**: `src/client/web/bridge/{boot-idb-prefetch,boot-prefetch,pwa-restore,offline-store,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base,components/header}.css`、`src/client/src-core/TamaTsuzura/Client/{Ffi,I18n/Settings,View,View/Settings}.hs` の変更時。
+**再実施が必要になる変更**: `src/client/app/Main.hs`、`src/client/web/bridge/{boot-idb-prefetch,boot-prefetch,pwa-restore,offline-store,undo-history,diagnostics}.js`、`src/client/web/{index,browser-bridge,editor-entry,messages}.js`、`src/client/web/styles/{tokens,base,components/header}.css`、`src/client/src-core/TamaTsuzura/Client/{App,Ffi,I18n/Settings,OfflineSync,View,View/Settings}.hs`、`src/client/src-core/TamaTsuzura/Client/OfflineSync/{BrowserEnv,Store}.hs`、`src/client/src-core/TamaTsuzura/Client/State/SubStates.hs`、`src/client/src-core/TamaTsuzura/Client/Update/{Auth,Swr}.hs` の変更時。
 
 ---
 

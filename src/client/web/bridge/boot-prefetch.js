@@ -361,9 +361,16 @@ export function createBootPrefetchController(target, options = {}) {
             : "";
 
         if (kind === "auth") {
-          const resolvedUid = headerUid || (res.status === 200 ? extractUserIdFromAuthBody(bodyText) : "");
-          authOutcome = { status: res.status, userId: resolvedUid };
-          if (res.status !== 200) {
+          const bodyUid = res.status === 200 ? extractUserIdFromAuthBody(bodyText) : "";
+          const hasHeaderBodyMismatch =
+            res.status === 200 && Boolean(!bodyUid || (headerUid && headerUid !== bodyUid));
+          const resolvedUid = res.status === 200 ? (hasHeaderBodyMismatch ? "" : bodyUid) : headerUid;
+          authOutcome = {
+            status: res.status,
+            userId: resolvedUid,
+            authMismatch: hasHeaderBodyMismatch,
+          };
+          if (res.status !== 200 || hasHeaderBodyMismatch) {
             discardDocEntries();
           } else if (resolvedUid) {
             for (const [k, other] of Array.from(entries.entries())) {
@@ -417,7 +424,7 @@ export function createBootPrefetchController(target, options = {}) {
             return null;
           }
           if (authOutcome) {
-            if (authOutcome.status !== 200) {
+            if (authOutcome.status !== 200 || authOutcome.authMismatch) {
               entry.invalidated = true;
               return null;
             }
@@ -467,6 +474,9 @@ export function createBootPrefetchController(target, options = {}) {
 
   return {
     target,
+    peekAuthOutcome() {
+      return discarded ? null : authOutcome;
+    },
     hasPending(rawUrl) {
       const key = normalizeLookupUrl(rawUrl, locationOrigin);
       return Boolean(key && entries.has(key));
@@ -508,7 +518,7 @@ export function createBootPrefetchController(target, options = {}) {
         return null;
       }
       if (entry.kind === "doc") {
-        if (authOutcome && authOutcome.status !== 200) {
+        if (authOutcome && (authOutcome.status !== 200 || authOutcome.authMismatch)) {
           return null;
         }
         if (

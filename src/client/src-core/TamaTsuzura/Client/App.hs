@@ -308,6 +308,7 @@ module TamaTsuzura.Client.App
     , resetRoutingTransientState
     , SessionResetCounters(..)
     , initialSessionResetCounters
+    , SyncBootPendingEffects(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -496,6 +497,8 @@ module TamaTsuzura.Client.App
     , mayAffectDocLinkCandidates
       -- * 純粋な状態初期化・遷移関数
     , initialClientState
+    , buildSyncBootClientState
+    , resolveInitialClientState
     , resetWorkspaceForUnauthenticated
     , resetWorkspaceForOfflineCached
     , applyAuthSessionChecked
@@ -552,6 +555,7 @@ module TamaTsuzura.Client.App
       -- * Miso MVU 更新ロジック
     , updateClient
     , mkClientComponent
+    , mkClientComponentWithInitialState
     ) where
 
 import           Control.Monad                          (unless, when)
@@ -1049,6 +1053,7 @@ import           TamaTsuzura.Client.State
     , resetRoutingTransientState
     , SessionResetCounters(..)
     , initialSessionResetCounters
+    , SyncBootPendingEffects(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -1209,6 +1214,10 @@ import qualified TamaTsuzura.Client.Update.PrefsSync    as UpdatePrefs
 import qualified TamaTsuzura.Client.Update.Revisions    as UpdateRevisions
 import qualified TamaTsuzura.Client.Update.Share        as UpdateShare
 import qualified TamaTsuzura.Client.Update.Swr          as UpdateSwr
+import           TamaTsuzura.Client.Update.Swr
+    ( buildSyncBootClientState
+    , resolveInitialClientState
+    )
 import qualified TamaTsuzura.Client.Update.Templates    as UpdateTemplates
 
 -- | Miso の MVU 更新関数。純粋な状態更新・認証状態管理・API 呼び出し・CodeMirror 6 コマンド送出を調停し、
@@ -1886,8 +1895,17 @@ mkClientComponent ::
        ClientEnv
     -> (UiMessages -> ClientState -> View () () ClientState ClientAction)
     -> App ClientState ClientAction
-mkClientComponent env renderView =
-    (component (initialClientStateWithBase env.router.appBasePath env.extensions) (updateClient env) (\ st -> renderView (resolveStateMessages st) st))
+mkClientComponent env =
+    mkClientComponentWithInitialState env (initialClientStateWithBase env.router.appBasePath env.extensions)
+
+-- | 同期ブートストラップ等で事前解決された初期 'ClientState' を指定してトップレベル Miso 'App' コンポーネントを構築する (M88 Phase 1)。
+mkClientComponentWithInitialState ::
+       ClientEnv
+    -> ClientState
+    -> (UiMessages -> ClientState -> View () () ClientState ClientAction)
+    -> App ClientState ClientAction
+mkClientComponentWithInitialState env initState renderView =
+    (component initState (updateClient env) (\ st -> renderView (resolveStateMessages st) st))
         { mount = Just (LifecycleAct Initialize)
         , subs  =
             [ editorEventsSub (EditorAct . EditorEventReceived)

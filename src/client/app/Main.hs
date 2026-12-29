@@ -13,7 +13,12 @@ import           TamaTsuzura.Client.Api
     , resolveApiBaseUrlWithAppBase
     , resolveAppBasePath
     )
-import           TamaTsuzura.Client.App               (ClientEnv, defaultClientEnvWithBase, mkClientComponent)
+import           TamaTsuzura.Client.App
+    ( ClientEnv
+    , defaultClientEnvWithBase
+    , mkClientComponentWithInitialState
+    , resolveInitialClientState
+    )
 import           TamaTsuzura.Client.ExtensionRegistry (bundledExtensions)
 import           TamaTsuzura.Client.Ffi
     ( readConfiguredApiBaseUrl
@@ -47,9 +52,10 @@ main = do
             apiClient
             bundledExtensions
             jaMessages
+    initState <- resolveInitialClientState env
 #ifdef WASM
-    startApp defaultEvents (mkClientComponent env viewClient)
+    startApp defaultEvents (mkClientComponentWithInitialState env initState viewClient)
 #else
     -- ネイティブバイナリはビルド疎通・テスト専用のため DOM 起動を行わず安全に終了する
-    seq (mkClientComponent env viewClient) (pure ())
+    seq (mkClientComponentWithInitialState env initState viewClient) (pure ())
 #endif

@@ -253,6 +253,56 @@ function recordDiagMark(name) {
   }
 }
 
+function isServerAuthOutcomeDisqualifying(outcome, candidateOwnerId) {
+  if (!outcome || typeof outcome !== "object") {
+    return false;
+  }
+  if (outcome.status === 0) {
+    // Network error / offline: allow offline cached-auth fallback
+    return false;
+  }
+  if (outcome.status !== 200) {
+    return true;
+  }
+  if (outcome.authMismatch === true || !isNonEmptyString(outcome.userId)) {
+    return true;
+  }
+  if (isNonEmptyString(candidateOwnerId) && outcome.userId !== candidateOwnerId) {
+    return true;
+  }
+  return false;
+}
+
+function readLiveBootPrefetchAuthOutcome() {
+  const bp = getBridge("bootPrefetch");
+  if (bp && typeof bp.peekAuthOutcome === "function") {
+    try {
+      return bp.peekAuthOutcome();
+    } catch (_err) {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function hasOwnedBootstrapDocument(ownerId, docId, data) {
+  if (!data || typeof data !== "object" || !isNonEmptyString(ownerId) || !isNonEmptyString(docId)) {
+    return false;
+  }
+  const hasCached = Boolean(
+    data.cachedDocument &&
+      data.cachedDocument.ownerId === ownerId &&
+      data.cachedDocument.document &&
+      data.cachedDocument.document.id === docId
+  );
+  const hasPending = Boolean(
+    data.pendingSave &&
+      data.pendingSave.ownerId === ownerId &&
+      data.pendingSave.docId === docId
+  );
+  return hasCached || hasPending;
+}
+
 export function createBootIdbPrefetchController(target, options = {}) {
   const openDbImpl = typeof options.openDbImpl === "function" ? options.openDbImpl : openTamatsuzuraDb;
   const nowImpl = typeof options.nowImpl === "function" ? options.nowImpl : () => Date.now();
@@ -275,9 +325,31 @@ export function createBootIdbPrefetchController(target, options = {}) {
   let bootstrapReleased = false;
   let authUpdatedOwnerId = null;
   let serverAuthUserId = null;
+  let serverAuthOutcome = null;
   let settledRef = null;
   let bootSnapshotRef = null;
   let controller = null;
+
+  const isDisqualifiedByServerAuth = (candidateOwnerId) =>
+    isServerAuthOutcomeDisqualifying(serverAuthOutcome, candidateOwnerId) ||
+    isServerAuthOutcomeDisqualifying(readLiveBootPrefetchAuthOutcome(), candidateOwnerId);
+
+  const stageUndoHistoryFromBootstrap = (ownerId, data) => {
+    const undoBridge = getBridge("undoHistory");
+    if (
+      undoBridge &&
+      (!undoBridgeAtStart || undoBridge === undoBridgeAtStart) &&
+      (typeof undoBridge.globalClearGen !== "number" ||
+        undoBridge.globalClearGen === initialUndoGlobalGen) &&
+      typeof undoBridge.setActiveOwner === "function" &&
+      (!undoBridge.activeOwnerId || undoBridge.activeOwnerId === ownerId)
+    ) {
+      undoBridge.setActiveOwner(ownerId);
+      if (data && data.undoHistoryRecord && typeof undoBridge.stageRecord === "function") {
+        undoBridge.stageRecord(data.undoHistoryRecord);
+      }
+    }
+  };
 
   recordDiagMark("bootIdbPrefetchStart");
 
@@ -351,6 +423,9 @@ export function createBootIdbPrefetchController(target, options = {}) {
             return;
           }
           if (serverAuthUserId && serverAuthUserId !== uid) {
+            return;
+          }
+          if (isDisqualifiedByServerAuth(uid)) {
             return;
           }
           docReadStarted = true;
@@ -452,7 +527,8 @@ export function createBootIdbPrefetchController(target, options = {}) {
       if (
         discarded ||
         (authUpdatedOwnerId && settled.ownerId !== authUpdatedOwnerId) ||
-        (serverAuthUserId && settled.ownerId !== serverAuthUserId)
+        (serverAuthUserId && settled.ownerId !== serverAuthUserId) ||
+        isDisqualifiedByServerAuth(settled.ownerId || target.expectedOwnerId || null)
       ) {
         settled.authProfile = null;
         settled.bootstrapData = null;
@@ -529,6 +605,10 @@ export function createBootIdbPrefetchController(target, options = {}) {
       if (discarded || bootstrapClaimed || !bootSnapshotRef) {
         return null;
       }
+      if (isDisqualifiedByServerAuth(bootSnapshotRef.ownerId)) {
+        controller.discardAll();
+        return null;
+      }
       const nowMs = nowImpl();
       if (nowMs - createdAt > ttlMs) {
         return null;
@@ -547,11 +627,48 @@ export function createBootIdbPrefetchController(target, options = {}) {
       }
       return bootSnapshotRef;
     },
+    consumeSyncBootPayload() {
+      const snap = controller.peekBootSnapshot();
+      if (!snap || !snap.bootstrapData || !snap.authProfile || !isNonEmptyString(snap.ownerId)) {
+        return null;
+      }
+      if (!hasOwnedBootstrapDocument(snap.ownerId, snap.docId, snap.bootstrapData)) {
+        return null;
+      }
+      const ownerId = snap.ownerId;
+      const docId = snap.docId;
+      const authProfile = snap.authProfile;
+      const fromPwaRestore = Boolean(snap.fromPwaRestore);
+      const data = snap.bootstrapData;
+
+      bootstrapClaimed = true;
+      bootstrapReleased = true;
+      bootSnapshotRef = null;
+      if (settledRef) {
+        settledRef.bootstrapData = null;
+      }
+      stageUndoHistoryFromBootstrap(ownerId, data);
+      const bootstrapEnvelope = encodeDocumentLocalBootstrapEnvelope(data);
+      releaseIfDone();
+      return {
+        authProfile,
+        ownerId,
+        docId,
+        fromPwaRestore,
+        bootstrapEnvelope,
+      };
+    },
     onServerAuthOutcome(outcome) {
       if (!outcome || typeof outcome !== "object") {
         return;
       }
-      if (outcome.status === 401 || outcome.status === 403) {
+      serverAuthOutcome = outcome;
+      const knownOwnerId =
+        (bootSnapshotRef && bootSnapshotRef.ownerId) ||
+        (settledRef && settledRef.ownerId) ||
+        target.expectedOwnerId ||
+        null;
+      if (isServerAuthOutcomeDisqualifying(outcome, knownOwnerId)) {
         controller.discardAll();
         return;
       }
@@ -650,7 +767,8 @@ export function createBootIdbPrefetchController(target, options = {}) {
         settled.ownerId !== ownerId ||
         settled.docId !== docId ||
         (authUpdatedOwnerId && authUpdatedOwnerId !== ownerId) ||
-        (serverAuthUserId && serverAuthUserId !== ownerId)
+        (serverAuthUserId && serverAuthUserId !== ownerId) ||
+        isDisqualifiedByServerAuth(ownerId)
       ) {
         controller.discardAll();
         return null;
@@ -659,20 +777,7 @@ export function createBootIdbPrefetchController(target, options = {}) {
       settled.bootstrapData = null;
       bootSnapshotRef = null;
       bootstrapReleased = true;
-      const undoBridge = getBridge("undoHistory");
-      if (
-        undoBridge &&
-        (!undoBridgeAtStart || undoBridge === undoBridgeAtStart) &&
-        (typeof undoBridge.globalClearGen !== "number" ||
-          undoBridge.globalClearGen === initialUndoGlobalGen) &&
-        typeof undoBridge.setActiveOwner === "function" &&
-        (!undoBridge.activeOwnerId || undoBridge.activeOwnerId === ownerId)
-      ) {
-        undoBridge.setActiveOwner(ownerId);
-        if (data.undoHistoryRecord && typeof undoBridge.stageRecord === "function") {
-          undoBridge.stageRecord(data.undoHistoryRecord);
-        }
-      }
+      stageUndoHistoryFromBootstrap(ownerId, data);
       const envelope = encodeDocumentLocalBootstrapEnvelope(data);
       releaseIfDone();
       return envelope;

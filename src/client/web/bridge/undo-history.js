@@ -538,16 +538,14 @@ class TamaTsuzuraUndoHistoryBridge {
     if (!outcome || typeof outcome !== "object") {
       return;
     }
-    if (outcome.status === 401 || outcome.status === 403) {
+    if (outcome.status === 0) {
+      return;
+    }
+    if (outcome.status !== 200 || outcome.authMismatch === true || !isNonEmptyString(outcome.userId)) {
       this.clearAllInMemory();
       return;
     }
-    if (
-      outcome.status === 200 &&
-      isNonEmptyString(outcome.userId) &&
-      this.activeOwnerId &&
-      this.activeOwnerId !== outcome.userId
-    ) {
+    if (this.activeOwnerId && this.activeOwnerId !== outcome.userId) {
       this.onOwnerUpdated(outcome.userId);
     }
   }

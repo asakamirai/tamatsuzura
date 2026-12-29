@@ -1,13 +1,17 @@
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
+{-# LANGUAGE OverloadedStrings     #-}
 
--- | キャッシュ先行表示 (Stale-While-Revalidate: SWR) の起動プローブ・非破壊昇格／降格・
--- バックグラウンド最新版再検証・多層防御リセットを集約した疎結合モジュール (M73 Phase 2)。
+-- | キャッシュ先行表示 (Stale-While-Revalidate: SWR) の起動プローブ・Miso 初回同期ブートストラップ・
+-- 非破壊昇格／降格・バックグラウンド最新版再検証・多層防御リセットを集約した疎結合モジュール (M73 Phase 2 / M88 Phase 1)。
 -- 実機 UX 評価に応じて将来的に SWR 無効化または設定切替へ移行する際は、
 -- 本モジュールの 'swrCacheFirstEnabled' を起点に他起動処理へ影響せず切り替えられる。
 module TamaTsuzura.Client.Update.Swr
     ( swrCacheFirstEnabled
+    , buildSyncBootClientState
+    , resolveInitialClientState
+    , handleSyncBootInitialize
     , triggerSwrBootProbe
     , handleSwrBootProbeLoaded
     , promoteSwrToAuthenticated
@@ -16,16 +20,21 @@ module TamaTsuzura.Client.Update.Swr
     , handleSwrDocumentRevalidated
     ) where
 
-import           Control.Monad                   (unless, when)
+import           Control.Monad                   (guard, unless, when)
 import           Control.Monad.State.Class       (get)
 import           Data.Foldable                   (for_)
 import           Data.Map.Strict                 (Map)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
+import           Data.Set                        (Set)
+import qualified Data.Set                        as Set
 import           Data.Text                       (Text)
+import qualified Data.Text                       as Txt
+import           Data.Time.Clock                 (UTCTime)
 import           Miso                            (Effect, io, io_, modify)
 import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
+    , AppBasePath
     , clearApiClientEtagCache
     , getDocument
     )
@@ -35,30 +44,55 @@ import           TamaTsuzura.Client.DraftStorage
     )
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
+    , EditorSyncPayload
     , PendingEditorBody(..)
     )
 import           TamaTsuzura.Client.I18n
-    ( UiMessages(..)
+    ( ResolvedLocale
+    , UiMessages(..)
     , formatApiClientError
+    , parseBrowserLocale
+    )
+import           TamaTsuzura.Client.Macro
+    ( sanitizeMacroStore
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( CachedAuthProfile(..)
+    ( BootDeviceSnapshot(..)
+    , CachedAuthProfile(..)
     , CachedDocument(..)
+    , DeviceLayoutPrefs(..)
+    , DisplaySettings(..)
     , DocumentCursorPosition(..)
     , DocumentLocalBootstrap(..)
     , DocumentViewMode(..)
-    , EditorViewMode
+    , EditorViewMode(..)
+    , InspectorTab(..)
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , SessionUiSnapshot(..)
+    , SyncBootInitPayload(..)
     , SyncConflict(..)
+    , SyncedDisplaySettings(..)
+    , UserExtensionPrefs(..)
+    , applySyncedDisplaySettings
     , isCachedAuthProfileExpired
     , isLocalDocumentId
     , isNetworkError
     , isNotFoundError
     , mergeLoadedPendingSaves
     , resetSyncedDisplayToBaseline
+    , sanitizePinnedQuickCommands
+    , sanitizeRecentDocIds
+    , sanitizeSaveHookCommands
+    , sanitizeSavedSearches
+    , sanitizeWritingGoalsMap
     , toCachedDocumentSummary
+    , userExtensionPrefsToServerPayload
+    )
+import qualified TamaTsuzura.Client.OfflineSync as OS
+    ( SessionDocUiState(..)
+    , SessionSearchUiState(..)
     )
 import           TamaTsuzura.Client.QuickPalette (removeMruItem)
 import           TamaTsuzura.Client.Routing
@@ -70,6 +104,12 @@ import           TamaTsuzura.Client.Routing
     , parseAppRoute
     , parsePwaShortcutAction
     )
+import           TamaTsuzura.Client.Shortcuts
+    ( CustomShortcutMap
+    , ShortcutPlatform
+    , sanitizeCustomShortcuts
+    , shortcutPlatformFromBool
+    )
 import           TamaTsuzura.Common.Auth
     ( AuthSessionResponse(..)
     , UserId
@@ -78,14 +118,25 @@ import           TamaTsuzura.Common.Auth
 import           TamaTsuzura.Common.Document
     ( Document(..)
     , DocumentBody(..)
+    , DocumentFormat(..)
     , DocumentId
     , isTrashed
     )
+import           TamaTsuzura.Common.Preferences
+    ( UserPreferencesPayload
+    )
 import           TamaTsuzura.Common.Text         (ToText(..))
+import           TamaTsuzura.ExtensionApi
+    ( CommandId
+    , Extension
+    , ExtensionId
+    , ExtensionMetadata(..)
+    )
 
 import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , SwrBootPayload(..)
+    , AuthAction(..)
     , LifecycleAction(..)
     , PrefsSyncAction(..)
     )
@@ -94,25 +145,40 @@ import           TamaTsuzura.Client.Ids
     , SessionSeq
     , UserPrefsMutationTag
     , initialReqSeq
+    , nextSessionSeq
     )
 import           TamaTsuzura.Client.Logic
     ( applyDocumentLoaded
     )
 import           TamaTsuzura.Client.State
     ( ActiveEditor(..)
+    , ExtensionCatalogEntry(..)
+    , ExtensionRuntimeState(..)
+    , NoticePersistence(..)
+    , NoticeTimerClient(..)
+    , PrefsSyncStatus(..)
+    , SearchPanelState(..)
+    , ShortcutEditorState(..)
+    , StatusNotice(..)
+    , SyncBootPendingEffects(..)
     , WorkspaceAuthMode(..)
+    , WritingStatsState(..)
     , DeviceState(..)
     , WsAccountState(..)
     , WsCacheState(..)
     , WsCursorState(..)
     , WsDraftState(..)
     , WsEditorState(..)
+    , WsOrganizeState(..)
     , WsSyncState(..)
     , WsToolsState(..)
+    , WsUiState(..)
     , WorkspaceState(..)
     , SessionState(..)
     , authModeUserId
+    , defaultNoticeAutoDismissMs
     , effectiveCachedDocCap
+    , initialClientStateWithBase
     , workspaceMaybe
     , workspaceWithMode
     , withWorkspaceOr
@@ -125,6 +191,8 @@ import           TamaTsuzura.Client.State
     , freshWorkspaceState
     , hasPendingBody
     , selectedDocumentMaybe
+    , setSavedSearches
+    , setWritingGoals
     , ClientEnv(..)
     , ClientState(..)
     , ConnectionStatus(..)
@@ -142,25 +210,37 @@ import           TamaTsuzura.Client.State
     )
 import           TamaTsuzura.Client.State.Helpers
     ( applyPendingSaveToDocument
+    , buildEditorSyncPayloadForOpen
+    , buildEditorSyncPayloadForOpenWithResume
     , clearSelectedDocumentState
+    , currentDocWritingGoal
     , documentFromPendingSave
     , mkCleanActiveEditor
     , insertCachedDocWithLru
     , isCurrentDocumentDirty
     , isDraftDirty
+    , knownSaveHookCommandKeys
     , mergeLoadedDocViewModes
     , reconcileDocumentWithDraft
     , resetWorkspaceForUnauthenticated
+    , resolveStateMessages
     , setStickyNotice
+    , syncDocTimestampsCache
+    , syncPreviewCache
+    , syncPreviewSearchStatus
+    , syncWritingStatsCache
     , toStoredDraft
     , touchCachedDoc
     )
 import           TamaTsuzura.Client.Update.Core
     ( abortAllTransferHandles
+    , applyPendingSearchJumpIfMatched
     , cacheDocumentLocally
     , ensureHealthFetchedForUnauth
     , ensureSidebarWorkspaceLoaded
+    , getCurrentUserWithDozeRetry
     , guardAuthResponse
+    , knownExtensionCommandKeys
     , loadDocLocalBootstrapWithFallback
     , modifyDeviceM
     , modifyWorkspaceM
@@ -174,6 +254,7 @@ import           TamaTsuzura.Client.Update.Core
     , syncEditorFromCurrentState
     , syncEditorShortcuts
     , syncLocalDraftForCurrentState
+    , syncMemoryLimitsForDevice
     , triggerSaveCurrentDocument
     , withAuthedApi
     )
@@ -181,13 +262,530 @@ import           TamaTsuzura.Client.Update.Nav
     ( consumePendingWorkspaceShortcut
     )
 import           TamaTsuzura.Client.Update.PrefsSync
-    ( mergeLoadedCursorPositions
+    ( defaultSessionBaselinePayload
+    , mergeLoadedCursorPositions
+    , persistLocalRecentDocIds
     )
 
 -- | キャッシュ先行表示 (SWR) パスの有効化スイッチ。
 -- 将来的に実機 UX 評価から SWR 無効化またはユーザー設定化を行う場合は、ここを起点に切り替える。
 swrCacheFirstEnabled :: Bool
 swrCacheFirstEnabled = True
+
+-- | @hs_start@ 時点で解決済みの端末スナップショットと単一文書ローカルブートストラップから、
+-- 'SessionBooting' 中間状態を介さず直接 @SessionWorkspace (ModeSwrPending ...)@ の初期 'ClientState' を
+-- 純粋に構築する (M88 Phase 1)。
+-- M33 有効期限・所有者一致・初期ルート整合 (通常ブラウザ @/@・@/shared/\<token\>@・App Shortcuts 除外) の
+-- いずれかを満たさない場合はフェイルクローズで 'Nothing' を返し、従来の非同期起動へフォールバックする。
+buildSyncBootClientState ::
+       AppBasePath
+    -> [Extension]
+    -> UTCTime
+    -> SyncBootInitPayload
+    -> Maybe ClientState
+buildSyncBootClientState appBase exts now initPayload = do
+    guard swrCacheFirstEnabled
+    let snap :: BootDeviceSnapshot
+        snap = initPayload.deviceSnapshot
+
+        cap :: CachedAuthProfile
+        cap = initPayload.cachedProfile
+
+        uid :: UserId
+        uid = cap.user.id
+
+        docId :: DocumentId
+        docId = initPayload.targetDocId
+
+        boot :: DocumentLocalBootstrap
+        boot = initPayload.bootstrap
+    guard (not (isCachedAuthProfileExpired now cap))
+    guard (isNothing (parsePwaShortcutAction appBase snap.snapInitialPathname))
+    guard $ case parseAppRoute appBase snap.snapInitialPathname of
+        ParsedRoute (RouteDocument routeDocId) ->
+            not initPayload.fromPwaRestore && routeDocId == docId
+        ParsedRoute RouteHome ->
+            snap.snapIsPwaStandalone && initPayload.fromPwaRestore
+        _ ->
+            False
+    let mCached :: Maybe CachedDocument
+        mCached = case boot.cachedDocument of
+            Just c | c.ownerId == uid && c.document.id == docId -> Just c
+            _                                                   -> Nothing
+
+        mDraft :: Maybe StoredDraft
+        mDraft = case boot.storedDraft of
+            Just sd | sd.ownerId == Just uid && sd.docId == docId -> Just sd
+            _                                                     -> Nothing
+
+        mPending :: Maybe PendingSyncSave
+        mPending = case boot.pendingSave of
+            Just ps | ps.ownerId == uid && ps.docId == docId -> Just ps
+            _                                                -> Nothing
+
+        mConflict :: Maybe SyncConflict
+        mConflict = case boot.syncConflict of
+            Just sc | sc.ownerId == uid && sc.docId == docId -> Just sc
+            _                                                -> Nothing
+
+        mCursor :: Maybe DocumentCursorPosition
+        mCursor = case boot.cursorPosition of
+            Just cp | cp.ownerId == uid && cp.docId == docId -> Just cp
+            _                                                -> Nothing
+
+        mViewMode :: Maybe DocumentViewMode
+        mViewMode = case boot.docViewMode of
+            Just vm | vm.ownerId == uid && vm.docId == docId -> Just vm
+            _                                                -> Nothing
+    effectiveDoc <- case (mCached, mPending) of
+        (Just cached, _)   -> Just (maybe cached.document (`applyPendingSaveToDocument` cached.document) mPending)
+        (Nothing, Just ps) -> Just (documentFromPendingSave ps)
+        (Nothing, Nothing) -> Nothing
+    let seedState :: ClientState
+        seedState = initialClientStateWithBase appBase exts
+
+        effNarrow :: Bool
+        effNarrow = snap.snapIsViewportNarrow || snap.snapIsViewportCompact
+
+        platform :: ShortcutPlatform
+        platform = shortcutPlatformFromBool snap.snapIsMacPlatform
+
+        nextNetwork :: NetworkStatus
+        nextNetwork = if snap.snapIsBrowserOnline then NetworkOnline else NetworkOffline
+
+        parsedLocale :: ResolvedLocale
+        parsedLocale = parseBrowserLocale snap.snapBrowserLocale
+
+        resolvedBootSessionUi :: Maybe SessionUiSnapshot
+        resolvedBootSessionUi = case snap.snapSessionUiState of
+            Just s | s.ownerId == uid -> Just s
+            _                         -> Nothing
+
+        bootHistoryMode :: HistoryMode
+        bootHistoryMode
+            | initPayload.fromPwaRestore && snap.snapIsPwaStandalone =
+                HistoryReplaceWithPwaBackBase (formatAppRoute appBase RouteHome)
+            | otherwise =
+                HistoryReplace
+
+        bootAuthSeq :: SessionSeq
+        bootAuthSeq = nextSessionSeq seedState.device.authSessionSeq
+
+        nextDisplay :: DisplaySettings
+        nextDisplay = case boot.userExtPrefs of
+            Just loadedPrefs
+                | Just sd <- loadedPrefs.syncedDisplay
+                , snap.snapDisplaySettings.device.syncDisplaySettings ->
+                    applySyncedDisplaySettings sd snap.snapDisplaySettings
+            _ ->
+                snap.snapDisplaySettings
+
+        configuredDev :: DeviceState
+        configuredDev = seedState.device
+            { connectionStatus        = ConnChecking
+            , networkStatus           = nextNetwork
+            , authSessionSeq          = bootAuthSeq
+            , tzOffsetMinutes         = snap.snapTzOffsetMinutes
+            , displaySettings         = nextDisplay
+            , exportOptions           = nextDisplay.device.lastExportOptions
+            , displaySettingsResolved = True
+            , guestDisplaySettings    = snap.snapGuestDisplaySettings
+            , isNarrowViewport        = effNarrow
+            , isCompactViewport       = snap.snapIsViewportCompact
+            , viewportNarrowResolved  = True
+            , hasCoarsePointer        = snap.snapIsCoarsePointer
+            , shortcutPlatform        = platform
+            , browserLocale           = parsedLocale
+            , pwaStandaloneMode       = snap.snapIsPwaStandalone
+            , wasPageDiscarded        = snap.snapWasPageDiscarded
+            , pwaRestoreDocId         = if initPayload.fromPwaRestore then Just docId else Nothing
+            , bootSessionUi           = resolvedBootSessionUi
+            , routing                 = seedState.device.routing
+                { initialRoutePending          = False
+                , pendingDeepLinkDocId         = Nothing
+                , pendingShortcutAction        = Nothing
+                , suppressInitialDraftAutoOpen = False
+                , openingHistoryMode           = Just bootHistoryMode
+                , openingFromDeepLink          = True
+                }
+            , lastError               = Nothing
+            }
+
+        baseWs :: WorkspaceState
+        baseWs = freshWorkspaceState
+            configuredDev.extensionCatalog
+            configuredDev.resetCounters
+            True
+            False
+            (effectiveCachedDocCap configuredDev)
+
+        entered :: ClientState
+        entered = ClientState
+            { device  = configuredDev
+            , session = SessionWorkspace (ModeSwrPending cap.user docId) baseWs
+            }
+
+        withCached :: ClientState
+        withCached = case mCached of
+            Just c -> modifyWorkspace
+                (\ w -> w { cache = w.cache { cachedDocSummaries = Map.insert c.document.id (toCachedDocumentSummary c) w.cache.cachedDocSummaries } })
+                (insertCachedDocWithLru c entered)
+            Nothing -> entered
+
+        shouldCleanRedundant :: Bool
+        shouldCleanRedundant =
+            reconcileDocumentWithDraft effectiveDoc mDraft == RedundantLocalDraft
+
+        prepared :: ClientState
+        prepared = modifyWorkspace
+            (\ w ->
+                let nextDrafts :: Map DocumentId StoredDraft
+                    nextDrafts = case mDraft of
+                        Just sd -> Map.insertWith (\ _ existing -> existing) sd.docId sd w.drafts.storedDrafts
+                        Nothing -> w.drafts.storedDrafts
+
+                    nextPending :: Map DocumentId PendingSyncSave
+                    nextPending = case mPending of
+                        Just ps -> mergeLoadedPendingSaves w.sync.pendingSaves (Map.singleton ps.docId ps)
+                        Nothing -> w.sync.pendingSaves
+
+                    nextConflicts :: Map DocumentId SyncConflict
+                    nextConflicts = case mConflict of
+                        Just sc -> Map.insertWith (\ _ existing -> existing) sc.docId sc w.sync.syncConflicts
+                        Nothing -> w.sync.syncConflicts
+
+                    nextCursors :: Map DocumentId DocumentCursorPosition
+                    nextCursors = case mCursor of
+                        Just cp -> mergeLoadedCursorPositions w.cursorState.dirtyCursorDocIds w.cursorState.cursorPositions (Map.singleton cp.docId cp)
+                        Nothing -> w.cursorState.cursorPositions
+
+                    nextViewModes :: Map DocumentId EditorViewMode
+                    nextViewModes = case mViewMode of
+                        Just vm -> mergeLoadedDocViewModes w.cache.docViewModes (Map.singleton vm.docId vm.viewMode)
+                        Nothing -> w.cache.docViewModes
+                in  w
+                    { editor      = w.editor
+                        { openingDocumentId  = Just docId
+                        , autoOpeningDraftId = Nothing
+                        , mobilePane         = PaneEditor
+                        }
+                    , drafts      = w.drafts { storedDrafts = nextDrafts }
+                    , cache       = w.cache
+                        { isServingOfflineCache = False
+                        , docViewModes          = nextViewModes
+                        }
+                    , sync        = w.sync
+                        { pendingSaves  = nextPending
+                        , syncConflicts = nextConflicts
+                        }
+                    , cursorState = w.cursorState { cursorPositions = nextCursors }
+                    , account     = w.account
+                        { workspaceLoad = w.account.workspaceLoad
+                            { workspaceBootstrapped = True
+                            , isDocumentFirstBoot   = True
+                            , swrPendingSave        = False
+                            }
+                        }
+                    }
+            )
+            (touchCachedDoc docId withCached)
+
+        withPrefs :: ClientState
+        withPrefs = applySyncBootUserExtPrefs boot.userExtPrefs prepared
+
+        msgs :: UiMessages
+        msgs = resolveStateMessages withPrefs
+
+        opened :: ClientState
+        opened = applyDocumentLoaded msgs docId (Right effectiveDoc) withPrefs
+
+        (withDocUi, shouldResumeHighlight, shouldShowResumeChip) =
+            applySyncBootSessionDocUi uid docId snap.snapWasPageDiscarded opened
+
+        (withMeta, shouldPersistMergedRecent) = applySyncBootOptionalMeta boot withDocUi
+
+        nextGoalTxt :: Text
+        nextGoalTxt = maybe "" (Txt.pack . show) (currentDocWritingGoal withMeta)
+
+        pendingEffects :: SyncBootPendingEffects
+        pendingEffects = SyncBootPendingEffects
+            { bootHistoryMode         = bootHistoryMode
+            , cleanRedundantDraft     = shouldCleanRedundant
+            , persistMergedRecentIds  = shouldPersistMergedRecent
+            , rawLocalDisplaySettings = snap.snapDisplaySettings
+            , resumeHighlight         = shouldResumeHighlight
+            , showResumeFocusChip     = shouldShowResumeChip
+            }
+
+        withGoalAndPending :: ClientState
+        withGoalAndPending = modifyWorkspace
+            (\ w -> w
+                { editor  = w.editor
+                    { writingStats = w.editor.writingStats { goalInput = nextGoalTxt }
+                    }
+                , account = w.account
+                    { workspaceLoad = w.account.workspaceLoad
+                        { syncBootPendingEffects = Just pendingEffects
+                        }
+                    }
+                }
+            )
+            withMeta
+    pure
+        ( syncDocTimestampsCache msgs
+            $ syncWritingStatsCache
+            $ syncPreviewSearchStatus Nothing
+            $ syncPreviewCache withGoalAndPending
+        )
+  where
+    applySyncBootSessionDocUi ::
+           UserId
+        -> DocumentId
+        -> Bool
+        -> ClientState
+        -> (ClientState, Bool, Bool)
+    applySyncBootSessionDocUi ownerUid targetId wasDiscarded st =
+        case workspaceMaybe st >>= (.editor.activeEditor) of
+            Nothing ->
+                (st, False, False)
+            Just ed ->
+                let doc :: Document
+                    doc = ed.selectedDoc
+
+                    mDocUi :: Maybe OS.SessionDocUiState
+                    mDocUi = do
+                        snapUi <- st.device.bootSessionUi
+                        if snapUi.ownerId == ownerUid
+                            then Map.lookup targetId snapUi.docs
+                            else Nothing
+
+                    restoredInspector :: Maybe InspectorTab
+                    restoredInspector = case mDocUi >>= (.inspectorTab) of
+                        Just tab
+                            | tab /= InspectorOutline || ed.draft.format == FormatMarkdown ->
+                                Just tab
+                        _ -> Nothing
+
+                    shouldShowChip :: Bool
+                    shouldShowChip =
+                        wasDiscarded
+                            && maybe False (.wasEditorFocused) mDocUi
+                            && not (isTrashed doc)
+
+                    nextSt :: ClientState
+                    nextSt = modifyWorkspace
+                        (\ w ->
+                            let nextSearch :: SearchPanelState
+                                nextSearch = case mDocUi of
+                                    Just docUi ->
+                                        let sp :: OS.SessionSearchUiState
+                                            sp = docUi.searchPanel
+
+                                            allowReplace :: Bool
+                                            allowReplace = not (isTrashed doc) && w.editor.editorViewMode /= ModePreview
+                                        in  w.editor.searchPanel
+                                            { isOpen        = sp.isOpen
+                                            , showReplace   = sp.showReplace && allowReplace
+                                            , query         = sp.query
+                                            , replacement   = sp.replacement
+                                            , caseSensitive = sp.caseSensitive
+                                            , wholeWord     = sp.wholeWord
+                                            , useRegex      = sp.useRegex
+                                            , regexError    = Nothing
+                                            }
+                                    Nothing -> w.editor.searchPanel
+
+                                nextUi :: WsUiState
+                                nextUi = case restoredInspector of
+                                    Just tab -> w.ui
+                                        { inspectorTab     = Just tab
+                                        , lastInspectorTab = tab
+                                        }
+                                    Nothing -> w.ui
+                            in  w
+                                { editor  = w.editor { searchPanel = nextSearch }
+                                , ui      = nextUi
+                                , account = w.account
+                                    { workspaceLoad = w.account.workspaceLoad
+                                        { initialDocUiRestorePending = False
+                                        }
+                                    }
+                                }
+                        )
+                        st
+                in  (nextSt, wasDiscarded, shouldShowChip)
+
+    applySyncBootUserExtPrefs :: Maybe UserExtensionPrefs -> ClientState -> ClientState
+    applySyncBootUserExtPrefs Nothing st = modifyWorkspace
+        (\ w -> w
+            { account = w.account
+                { prefsSync = w.account.prefsSync
+                    { prefsLocalLoaded      = True
+                    , prefsLocalLoading     = False
+                    , prefsLocalBasePayload = Just (defaultSessionBaselinePayload st)
+                    }
+                }
+            }
+        )
+        st
+    applySyncBootUserExtPrefs (Just loadedPrefs) st =
+        let loadedPayload :: UserPreferencesPayload
+            loadedPayload = userExtensionPrefsToServerPayload loadedPrefs
+
+            allCatalogIds :: Set ExtensionId
+            allCatalogIds = Set.fromList (map (\ entry -> entry.metadata.extensionId) st.device.extensionCatalog)
+
+            knownCmdKeys :: Set (ExtensionId, CommandId)
+            knownCmdKeys = knownExtensionCommandKeys st
+
+            sanitizedParams :: Map (ExtensionId, CommandId) (Map Text Text)
+            sanitizedParams = Map.restrictKeys loadedPrefs.commandParams knownCmdKeys
+
+            sanitizedShortcuts :: CustomShortcutMap
+            sanitizedShortcuts =
+                sanitizeCustomShortcuts st.device.shortcutPlatform knownCmdKeys loadedPrefs.customShortcuts
+
+            sanitizedGoals :: Map DocumentId Int
+            sanitizedGoals = sanitizeWritingGoalsMap loadedPrefs.writingGoals
+
+            nextStatus :: PrefsSyncStatus
+            nextStatus
+                | loadedPrefs.prefsDirty      = PrefsSyncPending
+                | loadedPrefs.prefsVersion > 0 = PrefsSyncSynced loadedPrefs.prefsVersion Nothing
+                | otherwise                   = PrefsSyncIdle
+        in  modifyWorkspace
+                (\ w -> w
+                    { organize = w.organize
+                        { savedSearch = setSavedSearches (sanitizeSavedSearches loadedPrefs.savedSearches) w.organize.savedSearch
+                        }
+                    , editor   = w.editor
+                        { writingStats = setWritingGoals sanitizedGoals w.editor.writingStats
+                        }
+                    , tools    = w.tools
+                        { extRuntime      = w.tools.extRuntime
+                            { enabledExtensions   = Set.intersection loadedPrefs.enabledIds allCatalogIds
+                            , pinnedQuickCommands = sanitizePinnedQuickCommands knownCmdKeys loadedPrefs.pinnedQuickCommands
+                            , saveHookCommands    = sanitizeSaveHookCommands (knownSaveHookCommandKeys st) loadedPrefs.saveHookCommands
+                            , extensionParams     = sanitizedParams
+                            }
+                        , customShortcuts = sanitizedShortcuts
+                        , macroStore      = sanitizeMacroStore loadedPrefs.keyboardMacros
+                        , shortcutEditor  = w.tools.shortcutEditor { pendingConflict = Nothing }
+                        }
+                    , account  = w.account
+                        { prefsSync = w.account.prefsSync
+                            { prefsLocalLoaded               = True
+                            , prefsLocalLoading              = False
+                            , prefsVersion                   = loadedPrefs.prefsVersion
+                            , prefsDirty                     = loadedPrefs.prefsDirty
+                            , prefsLastSyncedPayload         = loadedPrefs.lastSyncedPayload
+                            , prefsLocalBasePayload          = Just loadedPayload
+                            , prefsUserDisplayLoadedOrEdited = isJust loadedPrefs.syncedDisplay
+                            , prefsSyncStatus                = nextStatus
+                            }
+                        }
+                    }
+                )
+                st
+
+    applySyncBootOptionalMeta :: DocumentLocalBootstrap -> ClientState -> (ClientState, Bool)
+    applySyncBootOptionalMeta boot st
+        | boot.deferredMeta = (st, False)
+        | otherwise = case workspaceMaybe st of
+            Nothing -> (st, False)
+            Just ws ->
+                let mergedRecent :: [DocumentId]
+                    mergedRecent = sanitizeRecentDocIds (ws.tools.quickPalette.recentDocIds <> boot.recentDocIds)
+
+                    changedRecent :: Bool
+                    changedRecent = mergedRecent /= boot.recentDocIds
+
+                    nextSt :: ClientState
+                    nextSt = modifyWorkspace
+                        (\ w -> w
+                            { tools = w.tools
+                                { templates    = boot.cachedTemplates
+                                , quickPalette = w.tools.quickPalette
+                                    { recentDocIds      = mergedRecent
+                                    , localRecentLoaded = True
+                                    }
+                                }
+                            }
+                        )
+                        st
+                in  (nextSt, changedRecent)
+
+-- | @hs_start@ 時点で同期ブートストラップが可能なら @SessionWorkspace (ModeSwrPending ...)@ の初期状態を構築し、
+-- IDB プリリード未解決・対象外ルート・期限切れ・別ユーザー不一致時は既定の 'SessionBooting' へフォールバックする (M88 Phase 1)。
+resolveInitialClientState :: ClientEnv -> IO ClientState
+resolveInitialClientState env = do
+    mSyncPayload <- env.offlineStore.consumeSyncBootInit
+    case mSyncPayload of
+        Nothing ->
+            pure (initialClientStateWithBase env.router.appBasePath env.extensions)
+        Just syncPayload -> do
+            now <- env.getCurrentUtcTime
+            case buildSyncBootClientState env.router.appBasePath env.extensions now syncPayload of
+                Just syncState -> pure syncState
+                Nothing        -> pure (initialClientStateWithBase env.router.appBasePath env.extensions)
+
+-- | 同期ブートストラップ済み初期状態でマウントした直後の 'Initialize' Effect を実行する (M88 Phase 1)。
+-- 'SessionBooting' へのリセットや中間アクション往復を行わず、表示設定・ショートカット・URL 正規化・
+-- 初期エディタ／プレビュー同期・冗長ドラフト削除および並列 @GET /api/me@ 再検証のみを 1 パスで接続する。
+handleSyncBootInitialize ::
+       ClientEnv
+    -> UserProfile
+    -> DocumentId
+    -> SyncBootPendingEffects
+    -> Effect () () ClientState ClientAction
+handleSyncBootInitialize env swrUser docId pending = do
+    modifyWorkspaceM $ \ w -> w
+        { account = w.account
+            { workspaceLoad = w.account.workspaceLoad { syncBootPendingEffects = Nothing }
+            }
+        }
+    st <- get
+    let effDs :: DisplaySettings
+        effDs = st.device.displaySettings
+
+        resolvedEnv :: ClientEnv
+        resolvedEnv = env { messages = resolveStateMessages st }
+
+        authSeq :: SessionSeq
+        authSeq = st.device.authSessionSeq
+    unless (st.device.networkStatus == NetworkOnline) $
+        releaseSyncLockIfHeld resolvedEnv
+    when (effDs /= pending.rawLocalDisplaySettings) $
+        io_ (resolvedEnv.offlineStore.saveDisplaySettings effDs)
+    io_ $ do
+        resolvedEnv.sendEditorCmd (CmdSetShowInvisibles effDs.synced.showInvisibles)
+        resolvedEnv.sendEditorCmd (CmdSetEditorOptions effDs.synced.showLineNumbers effDs.synced.lineWrapping effDs.synced.typewriterScroll)
+    syncMemoryLimitsForDevice resolvedEnv
+    syncEditorShortcuts resolvedEnv
+    when pending.cleanRedundantDraft $
+        io_ (resolvedEnv.draftStorage.deleteStoredDraft swrUser.id docId)
+    when pending.persistMergedRecentIds $
+        persistLocalRecentDocIds resolvedEnv
+    for_ st.device.statusNotice $ \ notice ->
+        when (notice.persistence == NoticeAutoDismiss && not notice.isPaused) $
+            io_ (resolvedEnv.noticeTimer.startTimer notice.noticeSeq defaultNoticeAutoDismissMs)
+    syncBrowserUrl resolvedEnv pending.bootHistoryMode (RouteDocument docId)
+    stForEditor <- get
+    when (withWorkspaceOr False (\ ws -> ws.editor.editorViewMode == ModePreview) stForEditor) $
+        io_ (resolvedEnv.sendEditorCmd CmdClearSearch)
+    let mEditorPayload :: Maybe EditorSyncPayload
+        mEditorPayload =
+            if pending.resumeHighlight || pending.showResumeFocusChip
+                then buildEditorSyncPayloadForOpenWithResume
+                        resolvedEnv.messages
+                        False
+                        pending.resumeHighlight
+                        pending.showResumeFocusChip
+                        stForEditor
+                else buildEditorSyncPayloadForOpen resolvedEnv.messages False stForEditor
+    for_ mEditorPayload (io_ . resolvedEnv.sendEditorCmd . CmdSyncDocument)
+    applyPendingSearchJumpIfMatched resolvedEnv
+    io (AuthAct . AuthSessionChecked authSeq <$> getCurrentUserWithDozeRetry resolvedEnv resolvedEnv.apiClient)
 
 -- | 起動直後に有効期限内 'CachedAuthProfile' と対象文書 1 件のローカルキャッシュを確認するプローブを実行する。
 -- 公開共有ルート (@/shared/\<token\>@)・不正パス・通常ブラウザのルート (@/@) では IndexedDB へ触れず即終了する。

@@ -1,4 +1,5 @@
 {-# LANGUAGE DuplicateRecordFields #-}
+{-# LANGUAGE LambdaCase            #-}
 {-# LANGUAGE NoFieldSelectors      #-}
 {-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
@@ -115,10 +116,12 @@ import           TamaTsuzura.Client.App
     , ConnectionStatus(..)
     , EditorDraft(..)
     , EditorViewMode(..)
+    , ExtensionRuntimeState(..)
     , FilterState(..)
     , InspectorTab(..)
     , MacroUiState(..)
     , MobilePane(..)
+    , OutlineState(..)
     , PendingNavigation(..)
     , SettingsTab(..)
     , QuickPaletteState(..)
@@ -145,7 +148,12 @@ import           TamaTsuzura.Client.App
     , defaultFilterState
     , emptyAuthFormState
     , initialClientState
+    , authModeUserId
+    , buildSyncBootClientState
+    , isBootingSession
+    , resolveInitialClientState
     , DocsListTag
+    , NoticeTag
     , ReqSeq
     , VersionFetchTag
     , initialReqSeq
@@ -240,6 +248,7 @@ import           TamaTsuzura.Client.DraftStorage      (DraftStorage(..), StoredD
 import           TamaTsuzura.Client.EditorBridge
     ( EditorCommand(..)
     , EditorEvent(..)
+    , EditorSearchParams(..)
     , EditorSyncPayload(..)
     , MenuFocusTarget(..)
     , MergeShortcutKey(..)
@@ -309,26 +318,34 @@ import           TamaTsuzura.Client.OfflineSync
     , NetworkStatus(..)
     , OfflineStore(..)
     , PendingSyncSave(..)
+    , SyncBootInitPayload(..)
     , SyncConflict(..)
     , TabSyncEvent(..)
     , TabDeleteKind(..)
+    , UserExtensionPrefs(..)
     , decodeBootDeviceSnapshotJson
     , decodeDocumentLocalBootstrapEnvelope
     , decodeDocumentLocalBootstrapJson
     , decodeLocalProtectedDataSummaryJson
     , decodeSessionUiSnapshotJson
+    , decodeSyncBootInitEnvelope
     , defaultDisplaySettings
+    , defaultUserExtensionPrefs
     , emptyDocumentLocalBootstrap
     , emptyLocalCursorContinuity
     , emptyLocalProtectedDataSummary
+    , emptySessionSearchUiState
     , encodeSessionUiSyncPayloadJson
     , isDocumentInTrashError
     , noopOfflineStore
     , toCachedDocumentSummary
     )
 import qualified TamaTsuzura.Client.OfflineSync       as OS
-    ( SessionUiSnapshot(..)
+    ( SessionDocUiState(..)
+    , SessionSearchUiState(..)
+    , SessionUiSnapshot(..)
     , SessionUiSyncPayload(..)
+    , SyncBootInitPayload(..)
     )
 import           TamaTsuzura.Client.QuickPalette      (AppCommandId(..))
 import           TamaTsuzura.Client.Routing
@@ -6124,3 +6141,485 @@ spec = do
                 [ AuthAct (LoggedOut stWithQueuedSc.device.authSessionSeq (Right ())) ]
                 stWithQueuedSc
             stScrubLogout.device.routing.pendingShortcutAction `shouldBe` Nothing
+
+    describe "M88 Phase 1: Synchronous Miso Bootstrap Integration" $ do
+        it "decodes SYNCBOOT1 raw-body-separated envelope and mounts directly in SessionWorkspace (ModeSwrPending) without SessionBooting intermediate VDOM or multi-action roundtrips" $ do
+            sessionAlice <- mkSampleAuthSession "user-m88-alice" "m88alice" (Just "M88 Alice")
+            sessionBob   <- mkSampleAuthSession "user-m88-bob" "m88bob" (Just "M88 Bob")
+            docRaw       <- mkSampleDocument "doc-m88-sync" "M88 同期起動文書"
+            let docBodyText :: Text
+                docBodyText = "# M88 見出し\n\nマルチバイト日本語本文とプレビューキャッシュ同期検証。\n\n```haskell\nmain = pure ()\n```"
+                doc :: Document
+                doc = withDocBody (DocumentBody docBodyText) docRaw
+
+                capValid :: CachedAuthProfile
+                capValid = CachedAuthProfile
+                    { user             = sessionAlice.user
+                    , cachedAt         = sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime 3600 sampleUtcTime)
+                    }
+
+                capExpired :: CachedAuthProfile
+                capExpired = CachedAuthProfile
+                    { user             = sessionAlice.user
+                    , cachedAt         = addUTCTime (-7200) sampleUtcTime
+                    , sessionExpiresAt = Just (addUTCTime (-60) sampleUtcTime)
+                    }
+
+                devSnapDirect :: BootDeviceSnapshot
+                devSnapDirect = BootDeviceSnapshot
+                    { snapTzOffsetMinutes      = 540
+                    , snapDisplaySettings      = defaultDisplaySettings
+                    , snapGuestDisplaySettings = defaultDisplaySettings
+                    , snapIsViewportNarrow     = True
+                    , snapIsViewportCompact    = False
+                    , snapIsCoarsePointer      = True
+                    , snapIsMacPlatform        = False
+                    , snapBrowserLocale        = "ja-JP"
+                    , snapIsPwaStandalone      = False
+                    , snapWasPageDiscarded     = False
+                    , snapIsBrowserOnline      = True
+                    , snapInitialPathname      = "/editor/documents/" <> toText doc.id
+                    , snapSessionUiState       = Nothing
+                    }
+
+            -- 1. Pure SYNCBOOT1 envelope decoding with raw UTF-8 body lengths
+            let bodyBytesLen :: Int
+                bodyBytesLen = BS.length (TxtEnc.encodeUtf8 docBodyText)
+
+                boot1MetaJson :: Text
+                boot1MetaJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "cachedDocument" Aeson..= Aeson.object
+                        [ "ownerId"  Aeson..= sessionAlice.user.id
+                        , "docId"    Aeson..= doc.id
+                        , "cachedAt" Aeson..= sampleUtcTime
+                        , "document" Aeson..= toDocumentSummary doc
+                        ]
+                    , "docViewMode" Aeson..= Aeson.object
+                        [ "ownerId"   Aeson..= sessionAlice.user.id
+                        , "docId"     Aeson..= doc.id
+                        , "viewMode"  Aeson..= ModePreview
+                        , "updatedAt" Aeson..= sampleUtcTime
+                        ]
+                    , "deferredMeta" Aeson..= True
+                    ]
+
+                boot1Envelope :: Text
+                boot1Envelope =
+                    "BOOT1\n"
+                        <> Txt.pack (show bodyBytesLen)
+                        <> " 0 0\n"
+                        <> boot1MetaJson
+                        <> "\n"
+                        <> docBodyText
+
+                headerJson :: Text
+                headerJson = TxtEnc.decodeUtf8Lenient $ LazyBS.toStrict $ Aeson.encode $ Aeson.object
+                    [ "deviceSnapshot" Aeson..= Aeson.object
+                        [ "tzOffsetMinutes"  Aeson..= (540 :: Int)
+                        , "isViewportNarrow" Aeson..= True
+                        , "isCoarsePointer"  Aeson..= True
+                        , "browserLocale"    Aeson..= ("ja-JP" :: Text)
+                        , "isBrowserOnline"  Aeson..= True
+                        , "initialPathname"  Aeson..= ("/editor/documents/" <> toText doc.id)
+                        ]
+                    , "cachedProfile"  Aeson..= capValid
+                    , "targetDocId"    Aeson..= doc.id
+                    , "fromPwaRestore" Aeson..= False
+                    ]
+
+                syncBootEnvelope :: Text
+                syncBootEnvelope = "SYNCBOOT1\n" <> headerJson <> "\n" <> boot1Envelope
+
+            decodeSyncBootInitEnvelope "" `shouldBe` Nothing
+            decodeSyncBootInitEnvelope "SYNCBOOT1\n{bad}\nBOOT1\n0 0 0\n{}\n" `shouldBe` Nothing
+            decodedPayload <- case decodeSyncBootInitEnvelope syncBootEnvelope of
+                Just p  -> pure p
+                Nothing -> expectationFailure "Expected SYNCBOOT1 decode to succeed" >> fail "unreachable"
+            decodedPayload.targetDocId `shouldBe` doc.id
+            fmap (.document.body) decodedPayload.bootstrap.cachedDocument `shouldBe` Just (DocumentBody docBodyText)
+
+            -- 2. Direct /editor/documents/<id> boot with synced preferences, goal, preview mode, and redundant draft cleanup
+            subBase <- case parseAppBasePath "/editor" of
+                Just b  -> pure b
+                Nothing -> expectationFailure "Expected /editor AppBasePath" >> fail "unreachable"
+            let redundantDraft :: StoredDraft
+                redundantDraft = StoredDraft
+                    { docId         = doc.id
+                    , ownerId       = Just sessionAlice.user.id
+                    , titleInput    = toText doc.title
+                    , body          = doc.body
+                    , format        = doc.format
+                    , folderInput   = ""
+                    , tagsInput     = ""
+                    , baseUpdatedAt = doc.updatedAt
+                    , savedAt       = sampleUtcTime
+                    }
+
+                darkSynced :: SyncedDisplaySettings
+                darkSynced = defaultDisplaySettings.synced { theme = ThemeDark }
+
+                userPrefs :: UserExtensionPrefs
+                userPrefs = defaultUserExtensionPrefs
+                    { enabledIds    = Set.empty
+                    , writingGoals  = Map.singleton doc.id 500
+                    , syncedDisplay = Just darkSynced
+                    , prefsVersion  = 3
+                    }
+
+                syncPayloadDirect :: SyncBootInitPayload
+                syncPayloadDirect = SyncBootInitPayload
+                    { deviceSnapshot = devSnapDirect
+                    , cachedProfile  = capValid
+                    , targetDocId    = doc.id
+                    , fromPwaRestore = False
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id doc sampleUtcTime)
+                        , storedDraft    = Just redundantDraft
+                        , docViewMode    = Just (DocumentViewMode sessionAlice.user.id doc.id ModePreview sampleUtcTime)
+                        , userExtPrefs   = Just userPrefs
+                        , deferredMeta   = True
+                        }
+                    }
+
+            replacedPathsRef <- newIORef ([] :: [(HistoryMode, Text)])
+            savedDisplayRef  <- newIORef ([] :: [DisplaySettings])
+            startedTimersRef <- newIORef ([] :: [(ReqSeq NoticeTag, Int)])
+            (baseEnv, reqRef, cmdRef, _, deletedDraftIdsRef, _) <- mkFullMockClientEnv
+                (\ req ->
+                    if req.url == "/api/me"
+                        then pure (Right (mkHttpResponse 200 (encodeStrict sessionAlice)))
+                        else if req.url == "/api/documents/" <> toText doc.id
+                            then pure (Right (mkHttpResponse 200 (encodeStrict doc)))
+                            else if "/api/workspace/bootstrap" `Txt.isPrefixOf` req.url
+                                then pure $ Right $ mkHttpResponse 200 $ encodeStrict $ emptyWorkspaceBootstrapResponse
+                                    { preferences = Just (UserPreferencesResponse zeroNonNegativeInt Nothing emptyUserPreferencesPayload)
+                                    , cursors     = Just (CursorPositionsResponse [])
+                                    }
+                                else pure (Left ("unexpected request: " <> req.url))
+                )
+                (pure (Right []))
+                (pure FilePickCancelled)
+            let syncEnv :: ClientEnv
+                syncEnv = baseEnv
+                    { getCurrentUtcTime = pure sampleUtcTime
+                    , router = baseEnv.router
+                        { appBasePath       = subBase
+                        , readPathname      = pure devSnapDirect.snapInitialPathname
+                        , updateBrowserPath = \ hMode p -> modifyIORef' replacedPathsRef (\ xs -> xs <> [(hMode, p)])
+                        }
+                    , noticeTimer = baseEnv.noticeTimer
+                        { startTimer = \ nSeq dur -> modifyIORef' startedTimersRef (\ xs -> xs <> [(nSeq, dur)])
+                        }
+                    , offlineStore = baseEnv.offlineStore
+                        { consumeSyncBootInit = pure (Just syncPayloadDirect)
+                        , saveDisplaySettings = \ ds -> modifyIORef' savedDisplayRef (\ xs -> xs <> [ds])
+                        }
+                    }
+
+            initSyncSt <- resolveInitialClientState syncEnv
+            isBootingSession initSyncSt `shouldBe` False
+            workspaceModeMaybe initSyncSt `shouldBe` Just (ModeSwrPending sessionAlice.user doc.id)
+            selectedDocId initSyncSt `shouldBe` Just doc.id
+            initSyncSt.device.displaySettings.synced.theme `shouldBe` ThemeDark
+            initSyncSt.device.isNarrowViewport `shouldBe` True
+            initSyncSt.device.hasCoarsePointer `shouldBe` True
+            initSyncSt.device.routing.initialRoutePending `shouldBe` False
+            wsInit <- expectWorkspace initSyncSt
+            wsInit.editor.editorViewMode `shouldBe` ModePreview
+            -- Initial preview AST + code tokens and writing stats are already pre-populated before startApp's first VDOM render!
+            wsInit.editor.previewCache.hasCachedPreview `shouldBe` True
+            wsInit.editor.previewCache.cachedPreviewSource `shouldBe` docBodyText
+            not (null wsInit.editor.previewCache.cachedPreviewBlocks) `shouldBe` True
+            not (Map.null wsInit.editor.previewCache.cachedPreviewCodeTokens) `shouldBe` True
+            wsInit.editor.writingStats.writingGoals `shouldBe` Map.singleton doc.id 500
+            wsInit.editor.writingStats.goalInput `shouldBe` "500"
+            wsInit.editor.writingStats.cachedWritingStatsSource `shouldBe` docBodyText
+            wsInit.tools.extRuntime.enabledExtensions `shouldBe` Set.empty
+            wsInit.account.prefsSync.prefsLocalLoaded `shouldBe` True
+            wsInit.account.prefsSync.prefsVersion `shouldBe` 3
+
+            -- Running mount action (Initialize) must NOT reset to SessionBooting and must emit ONLY AuthSessionChecked!
+            (stAfterInit, initActs) <- runUpdateStep syncEnv (LifecycleAct Initialize) initSyncSt
+            isBootingSession stAfterInit `shouldBe` False
+            workspaceModeMaybe stAfterInit `shouldBe` Just (ModeSwrPending sessionAlice.user doc.id)
+            fmap (.account.workspaceLoad.syncBootPendingEffects) (workspaceMaybe stAfterInit) `shouldBe` Just Nothing
+            length initActs `shouldBe` 1
+            firstInitAct <- case initActs of
+                [act@(AuthAct (AuthSessionChecked seqNo (Right checkedSess)))] -> do
+                    seqNo `shouldBe` stAfterInit.device.authSessionSeq
+                    checkedSess.user.id `shouldBe` sessionAlice.user.id
+                    pure act
+                other ->
+                    expectationFailure ("Expected single AuthSessionChecked action, got: " <> show other) >> fail "unreachable"
+
+            deletedDrafts <- readIORef deletedDraftIdsRef
+            deletedDrafts `shouldBe` [doc.id]
+            savedDisplays <- readIORef savedDisplayRef
+            map (.synced.theme) savedDisplays `shouldBe` [ThemeDark]
+            replacedPaths <- readIORef replacedPathsRef
+            replacedPaths `shouldBe` [(HistoryReplace, "/editor/documents/" <> toText doc.id)]
+            sentCmds <- readIORef cmdRef
+            any (\case CmdSyncDocument p -> p.docId == toText doc.id && p.isPreviewOnlyMode; _ -> False) sentCmds `shouldBe` True
+
+            -- Parallel GET /api/me 200 promotes seamlessly -> SwrDocumentRevalidated -> ModeOnline
+            (stPromoted, promoteActs) <- runUpdateStep syncEnv firstInitAct stAfterInit
+            workspaceModeMaybe stPromoted `shouldBe` Just (ModeOnlineRevalidating sessionAlice doc.id)
+            (stOnline, _) <- runActionQueue syncEnv promoteActs stPromoted
+            workspaceModeMaybe stOnline `shouldBe` Just (ModeOnline sessionAlice)
+            selectedDocId stOnline `shouldBe` Just doc.id
+            reqsSent <- readIORef reqRef
+            take 3 (map (\ r -> (r.method, r.url)) reqsSent) `shouldBe`
+                [ (MethodGet, "/api/me")
+                , (MethodGet, "/api/documents/" <> toText doc.id)
+                , (MethodGet, "/api/workspace/bootstrap?include=preferences%2Ccursors")
+                ]
+
+            -- 3. PWA standalone `/` restore arms HistoryReplaceWithPwaBackBase and starts auto-dismiss timer when restoring unsaved draft
+            let dirtyDraft :: StoredDraft
+                dirtyDraft = redundantDraft
+                    { body    = DocumentBody "# M88 未保存ドラフト復元本文"
+                    , savedAt = sampleLaterUtcTime
+                    }
+                pwaPayload :: SyncBootInitPayload
+                pwaPayload = SyncBootInitPayload
+                    { deviceSnapshot = devSnapDirect
+                        { snapIsPwaStandalone = True
+                        , snapInitialPathname = "/editor/"
+                        }
+                    , cachedProfile  = capValid
+                    , targetDocId    = doc.id
+                    , fromPwaRestore = True
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id doc sampleUtcTime)
+                        , storedDraft    = Just dirtyDraft
+                        , deferredMeta   = True
+                        }
+                    }
+            writeIORef replacedPathsRef []
+            writeIORef startedTimersRef []
+            let pwaSyncEnv :: ClientEnv
+                pwaSyncEnv = syncEnv
+                    { offlineStore = syncEnv.offlineStore { consumeSyncBootInit = pure (Just pwaPayload) }
+                    }
+            initPwaSt <- resolveInitialClientState pwaSyncEnv
+            (activeDraftOrEmpty initPwaSt).body `shouldBe` DocumentBody "# M88 未保存ドラフト復元本文"
+            statusNoticeMessage initPwaSt `shouldBe` Just jaMessages.noticeDraftRestored
+            (stPwaAfterInit, _) <- runUpdateStep pwaSyncEnv (LifecycleAct Initialize) initPwaSt
+            pwaPaths <- readIORef replacedPathsRef
+            pwaPaths `shouldBe` [(HistoryReplaceWithPwaBackBase "/editor/", "/editor/documents/" <> toText doc.id)]
+            timersStarted <- readIORef startedTimersRef
+            length timersStarted `shouldBe` 1
+
+            -- 4. Parallel GET /api/me 401 and user-mismatch fail-closed M33 teardown on sync-bootstrapped state
+            (stAfter401, _) <- runUpdateStep pwaSyncEnv
+                (AuthAct (AuthSessionChecked stPwaAfterInit.device.authSessionSeq (Left (ClientApiError 401 (mkApiError ErrUnauthorized "expired" Nothing)))))
+                stPwaAfterInit
+            isUnauthenticatedSession stAfter401 `shouldBe` True
+            selectedDocId stAfter401 `shouldBe` Nothing
+
+            (stAfterMismatchUser, _) <- runUpdateStep pwaSyncEnv
+                (AuthAct (AuthSessionChecked stPwaAfterInit.device.authSessionSeq (Right sessionBob)))
+                stPwaAfterInit
+            fmap authModeUserId (workspaceModeMaybe stAfterMismatchUser) `shouldBe` Just sessionBob.user.id
+
+            -- 4b. Offline network error on GET /api/me demotes sync-bootstrapped state non-destructively to ModeOffline
+            let offlineSyncEnv :: ClientEnv
+                offlineSyncEnv = pwaSyncEnv
+                    { offlineStore = pwaSyncEnv.offlineStore
+                        { loadCachedAuthProfile = pure (Right (Just capValid))
+                        }
+                    }
+            (stAfterNetErr, netErrActs) <- runUpdateStep offlineSyncEnv
+                (AuthAct (AuthSessionChecked stPwaAfterInit.device.authSessionSeq (Left (ClientNetworkError "offline"))))
+                stPwaAfterInit
+            (stOfflineDemoted, _) <- runActionQueue offlineSyncEnv netErrActs stAfterNetErr
+            isBootingSession stOfflineDemoted `shouldBe` False
+            workspaceModeMaybe stOfflineDemoted `shouldBe` Just (ModeOffline sessionAlice.user)
+            selectedDocId stOfflineDemoted `shouldBe` Just doc.id
+            (activeDraftOrEmpty stOfflineDemoted).body `shouldBe` DocumentBody "# M88 未保存ドラフト復元本文"
+
+            -- 4c. First-frame snapSessionUiState continuity (InspectorOutline + open searchPanel + wasPageDiscarded resume flags)
+            let docUiEdit :: OS.SessionDocUiState
+                docUiEdit = OS.SessionDocUiState
+                    { searchPanel      = emptySessionSearchUiState
+                        { OS.isOpen      = True
+                        , OS.showReplace = True
+                        , OS.query       = "マルチバイト"
+                        , OS.replacement = "UTF-8"
+                        }
+                    , inspectorTab     = Just InspectorOutline
+                    , wasEditorFocused = True
+                    }
+                snapUiAlice :: OS.SessionUiSnapshot
+                snapUiAlice = OS.SessionUiSnapshot
+                    { ownerId   = sessionAlice.user.id
+                    , docs      = Map.singleton doc.id docUiEdit
+                    , listState = Nothing
+                    }
+                discardEditPayload :: SyncBootInitPayload
+                discardEditPayload = SyncBootInitPayload
+                    { deviceSnapshot = devSnapDirect
+                        { snapWasPageDiscarded = True
+                        , snapSessionUiState   = Just snapUiAlice
+                        }
+                    , cachedProfile  = capValid
+                    , targetDocId    = doc.id
+                    , fromPwaRestore = False
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id doc sampleUtcTime)
+                        , docViewMode    = Just (DocumentViewMode sessionAlice.user.id doc.id ModeEdit sampleUtcTime)
+                        , deferredMeta   = True
+                        }
+                    }
+            writeIORef cmdRef []
+            let discardEditEnv :: ClientEnv
+                discardEditEnv = syncEnv
+                    { offlineStore = syncEnv.offlineStore { consumeSyncBootInit = pure (Just discardEditPayload) }
+                    }
+            initDiscardEditSt <- resolveInitialClientState discardEditEnv
+            wsDiscardEdit <- expectWorkspace initDiscardEditSt
+            -- InspectorOutline + outline cache and searchPanel must ALREADY be populated before Initialize (1st VDOM frame!)
+            wsDiscardEdit.account.workspaceLoad.initialDocUiRestorePending `shouldBe` False
+            wsDiscardEdit.ui.inspectorTab `shouldBe` Just InspectorOutline
+            wsDiscardEdit.editor.outline.hasCachedOutline `shouldBe` True
+            not (null wsDiscardEdit.editor.outline.cachedOutlineEntries) `shouldBe` True
+            wsDiscardEdit.editor.searchPanel.isOpen `shouldBe` True
+            wsDiscardEdit.editor.searchPanel.showReplace `shouldBe` True
+            wsDiscardEdit.editor.searchPanel.query `shouldBe` "マルチバイト"
+
+            (_, _) <- runUpdateStep discardEditEnv (LifecycleAct Initialize) initDiscardEditSt
+            discardCmds <- readIORef cmdRef
+            any
+                (\case
+                    CmdSyncDocument p ->
+                        p.docId == toText doc.id
+                            && not p.resetHistory
+                            && p.resumeHighlight
+                            && p.showResumeFocusChip
+                    _ -> False
+                )
+                discardCmds
+                `shouldBe` True
+            any
+                (\case
+                    CmdApplySearch sp -> sp.query == "マルチバイト" && sp.replacement == "UTF-8"
+                    _                 -> False
+                )
+                discardCmds
+                `shouldBe` True
+
+            -- ModePreview + open searchPanel suppresses showReplace and evaluates preview matchCount on the 1st VDOM frame
+            let previewSearchPayload :: SyncBootInitPayload
+                previewSearchPayload = discardEditPayload
+                    { OS.bootstrap = emptyDocumentLocalBootstrap
+                        { cachedDocument = Just (CachedDocument sessionAlice.user.id doc sampleUtcTime)
+                        , docViewMode    = Just (DocumentViewMode sessionAlice.user.id doc.id ModePreview sampleUtcTime)
+                        , deferredMeta   = True
+                        }
+                    }
+            initPreviewSearchSt <- case buildSyncBootClientState subBase bundledExtensions sampleUtcTime previewSearchPayload of
+                Just s  -> pure s
+                Nothing -> expectationFailure "Expected previewSearchPayload sync boot state" >> fail "unreachable"
+            wsPreviewSearch <- expectWorkspace initPreviewSearchSt
+            wsPreviewSearch.editor.editorViewMode `shouldBe` ModePreview
+            wsPreviewSearch.editor.searchPanel.isOpen `shouldBe` True
+            wsPreviewSearch.editor.searchPanel.showReplace `shouldBe` False
+            wsPreviewSearch.editor.searchPanel.matchCount `shouldBe` 1
+
+            -- 4d. pendingSave-only offline-created local-* document sync bootstrap & promotion without GET /api/documents/local-*
+            localDocId <- expectRight (mkDocumentId "local-1700000000000000-1")
+            let localPending :: PendingSyncSave
+                localPending = PendingSyncSave
+                    { docId         = localDocId
+                    , ownerId       = sessionAlice.user.id
+                    , title         = doc.title
+                    , body          = DocumentBody "# ローカル未同期作成文書"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Just False
+                    , baseRevision  = initialRevisionNumber
+                    , baseUpdatedAt = Nothing
+                    , baseMetadata  = Nothing
+                    , isLocalCreate = True
+                    , queuedAt      = sampleUtcTime
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                localOnlyPayload :: SyncBootInitPayload
+                localOnlyPayload = SyncBootInitPayload
+                    { deviceSnapshot = devSnapDirect
+                        { snapInitialPathname = "/editor/documents/" <> toText localDocId
+                        }
+                    , cachedProfile  = capValid
+                    , targetDocId    = localDocId
+                    , fromPwaRestore = False
+                    , bootstrap      = emptyDocumentLocalBootstrap
+                        { cachedDocument = Nothing
+                        , pendingSave    = Just localPending
+                        , deferredMeta   = True
+                        }
+                    }
+            writeIORef reqRef []
+            let localSyncEnv :: ClientEnv
+                localSyncEnv = syncEnv
+                    { router = syncEnv.router
+                        { readPathname = pure ("/editor/documents/" <> toText localDocId)
+                        }
+                    , offlineStore = syncEnv.offlineStore
+                        { consumeSyncBootInit = pure (Just localOnlyPayload)
+                        }
+                    }
+            initLocalSt <- resolveInitialClientState localSyncEnv
+            workspaceModeMaybe initLocalSt `shouldBe` Just (ModeSwrPending sessionAlice.user localDocId)
+            selectedDocId initLocalSt `shouldBe` Just localDocId
+            (activeDraftOrEmpty initLocalSt).body `shouldBe` DocumentBody "# ローカル未同期作成文書"
+            (stLocalAfterInit, localInitActs) <- runUpdateStep localSyncEnv (LifecycleAct Initialize) initLocalSt
+            (stLocalOnline, _) <- runActionQueue localSyncEnv localInitActs stLocalAfterInit
+            workspaceModeMaybe stLocalOnline `shouldBe` Just (ModeOnline sessionAlice)
+            selectedDocId stLocalOnline `shouldBe` Just localDocId
+            localReqs <- readIORef reqRef
+            any (\ r -> r.url == "/api/documents/" <> toText localDocId) localReqs `shouldBe` False
+
+            -- 5. Fail-closed / fallback conditions return SessionBooting and preserve standard 3-action async Initialize
+            let fallbackPayloads :: [(Text, SyncBootInitPayload)]
+                fallbackPayloads =
+                    [ ( "expired CachedAuthProfile"
+                      , syncPayloadDirect { OS.cachedProfile = capExpired }
+                      )
+                    , ( "owner mismatch on cachedDocument"
+                      , syncPayloadDirect
+                          { OS.bootstrap = emptyDocumentLocalBootstrap
+                              { cachedDocument = Just (CachedDocument sessionBob.user.id doc sampleUtcTime)
+                              }
+                          }
+                      )
+                    , ( "normal browser tab on `/` (non-standalone)"
+                      , pwaPayload
+                          { deviceSnapshot = pwaPayload.deviceSnapshot { snapIsPwaStandalone = False }
+                          }
+                      )
+                    , ( "public share route `/editor/shared/...`"
+                      , syncPayloadDirect
+                          { deviceSnapshot = devSnapDirect { snapInitialPathname = "/editor/shared/sharetok1234567890abcdef1234567890" }
+                          }
+                      )
+                    , ( "PWA App Shortcut `/?action=new`"
+                      , pwaPayload
+                          { deviceSnapshot = pwaPayload.deviceSnapshot { snapInitialPathname = "/editor/?action=new" }
+                          }
+                      )
+                    , ( "route docId mismatch vs targetDocId"
+                      , syncPayloadDirect
+                          { deviceSnapshot = devSnapDirect { snapInitialPathname = "/editor/documents/other-doc" }
+                          }
+                      )
+                    ]
+            mapM_
+                (\ (lbl, badPayload) ->
+                    case buildSyncBootClientState subBase bundledExtensions sampleUtcTime badPayload of
+                        Nothing -> pure ()
+                        Just _  -> expectationFailure ("Expected Nothing fallback for: " <> Txt.unpack lbl)
+                )
+                fallbackPayloads

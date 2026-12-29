@@ -1,18 +1,18 @@
 {-# LANGUAGE CPP                   #-}
-#ifdef WASM
-{-# LANGUAGE OverloadedRecordDot   #-}
-#endif
 {-# LANGUAGE DuplicateRecordFields #-}
 {-# LANGUAGE NoFieldSelectors      #-}
+{-# LANGUAGE OverloadedRecordDot   #-}
 {-# LANGUAGE OverloadedStrings     #-}
 {-# LANGUAGE StandaloneDeriving    #-}
 
 -- | ブラウザのオンライン状態・ビューポート・入力装置・ロケール・PWA 起動記憶を扱う
 -- 焦点化ポート ('BrowserEnvPort') と Miso Subscription 群。
 module TamaTsuzura.Client.OfflineSync.BrowserEnv
-    ( -- * 起動時同期デバイススナップショット (M83 Phase 2)
+    ( -- * 起動時同期デバイススナップショット・Miso 同期ブートストラップ (M83 Phase 2 / M88 Phase 1)
       BootDeviceSnapshot(..)
     , decodeBootDeviceSnapshotJson
+    , SyncBootInitPayload(..)
+    , decodeSyncBootInitEnvelope
       -- * ブラウザ環境ポート
     , BrowserEnvPort(..)
     , noopBrowserEnvPort
@@ -33,6 +33,7 @@ import           Data.Aeson                                  (FromJSON(..))
 import qualified Data.Aeson                                  as Aeson
 import qualified Data.Aeson.Types                            as AesonTypes
 import           Data.Text                                   (Text)
+import qualified Data.Text                                   as Txt
 import qualified Data.Text.Encoding                          as TxtEnc
 import           Miso.Effect                                 (Sub)
 import           TamaTsuzura.Client.OfflineSync.PrefsStorage
@@ -47,21 +48,24 @@ import           TamaTsuzura.Client.OfflineSync.Settings
     ( DisplaySettings(..)
     , defaultDisplaySettings
     )
+import           TamaTsuzura.Client.OfflineSync.SyncModel
+    ( CachedAuthProfile
+    , DocumentLocalBootstrap
+    , NetworkStatus(..)
+    , TabSyncEvent
+    , decodeDocumentLocalBootstrapEnvelope
+#ifdef WASM
+    , decodeTabSyncEventJson
+#endif
+    )
 import           TamaTsuzura.Common.Auth                     (UserId)
 #ifdef WASM
 import           Data.Maybe                                  (fromMaybe)
-import qualified Data.Text                                   as Txt
 import           GHC.Wasm.Prim                               (JSVal)
 import           Miso.DSL                                    (asyncCallback1, fromJSVal, toJSVal)
-import           TamaTsuzura.Client.OfflineSync.SyncModel
-    ( NetworkStatus(..)
-    , TabSyncEvent
-    , decodeTabSyncEventJson
-    )
 import           TamaTsuzura.Common.Document                 (DocumentId, mkDocumentId)
 import           TamaTsuzura.Common.Text                     (ToText(..))
 #else
-import           TamaTsuzura.Client.OfflineSync.SyncModel    (NetworkStatus, TabSyncEvent)
 import           TamaTsuzura.Common.Document                 (DocumentId)
 #endif
 
@@ -121,6 +125,59 @@ instance FromJSON BootDeviceSnapshot where
 decodeBootDeviceSnapshotJson :: Text -> Maybe BootDeviceSnapshot
 decodeBootDeviceSnapshotJson = Aeson.decodeStrict' . TxtEnc.encodeUtf8
 
+-- | @hs_start@ 時点で解決済みの単一文書 IndexedDB プリリード結果と同期端末スナップショットを
+-- 1 回の同期 JSFFI で一括受け渡しするペイロード (M88 Phase 1)。
+data SyncBootInitPayload = SyncBootInitPayload
+    { deviceSnapshot :: !BootDeviceSnapshot
+      -- ^ 起動時の同期端末・表示設定・ビューポート・ルートスナップショット
+    , cachedProfile  :: !CachedAuthProfile
+      -- ^ IndexedDB プリリード済みの認証プロフィール
+    , targetDocId    :: !DocumentId
+      -- ^ 先行表示対象の文書 ID
+    , fromPwaRestore :: !Bool
+      -- ^ PWA スタンドアロンモードの @/@ 最終閲覧文書復元由来か
+    , bootstrap      :: !DocumentLocalBootstrap
+      -- ^ 対象文書 1 件の単一トランザクション取得済みローカル状態
+    } deriving (Eq)
+
+#ifndef WASM
+deriving instance Show SyncBootInitPayload
+#endif
+
+data SyncBootHeaderEnvelope = SyncBootHeaderEnvelope
+    { deviceSnapshot :: !BootDeviceSnapshot
+    , cachedProfile  :: !CachedAuthProfile
+    , targetDocId    :: !DocumentId
+    , fromPwaRestore :: !Bool
+    }
+
+instance FromJSON SyncBootHeaderEnvelope where
+    parseJSON = Aeson.withObject "SyncBootHeaderEnvelope" $ \ obj ->
+        SyncBootHeaderEnvelope
+            <$> obj Aeson..:  "deviceSnapshot"
+            <*> obj Aeson..:  "cachedProfile"
+            <*> obj Aeson..:  "targetDocId"
+            <*> obj Aeson..:? "fromPwaRestore" Aeson..!= False
+
+-- | JS 側の @consumeSyncBootInitEnvelope()@ が返した生本文分離エンベロープ
+-- (@"SYNCBOOT1\\n<headerJson>\\n<BOOT1 envelope>"@) を 'SyncBootInitPayload' へ純粋にデコードする (M88 Phase 1)。
+-- 空文字列・形式不正・本文長不一致時は 'Nothing' を返し、既存の非同期起動フローへフォールバックさせる。
+decodeSyncBootInitEnvelope :: Text -> Maybe SyncBootInitPayload
+decodeSyncBootInitEnvelope rawText = do
+    afterMagic <- Txt.stripPrefix "SYNCBOOT1\n" rawText
+    let (headerLine, afterHeader) = Txt.breakOn "\n" afterMagic
+    bootEnv <- Txt.stripPrefix "\n" afterHeader
+    hdr     <- Aeson.decodeStrict' (TxtEnc.encodeUtf8 headerLine) :: Maybe SyncBootHeaderEnvelope
+    case decodeDocumentLocalBootstrapEnvelope bootEnv of
+        Right bootData -> Just SyncBootInitPayload
+            { deviceSnapshot = hdr.deviceSnapshot
+            , cachedProfile  = hdr.cachedProfile
+            , targetDocId    = hdr.targetDocId
+            , fromPwaRestore = hdr.fromPwaRestore
+            , bootstrap      = bootData
+            }
+        Left _ -> Nothing
+
 -- | ブラウザのネットワーク状態・ビューポート・ロケール・離脱ガード・PWA スタンドアロン記憶など、
 -- IndexedDB 永続化に依存しないブラウザ環境操作を束ねたポート。
 data BrowserEnvPort = BrowserEnvPort
@@ -146,6 +203,8 @@ data BrowserEnvPort = BrowserEnvPort
       -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
     , readBootDeviceSnapshot   :: !(IO (Maybe BootDeviceSnapshot))
       -- ^ 起動時の同期端末情報 12 項目を 1 回の JSFFI 呼び出しで一括取得する ('Nothing' のテストモック時は個別ポートから合成する; M83 P-BOOT-03)
+    , consumeSyncBootInit      :: !(IO (Maybe SyncBootInitPayload))
+      -- ^ @hs_start@ 時点で解決済みの単一文書 IDB プリリードと端末スナップショットを 1 回の同期 JSFFI で単回消費する (M88 Phase 1)
     , loadPwaLastOpenedDoc     :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc     :: !(Text -> UserId -> DocumentId -> IO ())
@@ -182,6 +241,7 @@ noopBrowserEnvPort = BrowserEnvPort
     , isPwaStandalone          = pure False
     , wasPageDiscarded         = pure False
     , readBootDeviceSnapshot   = pure Nothing
+    , consumeSyncBootInit      = pure Nothing
     , loadPwaLastOpenedDoc     = \ _ _ -> pure Nothing
     , savePwaLastOpenedDoc     = \ _ _ _ -> pure ()
     , clearPwaLastOpenedDoc    = \ _ _ _ -> pure ()
@@ -218,6 +278,10 @@ foreign import javascript unsafe
 foreign import javascript unsafe
     "(() => { try { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.readBootDeviceSnapshotJson === 'function') { return o.readBootDeviceSnapshotJson(); } } catch (_err) {} return ''; })()"
     jsReadBootDeviceSnapshotJson :: IO JSVal
+
+foreign import javascript unsafe
+    "(() => { try { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; if (o && typeof o.consumeSyncBootInitEnvelope === 'function') { return o.consumeSyncBootInitEnvelope(); } } catch (_err) {} return ''; })()"
+    jsConsumeSyncBootInitEnvelope :: IO JSVal
 
 foreign import javascript unsafe
     "(() => { const o = globalThis.__tamatsuzura && globalThis.__tamatsuzura.offline; return (o && typeof o.isOnline === 'function') ? o.isOnline() : true; })()"
@@ -332,6 +396,7 @@ browserBrowserEnvPort = BrowserEnvPort
     , isPwaStandalone          = jsIsPwaStandalone
     , wasPageDiscarded         = jsWasPageDiscarded
     , readBootDeviceSnapshot   = readBootDeviceSnapshotBrowser
+    , consumeSyncBootInit      = consumeSyncBootInitBrowser
     , loadPwaLastOpenedDoc     = loadPwaLastOpenedDocBrowser
     , savePwaLastOpenedDoc     = savePwaLastOpenedDocBrowser
     , clearPwaLastOpenedDoc    = clearPwaLastOpenedDocBrowser
@@ -349,6 +414,15 @@ browserBrowserEnvPort = BrowserEnvPort
         rawVal  <- jsReadBootDeviceSnapshotJson
         mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
         pure (mRawTxt >>= decodeBootDeviceSnapshotJson)
+
+    consumeSyncBootInitBrowser :: IO (Maybe SyncBootInitPayload)
+    consumeSyncBootInitBrowser = do
+        rawVal  <- jsConsumeSyncBootInitEnvelope
+        mRawTxt <- fromJSVal rawVal :: IO (Maybe Text)
+        pure $ case mRawTxt of
+            Just txt | not (Txt.null txt) -> decodeSyncBootInitEnvelope txt
+            _                             -> Nothing
+
     readBrowserLocaleBrowser :: IO Text
     readBrowserLocaleBrowser = do
         rawVal <- jsReadBrowserLocale

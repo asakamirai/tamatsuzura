@@ -361,27 +361,39 @@ import           TamaTsuzura.Client.Update.Nav
     )
 import           TamaTsuzura.Client.Update.Swr
     ( demoteSwrToOfflineCached
+    , handleSyncBootInitialize
     , promoteSwrToAuthenticated
     , teardownSwrOnAuthFailure
     , triggerSwrBootProbe
     )
 
--- | 'Initialize' アクションを処理する: マウント時の同期端末スナップショット一括読込・
--- 認証セッション確認 (@GET /api/auth/me@)・SWR キャッシュ先行表示プローブを並列発火する (M83 P-BOOT-03)。
+-- | 'Initialize' アクションを処理する: @hs_start@ で同期ブートストラップ済みの場合は状態を維持したまま
+-- 初期 Effect と @GET /api/me@ 検証を接続し、未解決時は同期端末スナップショット一括読込・
+-- 認証セッション確認・SWR キャッシュ先行表示プローブを並列発火する (M83 P-BOOT-03 / M88 Phase 1)。
 handleInitialize :: ClientEnv -> Effect () () ClientState ClientAction
 handleInitialize env = do
-    modifyDeviceM $ \ d -> d
-        { routing                 = d.routing { initialRoutePending = True, appBasePath = env.router.appBasePath }
-        , viewportNarrowResolved  = False
-        , displaySettingsResolved = False
-        }
-    io $ do
-        mSnap <- env.offlineStore.readBootDeviceSnapshot
-        snap  <- maybe (assembleBootDeviceSnapshot env) pure mSnap
-        pure (LifecycleAct (BootDeviceSnapshotLoaded snap))
-    triggerSessionBootstrapWithNetworkCheck env False
-    triggerSwrBootProbe env
+    st0 <- get
+    case st0.session of
+        SessionWorkspace (ModeSwrPending swrUser docId) ws
+            | Just pending <- ws.account.workspaceLoad.syncBootPendingEffects ->
+                handleSyncBootInitialize env swrUser docId pending
+        _ ->
+            runAsyncInitialize
   where
+    runAsyncInitialize :: Effect () () ClientState ClientAction
+    runAsyncInitialize = do
+        modifyDeviceM $ \ d -> d
+            { routing                 = d.routing { initialRoutePending = True, appBasePath = env.router.appBasePath }
+            , viewportNarrowResolved  = False
+            , displaySettingsResolved = False
+            }
+        io $ do
+            mSnap <- env.offlineStore.readBootDeviceSnapshot
+            snap  <- maybe (assembleBootDeviceSnapshot env) pure mSnap
+            pure (LifecycleAct (BootDeviceSnapshotLoaded snap))
+        triggerSessionBootstrapWithNetworkCheck env False
+        triggerSwrBootProbe env
+
     assembleBootDeviceSnapshot :: ClientEnv -> IO BootDeviceSnapshot
     assembleBootDeviceSnapshot clientEnv = do
         tzOff      <- clientEnv.offlineStore.getTimezoneOffsetMinutes

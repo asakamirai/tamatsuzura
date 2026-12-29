@@ -52,6 +52,7 @@ module TamaTsuzura.Client.State.SubStates
     , resetRoutingTransientState
     , SessionResetCounters(..)
     , initialSessionResetCounters
+    , SyncBootPendingEffects(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -128,7 +129,8 @@ import           TamaTsuzura.Client.Markdown
     , OutlineHeading(..)
     )
 import           TamaTsuzura.Client.OfflineSync
-    ( PendingSyncSave
+    ( DisplaySettings
+    , PendingSyncSave
     , SessionUiSyncPayload
     )
 import           TamaTsuzura.Client.QuickPalette
@@ -681,6 +683,23 @@ initialSessionResetCounters = SessionResetCounters
     , rcPublicShareFetchSeq     = initialReqSeq
     }
 
+-- | @hs_start@ 同期ブートストラップで構築された初期 'ClientState' がマウント直後の 'Initialize' で
+-- 1 回だけ消化すべき初期 Effect のコンテキスト (M88 Phase 1)。
+data SyncBootPendingEffects = SyncBootPendingEffects
+    { bootHistoryMode         :: !HistoryMode
+      -- ^ マウント直後に適用するブラウザ履歴 URL 同期モード (PWA 遅延戻る履歴予約を含む)
+    , cleanRedundantDraft     :: !Bool
+      -- ^ ベース文書と完全一致する冗長ローカルドラフトを IndexedDB から削除すべきか
+    , persistMergedRecentIds  :: !Bool
+      -- ^ @deferredMeta == False@ 経路で最近開いた文書履歴が更新された場合にローカル保存を発火するか
+    , rawLocalDisplaySettings :: !DisplaySettings
+      -- ^ @user_ext_prefs@ 統合前の端末 @localStorage@ 表示設定 (差分発生時の DOM/Storage 再同期判定用)
+    , resumeHighlight         :: !Bool
+      -- ^ メモリ破棄復帰 ('wasPageDiscarded') 時に初回 'CmdSyncDocument' へカーソル行ハイライト指示を含めるか ('P-STATE-05')
+    , showResumeFocusChip     :: !Bool
+      -- ^ メモリ破棄直前にエディタフォーカス中だった場合に初回 'CmdSyncDocument' へ「続きを入力」再開チップ表示指示を含めるか ('P-STATE-05')
+    } deriving (Eq)
+
 -- | 文書ダイレクト起動時のオンデマンド遅延ロードおよびセッション固有初期化状態 (M73 / M79 RF-CLH-02)。
 -- 端末単位の確定フラグ (@viewportNarrowResolved@ / @displaySettingsResolved@ / @healthFetched@ /
 -- @pwaStandaloneMode@ / @pwaRestoreDocId@) は 'DeviceState' 側へ分離し、
@@ -688,6 +707,8 @@ initialSessionResetCounters = SessionResetCounters
 data WorkspaceLoadState = WorkspaceLoadState
     { swrPendingSave             :: !Bool
       -- ^ SWR 認証確認完了前 (@ModeSwrPending@) に押下された保存要求を認証確定後に自動実行するための待機フラグ
+    , syncBootPendingEffects     :: !(Maybe SyncBootPendingEffects)
+      -- ^ @hs_start@ 同期ブートストラップ経路でマウント直後の 'Initialize' が 1 回だけ実行すべき保留初期 Effect (M88 Phase 1)
     , bootAuthScrubPending       :: !Bool
       -- ^ 起動時 @GET /api/auth/me@ 成功後の別ユーザーキャッシュ・表示設定スクラブ ('BootCachedAuthScrubChecked') 待ち中か
     , workspaceBootstrapped      :: !Bool
@@ -732,6 +753,7 @@ data WorkspaceLoadState = WorkspaceLoadState
 initialWorkspaceLoadState :: WorkspaceLoadState
 initialWorkspaceLoadState = WorkspaceLoadState
     { swrPendingSave              = False
+    , syncBootPendingEffects      = Nothing
     , bootAuthScrubPending        = False
     , workspaceBootstrapped       = False
     , isDocumentFirstBoot         = False
@@ -943,6 +965,7 @@ deriving instance Show PrefsSyncStatus
 deriving instance Show PrefsSyncState
 deriving instance Show RoutingState
 deriving instance Show SessionResetCounters
+deriving instance Show SyncBootPendingEffects
 deriving instance Show WorkspaceLoadState
 deriving instance Show PendingSearchJump
 deriving instance Show SavedSearchState

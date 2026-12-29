@@ -98,6 +98,8 @@ module TamaTsuzura.Client.OfflineSync
     , OfflineStore(..)
     , BootDeviceSnapshot(..)
     , decodeBootDeviceSnapshotJson
+    , SyncBootInitPayload(..)
+    , decodeSyncBootInitEnvelope
     , BrowserEnvPort(..)
     , DisplayPrefsPort(..)
     , TabSyncPort(..)
@@ -200,9 +202,11 @@ module TamaTsuzura.Client.OfflineSync
 import           TamaTsuzura.Client.OfflineSync.BrowserEnv
     ( BootDeviceSnapshot(..)
     , BrowserEnvPort(..)
+    , SyncBootInitPayload(..)
     , browserBrowserEnvPort
     , coarsePointerSub
     , decodeBootDeviceSnapshotJson
+    , decodeSyncBootInitEnvelope
     , networkStatusSub
     , noopBrowserEnvPort
     , pageFreezeSub

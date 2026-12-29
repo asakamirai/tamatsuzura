@@ -296,6 +296,7 @@ module TamaTsuzura.Client.State
     , resetRoutingTransientState
     , SessionResetCounters(..)
     , initialSessionResetCounters
+    , SyncBootPendingEffects(..)
     , WorkspaceLoadState(..)
     , initialWorkspaceLoadState
     , resetWorkspaceLoadForSession
@@ -488,6 +489,7 @@ import           TamaTsuzura.Client.State.SubStates
     , RoutingState(..)
     , SavedSearchState(..)
     , SessionResetCounters(..)
+    , SyncBootPendingEffects(..)
     , WorkspaceLoadState(..)
     , WritingStatsState(..)
     , ZipExportOfflineJob(..)

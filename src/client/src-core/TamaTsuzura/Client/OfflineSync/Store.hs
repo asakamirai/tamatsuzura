@@ -27,6 +27,7 @@ import           Data.Text                                   (Text)
 import           TamaTsuzura.Client.OfflineSync.BrowserEnv
     ( BootDeviceSnapshot
     , BrowserEnvPort(..)
+    , SyncBootInitPayload
 #ifdef WASM
     , browserBrowserEnvPort
 #endif
@@ -253,6 +254,8 @@ data OfflineStore = OfflineStore
       -- ^ Page Lifecycle API の @document.wasDiscarded@ によりメモリ破棄後の復帰起動かを判定する (M83 P-SYNC-04)
     , readBootDeviceSnapshot           :: !(IO (Maybe BootDeviceSnapshot))
       -- ^ 起動時の同期端末情報 12 項目を 1 回の JSFFI 呼び出しで一括取得する ('Nothing' のテストモック時は個別ポートから合成する; M83 P-BOOT-03)
+    , consumeSyncBootInit              :: !(IO (Maybe SyncBootInitPayload))
+      -- ^ @hs_start@ 時点で解決済みの単一文書 IDB プリリードと端末スナップショットを 1 回の同期 JSFFI で単回消費する (M88 Phase 1)
     , loadPwaLastOpenedDoc             :: !(Text -> UserId -> IO (Maybe DocumentId))
       -- ^ PWA スタンドアロンモード限定の最終閲覧文書 ID を @(appBasePath, ownerId)@ 単位で読み込む (通常ブラウザ時は常に 'Nothing')
     , savePwaLastOpenedDoc             :: !(Text -> UserId -> DocumentId -> IO ())
@@ -289,6 +292,7 @@ offlineStoreBrowserEnv store = BrowserEnvPort
     , isPwaStandalone          = store.isPwaStandalone
     , wasPageDiscarded         = store.wasPageDiscarded
     , readBootDeviceSnapshot   = store.readBootDeviceSnapshot
+    , consumeSyncBootInit      = store.consumeSyncBootInit
     , loadPwaLastOpenedDoc     = store.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc     = store.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc    = store.clearPwaLastOpenedDoc
@@ -379,6 +383,7 @@ noopOfflineStore = OfflineStore
     , isPwaStandalone                  = noopBrowserEnvPort.isPwaStandalone
     , wasPageDiscarded                 = noopBrowserEnvPort.wasPageDiscarded
     , readBootDeviceSnapshot           = noopBrowserEnvPort.readBootDeviceSnapshot
+    , consumeSyncBootInit              = noopBrowserEnvPort.consumeSyncBootInit
     , loadPwaLastOpenedDoc             = noopBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = noopBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = noopBrowserEnvPort.clearPwaLastOpenedDoc
@@ -636,6 +641,7 @@ browserOfflineStore = OfflineStore
     , isPwaStandalone                  = browserBrowserEnvPort.isPwaStandalone
     , wasPageDiscarded                 = browserBrowserEnvPort.wasPageDiscarded
     , readBootDeviceSnapshot           = browserBrowserEnvPort.readBootDeviceSnapshot
+    , consumeSyncBootInit              = browserBrowserEnvPort.consumeSyncBootInit
     , loadPwaLastOpenedDoc             = browserBrowserEnvPort.loadPwaLastOpenedDoc
     , savePwaLastOpenedDoc             = browserBrowserEnvPort.savePwaLastOpenedDoc
     , clearPwaLastOpenedDoc            = browserBrowserEnvPort.clearPwaLastOpenedDoc

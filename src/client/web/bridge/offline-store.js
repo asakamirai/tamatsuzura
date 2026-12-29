@@ -1,7 +1,11 @@
 // Thin facade composing IndexedDB repository, browser environment, multi-tab sync,
 // offline search, display DOM sync, debounced cursor/view-mode queues, and lifecycle hooks.
 
-import { discardBootIdbPrefetch } from "./boot-idb-prefetch.js";
+import {
+  discardBootIdbPrefetch,
+  hasOwnedBootstrapDocument,
+  resolveBootIdbPrefetchTarget,
+} from "./boot-idb-prefetch.js";
 import {
   deriveAppBaseFromLocationPathname,
   parseSameOriginAppBase,
@@ -74,7 +78,11 @@ import {
 } from "./idb-repo.js";
 import { getLifecycleCoordinator } from "./lifecycle.js";
 import { getBridge, getConfigValue } from "./namespace.js";
-import { isPwaStandaloneMode, normalizePwaAppBasePath } from "./pwa-restore.js";
+import {
+  hasPwaAppShortcutQuery,
+  isPwaStandaloneMode,
+  normalizePwaAppBasePath,
+} from "./pwa-restore.js";
 import { searchCachedDocumentsInDb } from "./offline-search.js";
 import {
   clearAllSessionUiStates,
@@ -91,6 +99,42 @@ import {
   updateSessionListScroll,
 } from "./session-ui-state.js";
 import { TabSyncCoordinator } from "./tab-sync.js";
+
+function hasOwnedBootstrapDocumentForSync(snap) {
+  return Boolean(
+    snap &&
+      isNonEmptyString(snap.ownerId) &&
+      isNonEmptyString(snap.docId) &&
+      hasOwnedBootstrapDocument(snap.ownerId, snap.docId, snap.bootstrapData)
+  );
+}
+
+export function encodeSyncBootInitEnvelope({
+  deviceSnapshot,
+  cachedProfile,
+  targetDocId,
+  fromPwaRestore,
+  bootstrapEnvelope,
+} = {}) {
+  if (
+    !deviceSnapshot ||
+    typeof deviceSnapshot !== "object" ||
+    !cachedProfile ||
+    typeof cachedProfile !== "object" ||
+    !isNonEmptyString(targetDocId) ||
+    typeof bootstrapEnvelope !== "string" ||
+    !bootstrapEnvelope.startsWith("BOOT1\n")
+  ) {
+    return "";
+  }
+  const headerJson = JSON.stringify({
+    deviceSnapshot,
+    cachedProfile,
+    targetDocId,
+    fromPwaRestore: Boolean(fromPwaRestore),
+  });
+  return `SYNCBOOT1\n${headerJson}\n${bootstrapEnvelope}`;
+}
 
 function mergeLiveCursorIntoRaw(baseRaw, live, nowIso) {
   const merged = {
@@ -528,7 +572,7 @@ class TamaTsuzuraOfflineStoreBridge {
     return normalizePwaAppBasePath(deriveAppBaseFromLocationPathname(rawPath));
   }
 
-  readBootDeviceSnapshotJson() {
+  readBootDeviceSnapshotObject() {
     const displaySections = readDisplaySettingsSectionsFromStorage();
     applyDisplaySettingsToDom(displaySections);
     const guestSections = readGuestDisplaySettingsSectionsFromStorage();
@@ -545,7 +589,7 @@ class TamaTsuzuraOfflineStoreBridge {
         ? pwaNav.readBootOrCurrentPathname(resolvedAppBase)
         : rawPathname;
     const sessionUiState = readSessionUiSnapshot(resolvedAppBase);
-    return JSON.stringify({
+    return {
       tzOffsetMinutes: getTimezoneOffsetMinutes(),
       displaySettings: displaySections,
       guestDisplaySettings: guestSections,
@@ -559,6 +603,78 @@ class TamaTsuzuraOfflineStoreBridge {
       isBrowserOnline: isOnline(),
       initialPathname,
       sessionUiState,
+    };
+  }
+
+  readBootDeviceSnapshotJson() {
+    return JSON.stringify(this.readBootDeviceSnapshotObject());
+  }
+
+  // Synchronously claims the settled single-document IndexedDB preread snapshot together with
+  // the synchronous device snapshot in a single raw-body-separated envelope for Miso initial mount (M88 Phase 1).
+  // Returns "" (empty string) when IDB preread is unsettled, expired, disqualified by parallel GET /api/me,
+  // missing an owned document record, or on a non-document / App Shortcut route so Wasm falls back cleanly.
+  consumeSyncBootInitEnvelope() {
+    const idbPrefetch = getBridge("bootIdbPrefetch");
+    if (
+      !idbPrefetch ||
+      typeof idbPrefetch.peekBootSnapshot !== "function" ||
+      typeof idbPrefetch.consumeSyncBootPayload !== "function"
+    ) {
+      return "";
+    }
+    const peeked = idbPrefetch.peekBootSnapshot();
+    if (!peeked || !hasOwnedBootstrapDocumentForSync(peeked)) {
+      return "";
+    }
+    const deviceSnapshot = this.readBootDeviceSnapshotObject();
+    const initialPath = typeof deviceSnapshot.initialPathname === "string" ? deviceSnapshot.initialPathname : "";
+    const qIdx = initialPath.indexOf("?");
+    const pathOnly = qIdx >= 0 ? initialPath.slice(0, qIdx) : initialPath;
+    const searchOnly = qIdx >= 0 ? initialPath.slice(qIdx) : "";
+    if (searchOnly && hasPwaAppShortcutQuery(searchOnly)) {
+      return "";
+    }
+    const controllerAppBase =
+      idbPrefetch.target && typeof idbPrefetch.target.appBase === "string"
+        ? idbPrefetch.target.appBase
+        : "";
+    const resolvedTarget = resolveBootIdbPrefetchTarget({
+      locationPathname: pathOnly,
+      locationSearch: searchOnly,
+      configuredAppBase: controllerAppBase,
+      derivedAppBase: getConfigValue("derivedAppBase", "__TAMATSUZURA_DERIVED_APP_BASE__") || "",
+      standalone: Boolean(deviceSnapshot.isPwaStandalone),
+      pwaLastDocRecord: peeked.fromPwaRestore
+        ? { ownerId: peeked.ownerId, docId: peeked.docId }
+        : null,
+    });
+    if (
+      !resolvedTarget ||
+      resolvedTarget.skipReason !== null ||
+      resolvedTarget.docId !== peeked.docId ||
+      Boolean(resolvedTarget.fromPwaRestore) !== Boolean(peeked.fromPwaRestore)
+    ) {
+      return "";
+    }
+    const consumed = idbPrefetch.consumeSyncBootPayload();
+    if (!consumed) {
+      return "";
+    }
+    const diag = getBridge("diagnostics");
+    if (diag && typeof diag.setBootFlag === "function") {
+      try {
+        diag.setBootFlag("syncMisoBootstrap", true);
+      } catch (_err) {
+        // Ignore telemetry errors
+      }
+    }
+    return encodeSyncBootInitEnvelope({
+      deviceSnapshot,
+      cachedProfile: consumed.authProfile,
+      targetDocId: consumed.docId,
+      fromPwaRestore: consumed.fromPwaRestore,
+      bootstrapEnvelope: consumed.bootstrapEnvelope,
     });
   }
 
