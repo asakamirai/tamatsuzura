@@ -7,15 +7,15 @@
 
 RewriteEngine On
 
-# Enforce HTTP -> HTTPS redirection when USE_HTTPS=true.
-@HTTPS_REDIRECT_DIRECTIVE@
-
 # Ensure subdirectory requests without a trailing slash (e.g. /editor -> /editor/)
 # redirect with a trailing slash using the configured PUBLIC_ORIGIN scheme/host
-# so TLS-terminating reverse proxies never downgrade HTTPS redirects to HTTP.
-RewriteCond %{REQUEST_FILENAME} -d
-RewriteCond %{REQUEST_URI} !/$
-RewriteRule "^$" "@PUBLIC_ORIGIN@@PUBLIC_URL_PATH@/" [R=301,L]
+# before generic HTTPS redirects run (so TLS-terminating reverse proxies never
+# downgrade HTTPS redirects to HTTP and unstripped AllowNoSlash filesystem paths
+# can never leak into $1).
+@TRAILING_SLASH_REDIRECT_DIRECTIVE@
+
+# Enforce HTTP -> HTTPS redirection when USE_HTTPS=true.
+@HTTPS_REDIRECT_DIRECTIVE@
 
 # Defense in depth: deny direct HTTP access to dotfiles (except .well-known),
 # database files, or backup leftovers (case-insensitive).

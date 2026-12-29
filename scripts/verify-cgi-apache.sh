@@ -430,7 +430,13 @@ EOF
 } >"${HTTPD_CONF}"
 
 "${APACHE_BIN}" -f "${HTTPD_CONF}" -t
-"${APACHE_BIN}" -f "${HTTPD_CONF}" -DFOREGROUND &
+if command -v setsid >/dev/null 2>&1; then
+  # Isolate Apache in its own session/process group so mpm_prefork's SIGTERM
+  # shutdown propagation cannot terminate the caller shell on script exit.
+  setsid "${APACHE_BIN}" -f "${HTTPD_CONF}" -DFOREGROUND &
+else
+  "${APACHE_BIN}" -f "${HTTPD_CONF}" -DFOREGROUND &
+fi
 APACHE_PID=$!
 
 apache_ready=0
@@ -475,10 +481,14 @@ assert_contains_ci "${WORK_DIR}/redir-plain.hdr" '^Location:\s*https://example\.
 fetch_http "redir-spoof-chain" -H "Host: example.com" -H "X-Forwarded-Proto: https, http" "http://127.0.0.1:${PORT}/editor/"
 assert_status "redir-spoof-chain" "301" "spoofed X-Forwarded-Proto chain redirects to HTTPS"
 
-# 2b. Trailing slash redirect without downgrading scheme
+# 2b. Trailing slash redirect without downgrading scheme (and without leaking filesystem paths on plain HTTP)
 fetch_http "redir-noslash" -H "Host: example.com" -H "X-Forwarded-Proto: https" "http://127.0.0.1:${PORT}/editor"
 assert_status "redir-noslash" "301" "missing trailing slash redirects"
-assert_contains_ci "${WORK_DIR}/redir-noslash.hdr" '^Location:\s*https://example\.com/editor/' "trailing slash target"
+assert_contains_ci "${WORK_DIR}/redir-noslash.hdr" '^Location:\s*https://example\.com/editor/[[:space:]]*$' "trailing slash target"
+
+fetch_http "redir-noslash-plain" -H "Host: example.com" "http://127.0.0.1:${PORT}/editor"
+assert_status "redir-noslash-plain" "301" "plain HTTP missing trailing slash redirects cleanly"
+assert_contains_ci "${WORK_DIR}/redir-noslash-plain.hdr" '^Location:\s*https://example\.com/editor/[[:space:]]*$' "plain HTTP trailing slash target (no fs path leak)"
 
 # 2c. Root app shell with trusted X-Forwarded-Proto: https
 fetch_http "app-root" -H "Host: example.com" -H "X-Forwarded-Proto: https" "http://127.0.0.1:${PORT}/editor/"

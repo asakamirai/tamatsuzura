@@ -491,7 +491,16 @@ test.describe('MT-118 / MT-119 / MT-120: M87 Single-Paint Boot Unification (No I
         await expect.poll(() => getEditorBody(page), { timeout: 5_000 }).not.toBe(prev);
       }
       await expect.poll(() => getEditorBody(page), { timeout: 5_000 }).toBe('初期行A\n追記ステップ1');
-      await saveDocumentViaUi(page);
+      // Body returned to the already-saved revision ('初期行A\n追記ステップ1'), so after the
+      // 180ms editor debounce the UI settles back to clean saved state with Save disabled.
+      const saveBtnAfterRedo = page.locator('.tt-editor-toolbar').getByRole('button', { name: '保存', exact: true });
+      await expect(page.locator('.tt-state-saved')).toBeVisible({ timeout: 10_000 });
+      await expect(saveBtnAfterRedo).toBeDisabled({ timeout: 5_000 });
+      await expect
+        .poll(async () => (await readDocUndoHistories(page)).rows.some((r) => r.docId === doc.id), {
+          timeout: 10_000,
+        })
+        .toBe(true);
 
       // 4. Remote update on another device causes body-hash mismatch on reload -> rejects stale Undo & deletes IDB row
       const freshRes = await api.request('GET', `/api/documents/${doc.id}`);

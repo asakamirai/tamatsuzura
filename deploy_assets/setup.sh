@@ -649,6 +649,22 @@ else
   chmod "${PUBLIC_DIR_MODE}" "${public_dir}" || warn "Could not chmod directory: ${public_dir}"
 fi
 
+if [ -n "${PUBLIC_URL_PATH}" ]; then
+  # Apache 2.4 mod_rewrite skips directory requests lacking a trailing slash in
+  # per-directory .htaccess unless RewriteOptions AllowNoSlash is enabled. When
+  # enabled, the per-dir prefix (".../editor/") does not match r->filename
+  # (".../editor"), so mod_rewrite passes the unstripped leading-slash path to
+  # RewriteRule ("^/"). Redirecting that path here before @HTTPS_REDIRECT_DIRECTIVE@
+  # preserves PUBLIC_ORIGIN (HTTPS) and prevents filesystem paths from leaking into $1.
+  trailing_slash_redirect_directive="$(printf '%s\n%s\n%s\n%s' \
+    'RewriteOptions AllowNoSlash' \
+    'RewriteCond %{REQUEST_FILENAME} -d' \
+    'RewriteCond %{REQUEST_URI} !/$' \
+    "RewriteRule \"^/\" \"${PUBLIC_ORIGIN}${PUBLIC_URL_PATH}/\" [R=301,L]")"
+else
+  trailing_slash_redirect_directive='# Trailing-slash redirect disabled (origin root deployment)'
+fi
+
 if [ "${USE_HTTPS}" = "true" ]; then
   if [ "${TRUST_PROXY_HEADERS}" = "true" ]; then
     if [ "${#TRUSTED_PROXY_ENTRIES[@]}" -gt 0 ]; then
@@ -721,6 +737,7 @@ render_template "${api_cgi_tpl}" "${public_dir}/api.cgi" "${PUBLIC_EXEC_MODE}" \
   '@DEPLOYED_AT@' "${DEPLOYED_AT}"
 
 render_template "${htaccess_tpl}" "${public_dir}/.htaccess" "${PUBLIC_FILE_MODE}" \
+  '@TRAILING_SLASH_REDIRECT_DIRECTIVE@' "${trailing_slash_redirect_directive}" \
   '@HTTPS_REDIRECT_DIRECTIVE@' "${https_redirect_directive}" \
   '@PUBLIC_ORIGIN@' "${PUBLIC_ORIGIN}" \
   '@PUBLIC_URL_PATH@' "${PUBLIC_URL_PATH}" \

@@ -161,8 +161,16 @@ test.describe('MT-65: Pinning, Collapsible Folder Hierarchy Tree & Document Dupl
 
       // Reload & verify pin persists in server DB and pinned-first ordering holds
       await openApp(page);
-      await page.locator('.tt-filter-toggle-btn').click();
-      await page.locator('.tt-filter-selects select[aria-label="タグ"]').selectOption(runTag);
+      await expect(page.locator('.tt-doc-list')).toContainText(docRoot.title);
+      const reloadedFilterToggle = page.locator('.tt-filter-toggle-btn');
+      await reloadedFilterToggle.waitFor({ state: 'visible', timeout: 10_000 });
+      if ((await reloadedFilterToggle.getAttribute('aria-expanded')) !== 'true') {
+        await reloadedFilterToggle.click();
+      }
+      await expect(page.locator('#tt-list-filter-details')).toBeVisible();
+      const reloadedTagSelect = page.locator('.tt-filter-selects select[aria-label="タグ"]');
+      await expect(reloadedTagSelect.locator(`option[value="${runTag}"]`)).toHaveCount(1);
+      await reloadedTagSelect.selectOption(runTag);
       await page.locator('.tt-filter-selects select[aria-label="並び順"]').selectOption('title_asc');
       await expect
         .poll(async () => page.locator('.tt-doc-item .tt-doc-title').allTextContents())

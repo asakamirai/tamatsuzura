@@ -1488,6 +1488,16 @@ describe("M64 Phase 2: setup.sh PUBLIC_URL_PATH expansion and validation for pre
         )
       );
       assert.ok(rootHtml.includes('<link rel="modulepreload" href="/editor-bridge.222222222222.js">'));
+      const rootHtaccess = fs.readFileSync(path.join(root.publicDir, ".htaccess"), "utf8");
+      assert.equal(
+        rootHtaccess.includes("RewriteOptions AllowNoSlash"),
+        false,
+        "origin-root deployment must not enable RewriteOptions AllowNoSlash"
+      );
+      assert.ok(
+        rootHtaccess.includes("# Trailing-slash redirect disabled (origin root deployment)"),
+        "origin-root deployment should record trailing-slash redirect as disabled"
+      );
 
       // 3. Non-canonical attribute order (href before rel) fails bundle validation loudly
       const brokenHtml = fs
@@ -1659,6 +1669,14 @@ describe("M72 Phase 1: setup.sh TRUSTED_PROXIES HTTPS redirect, COOP/CORP header
       ]);
       assert.equal(proxyCase.res.status, 0, proxyCase.res.stderr);
       const htTrusted = fs.readFileSync(path.join(proxyCase.publicDir, ".htaccess"), "utf8");
+      const allowNoSlashIdx = htTrusted.indexOf("RewriteOptions AllowNoSlash");
+      const trailingSlashRuleIdx = htTrusted.indexOf('RewriteRule "^/" "https://example.com/editor/" [R=301,L]');
+      const httpsRedirectIdx = htTrusted.indexOf('RewriteRule "^" "-" [E=TT_TRUSTED_HTTPS:1]');
+      assert.ok(allowNoSlashIdx >= 0, "expected RewriteOptions AllowNoSlash for subdirectory deployment");
+      assert.ok(
+        trailingSlashRuleIdx > allowNoSlashIdx && trailingSlashRuleIdx < httpsRedirectIdx,
+        "expected leading-slash trailing-slash redirect after AllowNoSlash and before generic HTTPS redirect"
+      );
       assert.ok(
         htTrusted.includes(
           `RewriteCond expr "%{REMOTE_ADDR} -ipmatch '127.0.0.1' || %{REMOTE_ADDR} -ipmatch '10.0.0.0/8' || %{REMOTE_ADDR} -ipmatch '::1' || %{REMOTE_ADDR} -ipmatch '2001:db8::/32'"`
