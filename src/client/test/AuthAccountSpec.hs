@@ -12,9 +12,10 @@ import           Control.Monad                        (foldM)
 import qualified Data.Aeson                           as Aeson
 import qualified Data.ByteString                      as BS
 import qualified Data.ByteString.Lazy                 as LazyBS
+import           Data.Either                          (fromRight)
 import           Data.IORef                           (modifyIORef', newIORef, readIORef, writeIORef)
 import qualified Data.Map.Strict                      as Map
-import           Data.Maybe                           (fromMaybe, isJust)
+import           Data.Maybe                           (fromMaybe, isJust, listToMaybe)
 import qualified Data.Set                             as Set
 import           Data.Text                            (Text)
 import qualified Data.Text                            as Txt
@@ -40,6 +41,7 @@ import           TamaTsuzura.Client.Api
     , buildDeleteDocumentShareRequest
     , buildUnlockPublicSharedDocumentRequest
     , buildGetStorageUsageRequest
+    , buildGetDocumentStorageUsageRequest
     , buildUpdateTrashRetentionRequest
     , csrfHeaderName
     , defaultApiBaseUrl
@@ -129,6 +131,8 @@ import           TamaTsuzura.Client.App
     , ReqSeq
     , SessionSeq(..)
     , SessionsFetchTag
+    , DocStorageUsageTag
+    , mkCleanActiveEditor
     , PreviewCacheState(..)
     , BridgeSyncState(..)
     , ExtensionRuntimeState(..)
@@ -180,6 +184,8 @@ import           TamaTsuzura.Client.I18n
     , formatLoginApiError
     , formatOtherSessionsRevokedNotice
     , formatRegisterApiError
+    , formatDocStorageItemBreakdown
+    , formatDocStorageSummary
     , formatStorageBytes
     , formatStorageDocsRatio
     , formatTrashRemainingBadge
@@ -244,12 +250,16 @@ import           TamaTsuzura.Common.Api
     , healthOk
     , mkDocumentListResponse
     , mkListCursor
+    , mkListLimit
+    , mkListOffset
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
     , DeleteAccountRequest(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , LoginRequest(..)
     , StorageUsageResponse(..)
     , TrashRetentionResponse(..)
@@ -278,6 +288,7 @@ import           TamaTsuzura.Common.Document
     , mkDocumentId
     , mkDocumentTitle
     , mkFolderPath
+    , mkRevisionNumber
     , mkTag
     , mkTagSetFromTexts
     , nextRevisionNumber
@@ -4862,5 +4873,283 @@ spec = do
             workspaceModeMaybe stTimeoutOff `shouldBe` Just (ModeOffline session.user)
             readIORef timeoutAttemptRef >>= (`shouldBe` 1)
             readIORef timeoutDelaysRef >>= (`shouldSatisfy` notElem 900)
+
+    describe "M92 Phase 2: on-demand per-document storage usage UI, pagination, filtering, and document jump" $ do
+        it "builds per-document storage usage requests, formats JA/EN labels, never auto-fetches when collapsed, and loads/filters/paginates/jumps on demand" $ do
+            -- 1. Pure request builder & JA/EN formatters
+            lim20 <- expectRight (mkListLimit 20)
+            off40 <- expectRight (mkListOffset 40)
+            let builtReq :: HttpRequest
+                builtReq = buildGetDocumentStorageUsageRequest defaultApiBaseUrl StatusTrashed lim20 off40
+            builtReq.method `shouldBe` MethodGet
+            builtReq.url `shouldBe` "/api/me/storage-usage/documents?status=trashed&limit=20&offset=40"
+
+            formatDocStorageSummary jaMessages 20 45 1048576
+                `shouldBe` "上位 20 / 45 件を表示中（合計 1.0 MiB）"
+            formatDocStorageSummary jaMessages 3 3 2048
+                `shouldBe` "全 3 件（合計 2.0 KiB）"
+            formatDocStorageSummary enMessages 20 45 1048576
+                `shouldBe` "Showing top 20 of 45 documents (Total 1.0 MiB)"
+            formatDocStorageSummary enMessages 1 1 512
+                `shouldBe` "1 document (Total 512 B)"
+            formatDocStorageItemBreakdown jaMessages 1024 65536 12
+                `shouldBe` "現在: 1.0 KiB / 過去リビジョン等: 64.0 KiB・12 リビジョン"
+            formatDocStorageItemBreakdown enMessages 1024 65536 1
+                `shouldBe` "Current: 1.0 KiB / History etc.: 64.0 KiB · 1 revision"
+            formatDocStorageItemBreakdown enMessages 1024 65536 12
+                `shouldBe` "Current: 1.0 KiB / History etc.: 64.0 KiB · 12 revisions"
+
+            -- 2. Prepare mock server responses
+            authBase <- mkAuthenticatedState
+            docId1 <- expectRight (mkDocumentId "m92-doc-heavy")
+            docId2 <- expectRight (mkDocumentId "m92-doc-trash")
+            title1 <- expectRight (mkDocumentTitle "Heavy Revisions Doc")
+            title2 <- expectRight (mkDocumentTitle "Trashed Big Doc")
+            rev5 <- expectRight (mkRevisionNumber 5)
+            folderArchive <- expectRight (mkFolderPath "archive")
+            qMaxDocs <- expectRight (mkPositiveInt 5000)
+            qMaxBytes <- expectRight (mkPositiveInt64 268435456)
+            qMaxRevs <- expectRight (mkPositiveInt 5000)
+            let summaryUsage :: StorageUsageResponse
+                summaryUsage = StorageUsageResponse
+                    { activeDocuments             = clampNonNegativeInt 1
+                    , trashedDocuments            = clampNonNegativeInt 1
+                    , maxDocumentsPerUser         = qMaxDocs
+                    , activeBytes                 = clampNonNegativeInt64 80000
+                    , trashedBytes                = clampNonNegativeInt64 20000
+                    , preferencesBytes            = clampNonNegativeInt64 512
+                    , totalBytes                  = clampNonNegativeInt64 100512
+                    , maxTotalStorageBytesPerUser = qMaxBytes
+                    , maxRevisionsPerDocument     = qMaxRevs
+                    , trashRetentionDays          = Nothing
+                    }
+                item1 :: DocumentStorageUsageItem
+                item1 = DocumentStorageUsageItem
+                    { id           = docId1
+                    , title        = title1
+                    , format       = FormatMarkdown
+                    , folder       = Just folderArchive
+                    , deletedAt    = Nothing
+                    , revision     = rev5
+                    , updatedAt    = sampleUtcTime
+                    , storageBytes = clampNonNegativeInt64 80000
+                    , currentBytes = clampNonNegativeInt64 2000
+                    , historyBytes = clampNonNegativeInt64 78000
+                    }
+                item2 :: DocumentStorageUsageItem
+                item2 = DocumentStorageUsageItem
+                    { id           = docId2
+                    , title        = title2
+                    , format       = FormatPlainText
+                    , folder       = Nothing
+                    , deletedAt    = Just sampleUtcTime
+                    , revision     = initialRevisionNumber
+                    , updatedAt    = sampleUtcTime
+                    , storageBytes = clampNonNegativeInt64 20000
+                    , currentBytes = clampNonNegativeInt64 19000
+                    , historyBytes = clampNonNegativeInt64 1000
+                    }
+                page1Items :: [DocumentStorageUsageItem]
+                page1Items =
+                    item1
+                        : [ DocumentStorageUsageItem
+                                { id           = fromRight docId1 (mkDocumentId ("m92-doc-pad-" <> Txt.pack (show idx)))
+                                , title        = title1
+                                , format       = FormatMarkdown
+                                , folder       = Nothing
+                                , deletedAt    = Nothing
+                                , revision     = initialRevisionNumber
+                                , updatedAt    = sampleUtcTime
+                                , storageBytes = clampNonNegativeInt64 1000
+                                , currentBytes = clampNonNegativeInt64 500
+                                , historyBytes = clampNonNegativeInt64 500
+                                }
+                          | idx <- [1 .. 19 :: Int]
+                          ]
+                page1Res :: DocumentStorageUsageListResponse
+                page1Res = DocumentStorageUsageListResponse
+                    { documents         = page1Items
+                    , total             = clampNonNegativeInt 22
+                    , totalStorageBytes = clampNonNegativeInt64 120000
+                    }
+                -- Simulate concurrent insert shifting a duplicate onto the final short page (2 items < 20, total=22 -> 21 unique):
+                -- docStorageUsageHasMore MUST become False so Load More cannot loop forever.
+                page2Res :: DocumentStorageUsageListResponse
+                page2Res = DocumentStorageUsageListResponse
+                    { documents         = [item1, item2]
+                    , total             = clampNonNegativeInt 22
+                    , totalStorageBytes = clampNonNegativeInt64 120000
+                    }
+                trashedRes :: DocumentStorageUsageListResponse
+                trashedRes = DocumentStorageUsageListResponse
+                    { documents         = [item2]
+                    , total             = clampNonNegativeInt 1
+                    , totalStorageBytes = clampNonNegativeInt64 20000
+                    }
+                sampleDoc1 :: Document
+                sampleDoc1 = Document
+                    { summary = DocumentSummary
+                        { id        = docId1
+                        , title     = title1
+                        , format    = FormatMarkdown
+                        , folder    = Just folderArchive
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = rev5
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "current body"
+                    }
+
+            (env, reqRef, _) <- mkMockClientEnv $ \ req -> case (req.method, req.url) of
+                (MethodGet, "/api/me/storage-usage") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict summaryUsage)))
+                (MethodGet, "/api/auth/sessions") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict (ActiveSessionListResponse []))))
+                (MethodGet, "/api/me/storage-usage/documents?status=all&limit=20&offset=0") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict page1Res)))
+                (MethodGet, "/api/me/storage-usage/documents?status=all&limit=20&offset=20") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict page2Res)))
+                (MethodGet, "/api/me/storage-usage/documents?status=trashed&limit=20&offset=0") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict trashedRes)))
+                (MethodGet, "/api/documents/m92-doc-heavy") ->
+                    pure (Right (mkHttpResponse 200 (encodeStrict sampleDoc1)))
+                _ ->
+                    pure (Left ("unexpected: " <> req.url))
+
+            -- 3. Opening Settings > Account tab MUST NOT call /api/me/storage-usage/documents
+            writeIORef reqRef []
+            (stTabOpen, _) <- runActionQueue env [DisplayAct (OpenSettingsModal SettingsTabAccount)] authBase
+            reqsOnOpen <- readIORef reqRef
+            map (.url) reqsOnOpen `shouldSatisfy` (not . any (Txt.isInfixOf "/storage-usage/documents"))
+            wsTabOpen <- expectWorkspace stTabOpen
+            wsTabOpen.account.accountSettings.docStorageUsageOpen `shouldBe` False
+            wsTabOpen.account.accountSettings.docStorageUsage `shouldBe` AsyncIdle
+
+            -- Clicking RefreshStorageUsage while collapsed MUST NOT call /api/me/storage-usage/documents
+            writeIORef reqRef []
+            (stRefreshedClosed, _) <- runActionQueue env [AccountSettingsAct RefreshStorageUsage] stTabOpen
+            reqsOnClosedRefresh <- readIORef reqRef
+            map (.url) reqsOnClosedRefresh `shouldSatisfy` (not . any (Txt.isInfixOf "/storage-usage/documents"))
+
+            -- 4. Expanding on-demand triggers fetch and renders ranked items + Load More
+            writeIORef reqRef []
+            (stExpanded, _) <- runActionQueue env [AccountSettingsAct ToggleDocumentStorageUsage] stRefreshedClosed
+            reqsOnExpand <- readIORef reqRef
+            map (.url) reqsOnExpand `shouldBe` ["/api/me/storage-usage/documents?status=all&limit=20&offset=0"]
+            wsExpanded <- expectWorkspace stExpanded
+            wsExpanded.account.accountSettings.docStorageUsageOpen `shouldBe` True
+            wsExpanded.account.accountSettings.docStorageUsageHasMore `shouldBe` True
+            wsExpanded.account.accountSettings.docStorageUsageNextOffset `shouldBe` 20
+            asyncReadyMaybe wsExpanded.account.accountSettings.docStorageUsage `shouldBe` Just page1Res
+            let renderedHtml :: Text
+                renderedHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stExpanded (viewClient jaMessages stExpanded)))
+            renderedHtml `shouldSatisfy` Txt.isInfixOf "Heavy Revisions Doc"
+            renderedHtml `shouldSatisfy` Txt.isInfixOf "さらに読み込む"
+
+            -- 5. Load more uses server-consumed offset=20, deduplicates item1, and terminates hasMore on final short page
+            writeIORef reqRef []
+            (stLoadedMore, _) <- runActionQueue env [AccountSettingsAct LoadMoreDocumentStorageUsage] stExpanded
+            reqsOnMore <- readIORef reqRef
+            map (.url) reqsOnMore `shouldBe` ["/api/me/storage-usage/documents?status=all&limit=20&offset=20"]
+            wsLoadedMore <- expectWorkspace stLoadedMore
+            wsLoadedMore.account.accountSettings.docStorageUsageHasMore `shouldBe` False
+            wsLoadedMore.account.accountSettings.docStorageUsageNextOffset `shouldBe` 22
+            fmap (length . (.documents)) (asyncReadyMaybe wsLoadedMore.account.accountSettings.docStorageUsage) `shouldBe` Just 21
+            (asyncReadyMaybe wsLoadedMore.account.accountSettings.docStorageUsage >>= listToMaybe . reverse . map (.id) . (.documents)) `shouldBe` Just docId2
+
+            -- Extra LoadMore click after hasMore=False is a no-op (prevents infinite loop on deduplicated final page)
+            writeIORef reqRef []
+            (_, _) <- runActionQueue env [AccountSettingsAct LoadMoreDocumentStorageUsage] stLoadedMore
+            readIORef reqRef >>= (`shouldBe` [])
+
+            -- 6. RefreshStorageUsage while expanded refreshes both summary and per-document breakdown
+            writeIORef reqRef []
+            (stRefreshedOpen, _) <- runActionQueue env [AccountSettingsAct RefreshStorageUsage] stLoadedMore
+            reqsOnOpenRefresh <- readIORef reqRef
+            map (.url) reqsOnOpenRefresh `shouldSatisfy` elem "/api/me/storage-usage/documents?status=all&limit=20&offset=0"
+            wsRefreshedOpen <- expectWorkspace stRefreshedOpen
+            wsRefreshedOpen.account.accountSettings.docStorageUsageNextOffset `shouldBe` 20
+
+            -- 7. Collapsing during in-flight AsyncLoading settles AsyncLoading and discards stale ReqSeq responses
+            let stInFlight :: ClientState
+                stInFlight = withWs
+                    (\ ws -> ws
+                        { account = ws.account
+                            { accountSettings = ws.account.accountSettings
+                            { docStorageUsage = AsyncLoading Nothing
+                            }
+                            }
+                        }
+                    )
+                    stRefreshedOpen
+                staleSeq :: ReqSeq DocStorageUsageTag
+                staleSeq = wsRefreshedOpen.account.accountSettings.docStorageUsageFetchSeq
+            (stCollapsed, _) <- runActionQueue env [AccountSettingsAct ToggleDocumentStorageUsage] stInFlight
+            wsCollapsed <- expectWorkspace stCollapsed
+            wsCollapsed.account.accountSettings.docStorageUsageOpen `shouldBe` False
+            wsCollapsed.account.accountSettings.docStorageUsage `shouldBe` AsyncIdle
+            (stAfterStale, _) <- runActionQueue env
+                [ AccountSettingsAct (DocumentStorageUsageLoaded stCollapsed.device.authSessionSeq staleSeq False (Right trashedRes)) ]
+                stCollapsed
+            wsAfterStale <- expectWorkspace stAfterStale
+            wsAfterStale.account.accountSettings.docStorageUsage `shouldBe` AsyncIdle
+
+            -- 8. Offline expansion issues zero API requests and renders offline hint cleanly
+            writeIORef reqRef []
+            let stOfflineAcc :: ClientState
+                stOfflineAcc = stCollapsed { device = stCollapsed.device { networkStatus = NetworkOffline } }
+            (stOfflineExp, _) <- runActionQueue env [AccountSettingsAct ToggleDocumentStorageUsage] stOfflineAcc
+            readIORef reqRef >>= (`shouldBe` [])
+            let offlineHtml :: Text
+                offlineHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOfflineExp (viewClient jaMessages stOfflineExp)))
+            offlineHtml `shouldSatisfy` Txt.isInfixOf "オフライン中のため、過去リビジョンを含むサーバ側の文書別容量は取得できません。"
+
+            -- 9. Switching status filter to Trashed fetches status=trashed
+            writeIORef reqRef []
+            (stTrashed, _) <- runActionQueue env [AccountSettingsAct (SelectDocumentStorageUsageStatus StatusTrashed)] stLoadedMore
+            reqsOnTrash <- readIORef reqRef
+            map (.url) reqsOnTrash `shouldBe` ["/api/me/storage-usage/documents?status=trashed&limit=20&offset=0"]
+            wsTrashed <- expectWorkspace stTrashed
+            wsTrashed.account.accountSettings.docStorageUsageStatus `shouldBe` StatusTrashed
+            asyncReadyMaybe wsTrashed.account.accountSettings.docStorageUsage `shouldBe` Just trashedRes
+
+            -- 10. Clicking a document with an unsaved dirty document closes Settings modal and opens DlgPendingNav guard
+            let dirtyBaseDoc :: Document
+                dirtyBaseDoc = Document
+                    { summary = DocumentSummary
+                        { id        = docId2
+                        , title     = title2
+                        , format    = FormatPlainText
+                        , folder    = Nothing
+                        , tags      = emptyTagSet
+                        , lifecycle = DocActive False
+                        , revision  = initialRevisionNumber
+                        , createdAt = sampleUtcTime
+                        , updatedAt = sampleUtcTime
+                        }
+                    , body = DocumentBody "dirty body"
+                    }
+                stDirty :: ClientState
+                stDirty = withWs
+                    (\ ws -> ws
+                        { editor = ws.editor
+                            { activeEditor = Just ((mkCleanActiveEditor dirtyBaseDoc) { bodyDirty = True })
+                            }
+                        }
+                    )
+                    stTrashed
+            (stDirtyJump, _) <- runActionQueue env [AccountSettingsAct (OpenDocumentFromStorageUsage docId1)] stDirty
+            wsDirtyJump <- expectWorkspace stDirtyJump
+            wsDirtyJump.ui.activeModal `shouldBe` Nothing
+            wsDirtyJump.ui.activeConfirm `shouldBe` Just (DlgPendingNav (NavOpenDocument docId1))
+
+            -- 11. Clicking a document when clean closes Settings modal and opens the document directly
+            writeIORef reqRef []
+            (stJumped, _) <- runActionQueue env [AccountSettingsAct (OpenDocumentFromStorageUsage docId1)] stTrashed
+            wsJumped <- expectWorkspace stJumped
+            wsJumped.ui.activeModal `shouldBe` Nothing
+            selectedDocId stJumped `shouldBe` Just docId1
 
 

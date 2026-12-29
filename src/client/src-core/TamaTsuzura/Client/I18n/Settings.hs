@@ -296,6 +296,34 @@ data AccountStorageUiMessages = AccountStorageUiMessages
       -- ^ クォータ使用率 80% 超過時の注意バナー文言
     , storageQuotaDanger95         :: !Text
       -- ^ クォータ使用率 95% 以上到達時の警告バナー文言
+    , docStorageTitle              :: !Text
+      -- ^ 文書別ストレージ使用量内訳カード見出し (M92)
+    , docStorageShowAction         :: !Text
+      -- ^ 文書別ストレージ使用量内訳を展開・取得するボタンラベル
+    , docStorageHideAction         :: !Text
+      -- ^ 文書別ストレージ使用量内訳を折りたたむボタンラベル
+    , docStorageHint               :: !Text
+      -- ^ オンデマンド取得かつ通常操作非影響である旨の補足文言
+    , docStorageFilterAria         :: !Text
+      -- ^ 文書別ストレージ使用量のステータスフィルタ @aria-label@
+    , docStorageFilterAll          :: !Text
+      -- ^ ステータスフィルタ: すべて
+    , docStorageFilterActive       :: !Text
+      -- ^ ステータスフィルタ: 稼働中
+    , docStorageFilterTrashed      :: !Text
+      -- ^ ステータスフィルタ: ゴミ箱
+    , docStorageLoading            :: !Text
+      -- ^ 文書別ストレージ使用量の初回読み込み中表示
+    , docStorageEmpty              :: !Text
+      -- ^ 該当文書が 0 件のときの表示文言
+    , docStorageOfflineHint        :: !Text
+      -- ^ オフライン時の文書別ストレージ使用量非対応案内
+    , docStorageTrashedBadge       :: !Text
+      -- ^ ゴミ箱内文書であることを示すバッジ文言
+    , docStorageLoadMore           :: !Text
+      -- ^ 次ページを追加取得するボタンラベル
+    , docStorageLoadingMore        :: !Text
+      -- ^ 次ページ追加取得中のボタンラベル
     , localCacheTitle              :: !Text
       -- ^ IndexedDB ローカルキャッシュカード見出し
     , localCacheLoading            :: !Text
@@ -688,6 +716,20 @@ jaAccountStorageUiMessages = AccountStorageUiMessages
     , storageRevisionsLimitLabel   = "1 文書あたりの履歴上限"
     , storageQuotaWarning80        = "使用量が上限の 80% を超えています。不要な文書の削除やゴミ箱の整理をおすすめします。"
     , storageQuotaDanger95         = "使用量が上限の 95% 以上に達しています。新規作成・保存ができなくなる前に容量を空けてください。"
+    , docStorageTitle              = "文書別の容量内訳（過去リビジョン含む）"
+    , docStorageShowAction         = "内訳を表示"
+    , docStorageHideAction         = "閉じる"
+    , docStorageHint               = "過去リビジョンを含めた容量の大きい順に確認できます（展開時のみサーバから取得します）。"
+    , docStorageFilterAria         = "文書別容量の対象ステータス"
+    , docStorageFilterAll          = "すべて"
+    , docStorageFilterActive       = "稼働中"
+    , docStorageFilterTrashed      = "ゴミ箱"
+    , docStorageLoading            = "文書別の容量を読み込み中..."
+    , docStorageEmpty              = "該当する文書はありません。"
+    , docStorageOfflineHint        = "オフライン中のため、過去リビジョンを含むサーバ側の文書別容量は取得できません。"
+    , docStorageTrashedBadge       = "ゴミ箱"
+    , docStorageLoadMore           = "さらに読み込む"
+    , docStorageLoadingMore        = "読み込み中..."
     , localCacheTitle              = "ブラウザローカルキャッシュ (IndexedDB)"
     , localCacheLoading            = "ローカルキャッシュを集計中..."
     , localCacheSafeNote           = "※ 手動クリアで消去されるのはオフライン閲覧用の文書キャッシュのみです。未保存ドラフト・未同期キュー・競合退避は保護されます。"
@@ -752,6 +794,20 @@ enAccountStorageUiMessages = AccountStorageUiMessages
     , storageRevisionsLimitLabel   = "Revision limit per document"
     , storageQuotaWarning80        = "Usage has exceeded 80% of your quota. Consider deleting unneeded documents or emptying Trash."
     , storageQuotaDanger95         = "Usage is at 95% or higher of your quota. Free up space before new documents or saves are blocked."
+    , docStorageTitle              = "Per-document usage (incl. past revisions)"
+    , docStorageShowAction         = "Show breakdown"
+    , docStorageHideAction         = "Hide"
+    , docStorageHint               = "Lists documents by largest total size including past revisions (fetched only on demand)."
+    , docStorageFilterAria         = "Document status filter for storage usage"
+    , docStorageFilterAll          = "All"
+    , docStorageFilterActive       = "Active"
+    , docStorageFilterTrashed      = "Trash"
+    , docStorageLoading            = "Loading per-document storage usage..."
+    , docStorageEmpty              = "No documents in this category."
+    , docStorageOfflineHint        = "Per-document server storage usage (including past revisions) is unavailable while offline."
+    , docStorageTrashedBadge       = "Trash"
+    , docStorageLoadMore           = "Load more"
+    , docStorageLoadingMore        = "Loading..."
     , localCacheTitle              = "Browser local cache (IndexedDB)"
     , localCacheLoading            = "Calculating local cache..."
     , localCacheSafeNote           = "Note: Clearing removes only offline read caches. Unsaved drafts, pending sync saves, and conflict backups are preserved."

@@ -91,6 +91,7 @@ import           TamaTsuzura.Client.I18n                  (formatValidationError
 import           TamaTsuzura.Client.Ids
     ( BacklinksTag
     , DocRefreshTag
+    , DocStorageUsageTag
     , DocsListTag
     , ReqSeq
     , RevisionListTag
@@ -474,7 +475,8 @@ openOrSwitchSettingsTab env targetTab = do
             modifyWorkspaceM $ \ ws -> ws
                 { account = ws.account
                     { accountSettings = emptyAccountSettingsState
-                    { sessionsFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                    { sessionsFetchSeq        = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                    , docStorageUsageFetchSeq = nextReqSeq ws.account.accountSettings.docStorageUsageFetchSeq
                     }
                     }
                 }
@@ -507,6 +509,9 @@ openOrSwitchSettingsTab env targetTab = do
                         nextFetchSeq :: ReqSeq SessionsFetchTag
                         nextFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
 
+                        nextDocUsageSeq :: ReqSeq DocStorageUsageTag
+                        nextDocUsageSeq = nextReqSeq ws.account.accountSettings.docStorageUsageFetchSeq
+
                         uid :: UserId
                         uid = userProf.id
 
@@ -517,6 +522,7 @@ openOrSwitchSettingsTab env targetTab = do
                             { accountSettings = emptyAccountSettingsState
                             { accountDisplayNameInput = maybe "" toText userProf.displayName
                             , storageUsage            = if canFetchOnline then AsyncLoading Nothing else AsyncIdle
+                            , docStorageUsageFetchSeq = nextDocUsageSeq
                             , activeSessions          = if canFetchOnline then AsyncLoading Nothing else AsyncIdle
                             , sessionsFetchSeq        = nextFetchSeq
                             , localCacheUsage         = AsyncLoading Nothing

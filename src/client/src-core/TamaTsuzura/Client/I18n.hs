@@ -69,6 +69,8 @@ module TamaTsuzura.Client.I18n
     , formatStorageDocsRatio
     , formatStorageBytesBreakdown
     , formatStorageRevisionLimit
+    , formatDocStorageSummary
+    , formatDocStorageItemBreakdown
     , formatLocalCacheSummary
     , formatBrowserStorageEstimate
     , formatTrashRetentionSavedNotice
@@ -107,6 +109,8 @@ import           TamaTsuzura.Client.I18n.Formatter
     , formatBulkFailNotice
     , formatBulkSelectedCount
     , formatCountEn
+    , formatDocStorageItemBreakdown
+    , formatDocStorageSummary
     , formatDocumentFormat
     , formatDocumentsCount
     , formatExportSiteWarning

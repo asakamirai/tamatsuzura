@@ -36,6 +36,7 @@ module TamaTsuzura.Client.Ids
     , NoticeTag
     , VersionFetchTag
     , SessionsFetchTag
+    , DocStorageUsageTag
     , ShareFetchTag
     , PublicShareFetchTag
     , DocsListTag
@@ -144,6 +145,9 @@ data VersionFetchTag
 
 -- | アクティブセッション一覧取得世代番号のファントムタグ。
 data SessionsFetchTag
+
+-- | 文書別ストレージ使用量ランキング取得世代番号のファントムタグ。
+data DocStorageUsageTag
 
 -- | 公開共有リンク取得世代番号のファントムタグ。
 data ShareFetchTag

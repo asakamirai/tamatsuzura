@@ -3460,6 +3460,32 @@
 
 ---
 
+### MT-124: 文書別ストレージ使用量（過去リビジョン含む）のオンデマンド確認および管理 CLI（M92）
+
+**確認したいこと**: （1）通常起動・文書一覧・文書編集保存・設定モーダル「アカウント・同期」タブを開いた時点では `GET /api/me/storage-usage/documents` が一切自動発行されず、通常ユースケースへの負荷がないこと、（2）設定モーダル「アカウント・同期」タブのストレージ使用量セクション内「文書別の容量内訳（過去リビジョン含む）」で **内訳を表示** を押したときにのみ `GET /api/me/storage-usage/documents` が実行され、過去リビジョンを含めた総容量（`storage_bytes`）降順・占有率バー・現在本文 vs 過去リビジョン等内訳・リビジョン数・ゴミ箱バッジ・フォルダが表示されること（現在本文が短くても過去リビジョンが大きい文書が上位に来ること）、（3）ステータスフィルタ（`すべて` / `稼働中` / `ゴミ箱`）、20 件超での **さらに読み込む**、文書行クリックによるモーダル閉鎖＋対象文書への直接遷移（未保存変更時は確認ダイアログ保護）、およびオフライン時の安全抑止が日本語・英語および Light / Dark / Sepia / High-Contrast / `forced-colors: active` で正常に動作すること、（4）管理 CLI `tamatsuzura-admin storage-usage [--username <name>] [--status all|active|trashed] [--limit <1..200>]` が読み取り専用で文書別容量ランキングを出力すること。
+
+**手順**:
+1. **通常起動・設定モーダル初期表示での非自動取得確認**:
+   - Chrome DevTools → **Network** タブを開き、ログイン後に通常画面のリロードおよびヘッダのアカウントボタンから設定モーダル「アカウント・同期」タブを開く。
+   - 確認項目: `GET /api/me/storage-usage` は発行される一方、`GET /api/me/storage-usage/documents` が **0 件** であること、および「文書別の容量内訳（過去リビジョン含む）」が折りたたみ状態（**内訳を表示** ボタン表示）であること。
+   - 折りたたんだまま **再読込** を押しても `GET /api/me/storage-usage/documents` が発行されないことを確認する。
+2. **オンデマンド展開・過去リビジョン含む容量順表示・フィルタ・直接遷移**:
+   - 事前に大きめの本文（例: 40 KiB 以上）で保存したのち短い本文（数文字）へ上書き保存した文書 A、ゴミ箱へ移動した文書 B、小さい稼働中文書 C を用意する。
+   - 設定モーダル「アカウント・同期」タブで **内訳を表示** をクリックする。
+   - 確認項目:
+     - `GET /api/me/storage-usage/documents?status=all&limit=20&offset=0` が 1 回発行され、現在本文が短い文書 A が過去リビジョン容量込みで最上位に表示されること。
+     - 各行に合計容量・占有率（%）・プログレスバー・`現在: ... / 過去リビジョン等: ...・N リビジョン` が表示され、文書 B には `ゴミ箱` バッジが表示されること。
+     - フィルタを **ゴミ箱** → **稼働中** → **すべて** へ切り替えると対象文書のみが再取得・表示されること。
+     - 文書 A の行をクリックすると設定モーダルが閉じ、文書 A が開かれること（未保存変更がある場合は確認ダイアログで保護されること）。
+3. **オフライン抑止・多言語・管理 CLI 確認**:
+   - DevTools で Offline へ切り替えて **内訳を表示** を開くと、オフライン案内が表示され通信エラー暴発しないことを確認する。
+   - 表示設定で UI 言語を English に切り替えて同セクションの見出し・ボタン・内訳表記（`Current: ... / History etc.: ... · N revisions`）を確認する。
+   - サーバ側で `tamatsuzura-admin --db-path <path> storage-usage`（および `--username <name> --status active --limit 10`）を実行し、総件数・合計容量および各文書の `storage_bytes` / `current_bytes` / `history_bytes` / `revisions` が容量降順で出力されることを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/Auth.hs`、`src/server/src/TamaTsuzura/Server/{Api,Api/Params,Handler/Account,Handler/Auth,Storage,Storage/Usage,Storage/Trash,Storage/Types,Admin/Cli,Admin/Handlers}.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{Ids,Api,State,State/UiHelpers,Action/SubActions,Action/Classify,Update/Auth,Update/Core/WorkspaceSync,I18n,I18n/Settings,I18n/Formatter,View/Settings}.hs`、`src/client/web/styles/components/modals.css`、`e2e/tests/53-m92-document-storage-usage.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

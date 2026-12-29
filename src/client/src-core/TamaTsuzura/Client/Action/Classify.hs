@@ -595,6 +595,11 @@ classifyAccountSettings act = case act of
     AllSessionsRevoked{}                  -> workspaceLinkEffects
     RefreshStorageUsage                   -> docTimestampEffects
     StorageUsageLoaded{}                  -> workspaceLinkEffects
+    ToggleDocumentStorageUsage            -> docTimestampEffects
+    SelectDocumentStorageUsageStatus{}    -> docTimestampEffects
+    LoadMoreDocumentStorageUsage          -> docTimestampEffects
+    DocumentStorageUsageLoaded{}          -> workspaceLinkEffects
+    OpenDocumentFromStorageUsage{}        -> workspaceMutationEffects { flushPendingBody = True }
     LocalCacheUsageLoaded{}               -> docTimestampEffects
     RequestClearLocalCache                -> docTimestampEffects
     CancelClearLocalCache                 -> docTimestampEffects

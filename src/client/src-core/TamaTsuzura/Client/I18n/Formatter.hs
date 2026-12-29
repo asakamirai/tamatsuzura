@@ -51,6 +51,8 @@ module TamaTsuzura.Client.I18n.Formatter
     , formatStorageDocsRatio
     , formatStorageBytesBreakdown
     , formatStorageRevisionLimit
+    , formatDocStorageSummary
+    , formatDocStorageItemBreakdown
     , formatLocalCacheSummary
     , formatBrowserStorageEstimate
     , formatTrashRetentionSavedNotice
@@ -170,6 +172,10 @@ data LocaleFormatter = LocaleFormatter
       -- ^ サーバ保存容量の内訳整形
     , fmtStorageRevisionLimit        :: !(Int -> Text)
       -- ^ 1 文書あたりの最大リビジョン履歴件数上限整形
+    , fmtDocStorageSummary           :: !(Int -> Int -> Int64 -> Text)
+      -- ^ 文書別ストレージ使用量ランキングの表示件数・総件数・合計容量の要約整形 (M92)
+    , fmtDocStorageItemBreakdown     :: !(Int64 -> Int64 -> Int -> Text)
+      -- ^ 文書別ストレージ使用量の 1 文書あたり現在本文・過去リビジョン等・リビジョン数内訳整形 (M92)
     , fmtLocalCacheSummary           :: !(Int -> Int64 -> Int -> Int -> Int -> Text)
       -- ^ IndexedDB ローカルキャッシュ件数・容量と保護対象件数の要約整形
     , fmtBrowserStorageEstimate      :: !(Int64 -> Int64 -> Text)
@@ -224,6 +230,8 @@ jaLocaleFormatter = LocaleFormatter
     , fmtStorageDocsRatio           = formatStorageDocsRatioJa
     , fmtStorageBytesBreakdown      = formatStorageBytesBreakdownJa
     , fmtStorageRevisionLimit       = \ maxRevs -> "最大 " <> Txt.pack (show maxRevs) <> " 件 / 文書"
+    , fmtDocStorageSummary          = formatDocStorageSummaryJa
+    , fmtDocStorageItemBreakdown    = formatDocStorageItemBreakdownJa
     , fmtLocalCacheSummary          = formatLocalCacheSummaryJa
     , fmtBrowserStorageEstimate     = \ usageB quotaB -> "ブラウザ全体割当（参考）: " <> formatStorageBytes usageB <> " / " <> formatStorageBytes quotaB
     , fmtTrashRetentionSavedNotice  = formatTrashRetentionSavedNoticeJa
@@ -263,6 +271,8 @@ enLocaleFormatter = LocaleFormatter
     , fmtStorageDocsRatio           = formatStorageDocsRatioEn
     , fmtStorageBytesBreakdown      = formatStorageBytesBreakdownEn
     , fmtStorageRevisionLimit       = \ maxRevs -> "Up to " <> formatCountEn maxRevs "revision" "revisions" <> " / doc"
+    , fmtDocStorageSummary          = formatDocStorageSummaryEn
+    , fmtDocStorageItemBreakdown    = formatDocStorageItemBreakdownEn
     , fmtLocalCacheSummary          = formatLocalCacheSummaryEn
     , fmtBrowserStorageEstimate     = \ usageB quotaB -> "Browser origin estimate: " <> formatStorageBytes usageB <> " / " <> formatStorageBytes quotaB
     , fmtTrashRetentionSavedNotice  = formatTrashRetentionSavedNoticeEn
@@ -582,6 +592,58 @@ formatStorageBytesBreakdownEn activeB trashedB prefsB =
         <> formatStorageBytes trashedB
         <> " / Preferences "
         <> formatStorageBytes prefsB
+
+formatDocStorageSummaryJa :: Int -> Int -> Int64 -> Text
+formatDocStorageSummaryJa shownCnt totalCnt totalB
+    | shownCnt < totalCnt =
+        "上位 "
+            <> Txt.pack (show shownCnt)
+            <> " / "
+            <> Txt.pack (show totalCnt)
+            <> " 件を表示中（合計 "
+            <> formatStorageBytes totalB
+            <> "）"
+    | otherwise =
+        "全 "
+            <> Txt.pack (show totalCnt)
+            <> " 件（合計 "
+            <> formatStorageBytes totalB
+            <> "）"
+
+formatDocStorageSummaryEn :: Int -> Int -> Int64 -> Text
+formatDocStorageSummaryEn shownCnt totalCnt totalB
+    | shownCnt < totalCnt =
+        "Showing top "
+            <> Txt.pack (show shownCnt)
+            <> " of "
+            <> formatCountEn totalCnt "document" "documents"
+            <> " (Total "
+            <> formatStorageBytes totalB
+            <> ")"
+    | otherwise =
+        formatCountEn totalCnt "document" "documents"
+            <> " (Total "
+            <> formatStorageBytes totalB
+            <> ")"
+
+formatDocStorageItemBreakdownJa :: Int64 -> Int64 -> Int -> Text
+formatDocStorageItemBreakdownJa currentB historyB revCnt =
+    "現在: "
+        <> formatStorageBytes currentB
+        <> " / 過去リビジョン等: "
+        <> formatStorageBytes historyB
+        <> "・"
+        <> Txt.pack (show revCnt)
+        <> " リビジョン"
+
+formatDocStorageItemBreakdownEn :: Int64 -> Int64 -> Int -> Text
+formatDocStorageItemBreakdownEn currentB historyB revCnt =
+    "Current: "
+        <> formatStorageBytes currentB
+        <> " / History etc.: "
+        <> formatStorageBytes historyB
+        <> " · "
+        <> formatCountEn revCnt "revision" "revisions"
 
 formatLocalCacheSummaryJa :: Int -> Int64 -> Int -> Int -> Int -> Text
 formatLocalCacheSummaryJa cachedCnt cachedB draftCnt pendingCnt conflictCnt =
@@ -1066,6 +1128,14 @@ formatStorageBytesBreakdown msgs = (localeFormatterFor msgs).fmtStorageBytesBrea
 -- | 1 文書あたりの最大リビジョン履歴件数上限を整形する。
 formatStorageRevisionLimit :: UiMessages -> Int -> Text
 formatStorageRevisionLimit msgs = (localeFormatterFor msgs).fmtStorageRevisionLimit
+
+-- | 文書別ストレージ使用量ランキングの表示件数・総件数・合計容量の要約を整形する (M92)。
+formatDocStorageSummary :: UiMessages -> Int -> Int -> Int64 -> Text
+formatDocStorageSummary msgs = (localeFormatterFor msgs).fmtDocStorageSummary
+
+-- | 文書別ストレージ使用量の 1 文書あたり現在本文・過去リビジョン等・リビジョン数内訳を整形する (M92)。
+formatDocStorageItemBreakdown :: UiMessages -> Int64 -> Int64 -> Int -> Text
+formatDocStorageItemBreakdown msgs = (localeFormatterFor msgs).fmtDocStorageItemBreakdown
 
 -- | IndexedDB ローカルキャッシュ件数・容量と保護対象件数の要約を整形する。
 formatLocalCacheSummary :: UiMessages -> Int -> Int64 -> Int -> Int -> Int -> Text

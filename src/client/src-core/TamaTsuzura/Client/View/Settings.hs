@@ -23,6 +23,7 @@ import           Miso
 import qualified Miso.Html.Element                  as H
 import qualified Miso.Html.Event                    as HE
 import qualified Miso.Html.Property                 as HP
+import qualified Miso.Property                      as MP
 import           Miso.String                        (fromMisoString, ms)
 import           TamaTsuzura.Client.Action
     ( AccountSettingsAction(..)
@@ -92,6 +93,8 @@ import           TamaTsuzura.Client.I18n
     , VersionUiMessages(..)
     , WritingStatsUiMessages(..)
     , formatBrowserStorageEstimate
+    , formatDocStorageItemBreakdown
+    , formatDocStorageSummary
     , formatExtensionCategory
     , formatLocalCacheSummary
     , formatStorageBytes
@@ -137,13 +140,15 @@ import           TamaTsuzura.Client.View.Common
     )
 import           TamaTsuzura.Client.View.Modals.Tools
                                                     (viewShortcutsTabContent)
-import           TamaTsuzura.Common.Api             (SystemVersionInfo(..))
+import           TamaTsuzura.Common.Api             (DocumentStatusFilter(..), SystemVersionInfo(..))
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , StorageUsageResponse(..)
     , UserProfile(..)
     )
-import           TamaTsuzura.Common.Document        (DocumentFormat(..), isTrashed)
+import           TamaTsuzura.Common.Document        (DocumentFormat(..), isTrashed, revisionNumberValue)
 import           TamaTsuzura.Common.Preferences     (maxExtensionParamValueLength)
 import           TamaTsuzura.Common.Quantity
     ( nonNegativeInt64Value
@@ -1466,6 +1471,10 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                                 ]
                            ]
 
+        docStorageCard :: View () () ClientState ClientAction
+        docStorageCard =
+            viewAccountDocumentStorageCard msgs acc busy isOffline
+
         localCacheCard :: View () () ClientState ClientAction
         localCacheCard =
             H.div_ [ HP.class_ "tt-local-cache-card" ]
@@ -1533,7 +1542,200 @@ viewAccountStorageSection msgs _state acc busy isOffline =
                 Just err ->
                     [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
             <> usageBlock
-            <> [ localCacheCard ]
+            <> [ docStorageCard
+               , localCacheCard
+               ]
+
+-- | オンデマンド展開の文書別ストレージ使用量内訳カード (過去リビジョン含む、M92) を描画する。
+viewAccountDocumentStorageCard ::
+       UiMessages
+    -> AccountSettingsState
+    -> Bool
+    -> Bool
+    -> View () () ClientState ClientAction
+viewAccountDocumentStorageCard msgs acc busy isOffline =
+    let sUi :: AccountStorageUiMessages
+        sUi = msgs.accountStorageUi
+
+        isOpen :: Bool
+        isOpen = acc.docStorageUsageOpen
+
+        isLoadingFirst :: Bool
+        isLoadingFirst = isAsyncLoading acc.docStorageUsage
+
+        filterBtn :: DocumentStatusFilter -> Text -> View () () ClientState ClientAction
+        filterBtn targetSt labelTxt =
+            let isActive :: Bool
+                isActive = acc.docStorageUsageStatus == targetSt
+
+                cls :: Text
+                cls = if isActive
+                    then "tt-btn tt-btn-primary tt-btn-compact tt-doc-storage-filter-btn tt-doc-storage-filter-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-doc-storage-filter-btn"
+            in  H.button_
+                    ( [ HP.type_ "button"
+                      , HP.class_ (ms cls)
+                      , HP.aria_ "pressed" (if isActive then "true" else "false")
+                      , HE.onClick (AccountSettingsAct (SelectDocumentStorageUsageStatus targetSt))
+                      ] <> disabledAttr (busy || isOffline || isLoadingFirst || acc.docStorageUsageLoadingMore)
+                    )
+                    [ text (ms labelTxt) ]
+
+        renderItem :: Int64 -> DocumentStorageUsageItem -> View () () ClientState ClientAction
+        renderItem totalMatchedBytes item =
+            let rawTitle :: Text
+                rawTitle = toText item.title
+
+                titleLabel :: Text
+                titleLabel = if Txt.null rawTitle then msgs.untitledDocument else rawTitle
+
+                totalItemBytes :: Int64
+                totalItemBytes = nonNegativeInt64Value item.storageBytes
+
+                currentItemBytes :: Int64
+                currentItemBytes = nonNegativeInt64Value item.currentBytes
+
+                historyItemBytes :: Int64
+                historyItemBytes = nonNegativeInt64Value item.historyBytes
+
+                revCount :: Int
+                revCount = revisionNumberValue item.revision
+
+                sharePct :: Int
+                sharePct =
+                    if totalMatchedBytes > 0
+                        then computeQuotaPercent (toInteger totalItemBytes) (toInteger totalMatchedBytes)
+                        else 0
+
+                sizeLabel :: Text
+                sizeLabel =
+                    formatStorageBytes totalItemBytes
+                        <> " ("
+                        <> Txt.pack (show sharePct)
+                        <> "%)"
+
+                badges :: [View () () ClientState ClientAction]
+                badges =
+                    [ H.span_ [ HP.class_ "tt-doc-storage-badge tt-doc-storage-badge-trash" ]
+                        [ text (ms sUi.docStorageTrashedBadge) ]
+                    | isJust item.deletedAt
+                    ]
+                        <> [ H.span_ [ HP.class_ "tt-doc-storage-folder" ]
+                                [ text (ms (toText folderVal)) ]
+                           | Just folderVal <- [item.folder]
+                           ]
+            in  H.li_
+                    [ HP.class_ "tt-doc-storage-item"
+                    , MP.key_ ("doc-usage:" <> Txt.unpack (toText item.id))
+                    ]
+                    [ H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-doc-storage-item-btn"
+                          , HE.onClick (AccountSettingsAct (OpenDocumentFromStorageUsage item.id))
+                          ] <> disabledAttr busy
+                        )
+                        [ H.span_ [ HP.class_ "tt-doc-storage-item-head" ]
+                            [ H.span_ [ HP.class_ "tt-doc-storage-item-title" ]
+                                ( [ H.span_ [ HP.class_ "tt-doc-storage-title-text" ] [ text (ms titleLabel) ] ]
+                                    <> badges
+                                )
+                            , H.span_ [ HP.class_ "tt-doc-storage-item-size" ] [ text (ms sizeLabel) ]
+                            ]
+                        , H.progress_
+                            [ HP.class_ "tt-storage-progress tt-doc-storage-bar"
+                            , HP.value_ (ms (Txt.pack (show sharePct)))
+                            , HP.max_ "100"
+                            , HP.aria_ "hidden" "true"
+                            ]
+                            []
+                        , H.span_ [ HP.class_ "tt-doc-storage-item-sub" ]
+                            [ text (ms (formatDocStorageItemBreakdown msgs currentItemBytes historyItemBytes revCount)) ]
+                        ]
+                    ]
+
+        bodyNodes :: [View () () ClientState ClientAction]
+        bodyNodes
+            | not isOpen = []
+            | isOffline && isNothing (asyncReadyMaybe acc.docStorageUsage) =
+                [ H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-offline" ] [ text (ms sUi.docStorageOfflineHint) ] ]
+            | otherwise =
+                let filterBar :: View () () ClientState ClientAction
+                    filterBar =
+                        H.div_
+                            [ HP.class_ "tt-doc-storage-filters"
+                            , HP.role_ "group"
+                            , HP.aria_ "label" (ms sUi.docStorageFilterAria)
+                            ]
+                            [ filterBtn StatusAll     sUi.docStorageFilterAll
+                            , filterBtn StatusActive  sUi.docStorageFilterActive
+                            , filterBtn StatusTrashed sUi.docStorageFilterTrashed
+                            ]
+
+                    errorNodes :: [View () () ClientState ClientAction]
+                    errorNodes = case asyncErrorMaybe acc.docStorageUsage of
+                        Nothing  -> []
+                        Just err -> [ H.div_ [ HP.class_ "tt-prefs-sync-error", HP.role_ "alert" ] [ text (ms err) ] ]
+
+                    offlineNote :: [View () () ClientState ClientAction]
+                    offlineNote =
+                        [ H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-offline" ] [ text (ms sUi.docStorageOfflineHint) ]
+                        | isOffline
+                        ]
+
+                    listNodes :: [View () () ClientState ClientAction]
+                    listNodes = case asyncReadyMaybe acc.docStorageUsage of
+                        Nothing
+                            | isLoadingFirst ->
+                                [ H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-loading" ] [ text (ms sUi.docStorageLoading) ] ]
+                            | otherwise -> []
+                        Just usageList ->
+                            let shownCnt :: Int
+                                shownCnt = length usageList.documents
+
+                                totalCnt :: Int
+                                totalCnt = nonNegativeIntValue usageList.total
+
+                                totalB :: Int64
+                                totalB = nonNegativeInt64Value usageList.totalStorageBytes
+
+                                hasMore :: Bool
+                                hasMore = acc.docStorageUsageHasMore
+                            in  if null usageList.documents
+                                    then [ H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-empty" ] [ text (ms sUi.docStorageEmpty) ] ]
+                                    else
+                                        [ H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-summary" ]
+                                            [ text (ms (formatDocStorageSummary msgs shownCnt totalCnt totalB)) ]
+                                        , H.ul_ [ HP.class_ "tt-doc-storage-list" ]
+                                            (map (renderItem totalB) usageList.documents)
+                                        ]
+                                            <> [ H.div_ [ HP.class_ "tt-doc-storage-more-wrap" ]
+                                                    [ H.button_
+                                                        ( [ HP.type_ "button"
+                                                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-doc-storage-more-btn"
+                                                          , HE.onClick (AccountSettingsAct LoadMoreDocumentStorageUsage)
+                                                          ] <> disabledAttr (busy || isOffline || isLoadingFirst || acc.docStorageUsageLoadingMore)
+                                                        )
+                                                        [ text (ms (if acc.docStorageUsageLoadingMore then sUi.docStorageLoadingMore else sUi.docStorageLoadMore)) ]
+                                                    ]
+                                               | hasMore
+                                               ]
+                in  [ filterBar ] <> offlineNote <> errorNodes <> listNodes
+    in  H.div_ [ HP.class_ "tt-doc-storage-card" ]
+            ( [ H.div_ [ HP.class_ "tt-doc-storage-head" ]
+                    [ H.h4_ [ HP.class_ "tt-doc-storage-title" ] [ text (ms sUi.docStorageTitle) ]
+                    , H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-doc-storage-toggle-btn"
+                          , HP.aria_ "expanded" (if isOpen then "true" else "false")
+                          , HE.onClick (AccountSettingsAct ToggleDocumentStorageUsage)
+                          ] <> disabledAttr busy
+                        )
+                        [ text (ms (if isOpen then sUi.docStorageHideAction else sUi.docStorageShowAction)) ]
+                    ]
+              , H.p_ [ HP.class_ "tt-auth-hint tt-doc-storage-hint" ] [ text (ms sUi.docStorageHint) ]
+              ]
+                <> bodyNodes
+            )
 
 viewAccountTrashRetentionSection ::
        UiMessages

@@ -390,6 +390,7 @@ import           TamaTsuzura.Client.Ids
     ( BacklinksTag
     , BackupRestoreTag
     , DocRefreshTag
+    , DocStorageUsageTag
     , DocsListTag
     , ImportSessionTag
     , JsHandle
@@ -594,6 +595,7 @@ import           TamaTsuzura.Common.Api
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
     , AuthSessionResponse(..)
+    , DocumentStorageUsageListResponse(..)
     , SessionId
     , StorageUsageResponse(..)
     , UserId
@@ -922,13 +924,27 @@ data AccountSettingsState = AccountSettingsState
       -- ^ @POST /api/auth/sessions/revoke-all@ 送信中か
     , confirmRevokeAll        :: !Bool
       -- ^ 全端末ログアウトの二段階確認表示中か
-    , storageUsage            :: !(AsyncData Text StorageUsageResponse)
-      -- ^ @GET /api/auth/storage-usage@ の非同期取得状態 (M71 Phase 1 / M79 RF-CLH-04)
-    , localCacheUsage         :: !(AsyncData Text LocalCacheUsage)
+    , storageUsage               :: !(AsyncData Text StorageUsageResponse)
+      -- ^ @GET /api/me/storage-usage@ の非同期取得状態 (M71 Phase 1 / M79 RF-CLH-04)
+    , docStorageUsageOpen        :: !Bool
+      -- ^ 文書別ストレージ使用量内訳 (過去リビジョン含む) を展開表示中か (初期 False・オンデマンド取得のみ)
+    , docStorageUsageStatus      :: !DocumentStatusFilter
+      -- ^ 文書別ストレージ使用量内訳のステータスフィルタ (既定: 'StatusAll')
+    , docStorageUsageFetchSeq    :: !(ReqSeq DocStorageUsageTag)
+      -- ^ 文書別ストレージ使用量取得要求の単調増加世代番号 (古い非同期応答の上書きを破棄)
+    , docStorageUsage            :: !(AsyncData Text DocumentStorageUsageListResponse)
+      -- ^ @GET /api/me/storage-usage/documents@ の非同期取得状態 (M92)
+    , docStorageUsageNextOffset  :: !Int
+      -- ^ 文書別ストレージ使用量の次回ページ取得オフセット (サーバ消費件数ベースで重複排除時の無限ループを防止)
+    , docStorageUsageHasMore     :: !Bool
+      -- ^ 文書別ストレージ使用量に次ページが存在するか (短ページ・空ページ・新規件数 0 で確実に終了)
+    , docStorageUsageLoadingMore :: !Bool
+      -- ^ 文書別ストレージ使用量の次ページ追加取得中か
+    , localCacheUsage            :: !(AsyncData Text LocalCacheUsage)
       -- ^ IndexedDB ローカルキャッシュ使用量集計の非同期取得状態 (M79 RF-CLH-04)
-    , confirmClearLocalCache  :: !Bool
+    , confirmClearLocalCache     :: !Bool
       -- ^ ローカルキャッシュ手動クリアの二段階確認表示中か
-    , isClearingLocalCache    :: !Bool
+    , isClearingLocalCache       :: !Bool
       -- ^ IndexedDB ローカルキャッシュクリア実行中か
     , trashRetentionDraft        :: !(Maybe Int)
       -- ^ ゴミ箱自動期限削除設定フォームで選択中の保持日数 ('Nothing' は無効)
@@ -977,10 +993,17 @@ emptyAccountSettingsState = AccountSettingsState
     , isChangingPassword      = False
     , isRevokingSessions      = False
     , confirmRevokeAll        = False
-    , storageUsage            = AsyncIdle
-    , localCacheUsage         = AsyncIdle
-    , confirmClearLocalCache  = False
-    , isClearingLocalCache    = False
+    , storageUsage               = AsyncIdle
+    , docStorageUsageOpen        = False
+    , docStorageUsageStatus      = StatusAll
+    , docStorageUsageFetchSeq    = initialReqSeq
+    , docStorageUsage            = AsyncIdle
+    , docStorageUsageNextOffset  = 0
+    , docStorageUsageHasMore     = False
+    , docStorageUsageLoadingMore = False
+    , localCacheUsage            = AsyncIdle
+    , confirmClearLocalCache     = False
+    , isClearingLocalCache       = False
     , trashRetentionDraft        = Nothing
     , isSavingTrashRetention     = False
     , sessionsFetchSeq           = initialReqSeq

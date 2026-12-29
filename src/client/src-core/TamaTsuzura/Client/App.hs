@@ -383,6 +383,7 @@ module TamaTsuzura.Client.App
     , NoticeTag
     , VersionFetchTag
     , SessionsFetchTag
+    , DocStorageUsageTag
     , ShareFetchTag
     , PublicShareFetchTag
     , DocsListTag
@@ -712,6 +713,7 @@ import           TamaTsuzura.Client.Ids
     , NoticeTag
     , VersionFetchTag
     , SessionsFetchTag
+    , DocStorageUsageTag
     , ShareFetchTag
     , PublicShareFetchTag
     , DocsListTag

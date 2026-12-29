@@ -1102,7 +1102,8 @@ closeSettingsModalStateIfIdle s
                         { ui      = ws.ui { activeModal = Nothing }
                         , account = ws.account
                             { accountSettings = emptyAccountSettingsState
-                            { sessionsFetchSeq = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                            { sessionsFetchSeq        = nextReqSeq ws.account.accountSettings.sessionsFetchSeq
+                            , docStorageUsageFetchSeq = nextReqSeq ws.account.accountSettings.docStorageUsageFetchSeq
                             }
                             }
                         }

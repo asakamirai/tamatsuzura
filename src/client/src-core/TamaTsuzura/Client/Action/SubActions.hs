@@ -53,6 +53,7 @@ import           TamaTsuzura.Client.Ids
     , RevisionListTag
     , SessionSeq
     , SessionsFetchTag
+    , DocStorageUsageTag
     , ShareFetchTag
     , TemplatesFetchTag
     , VersionFetchTag
@@ -91,11 +92,13 @@ import           TamaTsuzura.Common.Api
     ( BatchFetchDocumentsResponse(..)
     , CreateDocumentRequest(..)
     , DocumentListResponse(..)
+    , DocumentStatusFilter(..)
     , SystemVersionInfo(..)
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionListResponse(..)
     , AuthSessionResponse(..)
+    , DocumentStorageUsageListResponse(..)
     , RevokeSessionsResponse(..)
     , SessionId
     , StorageUsageResponse(..)
@@ -451,6 +454,16 @@ data AccountSettingsAction
       -- ^ アカウント設定モーダルのストレージ使用量・ローカルキャッシュ使用量を再取得する (M71 Phase 1)
     | StorageUsageLoaded !SessionSeq !UTCTime !(Either ApiClientError StorageUsageResponse)
       -- ^ @GET /api/me/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
+    | ToggleDocumentStorageUsage
+      -- ^ 文書別ストレージ使用量内訳 (過去リビジョン含む) のオンデマンド展開／折りたたみを切り替える (M92)
+    | SelectDocumentStorageUsageStatus !DocumentStatusFilter
+      -- ^ 文書別ストレージ使用量内訳の対象ステータスフィルタ (@all@ / @active@ / @trashed@) を切り替える
+    | LoadMoreDocumentStorageUsage
+      -- ^ 文書別ストレージ使用量内訳の次ページを追加取得する
+    | DocumentStorageUsageLoaded !SessionSeq !(ReqSeq DocStorageUsageTag) !Bool !(Either ApiClientError DocumentStorageUsageListResponse)
+      -- ^ @GET /api/me/storage-usage/documents@ の応答受信 (認証世代, 取得世代, 追加ページか, 結果)
+    | OpenDocumentFromStorageUsage !DocumentId
+      -- ^ 文書別ストレージ使用量一覧から設定モーダルを閉じて対象文書を開く
     | LocalCacheUsageLoaded !SessionSeq !(Either Text LocalCacheUsage)
       -- ^ IndexedDB ローカルキャッシュ使用量集計の応答受信 (認証世代, 結果)
     | RequestClearLocalCache

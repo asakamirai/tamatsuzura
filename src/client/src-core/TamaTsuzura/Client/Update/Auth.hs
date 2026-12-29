@@ -46,6 +46,11 @@ module TamaTsuzura.Client.Update.Auth
     , handleAllSessionsRevoked
     , handleRefreshStorageUsage
     , handleStorageUsageLoaded
+    , handleToggleDocumentStorageUsage
+    , handleSelectDocumentStorageUsageStatus
+    , handleLoadMoreDocumentStorageUsage
+    , handleDocumentStorageUsageLoaded
+    , handleOpenDocumentFromStorageUsage
     , handleLocalCacheUsageLoaded
     , handleRequestClearLocalCache
     , handleCancelClearLocalCache
@@ -85,6 +90,7 @@ module TamaTsuzura.Client.Update.Auth
 
 import           Control.Monad                   (unless, when)
 import           Control.Monad.State.Class       (get)
+import           Data.Either                     (fromRight)
 import           Data.Foldable                   (for_)
 import qualified Data.Map.Strict                 as Map
 import           Data.Maybe                      (isJust, isNothing)
@@ -99,6 +105,7 @@ import           TamaTsuzura.Client.Api
     , clearApiClientEtagCache
     , deleteAccount
     , fetchActiveSessions
+    , fetchDocumentStorageUsage
     , fetchStorageUsage
     , isAuthMismatchError
     , isUnauthorizedError
@@ -128,6 +135,7 @@ import           TamaTsuzura.Client.I18n
     )
 import           TamaTsuzura.Client.Ids
     ( DocRefreshTag
+    , DocStorageUsageTag
     , ReqSeq
     , SessionSeq
     , SessionsFetchTag
@@ -173,6 +181,13 @@ import           TamaTsuzura.Common.Api
     ( ApiError(..)
     , DocumentStatusFilter(..)
     , HealthStatus(..)
+    , ListLimit
+    , ListOffset
+    , defaultListLimitValue
+    , defaultListOffsetValue
+    , listLimitValue
+    , mkListLimit
+    , mkListOffset
     )
 import           TamaTsuzura.Common.Auth
     ( ActiveSessionInfo(..)
@@ -180,6 +195,8 @@ import           TamaTsuzura.Common.Auth
     , AuthSessionResponse(..)
     , ChangePasswordRequest(..)
     , DeleteAccountRequest(..)
+    , DocumentStorageUsageItem(..)
+    , DocumentStorageUsageListResponse(..)
     , RevokeSessionsResponse(..)
     , SessionId
     , StorageUsageResponse(..)
@@ -207,6 +224,7 @@ import           TamaTsuzura.Client.Action
     ( ClientAction(..)
     , AccountSettingsAction(..)
     , AuthAction(..)
+    , DocumentsAction(..)
     , LifecycleAction(..)
     , OfflineSyncAction(..)
     )
@@ -2043,7 +2061,7 @@ handleRefreshStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
 handleRefreshStorageUsage env = do
     st <- get
     case workspaceWithMode st of
-        Just (mode, _) | isSettingsTabOpen SettingsTabAccount st -> do
+        Just (mode, ws) | isSettingsTabOpen SettingsTabAccount st -> do
             let seqNo :: SessionSeq
                 seqNo = st.device.authSessionSeq
 
@@ -2052,14 +2070,38 @@ handleRefreshStorageUsage env = do
 
                 canFetchOnline :: Bool
                 canFetchOnline = isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline
+
+                acc :: AccountSettingsState
+                acc = ws.account.accountSettings
+
+                refreshDocsBreakdown :: Bool
+                refreshDocsBreakdown = canFetchOnline && acc.docStorageUsageOpen
+
+                nextDocSeq :: ReqSeq DocStorageUsageTag
+                nextDocSeq =
+                    if refreshDocsBreakdown
+                        then nextReqSeq acc.docStorageUsageFetchSeq
+                        else acc.docStorageUsageFetchSeq
             modifyWorkspaceM $ \ w -> w
                 { account = w.account
                     { accountSettings = w.account.accountSettings
-                    { storageUsage    =
+                    { storageUsage               =
                         if canFetchOnline
                             then startAsyncLoad w.account.accountSettings.storageUsage
                             else clearAsyncError w.account.accountSettings.storageUsage
-                    , localCacheUsage = startAsyncLoad w.account.accountSettings.localCacheUsage
+                    , docStorageUsageFetchSeq    = nextDocSeq
+                    , docStorageUsage            =
+                        if refreshDocsBreakdown
+                            then startAsyncLoad w.account.accountSettings.docStorageUsage
+                            else w.account.accountSettings.docStorageUsage
+                    , docStorageUsageNextOffset  =
+                        if refreshDocsBreakdown
+                            then 0
+                            else w.account.accountSettings.docStorageUsageNextOffset
+                    , docStorageUsageHasMore     =
+                        not refreshDocsBreakdown && w.account.accountSettings.docStorageUsageHasMore
+                    , docStorageUsageLoadingMore = False
+                    , localCacheUsage            = startAsyncLoad w.account.accountSettings.localCacheUsage
                     }
                     }
                 }
@@ -2067,8 +2109,247 @@ handleRefreshStorageUsage env = do
                 withAuthedApi env $ \ api -> do
                     now <- env.getCurrentUtcTime
                     AccountSettingsAct . StorageUsageLoaded seqNo now <$> fetchStorageUsage api
+            when refreshDocsBreakdown $
+                withAuthedApi env $ \ api ->
+                    AccountSettingsAct . DocumentStorageUsageLoaded seqNo nextDocSeq False
+                        <$> fetchDocumentStorageUsage api acc.docStorageUsageStatus docStorageUsagePageLimit defaultListOffsetValue
             io (AccountSettingsAct . LocalCacheUsageLoaded seqNo <$> env.offlineStore.readLocalCacheUsage uid)
         _ -> pure ()
+
+-- | 文書別ストレージ使用量ランキングの 1 ページあたり取得件数 (20 件)。
+docStorageUsagePageLimit :: ListLimit
+docStorageUsagePageLimit =
+    fromRight defaultListLimitValue (mkListLimit 20)
+
+-- | 'ToggleDocumentStorageUsage' アクションを処理する: オンデマンド文書別ストレージ使用量内訳の展開／折りたたみ切替 (M92)
+handleToggleDocumentStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
+handleToggleDocumentStorageUsage env = do
+    st <- get
+    case workspaceWithMode st of
+        Just (mode, ws) | isSettingsTabOpen SettingsTabAccount st -> do
+            let acc :: AccountSettingsState
+                acc = ws.account.accountSettings
+            if acc.docStorageUsageOpen
+                then
+                    modifyWorkspaceM $ \ w -> w
+                        { account = w.account
+                            { accountSettings = w.account.accountSettings
+                            { docStorageUsageOpen        = False
+                            , docStorageUsageFetchSeq    = nextReqSeq w.account.accountSettings.docStorageUsageFetchSeq
+                            , docStorageUsage            = settleLoadingOnCancel w.account.accountSettings.docStorageUsage
+                            , docStorageUsageLoadingMore = False
+                            }
+                            }
+                        }
+                else do
+                    let seqNo :: SessionSeq
+                        seqNo = st.device.authSessionSeq
+
+                        canFetchOnline :: Bool
+                        canFetchOnline = isJust (authModeSession mode) && st.device.networkStatus == NetworkOnline
+
+                        nextDocSeq :: ReqSeq DocStorageUsageTag
+                        nextDocSeq = nextReqSeq acc.docStorageUsageFetchSeq
+
+                        statusFilter :: DocumentStatusFilter
+                        statusFilter = acc.docStorageUsageStatus
+                    modifyWorkspaceM $ \ w -> w
+                        { account = w.account
+                            { accountSettings = w.account.accountSettings
+                            { docStorageUsageOpen        = True
+                            , docStorageUsageFetchSeq    = nextDocSeq
+                            , docStorageUsage            =
+                                if canFetchOnline
+                                    then startAsyncLoad w.account.accountSettings.docStorageUsage
+                                    else clearAsyncError (settleLoadingOnCancel w.account.accountSettings.docStorageUsage)
+                            , docStorageUsageNextOffset  = if canFetchOnline then 0 else w.account.accountSettings.docStorageUsageNextOffset
+                            , docStorageUsageHasMore     = not canFetchOnline && w.account.accountSettings.docStorageUsageHasMore
+                            , docStorageUsageLoadingMore = False
+                            }
+                            }
+                        }
+                    when canFetchOnline $
+                        withAuthedApi env $ \ api ->
+                            AccountSettingsAct . DocumentStorageUsageLoaded seqNo nextDocSeq False
+                                <$> fetchDocumentStorageUsage api statusFilter docStorageUsagePageLimit defaultListOffsetValue
+        _ -> pure ()
+  where
+    settleLoadingOnCancel :: AsyncData e a -> AsyncData e a
+    settleLoadingOnCancel (AsyncLoading (Just prev)) = AsyncReady prev
+    settleLoadingOnCancel (AsyncLoading Nothing)     = AsyncIdle
+    settleLoadingOnCancel other                      = other
+
+-- | 'SelectDocumentStorageUsageStatus' アクションを処理する: 文書別ストレージ使用量内訳の対象ステータス切替 (M92)
+handleSelectDocumentStorageUsageStatus :: ClientEnv -> DocumentStatusFilter -> Effect () () ClientState ClientAction
+handleSelectDocumentStorageUsageStatus env nextStatus = do
+    st <- get
+    case workspaceWithMode st of
+        Just (mode, ws) | isSettingsTabOpen SettingsTabAccount st -> do
+            let acc :: AccountSettingsState
+                acc = ws.account.accountSettings
+
+                seqNo :: SessionSeq
+                seqNo = st.device.authSessionSeq
+
+                canFetchOnline :: Bool
+                canFetchOnline =
+                    acc.docStorageUsageOpen
+                        && isJust (authModeSession mode)
+                        && st.device.networkStatus == NetworkOnline
+
+                nextDocSeq :: ReqSeq DocStorageUsageTag
+                nextDocSeq = nextReqSeq acc.docStorageUsageFetchSeq
+            modifyWorkspaceM $ \ w -> w
+                { account = w.account
+                    { accountSettings = w.account.accountSettings
+                    { docStorageUsageStatus      = nextStatus
+                    , docStorageUsageFetchSeq    = nextDocSeq
+                    , docStorageUsage            = if canFetchOnline then AsyncLoading Nothing else AsyncIdle
+                    , docStorageUsageNextOffset  = 0
+                    , docStorageUsageHasMore     = False
+                    , docStorageUsageLoadingMore = False
+                    }
+                    }
+                }
+            when canFetchOnline $
+                withAuthedApi env $ \ api ->
+                    AccountSettingsAct . DocumentStorageUsageLoaded seqNo nextDocSeq False
+                        <$> fetchDocumentStorageUsage api nextStatus docStorageUsagePageLimit defaultListOffsetValue
+        _ -> pure ()
+
+-- | 'LoadMoreDocumentStorageUsage' アクションを処理する: 文書別ストレージ使用量内訳の次ページ追加取得 (M92)
+handleLoadMoreDocumentStorageUsage :: ClientEnv -> Effect () () ClientState ClientAction
+handleLoadMoreDocumentStorageUsage env = do
+    st <- get
+    case workspaceWithMode st of
+        Just (mode, ws) | isSettingsTabOpen SettingsTabAccount st -> do
+            let acc :: AccountSettingsState
+                acc = ws.account.accountSettings
+
+                canFetchOnline :: Bool
+                canFetchOnline =
+                    acc.docStorageUsageOpen
+                        && acc.docStorageUsageHasMore
+                        && not acc.docStorageUsageLoadingMore
+                        && not (isAsyncLoading acc.docStorageUsage)
+                        && isJust (authModeSession mode)
+                        && st.device.networkStatus == NetworkOnline
+            case asyncReadyMaybe acc.docStorageUsage of
+                Just currentRes
+                    | canFetchOnline && acc.docStorageUsageNextOffset < nonNegativeIntValue currentRes.total -> do
+                        let seqNo :: SessionSeq
+                            seqNo = st.device.authSessionSeq
+
+                            nextDocSeq :: ReqSeq DocStorageUsageTag
+                            nextDocSeq = nextReqSeq acc.docStorageUsageFetchSeq
+
+                            nextOffset :: ListOffset
+                            nextOffset = fromRight defaultListOffsetValue (mkListOffset acc.docStorageUsageNextOffset)
+                        modifyWorkspaceM $ \ w -> w
+                            { account = w.account
+                                { accountSettings = w.account.accountSettings
+                                { docStorageUsageFetchSeq    = nextDocSeq
+                                , docStorageUsageLoadingMore = True
+                                }
+                                }
+                            }
+                        withAuthedApi env $ \ api ->
+                            AccountSettingsAct . DocumentStorageUsageLoaded seqNo nextDocSeq True
+                                <$> fetchDocumentStorageUsage api acc.docStorageUsageStatus docStorageUsagePageLimit nextOffset
+                _ -> pure ()
+        _ -> pure ()
+
+-- | 'DocumentStorageUsageLoaded' アクションを処理する: @GET /api/me/storage-usage/documents@ の応答受信 (M92)
+handleDocumentStorageUsageLoaded ::
+       ClientEnv
+    -> SessionSeq
+    -> ReqSeq DocStorageUsageTag
+    -> Bool
+    -> Either ApiClientError DocumentStorageUsageListResponse
+    -> Effect () () ClientState ClientAction
+handleDocumentStorageUsageLoaded env seqNo fetchSeq isAppend eRes =
+    guardAuthResponse env seqNo eRes $
+        modify $ \ s ->
+            case workspaceMaybe s of
+                Just ws
+                    | isSettingsTabOpen SettingsTabAccount s
+                        && ws.account.accountSettings.docStorageUsageOpen
+                        && ws.account.accountSettings.docStorageUsageFetchSeq == fetchSeq ->
+                        let acc :: AccountSettingsState
+                            acc = ws.account.accountSettings
+
+                            pageLim :: Int
+                            pageLim = listLimitValue docStorageUsagePageLimit
+
+                            (nextAsync, nextOffsetVal, nextHasMoreVal) = case eRes of
+                                Left err ->
+                                    ( failAsyncLoad (formatApiClientError env.messages err) acc.docStorageUsage
+                                    , acc.docStorageUsageNextOffset
+                                    , acc.docStorageUsageHasMore
+                                    )
+                                Right incoming ->
+                                    let fetchedCnt :: Int
+                                        fetchedCnt = length incoming.documents
+
+                                        totalCnt :: Int
+                                        totalCnt = nonNegativeIntValue incoming.total
+                                    in  case (isAppend, asyncReadyMaybe acc.docStorageUsage) of
+                                            (True, Just prev) ->
+                                                let (merged, addedCnt) = mergeDocStorageUsagePages prev incoming
+                                                    consumedOffset :: Int
+                                                    consumedOffset = acc.docStorageUsageNextOffset + fetchedCnt
+                                                    morePages :: Bool
+                                                    morePages =
+                                                        fetchedCnt >= pageLim
+                                                            && addedCnt > 0
+                                                            && consumedOffset < totalCnt
+                                                in  (AsyncReady merged, consumedOffset, morePages)
+                                            _ ->
+                                                let morePages :: Bool
+                                                    morePages =
+                                                        fetchedCnt >= pageLim
+                                                            && fetchedCnt < totalCnt
+                                                in  (AsyncReady incoming, fetchedCnt, morePages)
+                        in  modifyWorkspace
+                                (\ w -> w
+                                    { account = w.account
+                                        { accountSettings = w.account.accountSettings
+                                        { docStorageUsage            = nextAsync
+                                        , docStorageUsageNextOffset  = nextOffsetVal
+                                        , docStorageUsageHasMore     = nextHasMoreVal
+                                        , docStorageUsageLoadingMore = False
+                                        }
+                                        }
+                                    }
+                                )
+                                s
+                _ -> s
+  where
+    mergeDocStorageUsagePages ::
+           DocumentStorageUsageListResponse
+        -> DocumentStorageUsageListResponse
+        -> (DocumentStorageUsageListResponse, Int)
+    mergeDocStorageUsagePages prev incoming =
+        let seenIds :: Set DocumentId
+            seenIds = Set.fromList (map (.id) prev.documents)
+
+            freshItems :: [DocumentStorageUsageItem]
+            freshItems = filter (\ item -> not (Set.member item.id seenIds)) incoming.documents
+        in  ( DocumentStorageUsageListResponse
+                { documents         = prev.documents <> freshItems
+                , total             = incoming.total
+                , totalStorageBytes = incoming.totalStorageBytes
+                }
+            , length freshItems
+            )
+
+-- | 'OpenDocumentFromStorageUsage' アクションを処理する: 設定モーダルを閉じて対象文書を開く (M92)
+handleOpenDocumentFromStorageUsage :: DocumentId -> Effect () () ClientState ClientAction
+handleOpenDocumentFromStorageUsage docId = do
+    st <- get
+    when (isSettingsTabOpen SettingsTabAccount st && not (isSettingsModalBusy st)) $ do
+        modify closeSettingsModalStateIfIdle
+        io (pure (DocumentsAct (RequestOpenDocument docId)))
 
 -- | 'StorageUsageLoaded' アクションを処理する: @GET /api/me/storage-usage@ の応答受信 (認証世代, 取得時刻 UTC, 結果)
 handleStorageUsageLoaded ::
@@ -3042,6 +3323,16 @@ handleAccountSettingsAction env action = case action of
         handleRefreshStorageUsage env
     StorageUsageLoaded a1 a2 a3 ->
         handleStorageUsageLoaded env a1 a2 a3
+    ToggleDocumentStorageUsage ->
+        handleToggleDocumentStorageUsage env
+    SelectDocumentStorageUsageStatus a1 ->
+        handleSelectDocumentStorageUsageStatus env a1
+    LoadMoreDocumentStorageUsage ->
+        handleLoadMoreDocumentStorageUsage env
+    DocumentStorageUsageLoaded a1 a2 a3 a4 ->
+        handleDocumentStorageUsageLoaded env a1 a2 a3 a4
+    OpenDocumentFromStorageUsage a1 ->
+        handleOpenDocumentFromStorageUsage a1
     LocalCacheUsageLoaded a1 a2 ->
         handleLocalCacheUsageLoaded a1 a2
     RequestClearLocalCache ->

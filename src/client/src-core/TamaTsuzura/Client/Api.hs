@@ -72,6 +72,7 @@ module TamaTsuzura.Client.Api
     , buildRevokeAllSessionsRequest
     , buildDeleteAccountRequest
     , buildGetStorageUsageRequest
+    , buildGetDocumentStorageUsageRequest
     , buildUpdateTrashRetentionRequest
     , buildGetUserPreferencesRequest
     , buildUpdateUserPreferencesRequest
@@ -133,6 +134,7 @@ module TamaTsuzura.Client.Api
     , revokeAllSessions
     , deleteAccount
     , fetchStorageUsage
+    , fetchDocumentStorageUsage
     , updateTrashRetention
     , fetchUserPreferences
     , updateUserPreferences
@@ -256,6 +258,7 @@ import           TamaTsuzura.Common.Auth
     , ChangePasswordRequest
     , CsrfToken
     , DeleteAccountRequest
+    , DocumentStorageUsageListResponse
     , LoginRequest
     , RegisterRequest
     , RevokeSessionsResponse
@@ -924,6 +927,26 @@ buildGetStorageUsageRequest :: ApiBaseUrl -> HttpRequest
 buildGetStorageUsageRequest base =
     mkStandardHttpRequest MethodGet (endpointUrl base "/api/me/storage-usage") acceptJsonHeaders Nothing
 
+-- | @GET /api/me/storage-usage/documents@ のオンデマンド文書別ストレージ使用量リクエストを構築する。
+buildGetDocumentStorageUsageRequest ::
+       ApiBaseUrl
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> ListOffset
+    -> HttpRequest
+buildGetDocumentStorageUsageRequest base statusFilter limit offset =
+    let pairs :: [(Text, Text)]
+        pairs =
+            [ ("status", toText statusFilter)
+            , ("limit",  toText limit)
+            , ("offset", toText offset)
+            ]
+
+        qs :: Text
+        qs = "?" <> Txt.intercalate "&"
+            (map (\ (k, v) -> percentEncodeQueryComponent k <> "=" <> percentEncodeQueryComponent v) pairs)
+    in  mkStandardHttpRequest MethodGet (endpointUrl base ("/api/me/storage-usage/documents" <> qs)) acceptJsonHeaders Nothing
+
 -- | @PUT /api/me/trash-retention@ のリクエストをドメイン検証・CSRF ヘッダ付きで構築する。
 buildUpdateTrashRetentionRequest ::
        ApiBaseUrl
@@ -1463,6 +1486,19 @@ deleteAccount client csrf req =
 fetchStorageUsage :: ApiClient -> IO (Either ApiClientError StorageUsageResponse)
 fetchStorageUsage client =
     executeRequest client (buildGetStorageUsageRequest client.baseUrl) (parseJsonResponse 200)
+
+-- | 文書別ストレージ使用量ランキング (過去リビジョン含む、@GET /api/me/storage-usage/documents@) をオンデマンド取得する。
+fetchDocumentStorageUsage ::
+       ApiClient
+    -> DocumentStatusFilter
+    -> ListLimit
+    -> ListOffset
+    -> IO (Either ApiClientError DocumentStorageUsageListResponse)
+fetchDocumentStorageUsage client statusFilter limit offset =
+    executeRequest
+        client
+        (buildGetDocumentStorageUsageRequest client.baseUrl statusFilter limit offset)
+        (parseJsonResponse 200)
 
 -- | ゴミ箱自動期限削除の保持期間 (@PUT /api/me/trash-retention@) を更新する。
 updateTrashRetention ::
