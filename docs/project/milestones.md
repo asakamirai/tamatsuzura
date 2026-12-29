@@ -1982,3 +1982,19 @@
     - Node.js 単体テスト（`src/client/web/editor/editor-modules.test.mjs`：入力時自動閉じ維持・選択囲み維持・閉じスキップ維持・`Backspace` 時の開き側単独削除［単一／マルチカーソル］・マクロ録画 `deleteCharBackward` 記録）および Playwright E2E（`e2e/tests/39-m63-quality-and-accessibility.spec.mjs`）を追加・実行する。
     - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-22・MT-75 の同期更新および MT-122 新設）・`docs/LIVE_TESTS.md`・`docs/project/history/M90.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
 - **完了条件**: `「` や `(` 等の入力時自動補完・選択囲み・閉じスキップ挙動を維持したまま、`「」` 等の開き側を `Backspace` で削除しても閉じ側が消えず（単一カーソル・マルチカーソル・マクロ録画含む）、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M91: 全角空白（`U+3000`）によるインデントの改行時維持対応
+- **目的**: `"　ああああ"` のように全角空白（`U+3000`）で始まる行で改行した際、CodeMirror 6 標準の `insertNewlineAndIndent` が `/^\s*/` で全角空白を列数カウントした後に半角スペースへ正規化してしまう不具合を解消し、全角空白による字下げを改行後の次行でも全角空白のまま維持できるようにする。
+- **前提・制約**:
+  - **全角空白インデントの正確な維持**: 行頭空白に全角空白（`U+3000`）を含む行で `Enter` / `Shift-Enter` / `Mod-Enter` による改行を行った場合、次行へ挿入されるインデント文字を半角スペースへ変換せず、元の行頭空白（単一全角空白・連続全角空白・半角空白／タブとの混在を含む）をそのまま維持する。
+  - **既存の改行・Markdown 補助・インデント挙動の維持**: 全角空白を含まない通常行（半角スペース／タブ・無インデント）、Markdown リスト／引用の自動継続（`insertNewlineContinueMarkup`・順序付きリスト連番更新）、Wiki リンク補完の `Enter` 確定、括弧ペア展開（`()` / `[]` / `{}`）、および `Tab` / `Shift-Tab`（`indentMore` / `indentLess`）の挙動はすべて従来通り維持する。
+  - **キーボードマクロ録画・再生との整合**: `macro-engine.js` の `applyEditorCommandToDoc` における `insertNewlineAndIndent` 処理でも行頭の全角空白（`U+3000`）を認識・維持し、全角空白行での改行を含むマクロ録画・再生が実編集結果と一致すること。
+- **作業項目**:
+  - **Phase 1（全角空白維持改行コマンド導入・マクロ整合・テスト＆ドキュメント同期・完了アーカイブ）**:
+    - `src/client/web/editor/extensions.js` に全角空白（`U+3000`）を半角化せず維持する改行コマンド（`insertNewlineAndIndentPreserveFullwidth`・`insertBlankLinePreserveFullwidth`）を実装し、`filteredDefaultKeymap` 内の `insertNewlineAndIndent`（`Enter` / `Shift-Enter`）および `insertBlankLine`（`Mod-Enter`）を差し替える（単一カーソル・マルチカーソル・行中分割・空白のみ行の末尾空白整理・括弧展開・Markdown / PlainText 両形式対応）。
+    - `src/client/web/macro-engine.js` の `applyEditorCommandToDoc`（`insertNewlineAndIndent` 分岐）で全角空白（`U+3000`）を行頭インデントとして保持・空白のみ行整理と整合させる。
+    - Node.js 単体テスト（`src/client/web/editor/editor-modules.test.mjs`・`src/client/web/macro-engine.test.mjs`）および Playwright E2E（`e2e/tests/39-m63-quality-and-accessibility.spec.mjs`）を追加・実行する。
+    - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`（MT-123 新設）・`docs/LIVE_TESTS.md`・`docs/project/history/M91.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+- **完了条件**: `"　ああああ"` 等の全角空白で始まる行（Markdown / PlainText 両形式、単一／連続／混在全角空白、行末／行中／空白のみ行、`Enter` / `Shift-Enter` / `Mod-Enter`、マルチカーソル、キーボードマクロ録画・再生を含む）で改行しても半角スペースへ変換されず全角空白インデントが維持され、既存の半角インデント・Markdown リスト／引用継続・Wiki リンク補完に影響を与えず、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
