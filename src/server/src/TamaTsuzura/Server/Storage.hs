@@ -72,6 +72,9 @@ module TamaTsuzura.Server.Storage
     , updateRevisionMetadata
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
+    , pruneDocumentRevisions
+    , pruneAdminDocumentRevisions
+    , pruneAdminDocumentRevisionsAt
       -- * ユーザー設定・カーソル位置同期 (re-export)
     , getUserPreferences
     , upsertUserPreferences
@@ -132,6 +135,8 @@ module TamaTsuzura.Server.Storage
     , DatabaseInfoReport(..)
     , AdminDocumentStorageRow(..)
     , AdminDocumentStorageReport(..)
+    , AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
     , BusyTimeoutMs
     , maxBusyTimeoutMs
     , mkBusyTimeoutMs
@@ -241,6 +246,9 @@ import           TamaTsuzura.Server.Storage.Revision
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
     , listDocumentRevisionsFilteredWithCursor
+    , pruneAdminDocumentRevisions
+    , pruneAdminDocumentRevisionsAt
+    , pruneDocumentRevisions
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
     , updateRevisionMetadata
@@ -281,6 +289,8 @@ import           TamaTsuzura.Server.Storage.Tx
 import           TamaTsuzura.Server.Storage.Types
     ( AdminDocumentStorageReport(..)
     , AdminDocumentStorageRow(..)
+    , AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
     , BusyTimeoutMs
     , DatabaseInfoReport(..)
     , DatabaseIntegrityReport(..)

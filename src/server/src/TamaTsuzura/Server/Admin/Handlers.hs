@@ -27,12 +27,16 @@ import           TamaTsuzura.Common.Auth
     , mkUsername
     , validateNewPassword
     )
+import           TamaTsuzura.Common.Document     (DocumentId, mkDocumentId)
+import           TamaTsuzura.Common.Quantity     (positiveIntValue)
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Server.Admin.Cli    (AdminCommand(..), PasswordInputSource(..))
 import           TamaTsuzura.Server.Auth.Crypto  (PasswordHashParams, hashPassword)
 import           TamaTsuzura.Server.Storage
     ( AdminDocumentStorageReport(..)
     , AdminDocumentStorageRow(..)
+    , AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
     , DatabaseInfoReport(..)
     , DatabaseIntegrityReport(..)
     , SqlitePragmas(..)
@@ -49,6 +53,7 @@ import           TamaTsuzura.Server.Storage
     , checkDatabaseIntegrity
     , inspectDatabaseInfo
     , listAdminDocumentStorageUsage
+    , pruneAdminDocumentRevisions
     , purgeTrashedDocuments
     , purgeTrashedDocumentsByUserRetention
     , recalculateStorageUsage
@@ -112,24 +117,25 @@ dispatchExistingDbCommand ::
     -> AdminCommand
     -> IO (Either Text Text)
 dispatchExistingDbCommand storageCfg hashParams ipv6PrefixBits readStdinPw cmd = case cmd of
-    AdminCreateUser{}              -> pure (Left "Unexpected create-user command")
-    AdminResetPassword u pwSrc     -> handleResetPassword storageCfg hashParams readStdinPw u pwSrc
-    AdminDeleteUser u              -> handleDeleteUser storageCfg u
-    AdminListUsers                 -> handleListUsers storageCfg
-    AdminRevokeSessions u          -> handleRevokeSessions storageCfg u
-    AdminUnlockUser u              -> handleUnlockUser storageCfg u
-    AdminUnlockIp rawIp            -> handleUnlockIp storageCfg ipv6PrefixBits rawIp
-    AdminPurgeSessions             -> handlePurgeSessions storageCfg
-    AdminPurgeRateLimits           -> handlePurgeRateLimits storageCfg
-    AdminPurgeTrash days           -> handlePurgeTrash storageCfg days
-    AdminPurgeTrashByUserRetention -> handlePurgeTrashByUserRetention storageCfg
-    AdminRecalculateStorage        -> handleRecalculateStorage storageCfg
-    AdminBackup rawOutPath         -> handleBackup storageCfg rawOutPath
-    AdminWalCheckpoint cpMode      -> handleWalCheckpoint storageCfg cpMode
-    AdminVacuum                    -> handleVacuum storageCfg
-    AdminIntegrityCheck            -> handleIntegrityCheck storageCfg
-    AdminDbInfo                    -> handleDbInfo storageCfg
-    AdminStorageUsage mU st lim    -> handleStorageUsage storageCfg mU st lim
+    AdminCreateUser{}                               -> pure (Left "Unexpected create-user command")
+    AdminResetPassword u pwSrc                      -> handleResetPassword storageCfg hashParams readStdinPw u pwSrc
+    AdminDeleteUser u                               -> handleDeleteUser storageCfg u
+    AdminListUsers                                  -> handleListUsers storageCfg
+    AdminRevokeSessions u                           -> handleRevokeSessions storageCfg u
+    AdminUnlockUser u                               -> handleUnlockUser storageCfg u
+    AdminUnlockIp rawIp                             -> handleUnlockIp storageCfg ipv6PrefixBits rawIp
+    AdminPurgeSessions                              -> handlePurgeSessions storageCfg
+    AdminPurgeRateLimits                            -> handlePurgeRateLimits storageCfg
+    AdminPurgeTrash days                            -> handlePurgeTrash storageCfg days
+    AdminPurgeTrashByUserRetention                  -> handlePurgeTrashByUserRetention storageCfg
+    AdminRecalculateStorage                         -> handleRecalculateStorage storageCfg
+    AdminBackup rawOutPath                          -> handleBackup storageCfg rawOutPath
+    AdminWalCheckpoint cpMode                       -> handleWalCheckpoint storageCfg cpMode
+    AdminVacuum                                     -> handleVacuum storageCfg
+    AdminIntegrityCheck                             -> handleIntegrityCheck storageCfg
+    AdminDbInfo                                     -> handleDbInfo storageCfg
+    AdminStorageUsage mU st lim                     -> handleStorageUsage storageCfg mU st lim
+    AdminPruneRevisions pol mU mDoc st isDry runVac -> handlePruneRevisions storageCfg pol mU mDoc st isDry runVac
 
 -- ---------------------------------------------------------------------------
 -- ユーザー・セッション管理コマンド
@@ -318,6 +324,52 @@ handleStorageUsage storageCfg (Just rawUname) statusFilter limit =
         Left vErr   -> pure (Left (toText vErr))
         Right uname ->
             withExistingUser storageCfg uname (\ h stored -> listAdminDocumentStorageUsage h (Just stored.profile.id) statusFilter limit) (formatAdminStorageReport (Just uname) statusFilter)
+
+handlePruneRevisions ::
+       StorageConfig
+    -> AdminPruneRevisionsPolicy
+    -> Maybe Text
+    -> Maybe Text
+    -> DocumentStatusFilter
+    -> Bool
+    -> Bool
+    -> IO (Either Text Text)
+handlePruneRevisions storageCfg policy mRawUname mRawDocId statusFilter isDryRun runVacuum =
+    case traverse mkDocumentId mRawDocId of
+        Left vErr -> pure (Left (toText vErr))
+        Right mDocId -> case mRawUname of
+            Nothing ->
+                executePrune Nothing mDocId
+            Just rawUname -> case mkUsername rawUname of
+                Left vErr   -> pure (Left (toText vErr))
+                Right uname -> executePrune (Just uname) mDocId
+  where
+    executePrune :: Maybe Username -> Maybe DocumentId -> IO (Either Text Text)
+    executePrune mUname mDocId = do
+        eReport <- withStorage storageCfg $ \ h -> case mUname of
+            Nothing ->
+                fmap Right <$> pruneAdminDocumentRevisions h policy Nothing mDocId statusFilter isDryRun
+            Just uname -> do
+                eUser <- getUserByUsername h uname
+                case eUser of
+                    Left err            -> pure (Left err)
+                    Right Nothing       -> pure (Right (Left ("User not found: @" <> toText uname)))
+                    Right (Just stored) ->
+                        fmap Right <$> pruneAdminDocumentRevisions h policy (Just stored.profile.id) mDocId statusFilter isDryRun
+        case eReport of
+            Left storageErr  -> pure (Left (formatStorageErr storageErr))
+            Right (Left err) -> pure (Left err)
+            Right (Right report) ->
+                if runVacuum && not isDryRun && report.deletedRevisions > 0
+                    then do
+                        eVac <- withStorage storageCfg vacuumDatabase
+                        pure $ case eVac of
+                            Left vacErr ->
+                                Left (formatAdminPruneReport policy mUname mDocId statusFilter report False <> "\nVACUUM failed: " <> formatStorageErr vacErr)
+                            Right () ->
+                                Right (formatAdminPruneReport policy mUname mDocId statusFilter report True)
+                    else
+                        pure (Right (formatAdminPruneReport policy mUname mDocId statusFilter report False))
 
 -- ---------------------------------------------------------------------------
 -- 共通ヘルパ・フォーマッタ
@@ -524,8 +576,59 @@ formatAdminStorageReport mUser statusFilter report =
         | Char.isControl ch = ' '
         | otherwise         = ch
 
+formatAdminPruneReport ::
+       AdminPruneRevisionsPolicy
+    -> Maybe Username
+    -> Maybe DocumentId
+    -> DocumentStatusFilter
+    -> AdminPruneRevisionsReport
+    -> Bool
+    -> Text
+formatAdminPruneReport policy mUser mDocId statusFilter report vacuumed =
+    let modeLabel :: Text
+        modeLabel = if report.dryRun then "dry-run" else "applied"
+
+        policyLabel :: Text
+        policyLabel = case policy of
+            AdminPruneKeepLatest k     -> "keep_latest=" <> Txt.pack (show (positiveIntValue k))
+            AdminPruneOlderThanDays d  -> "older_than_days=" <> Txt.pack (show (positiveIntValue d))
+
+        scopeParts :: [Text]
+        scopeParts =
+            [ "status=" <> toText statusFilter ]
+                <> [ "user=@" <> toText u | Just u <- [mUser] ]
+                <> [ "document_id=" <> toText d | Just d <- [mDocId] ]
+
+        summaryLine :: Text
+        summaryLine =
+            "prune-revisions ("
+                <> modeLabel
+                <> ", "
+                <> policyLabel
+                <> ", "
+                <> Txt.intercalate ", " scopeParts
+                <> "): scanned_documents="
+                <> Txt.pack (show report.scannedDocuments)
+                <> " affected_documents="
+                <> Txt.pack (show report.affectedDocuments)
+                <> " deleted_revisions="
+                <> Txt.pack (show report.deletedRevisions)
+                <> " deleted_named_snapshots="
+                <> Txt.pack (show report.deletedNamedSnapshots)
+                <> " freed_bytes="
+                <> Txt.pack (show report.freedBytes)
+                <> (if vacuumed then " vacuum=completed" else "")
+
+        vacuumHint :: [Text]
+        vacuumHint
+            | not report.dryRun && not vacuumed && report.deletedRevisions > 0 =
+                ["Hint: Freed SQLite pages will be reused automatically; run 'tamatsuzura-admin vacuum' to shrink the physical database file."]
+            | otherwise = []
+    in  Txt.intercalate "\n" (summaryLine : vacuumHint)
+
 formatStorageErr :: StorageError -> Text
 formatStorageErr (UsernameAlreadyExists u)      = "Username already exists: @" <> toText u
+formatStorageErr (DocumentNotFound docId)       = "Document not found: " <> toText docId
 formatStorageErr (SqliteOperationError msg)     = msg
 formatStorageErr err@LegacySchemaVersion{}      = toText err
 formatStorageErr err@UnsupportedSchemaVersion{} = toText err

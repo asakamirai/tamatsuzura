@@ -23,7 +23,7 @@ M0〜M92（全 93 件）が完了済みです。現在は **M93（過去リビ�
 
 ## 次のタスク
 
-- [ ] **M93 Phase 1**: SQLite v19→v20 移行・共通 DTO・サーバ削除 API・クォータ整合・管理 CLI・OpenAPI 契約
+- [x] **M93 Phase 1**: SQLite v19→v20 移行・共通 DTO・サーバ削除 API・クォータ整合・管理 CLI・OpenAPI 契約
 - [ ] **M93 Phase 2**: クライアント UI・遅延 CSS・日英 i18n・E2E 検証・ドキュメント同期＆完了アーカイブ
 
 ※ 完了条件は [AGENTS.md](../AGENTS.md)、手動検証手順は [MANUAL_TESTS.md](./MANUAL_TESTS.md)、実稼働テスト手順は [LIVE_TESTS.md](./LIVE_TESTS.md) を参照。

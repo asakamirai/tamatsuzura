@@ -77,7 +77,8 @@ import           TamaTsuzura.Common.Document
     , mkDocumentTitle
     )
 import           TamaTsuzura.Common.Quantity
-    ( mkTrashRetentionDays
+    ( mkPositiveInt
+    , mkTrashRetentionDays
     , nonNegativeInt64Value
     , nonNegativeIntValue
     )
@@ -89,6 +90,7 @@ import           TamaTsuzura.Common.Share
     , mkShareToken
     , validateNewSharePasscode
     )
+import           TamaTsuzura.Common.Revision       (mkPruneKeepLatest)
 import           TamaTsuzura.Common.Text           (ToText(..))
 import           TamaTsuzura.Server.App                 (ServerAppOptions(..), StorageBackend(..), mkServerApplicationIO)
 import           TamaTsuzura.Server.Admin
@@ -112,7 +114,9 @@ import           TamaTsuzura.Server.Auth.Crypto
     , verifySharePasscode
     )
 import           TamaTsuzura.Server.Storage
-    ( DatabaseInfoReport(..)
+    ( AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
+    , DatabaseInfoReport(..)
     , DatabaseIntegrityReport(..)
     , JournalMode(..)
     , PoolMetrics(..)
@@ -120,6 +124,7 @@ import           TamaTsuzura.Server.Storage
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
+    , StorageRecalculateReport(..)
     , StorageTarget(..)
     , WalCheckpointMode(..)
     , WalCheckpointReport(..)
@@ -130,10 +135,15 @@ import           TamaTsuzura.Server.Storage
     , defaultBusyTimeoutMs
     , defaultJournalMode
     , defaultStorageConfig
+    , getUserStorageUsage
     , listDocumentStorageUsageAt
+    , pruneAdminDocumentRevisionsAt
+    , recalculateStorageUsage
     , softDeleteDocument
     , softDeleteDocumentAt
+    , totalStorageBytes
     , updateDocument
+    , updateDocumentAt
     , updateUserTrashRetentionAt
     , defaultUserStorageQuotas
     , getDocument
@@ -1364,6 +1374,101 @@ authStorageSpec = describe "SQLite user and session persistence" $ do
 
             eMissing <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminStorageUsage (Just "no_such_user") StatusAll defaultListLimitValue)
             eMissing `shouldSatisfy` isLeft
+
+    it "M93 Phase 1: supports admin prune-revisions CLI parsing, dry-run, keep-latest, older-than-days, scoping, vacuum, and exact storage accounting" $
+        withTempDbPath "m93-admin-prune-revisions.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+                t0 :: UTCTime
+                t0 = utcAt 2026 11 1 10 0 0 0
+                t1 :: UTCTime
+                t1 = utcAt 2026 11 10 10 0 0 0
+                t2 :: UTCTime
+                t2 = utcAt 2026 12 20 10 0 0 0
+                t3 :: UTCTime
+                t3 = utcAt 2026 12 28 10 0 0 0
+                tNow :: UTCTime
+                tNow = utcAt 2026 12 30 10 0 0 0
+
+            adminUsageText `shouldSatisfy` Txt.isInfixOf "prune-revisions"
+            k1 <- mustRight (mkPruneKeepLatest 1)
+            k2 <- mustRight (mkPruneKeepLatest 2)
+            d30 <- mustRight (mkPositiveInt 30)
+            parseAdminArgs ["prune-revisions", "--keep-latest", "2"] `shouldBe`
+                Right (AdminOptions Nothing (AdminPruneRevisions (AdminPruneKeepLatest k2) Nothing Nothing StatusAll False False))
+            parseAdminArgs ["prune-revisions", "--older-than-days", "30", "--username", "alice", "--document-id", "doc-1", "--status", "active", "--dry-run"] `shouldBe`
+                Right (AdminOptions Nothing (AdminPruneRevisions (AdminPruneOlderThanDays d30) (Just "alice") (Just "doc-1") StatusActive True False))
+            parseAdminArgs ["prune-revisions", "--keep-latest", "1", "--vacuum"] `shouldBe`
+                Right (AdminOptions Nothing (AdminPruneRevisions (AdminPruneKeepLatest k1) Nothing Nothing StatusAll False True))
+            parseAdminArgs ["prune-revisions"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--keep-latest", "2", "--older-than-days", "10"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--keep-latest", "0"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--keep-latest", "18446744073709551626"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--older-than-days", "0"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--older-than-days", "3651"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--keep-latest", "1", "--dry-run", "--vacuum"] `shouldSatisfy` isLeft
+            parseAdminArgs ["prune-revisions", "--keep-latest", "1", "--status", "invalid"] `shouldSatisfy` isLeft
+
+            unameAlice <- mustRight (mkUsername "m93_cli_alice")
+            unameBob <- mustRight (mkUsername "m93_cli_bob")
+            pw <- mustRight (mkPassword "m93-cli-pass-1")
+            pwHash <- mustRight (hashPasswordWithSalt fastTestPasswordHashParams "1234567890abcdef" pw)
+            alice <- mustRight =<< withStorage cfg (\ h -> createUser h unameAlice Nothing pwHash)
+            bob <- mustRight =<< withStorage cfg (\ h -> createUser h unameBob Nothing pwHash)
+
+            docAlice <- mustRight (mkDocumentId "m93-doc-alice")
+            docBob <- mustRight (mkDocumentId "m93-doc-bob")
+            ttlA <- mustRight (mkDocumentTitle "Alice Big History")
+            ttlB <- mustRight (mkDocumentTitle "Bob Big History")
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h alice.profile.id docAlice t0 CreateDocumentRequest
+                { title = ttlA, body = DocumentBody (Txt.replicate 2000 "a" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = False, revisionNote = Nothing, snapshotLabel = Nothing })
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice.profile.id docAlice t1 UpdateDocumentRequest
+                { title = ttlA, body = DocumentBody (Txt.replicate 2000 "b" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing })
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice.profile.id docAlice t2 UpdateDocumentRequest
+                { title = ttlA, body = DocumentBody (Txt.replicate 2000 "c" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing })
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h alice.profile.id docAlice t3 UpdateDocumentRequest
+                { title = ttlA, body = DocumentBody "short latest\n", format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing })
+
+            _ <- mustRight =<< withStorage cfg (\ h -> createDocumentAt h bob.profile.id docBob t0 CreateDocumentRequest
+                { title = ttlB, body = DocumentBody (Txt.replicate 1500 "x" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = False, revisionNote = Nothing, snapshotLabel = Nothing })
+            _ <- mustRight =<< withStorage cfg (\ h -> updateDocumentAt h bob.profile.id docBob t1 UpdateDocumentRequest
+                { title = ttlB, body = DocumentBody "bob latest\n", format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing })
+            _ <- mustRight =<< withStorage cfg (\ h -> softDeleteDocumentAt h bob.profile.id docBob t2)
+
+            usageBefore <- mustRight =<< withStorage cfg (\ h -> getUserStorageUsage h alice.profile.id)
+
+            -- Deterministic older-than-days dry-run at tNow (30d cutoff = Nov 30): r1 (Nov 1) & r2 (Nov 10) older, r3 & r4 kept
+            dryReport <- mustRight =<< withStorage cfg (\ h -> pruneAdminDocumentRevisionsAt h tNow (AdminPruneOlderThanDays d30) (Just alice.profile.id) Nothing StatusActive True)
+            dryReport.scannedDocuments `shouldBe` 1
+            dryReport.affectedDocuments `shouldBe` 1
+            dryReport.deletedRevisions `shouldBe` 2
+            dryReport.freedBytes `shouldSatisfy` (> 0)
+            dryReport.dryRun `shouldBe` True
+
+            usageAfterDry <- mustRight =<< withStorage cfg (\ h -> getUserStorageUsage h alice.profile.id)
+            usageAfterDry `shouldBe` usageBefore
+
+            applyReport <- mustRight =<< withStorage cfg (\ h -> pruneAdminDocumentRevisionsAt h tNow (AdminPruneOlderThanDays d30) (Just alice.profile.id) Nothing StatusActive False)
+            applyReport.deletedRevisions `shouldBe` 2
+            applyReport.freedBytes `shouldBe` dryReport.freedBytes
+            usageAfterOld <- mustRight =<< withStorage cfg (\ h -> getUserStorageUsage h alice.profile.id)
+            totalStorageBytes usageAfterOld `shouldBe` totalStorageBytes usageBefore - applyReport.freedBytes
+
+            -- CLI dry-run & keep-latest 1 with --vacuum across all documents (including Bob's trashed doc)
+            dryOut <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminPruneRevisions (AdminPruneKeepLatest k1) Nothing Nothing StatusAll True False)
+            dryOut `shouldSatisfy` Txt.isInfixOf "prune-revisions (dry-run, keep_latest=1"
+            dryOut `shouldSatisfy` Txt.isInfixOf "deleted_revisions=2"
+
+            vacOut <- mustRight =<< runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminPruneRevisions (AdminPruneKeepLatest k1) Nothing Nothing StatusAll False True)
+            vacOut `shouldSatisfy` Txt.isInfixOf "prune-revisions (applied, keep_latest=1"
+            vacOut `shouldSatisfy` Txt.isInfixOf "vacuum=completed"
+
+            recalc <- mustRight =<< withStorage cfg recalculateStorageUsage
+            recalc.driftedUserCount `shouldBe` 0
+            recalc.driftedDocumentCount `shouldBe` 0
+
+            eMissingDoc <- runAdminCommand cfg fastTestPasswordHashParams (pure "") (AdminPruneRevisions (AdminPruneKeepLatest k1) Nothing (Just "no-such-doc") StatusAll True False)
+            eMissingDoc `shouldSatisfy` isLeft
 
     it "M92 Phase 1: listDocumentStorageUsageAt verifies UTF-8 bytes, tie-breaking, pagination beyond end, and conditional lazy trash purge" $
         withTempDbPath "m92-storage-usage-edge.sqlite3" $ \ dbPath -> do

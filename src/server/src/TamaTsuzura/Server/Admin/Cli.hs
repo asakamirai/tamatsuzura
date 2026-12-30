@@ -25,10 +25,18 @@ import           TamaTsuzura.Common.Api
     , mkListLimit
     , parseDocumentStatusFilter
     )
+import           TamaTsuzura.Common.Quantity      (PositiveInt, mkPositiveInt)
+import           TamaTsuzura.Common.Revision      (mkPruneKeepLatest)
 import           TamaTsuzura.Common.Text          (ToText(..))
-import           TamaTsuzura.Common.Validation    (maxListLimit, minListLimit)
+import           TamaTsuzura.Common.Validation
+    ( maxListLimit
+    , maxPruneKeepLatest
+    , minListLimit
+    , minPruneKeepLatest
+    )
 import           TamaTsuzura.Server.Storage
-    ( WalCheckpointMode(..)
+    ( AdminPruneRevisionsPolicy(..)
+    , WalCheckpointMode(..)
     , defaultWalCheckpointMode
     , parseWalCheckpointMode
     )
@@ -78,6 +86,8 @@ data AdminCommand
       -- ^ DB/WAL サイズ・PRAGMA・ユーザー別使用量・期限切れセッション数等の運用診断表示
     | AdminStorageUsage !(Maybe Text) !DocumentStatusFilter !ListLimit
       -- ^ 文書別ストレージ使用量 (過去リビジョン含む) の容量降順ランキング表示 (username, status, limit)
+    | AdminPruneRevisions !AdminPruneRevisionsPolicy !(Maybe Text) !(Maybe Text) !DocumentStatusFilter !Bool !Bool
+      -- ^ 過去リビジョンの一括削除 (policy, username, docId, status, dryRun, runVacuum)
     | AdminRevokeSessions !Text
       -- ^ 指定ユーザーの全アクティブセッションを強制失効する (username)
     deriving (Eq, Show)
@@ -112,6 +122,7 @@ adminUsageText = Txt.unlines
     , "  integrity-check"
     , "  db-info"
     , "  storage-usage       [--username <name>] [--status all|active|trashed] [--limit <1..200>] (default: all, 50)"
+    , "  prune-revisions     (--keep-latest <1..1000000> | --older-than-days <1..3650>) [--username <name>] [--document-id <id>] [--status all|active|trashed] [--dry-run] [--vacuum]"
     , "  backup              --output <path> (writes file with 0600 permissions)"
     , ""
     , "Security note: Passwords must be provided via --password-stdin (pipe or hidden TTY prompt) to avoid exposing secrets in argv or shell history."
@@ -142,6 +153,16 @@ data StorageUsageAcc = StorageUsageAcc
     { usageUsername :: !(Maybe Text)
     , usageStatus   :: !(Maybe DocumentStatusFilter)
     , usageLimit    :: !(Maybe ListLimit)
+    }
+
+data PruneRevisionsAcc = PruneRevisionsAcc
+    { pruneKeepLatest    :: !(Maybe PositiveInt)
+    , pruneOlderThanDays :: !(Maybe PositiveInt)
+    , pruneUsername      :: !(Maybe Text)
+    , pruneDocumentId    :: !(Maybe Text)
+    , pruneStatus        :: !(Maybe DocumentStatusFilter)
+    , pruneDryRun        :: !Bool
+    , pruneVacuum        :: !Bool
     }
 
 -- | コマンドライン引数を純粋かつ構造的にパースする。
@@ -181,6 +202,7 @@ parseAdminArgs rawArgs = do
         , ("integrity-check",     parseNoArgCmd "integrity-check" AdminIntegrityCheck)
         , ("db-info",             parseNoArgCmd "db-info" AdminDbInfo)
         , ("storage-usage",       parseStorageUsage)
+        , ("prune-revisions",     parsePruneRevisions)
         ]
 
     extractGlobalDbPath :: Maybe String -> [String] -> Either Text (Maybe String, [String])
@@ -388,3 +410,83 @@ parseAdminArgs rawArgs = do
                             Left err -> Left (toText err)
                             Right l  -> Right st { usageLimit = Just l }
                 _ -> Left "--limit must be an integer between 1 and 200"
+
+    parsePruneRevisions :: [String] -> Either Text AdminCommand
+    parsePruneRevisions subArgs = do
+        acc <- parseFlags
+            "prune-revisions"
+            noCustomErr
+            [ ("--keep-latest",     FlagValue parseKeepLatestVal)
+            , ("--older-than-days", FlagValue parseOlderThanDaysVal)
+            , ("--username",        FlagValue (\ u st -> setOnce "--username" st.pruneUsername (\ v -> st { pruneUsername = Just v }) (Txt.pack u)))
+            , ("--document-id",     FlagValue (\ d st -> setOnce "--document-id" st.pruneDocumentId (\ v -> st { pruneDocumentId = Just v }) (Txt.pack d)))
+            , ("--status",          FlagValue parsePruneStatusVal)
+            , ("--dry-run",         FlagSwitch applyDryRun)
+            , ("--vacuum",          FlagSwitch applyVacuum)
+            ]
+            PruneRevisionsAcc
+                { pruneKeepLatest    = Nothing
+                , pruneOlderThanDays = Nothing
+                , pruneUsername      = Nothing
+                , pruneDocumentId    = Nothing
+                , pruneStatus        = Nothing
+                , pruneDryRun        = False
+                , pruneVacuum        = False
+                }
+            subArgs
+        policy <- case (acc.pruneKeepLatest, acc.pruneOlderThanDays) of
+            (Just _, Just _)    -> Left "Cannot specify both --keep-latest and --older-than-days"
+            (Nothing, Nothing)  -> Left "prune-revisions requires either --keep-latest <1..1000000> or --older-than-days <1..3650>"
+            (Just k, Nothing)   -> Right (AdminPruneKeepLatest k)
+            (Nothing, Just d)   -> Right (AdminPruneOlderThanDays d)
+        if acc.pruneDryRun && acc.pruneVacuum
+            then Left "Cannot specify both --dry-run and --vacuum"
+            else Right
+                ( AdminPruneRevisions
+                    policy
+                    acc.pruneUsername
+                    acc.pruneDocumentId
+                    (fromMaybe StatusAll acc.pruneStatus)
+                    acc.pruneDryRun
+                    acc.pruneVacuum
+                )
+      where
+        parseKeepLatestVal :: String -> PruneRevisionsAcc -> Either Text PruneRevisionsAcc
+        parseKeepLatestVal rawKeep st
+            | Just _ <- st.pruneOlderThanDays = Left "Cannot specify both --keep-latest and --older-than-days"
+            | Just _ <- st.pruneKeepLatest    = Left "Duplicate option: --keep-latest"
+            | otherwise = case readMaybe rawKeep :: Maybe Integer of
+                Just n
+                    | n >= toInteger minPruneKeepLatest && n <= toInteger maxPruneKeepLatest ->
+                        case mkPruneKeepLatest (fromInteger n) of
+                            Left err -> Left (toText err)
+                            Right k  -> Right st { pruneKeepLatest = Just k }
+                _ -> Left "--keep-latest must be an integer between 1 and 1000000"
+
+        parseOlderThanDaysVal :: String -> PruneRevisionsAcc -> Either Text PruneRevisionsAcc
+        parseOlderThanDaysVal rawDays st
+            | Just _ <- st.pruneKeepLatest    = Left "Cannot specify both --keep-latest and --older-than-days"
+            | Just _ <- st.pruneOlderThanDays = Left "Duplicate option: --older-than-days"
+            | otherwise = case readMaybe rawDays :: Maybe Integer of
+                Just d | d >= 1 && d <= 3650 ->
+                    case mkPositiveInt (fromInteger d) of
+                        Left err -> Left err
+                        Right p  -> Right st { pruneOlderThanDays = Just p }
+                _ -> Left "--older-than-days must be an integer between 1 and 3650"
+
+        parsePruneStatusVal :: String -> PruneRevisionsAcc -> Either Text PruneRevisionsAcc
+        parsePruneStatusVal rawStatus st = case st.pruneStatus of
+            Just _  -> Left "Duplicate option: --status"
+            Nothing -> case parseDocumentStatusFilter (Txt.pack rawStatus) of
+                Left err -> Left (toText err)
+                Right s  -> Right st { pruneStatus = Just s }
+
+        applyDryRun :: PruneRevisionsAcc -> Either Text PruneRevisionsAcc
+        applyDryRun st
+            | st.pruneDryRun = Left "Duplicate option: --dry-run"
+            | otherwise      = Right st { pruneDryRun = True }
+
+        applyVacuum :: PruneRevisionsAcc -> Either Text PruneRevisionsAcc
+        applyVacuum st
+            | st.pruneVacuum = Left "Duplicate option: --vacuum"
+            | otherwise      = Right st { pruneVacuum = True }

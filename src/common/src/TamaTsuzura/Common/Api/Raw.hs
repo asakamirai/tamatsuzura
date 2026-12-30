@@ -37,6 +37,8 @@ module TamaTsuzura.Common.Api.Raw
     , validateRawUpdateRevisionMetadataRequest
     , RawRestoreRevisionRequest(..)
     , validateRawRestoreRevisionRequest
+    , RawPruneRevisionsRequest(..)
+    , validateRawPruneRevisionsRequest
       -- * タグ・フォルダ・テンプレート系生リクエスト
     , RawRenameTagRequest(..)
     , validateRawRenameTagRequest
@@ -166,8 +168,11 @@ import           TamaTsuzura.Common.Preferences.Validation
     , validateUpdateUserPreferencesRequest
     )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsTarget(..)
+    , RestoreRevisionRequest(..)
     , UpdateRevisionMetadataRequest(..)
+    , mkPruneKeepLatest
     , mkRevisionNote
     , mkSnapshotLabel
     )
@@ -191,6 +196,7 @@ import           TamaTsuzura.Common.Validation
     ( DocumentValidationError(..)
     , PreferencesValidationError(..)
     , QueryValidationError(..)
+    , RevisionValidationError(..)
     , ShareValidationError(..)
     , ValidationError(..)
     , maxBatchDocumentIds
@@ -591,6 +597,43 @@ validateRawRestoreRevisionRequest ::
 validateRawRestoreRevisionRequest raw = do
     validBaseRev <- withFieldOverride "base_revision" (traverse mkRevisionNumber raw.baseRevision)
     Right RestoreRevisionRequest { baseRevision = validBaseRev }
+
+-- | @POST /api/documents/{id}/revisions/prune@ の構文デコード済み生リクエスト。
+data RawPruneRevisionsRequest = RawPruneRevisionsRequest
+    { keepLatest     :: !(Maybe Int)
+    , beforeRevision :: !(Maybe Int)
+    , baseRevision   :: !(Maybe Int)
+    , dryRun         :: !Bool
+    } deriving (Eq, Show)
+
+instance FromJSON RawPruneRevisionsRequest where
+    parseJSON = Aeson.withObject "PruneRevisionsRequest" $ \ obj ->
+        RawPruneRevisionsRequest
+            <$> obj Aeson..:? "keep_latest"
+            <*> obj Aeson..:? "before_revision"
+            <*> obj Aeson..:? "base_revision"
+            <*> obj Aeson..:! "dry_run" Aeson..!= False
+
+-- | 'RawPruneRevisionsRequest' をドメイン制約検証し 'PruneRevisionsRequest' へ変換する。
+validateRawPruneRevisionsRequest ::
+       RawPruneRevisionsRequest
+    -> Either FieldValidationFailure PruneRevisionsRequest
+validateRawPruneRevisionsRequest raw = do
+    validTarget <- case (raw.keepLatest, raw.beforeRevision) of
+        (Just _, Just _) ->
+            Left (mkFieldValidationFailure (RevisionValError PruneRevisionsConflictingTarget))
+        (Nothing, Nothing) ->
+            Left (mkFieldValidationFailure (RevisionValError PruneRevisionsMissingTarget))
+        (Just rawKeep, Nothing) ->
+            PruneKeepLatest <$> withFieldOverride "keep_latest" (mkPruneKeepLatest rawKeep)
+        (Nothing, Just rawBefore) ->
+            PruneBeforeRevision <$> withFieldOverride "before_revision" (mkRevisionNumber rawBefore)
+    validBaseRev <- withFieldOverride "base_revision" (traverse mkRevisionNumber raw.baseRevision)
+    Right PruneRevisionsRequest
+        { target       = validTarget
+        , baseRevision = validBaseRev
+        , dryRun       = raw.dryRun
+        }
 
 -- | @POST /api/tags/rename@ の構文デコード済み生リクエスト。
 data RawRenameTagRequest = RawRenameTagRequest

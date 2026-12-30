@@ -28,6 +28,10 @@ module TamaTsuzura.Common.Revision
     , RestoreRevisionRequest(..)
     , defaultRestoreRevisionRequest
     , UpdateRevisionMetadataRequest(..)
+    , PruneRevisionsTarget(..)
+    , PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , mkPruneKeepLatest
       -- re-export
     , RevisionNumber
     , mkRevisionNumber
@@ -59,6 +63,10 @@ import           TamaTsuzura.Common.Document
     )
 import           TamaTsuzura.Common.Quantity
     ( NonNegativeInt
+    , NonNegativeInt64
+    , PositiveInt
+    , mkPositiveInt
+    , positiveIntValue
     , zeroNonNegativeInt
     )
 import           TamaTsuzura.Common.ToText     (ToText(..))
@@ -67,9 +75,11 @@ import           TamaTsuzura.Common.Validation
     ( RevisionValidationError(..)
     , ValidationError(..)
     , contentHashHexLength
+    , maxPruneKeepLatest
     , maxRevisionIdLength
     , maxRevisionNoteLength
     , maxSnapshotLabelLength
+    , minPruneKeepLatest
     )
 
 -- | リビジョンを一意に識別する ID。
@@ -612,3 +622,163 @@ instance FromJSON UpdateRevisionMetadataRequest where
         UpdateRevisionMetadataRequest
             <$> obj Aeson..:? "note"
             <*> obj Aeson..:? "snapshot_label"
+
+-- | @keep_latest@ が許容範囲 ('minPruneKeepLatest'..'maxPruneKeepLatest') 内であることを検証して 'PositiveInt' を返す。
+mkPruneKeepLatest :: Int -> Either ValidationError PositiveInt
+mkPruneKeepLatest raw
+    | raw < minPruneKeepLatest || raw > maxPruneKeepLatest =
+        Left (RevisionValError (InvalidPruneKeepLatest raw minPruneKeepLatest maxPruneKeepLatest))
+    | otherwise = case mkPositiveInt raw of
+        Left _    -> Left (RevisionValError (InvalidPruneKeepLatest raw minPruneKeepLatest maxPruneKeepLatest))
+        Right pos -> Right pos
+
+-- | 過去リビジョン削除 API (@POST /api/documents/{id}/revisions/prune@) の削除対象指定。
+-- 常に古い側から連続削除し、最新リビジョンは保護される。
+data PruneRevisionsTarget
+    = PruneKeepLatest !PositiveInt
+      -- ^ 直近 N 版 (@1..maxPruneKeepLatest@) を残してそれ以前を削除する
+    | PruneBeforeRevision !RevisionNumber
+      -- ^ 指定リビジョン番号より古い版 (@revision < target@) を削除する
+    deriving (Eq, Show)
+
+instance ToText PruneRevisionsTarget where
+    toText (PruneKeepLatest n)        = "keep_latest=" <> Txt.pack (show (positiveIntValue n))
+    toText (PruneBeforeRevision rev)  = "before_revision=r" <> toText rev
+
+-- | 過去リビジョン削除 API (@POST /api/documents/{id}/revisions/prune@) のリクエスト DTO。
+-- @keep_latest@ と @before_revision@ は必ずどちらか一方のみを指定する。
+data PruneRevisionsRequest = PruneRevisionsRequest
+    { target       :: !PruneRevisionsTarget
+      -- ^ 削除基準 ('PruneKeepLatest' または 'PruneBeforeRevision')
+    , baseRevision :: !(Maybe RevisionNumber)
+      -- ^ 楽観ロック用の期待リビジョン番号 (不一致時は 409 Conflict)
+    , dryRun       :: !Bool
+      -- ^ 'True' の場合は DB を変更せず削除件数・削減見込みバイト数のみ返す
+    } deriving (Eq, Show)
+
+instance ToText PruneRevisionsRequest where
+    toText req =
+        "PruneRevisionsRequest("
+            <> toText req.target
+            <> ", baseRevision="
+            <> maybe "none" toText req.baseRevision
+            <> ", dryRun="
+            <> (if req.dryRun then "true" else "false")
+            <> ")"
+
+instance ToJSON PruneRevisionsRequest where
+    toJSON req = Aeson.object $
+        targetPair
+            <> [ "base_revision" Aeson..= rev | Just rev <- [req.baseRevision] ]
+            <> [ "dry_run" Aeson..= req.dryRun ]
+      where
+        targetPair :: [Pair]
+        targetPair = case req.target of
+            PruneKeepLatest n       -> ["keep_latest"     Aeson..= n]
+            PruneBeforeRevision rev -> ["before_revision" Aeson..= rev]
+
+    toEncoding req = Aeson.pairs
+        (  targetEnc
+        <> maybe mempty ("base_revision" Aeson..=) req.baseRevision
+        <> "dry_run" Aeson..= req.dryRun
+        )
+      where
+        targetEnc :: Aeson.Series
+        targetEnc = case req.target of
+            PruneKeepLatest n       -> "keep_latest"     Aeson..= n
+            PruneBeforeRevision rev -> "before_revision" Aeson..= rev
+
+instance FromJSON PruneRevisionsRequest where
+    parseJSON = Aeson.withObject "PruneRevisionsRequest" $ \ obj -> do
+        mKeepRaw   <- obj Aeson..:? "keep_latest"
+        mBeforeRaw <- obj Aeson..:? "before_revision"
+        mBaseRev   <- obj Aeson..:? "base_revision"
+        isDryRun   <- obj Aeson..:! "dry_run" Aeson..!= False
+        targetVal  <- case (mKeepRaw, mBeforeRaw) of
+            (Just _, Just _) ->
+                fail (Txt.unpack (toText (RevisionValError PruneRevisionsConflictingTarget)))
+            (Nothing, Nothing) ->
+                fail (Txt.unpack (toText (RevisionValError PruneRevisionsMissingTarget)))
+            (Just rawKeep, Nothing) ->
+                either (fail . Txt.unpack . toText) (pure . PruneKeepLatest) (mkPruneKeepLatest rawKeep)
+            (Nothing, Just beforeRev) ->
+                pure (PruneBeforeRevision beforeRev)
+        pure PruneRevisionsRequest
+            { target       = targetVal
+            , baseRevision = mBaseRev
+            , dryRun       = isDryRun
+            }
+
+-- | 過去リビジョン削除 API (@POST /api/documents/{id}/revisions/prune@) のレスポンス DTO。
+data PruneRevisionsResponse = PruneRevisionsResponse
+    { documentId                :: !DocumentId
+      -- ^ 対象文書 ID
+    , deletedCount              :: !NonNegativeInt
+      -- ^ 削除された (または @dry_run@ 時に削除予定の) リビジョン件数
+    , remainingCount            :: !PositiveInt
+      -- ^ 削除後に残存するリビジョン件数 (最新リビジョンが必ず残るため 1 以上)
+    , freedBytes                :: !NonNegativeInt64
+      -- ^ 削減された (または @dry_run@ 時に削減見込みの) UTF-8 バイト数
+    , deletedNamedSnapshotCount :: !NonNegativeInt
+      -- ^ 削除対象に含まれる名前付きスナップショット (@snapshot_label IS NOT NULL@) の件数
+    , oldestRemainingRevision   :: !RevisionNumber
+      -- ^ 削除後に残存する最古のリビジョン番号
+    , currentRevision           :: !RevisionNumber
+      -- ^ 文書の現在の最新リビジョン番号 (単調増加のため不変)
+    , storageBytes              :: !NonNegativeInt64
+      -- ^ 削除後 (または @dry_run@ 時は削除見込み後) の文書総使用バイト数
+    , dryRun                    :: !Bool
+      -- ^ プレビュー実行 (@dry_run = true@) であったかどうか
+    } deriving (Eq, Show)
+
+instance ToText PruneRevisionsResponse where
+    toText res =
+        "PruneRevisionsResponse("
+            <> toText res.documentId
+            <> ", deleted="
+            <> toText res.deletedCount
+            <> ", remaining="
+            <> toText res.remainingCount
+            <> ", freedBytes="
+            <> toText res.freedBytes
+            <> ", dryRun="
+            <> (if res.dryRun then "true" else "false")
+            <> ")"
+
+instance ToJSON PruneRevisionsResponse where
+    toJSON res = Aeson.object
+        [ "document_id"                  Aeson..= res.documentId
+        , "deleted_count"                Aeson..= res.deletedCount
+        , "remaining_count"              Aeson..= res.remainingCount
+        , "freed_bytes"                  Aeson..= res.freedBytes
+        , "deleted_named_snapshot_count" Aeson..= res.deletedNamedSnapshotCount
+        , "oldest_remaining_revision"    Aeson..= res.oldestRemainingRevision
+        , "current_revision"             Aeson..= res.currentRevision
+        , "storage_bytes"                Aeson..= res.storageBytes
+        , "dry_run"                      Aeson..= res.dryRun
+        ]
+
+    toEncoding res = Aeson.pairs
+        (  "document_id"                  Aeson..= res.documentId
+        <> "deleted_count"                Aeson..= res.deletedCount
+        <> "remaining_count"              Aeson..= res.remainingCount
+        <> "freed_bytes"                  Aeson..= res.freedBytes
+        <> "deleted_named_snapshot_count" Aeson..= res.deletedNamedSnapshotCount
+        <> "oldest_remaining_revision"    Aeson..= res.oldestRemainingRevision
+        <> "current_revision"             Aeson..= res.currentRevision
+        <> "storage_bytes"                Aeson..= res.storageBytes
+        <> "dry_run"                      Aeson..= res.dryRun
+        )
+
+instance FromJSON PruneRevisionsResponse where
+    parseJSON = Aeson.withObject "PruneRevisionsResponse" $ \ obj ->
+        PruneRevisionsResponse
+            <$> obj Aeson..: "document_id"
+            <*> obj Aeson..: "deleted_count"
+            <*> obj Aeson..: "remaining_count"
+            <*> obj Aeson..: "freed_bytes"
+            <*> obj Aeson..: "deleted_named_snapshot_count"
+            <*> obj Aeson..: "oldest_remaining_revision"
+            <*> obj Aeson..: "current_revision"
+            <*> obj Aeson..: "storage_bytes"
+            <*> obj Aeson..: "dry_run"

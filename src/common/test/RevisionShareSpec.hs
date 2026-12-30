@@ -19,6 +19,10 @@ import           TamaTsuzura.Common.Api
     , defaultCreateDocumentRequest
     , mkListCursor
     )
+import           TamaTsuzura.Common.Api.Raw
+    ( RawPruneRevisionsRequest(..)
+    , validateRawPruneRevisionsRequest
+    )
 import           TamaTsuzura.Common.Diff
     ( ParsedDiff(..)
     , UnifiedDiff(..)
@@ -43,9 +47,17 @@ import           TamaTsuzura.Common.Document
     , nextRevisionNumber
     , revisionNumberValue
     )
-import           TamaTsuzura.Common.Quantity (clampNonNegativeInt, zeroNonNegativeInt)
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , clampNonNegativeInt64
+    , onePositiveInt
+    , zeroNonNegativeInt
+    )
 import           TamaTsuzura.Common.Revision
     ( ContentHash
+    , PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
     , RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
     , RevisionDetail(..)
@@ -57,6 +69,7 @@ import           TamaTsuzura.Common.Revision
     , mkContentHash
     , mkOptionalRevisionNote
     , mkOptionalSnapshotLabel
+    , mkPruneKeepLatest
     , mkRevisionId
     , mkRevisionNote
     , mkSnapshotLabel
@@ -85,11 +98,13 @@ import           TamaTsuzura.Common.Validation
     , ShareValidationError(..)
     , ValidationError(..)
     , contentHashHexLength
+    , maxPruneKeepLatest
     , maxRevisionIdLength
     , maxRevisionNoteLength
     , maxSharePasscodeBytes
     , maxShareTokenLength
     , maxSnapshotLabelLength
+    , minPruneKeepLatest
     , minRevisionNumber
     , minSharePasscodeLength
     , minShareTokenLength
@@ -397,6 +412,71 @@ spec = do
                             ]
                     (Aeson.decode (Aeson.encode negativeCountsJson) :: Maybe RevisionSummary) `shouldBe` Nothing
                 _ -> expectationFailure "Expected sample revision DTO components to construct successfully"
+
+        it "round-trips M93 PruneRevisionsRequest / PruneRevisionsResponse JSON and validates RawPruneRevisionsRequest" $ do
+            docId <- either (fail . show) pure (mkDocumentId "doc-prune-1")
+            k5 <- either (fail . show) pure (mkPruneKeepLatest 5)
+            r3 <- either (fail . show) pure (mkRevisionNumber 3)
+            r10 <- either (fail . show) pure (mkRevisionNumber 10)
+            let reqKeep :: PruneRevisionsRequest
+                reqKeep = PruneRevisionsRequest
+                    { target       = PruneKeepLatest k5
+                    , baseRevision = Just r10
+                    , dryRun       = True
+                    }
+                reqBefore :: PruneRevisionsRequest
+                reqBefore = PruneRevisionsRequest
+                    { target       = PruneBeforeRevision r3
+                    , baseRevision = Nothing
+                    , dryRun       = False
+                    }
+                resp :: PruneRevisionsResponse
+                resp = PruneRevisionsResponse
+                    { documentId                = docId
+                    , deletedCount              = clampNonNegativeInt 7
+                    , remainingCount            = k5
+                    , freedBytes                = clampNonNegativeInt64 4096
+                    , deletedNamedSnapshotCount = clampNonNegativeInt 2
+                    , oldestRemainingRevision   = r3
+                    , currentRevision           = r10
+                    , storageBytes              = clampNonNegativeInt64 1024
+                    , dryRun                    = False
+                    }
+            Aeson.decode (Aeson.encode reqKeep) `shouldBe` Just reqKeep
+            Aeson.decode (Aeson.encode reqBefore) `shouldBe` Just reqBefore
+            Aeson.decode (Aeson.encode resp) `shouldBe` Just resp
+            Aeson.decode (Aeson.encode (Aeson.toJSON reqKeep)) `shouldBe` Just reqKeep
+            Aeson.decode (Aeson.encode (Aeson.toJSON resp)) `shouldBe` Just resp
+
+            -- Reject conflicting or missing targets in direct FromJSON and Raw validator
+            (Aeson.decode "{\"keep_latest\":1,\"before_revision\":2}" :: Maybe PruneRevisionsRequest) `shouldBe` Nothing
+            (Aeson.decode "{}" :: Maybe PruneRevisionsRequest) `shouldBe` Nothing
+            (Aeson.decode "{\"keep_latest\":0}" :: Maybe PruneRevisionsRequest) `shouldBe` Nothing
+            mkPruneKeepLatest (minPruneKeepLatest - 1)
+                `shouldBe` Left (RevisionValError (InvalidPruneKeepLatest 0 minPruneKeepLatest maxPruneKeepLatest))
+            mkPruneKeepLatest (maxPruneKeepLatest + 1)
+                `shouldBe` Left (RevisionValError (InvalidPruneKeepLatest (maxPruneKeepLatest + 1) minPruneKeepLatest maxPruneKeepLatest))
+            validationErrorField (RevisionValError PruneRevisionsMissingTarget) `shouldBe` "keep_latest"
+            validationErrorField (RevisionValError PruneRevisionsConflictingTarget) `shouldBe` "keep_latest"
+
+            validateRawPruneRevisionsRequest (RawPruneRevisionsRequest (Just 5) Nothing (Just 10) True)
+                `shouldBe` Right reqKeep
+            validateRawPruneRevisionsRequest (RawPruneRevisionsRequest Nothing (Just 3) Nothing False)
+                `shouldBe` Right reqBefore
+            case validateRawPruneRevisionsRequest (RawPruneRevisionsRequest Nothing Nothing Nothing False) of
+                Left _  -> pure ()
+                Right _ -> expectationFailure "Expected missing target to fail validation"
+            case validateRawPruneRevisionsRequest (RawPruneRevisionsRequest (Just 1) (Just 2) Nothing False) of
+                Left _  -> pure ()
+                Right _ -> expectationFailure "Expected conflicting targets to fail validation"
+            case validateRawPruneRevisionsRequest (RawPruneRevisionsRequest (Just 0) Nothing Nothing False) of
+                Left _  -> pure ()
+                Right _ -> expectationFailure "Expected keep_latest=0 to fail validation"
+
+            -- Also verify onePositiveInt works cleanly
+            let respMin :: PruneRevisionsResponse
+                respMin = resp { remainingCount = onePositiveInt }
+            Aeson.decode (Aeson.encode respMin) `shouldBe` Just respMin
 
         it "counts added and removed lines consistently across generateDiff, renderUnifiedDiff, and reverseParsedDiff (QuickCheck)" $
             withMaxSuccess 100 $ property $

@@ -80,15 +80,24 @@ import           TamaTsuzura.Common.Document
     , mkTagSetFromTexts
     , revisionNumberValue
     )
-import           TamaTsuzura.Common.Quantity        (nonNegativeIntValue)
+import           TamaTsuzura.Common.Quantity
+    ( nonNegativeInt64Value
+    , nonNegativeIntValue
+    , onePositiveInt
+    , positiveIntValue
+    )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
+    , RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
     , UpdateRevisionMetadataRequest(..)
     , defaultRestoreRevisionRequest
+    , mkPruneKeepLatest
     , mkRevisionNote
     , mkSnapshotLabel
     )
@@ -113,27 +122,35 @@ import           TamaTsuzura.Server.Auth.Crypto
 import           TamaTsuzura.Server.Config                 (AuthSessionConfig(..), defaultAuthSessionConfig)
 import           TamaTsuzura.Server.Middleware.AuthContext (csrfHeaderName)
 import           TamaTsuzura.Server.Storage
-    ( RevisionListFilter(..)
+    ( QuotaKind(..)
+    , RevisionListFilter(..)
     , StorageConfig(..)
     , StorageError(..)
     , StorageHandle
+    , StorageRecalculateReport(..)
+    , UserStorageQuotas(..)
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
     , createDocumentAt
     , defaultRevisionListFilter
     , defaultStorageConfig
+    , defaultUserStorageQuotas
     , getDocument
     , getDocumentRevision
     , getDocumentRevisionWithContext
+    , getUserStorageUsage
     , inMemoryStorageConfig
     , listDocumentRevisions
     , listDocumentRevisionsFiltered
     , listDocumentRevisionsFilteredWithCursor
     , mkBusyTimeoutMs
     , permanentDeleteDocument
+    , pruneDocumentRevisions
+    , recalculateStorageUsage
     , restoreDocumentRevisionAt
     , softDeleteDocumentAt
     , storageErrorToApiError
+    , totalStorageBytes
     , updateDocumentAt
     , updateRevisionMetadata
     , withStorage
@@ -156,6 +173,7 @@ revisionSpec = do
     revisionApiSpec
     m68RevisionPhase1Spec
     m80RevisionCursorPaginationSpec
+    m93RevisionPruningSpec
 
 revisionParamParserSpec :: Spec
 revisionParamParserSpec = describe "Revision query and path parameter validation" $ do
@@ -1975,6 +1993,268 @@ registerTestUser uname = do
                 [] -> do
                     liftIO (expectationFailure "Malformed Set-Cookie header")
                     liftIO (fail "Unreachable after expectationFailure")
+
+m93RevisionPruningSpec :: Spec
+m93RevisionPruningSpec = describe "M93 Phase 1: pruning past revisions (storage, quota, reconstruction, and HTTP API)" $ do
+    it "prunes revisions contiguously (dry-run, keep_latest, before_revision), clears latest checkpoint, keeps remaining diffs/compare/restore/custom-context working, unlocks revision quota, and preserves exact storage_bytes" $
+        withTempDbPath "m93-prune-storage.sqlite3" $ \ dbPath -> do
+            let tightQuotas :: UserStorageQuotas
+                tightQuotas = defaultUserStorageQuotas { maxRevisionsPerDocument = 21 }
+                cfg :: StorageConfig
+                cfg = (defaultStorageConfig dbPath) { quotas = tightQuotas }
+            _ <- mustRight =<< withStorage cfg (\ storage -> do
+                ownerId <- seedUser storage "u-m93-prune" "m93_prune_user"
+                docId <- mustRight (mkDocumentId "doc-m93-big")
+                let t0 :: UTCTime
+                    t0 = utcAt 2026 12 1 10 0 0
+                tInit <- mustRight (mkDocumentTitle "Rev 1")
+                lbl2 <- mustRight (mkSnapshotLabel "draft-2")
+                lbl18 <- mustRight (mkSnapshotLabel "draft-18")
+                _ <- mustRight =<< createDocumentAt storage ownerId docId t0 CreateDocumentRequest
+                    { title         = tInit
+                    , body          = DocumentBody ("line 1\n" <> Txt.replicate 400 "a" <> "\n")
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = False
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                -- Create r2..r21 (r20 hits the checkpoint interval and stores snapshot_body; r21 reaches tight quota=21)
+                forM_ ([2 .. 21] :: [Int]) $ \ n -> do
+                    ttl <- mustRight (mkDocumentTitle ("Rev " <> Txt.pack (show n)))
+                    let mLbl = case n of
+                            2  -> Just lbl2
+                            18 -> Just lbl18
+                            _  -> Nothing
+                    _ <- mustRight =<< updateDocumentAt storage ownerId docId (utcAt 2026 12 1 10 n 0) UpdateDocumentRequest
+                        { title         = ttl
+                        , body          = DocumentBody ("rev " <> Txt.pack (show n) <> "\n" <> Txt.replicate 400 (Txt.pack (show (n `mod` 10))) <> "\n")
+                        , format        = FormatMarkdown
+                        , folder        = Nothing
+                        , tags          = emptyTagSet
+                        , isPinned      = Nothing
+                        , baseRevision  = Nothing
+                        , baseUpdatedAt = Nothing
+                        , revisionNote  = Nothing
+                        , snapshotLabel = mLbl
+                        }
+                    pure ()
+                -- Saving r22 fails with QuotaRevisionsPerDocument while all 21 revisions are present
+                ttl22 <- mustRight (mkDocumentTitle "Rev 22")
+                eQuotaHit <- updateDocumentAt storage ownerId docId (utcAt 2026 12 1 11 0 0) UpdateDocumentRequest
+                    { title = ttl22, body = DocumentBody "rev 22\n", format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing }
+                eQuotaHit `shouldBe` Left (UserQuotaExceeded (QuotaRevisionsPerDocument 21))
+
+                usageBefore <- mustRight =<< getUserStorageUsage storage ownerId
+                keep5 <- mustRight (mkPruneKeepLatest 5)
+
+                -- 1. Dry-run keep_latest=5 (r1..r16 deleted, r17..r21 kept; r2 is a named snapshot, r18 is kept)
+                dry5 <- mustRight =<< pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneKeepLatest keep5, baseRevision = Nothing, dryRun = True }
+                dry5.dryRun `shouldBe` True
+                nonNegativeIntValue dry5.deletedCount `shouldBe` 16
+                positiveIntValue dry5.remainingCount `shouldBe` 5
+                nonNegativeIntValue dry5.deletedNamedSnapshotCount `shouldBe` 1
+                revisionNumberValue dry5.oldestRemainingRevision `shouldBe` 17
+                revisionNumberValue dry5.currentRevision `shouldBe` 21
+                nonNegativeInt64Value dry5.freedBytes `shouldSatisfy` (> 0)
+                usageAfterDry <- mustRight =<< getUserStorageUsage storage ownerId
+                usageAfterDry `shouldBe` usageBefore
+
+                -- 2. Apply keep_latest=5
+                res5 <- mustRight =<< pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneKeepLatest keep5, baseRevision = Nothing, dryRun = False }
+                res5.dryRun `shouldBe` False
+                nonNegativeIntValue res5.deletedCount `shouldBe` 16
+                positiveIntValue res5.remainingCount `shouldBe` 5
+                nonNegativeInt64Value res5.freedBytes `shouldBe` nonNegativeInt64Value dry5.freedBytes
+                revisionNumberValue res5.oldestRemainingRevision `shouldBe` 17
+
+                -- Verify storage_bytes & user_storage_usage have 0 drift
+                usageAfter5 <- mustRight =<< getUserStorageUsage storage ownerId
+                totalStorageBytes usageAfter5 `shouldBe` totalStorageBytes usageBefore - nonNegativeInt64Value res5.freedBytes
+                recalc5 <- mustRight =<< recalculateStorageUsage storage
+                recalc5.driftedUserCount `shouldBe` 0
+                recalc5.driftedDocumentCount `shouldBe` 0
+
+                -- 3. Verify deleted revision r16 returns RevisionNotFound, while r17..r21 reconstruct/compare/context cleanly
+                r16 <- mustRight (mkRevisionNumber 16)
+                r17 <- mustRight (mkRevisionNumber 17)
+                r18 <- mustRight (mkRevisionNumber 18)
+                r21 <- mustRight (mkRevisionNumber 21)
+                eMissing16 <- getDocumentRevision storage ownerId docId r16
+                eMissing16 `shouldBe` Left (RevisionNotFound docId r16)
+
+                d17 <- mustRight =<< getDocumentRevision storage ownerId docId r17
+                d17.summary.parentRevisionId `shouldBe` Nothing
+                toText d17.body `shouldSatisfy` Txt.isPrefixOf "rev 17\n"
+                d17.diff `shouldBe` generateUnifiedDiff "" (toText d17.body)
+                -- Custom context on pruned base revision r17 works without needing deleted r16
+                d17Ctx <- mustRight =<< getDocumentRevisionWithContext storage ownerId docId r17 10
+                d17Ctx.body `shouldBe` d17.body
+
+                cmp <- mustRight =<< compareDocumentRevisions storage ownerId docId r17 r21
+                revisionNumberValue cmp.fromRevision.revision `shouldBe` 17
+                revisionNumberValue cmp.toRevision.revision `shouldBe` 21
+
+                -- 4. Revision quota is now unlocked because actual stored count (5) < 21; next save produces monotonic r22
+                doc22 <- mustRight =<< updateDocumentAt storage ownerId docId (utcAt 2026 12 1 11 1 0) UpdateDocumentRequest
+                    { title = ttl22, body = DocumentBody "rev 22\n", format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Just r21, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing }
+                revisionNumberValue doc22.revision `shouldBe` 22
+
+                -- 5. Rollback to remaining revision r18 works and produces r23
+                doc23 <- mustRight =<< restoreDocumentRevisionAt storage ownerId docId r18 (utcAt 2026 12 1 11 2 0) defaultRestoreRevisionRequest
+                revisionNumberValue doc23.revision `shouldBe` 23
+                toText doc23.body `shouldSatisfy` Txt.isPrefixOf "rev 18\n"
+
+                -- 6. before_revision=20 deletes r17..r19 (including named snapshot r18); repeating is idempotent no-op
+                r20 <- mustRight (mkRevisionNumber 20)
+                resBefore <- mustRight =<< pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneBeforeRevision r20, baseRevision = Nothing, dryRun = False }
+                nonNegativeIntValue resBefore.deletedCount `shouldBe` 3
+                nonNegativeIntValue resBefore.deletedNamedSnapshotCount `shouldBe` 1
+                revisionNumberValue resBefore.oldestRemainingRevision `shouldBe` 20
+
+                resIdem <- mustRight =<< pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneBeforeRevision r18, baseRevision = Nothing, dryRun = False }
+                nonNegativeIntValue resIdem.deletedCount `shouldBe` 0
+                nonNegativeInt64Value resIdem.freedBytes `shouldBe` 0
+                revisionNumberValue resIdem.oldestRemainingRevision `shouldBe` 20
+
+                -- 7. before_revision > currentRev returns RevisionNotFound
+                r99 <- mustRight (mkRevisionNumber 99)
+                eFuture <- pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneBeforeRevision r99, baseRevision = Nothing, dryRun = False }
+                eFuture `shouldBe` Left (RevisionNotFound docId r99)
+
+                -- 8. keep_latest=1 leaves only r23 and clears r23 diff/snapshot with zero drift
+                resKeep1 <- mustRight =<< pruneDocumentRevisions storage ownerId docId PruneRevisionsRequest
+                    { target = PruneKeepLatest onePositiveInt, baseRevision = Nothing, dryRun = False }
+                positiveIntValue resKeep1.remainingCount `shouldBe` 1
+                revisionNumberValue resKeep1.oldestRemainingRevision `shouldBe` 23
+                recalcEnd <- mustRight =<< recalculateStorageUsage storage
+                recalcEnd.driftedUserCount `shouldBe` 0
+                recalcEnd.driftedDocumentCount `shouldBe` 0
+
+                -- 9. Single-revision (r1) document prune is a clean no-op
+                docSingle <- mustRight (mkDocumentId "doc-m93-single")
+                _ <- mustRight =<< createDocumentAt storage ownerId docSingle t0 CreateDocumentRequest
+                    { title = tInit, body = DocumentBody "single rev body\n", format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = False, revisionNote = Nothing, snapshotLabel = Nothing }
+                resSingle <- mustRight =<< pruneDocumentRevisions storage ownerId docSingle PruneRevisionsRequest
+                    { target = PruneKeepLatest onePositiveInt, baseRevision = Nothing, dryRun = False }
+                nonNegativeIntValue resSingle.deletedCount `shouldBe` 0
+                positiveIntValue resSingle.remainingCount `shouldBe` 1
+                nonNegativeInt64Value resSingle.freedBytes `shouldBe` 0
+                revisionNumberValue resSingle.oldestRemainingRevision `shouldBe` 1
+
+                -- 10. keep_latest=1 directly at checkpoint revision r20 clears non-NULL snapshot_body and accounts for it accurately
+                docCp <- mustRight (mkDocumentId "doc-m93-cp20")
+                _ <- mustRight =<< createDocumentAt storage ownerId docCp t0 CreateDocumentRequest
+                    { title = tInit, body = DocumentBody ("cp1\n" <> Txt.replicate 600 "z" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = False, revisionNote = Nothing, snapshotLabel = Nothing }
+                forM_ ([2 .. 20] :: [Int]) $ \ n -> do
+                    ttl <- mustRight (mkDocumentTitle ("CP " <> Txt.pack (show n)))
+                    _ <- mustRight =<< updateDocumentAt storage ownerId docCp (utcAt 2026 12 2 10 n 0) UpdateDocumentRequest
+                        { title = ttl, body = DocumentBody ("cp " <> Txt.pack (show n) <> "\n" <> Txt.replicate 600 "q" <> "\n"), format = FormatMarkdown, folder = Nothing, tags = emptyTagSet, isPinned = Nothing, baseRevision = Nothing, baseUpdatedAt = Nothing, revisionNote = Nothing, snapshotLabel = Nothing }
+                    pure ()
+                resCp <- mustRight =<< pruneDocumentRevisions storage ownerId docCp PruneRevisionsRequest
+                    { target = PruneKeepLatest onePositiveInt, baseRevision = Nothing, dryRun = False }
+                nonNegativeIntValue resCp.deletedCount `shouldBe` 19
+                positiveIntValue resCp.remainingCount `shouldBe` 1
+                revisionNumberValue resCp.oldestRemainingRevision `shouldBe` 20
+                nonNegativeInt64Value resCp.freedBytes `shouldSatisfy` (> 600)
+                dCp20 <- mustRight =<< getDocumentRevision storage ownerId docCp r20
+                toText dCp20.body `shouldSatisfy` Txt.isPrefixOf "cp 20\n"
+                recalcCp <- mustRight =<< recalculateStorageUsage storage
+                recalcCp.driftedUserCount `shouldBe` 0
+                recalcCp.driftedDocumentCount `shouldBe` 0
+                pure (Right ()))
+            -- Verify r20's snapshot_body was physically cleared to NULL in SQLite
+            dbStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbStr $ \ conn -> do
+                snapRows <- SQLite.query conn
+                    "SELECT snapshot_body FROM document_revisions WHERE document_id = ? AND revision = 20"
+                    (Only ("doc-m93-cp20" :: Text))
+                    :: IO [Only (Maybe Text)]
+                snapRows `shouldBe` [Only Nothing]
+
+    it "serves POST /api/documents/{id}/revisions/prune with CSRF, validation, optimistic lock, trash guard, and owner isolation" $
+        withTestApp $ \ app -> do
+            alice <- WaiTest.runSession (registerTestUser "m93_api_alice") app
+            bob <- WaiTest.runSession (registerTestUser "m93_api_bob") app
+
+            WaiTest.runSession
+                ( do
+                    let aliceRead :: Http.RequestHeaders
+                        aliceRead = [(Http.hCookie, alice.cookie)]
+                        aliceWrite :: Http.RequestHeaders
+                        aliceWrite = [(Http.hCookie, alice.cookie), (csrfHeaderName, alice.csrf)]
+                        bobWrite :: Http.RequestHeaders
+                        bobWrite = [(Http.hCookie, bob.cookie), (csrfHeaderName, bob.csrf)]
+
+                    resCreate <- sendJsonRequest Http.methodPost "/api/documents" aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                        [ "title" Aeson..= ("API Prune" :: Text)
+                        , "body"  Aeson..= ("v1\n" <> Txt.replicate 500 "a" <> "\n")
+                        , "format" Aeson..= ("markdown" :: Text)
+                        , "tags"  Aeson..= ([] :: [Text])
+                        ]
+                    WaiTest.assertStatus 201 resCreate
+                    doc1 <- liftDecode resCreate :: WaiTest.Session Document
+                    let docPath :: ByteString
+                        docPath = "/api/documents/" <> TxtEnc.encodeUtf8 (toText doc1.id)
+                        prunePath :: ByteString
+                        prunePath = docPath <> "/revisions/prune"
+
+                    forM_ ([2 .. 4] :: [Int]) $ \ n -> do
+                        resU <- sendJsonRequest Http.methodPut docPath aliceWrite $ Just $ Aeson.encode $ Aeson.object
+                            [ "title"  Aeson..= ("API Prune v" <> Txt.pack (show n))
+                            , "body"   Aeson..= ("v" <> Txt.pack (show n) <> "\n" <> Txt.replicate 500 "b" <> "\n")
+                            , "format" Aeson..= ("markdown" :: Text)
+                            , "tags"   Aeson..= ([] :: [Text])
+                            ]
+                        WaiTest.assertStatus 200 resU
+
+                    -- Missing CSRF -> 403
+                    resNoCsrf <- sendJsonRequest Http.methodPost prunePath aliceRead (Just "{\"keep_latest\":1}")
+                    WaiTest.assertStatus 403 resNoCsrf
+
+                    -- Validation errors -> 400 with field
+                    resMissing <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{}")
+                    WaiTest.assertStatus 400 resMissing
+                    resBoth <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{\"keep_latest\":1,\"before_revision\":2}")
+                    WaiTest.assertStatus 400 resBoth
+
+                    -- Cross-user isolation -> 404
+                    resBob <- sendJsonRequest Http.methodPost prunePath bobWrite (Just "{\"keep_latest\":1}")
+                    WaiTest.assertStatus 404 resBob
+
+                    -- Stale base_revision -> 409 Conflict
+                    resConflict <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{\"keep_latest\":1,\"base_revision\":2}")
+                    WaiTest.assertStatus 409 resConflict
+
+                    -- Dry-run -> 200, then actual prune -> 200
+                    resDry <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{\"keep_latest\":2,\"base_revision\":4,\"dry_run\":true}")
+                    WaiTest.assertStatus 200 resDry
+                    dryBody <- liftDecode resDry :: WaiTest.Session PruneRevisionsResponse
+                    liftEq dryBody.dryRun True
+                    liftEq (nonNegativeIntValue dryBody.deletedCount) 2
+                    liftEq (positiveIntValue dryBody.remainingCount) 2
+
+                    resApply <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{\"keep_latest\":2,\"base_revision\":4,\"dry_run\":false}")
+                    WaiTest.assertStatus 200 resApply
+                    applyBody <- liftDecode resApply :: WaiTest.Session PruneRevisionsResponse
+                    liftEq applyBody.dryRun False
+                    liftEq (nonNegativeIntValue applyBody.deletedCount) 2
+                    liftEq (revisionNumberValue applyBody.oldestRemainingRevision) 3
+                    liftSatisfy (nonNegativeInt64Value applyBody.freedBytes) (> 0)
+
+                    -- Move to trash -> prune returns 409 DocumentInTrash
+                    resDel <- sendJsonRequest Http.methodDelete docPath aliceWrite Nothing
+                    WaiTest.assertStatus 200 resDel
+                    resTrashPrune <- sendJsonRequest Http.methodPost prunePath aliceWrite (Just "{\"keep_latest\":1}")
+                    WaiTest.assertStatus 409 resTrashPrune
+                )
+                app
 
 sendJsonRequest ::
        Http.Method

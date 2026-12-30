@@ -104,7 +104,10 @@ import           TamaTsuzura.Common.Quantity
     , zeroNonNegativeInt64
     )
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
+    , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
@@ -515,6 +518,30 @@ openApiContractSpec = describe "M77 Phase 3 (RF-API-03): Servant <-> OpenAPI 3.0
         assertJsonMatchesSchema doc "RevisionListResponse" (RevisionListResponse [revSummary] (clampNonNegativeInt 1) Nothing)
         assertJsonMatchesSchema doc "RevisionListResponse" (RevisionListResponse [revSummary] (clampNonNegativeInt 1) (Just sampleCursor))
         assertJsonMatchesSchema doc "RevisionCompareResponse" (RevisionCompareResponse docId revSummary revSummary emptyUnifiedDiff)
+        assertJsonMatchesSchema doc "PruneRevisionsRequest"
+            PruneRevisionsRequest
+                { target       = PruneKeepLatest onePositiveInt
+                , baseRevision = Just initialRevisionNumber
+                , dryRun       = True
+                }
+        assertJsonMatchesSchema doc "PruneRevisionsRequest"
+            PruneRevisionsRequest
+                { target       = PruneBeforeRevision initialRevisionNumber
+                , baseRevision = Nothing
+                , dryRun       = False
+                }
+        assertJsonMatchesSchema doc "PruneRevisionsResponse"
+            PruneRevisionsResponse
+                { documentId                = docId
+                , deletedCount              = clampNonNegativeInt 4
+                , remainingCount            = onePositiveInt
+                , freedBytes                = zeroNonNegativeInt64
+                , deletedNamedSnapshotCount = zeroNonNegativeInt
+                , oldestRemainingRevision   = initialRevisionNumber
+                , currentRevision           = initialRevisionNumber
+                , storageBytes              = zeroNonNegativeInt64
+                , dryRun                    = False
+                }
         assertJsonMatchesSchema doc "DocumentShareInfo" shareInfo
         assertJsonMatchesSchema doc "DocumentShareStatusResponse" ShareNotShared
         assertJsonMatchesSchema doc "DocumentShareStatusResponse" (ShareActive shareInfo)

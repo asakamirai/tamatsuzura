@@ -460,17 +460,31 @@ checkCreateQuotaInTx quotas ownerId addedBytes = do
         txThrowError (UserQuotaExceeded (QuotaDocumentsPerUser quotas.maxDocumentsPerUser))
     checkStorageDeltaQuotaInTx quotas ownerId addedBytes
 
--- | 追記型リビジョン番号 ('currentRev' == 既存リビジョン件数) とユーザー別総容量クォータを検証する。
+-- | 追記型リビジョン番号と実存続リビジョン件数およびユーザー別総容量クォータを検証する。
+-- 通常経路 (@currentRev < maxRevisionsPerDocument@) では O(1) 比較のみで追加クエリを発行せず、
+-- リビジョン番号が上限以上となった場合のみ @document_revisions@ の実存続件数を照会することで、
+-- 過去リビジョン削除 (M93) 後の継続保存と通常保存の負荷ゼロを両立する。
 checkRevisionAndStorageQuotaInTx ::
        UserStorageQuotas
     -> UserId
+    -> DocumentId
     -> RevisionNumber
     -> Bool
     -> Int64
     -> StorageTx m ()
-checkRevisionAndStorageQuotaInTx quotas ownerId currentRev addsRevision deltaBytes
-    | addsRevision && revisionNumberValue currentRev >= quotas.maxRevisionsPerDocument =
-        txThrowError (UserQuotaExceeded (QuotaRevisionsPerDocument quotas.maxRevisionsPerDocument))
+checkRevisionAndStorageQuotaInTx quotas ownerId docId currentRev addsRevision deltaBytes
+    | addsRevision && revisionNumberValue currentRev >= quotas.maxRevisionsPerDocument = do
+        countRows <- txQuery
+            "SELECT COUNT(*) FROM document_revisions WHERE document_id = ?"
+            (Only (toText docId))
+            :: StorageTx m [Only Int]
+        let storedRevs :: Int
+            storedRevs = case countRows of
+                [Only n] -> n
+                _        -> revisionNumberValue currentRev
+        if storedRevs >= quotas.maxRevisionsPerDocument
+            then txThrowError (UserQuotaExceeded (QuotaRevisionsPerDocument quotas.maxRevisionsPerDocument))
+            else checkStorageDeltaQuotaInTx quotas ownerId deltaBytes
     | otherwise =
         checkStorageDeltaQuotaInTx quotas ownerId deltaBytes
 

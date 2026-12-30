@@ -168,6 +168,7 @@ import           TamaTsuzura.Common.Api.Raw
     , RawDeleteTagRequest
     , RawDocumentBatchRequest
     , RawLoginRequest
+    , RawPruneRevisionsRequest
     , RawRegisterRequest
     , RawRenameFolderRequest
     , RawRenameTagRequest
@@ -198,7 +199,8 @@ import           TamaTsuzura.Common.Preferences
     , UserPreferencesResponse
     )
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse
+    ( PruneRevisionsResponse
+    , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
     , RevisionSummary
@@ -586,6 +588,10 @@ type DocumentRevisionsApi
         :> SessionAuth
         :> QueryRecord CompareRevisionsQueryTag CompareRevisionsQuery
         :> Get '[JSON] RevisionCompareResponse
+      :<|> "prune"
+        :> SessionCsrfAuth
+        :> ReqBody '[JSON] RawPruneRevisionsRequest
+        :> Post '[JSON] PruneRevisionsResponse
       :<|> Capture "revision" RevisionNumberParam
         :> DocumentRevisionByNumberApi
 
@@ -934,6 +940,8 @@ resolveApiRoutePolicy method segs = case (method, segs) of
         writeAuthPolicy
     (m, ["api", "documents", _, "revisions"]) | m == Http.methodGet ->
         readAuthPolicy
+    (m, ["api", "documents", _, "revisions", "prune"]) | m == Http.methodPost ->
+        writeAuthPolicy
     (m, ["api", "documents", _, "revisions", _]) | m == Http.methodGet ->
         readAuthPolicy
     (m, ["api", "documents", _, "revisions", _, "metadata"]) | m == Http.methodPut ->

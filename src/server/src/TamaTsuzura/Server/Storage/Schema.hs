@@ -11,7 +11,7 @@ module TamaTsuzura.Server.Storage.Schema
     , currentSchemaVersion
       -- * 初期スキーマ一括適用
     , applyInitialSchema
-      -- * テーブル・インデックス・トリガ DDL (新世代 v19)
+      -- * テーブル・インデックス・トリガ DDL (新世代 v20)
     , createUsersTableSql
     , createSessionsTableSql
     , createDocumentsTableSql
@@ -79,11 +79,11 @@ instance Show SchemaVersion where
 minSupportedSchemaVersion :: Int
 minSupportedSchemaVersion = 19
 
--- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@ = 19)。
+-- | 本バイナリが期待・サポートする SQLite スキーマバージョン (@PRAGMA user_version@ = 20)。
 currentSchemaVersion :: Int
-currentSchemaVersion = 19
+currentSchemaVersion = 20
 
--- | 未初期化 DB (@user_version = 0@ かつ空テーブル) に対して新世代 v19 スキーマの
+-- | 未初期化 DB (@user_version = 0@ かつ空テーブル) に対して新世代 v20 スキーマの
 -- 全テーブル・索引・外部コンテンツ FTS5 トリガを一括適用する。
 applyInitialSchema :: StorageTx 'ReadWrite ()
 applyInitialSchema = do
@@ -251,7 +251,7 @@ createDocumentTagsOwnerTagIndexSql =
     "CREATE INDEX IF NOT EXISTS idx_document_tags_owner_tag\
     \ ON document_tags (owner_id, tag, document_id)"
 
--- | @document_revisions@ テーブル DDL。
+-- | @document_revisions@ テーブル DDL (v20: 過去リビジョン削除後の最古残存版で @parent_revision_id IS NULL@ を許容)。
 createDocumentRevisionsTableSql :: SQLite.Query
 createDocumentRevisionsTableSql =
     -- parent_revision_id は深いリビジョン連鎖の CASCADE 削除で SQLite 再帰上限 (1000) を
@@ -271,7 +271,7 @@ createDocumentRevisionsTableSql =
     \ snapshot_label TEXT,\
     \ added_lines INTEGER NOT NULL DEFAULT 0 CHECK (added_lines >= 0),\
     \ removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0),\
-    \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
+    \ CHECK (revision > 1 OR parent_revision_id IS NULL),\
     \ UNIQUE (document_id, revision),\
     \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
     \ FOREIGN KEY (parent_revision_id) REFERENCES document_revisions(id) DEFERRABLE INITIALLY DEFERRED\

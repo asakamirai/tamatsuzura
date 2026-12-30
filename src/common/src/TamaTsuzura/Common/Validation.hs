@@ -39,6 +39,8 @@ module TamaTsuzura.Common.Validation
     , contentHashHexLength
     , minDiffContextLines
     , maxDiffContextLines
+    , minPruneKeepLatest
+    , maxPruneKeepLatest
     , minTrashRetentionDays
     , maxTrashRetentionDays
     , minShareTokenLength
@@ -207,6 +209,14 @@ minDiffContextLines = 0
 -- モバイル・共有ホスティング CGI での過剰なレスポンス膨張を防ぐ上限。
 maxDiffContextLines :: Int
 maxDiffContextLines = 50
+
+-- | 過去リビジョン削除 API (@keep_latest@) で残存させる最新リビジョン件数の下限 (1 = 最新版のみ残す)。
+minPruneKeepLatest :: Int
+minPruneKeepLatest = 1
+
+-- | 過去リビジョン削除 API (@keep_latest@) で残存させる最新リビジョン件数の上限。
+maxPruneKeepLatest :: Int
+maxPruneKeepLatest = 1000000
 
 -- | コンテンツハッシュ (SHA-256 小文字 16 進表現) の固定文字数。
 contentHashHexLength :: Int
@@ -499,6 +509,12 @@ data RevisionValidationError
       -- ^ 名前付きスナップショットラベルに改行・タブ・NUL などの制御文字が含まれている
     | InvalidContentHash !Text
       -- ^ コンテンツハッシュが 64 文字の小文字 16 進文字列 (SHA-256) ではない
+    | PruneRevisionsMissingTarget
+      -- ^ 過去リビジョン削除で @keep_latest@ と @before_revision@ のどちらも指定されていない
+    | PruneRevisionsConflictingTarget
+      -- ^ 過去リビジョン削除で @keep_latest@ と @before_revision@ が同時指定された
+    | InvalidPruneKeepLatest !Int !Int !Int
+      -- ^ @keep_latest@ が許容範囲外である (実際値, 下限, 上限)
     deriving (Eq)
 
 instance ToText RevisionValidationError where
@@ -524,6 +540,12 @@ instance ToText RevisionValidationError where
         "Snapshot label must not contain control characters"
     toText (InvalidContentHash raw) =
         "Content hash must be a " <> showInt contentHashHexLength <> "-character lowercase hexadecimal SHA-256 digest: " <> raw
+    toText PruneRevisionsMissingTarget =
+        "Specify either keep_latest or before_revision"
+    toText PruneRevisionsConflictingTarget =
+        "Cannot specify both keep_latest and before_revision"
+    toText (InvalidPruneKeepLatest actual low high) =
+        "keep_latest " <> showInt actual <> " is out of range (" <> showInt low <> ".." <> showInt high <> ")"
 
 instance Show RevisionValidationError where
     show = Txt.unpack . toText
@@ -754,6 +776,9 @@ revisionErrorField EmptySnapshotLabel               = "snapshot_label"
 revisionErrorField SnapshotLabelTooLong{}           = "snapshot_label"
 revisionErrorField SnapshotLabelContainsControlChar = "snapshot_label"
 revisionErrorField InvalidContentHash{}             = "content_hash"
+revisionErrorField PruneRevisionsMissingTarget      = "keep_latest"
+revisionErrorField PruneRevisionsConflictingTarget  = "keep_latest"
+revisionErrorField InvalidPruneKeepLatest{}         = "keep_latest"
 
 templateErrorField :: TemplateValidationError -> Text
 templateErrorField EmptyTemplateId                  = "id"

@@ -18,6 +18,9 @@ import           TamaTsuzura.Server.Storage.Error (StorageError(..))
 import           TamaTsuzura.Server.Storage.Schema
     ( SchemaVersion(..)
     , applyInitialSchema
+    , createRevisionsCheckpointIndexSql
+    , createRevisionsParentIndexSql
+    , createRevisionsSnapshotLabelIndexSql
     , currentSchemaVersion
     , minSupportedSchemaVersion
     )
@@ -33,9 +36,49 @@ import           TamaTsuzura.Server.Storage.Tx
 
 -- | 新世代スキーマ (v19 以降) の宣言的マイグレーション一覧 (移行後バージョンの厳密昇順)。
 -- ファントム型 @StorageTx 'ReadWrite ()@ で書き込みトランザクション内実行をコンパイル時保証する。
--- v19 が新世代ベースラインであるため現時点は空であり、v20 以降の増分移行をここへ順次追加する。
 schemaMigrations :: [(SchemaVersion, StorageTx 'ReadWrite ())]
-schemaMigrations = []
+schemaMigrations =
+    [ (SchemaVersion 20, migrateV19ToV20)
+    ]
+
+-- | v19 -> v20 移行: 過去リビジョン削除後の最古残存リビジョン (@revision > 1@) で
+-- @parent_revision_id IS NULL@ を許容するよう @document_revisions@ の @CHECK@ 制約を緩和する (M93)。
+-- 既存の全行・インデックス・外部キー制約を無損失で引き継ぐ。
+migrateV19ToV20 :: StorageTx 'ReadWrite ()
+migrateV19ToV20 = do
+    txExecute_
+        "CREATE TABLE document_revisions_v20 (\
+        \ id TEXT PRIMARY KEY NOT NULL CHECK (length(id) >= 1),\
+        \ document_id TEXT NOT NULL,\
+        \ revision INTEGER NOT NULL CHECK (revision >= 1),\
+        \ parent_revision_id TEXT,\
+        \ title TEXT NOT NULL,\
+        \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+        \ diff TEXT NOT NULL,\
+        \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
+        \ created_at INTEGER NOT NULL,\
+        \ snapshot_body TEXT,\
+        \ note TEXT,\
+        \ snapshot_label TEXT,\
+        \ added_lines INTEGER NOT NULL DEFAULT 0 CHECK (added_lines >= 0),\
+        \ removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0),\
+        \ CHECK (revision > 1 OR parent_revision_id IS NULL),\
+        \ UNIQUE (document_id, revision),\
+        \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
+        \ FOREIGN KEY (parent_revision_id) REFERENCES document_revisions_v20(id) DEFERRABLE INITIALLY DEFERRED\
+        \)"
+    txExecute_
+        "INSERT INTO document_revisions_v20\
+        \ (id, document_id, revision, parent_revision_id, title, format, diff, content_hash,\
+        \  created_at, snapshot_body, note, snapshot_label, added_lines, removed_lines)\
+        \ SELECT id, document_id, revision, parent_revision_id, title, format, diff, content_hash,\
+        \        created_at, snapshot_body, note, snapshot_label, added_lines, removed_lines\
+        \ FROM document_revisions"
+    txExecute_ "DROP TABLE document_revisions"
+    txExecute_ "ALTER TABLE document_revisions_v20 RENAME TO document_revisions"
+    txExecute_ createRevisionsParentIndexSql
+    txExecute_ createRevisionsCheckpointIndexSql
+    txExecute_ createRevisionsSnapshotLabelIndexSql
 
 -- | 書き込みトランザクションや永続 PRAGMA 変更を一切行わず、読み取り専用クエリのみで
 -- データベースのスキーマバージョン互換性を検証する (M77 RF-DB-06 非破壊安全ガード)。

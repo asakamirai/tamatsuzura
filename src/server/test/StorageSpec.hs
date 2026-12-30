@@ -116,13 +116,18 @@ import           TamaTsuzura.Common.Quantity
     , mkTrashRetentionDays
     , nonNegativeInt64Value
     , nonNegativeIntValue
+    , onePositiveInt
     , positiveInt64Value
     , positiveIntValue
     , trashRetentionDaysValue
     , zeroNonNegativeInt
     )
 import           TamaTsuzura.Common.Revision
-    ( UpdateRevisionMetadataRequest(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
+    , RevisionDetail(..)
+    , UpdateRevisionMetadataRequest(..)
     , defaultRestoreRevisionRequest
     , mkRevisionNote
     , mkSnapshotLabel
@@ -183,6 +188,7 @@ import           TamaTsuzura.Server.Storage
     , deleteTag
     , deleteTemplate
     , getDocument
+    , getDocumentRevision
     , getTemplate
     , getUserPreferences
     , getUserStorageUsage
@@ -202,6 +208,7 @@ import           TamaTsuzura.Server.Storage
     , mkBusyTimeoutMs
     , mkUserStorageQuotas
     , permanentDeleteDocument
+    , pruneDocumentRevisions
     , purgeExpiredTrashForUserAt
     , purgeTrashedDocumentsAt
     , purgeTrashedDocumentsByUserRetentionAt
@@ -262,7 +269,7 @@ import           TamaTsuzura.Server.Storage.Tx
     )
 import           TamaTsuzura.Server.Storage.Usage      (computeExactUserStorageBytesInTx, userStorageBytesInTx)
 import           TamaTsuzura.Server.TextUtil           (asciiToLower, escapeLikePattern)
-import           Test.Hspec                        (Spec, describe, it, shouldBe, shouldNotBe, shouldSatisfy)
+import           Test.Hspec                        (Spec, describe, expectationFailure, it, shouldBe, shouldNotBe, shouldSatisfy)
 
 storageSpec :: Spec
 storageSpec = do
@@ -2908,6 +2915,121 @@ m75MigrationAndSetBasedSqlSpec = describe "M75/M77 declarative migration table a
         let versions :: [Int]
             versions = map (\ (SchemaVersion v, _) -> v) schemaMigrations
         versions `shouldBe` [minSupportedSchemaVersion + 1 .. currentSchemaVersion]
+
+    it "M93 Phase 1: losslessly migrates a real v19 DB (strict parent_revision_id CHECK) to v20 and supports pruning past revisions" $
+        withTempDbPath "m93-migrate-v19-v20.sqlite3" $ \ dbPath -> do
+            let cfg :: StorageConfig
+                cfg = defaultStorageConfig dbPath
+                t0 :: UTCTime
+                t0 = utcAt 2026 12 20 10 0 0 0
+                t1 :: UTCTime
+                t1 = utcAt 2026 12 20 10 5 0 0
+                t2 :: UTCTime
+                t2 = utcAt 2026 12 20 10 10 0 0
+            docId <- mustRight (mkDocumentId "doc-v19-migrate")
+            alice <- mustRight =<< withStorage cfg (\ storage -> do
+                u <- seedUser storage "u-v19-alice" "v19_alice"
+                _ <- seedDoc storage u (toText docId) t0 "v19 初版" "line 1\n" Nothing ["tag1"]
+                t1Title <- mustRight (mkDocumentTitle "v19 第2版")
+                t2Title <- mustRight (mkDocumentTitle "v19 第3版")
+                lbl <- mustRight (mkSnapshotLabel "milestone")
+                _ <- mustRight =<< updateDocumentAt storage u docId t1 UpdateDocumentRequest
+                    { title         = t1Title
+                    , body          = DocumentBody "line 1\nline 2\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
+                    , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Just lbl
+                    }
+                _ <- mustRight =<< updateDocumentAt storage u docId t2 UpdateDocumentRequest
+                    { title         = t2Title
+                    , body          = DocumentBody "line 1\nline 2\nline 3\n"
+                    , format        = FormatMarkdown
+                    , folder        = Nothing
+                    , tags          = emptyTagSet
+                    , isPinned      = Nothing
+                    , baseRevision  = Nothing
+                    , baseUpdatedAt = Nothing
+                    , revisionNote  = Nothing
+                    , snapshotLabel = Nothing
+                    }
+                pure (Right u))
+
+            -- Rewrite document_revisions back to exact v19 strict CHECK constraint and PRAGMA user_version = 19
+            dbPathStr <- OS.decodeFS dbPath
+            SQLite.withConnection dbPathStr $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                SQLite.execute_ conn "BEGIN IMMEDIATE"
+                SQLite.execute_ conn
+                    "CREATE TABLE document_revisions_v19 (\
+                    \ id TEXT PRIMARY KEY NOT NULL CHECK (length(id) >= 1),\
+                    \ document_id TEXT NOT NULL,\
+                    \ revision INTEGER NOT NULL CHECK (revision >= 1),\
+                    \ parent_revision_id TEXT,\
+                    \ title TEXT NOT NULL,\
+                    \ format TEXT NOT NULL CHECK (format IN ('markdown', 'plain_text')),\
+                    \ diff TEXT NOT NULL,\
+                    \ content_hash TEXT NOT NULL CHECK (length(content_hash) = 64 AND content_hash NOT GLOB '*[^0-9a-f]*'),\
+                    \ created_at INTEGER NOT NULL,\
+                    \ snapshot_body TEXT,\
+                    \ note TEXT,\
+                    \ snapshot_label TEXT,\
+                    \ added_lines INTEGER NOT NULL DEFAULT 0 CHECK (added_lines >= 0),\
+                    \ removed_lines INTEGER NOT NULL DEFAULT 0 CHECK (removed_lines >= 0),\
+                    \ CHECK ((revision = 1 AND parent_revision_id IS NULL) OR (revision > 1 AND parent_revision_id IS NOT NULL)),\
+                    \ UNIQUE (document_id, revision),\
+                    \ FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,\
+                    \ FOREIGN KEY (parent_revision_id) REFERENCES document_revisions_v19(id) DEFERRABLE INITIALLY DEFERRED\
+                    \)"
+                SQLite.execute_ conn
+                    "INSERT INTO document_revisions_v19 SELECT * FROM document_revisions"
+                SQLite.execute_ conn "DROP TABLE document_revisions"
+                SQLite.execute_ conn "ALTER TABLE document_revisions_v19 RENAME TO document_revisions"
+                SQLite.execute_ conn "PRAGMA user_version = 19"
+                SQLite.execute_ conn "COMMIT"
+
+            -- Opening with Storage triggers automatic v19 -> v20 migration
+            _ <- mustRight =<< withStorage cfg (\ storage -> do
+                pragmas <- mustRight =<< inspectStoragePragmas storage
+                pragmas.userVersion `shouldBe` 20
+                r1 <- mustRight (mkRevisionNumber 1)
+                d1 <- mustRight =<< getDocumentRevision storage alice docId r1
+                d1.body `shouldBe` DocumentBody "line 1\n"
+                pruned <- mustRight =<< pruneDocumentRevisions storage alice docId PruneRevisionsRequest
+                    { target       = PruneKeepLatest onePositiveInt
+                    , baseRevision = Nothing
+                    , dryRun       = False
+                    }
+                nonNegativeIntValue pruned.deletedCount `shouldBe` 2
+                positiveIntValue pruned.remainingCount `shouldBe` 1
+                nonNegativeIntValue pruned.deletedNamedSnapshotCount `shouldBe` 1
+                revisionNumberValue pruned.oldestRemainingRevision `shouldBe` 3
+                revisionNumberValue pruned.currentRevision `shouldBe` 3
+                nonNegativeInt64Value pruned.freedBytes `shouldSatisfy` (> 0)
+                pure (Right ()))
+
+            SQLite.withConnection dbPathStr $ \ conn -> do
+                SQLite.execute_ conn "PRAGMA foreign_keys = ON"
+                fkRows <- SQLite.query_ conn "PRAGMA foreign_key_check" :: IO [(Text, Int, Text, Int)]
+                fkRows `shouldBe` []
+                icRows <- SQLite.query_ conn "PRAGMA integrity_check" :: IO [Only Text]
+                icRows `shouldBe` [Only "ok"]
+                ddlRows <- SQLite.query_ conn "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'document_revisions'" :: IO [Only Text]
+                case ddlRows of
+                    [Only ddl] -> do
+                        ddl `shouldSatisfy` (not . Txt.isInfixOf "document_revisions_v20")
+                        ddl `shouldSatisfy` (\ d -> Txt.isInfixOf "REFERENCES \"document_revisions\"(id)" d || Txt.isInfixOf "REFERENCES document_revisions(id)" d)
+                    other -> expectationFailure ("Unexpected DDL rows: " <> show other)
+                idxRows <- SQLite.query_ conn "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'document_revisions'" :: IO [Only Text]
+                let idxNames :: [Text]
+                    idxNames = map (\ (Only nm) -> nm) idxRows
+                idxNames `shouldSatisfy` elem "idx_document_revisions_parent"
+                idxNames `shouldSatisfy` elem "idx_document_revisions_checkpoint"
+                idxNames `shouldSatisfy` elem "idx_document_revisions_snapshot_label"
 
     it "executes set-based batch mutations (60 docs x 10 tags) and set-based cursor LWW upsert accurately (RF-DB-03)" $
         withInMemory $ \ storage -> do

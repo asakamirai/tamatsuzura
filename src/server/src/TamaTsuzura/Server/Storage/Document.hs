@@ -523,12 +523,12 @@ updateDocumentAt handle ownerId docId now req =
 
     checkQuotaWithTrashPurge :: RevisionNumber -> Bool -> Int64 -> StorageTx 'ReadWrite ()
     checkQuotaWithTrashPurge currentRev contentChanged totalDeltaBytes =
-        checkRevisionAndStorageQuotaInTx handle.quotas ownerId currentRev contentChanged totalDeltaBytes
+        checkRevisionAndStorageQuotaInTx handle.quotas ownerId docId currentRev contentChanged totalDeltaBytes
             `catchError` \ err -> case err of
                 UserQuotaExceeded QuotaTotalStorageBytes{} | totalDeltaBytes > 0 -> do
                     purgedCnt <- purgeExpiredTrashIfConfiguredInTx ownerId now
                     if purgedCnt > 0
-                        then checkRevisionAndStorageQuotaInTx handle.quotas ownerId currentRev contentChanged totalDeltaBytes
+                        then checkRevisionAndStorageQuotaInTx handle.quotas ownerId docId currentRev contentChanged totalDeltaBytes
                         else txThrowError err
                 _ -> txThrowError err
 

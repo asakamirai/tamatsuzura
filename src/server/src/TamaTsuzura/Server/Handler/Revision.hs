@@ -8,6 +8,7 @@ module TamaTsuzura.Server.Handler.Revision
     , documentRevisionByNumberHandlers
     , handleListDocumentRevisions
     , handleCompareDocumentRevisions
+    , handlePruneDocumentRevisions
     , handleGetDocumentRevision
     , handleUpdateRevisionMetadata
     , handleRestoreDocumentRevision
@@ -15,8 +16,10 @@ module TamaTsuzura.Server.Handler.Revision
 
 import           Servant                           (Handler, Server, (:<|>)(..))
 import           TamaTsuzura.Common.Api.Raw
-    ( RawRestoreRevisionRequest
+    ( RawPruneRevisionsRequest
+    , RawRestoreRevisionRequest
     , RawUpdateRevisionMetadataRequest
+    , validateRawPruneRevisionsRequest
     , validateRawRestoreRevisionRequest
     , validateRawUpdateRevisionMetadataRequest
     )
@@ -24,7 +27,8 @@ import           TamaTsuzura.Common.Auth           (UserId, UserProfile(..))
 import           TamaTsuzura.Common.Diff           (defaultContextLines)
 import           TamaTsuzura.Common.Document       (Document, DocumentId, RevisionNumber)
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse
+    ( PruneRevisionsResponse
+    , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
     , RevisionSummary
@@ -49,6 +53,7 @@ documentRevisionsHandlers :: StorageRunner -> DocumentId -> Server DocumentRevis
 documentRevisionsHandlers storageRunner docId =
     handleListDocumentRevisions storageRunner docId
         :<|> handleCompareDocumentRevisions storageRunner docId
+        :<|> handlePruneDocumentRevisions storageRunner docId
         :<|> documentRevisionByNumberHandlers storageRunner docId
 
 -- | @/api/documents/:id/revisions/:rev@ の Servant サーバー定義。
@@ -93,6 +98,19 @@ handleCompareDocumentRevisions storageRunner docId sessionCtx cmpQuery = do
         ownerId = sessionCtx.authenticated.user.id
     runStorage storageRunner
         (\ handle -> Storage.compareDocumentRevisionsWithContext handle ownerId docId cmpQuery.fromRevision cmpQuery.toRevision cmpQuery.contextLines)
+
+-- | @POST /api/documents/:id/revisions/prune@ — 古い過去リビジョンを連続削除 (またはドライラン見積もり) する。
+handlePruneDocumentRevisions ::
+       StorageRunner
+    -> DocumentId
+    -> CsrfVerifiedSession
+    -> RawPruneRevisionsRequest
+    -> Handler PruneRevisionsResponse
+handlePruneDocumentRevisions storageRunner docId csrfSession rawReq = do
+    let ownerId :: UserId
+        ownerId = csrfSession.authenticated.user.id
+    req <- validateRawOrThrow validateRawPruneRevisionsRequest rawReq
+    runStorage storageRunner (\ handle -> Storage.pruneDocumentRevisions handle ownerId docId req)
 
 -- | @GET /api/documents/:id/revisions/:rev@ — 指定リビジョンの詳細スナップショットと差分を取得する。
 handleGetDocumentRevision ::

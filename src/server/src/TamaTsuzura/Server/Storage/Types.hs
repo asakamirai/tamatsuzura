@@ -43,6 +43,8 @@ module TamaTsuzura.Server.Storage.Types
     , DatabaseInfoReport(..)
     , AdminDocumentStorageRow(..)
     , AdminDocumentStorageReport(..)
+    , AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
       -- re-export
     , QuotaKind(..)
     , StorageError(..)
@@ -55,6 +57,7 @@ import           Data.Int                         (Int64)
 import           Data.Text                        (Text)
 import qualified Data.Text                        as Txt
 import           System.OsPath                    (OsPath)
+import           TamaTsuzura.Common.Quantity      (PositiveInt)
 import           TamaTsuzura.Common.Text          (ToText(..))
 import           TamaTsuzura.Server.Storage.Error
     ( QuotaKind(..)
@@ -394,4 +397,29 @@ data AdminDocumentStorageReport = AdminDocumentStorageReport
       -- ^ 指定条件に一致する全文書の @storage_bytes@ 合計
     , documents         :: ![AdminDocumentStorageRow]
       -- ^ @storage_bytes@ 降順の上位文書一覧
+    } deriving (Eq, Show)
+
+-- | @prune-revisions@ 管理 CLI の過去リビジョン削除基準。
+-- いずれの基準でも各文書の最新リビジョン (@documents.revision@) は常に保護される。
+data AdminPruneRevisionsPolicy
+    = AdminPruneKeepLatest !PositiveInt
+      -- ^ 各文書で直近 N 版を残してそれ以前を削除する
+    | AdminPruneOlderThanDays !PositiveInt
+      -- ^ 指定日数 (1..3650) より古い過去リビジョンを削除する (最新リビジョンは保護)
+    deriving (Eq, Show)
+
+-- | @prune-revisions@ 管理 CLI の実行結果レポート。
+data AdminPruneRevisionsReport = AdminPruneRevisionsReport
+    { scannedDocuments      :: !Int
+      -- ^ 検査対象となった文書件数
+    , affectedDocuments     :: !Int
+      -- ^ 1 件以上の過去リビジョンが削除された (または @dry_run@ で削除予定の) 文書件数
+    , deletedRevisions      :: !Int
+      -- ^ 削除された (または削除予定の) 過去リビジョン総件数
+    , deletedNamedSnapshots :: !Int
+      -- ^ 削除対象に含まれる名前付きスナップショット総件数
+    , freedBytes            :: !Int64
+      -- ^ 削減された (または削減見込みの) 合計 UTF-8 バイト数
+    , dryRun                :: !Bool
+      -- ^ ドライラン実行であったかどうか
     } deriving (Eq, Show)

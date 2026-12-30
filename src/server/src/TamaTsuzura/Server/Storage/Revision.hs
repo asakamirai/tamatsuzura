@@ -27,10 +27,13 @@ module TamaTsuzura.Server.Storage.Revision
     , updateRevisionMetadata
     , restoreDocumentRevision
     , restoreDocumentRevisionAt
+    , pruneDocumentRevisions
+    , pruneAdminDocumentRevisions
+    , pruneAdminDocumentRevisionsAt
     ) where
 
 import           Control.Exception                      (Exception, catch, evaluate, throwIO)
-import           Control.Monad                          (unless)
+import           Control.Monad                          (foldM, unless)
 import           Control.Monad.Error.Class              (catchError)
 import           Control.Monad.IO.Class                 (liftIO)
 import           Crypto.Hash                            (Digest, SHA256(..))
@@ -40,25 +43,26 @@ import           Data.ByteArray.Encoding                (Base(..))
 import qualified Data.ByteArray.Encoding                as BAEnc
 import           Data.ByteString                        (ByteString)
 import           Data.Int                               (Int64)
-import           Data.Maybe                             (isNothing)
+import           Data.Maybe                             (isJust, isNothing)
 import           Data.Text                              (Text)
 import qualified Data.Text                              as Txt
 import qualified Data.Text.Encoding                     as TxtEnc
 import qualified Data.Text.Foreign                      as TxtForeign
-import           Data.Time.Clock                        (UTCTime, getCurrentTime)
+import           Data.Time.Clock                        (UTCTime, addUTCTime, getCurrentTime)
 import qualified Data.UUID                              as UUID
 import qualified Data.UUID.V4                           as UUID4
 import           Database.SQLite.Simple                 (FromRow(..), NamedParam(..), Only(..), field)
 import qualified Database.SQLite.Simple                 as SQLite
 import           TamaTsuzura.Common.Api
-    ( ListCursor
+    ( DocumentStatusFilter(..)
+    , ListCursor
     , ListLimit
     , ListOffset
     , SearchQuery
     , listLimitValue
     , listOffsetValue
     )
-import           TamaTsuzura.Common.Auth                (UserId)
+import           TamaTsuzura.Common.Auth                (UserId, mkUserId)
 import           TamaTsuzura.Common.Diff
     ( UnifiedDiff(..)
     , applyUnifiedDiffReverse
@@ -86,9 +90,18 @@ import           TamaTsuzura.Common.Document
     , parseDocumentFormat
     , revisionNumberValue
     )
-import           TamaTsuzura.Common.Quantity            (mkNonNegativeInt)
+import           TamaTsuzura.Common.Quantity
+    ( clampNonNegativeInt
+    , clampNonNegativeInt64
+    , mkNonNegativeInt
+    , mkPositiveInt
+    , positiveIntValue
+    )
 import           TamaTsuzura.Common.Revision
     ( ContentHash
+    , PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
     , RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
     , RevisionDetail(..)
@@ -138,6 +151,10 @@ import           TamaTsuzura.Server.Storage.Tx
     , txThrowError
     , txWithReadConn
     , withOptimisticRetry
+    )
+import           TamaTsuzura.Server.Storage.Types
+    ( AdminPruneRevisionsPolicy(..)
+    , AdminPruneRevisionsReport(..)
     )
 import           TamaTsuzura.Server.Storage.Usage
     ( adjustUserStorageUsageInTx
@@ -248,6 +265,63 @@ data RestoreRecheckDbRow = RestoreRecheckDbRow
 
 instance FromRow RestoreRecheckDbRow where
     fromRow = RestoreRecheckDbRow <$> field <*> field
+
+data PruneDocMetaDbRow = PruneDocMetaDbRow
+    { docId        :: !Text
+    , ownerId      :: !Text
+    , revision     :: !Int
+    , deletedAt    :: !(Maybe Int64)
+    , storageBytes :: !Int64
+    }
+
+instance FromRow PruneDocMetaDbRow where
+    fromRow = PruneDocMetaDbRow <$> field <*> field <*> field <*> field <*> field
+
+data PruneRevRangeDbRow = PruneRevRangeDbRow
+    { revCount  :: !Int
+    , oldestRev :: !(Maybe Int)
+    }
+
+instance FromRow PruneRevRangeDbRow where
+    fromRow = PruneRevRangeDbRow <$> field <*> field
+
+data PruneDeleteStatsDbRow = PruneDeleteStatsDbRow
+    { deletedCount      :: !Int
+    , deletedNamedCount :: !Int
+    , deletedBytes      :: !Int64
+    }
+
+instance FromRow PruneDeleteStatsDbRow where
+    fromRow = PruneDeleteStatsDbRow <$> field <*> field <*> field
+
+data PruneBaseBytesDbRow = PruneBaseBytesDbRow
+    { diffBytes :: !Int64
+    , snapBytes :: !Int64
+    }
+
+instance FromRow PruneBaseBytesDbRow where
+    fromRow = PruneBaseBytesDbRow <$> field <*> field
+
+data PrunePlan = PrunePlan
+    { docId                :: !DocumentId
+    , ownerId              :: !UserId
+    , isTrashed            :: !Bool
+    , currentRev           :: !RevisionNumber
+    , keepFromRev          :: !RevisionNumber
+    , clearBaseSnapshot    :: !Bool
+    , deletedCount         :: !Int
+    , remainingCount       :: !Int
+    , deletedNamedCount    :: !Int
+    , freedBytes           :: !Int64
+    , storageBytesAfter    :: !Int64
+    }
+
+data AdminPruneAcc = AdminPruneAcc
+    { affectedDocuments     :: !Int
+    , deletedRevisions      :: !Int
+    , deletedNamedSnapshots :: !Int
+    , freedBytes            :: !Int64
+    }
 
 -- | リビジョン一覧取得 API (@GET /api/documents/{id}/revisions@) の絞り込み・検索条件。
 data RevisionListFilter = RevisionListFilter
@@ -643,12 +717,14 @@ getDocumentRevisionWithContext handle ownerId docId targetRev rawContextLines
         ePair <- runReadTx handle $ do
             (currentBody, currentRev) <- fetchCurrentDocMetaInTx ownerId docId
             (summary, targetBody) <- reconstructRevisionBodyInTx docId currentBody currentRev targetRev
-            case mkRevisionNumber (revisionNumberValue targetRev - 1) of
-                Left _ ->
-                    pure (summary, DocumentBody "", targetBody)
-                Right prevRev -> do
-                    (_, prevBody) <- reconstructRevisionBodyInTx docId targetBody targetRev prevRev
-                    pure (summary, prevBody, targetBody)
+            if isNothing summary.parentRevisionId
+                then pure (summary, DocumentBody "", targetBody)
+                else case mkRevisionNumber (revisionNumberValue targetRev - 1) of
+                    Left _ ->
+                        pure (summary, DocumentBody "", targetBody)
+                    Right prevRev -> do
+                        (_, prevBody) <- reconstructRevisionBodyInTx docId targetBody targetRev prevRev
+                        pure (summary, prevBody, targetBody)
         case ePair of
             Left err -> pure (Left err)
             Right (summary, prevBody, targetBody) -> do
@@ -955,14 +1031,421 @@ restoreDocumentRevisionAt handle ownerId docId targetRev now req =
 
     checkQuotaWithTrashPurge :: RevisionNumber -> Int64 -> StorageTx 'ReadWrite ()
     checkQuotaWithTrashPurge currentRev totalDeltaBytes =
-        checkRevisionAndStorageQuotaInTx handle.quotas ownerId currentRev True totalDeltaBytes
+        checkRevisionAndStorageQuotaInTx handle.quotas ownerId docId currentRev True totalDeltaBytes
             `catchError` \ err -> case err of
                 UserQuotaExceeded QuotaTotalStorageBytes{} | totalDeltaBytes > 0 -> do
                     purgedCnt <- purgeExpiredTrashIfConfiguredInTx ownerId now
                     if purgedCnt > 0
-                        then checkRevisionAndStorageQuotaInTx handle.quotas ownerId currentRev True totalDeltaBytes
+                        then checkRevisionAndStorageQuotaInTx handle.quotas ownerId docId currentRev True totalDeltaBytes
                         else txThrowError err
                 _ -> txThrowError err
+
+-- | 所有者本人の稼働中文書について、古い過去リビジョンを連続削除し、
+-- @documents.storage_bytes@ および @user_storage_usage@ を原子的に減算する (M93)。
+-- @req.dryRun = True@ の場合は読み取り専用トランザクション ('runReadTx') のみで
+-- 削除件数・名前付きスナップショット件数・削減見込みバイト数を算出し、DB を一切書き換えない。
+pruneDocumentRevisions ::
+       StorageHandle
+    -> UserId
+    -> DocumentId
+    -> PruneRevisionsRequest
+    -> IO (Either StorageError PruneRevisionsResponse)
+pruneDocumentRevisions handle ownerId docId req
+    | req.dryRun = runReadTx handle $ do
+        plan <- loadAndPlanUserPruneInTx ownerId docId req
+        txLiftEither (planToPruneResponse True plan)
+    | otherwise = runImmediateTx handle $ do
+        plan <- loadAndPlanUserPruneInTx ownerId docId req
+        executePrunePlanInTx plan
+        txLiftEither (planToPruneResponse False plan)
+
+-- | 管理 CLI (@prune-revisions@) 向けに現在 UTC 時刻基準で過去リビジョンを一括削除 (またはドライラン集計) する。
+pruneAdminDocumentRevisions ::
+       StorageHandle
+    -> AdminPruneRevisionsPolicy
+    -> Maybe UserId
+    -> Maybe DocumentId
+    -> DocumentStatusFilter
+    -> Bool
+    -> IO (Either StorageError AdminPruneRevisionsReport)
+pruneAdminDocumentRevisions handle policy mOwnerId mDocId statusFilter isDryRun = do
+    now <- getCurrentTime
+    pruneAdminDocumentRevisionsAt handle now policy mOwnerId mDocId statusFilter isDryRun
+
+-- | 明示的な基準時刻を用いて管理 CLI (@prune-revisions@) の過去リビジョン削除を実行する (決定論テスト向け)。
+-- @isDryRun = True@ の場合は読み取り専用トランザクションのみで集計し書き込みロックを取得しない。
+pruneAdminDocumentRevisionsAt ::
+       StorageHandle
+    -> UTCTime
+    -> AdminPruneRevisionsPolicy
+    -> Maybe UserId
+    -> Maybe DocumentId
+    -> DocumentStatusFilter
+    -> Bool
+    -> IO (Either StorageError AdminPruneRevisionsReport)
+pruneAdminDocumentRevisionsAt handle now policy mOwnerId mDocId statusFilter isDryRun
+    | isDryRun  = runReadTx handle (runAdminPruneWith (\ _ -> pure ()) True)
+    | otherwise = runImmediateTx handle (runAdminPruneWith executePrunePlanInTx False)
+  where
+    cutoffUs :: Int -> Int64
+    cutoffUs days =
+        utcTimeToUnixMicros (addUTCTime (negate (fromIntegral days * 86400)) (truncateToMicros now))
+
+    runAdminPruneWith ::
+           forall m.
+           (PrunePlan -> StorageTx m ())
+        -> Bool
+        -> StorageTx m AdminPruneRevisionsReport
+    runAdminPruneWith applyPlan dry = do
+        docRows <- fetchAdminPruneTargetsInTx mOwnerId mDocId statusFilter
+        let scanned :: Int
+            scanned = length docRows
+        acc <- foldM (stepDoc applyPlan) initAcc docRows
+        pure AdminPruneRevisionsReport
+            { scannedDocuments      = scanned
+            , affectedDocuments     = acc.affectedDocuments
+            , deletedRevisions      = acc.deletedRevisions
+            , deletedNamedSnapshots = acc.deletedNamedSnapshots
+            , freedBytes            = acc.freedBytes
+            , dryRun                = dry
+            }
+
+    initAcc :: AdminPruneAcc
+    initAcc = AdminPruneAcc
+        { affectedDocuments     = 0
+        , deletedRevisions      = 0
+        , deletedNamedSnapshots = 0
+        , freedBytes            = 0
+        }
+
+    stepDoc ::
+           forall m.
+           (PrunePlan -> StorageTx m ())
+        -> AdminPruneAcc
+        -> PruneDocMetaDbRow
+        -> StorageTx m AdminPruneAcc
+    stepDoc applyPlan !acc row
+        | row.revision <= 1 = pure acc
+        | otherwise = do
+            targetDocId <- txLiftEither (mapValidationToCorrupted "document_id" (mkDocumentId row.docId))
+            targetOwnerId <- txLiftEither (mapValidationToCorrupted "owner_id" (mkUserId row.ownerId))
+            currentRev <- txLiftEither (mapValidationToCorrupted "revision" (mkRevisionNumber row.revision))
+            plan <- case policy of
+                AdminPruneKeepLatest keepN ->
+                    planPruneByKeepLatestInTx
+                        targetOwnerId
+                        targetDocId
+                        (isJust row.deletedAt)
+                        currentRev
+                        (max 0 row.storageBytes)
+                        (positiveIntValue keepN)
+                AdminPruneOlderThanDays days ->
+                    planPruneByCutoffInTx
+                        targetOwnerId
+                        targetDocId
+                        (isJust row.deletedAt)
+                        currentRev
+                        (max 0 row.storageBytes)
+                        (cutoffUs (positiveIntValue days))
+            if plan.deletedCount > 0
+                then do
+                    applyPlan plan
+                    pure AdminPruneAcc
+                        { affectedDocuments     = acc.affectedDocuments + 1
+                        , deletedRevisions      = acc.deletedRevisions + plan.deletedCount
+                        , deletedNamedSnapshots = acc.deletedNamedSnapshots + plan.deletedNamedCount
+                        , freedBytes            = acc.freedBytes + plan.freedBytes
+                        }
+                else pure acc
+
+loadAndPlanUserPruneInTx ::
+       UserId
+    -> DocumentId
+    -> PruneRevisionsRequest
+    -> StorageTx m PrunePlan
+loadAndPlanUserPruneInTx ownerId docId req = do
+    mDoc <- txQueryOptional
+        ("document primary key: " <> toText docId)
+        "SELECT id, owner_id, revision, deleted_at, storage_bytes\
+        \ FROM documents WHERE id = ? AND owner_id = ?"
+        (toText docId, toText ownerId)
+        :: StorageTx m (Maybe PruneDocMetaDbRow)
+    case mDoc of
+        Nothing -> txThrowError (DocumentNotFound docId)
+        Just row -> case row.deletedAt of
+            Just _ -> txThrowError (DocumentInTrash docId)
+            Nothing -> do
+                currentRev <- txLiftEither (mapValidationToCorrupted "revision" (mkRevisionNumber row.revision))
+                case req.baseRevision of
+                    Just expectedRev
+                        | expectedRev /= currentRev ->
+                            txThrowError (RevisionConflict docId expectedRev currentRev)
+                    _ -> pure ()
+                let storageB :: Int64
+                    storageB = max 0 row.storageBytes
+                case req.target of
+                    PruneKeepLatest keepN ->
+                        planPruneByKeepLatestInTx ownerId docId False currentRev storageB (positiveIntValue keepN)
+                    PruneBeforeRevision beforeRev ->
+                        planPruneByBeforeRevisionInTx ownerId docId False currentRev storageB beforeRev
+
+fetchAdminPruneTargetsInTx ::
+       Maybe UserId
+    -> Maybe DocumentId
+    -> DocumentStatusFilter
+    -> StorageTx m [PruneDocMetaDbRow]
+fetchAdminPruneTargetsInTx mOwnerId mDocId statusFilter = do
+    let ownerClause :: [Text]
+        ownerClause = ["owner_id = :owner_id" | isJust mOwnerId]
+
+        docClause :: [Text]
+        docClause = ["id = :doc_id" | isJust mDocId]
+
+        statusClause :: [Text]
+        statusClause = case statusFilter of
+            StatusAll     -> []
+            StatusActive  -> ["deleted_at IS NULL"]
+            StatusTrashed -> ["deleted_at IS NOT NULL"]
+
+        allClauses :: [Text]
+        allClauses = ownerClause <> docClause <> statusClause
+
+        whereSql :: Text
+        whereSql = case allClauses of
+            [] -> ""
+            cs -> " WHERE " <> Txt.intercalate " AND " cs
+
+        params :: [NamedParam]
+        params =
+            [ ":owner_id" := toText uid | Just uid <- [mOwnerId] ]
+                <> [ ":doc_id" := toText did | Just did <- [mDocId] ]
+
+        selectSql :: SQLite.Query
+        selectSql = SQLite.Query
+            ( "SELECT id, owner_id, revision, deleted_at, storage_bytes\
+              \ FROM documents"
+                <> whereSql
+                <> " ORDER BY seq_id ASC"
+            )
+    rows <- txQueryNamed selectSql params :: StorageTx m [PruneDocMetaDbRow]
+    case (mDocId, rows) of
+        (Just targetDocId, []) -> txThrowError (DocumentNotFound targetDocId)
+        _                      -> pure rows
+
+fetchRevisionRangeInTx :: DocumentId -> StorageTx m (Int, RevisionNumber)
+fetchRevisionRangeInTx docId = do
+    rows <- txQuery
+        "SELECT COUNT(*), MIN(revision) FROM document_revisions WHERE document_id = ?"
+        (Only (toText docId))
+        :: StorageTx m [PruneRevRangeDbRow]
+    case rows of
+        [row] | row.revCount > 0, Just oldest <- row.oldestRev -> do
+            oldestRev <- txLiftEither (mapValidationToCorrupted "oldest_revision" (mkRevisionNumber oldest))
+            pure (row.revCount, oldestRev)
+        _ ->
+            txThrowError (CorruptedData ("Missing revision rows for document: " <> toText docId))
+
+planPruneByKeepLatestInTx ::
+       UserId
+    -> DocumentId
+    -> Bool
+    -> RevisionNumber
+    -> Int64
+    -> Int
+    -> StorageTx m PrunePlan
+planPruneByKeepLatestInTx ownerId docId isTrashedFlag currentRev storageB keepCount = do
+    (totalCount, oldestRev) <- fetchRevisionRangeInTx docId
+    if totalCount <= keepCount
+        then pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+        else do
+            nthRows <- txQuery
+                "SELECT revision FROM document_revisions\
+                \ WHERE document_id = ?\
+                \ ORDER BY revision DESC\
+                \ LIMIT 1 OFFSET ?"
+                (toText docId, keepCount - 1)
+                :: StorageTx m [Only Int]
+            case nthRows of
+                [Only nthRevInt] -> do
+                    keepFrom <- txLiftEither (mapValidationToCorrupted "revision" (mkRevisionNumber nthRevInt))
+                    buildPrunePlanInTx ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB keepFrom
+                _ ->
+                    pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+
+planPruneByBeforeRevisionInTx ::
+       UserId
+    -> DocumentId
+    -> Bool
+    -> RevisionNumber
+    -> Int64
+    -> RevisionNumber
+    -> StorageTx m PrunePlan
+planPruneByBeforeRevisionInTx ownerId docId isTrashedFlag currentRev storageB beforeRev
+    | beforeRev > currentRev =
+        txThrowError (RevisionNotFound docId beforeRev)
+    | otherwise = do
+        (totalCount, oldestRev) <- fetchRevisionRangeInTx docId
+        if beforeRev <= oldestRev
+            then pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+            else buildPrunePlanInTx ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB beforeRev
+
+planPruneByCutoffInTx ::
+       UserId
+    -> DocumentId
+    -> Bool
+    -> RevisionNumber
+    -> Int64
+    -> Int64
+    -> StorageTx m PrunePlan
+planPruneByCutoffInTx ownerId docId isTrashedFlag currentRev storageB cutoffMicros = do
+    (totalCount, oldestRev) <- fetchRevisionRangeInTx docId
+    if totalCount <= 1
+        then pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+        else do
+            minRows <- txQuery
+                "SELECT MIN(revision) FROM document_revisions\
+                \ WHERE document_id = ? AND created_at >= ?"
+                (toText docId, cutoffMicros)
+                :: StorageTx m [Only (Maybe Int)]
+            keepFrom <- case minRows of
+                [Only (Just minInt)] -> do
+                    minRev <- txLiftEither (mapValidationToCorrupted "revision" (mkRevisionNumber minInt))
+                    pure (min currentRev (max oldestRev minRev))
+                _ ->
+                    pure currentRev
+            if keepFrom <= oldestRev
+                then pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+                else buildPrunePlanInTx ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB keepFrom
+
+noOpPrunePlan ::
+       UserId
+    -> DocumentId
+    -> Bool
+    -> RevisionNumber
+    -> RevisionNumber
+    -> Int
+    -> Int64
+    -> PrunePlan
+noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB = PrunePlan
+    { docId             = docId
+    , ownerId           = ownerId
+    , isTrashed         = isTrashedFlag
+    , currentRev        = currentRev
+    , keepFromRev       = oldestRev
+    , clearBaseSnapshot = False
+    , deletedCount      = 0
+    , remainingCount    = totalCount
+    , deletedNamedCount = 0
+    , freedBytes        = 0
+    , storageBytesAfter = storageB
+    }
+
+buildPrunePlanInTx ::
+       UserId
+    -> DocumentId
+    -> Bool
+    -> RevisionNumber
+    -> RevisionNumber
+    -> Int
+    -> Int64
+    -> RevisionNumber
+    -> StorageTx m PrunePlan
+buildPrunePlanInTx ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB keepFrom = do
+    mBaseRow <- txQueryOptional
+        ("revision " <> toText keepFrom <> " for document: " <> toText docId)
+        "SELECT LENGTH(CAST(diff AS BLOB)), COALESCE(LENGTH(CAST(snapshot_body AS BLOB)), 0)\
+        \ FROM document_revisions\
+        \ WHERE document_id = ? AND revision = ?"
+        (toText docId, revisionNumberValue keepFrom)
+        :: StorageTx m (Maybe PruneBaseBytesDbRow)
+    case mBaseRow of
+        Nothing -> txThrowError (RevisionNotFound docId keepFrom)
+        Just baseBytes -> do
+            delRows <- txQuery
+                "SELECT COUNT(*),\
+                \       COALESCE(SUM(CASE WHEN snapshot_label IS NOT NULL THEN 1 ELSE 0 END), 0),\
+                \       COALESCE(SUM(\
+                \           LENGTH(CAST(title AS BLOB))\
+                \         + LENGTH(CAST(diff AS BLOB))\
+                \         + COALESCE(LENGTH(CAST(snapshot_body AS BLOB)), 0)\
+                \         + COALESCE(LENGTH(CAST(note AS BLOB)), 0)\
+                \         + COALESCE(LENGTH(CAST(snapshot_label AS BLOB)), 0)\
+                \       ), 0)\
+                \ FROM document_revisions\
+                \ WHERE document_id = ? AND revision < ?"
+                (toText docId, revisionNumberValue keepFrom)
+                :: StorageTx m [PruneDeleteStatsDbRow]
+            let delStats :: PruneDeleteStatsDbRow
+                delStats = case delRows of
+                    [s] -> s
+                    _   -> PruneDeleteStatsDbRow 0 0 0
+            if delStats.deletedCount <= 0
+                then pure (noOpPrunePlan ownerId docId isTrashedFlag currentRev oldestRev totalCount storageB)
+                else do
+                    let clearSnap :: Bool
+                        clearSnap = keepFrom == currentRev
+
+                        baseFreed :: Int64
+                        baseFreed = baseBytes.diffBytes + (if clearSnap then baseBytes.snapBytes else 0)
+
+                        totalFreed :: Int64
+                        totalFreed = max 0 (delStats.deletedBytes + baseFreed)
+
+                        remCount :: Int
+                        remCount = max 1 (totalCount - delStats.deletedCount)
+                    pure PrunePlan
+                        { docId             = docId
+                        , ownerId           = ownerId
+                        , isTrashed         = isTrashedFlag
+                        , currentRev        = currentRev
+                        , keepFromRev       = keepFrom
+                        , clearBaseSnapshot = clearSnap
+                        , deletedCount      = delStats.deletedCount
+                        , remainingCount    = remCount
+                        , deletedNamedCount = delStats.deletedNamedCount
+                        , freedBytes        = totalFreed
+                        , storageBytesAfter = max 0 (storageB - totalFreed)
+                        }
+
+-- | 計画済み 'PrunePlan' を書き込みトランザクション内で原子適用する。
+-- 新最古残存版 (@keepFromRev@) は @parent_revision_id = NULL@・@diff = ''@ とする一方、
+-- 保存時の @added_lines@ / @removed_lines@ は意図的に維持する (削除時に本文を巻き戻して再計算する
+-- コストを避け、当時の変更規模を履歴一覧で参照可能に保つトレードオフ)。
+executePrunePlanInTx :: PrunePlan -> StorageTx 'ReadWrite ()
+executePrunePlanInTx plan
+    | plan.deletedCount <= 0 = pure ()
+    | otherwise = do
+        if plan.clearBaseSnapshot
+            then txExecute
+                "UPDATE document_revisions\
+                \ SET parent_revision_id = NULL, diff = '', snapshot_body = NULL\
+                \ WHERE document_id = ? AND revision = ?"
+                (toText plan.docId, revisionNumberValue plan.keepFromRev)
+            else txExecute
+                "UPDATE document_revisions\
+                \ SET parent_revision_id = NULL, diff = ''\
+                \ WHERE document_id = ? AND revision = ?"
+                (toText plan.docId, revisionNumberValue plan.keepFromRev)
+        txExecute
+            "DELETE FROM document_revisions\
+            \ WHERE document_id = ? AND revision < ?"
+            (toText plan.docId, revisionNumberValue plan.keepFromRev)
+        applyDocumentBytesDeltaInTx plan.ownerId plan.docId plan.isTrashed (negate plan.freedBytes)
+
+planToPruneResponse :: Bool -> PrunePlan -> Either StorageError PruneRevisionsResponse
+planToPruneResponse isDry plan = do
+    remPos <- either (Left . CorruptedData) Right (mkPositiveInt plan.remainingCount)
+    Right PruneRevisionsResponse
+        { documentId                = plan.docId
+        , deletedCount              = clampNonNegativeInt plan.deletedCount
+        , remainingCount            = remPos
+        , freedBytes                = clampNonNegativeInt64 plan.freedBytes
+        , deletedNamedSnapshotCount = clampNonNegativeInt plan.deletedNamedCount
+        , oldestRemainingRevision   = plan.keepFromRev
+        , currentRevision           = plan.currentRev
+        , storageBytes              = clampNonNegativeInt64 plan.storageBytesAfter
+        , dryRun                    = isDry
+        }
 
 -- | トランザクション内で指定リビジョン番号のサマリと再構成済み本文のみを取得・整合性検証する。
 reconstructRevisionBodyInTx ::
@@ -983,9 +1466,11 @@ reconstructRevisionDetailInTx ::
     -> StorageTx m RevisionDetail
 reconstructRevisionDetailInTx docId currentBody currentRev targetRev = do
     (summary, body, storedDiff) <- reconstructRevisionSnapshotInTxWith True docId currentBody currentRev targetRev
+    -- 初期版 (r1) および過去リビジョン削除後の新最古残存版 (parent_revision_id IS NULL) では
+    -- 保存済み diff が空のため、詳細表示時に空文書からの unified diff をオンデマンド合成する。
     let effectiveDiff :: UnifiedDiff
         effectiveDiff
-            | summary.revision == initialRevisionNumber
+            | isNothing summary.parentRevisionId
                 && Txt.null (toText storedDiff)
                 && not (Txt.null (toText body)) =
                 generateUnifiedDiff "" (toText body)

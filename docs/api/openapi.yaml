@@ -1806,6 +1806,61 @@ paths:
         '500':
           $ref: '#/components/responses/InternalServerError'
 
+  /api/documents/{id}/revisions/prune:
+    parameters:
+      - $ref: '#/components/parameters/DocumentIdPath'
+
+    post:
+      tags:
+        - revisions
+      summary: Prune older revisions of an active document to reduce storage usage
+      description: |
+        Contiguously deletes older revisions of an active document owned by the authenticated user,
+        either keeping the latest `keep_latest` revisions or deleting revisions strictly older than
+        `before_revision`. The document's current latest revision (`documents.revision`) is always
+        preserved and revision numbers remain strictly monotonic so optimistic locking, offline sync
+        queues, and remaining revision diff chains stay intact without recomputing diffs.
+        Atomically decreases `documents.storage_bytes` and `user_storage_usage`. Does not run SQLite
+        `VACUUM` automatically; freed pages are reused on subsequent writes and physical file shrinking
+        is handled via `tamatsuzura-admin vacuum`.
+        When `dry_run` is `true`, executes inside a read-only transaction and returns exact deletion
+        counts, named snapshot count, and estimated freed bytes without modifying the database.
+        Returns `409 Conflict` when `base_revision` mismatches or the document is in the trash.
+      operationId: pruneDocumentRevisions
+      security:
+        - SessionCookie: []
+          CsrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PruneRevisionsRequest'
+      responses:
+        '200':
+          description: Result (or dry-run estimate) of pruning older revisions
+          headers:
+            X-TamaTsuzura-User-Id:
+              $ref: '#/components/headers/AuthUserId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PruneRevisionsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
   /api/documents/{id}/revisions/compare:
     get:
       tags:
@@ -3361,6 +3416,78 @@ components:
       properties:
         base_revision:
           $ref: '#/components/schemas/NullableRevisionNumber'
+
+    PruneRevisionsRequest:
+      type: object
+      description: |
+        Specify exactly one of `keep_latest` or `before_revision`.
+        Set `dry_run: true` to preview counts and freed bytes without mutating the database.
+      properties:
+        keep_latest:
+          type: integer
+          nullable: true
+          minimum: 1
+          maximum: 1000000
+          description: Number of most recent revisions to keep (1 keeps only the current latest revision)
+          example: 5
+        before_revision:
+          $ref: '#/components/schemas/NullableRevisionNumber'
+        base_revision:
+          $ref: '#/components/schemas/NullableRevisionNumber'
+        dry_run:
+          type: boolean
+          default: false
+          description: When true, calculates deletion impact in a read-only transaction without modifying data
+
+    PruneRevisionsResponse:
+      type: object
+      required:
+        - document_id
+        - deleted_count
+        - remaining_count
+        - freed_bytes
+        - deleted_named_snapshot_count
+        - oldest_remaining_revision
+        - current_revision
+        - storage_bytes
+        - dry_run
+      properties:
+        document_id:
+          $ref: '#/components/schemas/DocumentId'
+        deleted_count:
+          type: integer
+          minimum: 0
+          description: Number of past revisions deleted (or to be deleted when `dry_run` is true)
+          example: 42
+        remaining_count:
+          type: integer
+          minimum: 1
+          description: Number of revisions remaining after pruning (always at least 1)
+          example: 5
+        freed_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Exact UTF-8 bytes freed (or estimated to be freed when `dry_run` is true)
+          example: 1048576
+        deleted_named_snapshot_count:
+          type: integer
+          minimum: 0
+          description: Number of named snapshots (`snapshot_label IS NOT NULL`) included in the deleted revisions
+          example: 2
+        oldest_remaining_revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        current_revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        storage_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Document total `storage_bytes` after pruning (or projected value when `dry_run` is true)
+          example: 24576
+        dry_run:
+          type: boolean
+          description: Whether this response was produced by a read-only dry run
 
     RevisionCompareResponse:
       type: object
