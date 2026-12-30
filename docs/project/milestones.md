@@ -2017,3 +2017,26 @@
     - クライアント単体テストおよび Playwright E2E（通常起動／設定モーダル初期表示で文書別 API が自動発行されないこと＋オンデマンド展開・容量順表示・過去リビジョン増分反映・フィルタ・文書遷移の検証）を追加・実行する。
     - `scripts/check.sh`・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`・`docs/project/history/M92.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
 - **完了条件**: 過去リビジョンを含めた文書別データ総量と現在本文／過去リビジョン等内訳が Web API（`GET /api/me/storage-usage/documents`）・アプリ UI（オンデマンド展開）・管理 CLI（`tamatsuzura-admin storage-usage`）から容量降順で確認でき、通常起動・文書一覧・編集保存・設定モーダル初期表示の性能に一切影響を与えず、`scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
+
+---
+
+## M93: 過去リビジョンの削除によるデータ使用量削減機能
+- **目的**: リビジョンを重ねたことにより肥大化している文書について、古い過去リビジョンを安全に削除してデータ使用量（`documents.storage_bytes`・`user_storage_usage` および SQLite 空きページ再利用／管理 CLI `VACUUM` による物理領域回収）を削減できる機能を、Web API・アプリ UI・管理 CLI の 3 系統で整備する。
+- **前提・制約**:
+  - **通常ユースケースへの負荷ゼロ**: 通常の起動・文書一覧・文書取得・編集保存（`currentRev < maxRevisionsPerDocument` 時の O(1) クォータ判定維持）・ワークスペースブートストラップ・クリティカル CSS（`styles.css`）へ一切の追加コストを発生させない。Web API 削除時は全 DB ロックや CGI タイムアウトを避けるため `VACUUM` を自動実行せず、空きページの再利用と管理 CLI（`tamatsuzura-admin vacuum` / `prune-revisions --vacuum`）による物理ファイル縮小に責務分離する。
+  - **リビジョン番号の単調性と既存機構の完全維持**: 削除方式は「古い側からの連続削除（直近 N 版を残す／指定リビジョンより前を削除／管理 CLI では指定日数より前を削除）」とし、最新リビジョン（`documents.revision`）は必ず保護する。残存リビジョンの番号（例: `r50..r100`）と `documents.revision` は付け替えずに維持することで、楽観ロック（`base_revision`）・オフライン未同期キュー・マルチタブ同期・ETag・残存リビジョン間の再構成／比較／復元を無破壊に保つ。
+  - **SQLite スキーマ v19 → v20 無損失自動移行**: 最古残存リビジョン（`revision > 1`）の `parent_revision_id` を `NULL` として切り離せるよう、`document_revisions` の `CHECK` 制約のみを緩和する増分マイグレーション（`v19 -> v20`、`minSupportedSchemaVersion = 19` 維持）を導入する。移行後の通常リクエストは `user_version == 20` 判定のみで書き込みロック非取得の高速パスを維持する。
+  - **データ保護と明確な確認**: Web API での削除は CSRF 検証・所有者分離・稼働中文書限定（ゴミ箱文書は `409 DocumentInTrash`）・任意 `base_revision` 楽観ロック・`dry_run` 事前見積もりに対応し、アプリ UI では削除件数・削減見込みバイト数・削除対象に含まれる名前付きスナップショット件数の警告を表示した二段階確認で誤操作を防ぐ。
+- **作業項目**:
+  - **Phase 1（SQLite v19→v20 移行・共通 DTO・サーバ削除 API・クォータ整合・管理 CLI・OpenAPI 契約）**:
+    - `src/server`（`Storage/Schema.hs`・`Storage/Migrations.hs`）で `currentSchemaVersion = 20` への増分マイグレーション（`document_revisions` の `CHECK (revision > 1 OR parent_revision_id IS NULL)` 緩和）を実装し、既存 v19 DB からの自動無損失移行テストを整備する。
+    - `src/common`（`Common.Revision`・`Common.Api.Raw`・`Common.Validation`）に `PruneRevisionsRequest`（`keep_latest` / `before_revision` 排他指定・任意 `base_revision`・`dry_run`）および `PruneRevisionsResponse`（`deleted_count` / `remaining_count` / `freed_bytes` / `deleted_named_snapshot_count` / `oldest_remaining_revision` / `current_revision` / `storage_bytes` / `dry_run`）を追加する。
+    - `src/server`（`Storage/Revision.hs`・`Storage/Usage.hs`・`Handler/Revision.hs`・`Api.hs`・`Middleware/AuthContext.hs`）に過去リビジョン削除処理（新最古版の `parent_revision_id = NULL` / `diff = ''` 化・最新版単独残存時の冗長 `snapshot_body = NULL` 化・`documents.storage_bytes` と `user_storage_usage` の厳密原子更新・親なし最古版の詳細／任意コンテキスト差分取得対応・`QuotaRevisionsPerDocument` の実存続件数フォールバック）および `POST /api/documents/{id}/revisions/prune`（`SessionCsrfAuth`）を実装する。
+    - 管理 CLI サブコマンド `tamatsuzura-admin prune-revisions (--keep-latest <1..1000000> | --older-than-days <1..3650>) [--username <name>] [--document-id <id>] [--status all|active|trashed] [--dry-run] [--vacuum]` を追加する。
+    - `docs/api/openapi.yaml` および `OpenApiContractSpec.hs` を同期更新し、共通／サーバ単体テスト・`scripts/check.sh`・`deliverable-review` を通過させる。
+  - **Phase 2（クライアント UI・遅延 CSS・日英 i18n・E2E 検証・ドキュメント同期＆完了アーカイブ）**:
+    - `src/client` に `pruneDocumentRevisions` API 呼び出しと過去リビジョン削除モーダル（`ActiveModal` 新バリアント：プリセット選択・カスタム残存数・`before_revision` 指定・`dry_run` ライブ見積もり・名前付きスナップショット警告・二段階確定・完了後の履歴一覧／ストレージ使用量自動再読込）を実装する。
+    - リビジョン履歴パネル（ヘッダ「履歴を整理」ボタンおよび過去版詳細の「この版より前を削除」ボタン）および設定モーダル「アカウント・同期」タブの文書別ストレージ使用量内訳（M92）から対象文書の履歴削除モーダルを起動できるように接続し、非ブロッキング遅延 CSS（`styles/components/modals.css` 等、クリティカル `styles.css` 無変更）および日英 i18n を整備する。
+    - クライアント単体テストおよび Playwright E2E（見積もり表示・名前付きスナップショット警告・削除後の履歴再構成／比較／復元・文書別ストレージ使用量および総容量の減少確認・通常起動／設定初期表示の追加リクエストゼロ確認）を追加・実行する。
+    - `scripts/check.sh`・本番 Wasm ビルド検証・Playwright E2E・`deliverable-review` を通過させ、`docs/MANUAL_TESTS.md`・`docs/LIVE_TESTS.md`・`docs/project/architecture.md`・`docs/project/features.md`・`docs/project/history/M93.md`・`docs/project/history/README.md`・`docs/PROJECT.md` を同期・完了アーカイブする。
+- **完了条件**: 肥大化文書の過去リビジョンを Web API（`POST /api/documents/{id}/revisions/prune`）・アプリ UI（リビジョン履歴パネルおよび設定モーダル文書別ストレージ使用量内訳）・管理 CLI（`tamatsuzura-admin prune-revisions`）から安全に削除でき、削除後に `storage_bytes`・ユーザー総容量が減少し残存リビジョンの閲覧・比較・復元・新規保存がすべて正常動作し、通常ユースケースの動作負荷を増やさずに `scripts/check.sh`・Playwright E2E・`docs/MANUAL_TESTS.md`・`deliverable-review` を全件パスすること。
