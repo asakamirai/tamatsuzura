@@ -119,9 +119,13 @@ module TamaTsuzura.Client.State
     , clearConfirmForDocIds
     , clearBulkConfirmIfEmpty
     , ActiveModal(..)
+    , PruneRevisionsSource(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsModalState(..)
     , settingsModalTabMaybe
     , conflictMergeMaybe
     , extParamPromptMaybe
+    , pruneRevisionsModalMaybe
     , isBackupModalOpen
     , isDiffModalOpen
     , isMacroManagerModalOpen
@@ -139,6 +143,7 @@ module TamaTsuzura.Client.State
     , closeDocumentShareModal
     , mapConflictMergeModal
     , mapExtParamPromptModal
+    , mapPruneRevisionsModal
     , ActiveEditor(..)
     , mkActiveEditor
     , selectedDocumentMaybe
@@ -404,6 +409,7 @@ import           TamaTsuzura.Client.Ids
     , RevisionCompareTag
     , RevisionDetailTag
     , RevisionListTag
+    , RevisionPruneTag
     , SessionSeq
     , SessionsFetchTag
     , ShareFetchTag
@@ -643,7 +649,8 @@ import           TamaTsuzura.Common.Preferences
     , maxSavedSearchNameLength
     )
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse(..)
+    ( PruneRevisionsResponse(..)
+    , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionNote
     , RevisionSummary(..)
@@ -2502,8 +2509,50 @@ clearBulkConfirmIfEmpty nextSelected st
     | Set.null nextSelected = clearConfirmIf (== DlgBulkPermanentDelete) st
     | otherwise             = st
 
+-- | 過去リビジョン削除モーダルの起動元 (閉鎖・完了時の戻り先制御に用いる、M93)。
+data PruneRevisionsSource
+    = PruneFromHistory
+      -- ^ リビジョン履歴パネルから起動 (閉鎖時は通常のワークスペースへ戻る)
+    | PruneFromAccountSettings
+      -- ^ 設定モーダル「アカウント・同期」タブの文書別ストレージ使用量内訳から起動 (閉鎖・完了後に設定タブへ戻る)
+    deriving (Eq)
+
+-- | 過去リビジョン削除モーダルで選択中の削除基準 (M93)。
+data PruneRevisionsMode
+    = PruneModeKeepLatest !Int
+      -- ^ 直近 N 版を残してそれ以前を削除する
+    | PruneModeBeforeRevision !RevisionNumber
+      -- ^ 指定リビジョン番号より古い版を削除する
+    deriving (Eq)
+
+-- | 過去リビジョン削除モーダルの一時状態 (M93)。
+data PruneRevisionsModalState = PruneRevisionsModalState
+    { docId           :: !DocumentId
+      -- ^ 対象文書 ID
+    , docTitle        :: !Text
+      -- ^ 表示用の対象文書タイトル
+    , currentRev      :: !RevisionNumber
+      -- ^ 起動時点の最新リビジョン番号 (楽観ロック @base_revision@ に使用)
+    , source          :: !PruneRevisionsSource
+      -- ^ 起動元 (戻り先制御用)
+    , mode            :: !PruneRevisionsMode
+      -- ^ 選択中の削除基準
+    , customKeepInput :: !Text
+      -- ^ カスタム保持件数入力欄の値
+    , inputError      :: !(Maybe Text)
+      -- ^ カスタム保持件数のクライアント側入力エラー
+    , previewSeq      :: !(ReqSeq RevisionPruneTag)
+      -- ^ 見積もり (@dry_run@) リクエスト世代番号
+    , preview         :: !(AsyncData Text PruneRevisionsResponse)
+      -- ^ @dry_run = true@ の削除見積もり取得状態
+    , isExecuting     :: !Bool
+      -- ^ 本削除リクエスト送信中フラグ
+    , executeError    :: !(Maybe Text)
+      -- ^ 本削除失敗時のエラーメッセージ
+    } deriving (Eq)
+
 -- | 排他的なモーダルダイアログの種類 (M79 RF-CLH-03)。
--- 11 種の独立した開閉フラグ／@Maybe@ フィールドを単一直和型へ統合し、
+-- 12 種の排他モーダルを単一直和型へ統合し、
 -- 同時オープン不整合と閉鎖時の一時ペイロード残留を構造的に防止する。
 data ActiveModal
     = ModalSettings !SettingsTab
@@ -2528,6 +2577,8 @@ data ActiveModal
       -- ^ 未同期・退避ドラフトセンターモーダル
     | ModalExtensionParamPrompt !ExtensionParamPromptState
       -- ^ 拡張コマンド対話パラメータ入力モーダル
+    | ModalPruneRevisions !PruneRevisionsModalState
+      -- ^ 過去リビジョン削除モーダル (M93)
     deriving (Eq)
 
 -- | 統合設定モーダルが開いていれば現在アクティブなタブを取り出す。
@@ -2568,6 +2619,12 @@ extParamPromptMaybe :: ClientState -> Maybe ExtensionParamPromptState
 extParamPromptMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeModal of
     Just (ModalExtensionParamPrompt pr) -> Just pr
     _                                   -> Nothing
+
+-- | 過去リビジョン削除モーダルが開いていればその状態を取り出す (M93)。
+pruneRevisionsModalMaybe :: ClientState -> Maybe PruneRevisionsModalState
+pruneRevisionsModalMaybe = withWorkspaceOr Nothing $ \ ws -> case ws.ui.activeModal of
+    Just (ModalPruneRevisions ps) -> Just ps
+    _                             -> Nothing
 
 -- | バックアップ復元・ZIP 出力モーダルが開いているかを判定する。
 isBackupModalOpen :: ClientState -> Bool
@@ -2662,6 +2719,12 @@ mapExtParamPromptModal :: (ExtensionParamPromptState -> ExtensionParamPromptStat
 mapExtParamPromptModal f = modifyWorkspace $ \ ws -> case ws.ui.activeModal of
     Just (ModalExtensionParamPrompt pr) -> ws { ui = ws.ui { activeModal = Just (ModalExtensionParamPrompt (f pr)) } }
     _                                   -> ws
+
+-- | 過去リビジョン削除モーダルが開いている場合のみ内部状態を更新する (M93)。
+mapPruneRevisionsModal :: (PruneRevisionsModalState -> PruneRevisionsModalState) -> ClientState -> ClientState
+mapPruneRevisionsModal f = modifyWorkspace $ \ ws -> case ws.ui.activeModal of
+    Just (ModalPruneRevisions ps) -> ws { ui = ws.ui { activeModal = Just (ModalPruneRevisions (f ps)) } }
+    _                             -> ws
 
 -- | 選択中文書と編集中ドラフト・ダーティ状態・Undo/Redo・統計を一体化する状態レコード (M79 RF-CLH-04)。
 -- 'WorkspaceState.activeEditor' を @Maybe ActiveEditor@ とすることで、
@@ -3713,6 +3776,9 @@ deriving instance Show ActiveSaveOp
 deriving instance Show ActiveMenu
 deriving instance Show ConfirmDialog
 deriving instance Show ActiveModal
+deriving instance Show PruneRevisionsSource
+deriving instance Show PruneRevisionsMode
+deriving instance Show PruneRevisionsModalState
 deriving instance Show ActiveEditor
 deriving instance Show EditorDraft
 deriving instance Show DraftReconcileResult

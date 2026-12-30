@@ -6,6 +6,7 @@
 module TamaTsuzura.Client.View.Diff
     ( viewRevisionHistoryPanel
     , viewDiffBeforeSaveModal
+    , viewPruneRevisionsModal
     , viewRichParsedDiff
     , viewCachedParsedDiff
     ) where
@@ -42,6 +43,9 @@ import           TamaTsuzura.Client.State
     , DiffRenderSlot(..)
     , DiffRenderedContent(..)
     , EditorDraft(..)
+    , PruneRevisionsModalState(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsSource(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
     , WsEditorState(..)
@@ -53,7 +57,10 @@ import           TamaTsuzura.Client.State
     , WsUiState(..)
     , WorkspaceState(..)
     , activeDraftOrEmpty
+    , asyncErrorMaybe
+    , asyncFreshMaybe
     , currentAuthSession
+    , isAsyncLoading
     , withWorkspaceOr
     , workspaceMaybe
     )
@@ -63,6 +70,7 @@ import           TamaTsuzura.Client.State.Helpers
     , computeUnifiedDiffRendered
     , diffBeforeSaveHasChanges
     , effectiveDiffDisplayMode
+    , isSwrPending
     , mkRevCompareDiffKey
     , mkRevDetailDiffKey
     , mkRevDraftDiffKey
@@ -74,6 +82,9 @@ import           TamaTsuzura.Client.I18n
     , EditorToolsUiMessages(..)
     , UiMessages(..)
     , formatDocumentFormat
+    , formatPruneBeforeRevLabel
+    , formatPruneNamedSnapshotWarning
+    , formatPrunePreviewSummary
     , formatValidationError
     )
 import           TamaTsuzura.Client.OfflineSync (NetworkStatus(..))
@@ -101,6 +112,7 @@ import           TamaTsuzura.Common.Document
     , TagSet
     , mkDocumentTitle
     , mkRevisionNumber
+    , revisionNumberValue
     , tagSetToList
     )
 import           TamaTsuzura.Common.InlineDiff
@@ -115,16 +127,23 @@ import           TamaTsuzura.Common.InlineDiff
     , UnifiedDisplayRow(..)
     , UnifiedHunkView(..)
     )
-import           TamaTsuzura.Common.Quantity    (nonNegativeIntValue)
+import           TamaTsuzura.Common.Quantity
+    ( nonNegativeInt64Value
+    , nonNegativeIntValue
+    , positiveIntValue
+    )
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse(..)
+    ( PruneRevisionsResponse(..)
+    , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionSummary(..)
     )
 import           TamaTsuzura.Common.Text        (ToText(..))
 import           TamaTsuzura.Common.Validation
-    ( maxRevisionNoteLength
+    ( maxPruneKeepLatest
+    , maxRevisionNoteLength
     , maxSnapshotLabelLength
+    , minPruneKeepLatest
     )
 import           Text.Read                      (readMaybe)
 
@@ -155,7 +174,25 @@ viewRevisionHistoryPanelWs msgs state ws doc readOnly =
                     [ text (ms countLabel) ]
                 ]
             , H.div_ [ HP.class_ "tt-history-header-actions" ]
-                [ H.button_
+                [ if not readOnly && revisionNumberValue doc.revision > 1 && (hasActiveHistoryFilter rh || rh.totalRevisions > 1 || rh.isLoadingList)
+                    then H.button_
+                        ( [ HP.type_ "button"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-history-prune-btn"
+                          , HE.onClick
+                              ( RevisionDiffAct
+                                  ( OpenPruneRevisionsModal
+                                      doc.id
+                                      (displayTitle msgs doc.title)
+                                      doc.revision
+                                      PruneFromHistory
+                                      (PruneModeKeepLatest 1)
+                                  )
+                              )
+                          ] <> disabledAttr (rh.isLoadingList || rh.isLoadingMore || isRestoring || not (isHistoryOnlineAuthed state))
+                        )
+                        [ text (ms msgs.diffUi.historyActionPrune) ]
+                    else emptySlot
+                , H.button_
                     ( [ HP.type_ "button"
                       , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs"
                       , HE.onClick (RevisionDiffAct RefreshRevisionHistory)
@@ -421,7 +458,7 @@ viewRevisionDetailCol msgs state ws doc readOnly
                         , if isEditingThis
                             then viewRevisionMetaEditorForm msgs state ws
                             else H.span_ [ HP.class_ "tt-slot-empty" ] []
-                        , viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis
+                        , viewDetailActionBar msgs state ws doc readOnly detail isCurrentRev isEditingThis
                         ]
                     , H.div_
                         [ HP.class_ "tt-segmented tt-rev-tabs"
@@ -807,12 +844,13 @@ viewDetailActionBar ::
        UiMessages
     -> ClientState
     -> WorkspaceState
+    -> Document
     -> Bool
     -> RevisionDetail
     -> Bool
     -> Bool
     -> View () () ClientState ClientAction
-viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis =
+viewDetailActionBar msgs state ws doc readOnly detail isCurrentRev isEditingThis =
     H.div_ [ HP.class_ "tt-rev-restore-bar tt-rev-actions-bar" ]
         [ if not readOnly && not isCurrentRev
             then
@@ -865,6 +903,24 @@ viewDetailActionBar msgs state ws readOnly detail isCurrentRev isEditingThis =
             , HE.onClick (RevisionDiffAct ExportRevisionBody)
             ]
             [ text (ms dUi.historyActionExportBody) ]
+        , if not readOnly && isJust detail.parentRevisionId
+            then H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-rev-prune-before-btn"
+                  , HE.onClick
+                      ( RevisionDiffAct
+                          ( OpenPruneRevisionsModal
+                              detail.documentId
+                              (displayTitle msgs doc.title)
+                              doc.revision
+                              PruneFromHistory
+                              (PruneModeBeforeRevision detail.revision)
+                          )
+                      )
+                  ] <> disabledAttr (isRestoring || isSaving || isMutating || not isOnlineAuthed)
+                )
+                [ text (ms dUi.historyActionPruneBefore) ]
+            else H.span_ [ HP.class_ "tt-slot-empty" ] []
         , if readOnly
             then H.p_ [ HP.class_ "tt-rev-hint" ] [ text (ms msgs.historyTrashedRestoreHint) ]
             else if isCurrentRev
@@ -1440,3 +1496,177 @@ viewDiffBeforeSaveModalWs msgs state ws doc =
                     [ text (ms saveBtnLabel) ]
                 ]
             ]
+
+-- | 過去リビジョン削除モーダルを描画する (M93)。
+-- プリセット／カスタム保持件数／指定版より前削除の選択と dry-run 見積もり・名前付きスナップショット警告・
+-- 二段階確定を提供する。
+viewPruneRevisionsModal ::
+       UiMessages
+    -> ClientState
+    -> PruneRevisionsModalState
+    -> View () () ClientState ClientAction
+viewPruneRevisionsModal msgs state ps =
+    modalShell
+        "tt-prune-revisions-modal-backdrop"
+        dUi.pruneModalTitle
+        (if ps.isExecuting then Nothing else Just (RevisionDiffAct ClosePruneRevisionsModal))
+        "tt-prune-revisions-modal"
+        [ H.h2_ [ HP.class_ "tt-modal-title" ] [ text (ms dUi.pruneModalTitle) ]
+        , H.p_ [ HP.class_ "tt-modal-desc" ] [ text (ms dUi.pruneModalLead) ]
+        , H.div_ [ HP.class_ "tt-prune-doc-meta" ]
+            [ H.span_ [ HP.class_ "tt-prune-doc-title" ] [ text (ms ps.docTitle) ]
+            , H.span_ [ HP.class_ "tt-rev-num" ] [ text (ms ("r" <> toText ps.currentRev)) ]
+            ]
+        , H.div_
+            [ HP.class_ "tt-prune-presets"
+            , HP.role_ "group"
+            , HP.aria_ "label" (ms dUi.pruneModeGroupAria)
+            ]
+            ( [ presetButton (PruneModeKeepLatest 1)  dUi.prunePresetKeep1
+              , presetButton (PruneModeKeepLatest 5)  dUi.prunePresetKeep5
+              , presetButton (PruneModeKeepLatest 10) dUi.prunePresetKeep10
+              , presetButton (PruneModeKeepLatest 20) dUi.prunePresetKeep20
+              ]
+                <> case ps.mode of
+                    PruneModeBeforeRevision targetRev ->
+                        [ presetButton
+                            (PruneModeBeforeRevision targetRev)
+                            (formatPruneBeforeRevLabel msgs (revisionNumberValue targetRev))
+                        ]
+                    PruneModeKeepLatest _ -> []
+            )
+        , H.form_
+            [ HP.class_ "tt-prune-custom-form"
+            , HE.onSubmit (RevisionDiffAct ApplyPruneCustomKeep)
+            ]
+            [ H.div_ [ HP.class_ "tt-field tt-prune-custom-field" ]
+                [ H.label_
+                    [ HP.class_ "tt-field-label"
+                    , HP.for_ "tt-prune-custom-keep-input"
+                    ]
+                    [ text (ms dUi.pruneCustomKeepLabel) ]
+                , H.div_ [ HP.class_ "tt-prune-custom-row" ]
+                    [ H.input_
+                        ( [ HP.id_ "tt-prune-custom-keep-input"
+                          , HP.type_ "number"
+                          , HP.class_ "tt-input tt-prune-custom-input"
+                          , HP.value_ (ms ps.customKeepInput)
+                          , textProp "min" (ms (Txt.pack (show minPruneKeepLatest)))
+                          , textProp "max" (ms (Txt.pack (show maxPruneKeepLatest)))
+                          , textProp "inputmode" "numeric"
+                          , HE.onInput (RevisionDiffAct . SetPruneCustomKeepInput . toTextFromMiso)
+                          ] <> disabledAttr (ps.isExecuting || not isOnlineAuthed)
+                        )
+                    , H.button_
+                        ( [ HP.type_ "submit"
+                          , HP.class_ "tt-btn tt-btn-secondary tt-btn-compact tt-prune-custom-apply-btn"
+                          ] <> disabledAttr (ps.isExecuting || isPreviewLoading || not isOnlineAuthed)
+                        )
+                        [ text (ms dUi.pruneCustomKeepApply) ]
+                    ]
+                ]
+            ]
+        , case ps.inputError of
+            Just errTxt ->
+                H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ] [ text (ms errTxt) ]
+            Nothing -> emptySlot
+        , H.div_ [ HP.class_ "tt-prune-preview-box", HP.aria_ "live" "polite" ]
+            previewNodes
+        , H.p_ [ HP.class_ "tt-auth-hint tt-prune-caution" ]
+            [ text (ms dUi.pruneCautionIrreversible) ]
+        , case ps.executeError of
+            Just errTxt ->
+                H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ] [ text (ms errTxt) ]
+            Nothing -> emptySlot
+        , H.div_ [ HP.class_ "tt-modal-actions tt-prune-actions" ]
+            [ H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-secondary"
+                  , HE.onClick (RevisionDiffAct ClosePruneRevisionsModal)
+                  ] <> disabledAttr ps.isExecuting
+                )
+                [ text (ms msgs.actionCancel) ]
+            , H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ "tt-btn tt-btn-danger tt-prune-confirm-btn"
+                  , HE.onClick (RevisionDiffAct ConfirmPruneRevisions)
+                  ] <> disabledAttr (not canConfirm)
+                )
+                [ text (ms (if ps.isExecuting then dUi.pruneActionExecuting else dUi.pruneActionConfirm)) ]
+            ]
+        ]
+  where
+    dUi :: DiffUiMessages
+    dUi = msgs.diffUi
+
+    isOnlineAuthed :: Bool
+    isOnlineAuthed = isHistoryOnlineAuthed state && not (isSwrPending state)
+
+    isPreviewLoading :: Bool
+    isPreviewLoading = isAsyncLoading ps.preview
+
+    mPreviewResp :: Maybe PruneRevisionsResponse
+    mPreviewResp = asyncFreshMaybe ps.preview
+
+    canConfirm :: Bool
+    canConfirm =
+        isOnlineAuthed
+            && not ps.isExecuting
+            && not isPreviewLoading
+            && maybe False (\ resp -> nonNegativeIntValue resp.deletedCount > 0) mPreviewResp
+
+    presetButton :: PruneRevisionsMode -> Text -> View () () ClientState ClientAction
+    presetButton targetMode labelTxt =
+        let isActive :: Bool
+            isActive = ps.mode == targetMode
+
+            btnCls :: Text
+            btnCls =
+                if isActive
+                    then "tt-btn tt-btn-primary tt-btn-compact tt-prune-preset-btn tt-prune-preset-active"
+                    else "tt-btn tt-btn-secondary tt-btn-compact tt-prune-preset-btn"
+        in  H.button_
+                ( [ HP.type_ "button"
+                  , HP.class_ (ms btnCls)
+                  , HP.aria_ "pressed" (if isActive then "true" else "false")
+                  , HE.onClick (RevisionDiffAct (SelectPruneRevisionsMode targetMode))
+                  ] <> disabledAttr (ps.isExecuting || not isOnlineAuthed)
+                )
+                [ text (ms labelTxt) ]
+
+    previewNodes :: [View () () ClientState ClientAction]
+    previewNodes
+        | isPreviewLoading =
+            [ H.p_ [ HP.class_ "tt-auth-hint tt-prune-preview-loading" ] [ text (ms dUi.prunePreviewLoading) ] ]
+        | Just errTxt <- asyncErrorMaybe ps.preview =
+            [ H.div_ [ HP.class_ "tt-banner tt-banner-error", HP.role_ "alert" ] [ text (ms errTxt) ] ]
+        | Just resp <- mPreviewResp =
+            let delCnt :: Int
+                delCnt = nonNegativeIntValue resp.deletedCount
+
+                namedCnt :: Int
+                namedCnt = nonNegativeIntValue resp.deletedNamedSnapshotCount
+            in  if delCnt <= 0
+                    then
+                        [ H.p_ [ HP.class_ "tt-auth-hint tt-prune-preview-empty" ] [ text (ms dUi.prunePreviewNothing) ] ]
+                    else
+                        [ H.p_ [ HP.class_ "tt-prune-preview-summary" ]
+                            [ text
+                                ( ms
+                                    ( formatPrunePreviewSummary
+                                        msgs
+                                        delCnt
+                                        (positiveIntValue resp.remainingCount)
+                                        (revisionNumberValue resp.oldestRemainingRevision)
+                                        (revisionNumberValue resp.currentRevision)
+                                        (nonNegativeInt64Value resp.freedBytes)
+                                        (nonNegativeInt64Value resp.storageBytes)
+                                    )
+                                )
+                            ]
+                        ]
+                            <> [ H.div_ [ HP.class_ "tt-banner tt-banner-warn tt-prune-named-warning", HP.role_ "status" ]
+                                    [ text (ms (formatPruneNamedSnapshotWarning msgs namedCnt)) ]
+                               | namedCnt > 0
+                               ]
+        | otherwise = []

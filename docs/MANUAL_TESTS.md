@@ -3486,6 +3486,33 @@
 
 ---
 
+### MT-125: 過去リビジョンの削除によるデータ使用量削減（Web API・アプリ UI・管理 CLI）（M93）
+
+**確認したいこと**: （1）通常起動・文書一覧・編集保存・設定モーダル初期表示で過去リビジョン削除 API（`POST /api/documents/{id}/revisions/prune`）や追加リクエストが一切発行されないこと、（2）設定モーダル「アカウント・同期」タブの文書別ストレージ使用量内訳（稼働中文書かつ `revision > 1`）の **履歴を整理** ボタン、およびリビジョン履歴パネルの **履歴を整理** ボタン／過去版詳細の **この版より前を削除** ボタンから削除モーダルを起動できること（単一リビジョン文書・ゴミ箱文書・オフライン時は安全に抑止されること）、（3）削除モード（直近 `1`/`5`/`10`/`20` 版を残す・カスタム件数 `1..1000000`・`rN より前を削除`）を選択するたびに `dry_run: true` で削除件数・削減見込みバイト数・削除対象に含まれる名前付きスナップショット件数の警告がライブ表示され、対象 0 件時は実行ボタンが無効化されること、（4）二段階確定後に `documents.storage_bytes`・ユーザー総ストレージ使用量が確実に減少し、残存リビジョンの閲覧・2 版比較・復元・新規保存（リビジョン番号の単調増加維持）がすべて正常動作すること、ならびに（5）日本語／英語切替・Light / Dark / Sepia / High-Contrast / `forced-colors: active`・既存 v19 SQLite DB からの v20 自動無損失移行・管理 CLI `tamatsuzura-admin prune-revisions`（`--keep-latest` / `--older-than-days` / `--dry-run` / `--vacuum`）が正しく動作すること。
+
+**手順**:
+1. **通常ユースケース無負荷確認と設定モーダル内訳からの履歴整理**:
+   - 大きめの本文（例: 40 KiB 以上）で初回作成し、名前付きスナップショット（`snapshot_label`）を含む複数回の上書き保存（計 5 版以上、最新版は短い本文）を行った文書 A を用意する。
+   - Chrome DevTools → **Network** タブを開き、通常リロードおよび設定モーダル「アカウント・同期」タブ初期表示で `/revisions/prune` および `/storage-usage/documents` が **0 件** であることを確認する。
+   - **内訳を表示** をクリックし、文書 A の行の **履歴を整理** ボタンをクリックする。
+   - 確認項目: 過去リビジョン削除モーダルが開き、`dry_run: true` による見積もり（削除予定件数・削減見込み容量・削除対象に含まれる名前付きスナップショット件数の警告バナー・取り消し不可および SQLite 空きページ再利用／`tamatsuzura-admin vacuum` の注記）が表示されること。
+   - プリセット（例: **直近 5 版を残す** で対象 0 件となり確定ボタンが無効化されること）やカスタム残存数（例: `3` 件入力→**見積もりを更新**）を切り替えて見積もりが即座に更新されることを確認したうえ、確定ボタン（**過去リビジョンを削除**）を押下する。
+   - 確認項目: 完了トーストが表示されて設定モーダル「アカウント・同期」タブへ戻り、総ストレージ使用量および文書 A の `storage_bytes` / `history_bytes` が減少していること。
+2. **履歴パネル「この版より前を削除」と残存リビジョンの閲覧・比較・復元・新規保存**:
+   - 文書 A を開き、ツールバー `…` → **履歴** パネルを開く。ヘッダに **履歴を整理** ボタンがあることを確認する。
+   - 残存リビジョンの最新版（例: `r5`）詳細を開き、**この版より前を削除** ボタンをクリックする。
+   - 確認項目: 削除モーダルが `r5 より前を削除` モードで開き、`dry_run` 見積もり確認後に削除を確定すると履歴パネルが最新 1 版（`r5`）のみに再読込され、詳細ビューでは親版が存在しないため **この版より前を削除** ボタンが非表示になり、本文・差分表示が正常に閲覧できること。
+   - 文書 A へ追記して新規保存する。
+   - 確認項目: リビジョン番号が付け替えられず `r6` として単調増加保存され、`r5` と `r6` の 2 版比較および `r5` への復元が正常動作すること。
+3. **保護境界・多言語・v19→v20 移行・管理 CLI 確認**:
+   - ゴミ箱へ移動した文書および 1 リビジョンのみの文書では **履歴を整理** が抑止され、オフライン時はモーダル起動・実行がブロックされることを確認する。
+   - 表示設定で UI 言語を English に切り替え、削除モーダルの見出し・プリセット・見積もり・名前付きスナップショット警告・確定ボタンが英語表示になること、および 4 テーマ・`forced-colors: active`・360×640 狭幅モバイルで横溢れゼロであることを確認する。
+   - サーバ側で既存 v19 SQLite DB に対して `tamatsuzura-admin --db-path <path> prune-revisions --keep-latest 5 --dry-run` を実行し、`PRAGMA user_version = 20` への無損失移行と削除見込みレポートを確認したのち、`--dry-run` なし（必要に応じて `--older-than-days <N>`・`--username <name>`・`--document-id <id>`・`--vacuum`）を実行して論理サイズおよび `--vacuum` 時の物理ファイルサイズが縮小することを確認する。
+
+**再実施が必要になる変更**: `src/common/src/TamaTsuzura/Common/{Validation,Revision,Api/Raw}.hs`、`src/server/src/TamaTsuzura/Server/{Api,Handler/Revision,Storage,Storage/{Schema,Migrations,Revision,Usage,Document,Types},Admin/{Cli,Handlers}}.hs`、`docs/api/openapi.yaml`、`src/client/src-core/TamaTsuzura/Client/{Ids,Api,State,App,Action,Action/{SubActions,Classify},Update/Revisions,I18n,I18n/{Revisions,Formatter},View/{Diff,Modals,Settings}}.hs`、`src/client/web/styles/components/modals.css`、`e2e/tests/54-m93-prune-past-revisions.spec.mjs` の変更時。
+
+---
+
 ## 実施記録
 
 | 日付 | 項目番号 | 対象コミット / バージョン | 実施者 | 結果 | 備考 |

@@ -265,6 +265,40 @@ data DiffUiMessages = DiffUiMessages
       -- ^ アイドル自動保存: 2分 (M68 Phase 2)
     , idleAutoSaveRevisionNote      :: !Text
       -- ^ アイドル自動保存で作成されたリビジョンへ付与する識別用メモ (M68 Phase 2)
+    , historyActionPrune            :: !Text
+      -- ^ リビジョン履歴パネル／設定内訳: 過去リビジョン削除モーダルを開くボタン (M93)
+    , historyActionPruneBefore      :: !Text
+      -- ^ リビジョン詳細: 選択中の版より古い履歴を削除するボタン (M93)
+    , pruneModalTitle               :: !Text
+      -- ^ 過去リビジョン削除モーダル見出し
+    , pruneModalLead                :: !Text
+      -- ^ 過去リビジョン削除モーダルの説明文
+    , pruneModeGroupAria            :: !Text
+      -- ^ 保持基準プリセット選択グループの aria-label
+    , prunePresetKeep1              :: !Text
+      -- ^ プリセット: 最新版のみ残す (1 版)
+    , prunePresetKeep5              :: !Text
+      -- ^ プリセット: 直近 5 版を残す
+    , prunePresetKeep10             :: !Text
+      -- ^ プリセット: 直近 10 版を残す
+    , prunePresetKeep20             :: !Text
+      -- ^ プリセット: 直近 20 版を残す
+    , pruneCustomKeepLabel          :: !Text
+      -- ^ カスタム保持件数入力ラベル
+    , pruneCustomKeepApply          :: !Text
+      -- ^ カスタム保持件数適用ボタン
+    , pruneCustomKeepInvalid        :: !Text
+      -- ^ カスタム保持件数バリデーションエラー
+    , prunePreviewLoading           :: !Text
+      -- ^ 削除見積もり読み込み中表示
+    , prunePreviewNothing           :: !Text
+      -- ^ 削除対象が 0 件のときの案内
+    , pruneCautionIrreversible      :: !Text
+      -- ^ 削除は取り消せないこと・SQLite 空き領域再利用／管理 CLI vacuum 案内
+    , pruneActionConfirm            :: !Text
+      -- ^ 本削除の確定ボタン
+    , pruneActionExecuting          :: !Text
+      -- ^ 本削除の実行中表示
     } deriving (Eq)
 
 -- Wasm ビルド時は不要な Show 辞書生成を省略してバイナリ肥大化を抑え、ネイティブテスト (shouldBe) のみ維持する。
@@ -400,6 +434,23 @@ jaDiffUiMessages = DiffUiMessages
     , displayIdleAutoSave60s        = "60秒"
     , displayIdleAutoSave120s       = "2分"
     , idleAutoSaveRevisionNote      = "アイドル自動保存"
+    , historyActionPrune            = "履歴を整理"
+    , historyActionPruneBefore      = "この版より前を削除"
+    , pruneModalTitle               = "過去リビジョンの削除"
+    , pruneModalLead                = "古い過去リビジョンを削除してデータ使用量を削減します。最新版は常に保護され、残存リビジョンの閲覧・比較・復元はそのまま維持されます。"
+    , pruneModeGroupAria            = "残すリビジョン件数の選択"
+    , prunePresetKeep1              = "最新版のみ残す (1版)"
+    , prunePresetKeep5              = "直近 5 版を残す"
+    , prunePresetKeep10             = "直近 10 版を残す"
+    , prunePresetKeep20             = "直近 20 版を残す"
+    , pruneCustomKeepLabel          = "残す件数を指定"
+    , pruneCustomKeepApply          = "見積もりを更新"
+    , pruneCustomKeepInvalid        = "残すリビジョン件数は 1〜1000000 の整数で入力してください。"
+    , prunePreviewLoading           = "削除対象と削減見込みを計算中..."
+    , prunePreviewNothing           = "この条件で削除対象となる過去リビジョンはありません。"
+    , pruneCautionIrreversible      = "削除された過去リビジョンは元に戻せません。削除後の空き領域は以降の書き込みで再利用されます（SQLite ファイル自体を縮小するには管理 CLI の vacuum を実行してください）。"
+    , pruneActionConfirm            = "過去リビジョンを削除"
+    , pruneActionExecuting          = "削除中..."
     }
 
 -- | 英語の差分・履歴・ドラフトセンター UI 文言カタログ。
@@ -530,4 +581,21 @@ enDiffUiMessages = DiffUiMessages
     , displayIdleAutoSave60s        = "60s"
     , displayIdleAutoSave120s       = "2m"
     , idleAutoSaveRevisionNote      = "Idle auto-save"
+    , historyActionPrune            = "Prune history"
+    , historyActionPruneBefore      = "Delete older"
+    , pruneModalTitle               = "Prune Past Revisions"
+    , pruneModalLead                = "Delete older revisions to reduce storage usage. The latest revision is always preserved, and remaining revisions stay viewable, comparable, and restorable."
+    , pruneModeGroupAria            = "Select how many revisions to keep"
+    , prunePresetKeep1              = "Latest only (1)"
+    , prunePresetKeep5              = "Keep latest 5"
+    , prunePresetKeep10             = "Keep latest 10"
+    , prunePresetKeep20             = "Keep latest 20"
+    , pruneCustomKeepLabel          = "Custom keep count"
+    , pruneCustomKeepApply          = "Update estimate"
+    , pruneCustomKeepInvalid        = "Enter an integer between 1 and 1000000."
+    , prunePreviewLoading           = "Calculating deletion impact..."
+    , prunePreviewNothing           = "No past revisions match this condition."
+    , pruneCautionIrreversible      = "Deleted revisions cannot be recovered. Freed SQLite pages are reused on future writes (run 'tamatsuzura-admin vacuum' to shrink the physical database file)."
+    , pruneActionConfirm            = "Delete past revisions"
+    , pruneActionExecuting          = "Deleting..."
     }

@@ -3491,6 +3491,95 @@
   }
 }
 
+@layer components {
+  /* M93: 文書別ストレージ使用量行の履歴整理導線および過去リビジョン削除モーダル (遅延 CSS 専用) */
+  .tt-doc-storage-item-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .tt-doc-storage-item-row .tt-doc-storage-item-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .tt-doc-storage-prune-btn {
+    flex: 0 0 auto;
+    white-space: nowrap;
+  }
+
+  .tt-prune-revisions-modal {
+    max-width: 520px;
+  }
+
+  .tt-prune-doc-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.45rem 0.65rem;
+    border-radius: 8px;
+    border: 1px solid var(--tt-border);
+    background: var(--tt-surface-subtle);
+    margin-bottom: 0.75rem;
+  }
+
+  .tt-prune-doc-title {
+    font-weight: 600;
+    font-size: 0.9rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
+  }
+
+  .tt-prune-presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-bottom: 0.75rem;
+  }
+
+  .tt-prune-custom-form {
+    margin-bottom: 0.75rem;
+  }
+
+  .tt-prune-custom-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    align-items: center;
+  }
+
+  .tt-prune-custom-input {
+    max-width: 150px;
+    min-width: 0;
+  }
+
+  .tt-prune-preview-box {
+    padding: 0.6rem 0.75rem;
+    border-radius: 8px;
+    border: 1px solid var(--tt-border);
+    background: var(--tt-surface-subtle);
+    margin-bottom: 0.7rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .tt-prune-preview-summary {
+    margin: 0;
+    font-size: 0.86rem;
+    font-weight: 500;
+    line-height: 1.45;
+  }
+
+  .tt-prune-caution {
+    margin: 0 0 0.7rem;
+  }
+}
+
 @layer utilities {
   @media (forced-colors: active) {
     .tt-storage-progress {
@@ -3498,7 +3587,8 @@
     }
 
     .tt-trash-ret-btn-active,
-    .tt-doc-storage-filter-active {
+    .tt-doc-storage-filter-active,
+    .tt-prune-preset-active {
       background: Highlight;
       color: HighlightText;
       border-color: Highlight;
@@ -3507,6 +3597,8 @@
     .tt-session-item,
     .tt-doc-storage-card,
     .tt-doc-storage-badge-trash,
+    .tt-prune-doc-meta,
+    .tt-prune-preview-box,
     .tt-account-modal .tt-account-section.tt-account-danger-section,
     .tt-account-delete-confirm,
     .tt-share-confirm-box,

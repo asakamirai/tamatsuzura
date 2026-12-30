@@ -28,10 +28,11 @@ import           Miso.String                        (fromMisoString, ms)
 import           TamaTsuzura.Client.Action
     ( AccountSettingsAction(..)
     , ClientAction(..)
-    , VersionInfoAction(..)
     , DisplayAction(..)
     , ExtensionAction(..)
     , PrefsSyncAction(..)
+    , RevisionDiffAction(..)
+    , VersionInfoAction(..)
     )
 import           TamaTsuzura.Client.State
     ( AccountSettingsState(..)
@@ -42,6 +43,8 @@ import           TamaTsuzura.Client.State
     , ExtensionRuntimeState(..)
     , PrefsSyncState(..)
     , PrefsSyncStatus(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsSource(..)
     , ServerVersionLoadState(..)
     , SettingsTab(..)
     , VersionComparison(..)
@@ -1364,7 +1367,7 @@ viewAccountStorageSection ::
     -> Bool
     -> Bool
     -> [View () () ClientState ClientAction]
-viewAccountStorageSection msgs _state acc busy isOffline =
+viewAccountStorageSection msgs state acc busy isOffline =
     let sUi :: AccountStorageUiMessages
         sUi = msgs.accountStorageUi
 
@@ -1473,7 +1476,7 @@ viewAccountStorageSection msgs _state acc busy isOffline =
 
         docStorageCard :: View () () ClientState ClientAction
         docStorageCard =
-            viewAccountDocumentStorageCard msgs acc busy isOffline
+            viewAccountDocumentStorageCard msgs acc busy isOffline (isSwrPending state)
 
         localCacheCard :: View () () ClientState ClientAction
         localCacheCard =
@@ -1552,8 +1555,9 @@ viewAccountDocumentStorageCard ::
     -> AccountSettingsState
     -> Bool
     -> Bool
+    -> Bool
     -> View () () ClientState ClientAction
-viewAccountDocumentStorageCard msgs acc busy isOffline =
+viewAccountDocumentStorageCard msgs acc busy isOffline swrPending =
     let sUi :: AccountStorageUiMessages
         sUi = msgs.accountStorageUi
 
@@ -1628,29 +1632,50 @@ viewAccountDocumentStorageCard msgs acc busy isOffline =
                     [ HP.class_ "tt-doc-storage-item"
                     , MP.key_ ("doc-usage:" <> Txt.unpack (toText item.id))
                     ]
-                    [ H.button_
-                        ( [ HP.type_ "button"
-                          , HP.class_ "tt-doc-storage-item-btn"
-                          , HE.onClick (AccountSettingsAct (OpenDocumentFromStorageUsage item.id))
-                          ] <> disabledAttr busy
-                        )
-                        [ H.span_ [ HP.class_ "tt-doc-storage-item-head" ]
-                            [ H.span_ [ HP.class_ "tt-doc-storage-item-title" ]
-                                ( [ H.span_ [ HP.class_ "tt-doc-storage-title-text" ] [ text (ms titleLabel) ] ]
-                                    <> badges
+                    [ H.div_ [ HP.class_ "tt-doc-storage-item-row" ]
+                        ( H.button_
+                            ( [ HP.type_ "button"
+                              , HP.class_ "tt-doc-storage-item-btn"
+                              , HE.onClick (AccountSettingsAct (OpenDocumentFromStorageUsage item.id))
+                              ] <> disabledAttr busy
+                            )
+                            [ H.span_ [ HP.class_ "tt-doc-storage-item-head" ]
+                                [ H.span_ [ HP.class_ "tt-doc-storage-item-title" ]
+                                    ( [ H.span_ [ HP.class_ "tt-doc-storage-title-text" ] [ text (ms titleLabel) ] ]
+                                        <> badges
+                                    )
+                                , H.span_ [ HP.class_ "tt-doc-storage-item-size" ] [ text (ms sizeLabel) ]
+                                ]
+                            , H.progress_
+                                [ HP.class_ "tt-storage-progress tt-doc-storage-bar"
+                                , HP.value_ (ms (Txt.pack (show sharePct)))
+                                , HP.max_ "100"
+                                , HP.aria_ "hidden" "true"
+                                ]
+                                []
+                            , H.span_ [ HP.class_ "tt-doc-storage-item-sub" ]
+                                [ text (ms (formatDocStorageItemBreakdown msgs currentItemBytes historyItemBytes revCount)) ]
+                            ]
+                        : [ H.button_
+                                ( [ HP.type_ "button"
+                                  , HP.class_ "tt-btn tt-btn-secondary tt-btn-xs tt-doc-storage-prune-btn"
+                                  , HP.aria_ "label" (ms (msgs.diffUi.historyActionPrune <> ": " <> titleLabel))
+                                  , HE.onClick
+                                      ( RevisionDiffAct
+                                          ( OpenPruneRevisionsModal
+                                              item.id
+                                              titleLabel
+                                              item.revision
+                                              PruneFromAccountSettings
+                                              (PruneModeKeepLatest 1)
+                                          )
+                                      )
+                                  ] <> disabledAttr (busy || isOffline || swrPending)
                                 )
-                            , H.span_ [ HP.class_ "tt-doc-storage-item-size" ] [ text (ms sizeLabel) ]
-                            ]
-                        , H.progress_
-                            [ HP.class_ "tt-storage-progress tt-doc-storage-bar"
-                            , HP.value_ (ms (Txt.pack (show sharePct)))
-                            , HP.max_ "100"
-                            , HP.aria_ "hidden" "true"
-                            ]
-                            []
-                        , H.span_ [ HP.class_ "tt-doc-storage-item-sub" ]
-                            [ text (ms (formatDocStorageItemBreakdown msgs currentItemBytes historyItemBytes revCount)) ]
-                        ]
+                                [ text (ms msgs.diffUi.historyActionPrune) ]
+                          | isNothing item.deletedAt && revCount > 1
+                          ]
+                        )
                     ]
 
         bodyNodes :: [View () () ClientState ClientAction]

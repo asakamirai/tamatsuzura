@@ -51,6 +51,7 @@ import           TamaTsuzura.Client.Ids
     , RevisionCompareTag
     , RevisionDetailTag
     , RevisionListTag
+    , RevisionPruneTag
     , SessionSeq
     , SessionsFetchTag
     , DocStorageUsageTag
@@ -84,6 +85,8 @@ import           TamaTsuzura.Client.State
     , MergeViewTab(..)
     , MetadataChoice(..)
     , MetadataField(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsSource(..)
     , RevisionDetailTab(..)
     , SecretText(..)
     , ShareExpiryPreset(..)
@@ -120,7 +123,8 @@ import           TamaTsuzura.Common.Merge
     )
 import           TamaTsuzura.Common.Quantity     (ConflictIndex)
 import           TamaTsuzura.Common.Revision
-    ( RevisionCompareResponse(..)
+    ( PruneRevisionsResponse(..)
+    , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
@@ -780,6 +784,22 @@ data RevisionDiffAction
       -- ^ 大容量リビジョン本文の表示文字数上限を拡張する ('True' で全表示)
     | ExpandRevisionDiff !Bool
       -- ^ 大容量リビジョン差分の表示行数上限を拡張する ('True' で全表示)
+    | OpenPruneRevisionsModal !DocumentId !Text !RevisionNumber !PruneRevisionsSource !PruneRevisionsMode
+      -- ^ 過去リビジョン削除モーダルを開き、@dry_run = true@ 見積もりを開始する (M93)
+    | ClosePruneRevisionsModal
+      -- ^ 過去リビジョン削除モーダルを閉じる (設定タブ起動時は設定モーダルへ復帰)
+    | SelectPruneRevisionsMode !PruneRevisionsMode
+      -- ^ 過去リビジョン削除の保持基準を切り替え、見積もりを再取得する
+    | SetPruneCustomKeepInput !Text
+      -- ^ カスタム保持件数入力欄を更新する
+    | ApplyPruneCustomKeep
+      -- ^ カスタム保持件数入力欄の値を検証して見積もりを再取得する
+    | PruneRevisionsPreviewLoaded !SessionSeq !(ReqSeq RevisionPruneTag) !DocumentId !(Either ApiClientError PruneRevisionsResponse)
+      -- ^ @dry_run = true@ 見積もり取得の結果受信
+    | ConfirmPruneRevisions
+      -- ^ 過去リビジョン削除を確定実行する (@dry_run = false@)
+    | PruneRevisionsCompleted !SessionSeq !DocumentId !(Either ApiClientError PruneRevisionsResponse)
+      -- ^ 過去リビジョン削除の本実行結果受信
     deriving (Eq)
 
 -- | ドラフトセンターおよび 3-way 競合マージモーダルのサブアクション (M7 / M68 / M72 Phase 3)。

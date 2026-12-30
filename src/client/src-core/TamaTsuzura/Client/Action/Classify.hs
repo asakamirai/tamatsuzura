@@ -766,6 +766,14 @@ classifyRevisionDiff act = case act of
     RevisionRestored{}                   -> workspaceLinkEffects
     ExpandRevisionBody{}                 -> docTimestampEffects
     ExpandRevisionDiff{}                 -> docTimestampEffects
+    OpenPruneRevisionsModal{}            -> docTimestampEffects { closeOverflowMenus = True }
+    ClosePruneRevisionsModal             -> docTimestampEffects
+    SelectPruneRevisionsMode{}           -> docTimestampEffects
+    SetPruneCustomKeepInput{}            -> docTimestampEffects
+    ApplyPruneCustomKeep                 -> docTimestampEffects
+    PruneRevisionsPreviewLoaded{}        -> workspaceLinkEffects
+    ConfirmPruneRevisions                -> docTimestampEffects
+    PruneRevisionsCompleted{}            -> workspaceLinkEffects
 
 -- | 'DraftCenterMergeAction' の効果を網羅分類する。
 classifyDraftCenterMerge :: DraftCenterMergeAction -> ActionEffects

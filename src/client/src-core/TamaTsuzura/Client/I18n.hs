@@ -77,6 +77,10 @@ module TamaTsuzura.Client.I18n
     , formatTrashRetentionCustomLabel
     , formatTrashRemainingBadge
     , formatOtherSessionsRevokedNotice
+    , formatPruneBeforeRevLabel
+    , formatPrunePreviewSummary
+    , formatPruneNamedSnapshotWarning
+    , formatPruneCompletedNotice
     , StaticUiLabels(..)
     , jaStaticLabels
     , enStaticLabels
@@ -134,6 +138,10 @@ import           TamaTsuzura.Client.I18n.Formatter
     , formatOtherSessionsRevokedNotice
     , formatPaletteMatchesCount
     , formatParen
+    , formatPruneBeforeRevLabel
+    , formatPruneCompletedNotice
+    , formatPruneNamedSnapshotWarning
+    , formatPrunePreviewSummary
     , formatQuoted
     , formatReadingTime
     , formatRecStepsCount

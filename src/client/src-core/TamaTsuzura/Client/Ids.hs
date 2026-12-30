@@ -49,6 +49,7 @@ module TamaTsuzura.Client.Ids
     , RevisionListTag
     , RevisionDetailTag
     , RevisionCompareTag
+    , RevisionPruneTag
     , PreviewDebounceTag
     , WritingStatsDebounceTag
     , IdleAutoSaveTag
@@ -184,6 +185,9 @@ data RevisionDetailTag
 
 -- | リビジョン 2 版比較取得世代番号のファントムタグ。
 data RevisionCompareTag
+
+-- | 過去リビジョン削除プレビュー (dry-run) 世代番号のファントムタグ (M93)。
+data RevisionPruneTag
 
 -- | 分割プレビューデバウンス世代番号のファントムタグ。
 data PreviewDebounceTag

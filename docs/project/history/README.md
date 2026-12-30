@@ -1,6 +1,6 @@
 # 完了済みマイルストーン履歴一覧
 
-TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M92）の索引です。
+TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M93）の索引です。
 現在の進行状況と未着手マイルストーンは [../../PROJECT.md](../../PROJECT.md)、各マイルストーンの詳細定義は [../milestones.md](../milestones.md) を参照してください。
 
 | マイルストーン | 内容 | 状態 | 完了記録 |
@@ -98,3 +98,4 @@ TamaTsuzura で完了・アーカイブ済みのマイルストーン（M0〜M92
 | M90 | 括弧の開き側削除時に閉じ括弧を連動削除しない挙動変更（`Backspace` 連動ペア削除廃止・入力時自動補完維持・マクロ録画整合） | **完了** | [M90.md](./M90.md) |
 | M91 | 全角空白（`U+3000`）によるインデントの改行時維持対応（CodeMirror 改行コマンド全角保持・マクロ再生整合・単体／E2E 検証） | **完了** | [M91.md](./M91.md) |
 | M92 | 文書別ストレージ使用量（過去リビジョン含む）の取得・確認機能（オンデマンド専用 API `GET /api/me/storage-usage/documents`・設定モーダル内オンデマンド UI・管理 CLI `tamatsuzura-admin storage-usage`・通常ユースケース無負荷） | **完了** | [M92.md](./M92.md) |
+| M93 | 過去リビジョンの削除によるデータ使用量削減機能（SQLite v19→v20 無損失自動移行・`POST /api/documents/{id}/revisions/prune`・履歴パネル＆設定モーダル内訳 UI・管理 CLI `tamatsuzura-admin prune-revisions`・通常ユースケース無負荷） | **完了** | [M93.md](./M93.md) |

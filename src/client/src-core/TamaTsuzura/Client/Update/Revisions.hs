@@ -49,6 +49,14 @@ module TamaTsuzura.Client.Update.Revisions
     , handleRevisionRestored
     , handleExpandRevisionBody
     , handleExpandRevisionDiff
+    , handleOpenPruneRevisionsModal
+    , handleClosePruneRevisionsModal
+    , handleSelectPruneRevisionsMode
+    , handleSetPruneCustomKeepInput
+    , handleApplyPruneCustomKeep
+    , handlePruneRevisionsPreviewLoaded
+    , handleConfirmPruneRevisions
+    , handlePruneRevisionsCompleted
     ) where
 
 import           Control.Applicative             ((<|>))
@@ -63,6 +71,7 @@ import           TamaTsuzura.Client.Api
     ( ApiClientError(..)
     , compareDocumentRevisionsWithContext
     , getDocumentRevisionWithContext
+    , pruneDocumentRevisions
     , restoreDocumentRevision
     , updateRevisionMetadata
     )
@@ -81,6 +90,7 @@ import           TamaTsuzura.Client.I18n
     ( DiffUiMessages(..)
     , UiMessages(..)
     , formatApiClientError
+    , formatPruneCompletedNotice
     , formatValidationError
     )
 import           TamaTsuzura.Client.OfflineSync
@@ -111,31 +121,44 @@ import           TamaTsuzura.Common.Document
     , isTrashed
     )
 import           TamaTsuzura.Common.InlineDiff   (DiffDisplayMode(..))
+import           TamaTsuzura.Common.Quantity
+    ( nonNegativeInt64Value
+    , nonNegativeIntValue
+    )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
+    , RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
     , UpdateRevisionMetadataRequest(..)
+    , mkPruneKeepLatest
     )
 import           TamaTsuzura.Common.Text         (ToText(..))
 import           TamaTsuzura.Common.Validation
     ( ValidationError
     , maxDiffContextLines
+    , maxPruneKeepLatest
     , minDiffContextLines
+    , minPruneKeepLatest
     )
 import           TamaTsuzura.Client.Action
-    ( ClientAction(..)
-    , RevisionDiffAction(..)
+    ( AccountSettingsAction(..)
+    , ClientAction(..)
     , ExportModalAction(..)
+    , RevisionDiffAction(..)
     )
 import           TamaTsuzura.Client.Ids
     ( ReqSeq
     , RevisionCompareTag
     , RevisionDetailTag
     , RevisionListTag
+    , RevisionPruneTag
     , SessionSeq
+    , initialReqSeq
     , nextReqSeq
     )
 import           TamaTsuzura.Client.Logic
@@ -186,9 +209,17 @@ import           TamaTsuzura.Client.State
     , DiffBeforeSaveContext(..)
     , DiffBeforeSaveState(..)
     , ActiveModal(..)
+    , AsyncData(..)
+    , PruneRevisionsModalState(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsSource(..)
+    , SettingsTab(..)
+    , asyncFreshMaybe
     , closeDiffBeforeSaveModal
     , conflictMergeMaybe
     , isDiffModalOpen
+    , mapPruneRevisionsModal
+    , pruneRevisionsModalMaybe
     , defaultRevBodyDisplayLimit
     , defaultDiffLineLimit
     , ClientState(..)
@@ -224,6 +255,7 @@ import           TamaTsuzura.Client.Update.Core
     , requestDocumentBacklinks
     , closeSettingsModalIfIdle
     )
+import           Text.Read                       (readMaybe)
 
 -- | 'ToggleRevisionHistory' アクションを処理する: リビジョン履歴パネルの開閉
 handleToggleRevisionHistory :: ClientEnv -> Effect () () ClientState ClientAction
@@ -1362,3 +1394,284 @@ handleRevisionDiffAction env action = case action of
         handleExpandRevisionBody a1
     ExpandRevisionDiff a1 ->
         handleExpandRevisionDiff a1
+    OpenPruneRevisionsModal a1 a2 a3 a4 a5 ->
+        handleOpenPruneRevisionsModal env a1 a2 a3 a4 a5
+    ClosePruneRevisionsModal ->
+        handleClosePruneRevisionsModal
+    SelectPruneRevisionsMode a1 ->
+        handleSelectPruneRevisionsMode env a1
+    SetPruneCustomKeepInput a1 ->
+        handleSetPruneCustomKeepInput a1
+    ApplyPruneCustomKeep ->
+        handleApplyPruneCustomKeep env
+    PruneRevisionsPreviewLoaded a1 a2 a3 a4 ->
+        handlePruneRevisionsPreviewLoaded env a1 a2 a3 a4
+    ConfirmPruneRevisions ->
+        handleConfirmPruneRevisions env
+    PruneRevisionsCompleted a1 a2 a3 ->
+        handlePruneRevisionsCompleted env a1 a2 a3
+
+-- | 'PruneRevisionsMode' を API リクエスト用の 'PruneRevisionsTarget' へ変換する。
+pruneModeToTarget :: PruneRevisionsMode -> Either Text PruneRevisionsTarget
+pruneModeToTarget (PruneModeKeepLatest n) =
+    case mkPruneKeepLatest n of
+        Left err -> Left (toText err)
+        Right k  -> Right (PruneKeepLatest k)
+pruneModeToTarget (PruneModeBeforeRevision rev) =
+    Right (PruneBeforeRevision rev)
+
+-- | 'OpenPruneRevisionsModal' アクションを処理する: 過去リビジョン削除モーダルを開き dry-run 見積もりを開始する (M93)。
+handleOpenPruneRevisionsModal ::
+       ClientEnv
+    -> DocumentId
+    -> Text
+    -> RevisionNumber
+    -> PruneRevisionsSource
+    -> PruneRevisionsMode
+    -> Effect () () ClientState ClientAction
+handleOpenPruneRevisionsModal env docId docTitle curRev src initialMode = do
+    st <- get
+    case st.session of
+        SessionWorkspace mode _
+            | Just session <- authModeSession mode
+            , st.device.networkStatus == NetworkOnline
+            , not (authModeIsSwrPending mode)
+            , not (isLocalDocumentId docId)
+            , not (isSettingsModalBusy st) ->
+                case pruneModeToTarget initialMode of
+                    Left _ -> pure ()
+                    Right targetVal -> do
+                        let authSeq :: SessionSeq
+                            authSeq = st.device.authSessionSeq
+
+                            firstSeq :: ReqSeq RevisionPruneTag
+                            firstSeq = nextReqSeq initialReqSeq
+
+                            initialKeepTxt :: Text
+                            initialKeepTxt = case initialMode of
+                                PruneModeKeepLatest n     -> Txt.pack (show n)
+                                PruneModeBeforeRevision _ -> "1"
+
+                            modalState :: PruneRevisionsModalState
+                            modalState = PruneRevisionsModalState
+                                { docId           = docId
+                                , docTitle        = docTitle
+                                , currentRev      = curRev
+                                , source          = src
+                                , mode            = initialMode
+                                , customKeepInput = initialKeepTxt
+                                , inputError      = Nothing
+                                , previewSeq      = firstSeq
+                                , preview         = AsyncLoading Nothing
+                                , isExecuting     = False
+                                , executeError    = Nothing
+                                }
+
+                            req :: PruneRevisionsRequest
+                            req = PruneRevisionsRequest
+                                { target       = targetVal
+                                , baseRevision = Just curRev
+                                , dryRun       = True
+                                }
+                        modifyWorkspaceWithDeviceM $ \ d w ->
+                            ( d { lastError = Nothing }
+                            , w { ui = w.ui { activeModal = Just (ModalPruneRevisions modalState), activeMenu = Nothing } }
+                            )
+                        withAuthedApi env
+                            (\ api -> RevisionDiffAct . PruneRevisionsPreviewLoaded authSeq firstSeq docId <$> pruneDocumentRevisions api session.csrfToken docId req)
+        _ -> pure ()
+
+-- | 'ClosePruneRevisionsModal' アクションを処理する: モーダルを閉じる (設定画面起動時は設定タブへ復帰)。
+handleClosePruneRevisionsModal :: Effect () () ClientState ClientAction
+handleClosePruneRevisionsModal = do
+    st <- get
+    case pruneRevisionsModalMaybe st of
+        Just ps | not ps.isExecuting ->
+            let nextModal :: Maybe ActiveModal
+                nextModal = case ps.source of
+                    PruneFromAccountSettings -> Just (ModalSettings SettingsTabAccount)
+                    PruneFromHistory         -> Nothing
+            in  modifyWorkspaceM $ \ w -> w { ui = w.ui { activeModal = nextModal } }
+        _ -> pure ()
+
+-- | 'SelectPruneRevisionsMode' アクションを処理する: 保持基準を変更して dry-run 見積もりを再取得する。
+handleSelectPruneRevisionsMode :: ClientEnv -> PruneRevisionsMode -> Effect () () ClientState ClientAction
+handleSelectPruneRevisionsMode env newMode = do
+    st <- get
+    case (st.session, pruneRevisionsModalMaybe st) of
+        (SessionWorkspace authMode _, Just ps)
+            | not ps.isExecuting
+            , Just session <- authModeSession authMode
+            , st.device.networkStatus == NetworkOnline
+            , not (authModeIsSwrPending authMode) ->
+                case pruneModeToTarget newMode of
+                    Left _ -> pure ()
+                    Right targetVal -> do
+                        let authSeq :: SessionSeq
+                            authSeq = st.device.authSessionSeq
+
+                            nextSeq :: ReqSeq RevisionPruneTag
+                            nextSeq = nextReqSeq ps.previewSeq
+
+                            nextCustomInput :: Text
+                            nextCustomInput = case newMode of
+                                PruneModeKeepLatest n     -> Txt.pack (show n)
+                                PruneModeBeforeRevision _ -> ps.customKeepInput
+
+                            req :: PruneRevisionsRequest
+                            req = PruneRevisionsRequest
+                                { target       = targetVal
+                                , baseRevision = Just ps.currentRev
+                                , dryRun       = True
+                                }
+                        modify $ mapPruneRevisionsModal $ \ cur -> cur
+                            { mode            = newMode
+                            , customKeepInput = nextCustomInput
+                            , inputError      = Nothing
+                            , previewSeq      = nextSeq
+                            , preview         = AsyncLoading Nothing
+                            , executeError    = Nothing
+                            }
+                        withAuthedApi env
+                            (\ api -> RevisionDiffAct . PruneRevisionsPreviewLoaded authSeq nextSeq ps.docId <$> pruneDocumentRevisions api session.csrfToken ps.docId req)
+        _ -> pure ()
+
+-- | 'SetPruneCustomKeepInput' アクションを処理する: カスタム保持件数入力欄を更新する。
+handleSetPruneCustomKeepInput :: Text -> Effect () () ClientState ClientAction
+handleSetPruneCustomKeepInput rawTxt =
+    modify $ mapPruneRevisionsModal $ \ cur ->
+        if cur.isExecuting
+            then cur
+            else cur
+                { customKeepInput = rawTxt
+                , inputError      = Nothing
+                }
+
+-- | 'ApplyPruneCustomKeep' アクションを処理する: カスタム保持件数を検証し dry-run 見積もりを再取得する。
+handleApplyPruneCustomKeep :: ClientEnv -> Effect () () ClientState ClientAction
+handleApplyPruneCustomKeep env = do
+    st <- get
+    case pruneRevisionsModalMaybe st of
+        Just ps | not ps.isExecuting ->
+            let trimmed :: Text
+                trimmed = Txt.strip ps.customKeepInput
+            in  case readMaybe (Txt.unpack trimmed) :: Maybe Integer of
+                    Just n
+                        | n >= toInteger minPruneKeepLatest && n <= toInteger maxPruneKeepLatest ->
+                            handleSelectPruneRevisionsMode env (PruneModeKeepLatest (fromInteger n))
+                    _ ->
+                        modify $ mapPruneRevisionsModal $ \ cur ->
+                            cur { inputError = Just env.messages.diffUi.pruneCustomKeepInvalid }
+        _ -> pure ()
+
+-- | 'PruneRevisionsPreviewLoaded' アクションを処理する: @dry_run = true@ 見積もり応答を反映する。
+handlePruneRevisionsPreviewLoaded ::
+       ClientEnv
+    -> SessionSeq
+    -> ReqSeq RevisionPruneTag
+    -> DocumentId
+    -> Either ApiClientError PruneRevisionsResponse
+    -> Effect () () ClientState ClientAction
+handlePruneRevisionsPreviewLoaded env seqNo reqSeq docId eRes =
+    guardAuthResponse env seqNo eRes $ do
+        st <- get
+        case pruneRevisionsModalMaybe st of
+            Just ps | ps.docId == docId && ps.previewSeq == reqSeq ->
+                case eRes of
+                    Left err ->
+                        modify $ mapPruneRevisionsModal $ \ cur ->
+                            cur { preview = AsyncError (formatApiClientError env.messages err) Nothing }
+                    Right resp ->
+                        modify $ mapPruneRevisionsModal $ \ cur ->
+                            cur { preview = AsyncReady resp }
+            _ -> pure ()
+
+-- | 'ConfirmPruneRevisions' アクションを処理する: 過去リビジョン削除を確定実行する (@dry_run = false@)。
+handleConfirmPruneRevisions :: ClientEnv -> Effect () () ClientState ClientAction
+handleConfirmPruneRevisions env = do
+    st <- get
+    case (st.session, pruneRevisionsModalMaybe st) of
+        (SessionWorkspace authMode _, Just ps)
+            | not ps.isExecuting
+            , Just session <- authModeSession authMode
+            , st.device.networkStatus == NetworkOnline
+            , not (authModeIsSwrPending authMode)
+            , Just previewResp <- asyncFreshMaybe ps.preview
+            , nonNegativeIntValue previewResp.deletedCount > 0 ->
+                case pruneModeToTarget ps.mode of
+                    Left _ -> pure ()
+                    Right targetVal -> do
+                        let authSeq :: SessionSeq
+                            authSeq = st.device.authSessionSeq
+
+                            req :: PruneRevisionsRequest
+                            req = PruneRevisionsRequest
+                                { target       = targetVal
+                                , baseRevision = Just ps.currentRev
+                                , dryRun       = False
+                                }
+                        modify $ mapPruneRevisionsModal $ \ cur -> cur
+                            { isExecuting  = True
+                            , executeError = Nothing
+                            }
+                        withAuthedApi env
+                            (\ api -> RevisionDiffAct . PruneRevisionsCompleted authSeq ps.docId <$> pruneDocumentRevisions api session.csrfToken ps.docId req)
+        _ -> pure ()
+
+-- | 'PruneRevisionsCompleted' アクションを処理する: 削除完了後に通知を表示し履歴／ストレージ使用量を再同期する。
+handlePruneRevisionsCompleted ::
+       ClientEnv
+    -> SessionSeq
+    -> DocumentId
+    -> Either ApiClientError PruneRevisionsResponse
+    -> Effect () () ClientState ClientAction
+handlePruneRevisionsCompleted env seqNo docId eRes =
+    guardAuthResponse env seqNo eRes $ do
+        st <- get
+        case pruneRevisionsModalMaybe st of
+            Just ps | ps.docId == docId -> case eRes of
+                Left err ->
+                    modify $ mapPruneRevisionsModal $ \ cur -> cur
+                        { isExecuting  = False
+                        , executeError = Just (formatApiClientError env.messages err)
+                        }
+                Right resp -> do
+                    let noticeMsg :: Text
+                        noticeMsg = formatPruneCompletedNotice
+                            env.messages
+                            (nonNegativeIntValue resp.deletedCount)
+                            (nonNegativeInt64Value resp.freedBytes)
+
+                        returnModal :: Maybe ActiveModal
+                        returnModal = case ps.source of
+                            PruneFromAccountSettings -> Just (ModalSettings SettingsTabAccount)
+                            PruneFromHistory         -> Nothing
+
+                        reopenHistoryReload :: Bool
+                        reopenHistoryReload = case st.session of
+                            SessionWorkspace _ ws ->
+                                ws.tools.revisionHistory.isOpen
+                                    && ws.tools.revisionHistory.documentId == Just docId
+                            _ -> False
+                    modify $ \ s ->
+                        setAutoDismissNotice noticeMsg $
+                            modifyWorkspace
+                                (\ w -> w
+                                    { ui    = w.ui { activeModal = returnModal }
+                                    , tools =
+                                        if reopenHistoryReload
+                                            then w.tools
+                                                { revisionHistory = (resetRevisionHistory w.tools.revisionHistory)
+                                                    { isOpen     = True
+                                                    , documentId = Just docId
+                                                    }
+                                                }
+                                            else w.tools
+                                    }
+                                )
+                                s
+                    when (ps.source == PruneFromAccountSettings) $
+                        io (pure (AccountSettingsAct RefreshStorageUsage))
+                    when reopenHistoryReload $
+                        loadRevisionListForDocument env docId False
+            _ -> pure ()

@@ -188,6 +188,7 @@ import           TamaTsuzura.Client.State
     , RevisionHistoryState(..)
     , SearchPanelState(..)
     , SessionState(..)
+    , PruneRevisionsModalState(..)
     , SettingsTab(..)
     , TemplateModalState(..)
     , VersionInfoModalState(..)
@@ -986,6 +987,9 @@ resolveEscapeModalAction st = case st.session of
                     Just (DraftCenterMergeAct CloseDraftCenter)
                 ModalExtensionParamPrompt _ ->
                     Just (ExtensionAct CancelExtensionParamPrompt)
+                ModalPruneRevisions ps
+                    | ps.isExecuting -> Nothing
+                    | otherwise      -> Just (RevisionDiffAct ClosePruneRevisionsModal)
     SessionUnauthenticated _ (Just _) _
         | isSettingsModalBusy st -> Nothing
         | otherwise              -> Just (DisplayAct CloseSettingsModal)

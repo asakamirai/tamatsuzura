@@ -30,7 +30,10 @@ import           TamaTsuzura.Client.State
     , WorkspaceState(..)
     )
 import           TamaTsuzura.Client.View.Common              (emptySlot)
-import           TamaTsuzura.Client.View.Diff                (viewDiffBeforeSaveModal)
+import           TamaTsuzura.Client.View.Diff
+    ( viewDiffBeforeSaveModal
+    , viewPruneRevisionsModal
+    )
 import           TamaTsuzura.Client.View.Modals.BackupZip    (viewBackupZipModal)
 import           TamaTsuzura.Client.View.Modals.Confirm      (viewConfirmDialog)
 import           TamaTsuzura.Client.View.Modals.DraftCenter  (viewDraftCenterModal)
@@ -106,6 +109,8 @@ viewModals msgs state = case state.session of
             viewDraftCenterModal msgs state ws
         Just (ModalExtensionParamPrompt pr) ->
             viewExtensionParamPromptModal msgs state pr
+        Just (ModalPruneRevisions ps) ->
+            viewPruneRevisionsModal msgs state ps
 
     activeConfirmView :: WorkspaceAuthMode -> WorkspaceState -> View () () ClientState ClientAction
     activeConfirmView mode ws =

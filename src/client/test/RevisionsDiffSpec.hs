@@ -33,6 +33,7 @@ import           TamaTsuzura.Client.Api
     , buildListRevisionsRequest
     , buildListRevisionsRequestWithFilter
     , buildGetRevisionRequestWithContext
+    , buildPruneDocumentRevisionsRequest
     , buildUpdateRevisionMetadataRequest
     , buildRestoreRevisionRequest
     , buildRevisionListQueryString
@@ -46,7 +47,9 @@ import           TamaTsuzura.Client.Api
     , restoreDocumentRevision
     )
 import           TamaTsuzura.Client.App
-    ( ClientAction(..)
+    ( AccountSettingsState(..)
+    , AsyncData(..)
+    , ClientAction(..)
     , ClientEnv(..)
     , ClientState(..)
     , ConflictMergeState(..)
@@ -62,19 +65,31 @@ import           TamaTsuzura.Client.App
     , MetadataField(..)
     , MobilePane(..)
     , PendingNavigation(..)
+    , PruneRevisionsModalState(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsSource(..)
     , RevisionDetailTab(..)
     , RevisionHistoryState(..)
+    , WorkspaceAuthMode(..)
+    , WsAccountState(..)
     , applyDocumentLoaded
     , applyDocumentSoftDeleted
     , applyRevisionCompareLoaded
     , applyRevisionDetailLoaded
     , applyRevisionListLoaded
     , applyRevisionRestored
+    , asyncFreshMaybe
+    , asyncReadyMaybe
     , buildForkDocumentRequest
     , computeRevisionDraftDiff
     , validateRevisionMetaInputs
     , canUseSideBySideDiff
     , currentUserId
+    , initialReqSeq
+    , mapPruneRevisionsModal
+    , pruneRevisionsModalMaybe
+    , resolveEscapeModalAction
+    , settingsModalTabMaybe
     , SettingsTab(..)
     , statusNoticeMessage
     , draftFromDocument
@@ -136,6 +151,7 @@ import           TamaTsuzura.Common.Api
     , mkListLimit
     , mkListOffset
     )
+import           TamaTsuzura.Common.Auth              (mkCsrfToken)
 import           TamaTsuzura.Common.Diff
     ( DiffHunk(..)
     , ParsedDiff(..)
@@ -171,19 +187,26 @@ import           TamaTsuzura.Common.Merge
     , mergeThreeWay
     )
 import           TamaTsuzura.Common.Quantity
-    ( clampNonNegativeInt
+    ( PositiveInt
+    , clampNonNegativeInt
+    , clampNonNegativeInt64
+    , mkPositiveInt
     , nextConflictIndex
     , zeroConflictIndex
     , zeroNonNegativeInt
     )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest(..)
+    ( PruneRevisionsRequest(..)
+    , PruneRevisionsResponse(..)
+    , PruneRevisionsTarget(..)
+    , RestoreRevisionRequest(..)
     , RevisionCompareResponse(..)
     , RevisionDetail(..)
     , RevisionListResponse(..)
     , RevisionSummary(..)
     , UpdateRevisionMetadataRequest(..)
     , mkContentHash
+    , mkPruneKeepLatest
     , mkRevisionId
     , mkRevisionNote
     , mkSnapshotLabel
@@ -2494,4 +2517,227 @@ spec = do
             saveForkReqs <- readIORef reqRef
             any (\ r -> r.method == MethodPut && Txt.isSuffixOf "/api/documents/doc-m68-hist" r.url) saveForkReqs `shouldBe` True
             any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/api/documents" r.url) saveForkReqs `shouldBe` True
+
+        it "supports M93 Phase 2 past revision pruning modal (dry-run preview, named snapshot warning, custom keep validation, history & settings return flows)" $ do
+            docBase <- mkSampleDocument "doc-m93-prune-ui" "大容量履歴文書"
+            let docId :: DocumentId
+                docId = docBase.id
+            r5 <- expectRight (mkRevisionNumber 5)
+            r3 <- expectRight (mkRevisionNumber 3)
+            k1 <- expectRight (mkPruneKeepLatest 1)
+            k3 <- expectRight (mkPruneKeepLatest 3)
+            pos1 <- expectRight (mkPositiveInt 1)
+            pos3 <- expectRight (mkPositiveInt 3)
+            pos5 <- expectRight (mkPositiveInt 5)
+            csrf <- expectRight (mkCsrfToken "csrf-token-0123456789abcdef0123456789abcdef")
+
+            -- 1. Verify API request builder
+            let sampleReq :: PruneRevisionsRequest
+                sampleReq = PruneRevisionsRequest
+                    { target       = PruneKeepLatest k1
+                    , baseRevision = Just r5
+                    , dryRun       = True
+                    }
+                builtReq :: HttpRequest
+                builtReq = buildPruneDocumentRevisionsRequest defaultApiBaseUrl csrf docId sampleReq
+            builtReq.method `shouldBe` MethodPost
+            builtReq.url `shouldBe` "/api/documents/doc-m93-prune-ui/revisions/prune"
+            lookup csrfHeaderName builtReq.headers `shouldBe` Just (toText csrf)
+
+            let doc5 :: Document
+                doc5 = withDocRevision r5 docBase
+                mkPruneResp :: Int -> PositiveInt -> RevisionNumber -> Int -> Bool -> PruneRevisionsResponse
+                mkPruneResp delCnt remCnt oldestR namedCnt isDry = PruneRevisionsResponse
+                    { documentId                = docId
+                    , deletedCount              = clampNonNegativeInt delCnt
+                    , remainingCount            = remCnt
+                    , freedBytes                = clampNonNegativeInt64 (fromIntegral delCnt * 2048)
+                    , deletedNamedSnapshotCount = clampNonNegativeInt namedCnt
+                    , oldestRemainingRevision   = oldestR
+                    , currentRevision           = r5
+                    , storageBytes              = clampNonNegativeInt64 4096
+                    , dryRun                    = isDry
+                    }
+
+            reqRef <- newIORef ([] :: [HttpRequest])
+            let transport :: HttpRequest -> IO (Either Text HttpResponse)
+                transport req = do
+                    modifyIORef' reqRef (<> [req])
+                    if req.method == MethodPost && Txt.isSuffixOf "/revisions/prune" req.url
+                        then case req.body >>= Aeson.decodeStrict' :: Maybe PruneRevisionsRequest of
+                            Just pReq ->
+                                let resp = case pReq.target of
+                                        PruneKeepLatest n | n == k1 ->
+                                            mkPruneResp 4 pos1 r5 2 pReq.dryRun
+                                        PruneKeepLatest n | n == k3 ->
+                                            mkPruneResp 2 pos3 r3 1 pReq.dryRun
+                                        PruneKeepLatest _ ->
+                                            mkPruneResp 0 pos5 initialRevisionNumber 0 pReq.dryRun
+                                        PruneBeforeRevision _ ->
+                                            mkPruneResp 2 pos3 r3 1 pReq.dryRun
+                                in  pure (Right (mkHttpResponse 200 (encodeStrict resp)))
+                            Nothing ->
+                                pure (Right (mkHttpResponse 400 "{\"error\":\"validation_error\",\"message\":\"bad\"}"))
+                        else if Txt.isInfixOf "/revisions" req.url
+                            then pure (Right (mkHttpResponse 200 (encodeStrict (RevisionListResponse [] (clampNonNegativeInt 0) Nothing))))
+                        else if Txt.isInfixOf "/api/me/storage-usage/documents" req.url
+                            then pure (Right (mkHttpResponse 200 "{\"documents\":[],\"total\":0,\"total_storage_bytes\":0}"))
+                        else if Txt.isInfixOf "/api/me/storage-usage" req.url
+                            then pure (Right (mkHttpResponse 200 "{\"active_documents\":1,\"trashed_documents\":0,\"active_bytes\":4096,\"trashed_bytes\":0,\"preferences_bytes\":0,\"templates_bytes\":0,\"total_bytes\":4096,\"max_documents_per_user\":5000,\"max_revisions_per_document\":5000,\"max_total_storage_bytes_per_user\":268435456,\"trash_retention_days\":null}"))
+                        else pure (Right (mkHttpResponse 200 (encodeStrict emptyTagListResponse)))
+
+            (env, _, _) <- mkMockClientEnv transport
+            authSt <- mkAuthenticatedState
+            let stBase :: ClientState
+                stBase = withWs
+                    (\ w -> w
+                        { tools = w.tools
+                            { revisionHistory = emptyRevisionHistoryState
+                                { isOpen     = True
+                                , documentId = Just docId
+                                }
+                            }
+                        }
+                    )
+                    (withEditorDocAndDraft doc5 (draftFromDocument doc5) authSt)
+
+            -- 2. Open modal from History panel -> triggers dry_run preview & renders named snapshot warning
+            (stOpened, _) <- runActionQueue env
+                [ RevisionDiffAct (OpenPruneRevisionsModal docId "大容量履歴文書" r5 PruneFromHistory (PruneModeKeepLatest 1))
+                ]
+                stBase
+            psOpened <- case pruneRevisionsModalMaybe stOpened of
+                Just ps -> pure ps
+                Nothing -> expectationFailure "Expected ModalPruneRevisions to be open" >> fail "unreachable"
+            fmap (.deletedCount) (asyncReadyMaybe psOpened.preview) `shouldBe` Just (clampNonNegativeInt 4)
+            fmap (.deletedNamedSnapshotCount) (asyncReadyMaybe psOpened.preview) `shouldBe` Just (clampNonNegativeInt 2)
+            let modalHtml :: Text
+                modalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stOpened (viewClient jaMessages stOpened)))
+            modalHtml `shouldSatisfy` Txt.isInfixOf "名前付きスナップショット"
+            resolveEscapeModalAction stOpened `shouldBe` Just (RevisionDiffAct ClosePruneRevisionsModal)
+
+            -- 3. Invalid custom keep count sets inputError without firing request; valid custom count=3 updates preview
+            writeIORef reqRef []
+            (stInvalidKeep, _) <- runActionQueue env
+                [ RevisionDiffAct (SetPruneCustomKeepInput "0")
+                , RevisionDiffAct ApplyPruneCustomKeep
+                ]
+                stOpened
+            fmap (.inputError) (pruneRevisionsModalMaybe stInvalidKeep) `shouldBe` Just (Just jaMessages.diffUi.pruneCustomKeepInvalid)
+            reqsAfterInvalid <- readIORef reqRef
+            reqsAfterInvalid `shouldBe` []
+
+            (stKeep3, _) <- runActionQueue env
+                [ RevisionDiffAct (SetPruneCustomKeepInput "3")
+                , RevisionDiffAct ApplyPruneCustomKeep
+                ]
+                stInvalidKeep
+            psKeep3 <- case pruneRevisionsModalMaybe stKeep3 of
+                Just ps -> pure ps
+                Nothing -> expectationFailure "Expected ModalPruneRevisions open after custom keep" >> fail "unreachable"
+            psKeep3.mode `shouldBe` PruneModeKeepLatest 3
+            fmap (.remainingCount) (asyncReadyMaybe psKeep3.preview) `shouldBe` Just pos3
+
+            -- 4. When preview has 0 deletions (keep_latest=20), ConfirmPruneRevisions is a safe no-op
+            (stZero, _) <- runActionQueue env [RevisionDiffAct (SelectPruneRevisionsMode (PruneModeKeepLatest 20))] stKeep3
+            writeIORef reqRef []
+            (stZeroConfirm, _) <- runActionQueue env [RevisionDiffAct ConfirmPruneRevisions] stZero
+            reqsZero <- readIORef reqRef
+            reqsZero `shouldBe` []
+            pruneRevisionsModalMaybe stZeroConfirm `shouldSatisfy` isJust
+
+            -- 5. Confirm prune from History panel -> executes dry_run=false, closes modal, shows notice, reloads history
+            writeIORef reqRef []
+            (stPruned, _) <- runActionQueue env [RevisionDiffAct ConfirmPruneRevisions] stKeep3
+            pruneRevisionsModalMaybe stPruned `shouldBe` Nothing
+            statusNoticeMessage stPruned `shouldSatisfy` maybe False (Txt.isInfixOf "過去リビジョン 2 版を削除")
+            reqsPruned <- readIORef reqRef
+            any (\ r -> r.method == MethodPost && Txt.isSuffixOf "/revisions/prune" r.url) reqsPruned `shouldBe` True
+            any (\ r -> r.method == MethodGet && (Txt.isSuffixOf "/revisions" r.url || Txt.isInfixOf "/revisions?" r.url)) reqsPruned `shouldBe` True
+
+            -- 6. Open from Account Settings -> closing returns to SettingsTabAccount, confirming returns & refreshes storage usage
+            let stFromSettings :: ClientState
+                stFromSettings = withWs
+                    (\ w -> w
+                        { ui      = w.ui { activeModal = Just (ModalSettings SettingsTabAccount) }
+                        , account = w.account
+                            { accountSettings = w.account.accountSettings
+                                { docStorageUsageOpen = True
+                                }
+                            }
+                        }
+                    )
+                    stBase
+            (stAccOpen, _) <- runActionQueue env
+                [ RevisionDiffAct (OpenPruneRevisionsModal docId "大容量履歴文書" r5 PruneFromAccountSettings (PruneModeKeepLatest 1))
+                ]
+                stFromSettings
+            (stAccClosed, _) <- runActionQueue env [RevisionDiffAct ClosePruneRevisionsModal] stAccOpen
+            settingsModalTabMaybe stAccClosed `shouldBe` Just SettingsTabAccount
+
+            writeIORef reqRef []
+            (stAccPruned, _) <- runActionQueue env [RevisionDiffAct ConfirmPruneRevisions] stAccOpen
+            settingsModalTabMaybe stAccPruned `shouldBe` Just SettingsTabAccount
+            reqsAcc <- readIORef reqRef
+            any (\ r -> r.method == MethodGet && Txt.isSuffixOf "/api/me/storage-usage" r.url) reqsAcc `shouldBe` True
+            any (\ r -> r.method == MethodGet && Txt.isInfixOf "/api/me/storage-usage/documents" r.url) reqsAcc `shouldBe` True
+
+            -- 7. Safety guards: stale AsyncLoading/AsyncError previews cannot confirm, outdated ReqSeq is ignored,
+            --    isExecuting blocks Escape/Close, execution failure resets isExecuting, and SWR blocks actions
+            let staleResp :: PruneRevisionsResponse
+                staleResp = mkPruneResp 4 pos1 r5 2 True
+                stLoadingWithOld :: ClientState
+                stLoadingWithOld = mapPruneRevisionsModal (\ cur -> cur { preview = AsyncLoading (Just staleResp) }) stKeep3
+                stErrorWithOld :: ClientState
+                stErrorWithOld = mapPruneRevisionsModal (\ cur -> cur { preview = AsyncError "preview failed" (Just staleResp) }) stKeep3
+            writeIORef reqRef []
+            (stAfterLoadConfirm, _) <- runActionQueue env [RevisionDiffAct ConfirmPruneRevisions] stLoadingWithOld
+            (stAfterErrConfirm, _) <- runActionQueue env [RevisionDiffAct ConfirmPruneRevisions] stErrorWithOld
+            reqsBlocked <- readIORef reqRef
+            reqsBlocked `shouldBe` []
+            fmap (.isExecuting) (pruneRevisionsModalMaybe stAfterLoadConfirm) `shouldBe` Just False
+            fmap (.isExecuting) (pruneRevisionsModalMaybe stAfterErrConfirm) `shouldBe` Just False
+            let errModalHtml :: Text
+                errModalHtml = TxtEnc.decodeUtf8Lenient (LazyBS.toStrict (toHtmlWith () () stErrorWithOld (viewClient jaMessages stErrorWithOld)))
+                confirmBtnTag :: Text
+                confirmBtnTag = Txt.takeWhile (/= '>') (snd (Txt.breakOn "tt-prune-confirm-btn" errModalHtml))
+            confirmBtnTag `shouldSatisfy` Txt.isInfixOf "disabled"
+
+            -- Stale ReqSeq preview response is rejected
+            (stAfterStaleSeq, _) <- runActionQueue env
+                [ RevisionDiffAct (PruneRevisionsPreviewLoaded stKeep3.device.authSessionSeq initialReqSeq docId (Right staleResp))
+                ]
+                stKeep3
+            fmap (.remainingCount) (pruneRevisionsModalMaybe stAfterStaleSeq >>= asyncFreshMaybe . (.preview)) `shouldBe` Just pos3
+
+            -- Executing state blocks Escape and ClosePruneRevisionsModal; failure resets isExecuting and sets executeError
+            let stExecuting :: ClientState
+                stExecuting = mapPruneRevisionsModal (\ cur -> cur { isExecuting = True }) stKeep3
+            resolveEscapeModalAction stExecuting `shouldBe` Nothing
+            (stAfterCloseBusy, _) <- runActionQueue env [RevisionDiffAct ClosePruneRevisionsModal] stExecuting
+            pruneRevisionsModalMaybe stAfterCloseBusy `shouldSatisfy` isJust
+            let conflictErr :: ApiClientError
+                conflictErr = ClientApiError 409 (mkApiError ErrConflict "revision conflict" Nothing)
+            (stAfterExecFail, _) <- runActionQueue env
+                [ RevisionDiffAct (PruneRevisionsCompleted stExecuting.device.authSessionSeq docId (Left conflictErr))
+                ]
+                stExecuting
+            fmap (.isExecuting) (pruneRevisionsModalMaybe stAfterExecFail) `shouldBe` Just False
+            fmap (.executeError) (pruneRevisionsModalMaybe stAfterExecFail) `shouldSatisfy` maybe False isJust
+
+            -- SWR pending blocks SelectPruneRevisionsMode and ConfirmPruneRevisions
+            let stSwr :: ClientState
+                stSwr = case stKeep3.session of
+                    SessionWorkspace (ModeOnline sess) ws ->
+                        stKeep3 { session = SessionWorkspace (ModeOnlineRevalidating sess docId) ws }
+                    _ -> stKeep3
+            writeIORef reqRef []
+            (stAfterSwr, _) <- runActionQueue env
+                [ RevisionDiffAct (SelectPruneRevisionsMode (PruneModeKeepLatest 1))
+                , RevisionDiffAct ConfirmPruneRevisions
+                ]
+                stSwr
+            reqsSwr <- readIORef reqRef
+            reqsSwr `shouldBe` []
+            fmap (.mode) (pruneRevisionsModalMaybe stAfterSwr) `shouldBe` Just (PruneModeKeepLatest 3)
 

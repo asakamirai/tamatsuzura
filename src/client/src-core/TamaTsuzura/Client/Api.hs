@@ -119,6 +119,7 @@ module TamaTsuzura.Client.Api
     , buildCompareRevisionsRequest
     , buildCompareRevisionsRequestWithContext
     , buildRestoreRevisionRequest
+    , buildPruneDocumentRevisionsRequest
     , parseJsonResponse
     , parseNoContentResponse
       -- * 認証 REST API クライアント操作
@@ -187,6 +188,7 @@ module TamaTsuzura.Client.Api
     , compareDocumentRevisions
     , compareDocumentRevisionsWithContext
     , restoreDocumentRevision
+    , pruneDocumentRevisions
     ) where
 
 import           Control.Applicative           ((<|>))
@@ -283,7 +285,9 @@ import           TamaTsuzura.Common.Preferences
     , UserPreferencesResponse
     )
 import           TamaTsuzura.Common.Revision
-    ( RestoreRevisionRequest
+    ( PruneRevisionsRequest
+    , PruneRevisionsResponse
+    , RestoreRevisionRequest
     , RevisionCompareResponse
     , RevisionDetail
     , RevisionListResponse
@@ -1382,6 +1386,20 @@ buildRestoreRevisionRequest base csrf docId revNo req =
         (withCsrfHeader csrf jsonBodyHeaders)
         (Just (encodeJsonBody req))
 
+-- | @POST /api/documents/{id}/revisions/prune@ のリクエストを CSRF ヘッダ付きで構築する (M93)。
+buildPruneDocumentRevisionsRequest ::
+       ApiBaseUrl
+    -> CsrfToken
+    -> DocumentId
+    -> PruneRevisionsRequest
+    -> HttpRequest
+buildPruneDocumentRevisionsRequest base csrf docId req =
+    mkStandardHttpRequest
+        MethodPost
+        (documentEndpointUrl base docId "/revisions/prune")
+        (withCsrfHeader csrf jsonBodyHeaders)
+        (Just (encodeJsonBody req))
+
 -- | 期待する HTTP ステータスコードの JSON レスポンスを解析する。
 -- 4xx/5xx の場合は構造化 'ApiError' としてのデコードを優先し、非 JSON 応答は 'ClientHttpError' へフォールバックする。
 parseJsonResponse :: FromJSON a => Int -> HttpResponse -> Either ApiClientError a
@@ -1962,6 +1980,16 @@ restoreDocumentRevision ::
     -> IO (Either ApiClientError Document)
 restoreDocumentRevision client csrf docId revNo req =
     executeRequest client (buildRestoreRevisionRequest client.baseUrl csrf docId revNo req) (parseJsonResponse 200)
+
+-- | 稼働中文書の古い過去リビジョンを削除 (または @dry_run@ 見積もり) する (@POST /api/documents/{id}/revisions/prune@, M93)。
+pruneDocumentRevisions ::
+       ApiClient
+    -> CsrfToken
+    -> DocumentId
+    -> PruneRevisionsRequest
+    -> IO (Either ApiClientError PruneRevisionsResponse)
+pruneDocumentRevisions client csrf docId req =
+    executeRequest client (buildPruneDocumentRevisionsRequest client.baseUrl csrf docId req) (parseJsonResponse 200)
 
 -- | 文書の公開共有ステータスを取得 (@GET /api/documents/{id}/share@) する (M71 Phase 3)。
 getDocumentShare ::

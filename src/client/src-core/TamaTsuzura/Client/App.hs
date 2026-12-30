@@ -117,9 +117,13 @@ module TamaTsuzura.Client.App
     , clearConfirmForDocIds
     , clearBulkConfirmIfEmpty
     , ActiveModal(..)
+    , PruneRevisionsSource(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsModalState(..)
     , settingsModalTabMaybe
     , conflictMergeMaybe
     , extParamPromptMaybe
+    , pruneRevisionsModalMaybe
     , isBackupModalOpen
     , isDiffModalOpen
     , isMacroManagerModalOpen
@@ -137,6 +141,7 @@ module TamaTsuzura.Client.App
     , closeDocumentShareModal
     , mapConflictMergeModal
     , mapExtParamPromptModal
+    , mapPruneRevisionsModal
     , ActiveEditor(..)
     , mkActiveEditor
     , mkCleanActiveEditor
@@ -396,6 +401,7 @@ module TamaTsuzura.Client.App
     , RevisionListTag
     , RevisionDetailTag
     , RevisionCompareTag
+    , RevisionPruneTag
     , PreviewDebounceTag
     , WritingStatsDebounceTag
     , IdleAutoSaveTag
@@ -726,6 +732,7 @@ import           TamaTsuzura.Client.Ids
     , RevisionListTag
     , RevisionDetailTag
     , RevisionCompareTag
+    , RevisionPruneTag
     , PreviewDebounceTag
     , WritingStatsDebounceTag
     , IdleAutoSaveTag
@@ -882,9 +889,13 @@ import           TamaTsuzura.Client.State
     , clearConfirmForDocIds
     , clearBulkConfirmIfEmpty
     , ActiveModal(..)
+    , PruneRevisionsSource(..)
+    , PruneRevisionsMode(..)
+    , PruneRevisionsModalState(..)
     , settingsModalTabMaybe
     , conflictMergeMaybe
     , extParamPromptMaybe
+    , pruneRevisionsModalMaybe
     , isBackupModalOpen
     , isDiffModalOpen
     , isMacroManagerModalOpen
@@ -902,6 +913,7 @@ import           TamaTsuzura.Client.State
     , closeDocumentShareModal
     , mapConflictMergeModal
     , mapExtParamPromptModal
+    , mapPruneRevisionsModal
     , ActiveEditor(..)
     , mkActiveEditor
     , selectedDocumentMaybe

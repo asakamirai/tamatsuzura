@@ -59,6 +59,10 @@ module TamaTsuzura.Client.I18n.Formatter
     , formatTrashRetentionCustomLabel
     , formatTrashRemainingBadge
     , formatOtherSessionsRevokedNotice
+    , formatPruneBeforeRevLabel
+    , formatPrunePreviewSummary
+    , formatPruneNamedSnapshotWarning
+    , formatPruneCompletedNotice
     ) where
 
 import           Data.Int                           (Int64)
@@ -188,6 +192,14 @@ data LocaleFormatter = LocaleFormatter
       -- ^ ゴミ箱文書一覧行の残り日数バッジ整形
     , fmtOtherSessionsRevokedNotice  :: !(Int -> Text)
       -- ^ 他端末セッション一括サインアウト完了通知整形
+    , fmtPruneBeforeRevLabel         :: !(Int -> Text)
+      -- ^ 「rN より前を削除」モードラベル整形 (M93)
+    , fmtPrunePreviewSummary         :: !(Int -> Int -> Int -> Int -> Int64 -> Int64 -> Text)
+      -- ^ 削除見積もり要約整形 (deleted, remaining, oldestRev, curRev, freedBytes, afterBytes)
+    , fmtPruneNamedSnapshotWarning   :: !(Int -> Text)
+      -- ^ 削除対象に名前付きスナップショットが含まれる場合の警告文言整形
+    , fmtPruneCompletedNotice        :: !(Int -> Int64 -> Text)
+      -- ^ 過去リビジョン削除完了トースト通知文言整形
     }
 
 -- | 解決済みロケールに対応する 'LocaleFormatter' を返す。
@@ -238,6 +250,10 @@ jaLocaleFormatter = LocaleFormatter
     , fmtTrashRetentionCustomLabel  = \ days -> "カスタム: " <> Txt.pack (show days) <> "日"
     , fmtTrashRemainingBadge        = formatTrashRemainingBadgeJa
     , fmtOtherSessionsRevokedNotice = formatOtherSessionsRevokedNoticeJa
+    , fmtPruneBeforeRevLabel        = \ rev -> "r" <> Txt.pack (show rev) <> " より前を削除"
+    , fmtPrunePreviewSummary        = formatPrunePreviewSummaryJa
+    , fmtPruneNamedSnapshotWarning  = \ n -> "注意: 削除対象に名前付きスナップショットが " <> Txt.pack (show n) <> " 件含まれています。"
+    , fmtPruneCompletedNotice       = formatPruneCompletedNoticeJa
     }
 
 -- | 英語ロケール用の 'LocaleFormatter'。
@@ -279,6 +295,10 @@ enLocaleFormatter = LocaleFormatter
     , fmtTrashRetentionCustomLabel  = \ days -> "Custom: " <> formatCountEn days "day" "days"
     , fmtTrashRemainingBadge        = formatTrashRemainingBadgeEn
     , fmtOtherSessionsRevokedNotice = formatOtherSessionsRevokedNoticeEn
+    , fmtPruneBeforeRevLabel        = \ rev -> "Delete before r" <> Txt.pack (show rev)
+    , fmtPrunePreviewSummary        = formatPrunePreviewSummaryEn
+    , fmtPruneNamedSnapshotWarning  = \ n -> "Warning: " <> formatCountEn n "named snapshot" "named snapshots" <> " will be deleted."
+    , fmtPruneCompletedNotice       = formatPruneCompletedNoticeEn
     }
 
 formatApiErrorReasonJa :: ApiErrorReason -> Text
@@ -698,6 +718,56 @@ formatOtherSessionsRevokedNoticeEn :: Int -> Text
 formatOtherSessionsRevokedNoticeEn count
     | count <= 0 = enMessages.accountStorageUi.noticeOtherSessionsRevokedNone
     | otherwise  = "Signed out " <> formatCountEn count "other device" "other devices" <> " (this device remains signed in)."
+
+formatPrunePreviewSummaryJa :: Int -> Int -> Int -> Int -> Int64 -> Int64 -> Text
+formatPrunePreviewSummaryJa deletedCnt remainingCnt oldestRev curRev freedB afterB =
+    "削除対象: "
+        <> Txt.pack (show deletedCnt)
+        <> " 版 / 残存: "
+        <> Txt.pack (show remainingCnt)
+        <> " 版（r"
+        <> Txt.pack (show oldestRev)
+        <> (if oldestRev == curRev then "" else "〜r" <> Txt.pack (show curRev))
+        <> "） / 削減見込み: "
+        <> formatStorageBytes freedB
+        <> "（削除後: "
+        <> formatStorageBytes afterB
+        <> "）"
+
+formatPrunePreviewSummaryEn :: Int -> Int -> Int -> Int -> Int64 -> Int64 -> Text
+formatPrunePreviewSummaryEn deletedCnt remainingCnt oldestRev curRev freedB afterB =
+    "To delete: "
+        <> formatCountEn deletedCnt "revision" "revisions"
+        <> " / Keeping: "
+        <> formatCountEn remainingCnt "revision" "revisions"
+        <> " (r"
+        <> Txt.pack (show oldestRev)
+        <> (if oldestRev == curRev then "" else "..r" <> Txt.pack (show curRev))
+        <> ") / Est. freed: "
+        <> formatStorageBytes freedB
+        <> " (after: "
+        <> formatStorageBytes afterB
+        <> ")"
+
+formatPruneCompletedNoticeJa :: Int -> Int64 -> Text
+formatPruneCompletedNoticeJa deletedCnt freedB
+    | deletedCnt <= 0 = "削除対象の過去リビジョンはありませんでした。"
+    | otherwise       =
+        "過去リビジョン "
+            <> Txt.pack (show deletedCnt)
+            <> " 版を削除し、"
+            <> formatStorageBytes freedB
+            <> " を削減しました。"
+
+formatPruneCompletedNoticeEn :: Int -> Int64 -> Text
+formatPruneCompletedNoticeEn deletedCnt freedB
+    | deletedCnt <= 0 = "No past revisions were deleted."
+    | otherwise       =
+        "Deleted "
+            <> formatCountEn deletedCnt "past revision" "past revisions"
+            <> " and freed "
+            <> formatStorageBytes freedB
+            <> "."
 
 -- | マクロ 1 ステップを現在の UI ロケールに応じた読みやすいラベルへ整形する。
 formatMacroStep :: UiMessages -> MacroStep -> Text
@@ -1160,3 +1230,19 @@ formatTrashRemainingBadge msgs = (localeFormatterFor msgs).fmtTrashRemainingBadg
 -- | 「現在の端末以外をすべてサインアウト」完了時の通知文言を整形する。
 formatOtherSessionsRevokedNotice :: UiMessages -> Int -> Text
 formatOtherSessionsRevokedNotice msgs = (localeFormatterFor msgs).fmtOtherSessionsRevokedNotice
+
+-- | 過去リビジョン削除の「rN より前を削除」ラベルを整形する (M93)。
+formatPruneBeforeRevLabel :: UiMessages -> Int -> Text
+formatPruneBeforeRevLabel msgs = (localeFormatterFor msgs).fmtPruneBeforeRevLabel
+
+-- | 過去リビジョン削除の dry-run 見積もり要約を整形する (M93)。
+formatPrunePreviewSummary :: UiMessages -> Int -> Int -> Int -> Int -> Int64 -> Int64 -> Text
+formatPrunePreviewSummary msgs = (localeFormatterFor msgs).fmtPrunePreviewSummary
+
+-- | 削除対象に名前付きスナップショットが含まれる場合の警告文言を整形する (M93)。
+formatPruneNamedSnapshotWarning :: UiMessages -> Int -> Text
+formatPruneNamedSnapshotWarning msgs = (localeFormatterFor msgs).fmtPruneNamedSnapshotWarning
+
+-- | 過去リビジョン削除完了時のトースト通知文言を整形する (M93)。
+formatPruneCompletedNotice :: UiMessages -> Int -> Int64 -> Text
+formatPruneCompletedNotice msgs = (localeFormatterFor msgs).fmtPruneCompletedNotice
