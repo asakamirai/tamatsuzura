@@ -5,6 +5,7 @@ import {
   createNewDocumentViaUi,
   getBaseUrl,
   getExtraHeaders,
+  isIgnoredConsoleError,
   loginOrRegisterShared,
   openApp,
   openToolbarMoreMenu,
@@ -20,6 +21,255 @@ function escapeRegExp(str) {
 function getBasePathPrefix() {
   const u = new URL(getBaseUrl() + '/');
   return u.pathname.replace(/\/+$/, '');
+}
+
+/**
+ * Click an anchor with `ControlOrMeta` and return a unified handle to the newly opened tab.
+ *
+ * Under Chromium 136 + Playwright 1.52, a `Control+Click` new tab may occasionally complete
+ * navigation without emitting `Page.frameNavigated` on the initial CDP session, leaving
+ * Playwright's `CRPage._initialize()` blocked on `_firstNonInitialNavigationCommittedPromise`
+ * so `context.waitForEvent('page')` times out even though Chromium opened and rendered the
+ * target tab. When that happens (and ONLY when a brand-new Chromium page target actually
+ * exists in the same browser context), fall back to inspecting and closing the real target
+ * directly via a browser CDP session so genuine regressions (no new tab opened) still fail.
+ */
+async function openAnchorInNewTab(browser, context, sourcePage, locator) {
+  const beforePages = new Set(context.pages());
+  const isChromium =
+    typeof browser.browserType === 'function' && browser.browserType().name() === 'chromium';
+  const browserCdp =
+    isChromium && typeof browser.newBrowserCDPSession === 'function'
+      ? await browser.newBrowserCDPSession().catch(() => null)
+      : null;
+
+  let browserCdpDetached = false;
+  const detachBrowserCdp = async () => {
+    if (!browserCdp || browserCdpDetached) return;
+    browserCdpDetached = true;
+    await browserCdp.detach().catch(() => {});
+  };
+
+  try {
+    let beforeTargetIds = new Set();
+    let sourceBrowserContextId = null;
+    if (browserCdp) {
+      const { targetInfos } = await browserCdp.send('Target.getTargets');
+      const pageTargets = targetInfos.filter((t) => t.type === 'page');
+      beforeTargetIds = new Set(pageTargets.map((t) => t.targetId));
+
+      const pageCdp = await context.newCDPSession(sourcePage).catch(() => null);
+      if (pageCdp) {
+        try {
+          const info = await pageCdp.send('Target.getTargetInfo');
+          sourceBrowserContextId = info?.targetInfo?.browserContextId || null;
+        } finally {
+          await pageCdp.detach().catch(() => {});
+        }
+      }
+    }
+
+    // Use a direct context listener (instead of waitForEvent with a long timeout) so it is
+    // deterministically removed once the grace window ends or a page arrives, avoiding any
+    // orphaned waiter across subsequent steps or phantom TimeoutErrors in traces.
+    let capturedPage = null;
+    let resolvePageSignal = null;
+    const onPage = (p) => {
+      if (!capturedPage && !beforePages.has(p)) {
+        capturedPage = p;
+        if (resolvePageSignal) {
+          resolvePageSignal(p);
+        }
+      }
+    };
+    const onContextClose = () => {
+      if (resolvePageSignal) {
+        resolvePageSignal(null);
+      }
+    };
+    context.on('page', onPage);
+    context.once('close', onContextClose);
+
+    const wrapPlaywrightPage = async (pwPage) => {
+      await detachBrowserCdp();
+      const errors = attachErrorCollectors(pwPage);
+      return {
+        bringToFront: () => pwPage.bringToFront(),
+        evaluate: (fn) => pwPage.evaluate(fn),
+        getErrors: () => errors,
+        close: () => pwPage.close(),
+      };
+    };
+
+    const waitMs = browserCdp ? 3_000 : 15_000;
+    let newPage = null;
+    try {
+      await locator.click({ modifiers: ['ControlOrMeta'] });
+      if (capturedPage) {
+        newPage = capturedPage;
+      } else {
+        let graceTimer;
+        try {
+          newPage = await new Promise((resolve) => {
+            resolvePageSignal = resolve;
+            graceTimer = setTimeout(() => resolve(null), waitMs);
+          });
+        } finally {
+          clearTimeout(graceTimer);
+          resolvePageSignal = null;
+        }
+      }
+    } finally {
+      context.off('page', onPage);
+      context.off('close', onContextClose);
+    }
+
+    if (newPage && !newPage.isClosed()) {
+      return wrapPlaywrightPage(newPage);
+    }
+
+    const latePage = context.pages().find((p) => !beforePages.has(p) && !p.isClosed());
+    if (latePage) {
+      return wrapPlaywrightPage(latePage);
+    }
+
+    if (!browserCdp) {
+      throw new Error('Timeout exceeded while waiting for new tab after ControlOrMeta click');
+    }
+
+    let newTargetId = null;
+    const deadline = Date.now() + 12_000;
+    while (Date.now() < deadline) {
+      const appearedPage = context.pages().find((p) => !beforePages.has(p) && !p.isClosed());
+      if (appearedPage) {
+        return wrapPlaywrightPage(appearedPage);
+      }
+      const { targetInfos } = await browserCdp.send('Target.getTargets');
+      const created = targetInfos.find(
+        (t) =>
+          t.type === 'page' &&
+          !beforeTargetIds.has(t.targetId) &&
+          (!sourceBrowserContextId || t.browserContextId === sourceBrowserContextId)
+      );
+      if (created) {
+        newTargetId = created.targetId;
+        break;
+      }
+      await sourcePage.waitForTimeout(100);
+    }
+
+    if (!newTargetId) {
+      throw new Error('Timeout exceeded while waiting for new tab after ControlOrMeta click (no Chromium target created)');
+    }
+
+    const { sessionId } = await browserCdp.send('Target.attachToTarget', {
+      targetId: newTargetId,
+      flatten: false,
+    });
+
+    const pageErrors = [];
+    const consoleErrors = [];
+    let nextCmdId = 1;
+    const pending = new Map();
+
+    const onTargetMessage = (ev) => {
+      if (ev.sessionId !== sessionId) return;
+      let msg;
+      try {
+        msg = JSON.parse(ev.message);
+      } catch {
+        return;
+      }
+      if (typeof msg.id === 'number' && pending.has(msg.id)) {
+        const entry = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(entry.timer);
+        if (msg.error) {
+          entry.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        } else {
+          entry.resolve(msg.result);
+        }
+        return;
+      }
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const details = msg.params?.exceptionDetails;
+        pageErrors.push(details?.exception?.description || details?.text || 'Uncaught exception');
+      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
+        const text = (msg.params.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        if (text && !isIgnoredConsoleError(text)) {
+          consoleErrors.push(text);
+        }
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+        const text = msg.params.entry.text || '';
+        if (text && !isIgnoredConsoleError(text)) {
+          consoleErrors.push(text);
+        }
+      }
+    };
+
+    browserCdp.on('Target.receivedMessageFromTarget', onTargetMessage);
+
+    const sendToTarget = (method, params = {}, timeoutMs = 5_000) =>
+      new Promise((resolve, reject) => {
+        const id = nextCmdId++;
+        const timer = setTimeout(() => {
+          pending.delete(id);
+          reject(new Error(`CDP ${method} timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+        pending.set(id, { resolve, reject, timer });
+        browserCdp
+          .send('Target.sendMessageToTarget', {
+            sessionId,
+            message: JSON.stringify({ id, method, params }),
+          })
+          .catch((err) => {
+            if (pending.has(id)) {
+              clearTimeout(timer);
+              pending.delete(id);
+              reject(err);
+            }
+          });
+      });
+
+    await Promise.all([
+      sendToTarget('Runtime.enable').catch(() => {}),
+      sendToTarget('Log.enable').catch(() => {}),
+    ]);
+
+    return {
+      bringToFront: () => browserCdp.send('Target.activateTarget', { targetId: newTargetId }),
+      evaluate: async (fn) => {
+        const res = await sendToTarget('Runtime.evaluate', {
+          expression: `(${fn.toString()})()`,
+          returnByValue: true,
+          awaitPromise: true,
+        });
+        if (res?.exceptionDetails) {
+          throw new Error(
+            res.exceptionDetails.exception?.description ||
+              res.exceptionDetails.text ||
+              'Runtime.evaluate exception'
+          );
+        }
+        return res?.result?.value;
+      },
+      getErrors: () => ({ pageErrors, consoleErrors }),
+      close: async () => {
+        browserCdp.off('Target.receivedMessageFromTarget', onTargetMessage);
+        for (const entry of pending.values()) {
+          clearTimeout(entry.timer);
+          entry.reject(new Error('Target closed'));
+        }
+        pending.clear();
+        await browserCdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
+        await browserCdp.send('Target.closeTarget', { targetId: newTargetId }).catch(() => {});
+        await detachBrowserCdp();
+      },
+    };
+  } catch (err) {
+    await detachBrowserCdp();
+    throw err;
+  }
 }
 
 test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local-* Boundaries & Mobile SPA (M34)', () => {
@@ -106,11 +356,7 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       await expect(page.locator('.tt-title-input')).toHaveValue('M34 リンク文書B (未保存)');
 
       // 3. Modifier click (Ctrl/Cmd+Click) opens Document A in a new tab WITHOUT mutating or prompting source tab
-      const [newTabA] = await Promise.all([
-        context.waitForEvent('page'),
-        rowA.click({ modifiers: ['ControlOrMeta'] }),
-      ]);
-      const tabAErrors = attachErrorCollectors(newTabA);
+      const newTabA = await openAnchorInNewTab(browser, context, page, rowA);
       try {
         await newTabA.bringToFront();
         // Under COOP: same-origin + Chromium 136, Playwright 1.52 may keep newTab.url() cached as
@@ -146,6 +392,7 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
         await expect(page.locator('.tt-title-input')).toHaveValue('M34 リンク文書B (未保存)');
         expect(await page.evaluate(() => window.__m34SpaMarker)).toBe('alive');
 
+        const tabAErrors = newTabA.getErrors();
         expect(tabAErrors.pageErrors).toEqual([]);
         expect(tabAErrors.consoleErrors).toEqual([]);
       } finally {
@@ -184,11 +431,7 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
       expect(trashMeta.href).toBe(`${basePath}/documents/${idB}`);
       expect(trashMeta.draggable).toBe(false);
 
-      const [newTabTrash] = await Promise.all([
-        context.waitForEvent('page'),
-        trashLinkB.click({ modifiers: ['ControlOrMeta'] }),
-      ]);
-      const tabTrashErrors = attachErrorCollectors(newTabTrash);
+      const newTabTrash = await openAnchorInNewTab(browser, context, page, trashLinkB);
       try {
         await newTabTrash.bringToFront();
         await expect
@@ -213,6 +456,7 @@ test.describe('MT-49: Document List Deep-Link Anchors, New-Tab Open, Trash/local
         // Source tab stays on trash list with no selection mutation
         await page.bringToFront();
         await expect(page.getByRole('tab', { name: 'ゴミ箱' })).toHaveAttribute('aria-selected', 'true');
+        const tabTrashErrors = newTabTrash.getErrors();
         expect(tabTrashErrors.pageErrors).toEqual([]);
         expect(tabTrashErrors.consoleErrors).toEqual([]);
       } finally {
